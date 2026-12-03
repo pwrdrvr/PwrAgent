@@ -75,6 +75,54 @@ export interface FactoryLinkedThreadSummary {
   peerStatus?: FederationConnectionState;
   /** Optional display title when already known from navigation cache. */
   title?: string;
+  /** Optional human harness/model label when known from navigation cache (never a raw thread ID). */
+  harnessLabel?: string;
+}
+
+const RAW_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RAW_HEX_ID_PATTERN = /^[0-9a-f]{24,}$/i;
+const RAW_THREAD_ID_PATTERN = /^(?:thr|thread)[_-][0-9a-f-]{12,}$/i;
+
+/** Returns true when a label looks like a raw UUID, thread URI, or opaque provider ID. */
+export function isRawFactoryIdentifier(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("pwragent://")) return true;
+  return RAW_UUID_PATTERN.test(trimmed)
+    || RAW_HEX_ID_PATTERN.test(trimmed)
+    || RAW_THREAD_ID_PATTERN.test(trimmed);
+}
+
+/** Canonical short harness name for Factory badges and labels. */
+export function formatFactoryBackendName(backend?: string): string | undefined {
+  const trimmed = backend?.trim();
+  if (!trimmed || isRawFactoryIdentifier(trimmed)) return undefined;
+  switch (trimmed) {
+    case "codex": return "Codex";
+    case "claude": return "Claude";
+    case "acp:antigravity": return "Antigravity";
+    case "acp:gemini": return "Gemini";
+    case "acp:kimi": return "Kimi";
+    case "acp:grok": return "Grok";
+    case "acp:qwen": return "Qwen";
+    default: {
+      const stripped = trimmed.startsWith("acp:") ? trimmed.slice("acp:".length).trim() : trimmed;
+      if (!stripped || isRawFactoryIdentifier(stripped)) return undefined;
+      return stripped.charAt(0).toUpperCase() + stripped.slice(1);
+    }
+  }
+}
+
+/**
+ * Formats a concise human harness + model label (e.g. `Codex · gpt-5.5-codex`).
+ * Omits raw IDs and returns undefined when neither backend nor model is usable.
+ */
+export function formatFactoryHarnessLabel(backend?: string, model?: string): string | undefined {
+  const backendName = formatFactoryBackendName(backend);
+  const cleanModel = model?.trim();
+  const safeModel = cleanModel && !isRawFactoryIdentifier(cleanModel) ? cleanModel.slice(0, 80) : undefined;
+  if (backendName && safeModel) return `${backendName} · ${safeModel}`;
+  return backendName ?? safeModel;
 }
 
 /**

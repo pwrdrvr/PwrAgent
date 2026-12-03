@@ -252,6 +252,8 @@ The light block is **not** uniformly AA-clean. These predate the accent retune a
 | `--status-ok` | `#5fa969` | `#2c7b3b` |
 | `--status-warning` | `#d99a3d` | `#a66900` |
 | `--status-warning-text` | `var(--status-warning)` | `#925a00` |
+| `--warning-surface` | derived (8% of `--status-warning`) | derived |
+| `--warning-border` | derived (36% of `--status-warning`) | derived |
 | `--status-suspended` | `#6b6660` | `#6b6660` |
 | `--status-error` | `#c45a3a` | `#a64528` |
 

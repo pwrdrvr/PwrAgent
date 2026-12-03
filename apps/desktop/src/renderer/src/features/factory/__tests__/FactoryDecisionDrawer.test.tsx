@@ -1,0 +1,376 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { createRef } from "react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FactoryPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
+import type { FactoryRow } from "../factory-board";
+import { FactoryDecisionDrawer } from "../FactoryDecisionDrawer";
+import {
+  FactoryChip,
+  FactoryHarnessLabel,
+  FactoryHostBadge,
+  FactoryScanner,
+  FactoryStatusGlyph,
+} from "../FactoryPrimitives";
+
+afterEach(cleanup);
+
+const HEAD = "7c1e2b0a9f8d7e6c5b4a39281706f5e4d3c2b1a0";
+const BASE = "1f9a0c3b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a";
+const UUID_OWNER = "123e4567-e89b-12d3-a456-426614174000";
+const UUID_REVIEWER = "987e6543-e21b-12d3-a456-426614174999";
+
+function makePolicy(mode: FactoryPolicy["autopilot"]["mode"]): FactoryPolicy {
+  return {
+    source: { ref: "main", commitOid: BASE, path: ".pwragent/factory.toml", found: true },
+    autopilot: { mode, dailySpendUsd: 30, maxConcurrentRuns: 3 },
+    intake: { label: "factory", redMain: false },
+    triage: { specNeededThreshold: 0.7, sensitiveForcesHuman: true },
+    verify: { commands: [], uiPaths: [] },
+    review: { maxRounds: 3, laterRounds: "new_diff" },
+    seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
+  };
+}
+
+function makeFixtureRow(overrides: {
+  run?: FactoryRun;
+  ownerOffline?: boolean;
+  ownerTitle?: string;
+} = {}): FactoryRow {
+  const ownerRef = overrides.ownerOffline
+    ? `pwragent://thread/${UUID_OWNER}?backend=codex&instanceId=peer-studio`
+    : `pwragent://thread/${UUID_OWNER}?backend=codex`;
+  const reviewerRef = `pwragent://thread/${UUID_REVIEWER}?backend=claude&instanceId=peer-linux`;
+  return {
+    key: "github:R_aster:42",
+    title: "Refactor streaming queue backpressure",
+    context: "#42 · Pull request",
+    lane: "Needs you",
+    reason: "2 required checks failed on head 7c1e2b0",
+    pr: {
+      number: 42,
+      title: "Refactor streaming queue backpressure",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/42",
+      lifecycle: "open",
+      draft: false,
+      firstParty: true,
+      revision: { headOid: HEAD, baseOid: BASE },
+      activity: { author: "alex", updatedAt: Date.now() - 3_600_000, checks: "failed" },
+      localState: {
+        threads: [
+          {
+            threadRef: ownerRef,
+            running: !overrides.ownerOffline,
+            snoozed: false,
+            settled: false,
+            ...(overrides.ownerOffline
+              ? { instanceId: "peer-studio", instanceLabel: "Mac Studio", peerStatus: "disconnected" }
+              : {}),
+            ...(overrides.ownerTitle !== undefined ? { title: overrides.ownerTitle } : { title: "Fix streaming queue deadlock" }),
+            harnessLabel: "Codex · gpt-5.5-codex",
+          },
+          {
+            threadRef: reviewerRef,
+            running: true,
+            snoozed: false,
+            settled: false,
+            instanceId: "peer-linux",
+            instanceLabel: "Linux Outpost",
+            peerStatus: "connected",
+            title: "Independent review on backpressure PR",
+            harnessLabel: "Claude · sonnet-4.6",
+          },
+        ],
+        agentRunning: true,
+        snoozed: false,
+        settled: false,
+        managedReview: "running",
+      },
+    },
+    linkedThread: {
+      backend: "codex",
+      threadId: UUID_OWNER,
+      threadRef: ownerRef,
+      title: overrides.ownerTitle ?? "Fix streaming queue deadlock",
+      running: !overrides.ownerOffline,
+      openPrCount: 1,
+      canCloseAndSettle: true,
+    },
+    ...(overrides.run ? { run: overrides.run } : {}),
+  };
+}
+
+function makeEvidence(): FactoryEvidenceSnapshot {
+  return {
+    pullRequest: makeFixtureRow().pr!,
+    revision: { headOid: HEAD, baseOid: BASE },
+    revisionState: "current",
+    ci: "failed",
+    review: "absent",
+    reviewCoverage: "complete",
+    candidate: { kind: "none" },
+    digest: "ev-42",
+    receipts: [
+      { kind: "test", name: "linux / unit-tests", source: "github", status: "failed", required: true },
+      { kind: "test", name: "macos / desktop-e2e", source: "github", status: "failed", required: true },
+      { kind: "integration", name: "typecheck", source: "github", status: "current", required: true },
+      { kind: "test", name: "lint", source: "github", status: "current", required: false },
+    ],
+  };
+}
+
+function makeRun(mode: FactoryPolicy["autopilot"]["mode"], status: FactoryRun["status"]): FactoryRun {
+  const ownerRef = `pwragent://thread/${UUID_OWNER}?backend=codex`;
+  const reviewerRef = `pwragent://thread/${UUID_REVIEWER}?backend=claude&instanceId=peer-linux`;
+  return {
+    id: "run-42",
+    projectKey: "directory:/workspace/aster",
+    repository: "northwind-labs/Aster-Factory-Fixture",
+    sourceKey: "issue:AST-123",
+    source: {
+      kind: "issue",
+      workItem: { provider: "linear", id: "AST-123" },
+      referenceLabel: "AST-123",
+    },
+    title: "Refactor streaming queue backpressure",
+    referenceLabel: "AST-123",
+    policy: makePolicy(mode),
+    stage: "review",
+    status,
+    activeRole: "Reviewer",
+    prNumber: 42,
+    prUrl: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/42",
+    headOid: HEAD,
+    baseOid: BASE,
+    changedFiles: ["src/queue.ts"],
+    spec: { required: false, approved: false },
+    review: { round: 2, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 1, roundCapHit: false, stewardPushes: 1 },
+    threads: { builder: ownerRef, reviewer: reviewerRef },
+    steps: [
+      {
+        id: "s1",
+        stage: "build",
+        kind: "builder_opened_pr",
+        status: "done",
+        title: "Opened PR #42",
+        detail: "Implemented bounded ring buffer.",
+        startedAt: Date.now() - 1_800_000,
+        completedAt: Date.now() - 1_500_000,
+        threadRef: ownerRef,
+      },
+      {
+        id: "s2",
+        stage: "review",
+        kind: "review_started",
+        status: "running",
+        title: "Review round 2",
+        detail: "Inspecting backpressure edge cases.",
+        startedAt: Date.now() - 600_000,
+        threadRef: reviewerRef,
+      },
+    ],
+    spendUsd: 1.84,
+    revision: 3,
+    createdAt: Date.now() - 7_200_000,
+    updatedAt: Date.now() - 120_000,
+  };
+}
+
+describe("Factory v2 shared primitives", () => {
+  it("renders local, peer, and offline host badges with accessible local marker", () => {
+    const { container } = render(
+      <div>
+        <FactoryHostBadge instanceLabel="MacBook Pro" />
+        <FactoryHostBadge instanceId="peer-linux" instanceLabel="Linux Outpost" peerStatus="connected" />
+        <FactoryHostBadge instanceId="peer-studio" instanceLabel="Mac Studio" peerStatus="disconnected" />
+      </div>,
+    );
+    const hosts = container.querySelectorAll(".factory-host");
+    expect(hosts[0]).toHaveAttribute("data-local", "true");
+    expect(hosts[0]).toHaveAttribute("data-online", "true");
+    expect(hosts[0]).toHaveTextContent("MacBook Pro (this Mac)");
+    expect(hosts[1]).toHaveAttribute("data-local", "false");
+    expect(hosts[1]).toHaveAttribute("data-online", "true");
+    expect(hosts[2]).toHaveAttribute("data-local", "false");
+    expect(hosts[2]).toHaveAttribute("data-online", "false");
+    expect(hosts[2]).toHaveTextContent("Mac Studio· offline");
+  });
+
+  it("omits unknown or raw-UUID harness labels and exposes accessible scanner & status glyphs", () => {
+    const { container } = render(
+      <div>
+        <FactoryHarnessLabel label="Codex · gpt-5.5-codex" />
+        <FactoryHarnessLabel label={UUID_OWNER} />
+        <FactoryHarnessLabel label={undefined} />
+        <FactoryScanner remote={false} />
+        <FactoryScanner remote={true} />
+        <FactoryStatusGlyph status="pass" />
+        <FactoryStatusGlyph status="fail" />
+        <FactoryStatusGlyph status="run" />
+        <FactoryStatusGlyph status="wait" />
+        <FactoryStatusGlyph status="skip" />
+        <FactoryChip tone="warning" mono>head 7c1e2b0</FactoryChip>
+      </div>,
+    );
+    expect(container.querySelectorAll(".factory-harness")).toHaveLength(1);
+    expect(screen.getByText("Codex · gpt-5.5-codex")).toBeVisible();
+    expect(screen.queryByText(UUID_OWNER)).toBeNull();
+    expect(screen.getByRole("img", { name: "Running here" })).toHaveAttribute("data-remote", "false");
+    expect(screen.getByRole("img", { name: "Running on a peer" })).toHaveAttribute("data-remote", "true");
+    expect(screen.getByRole("img", { name: "Passed" })).toBeVisible();
+    expect(screen.getByRole("img", { name: "Failed" })).toBeVisible();
+    expect(screen.getByRole("img", { name: "Running" })).toBeVisible();
+    expect(screen.getByRole("img", { name: "Waiting" })).toBeVisible();
+    expect(screen.getByRole("img", { name: "Skipped" })).toBeVisible();
+    expect(screen.getByText("head 7c1e2b0")).toBeVisible();
+  });
+});
+
+describe("FactoryDecisionDrawer IA (PWR-279)", () => {
+  it("renders human titles, single Open thread in head, deduplicated Timeline & Threads, and roving tablist", () => {
+    const openThread = vi.fn(async () => {});
+    const onClose = vi.fn();
+    const run = makeRun("semi_auto", "active");
+    const row = makeFixtureRow({ run, ownerTitle: UUID_OWNER });
+
+    render(
+      <FactoryDecisionDrawer
+        row={row}
+        evidence={makeEvidence()}
+        observedAt={Date.now() - 40_000}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={onClose}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        onPauseRun={vi.fn()}
+        onResumeRun={vi.fn()}
+        onTakeOverRun={vi.fn()}
+        openThread={openThread}
+      />,
+    );
+
+    const drawer = within(screen.getByRole("complementary"));
+    // Context bar has repo · #PR · issue key and 3 icon buttons.
+    expect(drawer.getByText("northwind-labs/Aster-Factory-Fixture")).toBeVisible();
+    expect(drawer.getByText("#42")).toBeVisible();
+    expect(drawer.getByText("AST-123")).toBeVisible();
+    expect(drawer.getByRole("button", { name: "Copy PR link" })).toBeEnabled();
+    expect(drawer.getByRole("link", { name: "Open on GitHub" })).toHaveAttribute("href", row.pr!.url);
+
+    // Owner thread falls back to human `#42 · Codex` instead of rendering the raw UUID.
+    expect(drawer.getAllByText("#42 · Codex").length).toBeGreaterThan(0);
+    expect(drawer.queryByText(UUID_OWNER)).toBeNull();
+    expect(drawer.queryByText(UUID_REVIEWER)).toBeNull();
+
+    // Only one primary `Open thread` button in the drawer head.
+    const openButtons = drawer.getAllByRole("button", { name: "Open thread" });
+    expect(openButtons).toHaveLength(1);
+    fireEvent.click(openButtons[0]!);
+    expect(openThread).toHaveBeenCalledWith(`pwragent://thread/${UUID_OWNER}?backend=codex`);
+
+    // Metric strip is a named Summary group with 4 cells.
+    const summaryGroup = drawer.getByRole("group", { name: "Summary" });
+    expect(within(summaryGroup).getByText("$1.84")).toBeVisible();
+    expect(within(summaryGroup).getByText("2 of 4 passed")).toBeVisible();
+
+    // WAI-ARIA tabs with roving tabindex + keyboard navigation.
+    const overviewTab = drawer.getByRole("tab", { name: "Overview" });
+    const evidenceTab = drawer.getByRole("tab", { name: /^Evidence & CI/ });
+    const timelineTab = drawer.getByRole("tab", { name: /^Timeline & Threads/ });
+    expect(overviewTab).toHaveAttribute("aria-selected", "true");
+    expect(overviewTab).toHaveAttribute("tabindex", "0");
+    expect(evidenceTab).toHaveAttribute("tabindex", "-1");
+    expect(evidenceTab).toHaveTextContent("2 failing");
+    expect(timelineTab).toHaveTextContent("2 threads");
+
+    // ArrowRight moves to Evidence & CI and reveals failing checks first.
+    overviewTab.focus();
+    fireEvent.keyDown(overviewTab, { key: "ArrowRight" });
+    expect(evidenceTab).toHaveAttribute("aria-selected", "true");
+    expect(evidenceTab).toHaveFocus();
+    expect(drawer.getByText("linux / unit-tests")).toBeVisible();
+
+    // End moves to Timeline & Threads.
+    fireEvent.keyDown(evidenceTab, { key: "End" });
+    expect(timelineTab).toHaveAttribute("aria-selected", "true");
+    expect(timelineTab).toHaveFocus();
+
+    // Owner row says `owner · opened above` (no duplicate Open button); secondary thread gets compact `Open`.
+    expect(drawer.getByText("owner · opened above")).toBeVisible();
+    const secondaryOpen = drawer.getByRole("button", { name: "Open thread: Independent review on backpressure PR" });
+    expect(secondaryOpen).toHaveTextContent("Open");
+    fireEvent.click(secondaryOpen);
+    expect(openThread).toHaveBeenLastCalledWith(`pwragent://thread/${UUID_REVIEWER}?backend=claude&instanceId=peer-linux`);
+
+    // Timeline steps carry host badge + harness attribution and ZERO Open thread buttons.
+    const timelineList = drawer.getByRole("heading", { name: "Run timeline" }).closest("section")!;
+    expect(within(timelineList).queryAllByRole("button", { name: /Open/i })).toHaveLength(0);
+    expect(within(timelineList).getByText("Linux Outpost")).toBeVisible();
+    expect(within(timelineList).getByText("Claude · sonnet-4.6")).toBeVisible();
+
+    // Close icon button triggers onClose.
+    fireEvent.click(drawer.getByRole("button", { name: "Close and return to the board" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps offline owner Open thread button in place, disabled, with peer offline tooltip", () => {
+    const row = makeFixtureRow({ ownerOffline: true });
+    render(
+      <FactoryDecisionDrawer
+        row={row}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={vi.fn(async () => {})}
+      />,
+    );
+    const openBtn = within(screen.getByRole("complementary")).getByRole("button", { name: "Open thread" });
+    expect(openBtn).toBeDisabled();
+    expect(openBtn).toHaveAttribute("title", "Mac Studio is offline");
+    expect(openBtn).toHaveAttribute("data-tooltip", "Mac Studio is offline");
+  });
+
+  it.each([
+    { label: "no run", run: undefined, expectedText: /Autopilot off/, pause: false, resume: false, takeOver: false },
+    { label: "mode off", run: makeRun("off", "active"), expectedText: /Autopilot off/, pause: false, resume: false, takeOver: false },
+    { label: "active semi-auto", run: makeRun("semi_auto", "active"), expectedText: /Semi-auto/, pause: true, resume: false, takeOver: true },
+    { label: "paused semi-auto", run: makeRun("semi_auto", "paused"), expectedText: /paused/, pause: false, resume: true, takeOver: true },
+    { label: "taken over", run: makeRun("semi_auto", "taken_over"), expectedText: /Taken over/, pause: false, resume: false, takeOver: false },
+    { label: "completed", run: makeRun("enforce", "completed"), expectedText: /Completed/, pause: false, resume: false, takeOver: false },
+    { label: "cancelled", run: makeRun("enforce", "cancelled"), expectedText: /Cancelled/, pause: false, resume: false, takeOver: false },
+  ])("renders mode-aware Run bar for $label", ({ run, expectedText, pause, resume, takeOver }) => {
+    render(
+      <FactoryDecisionDrawer
+        row={makeFixtureRow({ run })}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        onPauseRun={vi.fn()}
+        onResumeRun={vi.fn()}
+        onTakeOverRun={vi.fn()}
+        openThread={vi.fn(async () => {})}
+      />,
+    );
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.getByText(expectedText)).toBeVisible();
+    expect(Boolean(drawer.queryByRole("button", { name: "Pause run" }))).toBe(pause);
+    expect(Boolean(drawer.queryByRole("button", { name: "Resume run" }))).toBe(resume);
+    expect(Boolean(drawer.queryByRole("button", { name: "Take over" }))).toBe(takeOver);
+  });
+});

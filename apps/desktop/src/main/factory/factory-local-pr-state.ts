@@ -10,9 +10,11 @@ import {
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
-import type {
-  FactoryLinkedThreadSummary,
-  FactoryLocalPullRequestState,
+import {
+  formatFactoryHarnessLabel,
+  isRawFactoryIdentifier,
+  type FactoryLinkedThreadSummary,
+  type FactoryLocalPullRequestState,
 } from "@pwragent/shared/factory-projection";
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
 
@@ -30,11 +32,16 @@ export interface FactoryLiveReviewRef {
 export interface FactoryLocalPrStatePorts {
   /** Thread identity keys (`backend:threadId`) attached to this canonical PR key. */
   linkedThreadKeys: (prKey: string) => ReadonlySet<string> | undefined;
-  /** Batch-read overlay state (snoozedUntil, settledAt) per backend. */
+  /** Batch-read overlay state (snoozedUntil, settledAt, title, model) per backend. */
   readOverlays: (
     backend: AppServerBackendKind,
     threadIds: string[],
-  ) => Promise<Record<string, Pick<ThreadOverlayState, "snoozedUntil" | "settledAt"> | undefined>>;
+  ) => Promise<Record<string, Pick<ThreadOverlayState, "snoozedUntil" | "settledAt" | "title" | "titleSource" | "model"> | undefined>>;
+  /** Optional in-memory cached navigation metadata (title, model) with zero extra RPCs or SQLite reads. */
+  cachedThreadMeta?: (identity: { backend: AppServerBackendKind; threadId: string }) => {
+    title?: string;
+    model?: string;
+  } | undefined;
   /** True when the thread is archived and should be omitted from active Factory links. */
   isArchived: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
   /** True when the thread currently has an active turn running. */
@@ -109,6 +116,17 @@ export function projectPersistedRemotePinForFactory(params: {
   };
 }
 
+function cleanCachedThreadTitle(
+  title: string | undefined,
+  titleSource: NavigationThreadSummary["titleSource"] | undefined,
+  threadId: string,
+): string | undefined {
+  if (titleSource === "fallback") return undefined;
+  const trimmed = title?.trim();
+  if (!trimmed || trimmed === threadId || isRawFactoryIdentifier(trimmed)) return undefined;
+  return trimmed.slice(0, 120);
+}
+
 function summarizeFederatedPrThread(
   thread: NavigationThreadSummary,
   now: number,
@@ -131,7 +149,8 @@ function summarizeFederatedPrThread(
     && snoozedUntil !== undefined
     && Number.isFinite(snoozedUntil)
     && now < snoozedUntil;
-  const title = thread.title?.trim();
+  const title = cleanCachedThreadTitle(thread.title, thread.titleSource, thread.id);
+  const harnessLabel = formatFactoryHarnessLabel(thread.source, thread.model);
   return {
     threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, instanceId }),
     running,
@@ -141,7 +160,8 @@ function summarizeFederatedPrThread(
     instanceId,
     instanceLabel,
     peerStatus,
-    ...(title ? { title: title.slice(0, 120) } : {}),
+    ...(title ? { title } : {}),
+    ...(harnessLabel ? { harnessLabel } : {}),
   };
 }
 
@@ -294,7 +314,10 @@ export async function collectFactoryLocalPrStates(
   }
 
   // One batched SQLite overlay read per backend across the entire page.
-  const overlaysByKey = new Map<string, Pick<ThreadOverlayState, "snoozedUntil" | "settledAt"> | undefined>();
+  const overlaysByKey = new Map<
+    string,
+    Pick<ThreadOverlayState, "snoozedUntil" | "settledAt" | "title" | "titleSource" | "model"> | undefined
+  >();
   await Promise.all([...idsByBackend.entries()].map(async ([backend, threadIdSet]) => {
     const overlays = await ports.readOverlays(backend, [...threadIdSet]);
     for (const [threadId, overlay] of Object.entries(overlays)) {
@@ -371,12 +394,19 @@ export async function collectFactoryLocalPrStates(
         && snoozedUntil !== undefined
         && Number.isFinite(snoozedUntil)
         && now < snoozedUntil;
+      const meta = ports.cachedThreadMeta?.(identity);
+      const title = cleanCachedThreadTitle(meta?.title, undefined, identity.threadId)
+        ?? cleanCachedThreadTitle(overlay?.title, overlay?.titleSource, identity.threadId);
+      const model = meta?.model?.trim() || overlay?.model?.trim();
+      const harnessLabel = model || meta ? formatFactoryHarnessLabel(identity.backend, model) : undefined;
       const summary: FactoryLinkedThreadSummary = {
         threadRef: buildThreadUrl({ backend: identity.backend, threadId: identity.threadId }),
         running: identity.running,
         snoozed,
         ...(snoozed ? { snoozedUntil } : {}),
         settled,
+        ...(title ? { title } : {}),
+        ...(harnessLabel ? { harnessLabel } : {}),
       };
       return { identity, summary };
     });
