@@ -705,6 +705,40 @@ export function partitionKanbanRows(rows: readonly FactoryRow[]): Record<Factory
   return columns;
 }
 
+/**
+ * The columns an open detail drawer's rail can show, in switcher order:
+ * the primary columns, then Snoozed / Intake while it holds rows.
+ */
+export function factoryKanbanRailColumns(
+  columns: Readonly<Record<FactoryKanbanColumn, readonly FactoryRow[]>>,
+): FactoryKanbanColumn[] {
+  return columns["Snoozed / Intake"].length
+    ? [...FACTORY_KANBAN_COLUMNS]
+    : [...FACTORY_PRIMARY_KANBAN_COLUMNS];
+}
+
+/**
+ * The one column the board shows beside an open detail drawer.
+ *
+ * - An operator's explicit choice holds only for the selection it was made on.
+ * - Otherwise the rail is the selected row's own column, so the selected card
+ *   and its column header stay beside the drawer.
+ * - A selection outside every column falls back to the first column with rows.
+ */
+export function factoryKanbanRailColumn(
+  columns: Readonly<Record<FactoryKanbanColumn, readonly FactoryRow[]>>,
+  selectedKey: string | undefined,
+  choice?: { selectedKey: string | undefined; column: FactoryKanbanColumn },
+): FactoryKanbanColumn {
+  if (choice && choice.selectedKey === selectedKey) return choice.column;
+  const owner = selectedKey === undefined
+    ? undefined
+    : FACTORY_KANBAN_COLUMNS.find((column) => columns[column].some((row) => row.key === selectedKey));
+  return owner
+    ?? FACTORY_PRIMARY_KANBAN_COLUMNS.find((column) => columns[column].length > 0)
+    ?? FACTORY_PRIMARY_KANBAN_COLUMNS[0];
+}
+
 /** Compact live status pill for Kanban cards. */
 export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
   const { pr, evidence, run, branch } = row;

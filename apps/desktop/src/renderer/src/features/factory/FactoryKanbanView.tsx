@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { SignalCount } from "../../components/SignalCount";
 import { ChevronDownIcon } from "../../icons/ChevronDownIcon";
@@ -10,6 +10,8 @@ import { FactoryTrackView } from "./FactoryTrackView";
 import {
   FACTORY_PRIMARY_KANBAN_COLUMNS,
   factoryCardStatus,
+  factoryKanbanRailColumn,
+  factoryKanbanRailColumns,
   factoryTrack,
   partitionKanbanRows,
   type FactoryKanbanColumn,
@@ -20,9 +22,23 @@ export function FactoryKanbanView(props: {
   rows: readonly FactoryRow[];
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
+  /**
+   * The detail drawer is open beside the board. The four columns would wrap
+   * out of sight in the narrowed pane, so the board becomes a rail showing
+   * the selected card's own column.
+   */
+  drawerOpen?: boolean;
   onSelect: (row: FactoryRow) => void;
 }) {
   const columns = partitionKanbanRows(props.rows);
+  const { drawerOpen, selectedKey } = props;
+  const [railChoice, setRailChoice] = useState<{ selectedKey: string | undefined; column: FactoryKanbanColumn }>();
+  // A column picked from the switcher lasts only while the drawer stays open.
+  if (!drawerOpen && railChoice) setRailChoice(undefined);
+  const railColumn = drawerOpen ? factoryKanbanRailColumn(columns, selectedKey, railChoice) : undefined;
+  const railColumns = factoryKanbanRailColumns(columns);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const pendingRailFocus = useRef<number | undefined>(undefined);
   const primaryCount = FACTORY_PRIMARY_KANBAN_COLUMNS.reduce((sum, column) => sum + columns[column].length, 0);
   const snoozedRows = columns["Snoozed / Intake"];
   const [snoozedOverride, setSnoozedOverride] = useState<boolean | null>(null);
@@ -39,71 +55,160 @@ export function FactoryKanbanView(props: {
     otherCount > 0 ? `${otherCount} other` : "",
   ].filter(Boolean).join(" · ");
 
+  // Selecting a shelf card keeps the shelf open, so closing the drawer can
+  // return focus to that card on the restored board.
+  const select = (row: FactoryRow) => {
+    if (snoozedRows.includes(row)) setSnoozedOverride(true);
+    props.onSelect(row);
+  };
+
+  // The switcher and column header stick to the top of the pane; the header
+  // sits below the switcher, which wraps to more lines in a narrow rail.
+  const railActive = Boolean(railColumn);
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    const switcher = grid?.querySelector<HTMLElement>(".factory-kanban-rail__switcher");
+    if (!grid || !switcher) return;
+    const measure = () => grid.style.setProperty("--factory-rail-switcher", `${switcher.offsetHeight}px`);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(switcher);
+    return () => observer.disconnect();
+  }, [railActive]);
+
+  // Keep the selected card in view below the sticky switcher and column header.
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    if (!grid || !railColumn) return;
+    const header = grid.querySelector<HTMLElement>(".factory-kanban-column__header");
+    grid.style.setProperty("--factory-rail-header", `${header?.offsetHeight ?? 0}px`);
+    const cards = Array.from(grid.querySelectorAll<HTMLElement>("[data-row-key]"));
+    const pending = pendingRailFocus.current;
+    pendingRailFocus.current = undefined;
+    const focusTarget = pending === undefined ? undefined : cards[Math.min(pending, cards.length - 1)];
+    focusTarget?.focus({ preventScroll: true });
+    const card = focusTarget ?? cards.find((candidate) => candidate.dataset.rowKey === selectedKey) ?? cards[0];
+    card?.scrollIntoView?.({ block: "nearest" });
+  }, [railColumn, selectedKey]);
+
+  // ArrowLeft / ArrowRight move the rail to the neighbouring column that has
+  // cards, keeping the row position, as they move across the full board.
+  function moveRail(event: KeyboardEvent<HTMLDivElement>) {
+    if (!railColumn || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+    const card = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-row-key]") : null;
+    if (!card) return;
+    event.stopPropagation();
+    const order = railColumns.filter((column) => column === railColumn || columns[column].length > 0);
+    const next = order[order.indexOf(railColumn) + (event.key === "ArrowLeft" ? -1 : 1)];
+    if (!next) return;
+    event.preventDefault();
+    pendingRailFocus.current = Math.max(0, columns[railColumn].findIndex((row) => row.key === card.dataset.rowKey));
+    setRailChoice({ selectedKey, column: next });
+  }
+
   return (
     <div className="factory-kanban-shell">
-      <div className="factory-kanban-grid">
-        {FACTORY_PRIMARY_KANBAN_COLUMNS.map((column) => (
+      {/* One keyed list in both layouts, so the selected column and card keep
+          their elements when the drawer opens. */}
+      <div
+        className="factory-kanban-grid"
+        data-layout={railColumn ? "rail" : "board"}
+        ref={gridRef}
+        onKeyDown={railColumn ? moveRail : undefined}
+      >
+        {railColumn ? (
+          <div key="switcher" className="factory-kanban-rail__switcher" role="group" aria-label="Board columns">
+            {railColumns.map((column) => (
+              <button
+                key={column}
+                type="button"
+                className="factory-filter"
+                aria-pressed={column === railColumn}
+                aria-controls="factory-kanban-rail-column"
+                data-hot={column === "Needs you" && columns[column].length > 0}
+                onClick={() => setRailChoice({ selectedKey, column })}
+              >
+                <span className="factory-column-mark" data-column={column} aria-hidden="true" />
+                {RAIL_LABEL[column]}{" "}
+                <span className="factory-filter-count">{columns[column].length}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {(railColumn ? [railColumn] : FACTORY_PRIMARY_KANBAN_COLUMNS).map((column) => (
           <FactoryKanbanColumnView
             key={column}
             column={column}
             rows={columns[column]}
-            selectedKey={props.selectedKey}
+            selectedKey={selectedKey}
             preparedPrUrls={props.preparedPrUrls}
-            onSelect={props.onSelect}
+            onSelect={select}
+            id={railColumn ? "factory-kanban-rail-column" : undefined}
           />
         ))}
       </div>
 
-      <div className="factory-snoozed-shelf" data-empty={snoozedRows.length === 0}>
-        <button
-          type="button"
-          className="factory-snoozed-toggle"
-          aria-expanded={snoozedExpanded}
-          aria-controls="factory-snoozed-tray"
-          onClick={() => setSnoozedOverride(!snoozedExpanded)}
-        >
-          <span className="factory-snoozed-toggle__left">
-            {snoozedExpanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
-            <span className="factory-snoozed-toggle__title">Snoozed / Intake</span>
-            <SignalCount
-              count={snoozedRows.length}
-              tone="idle"
-              indicator={<span className="factory-column-mark" data-column="Snoozed / Intake" />}
-            />
-          </span>
-          {snoozedHint ? <span className="factory-snoozed-toggle__hint">{snoozedHint}</span> : null}
-        </button>
-
-        {snoozedExpanded ? (
-          <section
-            id="factory-snoozed-tray"
-            className="factory-snoozed-tray"
-            aria-label="Snoozed / Intake"
-            data-kanban-column="Snoozed / Intake"
+      {railColumn === "Snoozed / Intake" ? null : (
+        <div className="factory-snoozed-shelf" data-empty={snoozedRows.length === 0}>
+          <button
+            type="button"
+            className="factory-snoozed-toggle"
+            aria-expanded={snoozedExpanded}
+            aria-controls="factory-snoozed-tray"
+            onClick={() => setSnoozedOverride(!snoozedExpanded)}
           >
-            {snoozedRows.length ? (
-              <ul className="factory-snoozed-list">
-                {snoozedRows.map((row) => (
-                  <li key={row.key}>
-                    <FactoryKanbanCard
-                      row={row}
-                      column="Snoozed / Intake"
-                      selected={props.selectedKey === row.key}
-                      prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
-                      onSelect={props.onSelect}
-                    />
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="factory-column-empty">No snoozed pull requests or untriaged intake items.</p>
-            )}
-          </section>
-        ) : null}
-      </div>
+            <span className="factory-snoozed-toggle__left">
+              {snoozedExpanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+              <span className="factory-snoozed-toggle__title">Snoozed / Intake</span>
+              <SignalCount
+                count={snoozedRows.length}
+                tone="idle"
+                indicator={<span className="factory-column-mark" data-column="Snoozed / Intake" />}
+              />
+            </span>
+            {snoozedHint ? <span className="factory-snoozed-toggle__hint">{snoozedHint}</span> : null}
+          </button>
+
+          {snoozedExpanded ? (
+            <section
+              id="factory-snoozed-tray"
+              className="factory-snoozed-tray"
+              aria-label="Snoozed / Intake"
+              data-kanban-column="Snoozed / Intake"
+            >
+              {snoozedRows.length ? (
+                <ul className="factory-snoozed-list">
+                  {snoozedRows.map((row) => (
+                    <li key={row.key}>
+                      <FactoryKanbanCard
+                        row={row}
+                        column="Snoozed / Intake"
+                        selected={selectedKey === row.key}
+                        prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
+                        onSelect={select}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="factory-column-empty">No snoozed pull requests or untriaged intake items.</p>
+              )}
+            </section>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }
+
+const RAIL_LABEL: Record<FactoryKanbanColumn, string> = {
+  "Needs you": "Needs you",
+  "Draft / Building": "Draft",
+  "Checks & Review": "Checks & Review",
+  "Ready to land": "Ready to land",
+  "Snoozed / Intake": "Snoozed",
+};
 
 function FactoryKanbanColumnView(props: {
   column: FactoryKanbanColumn;
@@ -111,11 +216,12 @@ function FactoryKanbanColumnView(props: {
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
   onSelect: (row: FactoryRow) => void;
+  id?: string;
 }) {
   const { column, rows } = props;
   const tone = rows.length > 0 && column === "Needs you" ? "active" : "idle";
   return (
-    <section className="factory-kanban-column" aria-label={column} data-kanban-column={column}>
+    <section id={props.id} className="factory-kanban-column" aria-label={column} data-kanban-column={column}>
       <header className="factory-kanban-column__header">
         <h2>
           <span>{column}</span>

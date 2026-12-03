@@ -202,7 +202,17 @@ it.each<[string, FactoryWorkItem, string]>([
 });
 
 function prRow(number: number) {
-  return screen.getByRole("button", { name: new RegExp(`^Improve cache ${number}\\s+#${number}\\b`) });
+  return boardCard(new RegExp(`^Improve cache ${number}\\s+#${number}\\b`));
+}
+
+/** A board card. With the drawer open, the board shows one column, so this switches it as an operator would. */
+function boardCard(name: RegExp) {
+  const switcher = screen.queryByRole("group", { name: "Board columns" });
+  for (const column of switcher ? within(switcher).getAllByRole("button") : []) {
+    if (screen.queryByRole("button", { name })) break;
+    fireEvent.click(column);
+  }
+  return screen.getByRole("button", { name });
 }
 
 async function confirmPublication(read: ReturnType<typeof depot>["read"]) {
@@ -295,7 +305,7 @@ it("distinguishes a mismatched candidate from an absent PR and clears the old co
   await confirmPublication(read);
   read.mockResolvedValueOnce({ ...list(2), candidate: { ...branch, publication: "mismatch" } });
   await click(screen.getByRole("button", { name: "Refresh evidence" }));
-  expect(screen.getByRole("button", { name: /does not match the local branch and target/i })).toBeVisible();
+  expect(boardCard(/does not match the local branch and target/i)).toBeVisible();
   await click(prRow(1));
   const drawer = within(screen.getByRole("complementary"));
   expect(drawer.getByText("The selected PR does not match the local branch and target.")).toBeVisible();
@@ -363,7 +373,7 @@ it("shows local head divergence even if the published head and target have not m
   read.mockResolvedValueOnce(result);
   await click(screen.getByRole("button", { name: "Refresh evidence" }));
 
-  expect(screen.getByRole("button", { name: /local and published heads differ/i })).toHaveAttribute("data-row-key", branch.outcomeId);
+  expect(boardCard(/local and published heads differ/i)).toHaveAttribute("data-row-key", branch.outcomeId);
   expect(prRow(1)).toHaveTextContent("Checks in progress");
 });
 
@@ -432,8 +442,11 @@ it.each([false, true])("reconciles linked A when reading B from a page with trun
     expect(prRow(1)).toHaveAttribute("data-row-key", branch.outcomeId);
     expect(prRow(1)).not.toHaveTextContent(/merged|closed/i);
   } else {
-    expect(screen.queryByRole("button", { name: /^Improve cache 1/ })).toBeNull();
-    expect(screen.getByRole("button", { name: /^fix\/focus/ })).toHaveAttribute("data-row-key", branch.outcomeId);
+    for (const column of within(screen.getByRole("group", { name: "Board columns" })).getAllByRole("button")) {
+      fireEvent.click(column);
+      expect(screen.queryByRole("button", { name: /^Improve cache 1/ })).toBeNull();
+    }
+    expect(boardCard(/^fix\/focus/)).toHaveAttribute("data-row-key", branch.outcomeId);
   }
   expect(read.mock.calls.map(([args]) => args.selection?.number)).toEqual([undefined, undefined, 1, 1, 2]);
 });
@@ -460,7 +473,7 @@ it.each([
 
   expect(prRow(1)).not.toHaveTextContent(oldStatus);
   if (linked) {
-    expect(screen.getByRole("button", { name: /^fix\/focus/ })).toHaveTextContent(notice!);
+    expect(boardCard(/^fix\/focus/)).toHaveTextContent(notice!);
   }
   await click(prRow(1));
   expect(read.mock.lastCall?.[0].selection).toMatchObject({ number: 1, expected: { headOid, baseOid } });
@@ -1173,6 +1186,91 @@ it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByRole("complementary")).toBeNull();
   expect(document.activeElement).toBe(prRow(4));
+});
+
+it("anchors the selected card's own Kanban column beside the open drawer in every column instead of the wrapped board", async () => {
+  const model = list(6);
+  model.pullRequests[0]!.activity = { checks: "passed" };
+  model.pullRequests[0]!.localState = { threads: [], agentRunning: false, snoozed: false, settled: false, mergeable: "conflicting" };
+  model.pullRequests[1]!.draft = true;
+  model.pullRequests[2]!.activity = { checks: "pending" };
+  model.pullRequests[3]!.activity = { checks: "passed" };
+  model.pullRequests[3]!.localState = {
+    threads: [], agentRunning: false, snoozed: false, settled: false, managedReview: "settled", mergeable: "mergeable",
+  };
+  model.pullRequests[4]!.activity = { checks: "pending" };
+  model.pullRequests[5]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false }],
+    agentRunning: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false,
+  };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    openFactoryThread: vi.fn(async () => {}),
+  });
+  const scrolled: Element[] = [];
+  const scrollIntoView = vi.fn(function scrollIntoView(this: Element, options?: ScrollIntoViewOptions | boolean) {
+    expect(options).toEqual({ block: "nearest" });
+    scrolled.push(this);
+  });
+  Object.defineProperty(Element.prototype, "scrollIntoView", { value: scrollIntoView, configurable: true, writable: true });
+
+  try {
+    render(<FactoryWindow />);
+    await load();
+    const queue = screen.getByRole("region", { name: "Outcomes" });
+    const primary = ["Needs you", "Draft / Building", "Checks & Review", "Ready to land"] as const;
+    const placements: [number, (typeof primary)[number]][] = [[1, "Needs you"], [2, "Draft / Building"], [3, "Checks & Review"], [4, "Ready to land"]];
+
+    for (const [number, column] of placements) {
+      await click(prRow(number));
+      expect(screen.getByRole("complementary")).toBeVisible();
+      // The open drawer never leaves the four columns to wrap: only the selected card's column is the board.
+      for (const other of primary) {
+        if (other === column) expect(within(queue).getByRole("region", { name: other })).toBeVisible();
+        else expect(within(queue).queryByRole("region", { name: other })).toBeNull();
+      }
+      const card = within(within(queue).getByRole("region", { name: column })).getByRole("button", { name: new RegExp(`^Improve cache ${number}\\b`) });
+      expect(card).toHaveAttribute("aria-expanded", "true");
+      expect(scrolled.at(-1)).toBe(card);
+      const switcher = within(queue).getByRole("group", { name: "Board columns" });
+      expect(within(switcher).getByRole("button", { pressed: true })).toHaveAccessibleName(new RegExp(`^${column.replace(" / Building", "")}\\b`));
+
+      // Escape restores the four-column board and focuses the selected card on it.
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("complementary")).toBeNull();
+      for (const other of primary) expect(within(queue).getByRole("region", { name: other })).toBeVisible();
+      expect(document.activeElement).toBe(prRow(number));
+    }
+
+    // ArrowUp/ArrowDown stay in the active column; ArrowLeft/ArrowRight move the rail to a neighbouring column.
+    await click(prRow(3));
+    prRow(3).focus();
+    fireEvent.keyDown(prRow(3), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(prRow(5));
+    fireEvent.keyDown(prRow(5), { key: "ArrowUp" });
+    expect(document.activeElement).toBe(prRow(3));
+    await act(async () => { fireEvent.keyDown(prRow(3), { key: "ArrowRight" }); });
+    expect(within(queue).getByRole("region", { name: "Ready to land" })).toBeVisible();
+    expect(document.activeElement).toBe(prRow(4));
+    await act(async () => { fireEvent.keyDown(prRow(4), { key: "ArrowLeft" }); });
+    expect(document.activeElement).toBe(prRow(3));
+
+    // The switcher shows another column without changing the selection, and a new selection re-anchors the rail.
+    const switcher = within(queue).getByRole("group", { name: "Board columns" });
+    await click(within(switcher).getByRole("button", { name: /^Needs you\b/ }));
+    expect(within(queue).getByRole("region", { name: "Needs you" })).toBeVisible();
+    expect(within(screen.getByRole("complementary")).getByRole("heading", { name: "Improve cache 3" })).toBeVisible();
+    await click(prRow(1));
+    await click(within(switcher).getByRole("button", { name: /^Snoozed\b/ }));
+    await click(within(within(queue).getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 6\b/ }));
+    expect(within(queue).getByRole("region", { name: "Snoozed / Intake" })).toBeVisible();
+    expect(within(switcher).getByRole("button", { pressed: true })).toHaveAccessibleName(/^Snoozed\b/);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Improve cache 6\b/ }));
+  } finally {
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  }
 });
 
 it("persists Kanban / List view selection across remounts", async () => {

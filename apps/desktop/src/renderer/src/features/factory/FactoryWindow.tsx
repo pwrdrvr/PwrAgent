@@ -788,7 +788,11 @@ function FactoryBoard(props: {
   }, [autopilot, projectKey, projectOriginRepo]);
 
   return (
-    <div className="factory-screen" data-drawer={open}>
+    <div
+      className="factory-screen"
+      data-drawer={open}
+      data-board-layout={open && currentMode === "board" && viewMode === "kanban" ? "rail" : undefined}
+    >
       {/* One toolbar row: the titlebar already names Factory, so the page
           title is for assistive technology only. */}
       <header className="factory-heading">
@@ -1167,6 +1171,7 @@ function FactoryBoard(props: {
                     rows={rows}
                     selectedKey={selected?.key}
                     preparedPrUrls={preparedPrUrls}
+                    drawerOpen={open}
                     onSelect={select}
                   />
                 ) : (
