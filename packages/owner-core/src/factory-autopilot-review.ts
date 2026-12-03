@@ -1,4 +1,5 @@
 import type { FactoryReviewComment, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { resolveReviewDiffScope } from "./factory-review-triage";
 
 export interface FactoryReviewFindingInput {
   key?: string;
@@ -75,6 +76,7 @@ export interface ManagedReviewRoundScope {
   round: number;
   maxRounds: number;
   diffScope: "full_diff" | "new_diff";
+  triageScope: "first_review" | "delta" | "full_fallback";
   baseCommitOid?: string;
   headCommitOid: string;
   skipFindingKeys: string[];
@@ -84,27 +86,47 @@ export interface ManagedReviewRoundScope {
 /**
  * Computes the diff range and instructions for a pinned managed review round.
  * Round 1 reviews the full PR diff; later rounds inspect only the new diff
- * since the previous reviewed head (when configured) and skip posted findings.
+ * since the previous reviewed head (when configured AND proven to be a true Git
+ * ancestor of `headCommitOid`) and skip posted findings. A rebase or force-push
+ * where `lastReviewedHeadOid` is not an ancestor ALWAYS falls back to `full_diff`.
  */
 export function buildManagedReviewScope(
   run: Pick<FactoryRun, "baseOid" | "policy" | "review" | "prNumber">,
   headCommitOid: string,
   round: number,
+  options?: { lastReviewedIsAncestor?: boolean; commitsSinceLastReview?: number },
 ): ManagedReviewRoundScope {
   const previousHead = run.review.lastReviewedHeadOid;
-  const useNewDiff = round > 1
-    && run.policy.review.laterRounds === "new_diff"
-    && Boolean(previousHead)
-    && previousHead !== headCommitOid;
-  const diffScope: "full_diff" | "new_diff" = useNewDiff ? "new_diff" : "full_diff";
-  const baseCommitOid = useNewDiff ? previousHead : run.baseOid;
+  const resolved = round > 1
+    ? resolveReviewDiffScope({
+      headOid: headCommitOid,
+      baseOid: run.baseOid,
+      lastReviewedHeadOid: previousHead,
+      // When callers do not pass an ancestry check, preserve legacy round>1 behavior
+      // only if `options` is omitted; explicit `false` or `undefined` inside `options`
+      // always falls back to full diff.
+      lastReviewedIsAncestor: options ? options.lastReviewedIsAncestor : true,
+      laterRounds: run.policy.review.laterRounds,
+      commitsSinceLastReview: options?.commitsSinceLastReview,
+    })
+    : resolveReviewDiffScope({
+      headOid: headCommitOid,
+      baseOid: run.baseOid,
+      laterRounds: "full_diff",
+    });
+
+  const useNewDiff = resolved.diffScope === "new_diff";
+  const diffScope = resolved.diffScope;
+  const baseCommitOid = resolved.rangeFrom;
   const skipFindingKeys = [...run.review.postedFindingKeys];
 
   const lines: string[] = [
     `Factory Autopilot pinned managed review — round ${round} of ${run.review.maxRounds}.`,
     useNewDiff && baseCommitOid
       ? `Inspect ONLY the new diff (${baseCommitOid.slice(0, 7)}..${headCommitOid.slice(0, 7)}) since the last reviewed commit.`
-      : `Inspect the full PR diff at head ${headCommitOid.slice(0, 7)}.`,
+      : resolved.scope === "full_fallback" && previousHead
+        ? `Previous reviewed head ${previousHead.slice(0, 7)} is no longer an ancestor of ${headCommitOid.slice(0, 7)}; inspect the FULL PR diff at head ${headCommitOid.slice(0, 7)}.`
+        : `Inspect the full PR diff at head ${headCommitOid.slice(0, 7)}.`,
   ];
   if (skipFindingKeys.length > 0) {
     lines.push(
@@ -117,6 +139,7 @@ export function buildManagedReviewScope(
     round,
     maxRounds: run.review.maxRounds,
     diffScope,
+    triageScope: resolved.scope,
     baseCommitOid,
     headCommitOid,
     skipFindingKeys,

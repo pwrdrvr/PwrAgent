@@ -1,4 +1,5 @@
 {
+  "factory-autopilot-review-triage": {"commits": 3, "note": "One commit per head triage snapshot and one commit on head advance supersession; zero commits on duplicate or stale-head triage.", "observedWalBytes": 49440, "rowsChanged": 3, "statements": 3},
   "host-streaming-delta-burst": {"commits": 0, "note": "1024 command chunks and completion across IPC and Federation", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-delivery-loop-lifecycle": {"commits": 4, "note": "One commit each for enroll, switch to live, cap update, and batched 3-issue live tick; zero commits for duplicate config updates and idle live ticks.", "observedWalBytes": 24720, "rowsChanged": 6, "statements": 6},
   "factory-delivery-loop-dry-run-idle": {"commits": 0, "note": "Zero SQLite commits across 10 dry-run ticks and snapshot reads on enrolled issues.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

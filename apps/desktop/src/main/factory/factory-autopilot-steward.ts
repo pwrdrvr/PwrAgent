@@ -12,9 +12,31 @@ import {
 } from "@pwragent/owner-core/factory-autopilot-review";
 import type { AppServerReviewFinding } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
-import type { FactoryReviewComment, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import type {
+  FactoryReviewComment,
+  FactoryRun,
+} from "@pwragent/shared/factory-autopilot";
+import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
 
 export interface FactoryAutopilotStewardPorts {
+  /** Checks whether `ancestorOid` is a true Git ancestor of `descendantOid` (false on rebase/force-push). */
+  checkCommitAncestor?(input: {
+    run: FactoryRun;
+    ancestorOid: string;
+    descendantOid: string;
+  }): Promise<boolean>;
+
+  /** Optional Tier-1 fast triage gate run before dispatching a full coding-agent review. */
+  runReviewTriage?(input: {
+    run: FactoryRun;
+    headOid: string;
+    round: number;
+  }): Promise<
+    | FactoryReviewTriageSnapshot
+    | { snapshot: FactoryReviewTriageSnapshot; transition?: FactoryAutopilotTransitionResult }
+    | undefined
+  >;
+
   /** Starts a pinned managed review for the run's current head commit. */
   startPinnedReview(input: {
     run: FactoryRun;
@@ -115,7 +137,81 @@ export function createFactoryAutopilotSteward(
       const dedupKey = `${run.id}:${effect.headOid}:r${effect.round}`;
       if (startedReviews.has(dedupKey)) return;
       startedReviews.add(dedupKey);
-      const scope = buildManagedReviewScope(run, effect.headOid, effect.round);
+
+      let triageAncestry: boolean | undefined;
+      if (ports.runReviewTriage && run.policy.review.twoTierEnabled !== false) {
+        try {
+          const triageResult = await ports.runReviewTriage({
+            run,
+            headOid: effect.headOid,
+            round: effect.round,
+          });
+          if (triageResult) {
+            const snapshot = "snapshot" in triageResult ? triageResult.snapshot : triageResult;
+            const transition = "snapshot" in triageResult && triageResult.transition
+              ? triageResult.transition
+              : engine.applyEvent(run.projectKey, run.id, {
+                kind: "review_triage_completed",
+                headOid: effect.headOid,
+                triage: snapshot,
+                at: now(),
+              });
+            if (transition.changed) {
+              await handleTransition(transition);
+              await ports.onTransition?.(transition);
+            }
+            const persistedTriage = transition.run.review.triage ?? snapshot;
+            if (
+              run.review.lastReviewedHeadOid
+              && persistedTriage.headOid.toLowerCase() === effect.headOid.toLowerCase()
+              && persistedTriage.lastReviewedHeadOid?.toLowerCase() === run.review.lastReviewedHeadOid.toLowerCase()
+            ) {
+              if (persistedTriage.scope === "delta") {
+                triageAncestry = true;
+              } else if (persistedTriage.scope === "full_fallback") {
+                triageAncestry = false;
+              }
+            }
+            const hasProtected =
+              persistedTriage.protectedPaths.length > 0
+              || persistedTriage.batches.some((batch) => batch.route === "human" || batch.alwaysHumanMatches.length > 0);
+            const tier2AlreadySettled =
+              !hasProtected
+              && (persistedTriage.tier2SkippedClean
+                || persistedTriage.verdict === "flags_cleared_by_agent"
+                || persistedTriage.verdict === "comment"
+                || persistedTriage.verdict === "request_changes");
+            if (tier2AlreadySettled) {
+              return;
+            }
+          }
+        } catch (error) {
+          ports.onError?.("Factory Autopilot Tier-1 review triage failed; falling back to pinned review", {
+            runId: run.id,
+            headOid: effect.headOid,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      let scopeOptions: { lastReviewedIsAncestor?: boolean } | undefined;
+      if (triageAncestry !== undefined) {
+        scopeOptions = { lastReviewedIsAncestor: triageAncestry };
+      } else if (
+        effect.round > 1
+        && run.review.lastReviewedHeadOid
+        && run.review.lastReviewedHeadOid !== effect.headOid
+        && ports.checkCommitAncestor
+      ) {
+        const isAncestor = await ports.checkCommitAncestor({
+          run,
+          ancestorOid: run.review.lastReviewedHeadOid,
+          descendantOid: effect.headOid,
+        }).catch(() => false);
+        scopeOptions = { lastReviewedIsAncestor: isAncestor };
+      }
+
+      const scope = buildManagedReviewScope(run, effect.headOid, effect.round, scopeOptions);
       try {
         const started = await ports.startPinnedReview({ run, scope });
         if (!started) {
