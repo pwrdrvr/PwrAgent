@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.0 - 2026-12-02
+
+- Factory - Prepare your morning pull request queue across Federation, track work in Kanban or List view, and walk through queued PR decisions and project to-dos. Open repository policy changes as PRs from Factory. Autopilot defaults to Observe. Live actions follow repository policy and approval gates.
+- Turn Recovery - Retry transient errors automatically, or opt in to resume turns after a provider rate limit clears. Set provider concurrency and automation limits, and review or cancel pending retries in the thread.
+- Agent Setup and Models - Install or update Codex from Get Started or Settings, including the OpenAI build. Follow guided sign-in for supported ACP providers, discover available Claude gateway models, switch supported Claude models between 200k and 1M context, and use the official Grok Build ACP runtime.
+- API Keys and MCP - Save named keys by provider and choose them in Decisions, Research, and other feature settings. Paste an MCP server configuration or import it from a supported agent CLI without changing its configuration. Complete OAuth sign-in during a turn and resume the waiting tool call.
+- Terminals, Git, and Forge - Run commands in the integrated terminal and see ACP terminal output inline. Switch branches or commit and push from Folders & Git, including on Federation peers. Discover additional authenticated GitHub and GitLab hosts and keep rate limits separate by host.
+- Threads and Reviews - Settle or snooze threads into folded sections, archive settled threads in bulk, and undo navigation actions. Resume a supervising parent when a child reports back or its PR reaches a final outcome. Recover valid findings from malformed reviews in Desktop and Outpost. Show managed reviews that could not run as incomplete.
+- Composer and Transcript - Keep workspace and access controls separate, see setup steps as threads start, and choose whether numeric references prioritize threads or PRs. Read compact approval cards, streaming Markdown thoughts, clearer code and diffs, stable image layouts, and right-to-left prose. Copy tables as Markdown or styled HTML.
+- Usage and Performance - Capture noisy command output with Token Miser while keeping the exit status and exact output retrievable. See provider-cap reporting, reduce redundant sidebar and workspace lookups, and cut unnecessary SQLite writes.
+- macOS Downloads - Use separate native Intel and Apple Silicon builds. The updater selects the matching build. The legacy PwrAgent.dmg link serves Intel, and the Apple Silicon download keeps its existing link.
+
 ## v1.6.0-prerelease.6 - 2026-12-01
 
 - Factory - Prepare the morning pull request queue, walk through project to-dos, and make decisions from one workflow.

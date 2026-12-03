@@ -130,13 +130,13 @@ function DeletePresetDialog(props: { preset: AgentPreset; busy: boolean; error?:
   const ref = useModalDialog({ onClose: () => { if (!props.busy) props.onCancel(); } });
   return (
     <div className="settings-confirm-modal" role="presentation">
-      <div className="settings-confirm-dialog settings-confirm-dialog--danger" role="dialog" aria-modal="true" aria-labelledby={headingId} ref={ref} tabIndex={-1}>
+      <div className="settings-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby={headingId} ref={ref} tabIndex={-1}>
         <h2 id={headingId}>Delete Agent preset?</h2>
         <p>Remove <strong>{props.preset.name}</strong> from the preset picker.</p>
         {props.error ? <p className="settings-row__error" role="alert">{props.error}</p> : null}
         <div className="settings-confirm-dialog__actions">
           <button className="button button--secondary" disabled={props.busy} type="button" onClick={props.onCancel}>Cancel</button>
-          <button className="button button--ghost settings-danger-button" disabled={props.busy} type="button" onClick={props.onConfirm}>Delete preset</button>
+          <button className="button button--danger" disabled={props.busy} type="button" onClick={props.onConfirm}>Delete preset</button>
         </div>
       </div>
     </div>

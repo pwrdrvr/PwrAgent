@@ -1931,6 +1931,9 @@ describe("PluginsSettings dialogs, keyboard", () => {
     const remove = screen.getByRole("button", { name: "Remove" });
     openFrom(remove);
     const removeDialog = screen.getByRole("dialog", { name: "Remove connection?" });
+    expect(
+      within(removeDialog).getByRole("button", { name: "Remove connection" }),
+    ).toHaveClass("button--danger");
     expect(removeDialog.contains(document.activeElement)).toBe(true);
     expect(tabEscapes(removeDialog)).toEqual({ forward: [], backward: [] });
     pressEscape();

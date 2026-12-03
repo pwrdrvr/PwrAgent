@@ -1139,6 +1139,8 @@ export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
+export const FACTORY_UI_COMMAND_CHANNEL = "factory:uiCommand";
+export const FACTORY_UI_COMMAND_RESULT_CHANNEL = "factory:uiCommandResult";
 
 /** Stored pricing totals for a thread and every sub-thread under it. */
 export const THREAD_FAMILY_PRICING_READ_CHANNEL = "pricing:readThreadFamilyPricing";

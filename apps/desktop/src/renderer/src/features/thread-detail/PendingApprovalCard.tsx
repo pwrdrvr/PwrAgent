@@ -126,7 +126,6 @@ export const PendingApprovalCard = memo(function PendingApprovalCard(
           desktopApi={props.desktopApi}
           text={model.prose}
           threadLinkSource={props.threadLinkSource}
-          variant="summary"
         />
       ) : null}
 

@@ -359,9 +359,38 @@ export const OPERATOR_FOCUS_VIEWS = [
   "automations",
   "resources",
   "search",
+  "factory",
 ] as const;
 
 export type OperatorFocusView = (typeof OPERATOR_FOCUS_VIEWS)[number];
+
+export const OPERATOR_FOCUS_FACTORY_MODES = [
+  "board",
+  "prepare",
+  "todos",
+  "walkthrough",
+  "policy",
+  "brief",
+] as const;
+
+export type OperatorFocusFactoryMode = (typeof OPERATOR_FOCUS_FACTORY_MODES)[number];
+
+export type OperatorFocusFactoryPr = {
+  number: number;
+  url?: string;
+  headSha?: string;
+  baseSha?: string;
+  title?: string;
+};
+
+export type OperatorFocusFactory = {
+  projectKey?: string;
+  repository?: string;
+  mode: OperatorFocusFactoryMode;
+  focusedPr?: OperatorFocusFactoryPr;
+  focusedTodoId?: string;
+  queuePrNumbers?: number[];
+};
 
 export type OperatorFocusThread = {
   backend: AppServerBackendKind;
@@ -398,6 +427,8 @@ export type OperatorFocusSnapshot = {
   thread?: OperatorFocusThread;
   /** The selected new-thread launchpad, in place of a thread. */
   launchpad?: OperatorFocusLaunchpad;
+  /** The Factory window's active project, mode, focused PR, and queue. */
+  factory?: OperatorFocusFactory;
 };
 
 export type ReadOperatorFocusToolArgs = Record<string, never>;

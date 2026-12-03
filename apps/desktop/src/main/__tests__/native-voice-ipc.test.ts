@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => ({
   decisionSettings: { model: "local" } as DesktopDecisionModelSettings,
   decisionApiKey: vi.fn(async (): Promise<string | undefined> => undefined),
   disconnects: new Set<() => void>(),
-  mainWindowIds: new Set<number>(), text: vi.fn(async () => {}),
+  mainWindowIds: new Set<number>(), factoryWindowIds: new Set<number>(), text: vi.fn(async () => {}),
   openManager: vi.fn(async () => ({ status: "ready", threadId: "sample-voice-manager", created: false })),
 }));
 vi.mock("../log", () => ({ getMainLogger: () => ({ info: mocks.info, warn: mocks.warn }) }));
@@ -51,6 +51,7 @@ vi.mock("../native-voice/voice-manager-thread", () => ({
 }));
 vi.mock("../shell/window-channels", () => ({
   isLocalMainWindowWebContents: (contents?: { id: number }) => Boolean(contents && mocks.mainWindowIds.has(contents.id)),
+  isFactoryWindowWebContents: (contents?: { id: number }) => Boolean(contents && mocks.factoryWindowIds.has(contents.id)),
 }));
 import { nativeVoiceMediaRules, registerNativeVoiceIpcHandlers } from "../shell/ipc/native-voice";
 import { readOperatorFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
@@ -410,12 +411,16 @@ describe("native voice IPC permission boundary", () => {
   it("opens the manager and accepts focus only from a local main window", async () => {
     const window = { id: 90, isDestroyed: () => false, once: vi.fn() };
     const viewer = { id: 91, isDestroyed: () => false, once: vi.fn() };
+    const factoryWindow = { id: 92, isDestroyed: () => false, once: vi.fn() };
     mocks.mainWindowIds.clear();
     mocks.mainWindowIds.add(window.id);
+    mocks.factoryWindowIds.clear();
+    mocks.factoryWindowIds.add(factoryWindow.id);
     resetOperatorFocusRegistry();
     expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: viewer })).toMatchObject({ status: "failed" });
     expect(mocks.openManager).not.toHaveBeenCalled();
     expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: window })).toMatchObject({ status: "ready" });
+    expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: factoryWindow })).toMatchObject({ status: "ready" });
 
     const focus = { view: "thread", thread: { backend: "codex", threadId: "sample-thread", title: "Sample thread" } };
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: viewer }, focus);
@@ -440,5 +445,12 @@ describe("native voice IPC permission boundary", () => {
       ...focus, note: "sample unchecked text", thread: { ...focus.thread, prompt: "sample draft" },
     });
     expect(readOperatorFocus()?.focus).toEqual(focus);
+
+    // Local Factory windows are also allowed to publish Factory focus snapshots.
+    const factoryFocus = { view: "factory", factory: { projectKey: "dir:/aster", repository: "northwind-labs/Aster", mode: "board" } };
+    await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: viewer }, factoryFocus);
+    expect(readOperatorFocus()?.focus).toEqual(focus);
+    await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: factoryWindow }, factoryFocus);
+    expect(readOperatorFocus()?.focus).toEqual(factoryFocus);
   });
 });

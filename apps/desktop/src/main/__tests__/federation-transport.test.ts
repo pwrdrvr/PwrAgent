@@ -68,7 +68,7 @@ function requestGateway(
   });
 }
 
-it("waits for both server close callbacks before completing stop", async () => {
+it.each(["http", "websocket"])("waits for both server close callbacks when %s closes first", async (first) => {
   server = new FederationGatewayWebSocketServer({
     gatewayInstanceId: "gateway_one",
     gatewayPrivateKeyPem: gatewayKeyPair.privateKeyPem,
@@ -78,25 +78,58 @@ it("waits for both server close callbacks before completing stop", async () => {
     store,
     onEnvelope: vi.fn(),
   });
+  const client = { close: vi.fn(), terminate: vi.fn() };
+  const clients = new Set([client]);
   let finishWebSocketClose!: () => void;
   let finishHttpClose!: () => void;
   const httpClose = vi.fn((callback: () => void) => { finishHttpClose = callback; });
   Object.assign(server, {
-    wsServer: { clients: new Set(), close: (callback: () => void) => { finishWebSocketClose = callback; } },
-    httpServer: { close: httpClose },
+    wsServer: { clients, close: (callback: () => void) => { finishWebSocketClose = callback; } },
+    httpServer: { close: httpClose, closeAllConnections: vi.fn() },
   });
-  let stopped = false;
-  const pending = server.stop().then(() => { stopped = true; });
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(httpClose).not.toHaveBeenCalled();
-  expect(stopped).toBe(false);
-  finishWebSocketClose();
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(httpClose).toHaveBeenCalledOnce();
-  expect(stopped).toBe(false);
-  finishHttpClose();
-  await pending;
-  expect(stopped).toBe(true);
+  vi.useFakeTimers();
+  try {
+    let stopped = false;
+    const pending = server.stop().then(() => { stopped = true; });
+    expect(httpClose).toHaveBeenCalledOnce();
+    expect(client.close).toHaveBeenCalledOnce();
+    expect(client.terminate).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(client.terminate).toHaveBeenCalledOnce();
+    const [finishFirst, finishLast] = first === "http"
+      ? [finishHttpClose, finishWebSocketClose]
+      : [finishWebSocketClose, finishHttpClose];
+    finishFirst();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+    finishLast();
+    await pending;
+    expect(stopped).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("releases the listener when a connected peer stops reading", async () => {
+  server = new FederationGatewayWebSocketServer({
+    gatewayInstanceId: "gateway_one",
+    gatewayPrivateKeyPem: gatewayKeyPair.privateKeyPem,
+    gatewayPublicKeyPem: gatewayKeyPair.publicKeyPem,
+    host: "127.0.0.1",
+    port: 0,
+    store,
+    onEnvelope: vi.fn(),
+  });
+  const { url } = await server.start();
+  const socket = new WebSocket(url);
+  try {
+    await waitForSocketOpen(socket);
+    socket.pause();
+    await server.stop();
+  } finally {
+    socket.terminate();
+  }
 });
 
 beforeEach(() => {
@@ -160,6 +193,17 @@ describe("federation transport", () => {
     const response = await requestGateway(port, headers);
     expect(response.status).toBe(403);
     expect(probe.observed()).toBe(false);
+    // Model the server-owned socket through its write completion. Both paths
+    // bypass ws, so the gateway must release it once the response is flushed.
+    const listener = (server as unknown as { httpServer: http.Server }).httpServer;
+    for (const upgradeHeaders of [headers, { "x-pwragent-security-probe": probe.id }]) {
+      const socket = { end: vi.fn(), destroy: vi.fn() };
+      listener.emit("upgrade", { headers: upgradeHeaders }, socket, Buffer.alloc(0));
+      expect(socket.destroy).not.toHaveBeenCalled();
+      const [, flushed] = socket.end.mock.calls[0];
+      flushed();
+      expect(socket.destroy).toHaveBeenCalledOnce();
+    }
     const rejected = new WebSocket(url, { headers });
     const status = await new Promise<number>((resolve, reject) => {
       rejected.on("unexpected-response", (_request, incoming) => { incoming.resume(); resolve(incoming.statusCode ?? 0); rejected.terminate(); });

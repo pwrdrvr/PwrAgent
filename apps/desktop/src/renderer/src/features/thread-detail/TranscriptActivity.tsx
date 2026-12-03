@@ -536,7 +536,6 @@ function TranscriptActivityDetailRow(props: {
         skills={props.skills}
         text={markdown}
         threadLinkSource={props.threadLinkSource}
-        variant="summary"
       />
     ) : null;
   const label = detail.url && !hasNestedDetails ? (

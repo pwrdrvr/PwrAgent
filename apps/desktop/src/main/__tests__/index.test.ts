@@ -190,6 +190,7 @@ const setMessagingAgentToolServiceMock = vi.fn();
 const setMessagingWorkingUpdatesSettingsMock = vi.fn();
 const setPwrAgentAppManagementHandlerMock = vi.fn();
 const setPwrAgentStarMapHandlerMock = vi.fn();
+const setPwrAgentFactoryHandlerMock = vi.fn();
 const setPwrAgentOpenAIDecisionsHandlerMock = vi.fn();
 const setPwrAgentFederationHandlerMock = vi.fn();
 const setStarMapIntakeFederationHandlerFactoryMock = vi.fn();
@@ -844,6 +845,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     canManagePwrAgent: vi.fn(async () => false),
     prepareAgentRestartVerification: vi.fn(async () => () => {}),
     setPwrAgentStarMapHandler: setPwrAgentStarMapHandlerMock,
+    setPwrAgentFactoryHandler: setPwrAgentFactoryHandlerMock,
     setPwrAgentThreadTodoHandler: vi.fn(),
     listPendingServerRequests: vi.fn(() => []),
     setPwrAgentOpenAIDecisionsHandler: setPwrAgentOpenAIDecisionsHandlerMock,
@@ -1011,7 +1013,7 @@ describe("bootstrapApp", async () => {
     const coreHandlers = legacyHandlers.flatMap((name) => {
       if (name === "registry.setThreadPullRequestCanonicalizer") return [name, "registry.setStackThreadActivityReader"];
       if (name === "registry.setPwrAgentAppManagementHandler") return ["registry.setResourceCheckoutHandler", name];
-      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setResearchHandler"];
+      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
       return [name];
     });
@@ -1041,9 +1043,14 @@ describe("bootstrapApp", async () => {
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
     // Research observes its experiment gate in addition to the existing config owners.
     expect(events.filter((name) => name.startsWith("config."))).toEqual(["config.subscribe", "config.subscribe", "config.subscribe"]);
-    expect(events.filter((name) => name.startsWith("federation.on"))).toEqual(["federation.onRemoteBackendEvent"]);
+    expect(events.filter((name) => name.startsWith("federation.on"))).toEqual([
+      "federation.onRemoteBackendEvent",
+      "federation.onRemoteBackendEvent",
+    ]);
     expect(events.filter((name) => name.startsWith("registry.on"))).toEqual([
-      "registry.onCodexAppServerRestartStatusChanged", "registry.onThreadArchiveSweepStatusChanged",
+      "registry.onEvent",
+      "registry.onCodexAppServerRestartStatusChanged",
+      "registry.onThreadArchiveSweepStatusChanged",
     ]);
     assertOwnerHooksBeforeWork(events, [...coreHandlers, "research.subscribe", "factoryAutopilot.subscribe"], ["maintenance.start"]);
     // Both owners observe Factory Autopilot turn/queue lifecycle and mount membership before navigation and intake start.
@@ -1276,6 +1283,7 @@ describe("bootstrapApp", async () => {
     setMessagingWorkingUpdatesSettingsMock.mockReset();
     setPwrAgentAppManagementHandlerMock.mockReset();
     setPwrAgentStarMapHandlerMock.mockReset();
+    setPwrAgentFactoryHandlerMock.mockReset();
     setPwrAgentOpenAIDecisionsHandlerMock.mockReset();
     setPwrAgentFederationHandlerMock.mockReset();
     setStarMapIntakeFederationHandlerFactoryMock.mockReset();
@@ -3168,6 +3176,7 @@ describe("bootstrapApp", async () => {
     await flushMicrotasks();
 
     await vi.waitFor(() => expect(disposeDesktopMessagingRuntimeMock).toHaveBeenCalledOnce());
+    expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledOnce();
     expect(disposeAppServerIpcHandlersMock).not.toHaveBeenCalled();
     expect(quitMock).not.toHaveBeenCalled();
 

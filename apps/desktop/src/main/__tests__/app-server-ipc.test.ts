@@ -2813,7 +2813,7 @@ describe("app server ipc", () => {
     emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
     await startAppServerOwnerNavigation();
     expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", notification: {
-      method: "thread/prWatches/updated", params: { backend: "codex", threadId: root.id },
+      method: "thread/prWatches/updated", params: { backend: "codex", threadId: root.id, ciWatchMarksChanged: false },
     } }));
   });
 
@@ -3741,7 +3741,7 @@ describe("app server ipc", () => {
     await vi.waitFor(() => expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({
       notification: {
         method: "thread/prWatches/updated",
-        params: { backend: "codex", threadId: "thread-1" },
+        params: { backend: "codex", threadId: "thread-1", ciWatchMarksChanged: false },
       },
     })));
     expect(syncThreadPrAutoDispatchCandidates).toHaveBeenCalledTimes(1);

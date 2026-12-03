@@ -1,4 +1,5 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
+import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
 import { TurnRecoveryBanner } from "./TurnRecoveryBanner";
 import type {
@@ -87,6 +88,7 @@ import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 import type { ThreadPricingSummary, ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadReviewTodo, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ToolOutputIncidentExplorerLens } from "@pwragent/shared/contracts/tool-output-incidents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
@@ -186,6 +188,7 @@ import { useEditCommitStates } from "./useEditCommitStates";
 import type { HistoryNavControls } from "../chrome/HistoryNavButtons";
 import type { MastheadActionsProps } from "../chrome/MastheadActions";
 import { ThreadFindBar } from "./ThreadFindBar";
+import { TranscriptReviewActionContext } from "./TranscriptReviewActionContext";
 import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
 import {
   ThreadHeader,
@@ -869,6 +872,7 @@ export type ThreadViewProps = {
   pendingForkEnvironmentSetup?: PendingForkEnvironmentSetup;
   composerCovered?: boolean;
   dictationAvailable?: boolean;
+  dictationProvider?: ActiveDictationProvider;
   suppressBranchDriftDialog?: boolean;
   fullAccessRiskWarningDismissed?: boolean;
   backgroundPrPollingEnabled?: boolean;
@@ -2233,6 +2237,7 @@ export function ThreadView(props: ThreadViewProps) {
     handleAnswerAsyncQuestions,
     todoReviewRequest,
     startTodoReview,
+    runReviewAgain,
     todoReviewSetup,
     handleReviewSetupChange,
     handleReviewRequestHandled,
@@ -3342,6 +3347,7 @@ export function ThreadView(props: ThreadViewProps) {
         composerImplementation={props.composerImplementation}
         composerCovered={props.composerCovered}
         dictationAvailable={props.dictationAvailable}
+        dictationProvider={props.dictationProvider}
         draftStore={props.composerDraftStore}
         directory={props.selectedDirectory}
         directories={props.directories}
@@ -3602,6 +3608,9 @@ export function ThreadView(props: ThreadViewProps) {
                   : undefined
               }
             >
+            <TranscriptReviewActionContext.Provider
+              value={selectedThread && !selectedThread.lock ? runReviewAgain : undefined}
+            >
             <TranscriptList
               entries={visibleTranscriptEntries}
               prContextThread={selectedThread}
@@ -3712,6 +3721,7 @@ export function ThreadView(props: ThreadViewProps) {
               {...transcriptControls}
               onViewportChange={props.onTranscriptViewportChange}
             />
+            </TranscriptReviewActionContext.Provider>
             </TranscriptTerminalActionContext.Provider>
             {pendingRequestError ? (
               <TranscriptError desktopApi={props.desktopApi} text={pendingRequestError} />
@@ -3886,11 +3896,7 @@ export function ThreadView(props: ThreadViewProps) {
       <section
         data-markdown-renderer-available={incrementalMarkdownRenderer ? "incremental" : "standard"}
         className={`thread-view${
-          emptyView
-            ? " thread-view--empty"
-            : threadView
-              ? ""
-              : " thread-view--launchpad"
+          emptyView || threadView ? "" : " thread-view--launchpad"
         }`}
         style={
           emptyView
@@ -4924,6 +4930,17 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
+  // A review that could not run, run again from the transcript, is replaced
+  // by the new review the way its To-do card's Run again replaces it.
+  const runReviewAgain = useEventCallback((review: ThreadReview) => {
+    const pullRequest = review.context?.pullRequest?.url;
+    const federationTarget = selectedThread?.federation?.ref.target;
+    startTodoReview({
+      ...threadReviewTodo(review),
+      ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
+      action: { type: "start_review", ...(pullRequest ? { pullRequest } : {}) },
+    });
+  });
   useEffect(() => {
     if (!selectedThread?.lock) return;
     setTodoReviewRequest((current) => (
@@ -4965,7 +4982,13 @@ function useThreadQuestionReplies(
     if (!pending || threadTodoThreadKey(pending.todo) !== threadKey) return;
     pendingReviewTodos.current.delete(requestId);
     // The original owner's acceptance can arrive after navigation changes.
-    void props.threadTodos?.resolve(pending.todo, "done", undefined, pending.options).catch(
+    // A review card run again is replaced by the new review, not handled.
+    void props.threadTodos?.resolve(
+      pending.todo,
+      pending.todo.reviewId ? "dismissed" : "done",
+      undefined,
+      pending.options,
+    ).catch(
       (error: unknown) => setPendingRequestError(String(error)),
     );
   });
@@ -5076,6 +5099,7 @@ function useThreadQuestionReplies(
     handleAnswerAsyncQuestions,
     todoReviewRequest,
     startTodoReview,
+    runReviewAgain,
     todoReviewSetup,
     handleReviewSetupChange,
     handleReviewRequestHandled,

@@ -1,0 +1,250 @@
+import type {
+  AppServerBackendKind,
+  ThreadIdentifier,
+} from "./normalized-app-server";
+import type {
+  OperatorFocusFactory,
+  OperatorFocusFactoryMode,
+  OperatorFocusSnapshot,
+} from "./star-map-tools";
+import { OPERATOR_FOCUS_FACTORY_MODES } from "./star-map-tools";
+
+export const PWRAGENT_FACTORY_OPERATION_NAMES = [
+  "read_factory_state",
+  "read_factory_pr_evidence",
+  "focus_factory_item",
+  "assess_factory_pr",
+  "prepare_factory_pr",
+  "merge_factory_pr",
+  "schedule_factory_merge_after_ready",
+] as const;
+
+export type PwrAgentFactoryOperationName =
+  (typeof PWRAGENT_FACTORY_OPERATION_NAMES)[number];
+
+export const PWRAGENT_FACTORY_ERROR_CODES = [
+  "invalid_arguments",
+  "factory_not_open",
+  "focus_required",
+  "focus_mismatch",
+  "stale_head",
+  "ci_not_green",
+  "review_required",
+  "policy_blocked",
+  "provider_unavailable",
+  "not_found",
+  "ui_not_available",
+  "navigation_timeout",
+  "forbidden",
+  "internal_error",
+] as const;
+
+export type PwrAgentFactoryErrorCode =
+  (typeof PWRAGENT_FACTORY_ERROR_CODES)[number];
+
+export const FACTORY_MERGE_METHODS = ["squash", "merge", "rebase"] as const;
+export type FactoryMergeMethod = (typeof FACTORY_MERGE_METHODS)[number];
+
+export const FACTORY_ADVANCE_DIRECTIONS = ["next", "previous"] as const;
+export type FactoryAdvanceDirection = (typeof FACTORY_ADVANCE_DIRECTIONS)[number];
+
+export type ReadFactoryStateToolArgs = {
+  projectKey?: string;
+  repository?: string;
+  includeTodos?: boolean;
+  includeBacklog?: boolean;
+  refresh?: boolean;
+  limit?: number;
+};
+
+export type ReadFactoryPrEvidenceToolArgs = {
+  projectKey?: string;
+  repository?: string;
+  prNumber?: number;
+  refresh?: boolean;
+};
+
+export type FocusFactoryItemToolArgs = {
+  projectKey?: string;
+  repository?: string;
+  mode?: OperatorFocusFactoryMode;
+  prNumber?: number;
+  todoId?: string;
+  advance?: FactoryAdvanceDirection;
+};
+
+export type AssessFactoryPrToolArgs = {
+  projectKey?: string;
+  repository?: string;
+  prNumber?: number;
+  outcome?: string;
+  refresh?: boolean;
+};
+
+export type PrepareFactoryPrToolArgs = {
+  projectKey?: string;
+  repository?: string;
+  prNumber?: number;
+  instructions: string;
+  skills?: string[];
+  createIsolatedWorktree?: boolean;
+};
+
+export type MergeFactoryPrToolArgs = {
+  repository: string;
+  prNumber: number;
+  expectedHeadSha: string;
+  method?: FactoryMergeMethod;
+  confirmedPrNumber?: number;
+  confirmedTitle?: string;
+};
+
+export type ScheduleFactoryMergeAfterReadyToolArgs = {
+  projectKey?: string;
+  repository?: string;
+  prNumber?: number;
+  expectedHeadSha?: string;
+  instructions: string;
+  skills?: string[];
+  method?: FactoryMergeMethod;
+  createIsolatedWorktree?: boolean;
+};
+
+export type PwrAgentFactoryToolArgsByOperation = {
+  read_factory_state: ReadFactoryStateToolArgs;
+  read_factory_pr_evidence: ReadFactoryPrEvidenceToolArgs;
+  focus_factory_item: FocusFactoryItemToolArgs;
+  assess_factory_pr: AssessFactoryPrToolArgs;
+  prepare_factory_pr: PrepareFactoryPrToolArgs;
+  merge_factory_pr: MergeFactoryPrToolArgs;
+  schedule_factory_merge_after_ready: ScheduleFactoryMergeAfterReadyToolArgs;
+};
+
+export type PwrAgentFactoryToolArgs<
+  TOperation extends PwrAgentFactoryOperationName = PwrAgentFactoryOperationName,
+> = PwrAgentFactoryToolArgsByOperation[TOperation];
+
+export type FocusFactoryItemToolData = {
+  focus: OperatorFocusSnapshot;
+  actionSummary: string;
+};
+
+export type PwrAgentFactoryContext = {
+  now?: number;
+  caller?: {
+    backend: AppServerBackendKind;
+    threadId: ThreadIdentifier;
+  };
+};
+
+export type PwrAgentFactoryRequest<
+  TOperation extends PwrAgentFactoryOperationName = PwrAgentFactoryOperationName,
+> = {
+  [TOperationKey in TOperation]: {
+    operation: TOperationKey;
+    context: PwrAgentFactoryContext;
+    args: PwrAgentFactoryToolArgs<TOperationKey>;
+  };
+}[TOperation];
+
+export type PwrAgentFactoryResponse<TData = Record<string, unknown>> =
+  | {
+      ok: true;
+      data: TData;
+    }
+  | {
+      ok: false;
+      error: {
+        code: PwrAgentFactoryErrorCode;
+        message: string;
+      };
+    };
+
+/**
+ * Main -> FactoryWindow: an Agent (typically Director Voice) asked Factory
+ * to switch project/mode, focus PR #N in the Decision Drawer, focus a to-do
+ * card, or advance to the next item in the queue. FactoryWindow publishes
+ * the updated OperatorFocusSnapshot before answering exactly once.
+ */
+export type FactoryUiCommand = {
+  requestId: string;
+  kind: "focus_item";
+  args: FocusFactoryItemToolArgs;
+};
+
+export type FactoryUiCommandInput = Omit<FactoryUiCommand, "requestId">;
+
+export type FactoryUiCommandResult = {
+  requestId: string;
+  kind: "focus_item";
+  response: PwrAgentFactoryResponse<FocusFactoryItemToolData>;
+};
+
+const MAX_FACTORY_TEXT = 500;
+const MAX_FACTORY_QUEUE_PRS = 200;
+
+function isBoundedString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= MAX_FACTORY_TEXT;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+export function isOperatorFocusFactory(value: unknown): value is OperatorFocusFactory {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  if (!OPERATOR_FOCUS_FACTORY_MODES.includes(candidate.mode as OperatorFocusFactoryMode)) return false;
+  if (candidate.projectKey !== undefined && !isBoundedString(candidate.projectKey)) return false;
+  if (candidate.repository !== undefined && !isBoundedString(candidate.repository)) return false;
+  if (candidate.focusedTodoId !== undefined && !isBoundedString(candidate.focusedTodoId)) return false;
+  if (candidate.queuePrNumbers !== undefined) {
+    if (
+      !Array.isArray(candidate.queuePrNumbers)
+      || candidate.queuePrNumbers.length > MAX_FACTORY_QUEUE_PRS
+      || !candidate.queuePrNumbers.every((num) => isPositiveSafeInt(num))
+    ) {
+      return false;
+    }
+  }
+  if (candidate.focusedPr !== undefined) {
+    if (!candidate.focusedPr || typeof candidate.focusedPr !== "object" || Array.isArray(candidate.focusedPr)) {
+      return false;
+    }
+    const pr = candidate.focusedPr as Record<string, unknown>;
+    if (!isPositiveSafeInt(pr.number)) return false;
+    if (pr.url !== undefined && !isBoundedString(pr.url)) return false;
+    if (pr.headSha !== undefined && !isBoundedString(pr.headSha)) return false;
+    if (pr.baseSha !== undefined && !isBoundedString(pr.baseSha)) return false;
+    if (pr.title !== undefined && (typeof pr.title !== "string" || pr.title.length > MAX_FACTORY_TEXT)) return false;
+  }
+  return true;
+}
+
+export function isFactoryUiCommandResult(value: unknown): value is FactoryUiCommandResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Partial<FactoryUiCommandResult>;
+  if (typeof candidate.requestId !== "string" || !candidate.requestId || candidate.kind !== "focus_item") {
+    return false;
+  }
+  const response = candidate.response;
+  if (!response || typeof response !== "object") return false;
+  if (response.ok === true) {
+    const data = response.data as Partial<FocusFactoryItemToolData> | undefined;
+    if (!data || typeof data !== "object") return false;
+    if (typeof data.actionSummary !== "string" || data.actionSummary.length > MAX_FACTORY_TEXT) return false;
+    const focus = data.focus as Partial<OperatorFocusSnapshot> | undefined;
+    return Boolean(focus && focus.view === "factory" && isOperatorFocusFactory(focus.factory));
+  }
+  if (response.ok === false) {
+    const error = response.error;
+    return Boolean(
+      error
+      && typeof error === "object"
+      && PWRAGENT_FACTORY_ERROR_CODES.includes(error.code as PwrAgentFactoryErrorCode)
+      && typeof error.message === "string"
+      && error.message.length <= 2000,
+    );
+  }
+  return false;
+}

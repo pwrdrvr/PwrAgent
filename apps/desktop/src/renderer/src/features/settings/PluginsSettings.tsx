@@ -2551,7 +2551,7 @@ export function PluginsSettings(props: {
             ref={removeDialogRef}
             aria-labelledby="remove-mcp-server-heading"
             aria-modal="true"
-            className="settings-confirm-dialog settings-confirm-dialog--danger"
+            className="settings-confirm-dialog"
             role="dialog"
           >
             <h2 id="remove-mcp-server-heading">Remove MCP server?</h2>
@@ -2569,7 +2569,7 @@ export function PluginsSettings(props: {
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-danger-button"
+                className="button button--danger"
                 disabled={actionsDisabled}
                 type="button"
                 onClick={() => void removeServer()}
@@ -3268,7 +3268,7 @@ export function PluginsSettings(props: {
             ref={connectionRemoveDialogRef}
             aria-labelledby="remove-managed-mcp-heading"
             aria-modal="true"
-            className="settings-confirm-dialog settings-confirm-dialog--danger"
+            className="settings-confirm-dialog"
             role="dialog"
           >
             <h2 id="remove-managed-mcp-heading">Remove connection?</h2>
@@ -3287,7 +3287,7 @@ export function PluginsSettings(props: {
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-profile-row__button--danger"
+                className="button button--danger"
                 disabled={Boolean(connectionPending)}
                 type="button"
                 onClick={() => void removeConnection()}

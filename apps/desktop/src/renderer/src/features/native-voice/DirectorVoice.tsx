@@ -7,6 +7,7 @@ import {
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import {
+  type OperatorFocusFactory,
   type OperatorFocusSnapshot,
   type OperatorFocusView,
 } from "@pwragent/shared/contracts/star-map-tools";
@@ -406,6 +407,7 @@ type DirectorVoicePanelProps = {
   desktopApi?: Pick<DesktopApi, "copyText" | "onAgentEvent" | "readThread" | "submitServerRequest">;
   focus?: DirectorFocusThread;
   launchpad?: Pick<NavigationLaunchpadDraft, "directoryLabel">;
+  factoryFocus?: OperatorFocusFactory;
   onOpenThread?: (threadId: string) => void;
 };
 
@@ -524,7 +526,7 @@ function DirectorVoiceState({ action, controller, ended, view }: {
 const PANEL_TOOLTIP_CLASS = "viewport-tooltip director-voice-panel__tooltip";
 
 function OpenDirectorVoicePanel({
-  api, controller, desktopApi, endedAt, focus, launchpad, onClose, onEnd, onOpenThread, otherVoiceActive, threadId, view,
+  api, controller, desktopApi, endedAt, factoryFocus, focus, launchpad, onClose, onEnd, onOpenThread, otherVoiceActive, threadId, view,
 }: DirectorVoicePanelProps & {
   controller: NativeVoiceController;
   endedAt?: number;
@@ -553,9 +555,11 @@ function OpenDirectorVoicePanel({
   const endHadFocus = useRef(false);
   // What "this" means to the voice, so it describes the window, never an
   // action. It follows the window live, so it goes when the session ends.
-  const looking = ended ? undefined : focus
-    ? `Looking at: ${focus.title || "Untitled thread"}${focus.federation?.instanceLabel ? ` on ${focus.federation.instanceLabel}` : ""}`
-    : launchpad ? `Looking at: new thread in ${launchpad.directoryLabel}` : "Looking at: no thread";
+  const looking = ended ? undefined : factoryFocus
+    ? `Looking at: Factory${factoryFocus.repository ? ` · ${factoryFocus.repository}` : ""}${factoryFocus.focusedPr ? ` · PR #${factoryFocus.focusedPr.number}${factoryFocus.focusedPr.title ? ` — ${factoryFocus.focusedPr.title}` : ""}` : ` · ${factoryFocus.mode}`}`
+    : focus
+      ? `Looking at: ${focus.title || "Untitled thread"}${focus.federation?.instanceLabel ? ` on ${focus.federation.instanceLabel}` : ""}`
+      : launchpad ? `Looking at: new thread in ${launchpad.directoryLabel}` : "Looking at: no thread";
   const transcript = [
     ...view.transcript.map((row) => ({ seq: row.seq, line: `${row.role === "user" ? "You" : "Director"}: ${row.text}` })),
     ...(view.cameraCues ?? []).map((row) => ({ seq: row.seq, line: `[camera: ${cameraCueLabel(row.cue)}, ${CUE_DELIVERY_LABEL[row.delivery]}]` })),

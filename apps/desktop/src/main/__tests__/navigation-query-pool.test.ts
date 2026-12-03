@@ -694,10 +694,10 @@ it("does not coalesce viewer mounts with the otherwise identical owner inventory
   pool.release("viewer");
 });
 
-it.each(["search", "mentions"] as const)("separates stack and mention projections when %s gets there first", async (firstConsumer) => {
+it.each(["remote-window", "mentions"] as const)("separates stack and mention projections when %s gets there first", async (firstConsumer) => {
   const pool = new NavigationQueryPool();
   const firstRequest = { ...request, consumer: firstConsumer, pageSize: 10 };
-  const secondConsumer = firstConsumer === "search" ? "mentions" : "search";
+  const secondConsumer = firstConsumer === "remote-window" ? "mentions" : "remote-window";
   const secondPage = { ...page, generation: "second-projection" };
   let finishFirst!: (value: NavigationQueryPage) => void;
   const secondLoad = vi.fn(async () => secondPage);
@@ -707,7 +707,7 @@ it.each(["search", "mentions"] as const)("separates stack and mention projection
   const second = pool.read({ consumerId: "second", scopeKey: "federation:viewer",
     request: { ...firstRequest, consumer: secondConsumer }, load: secondLoad });
   const duplicate = pool.read({ consumerId: "duplicate", scopeKey: "federation:viewer",
-    request: { ...firstRequest, consumer: firstConsumer === "search" ? "main-sidebar" : "mentions" }, load: duplicateLoad });
+    request: { ...firstRequest, consumer: firstConsumer === "remote-window" ? "main-sidebar" : "search" }, load: duplicateLoad });
   // An identical projection shares the first read. The other projection can
   // start immediately and receives its own result, regardless of arrival order.
   const separateProjectionStarted = secondLoad.mock.calls.length;

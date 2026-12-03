@@ -3340,7 +3340,7 @@ class DesktopAppServerService {
           threadId: thread.threadId,
         });
       }
-      await this.publishPrWatchesUpdated([...threads.values()]);
+      await this.publishPrWatchesUpdated([...threads.values()], { ciWatchMarksChanged: false });
     })().catch((error: unknown) => {
       appServerLog.warn("failed to publish Auto-fix candidate change", {
         error: error instanceof Error ? error.message : String(error),
@@ -3360,7 +3360,7 @@ class DesktopAppServerService {
       await this.publishPrWatchesUpdated(holders.map((holder) => ({
         backend: holder.backend,
         threadId: holder.threadId,
-      })));
+      })), { ciWatchMarksChanged: false });
     })().catch((error: unknown) => {
       appServerLog.warn("failed to publish Auto-fix PR end", {
         error: error instanceof Error ? error.message : String(error),
@@ -4290,8 +4290,10 @@ class DesktopAppServerService {
     return threads;
   }
 
-  async listFactoryProjects(): Promise<FactoryProjectOption[]> {
-    const projects = (await this.getOverlayStore().listDirectoryLaunchpads()).flatMap((project) =>
+  async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    const store = this.getOverlayStore();
+    const launchpads = await store.listDirectoryLaunchpads();
+    const projects = launchpads.flatMap((project) =>
       project.directoryKind === "directory" && project.registeredAt !== undefined
         && project.directoryPath && project.federationTarget?.scope !== "remote"
         ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath }]
@@ -4305,7 +4307,7 @@ class DesktopAppServerService {
     for (const [path, cached] of this.factoryOrigins) {
       if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(path);
     }
-    return await Promise.all(projects.map(async (project) => {
+    const registered = await Promise.all(projects.map(async (project) => {
       let cached = this.factoryOrigins.get(project.path);
       if (!cached) {
         cached = { at: now, origin: readFactoryOrigin(project.path).catch(() => undefined) };
@@ -4331,6 +4333,21 @@ class DesktopAppServerService {
         ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),
       };
     }));
+    if (!includePinned) return registered;
+
+    const byKey = new Map(launchpads.map((row) => [row.directoryKey, row]));
+    const options: FactoryProjectOption[] = [...registered];
+    for (const pin of Object.values(await store.readAllDirectoryOverlays())) {
+      if (!pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
+      const row = byKey.get(pin.directoryKey);
+      if (row && (row.registeredAt != null || row.hiddenFromDirectoryList
+        || row.directoryKind !== "directory" || row.federationTarget?.scope === "remote")) continue;
+      const folder = pin.directoryKey.slice("directory:".length);
+      if (!path.isAbsolute(folder)) continue;
+      options.push({ key: pin.directoryKey, label: row?.directoryLabel ?? path.basename(folder),
+        path: folder, requiresRegistration: true });
+    }
+    return options;
   }
 
   getForgeCiClient(): ForgeCiClient {
@@ -5825,12 +5842,13 @@ class DesktopAppServerService {
       const ref = parseThreadIdentityKey(key);
       if (ref) threads.set(key, ref);
     }
-    await this.publishPrWatchesUpdated([...threads.values()]);
+    await this.publishPrWatchesUpdated([...threads.values()], { ciWatchMarksChanged: false });
   }
 
   /** Tell windows a thread's PR watches changed; they re-list them. */
   private async publishPrWatchesUpdated(
     threads: Array<{ backend: AppServerBackendKind; threadId: string; prKey?: string }>,
+    options?: { ciWatchMarksChanged: false },
   ): Promise<void> {
     for (const thread of threads) {
       await getDesktopBackendRegistry().publishLocalEvent({
@@ -5841,6 +5859,7 @@ class DesktopAppServerService {
             backend: thread.backend,
             threadId: thread.threadId,
             ...(thread.prKey ? { prKey: thread.prKey } : {}),
+            ...options,
           },
         },
       });
@@ -8091,9 +8110,9 @@ class DesktopAppServerService {
     try {
       await this.applyThreadPrAutoDispatchPreferences(requests);
     } finally {
-      // A toggle can move the election to or from another thread, so every
-      // window re-lists the Auto-fix rows.
-      await this.publishPrWatchesUpdated(requests);
+      // The registry already published the preference change. This notice
+      // refreshes the Auto-fix projection after the election is updated.
+      await this.publishPrWatchesUpdated(requests, { ciWatchMarksChanged: false });
     }
   }
 

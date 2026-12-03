@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildBudgetThreadEnv, resolveLocalCpuBudget } from "../../../scripts/local-cpu-budget.mjs";
+import { buildSpeechTranscriber } from "./build-speech-transcriber.mjs";
 import { buildWindowsJobLauncher } from "./build-windows-job-launcher.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -41,4 +42,5 @@ export function buildDesktop(args = [], options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   process.exitCode = buildDesktop(process.argv.slice(2));
   if (process.exitCode === 0) buildWindowsJobLauncher();
+  if (process.exitCode === 0) buildSpeechTranscriber();
 }

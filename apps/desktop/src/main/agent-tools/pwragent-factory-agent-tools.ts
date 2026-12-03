@@ -1,0 +1,498 @@
+import {
+  FACTORY_ADVANCE_DIRECTIONS,
+  FACTORY_MERGE_METHODS,
+  PWRAGENT_FACTORY_OPERATION_NAMES,
+  type AssessFactoryPrToolArgs,
+  type FactoryAdvanceDirection,
+  type FactoryMergeMethod,
+  type FocusFactoryItemToolArgs,
+  type MergeFactoryPrToolArgs,
+  type PrepareFactoryPrToolArgs,
+  type PwrAgentFactoryOperationName,
+  type PwrAgentFactoryRequest,
+  type PwrAgentFactoryResponse,
+  type ReadFactoryPrEvidenceToolArgs,
+  type ReadFactoryStateToolArgs,
+  type ScheduleFactoryMergeAfterReadyToolArgs,
+} from "@pwragent/shared/contracts/factory-tools";
+import {
+  OPERATOR_FOCUS_FACTORY_MODES,
+  type OperatorFocusFactoryMode,
+} from "@pwragent/shared/contracts/star-map-tools";
+import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import type {
+  AgentToolDefinition,
+  AgentToolDispatchResult,
+} from "./agent-tool-definition.js";
+import {
+  agentToolFailure,
+  agentToolSuccess,
+} from "./agent-tool-definition.js";
+import { AgentToolRouter } from "./agent-tool-router.js";
+
+export const PWRAGENT_FACTORY_UNAVAILABLE_MESSAGE =
+  "PwrAgent Factory tools are not available.";
+
+export type PwrAgentFactoryHandler = (
+  request: PwrAgentFactoryRequest,
+) => PwrAgentFactoryResponse | Promise<PwrAgentFactoryResponse>;
+
+export function buildPwrAgentFactoryToolRouter(
+  handler: PwrAgentFactoryHandler | undefined,
+  options: { namespace?: string; unsupportedMessage?: string } = {},
+): AgentToolRouter {
+  return new AgentToolRouter(
+    buildPwrAgentFactoryToolDefinitions(handler, {
+      namespace: options.namespace,
+    }),
+    {
+      unsupportedMessage:
+        options.unsupportedMessage ?? "Unsupported PwrAgent Factory tool.",
+    },
+  );
+}
+
+const READ_ONLY_OPERATIONS = new Set<PwrAgentFactoryOperationName>([
+  "read_factory_state",
+  "read_factory_pr_evidence",
+  "assess_factory_pr",
+]);
+
+export function buildPwrAgentFactoryToolDefinitions(
+  handler: PwrAgentFactoryHandler | undefined,
+  options: { namespace?: string } = {},
+): AgentToolDefinition<PwrAgentFactoryOperationName>[] {
+  return PWRAGENT_FACTORY_OPERATION_NAMES.map((operation) => ({
+    namespace: options.namespace ?? PWRAGENT_TOOL_NAMESPACE,
+    name: operation,
+    annotations: { readOnlyHint: READ_ONLY_OPERATIONS.has(operation) },
+    description: descriptionForOperation(operation),
+    inputSchema: inputSchemaForOperation(operation),
+    deferLoading: false,
+    dispatch: async (args, context): Promise<AgentToolDispatchResult> => {
+      if (!handler) {
+        return agentToolFailure({
+          code: "internal_error",
+          message: PWRAGENT_FACTORY_UNAVAILABLE_MESSAGE,
+        });
+      }
+      const parsed = parseArgs(operation, args);
+      if ("error" in parsed) {
+        return agentToolFailure({
+          code: "invalid_arguments",
+          message: parsed.error,
+        });
+      }
+      const response = await handler({
+        operation,
+        context: { caller: { backend: context.backend, threadId: context.threadId } },
+        args: parsed.args,
+      } as PwrAgentFactoryRequest);
+      if (response.ok) return agentToolSuccess(response.data);
+      return agentToolFailure(response.error);
+    },
+  }));
+}
+
+function descriptionForOperation(operation: PwrAgentFactoryOperationName): string {
+  switch (operation) {
+    case "read_factory_state":
+      return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
+    case "read_factory_pr_evidence":
+      return "Read a Factory PR's CI checks, changed files, linked threads, reviews, and review-vs-logic staleness.";
+    case "focus_factory_item":
+      return "Focus a project, mode, PR Decision Drawer, to-do card, or next queue item in the Factory window.";
+    case "assess_factory_pr":
+      return "Build verified owner PR evidence and run the registered factory_pr_review_v1 decision model for risk evaluation.";
+    case "prepare_factory_pr":
+      return "Dispatch follow-up instructions or skills to the PR's owning thread or a new isolated worktree.";
+    case "merge_factory_pr":
+      return "Merge the focused Factory PR at expectedHeadSha after verifying focus, green CI, and settled independent review.";
+    case "schedule_factory_merge_after_ready":
+      return "Dispatch PR follow-up instructions or skills and arm a durable post-CI, post-review conditional merge gate.";
+  }
+}
+
+function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Record<string, unknown> {
+  switch (operation) {
+    case "read_factory_state":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          includeTodos: { type: "boolean" },
+          includeBacklog: { type: "boolean" },
+          refresh: { type: "boolean" },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      };
+    case "read_factory_pr_evidence":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          prNumber: { type: "integer", minimum: 1 },
+          refresh: { type: "boolean" },
+        },
+      };
+    case "focus_factory_item":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          mode: { type: "string", enum: [...OPERATOR_FOCUS_FACTORY_MODES] },
+          prNumber: { type: "integer", minimum: 1 },
+          todoId: { type: "string", minLength: 1 },
+          advance: { type: "string", enum: [...FACTORY_ADVANCE_DIRECTIONS] },
+        },
+      };
+    case "assess_factory_pr":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          prNumber: { type: "integer", minimum: 1 },
+          outcome: { type: "string", minLength: 1, maxLength: 4096 },
+          refresh: { type: "boolean" },
+        },
+      };
+    case "prepare_factory_pr":
+      return {
+        type: "object",
+        additionalProperties: false,
+        required: ["instructions"],
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          prNumber: { type: "integer", minimum: 1 },
+          instructions: { type: "string", minLength: 1, maxLength: 4000 },
+          skills: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 10 },
+          createIsolatedWorktree: { type: "boolean" },
+        },
+      };
+    case "merge_factory_pr":
+      return {
+        type: "object",
+        additionalProperties: false,
+        required: ["repository", "prNumber", "expectedHeadSha"],
+        properties: {
+          repository: { type: "string", minLength: 3 },
+          prNumber: { type: "integer", minimum: 1 },
+          expectedHeadSha: { type: "string", minLength: 40, maxLength: 64 },
+          method: { type: "string", enum: [...FACTORY_MERGE_METHODS] },
+          confirmedPrNumber: { type: "integer", minimum: 1 },
+          confirmedTitle: { type: "string", maxLength: 500 },
+        },
+      };
+    case "schedule_factory_merge_after_ready":
+      return {
+        type: "object",
+        additionalProperties: false,
+        required: ["instructions"],
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          prNumber: { type: "integer", minimum: 1 },
+          expectedHeadSha: { type: "string", minLength: 40, maxLength: 64 },
+          instructions: { type: "string", minLength: 1, maxLength: 4000 },
+          skills: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 10 },
+          method: { type: "string", enum: [...FACTORY_MERGE_METHODS] },
+          createIsolatedWorktree: { type: "boolean" },
+        },
+      };
+  }
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function optionalText(value: unknown, field: string, maxLen = 500): { value?: string } | { error: string } {
+  if (value === undefined) return {};
+  if (typeof value !== "string" || !value.trim() || value.length > maxLen) {
+    return { error: `${field} must be a non-empty string of at most ${maxLen} characters.` };
+  }
+  return { value: value.trim() };
+}
+
+function optionalPositiveInt(value: unknown, field: string, max = 2_147_483_647): { value?: number } | { error: string } {
+  if (value === undefined) return {};
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > max) {
+    return { error: `${field} must be a positive integer.` };
+  }
+  return { value };
+}
+
+function optionalBool(value: unknown, field: string): { value?: boolean } | { error: string } {
+  if (value === undefined) return {};
+  if (typeof value !== "boolean") return { error: `${field} must be a boolean.` };
+  return { value };
+}
+
+function optionalSkills(value: unknown): { value?: string[] } | { error: string } {
+  if (value === undefined) return {};
+  if (!Array.isArray(value) || value.length > 10) {
+    return { error: "skills must be an array of at most 10 skill names." };
+  }
+  const normalized: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !item.trim() || item.length > 120) {
+      return { error: "Each skill name must be a non-empty string." };
+    }
+    normalized.push(item.trim());
+  }
+  return { value: normalized };
+}
+
+function optionalMergeMethod(value: unknown): { value?: FactoryMergeMethod } | { error: string } {
+  if (value === undefined) return {};
+  if (typeof value !== "string" || !FACTORY_MERGE_METHODS.includes(value as FactoryMergeMethod)) {
+    return { error: `method must be one of: ${FACTORY_MERGE_METHODS.join(", ")}.` };
+  }
+  return { value: value as FactoryMergeMethod };
+}
+
+function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly string[]): string | undefined {
+  const allowSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowSet.has(key)) return `Unknown argument "${key}".`;
+  }
+  return undefined;
+}
+
+function parseArgs(
+  operation: PwrAgentFactoryOperationName,
+  raw: Record<string, unknown>,
+): { args: Record<string, unknown> } | { error: string } {
+  const obj = asObject(raw);
+  if (!obj) return { error: "Tool arguments must be an object." };
+
+  switch (operation) {
+    case "read_factory_state": {
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "includeTodos", "includeBacklog", "refresh", "limit"]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const includeTodos = optionalBool(obj.includeTodos, "includeTodos");
+      if ("error" in includeTodos) return includeTodos;
+      const includeBacklog = optionalBool(obj.includeBacklog, "includeBacklog");
+      if ("error" in includeBacklog) return includeBacklog;
+      const refresh = optionalBool(obj.refresh, "refresh");
+      if ("error" in refresh) return refresh;
+      const limit = optionalPositiveInt(obj.limit, "limit", 50);
+      if ("error" in limit) return limit;
+      const parsed: ReadFactoryStateToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(includeTodos.value !== undefined ? { includeTodos: includeTodos.value } : {}),
+        ...(includeBacklog.value !== undefined ? { includeBacklog: includeBacklog.value } : {}),
+        ...(refresh.value !== undefined ? { refresh: refresh.value } : {}),
+        ...(limit.value !== undefined ? { limit: limit.value } : {}),
+      };
+      return { args: parsed };
+    }
+    case "read_factory_pr_evidence": {
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "refresh"]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber) return prNumber;
+      const refresh = optionalBool(obj.refresh, "refresh");
+      if ("error" in refresh) return refresh;
+      const parsed: ReadFactoryPrEvidenceToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        ...(refresh.value !== undefined ? { refresh: refresh.value } : {}),
+      };
+      return { args: parsed };
+    }
+    case "focus_factory_item": {
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "mode", "prNumber", "todoId", "advance"]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber) return prNumber;
+      const todoId = optionalText(obj.todoId, "todoId");
+      if ("error" in todoId) return todoId;
+      let mode: OperatorFocusFactoryMode | undefined;
+      if (obj.mode !== undefined) {
+        if (typeof obj.mode !== "string" || !OPERATOR_FOCUS_FACTORY_MODES.includes(obj.mode as OperatorFocusFactoryMode)) {
+          return { error: `mode must be one of: ${OPERATOR_FOCUS_FACTORY_MODES.join(", ")}.` };
+        }
+        mode = obj.mode as OperatorFocusFactoryMode;
+      }
+      let advance: FactoryAdvanceDirection | undefined;
+      if (obj.advance !== undefined) {
+        if (typeof obj.advance !== "string" || !FACTORY_ADVANCE_DIRECTIONS.includes(obj.advance as FactoryAdvanceDirection)) {
+          return { error: `advance must be one of: ${FACTORY_ADVANCE_DIRECTIONS.join(", ")}.` };
+        }
+        advance = obj.advance as FactoryAdvanceDirection;
+      }
+      if (prNumber.value !== undefined && advance !== undefined) {
+        return { error: "Provide prNumber or advance, not both." };
+      }
+      if (
+        projectKey.value === undefined
+        && repository.value === undefined
+        && mode === undefined
+        && prNumber.value === undefined
+        && todoId.value === undefined
+        && advance === undefined
+      ) {
+        return { error: "focus_factory_item requires projectKey, repository, mode, prNumber, todoId, or advance." };
+      }
+      const parsed: FocusFactoryItemToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        ...(todoId.value !== undefined ? { todoId: todoId.value } : {}),
+        ...(advance !== undefined ? { advance } : {}),
+      };
+      return { args: parsed };
+    }
+    case "assess_factory_pr": {
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "outcome", "refresh"]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber) return prNumber;
+      const outcome = optionalText(obj.outcome, "outcome", 4096);
+      if ("error" in outcome) return outcome;
+      const refresh = optionalBool(obj.refresh, "refresh");
+      if ("error" in refresh) return refresh;
+      const parsed: AssessFactoryPrToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        ...(outcome.value !== undefined ? { outcome: outcome.value } : {}),
+        ...(refresh.value !== undefined ? { refresh: refresh.value } : {}),
+      };
+      return { args: parsed };
+    }
+    case "prepare_factory_pr": {
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "instructions", "skills", "createIsolatedWorktree"]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber) return prNumber;
+      const instructions = optionalText(obj.instructions, "instructions", 4000);
+      if ("error" in instructions || !instructions.value) {
+        return { error: "instructions must be a non-empty string." };
+      }
+      const skills = optionalSkills(obj.skills);
+      if ("error" in skills) return skills;
+      const createIsolatedWorktree = optionalBool(obj.createIsolatedWorktree, "createIsolatedWorktree");
+      if ("error" in createIsolatedWorktree) return createIsolatedWorktree;
+      const parsed: PrepareFactoryPrToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        instructions: instructions.value,
+        ...(skills.value !== undefined ? { skills: skills.value } : {}),
+        ...(createIsolatedWorktree.value !== undefined ? { createIsolatedWorktree: createIsolatedWorktree.value } : {}),
+      };
+      return { args: parsed };
+    }
+    case "merge_factory_pr": {
+      const unknown = rejectUnknownKeys(obj, ["repository", "prNumber", "expectedHeadSha", "method", "confirmedPrNumber", "confirmedTitle"]);
+      if (unknown) return { error: unknown };
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository || !repository.value) {
+        return { error: "repository (owner/name) is required." };
+      }
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber || prNumber.value === undefined) {
+        return { error: "prNumber must be a positive integer." };
+      }
+      const expectedHeadSha = optionalText(obj.expectedHeadSha, "expectedHeadSha", 64);
+      if (
+        "error" in expectedHeadSha
+        || !expectedHeadSha.value
+        || !isGitObjectId(expectedHeadSha.value)
+        || /^0+$/.test(expectedHeadSha.value)
+      ) {
+        return { error: "expectedHeadSha must be a full non-zero Git commit SHA." };
+      }
+      const method = optionalMergeMethod(obj.method);
+      if ("error" in method) return method;
+      const confirmedPrNumber = optionalPositiveInt(obj.confirmedPrNumber, "confirmedPrNumber");
+      if ("error" in confirmedPrNumber) return confirmedPrNumber;
+      const confirmedTitle = optionalText(obj.confirmedTitle, "confirmedTitle", 500);
+      if ("error" in confirmedTitle) return confirmedTitle;
+      const parsed: MergeFactoryPrToolArgs = {
+        repository: repository.value,
+        prNumber: prNumber.value,
+        expectedHeadSha: expectedHeadSha.value.toLowerCase(),
+        ...(method.value !== undefined ? { method: method.value } : {}),
+        ...(confirmedPrNumber.value !== undefined ? { confirmedPrNumber: confirmedPrNumber.value } : {}),
+        ...(confirmedTitle.value !== undefined ? { confirmedTitle: confirmedTitle.value } : {}),
+      };
+      return { args: parsed };
+    }
+    case "schedule_factory_merge_after_ready": {
+      const unknown = rejectUnknownKeys(obj, [
+        "projectKey", "repository", "prNumber", "expectedHeadSha", "instructions", "skills", "method", "createIsolatedWorktree",
+      ]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber) return prNumber;
+      const expectedHeadSha = optionalText(obj.expectedHeadSha, "expectedHeadSha", 64);
+      if ("error" in expectedHeadSha) return expectedHeadSha;
+      if (expectedHeadSha.value && (!isGitObjectId(expectedHeadSha.value) || /^0+$/.test(expectedHeadSha.value))) {
+        return { error: "expectedHeadSha must be a full non-zero Git commit SHA." };
+      }
+      const instructions = optionalText(obj.instructions, "instructions", 4000);
+      if ("error" in instructions || !instructions.value) {
+        return { error: "instructions must be a non-empty string." };
+      }
+      const skills = optionalSkills(obj.skills);
+      if ("error" in skills) return skills;
+      const method = optionalMergeMethod(obj.method);
+      if ("error" in method) return method;
+      const createIsolatedWorktree = optionalBool(obj.createIsolatedWorktree, "createIsolatedWorktree");
+      if ("error" in createIsolatedWorktree) return createIsolatedWorktree;
+      const parsed: ScheduleFactoryMergeAfterReadyToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        ...(expectedHeadSha.value !== undefined ? { expectedHeadSha: expectedHeadSha.value.toLowerCase() } : {}),
+        instructions: instructions.value,
+        ...(skills.value !== undefined ? { skills: skills.value } : {}),
+        ...(method.value !== undefined ? { method: method.value } : {}),
+        ...(createIsolatedWorktree.value !== undefined ? { createIsolatedWorktree: createIsolatedWorktree.value } : {}),
+      };
+      return { args: parsed };
+    }
+  }
+}

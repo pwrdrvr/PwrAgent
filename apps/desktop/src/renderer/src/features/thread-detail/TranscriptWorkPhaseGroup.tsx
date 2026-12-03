@@ -19,7 +19,7 @@ import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
 import { formatElapsedMs } from "./transcript-render-items";
 import { collectThreadImageGallery } from "./thread-image-gallery";
-import { buildWorkPhaseDisplayItems } from "./work-phase-display-items";
+import { buildWorkPhaseDisplayItems, continuesAssistantRun } from "./work-phase-display-items";
 
 type TranscriptWorkPhaseGroupProps = {
   active?: boolean;
@@ -107,7 +107,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
       )}
       {shouldRenderContent ? (
         <div id={hiddenRegionId} className="transcript-work-phase-group__content">
-          {displayItems.map((item) => item.type === "activityRun" ? (
+          {displayItems.map((item, index) => item.type === "activityRun" ? (
             <TranscriptActivityRun
               key={item.id}
               applications={props.applications}
@@ -121,6 +121,11 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
           ) : (
             renderEntry({
               applications: props.applications,
+              continuesAssistantRun: continuesAssistantRun(
+                displayItems[index - 1],
+                item,
+                props.parentThreadBackend,
+              ),
               directoryPaths: props.directoryPaths,
               desktopApi: props.desktopApi,
               entry: item.entry,
@@ -187,6 +192,7 @@ function TranscriptWorkPhaseGroupLabel(props: {
 
 function renderEntry(params: {
   applications?: DesktopApplicationsSnapshot;
+  continuesAssistantRun: boolean;
   directoryPaths?: string[];
   desktopApi?: Pick<
     DesktopApi,
@@ -256,6 +262,7 @@ function renderEntry(params: {
     <TranscriptMessage
       key={entry.id}
       applications={params.applications}
+      continuesAssistantRun={params.continuesAssistantRun}
       desktopApi={params.desktopApi}
       fileViewerContext={params.fileViewerContext}
       message={entry}

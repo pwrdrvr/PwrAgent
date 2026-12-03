@@ -67,7 +67,19 @@ describe("Voice manager thread", () => {
       const written = await fs.readFile(path.join(workspace, name), "utf8");
       // The mic's hover card promises these: an attention summary across
       // machines, and a new thread in a project on a named machine.
-      for (const tool of ["search_threads", "list_attention_threads", "list_instance_projects", "create_instance_thread"]) {
+      for (const tool of [
+        "search_threads",
+        "list_attention_threads",
+        "list_instance_projects",
+        "create_instance_thread",
+        "read_factory_state",
+        "read_factory_pr_evidence",
+        "focus_factory_item",
+        "assess_factory_pr",
+        "prepare_factory_pr",
+        "merge_factory_pr",
+        "schedule_factory_merge_after_ready",
+      ]) {
         expect(written).toContain(tool);
       }
       // On a launchpad, the spoken request is the new thread's task.

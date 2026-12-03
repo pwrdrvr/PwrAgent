@@ -18,6 +18,7 @@ import { cancelAppUpdateDownload, checkForAppUpdatesNow, downloadAppUpdate, inst
 import { getCurrentQuitBlockers, requestQuit } from "./quit-manager";
 import { sendStarMapCommand } from "./star-map/star-map-command-bus";
 import { readStarMapView } from "./star-map/star-map-view-registry";
+import { sendFactoryUiCommand } from "./factory-command-bus";
 import { readOperatorFocus } from "./native-voice/operator-focus-registry";
 import { createReplayClientsFromEnv } from "./testing/replay-runtime";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
@@ -89,6 +90,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
   },
     },
     starMap: { sendCommand: sendStarMapCommand, readView: readStarMapView, readFocus: readOperatorFocus },
+    factory: { sendCommand: sendFactoryUiCommand, readFocus: readOperatorFocus },
     updates: { reserveQuit: () => reserveAppUpdateQuit(), stateToken: () => readAppUpdateStateToken(), check: (source) => checkForAppUpdatesNow(source),
       download: (options) => downloadAppUpdate(options), cancelDownload: (version) => cancelAppUpdateDownload(version),
       read: () => readAppUpdateStatus(), subscribeToNotices: (listener) => subscribeAppUpdateNotices(listener),

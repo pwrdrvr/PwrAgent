@@ -343,6 +343,12 @@
      Labels (13px) and code (12px) deliberately stay fixed so the
      subordinate hierarchy survives every notch. */
   --transcript-text-size: 14px;
+
+  /* Label size for a `.button` nothing else sizes. Most component buttons
+     (toolbars, toasts, Settings rows) already set 12px themselves; this makes
+     it the default for the rest, such as dialog actions, instead of the
+     browser's 16px. Not user-adjustable. */
+  --control-text-size: 12px;
   /* Theme picker swatches (GeneralSettings): each color theme's canvas,
      sidebar, accent, and primary text, readable while any other theme
      renders. The contract test holds each to its theme block. */
@@ -7290,6 +7296,45 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   padding: 0 12px;
 }
 
+/* The label size for a `.button` nothing else sizes. `body` sets no font
+   size and `button { font: inherit }` passes the browser's 16px straight
+   through, so a bare `.button` used to draw 16px labels beside 12px
+   controls. The selector carries element specificity (0,0,1): it beats
+   that reset by coming later, and every component rule that sizes its own
+   button (`.review-status__button`, `.composer__send-submit-button`, …)
+   still wins wherever it sits in this file. */
+:is(button, a):where(.button) {
+  font-size: var(--control-text-size);
+}
+
+/* Panels that set one text size for all their content keep it on their
+   buttons. Each entry is the element that sets the size: `inherit` takes
+   the parent's size, so naming an unsized ancestor would bring 16px back.
+   Same specificity as the default above, so it must stay after it. Panels
+   sized in a feature stylesheet (`factory.css`) are listed here too: those
+   files load before or after this one depending on import order, so a
+   hand-off there would tie the default and win only by load order. */
+:where(
+  .cloudflare-setup,
+  .continue-after-review__confirm,
+  .live-work-rail,
+  .settings-aboutkv dd,
+  .codex-provider-catalog-head,
+  .settings-keyboard__notice-row,
+  .settings-field__help,
+  .settings-row__error,
+  .settings-mcp-local__field,
+  .settings-mcp-paste__status,
+  .settings-mcp-create label,
+  .settings-mcp-edit label,
+  .table-viewer-modal__empty,
+  .context-empty,
+  .factory-receipts li,
+  .factory-preparation-summary
+) :is(button, a):where(.button) {
+  font-size: inherit;
+}
+
 /* An `<a class="button">` — an external link that reads as an action, e.g. a
    release-notes or install-guide link. A native <button> centers its content
    and carries no underline for free; an inline anchor does neither, so it
@@ -7374,6 +7419,22 @@ a.button {
 .button--primary:hover:not([disabled]) {
   background: var(--accent-fill);
   color: var(--button-text);
+}
+
+/* The one destructive-action tone: every Delete, Remove, Detach, and Stop
+   button, in Settings, dialogs, Research, Resources, and Environments. The
+   tone sits on the border and label; the soft fill only answers the pointer.
+   It is one class (0,1,0) and sets no size, so a component rule sizes it, and
+   it comes after the other variants so it is the tone if one is stacked with
+   it. A dialog, banner, or toast around it keeps a neutral frame. */
+.button--danger {
+  border-color: var(--danger-border);
+  background: transparent;
+  color: var(--danger-text);
+}
+
+.button--danger:hover:not([disabled], [aria-disabled="true"]) {
+  background: var(--danger-soft);
 }
 
 .button[disabled],
@@ -11545,16 +11606,24 @@ button.stack-display__thread,
 }
 
 .pr-detach-warning-dialog__actions button {
-  border: 1px solid var(--border-subtle);
+  border-width: 1px;
+  border-style: solid;
   border-radius: 6px;
-  background: var(--bg-panel-elevated);
-  color: var(--text-primary);
   padding: 6px 10px;
   font-size: 12px;
 }
 
-.pr-detach-warning-dialog__actions button:hover,
-.pr-detach-warning-dialog__actions button:focus-visible {
+/* The neutral tone, for every action that brings none of its own. Detach's
+   `.button--danger` takes the shared danger tone instead. The `:where` keeps
+   these at the specificity they had, under each dialog's own confirm rule. */
+.pr-detach-warning-dialog__actions button:where(:not(.button--danger)) {
+  border-color: var(--border-subtle);
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+}
+
+.pr-detach-warning-dialog__actions button:where(:not(.button--danger)):hover,
+.pr-detach-warning-dialog__actions button:where(:not(.button--danger)):focus-visible {
   border-color: var(--border-strong);
 }
 
@@ -11628,12 +11697,6 @@ button.stack-display__thread,
 .snooze-custom-time-dialog__input:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
-}
-
-.pr-detach-warning-dialog__actions .button--danger {
-  border-color: var(--danger-border);
-  background: var(--danger-soft);
-  color: var(--danger-text);
 }
 
 /* Merge Pull Request… (`MergePullRequestDialog`): the detach warning's
@@ -17920,10 +17983,6 @@ button.stack-display__thread,
   font-size: 12px;
 }
 
-.env-button--danger {
-  color: var(--danger-text);
-}
-
 /* A neutral frame; the tone is on the bold lead-in (status tone belongs on
    labels, not panels). The warn variant uses the accent, which follows each
    theme's own hue. */
@@ -22523,17 +22582,6 @@ button.stack-display__thread,
   clip: rect(0 0 0 0);
   clip-path: inset(50%);
   white-space: nowrap;
-}
-
-/* Shared by the profile Delete button and the confirm dialogs that
-   follow it (and by the Plugins pane's remove action). */
-.settings-danger-button {
-  border-color: var(--danger-border);
-  color: var(--danger-text);
-}
-
-.settings-danger-button:hover:not([disabled]) {
-  background: var(--danger-soft);
 }
 
 /* ------------------------------------------------------------------
@@ -34471,6 +34519,56 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   margin-top: 0;
 }
 
+/* Assistant commentary that follows other commentary in a work group. The
+   run's first message carries the label, so this one spends no line on a
+   header: its time and copy control sit at the top right and show on hover
+   or keyboard focus. */
+.transcript-message--run-continuation {
+  position: relative;
+}
+
+.transcript-message--run-continuation > .transcript-message__header {
+  position: absolute;
+  top: 4px;
+  inset-inline-end: 0;
+  padding-inline-start: 8px;
+  background: color-mix(in srgb, var(--bg-app) 92%, transparent);
+  opacity: 0;
+}
+
+.transcript-message--run-continuation:hover > .transcript-message__header,
+.transcript-message--run-continuation:focus-within > .transcript-message__header {
+  opacity: 1;
+}
+
+.transcript-message--run-continuation > .transcript-message__text {
+  margin-top: 0;
+}
+
+.transcript-message__role--hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Without hover the header stays in the flow, so its controls are reachable. */
+@media (hover: none) {
+  .transcript-message--run-continuation > .transcript-message__header {
+    position: static;
+    justify-content: flex-end;
+    padding-inline-start: 0;
+    background: transparent;
+    opacity: 1;
+  }
+
+  .transcript-message--run-continuation > .transcript-message__text {
+    margin-top: 4px;
+  }
+}
+
 /* A real box, so the open group's toggle has something to pin within: under
    `display: contents` its containing block was the whole transcript and it
    could never unpin. Its children were already flex items of a column with
@@ -39545,6 +39643,12 @@ ul.transcript-message__list > li::marker {
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
+}
+
+/* Its buttons match the 28px switch beside them rather than the 34px
+   dialog-footer default. */
+.mcp-access-panel__row-actions .button {
+  min-height: 28px;
 }
 
 .mcp-access-panel__empty {
@@ -54010,7 +54114,6 @@ button.composer__subthread-source-parent:hover {
 .composer__setup .composer__toggle,
 .composer__setup .composer__fold-slot .composer-dropdown__button,
 .composer__setup .composer__fold-slot .composer__fixed-value,
-.composer__setup .composer__fold-slot .composer__action-button,
 .composer__setup .composer__fold-slot .composer__application-button {
   border-color: transparent;
   background: transparent;
@@ -54020,7 +54123,6 @@ button.composer__subthread-source-parent:hover {
 .composer__setup .composer__toggle:focus-visible:not(.is-active),
 .composer__setup .composer__fold-slot .composer-dropdown__button:hover,
 .composer__setup .composer__fold-slot .composer-dropdown--open .composer-dropdown__button,
-.composer__setup .composer__fold-slot .composer__action-button:hover:not(:disabled),
 .composer__setup .composer__fold-slot .composer__application-button:hover {
   border-color: transparent;
   background: var(--bg-panel-hover);
@@ -55572,30 +55674,6 @@ button.composer__subthread-source-parent:hover {
   font-size: 13px;
 }
 
-.composer__action-button {
-  min-height: 34px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 14px;
-}
-
-.composer__action-button:hover,
-.composer__action-button:focus-visible {
-  border-color: var(--accent-border);
-}
-
-.composer__action-button:disabled {
-  color: var(--text-secondary);
-  cursor: default;
-}
-
 /* Draft `@`-referenced directory (linked to the thread when the turn is
    sent). Informational — the reference is removed by deleting the path
    from the draft text, so the chip has no close affordance. */
@@ -55719,16 +55797,6 @@ button.composer__subthread-source-parent:hover {
   .composer__file-upload-ring-fill {
     transition: none;
   }
-}
-
-.composer__action-button--busy {
-  min-width: 54px;
-}
-
-.composer__action-button--danger {
-  border-color: var(--danger-border);
-  background: var(--danger-soft);
-  color: var(--danger-text);
 }
 
 /* =============================================}
@@ -66515,6 +66583,20 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .review-status__state[data-status="handled"],
 .review-finding-state[data-status="addressed"] {
   color: var(--success-text);
+}
+
+/* A review that never ran: the label and its dot carry the error tone. */
+.review-status__state[data-status="could-not-run"] {
+  color: var(--danger-text);
+}
+
+.review-status__state[data-status="could-not-run"] .review-status__dot {
+  background: var(--danger-text);
+}
+
+.review-status__reason {
+  color: var(--text-secondary);
+  font-weight: 500;
 }
 
 .review-status__state[data-status="dismissed"],

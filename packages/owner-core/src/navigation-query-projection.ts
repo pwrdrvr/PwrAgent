@@ -128,6 +128,9 @@ export type NavigationQueryIndex = {
 };
 
 type ProjectionIndex = {
+  filedThreads: Set<string>;
+  filedChildren: Map<string, number>;
+  filedViewerChildren: Map<string, number>;
   threadsByIdentity: Map<string, NavigationThreadSummary>;
   threadsByLegacyKey: Map<string, NavigationThreadSummary>;
   /** Local-only (`!thread.federation`) legacy key → position in `index.threads`, for O(1) signal-key deltas. */
@@ -471,7 +474,7 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
     threads[threads.length - 1] = row;
   }
   certifiedCollections.add(Object.freeze(threads));
-  const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index })) };
+  const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index, inSettled: sidebarSettledResolver(projection) })) };
   const sameKeys = setsEqual(inputRequestThreadKeys, index.inputRequestThreadKeys);
   const sameApprovalKeys = requestKindKeys?.approvalRequestThreadKeys === undefined
     || setsEqual(requestKindKeys.approvalRequestThreadKeys, index.approvalRequestThreadKeys);
@@ -529,7 +532,12 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
       }
     }
   }
+  // Count an addition after filing it and a removal before dropping its filing.
+  if (added && isolatedMemberIsFiled(row, directory?.row, next, projection)) {
+    bytes += adjustFiledMember(projection, row, 1);
+  }
   bytes += adjustThreadCounts(counts, projection, row, sign, added ? next : index);
+  if (!added && projection.filedThreads.has(identity)) bytes += adjustFiledMember(projection, row, -1);
   const changedSignalKeys = new Set<string>();
   collectChangedKeys(index.inputRequestThreadKeys, nextIndexKeys, changedSignalKeys);
   collectChangedKeys(index.approvalRequestThreadKeys, nextApprovalKeys, changedSignalKeys);
@@ -592,17 +600,9 @@ function adjustThreadCounts(
   const parent = parentIdentity(member, projection.parentCandidates);
   if (parent) {
     const id = identityKey(parent);
-    const before = projection.childCountByParent.get(id) ?? 0;
-    const count = before + sign;
-    bytes += 2 * id.length * (Number(Boolean(count)) - Number(Boolean(before)));
-    if (count) projection.childCountByParent.set(id, count);
-    else projection.childCountByParent.delete(id);
-    if (parent.ownerInstanceId) {
-      const before = projection.viewerChildCountByParent.get(id) ?? 0;
-      const viewerCount = before + sign;
-      bytes += 2 * id.length * (Number(Boolean(viewerCount)) - Number(Boolean(before)));
-      if (viewerCount) projection.viewerChildCountByParent.set(id, viewerCount);
-      else projection.viewerChildCountByParent.delete(id);
+    bytes += adjustChildCount(projection.childCountByParent, id, sign);
+    if (parent.ownerInstanceId && navigationIdentity(member).ownerInstanceId !== parent.ownerInstanceId) {
+      bytes += adjustChildCount(projection.viewerChildCountByParent, id, sign);
     }
   }
   const now = indexNow(index);
@@ -610,7 +610,7 @@ function adjustThreadCounts(
   const hasInputRequest = index ? threadHasUserInputRequest(member, index) : false;
   const needsInput = (index ? threadNeedsInput(member, index) : false) || hasApproval || hasInputRequest;
   const hasOpenQuestion = threadHasOpenQuestion(member, index);
-  const inAttention = isNavigationThreadInAttention(member, { now, needsInput, hasOpenQuestion });
+  const inAttention = !sidebarSettledResolver(projection)(member) && isNavigationThreadInAttention(member, { now, needsInput, hasOpenQuestion });
   const snoozed = isThreadSnoozed(member, now);
   const running = isActive(member);
   counts.total += sign;
@@ -692,9 +692,11 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   let ownersChanged = false;
   let bytes = previous.bytes;
   let sameLensOrder = !evaluatedAtAdvanced;
+  let sameAttentionGeometry = !evaluatedAtAdvanced;
+  let filingChanged = false;
   let attentionRows = !evaluatedAtAdvanced && index.observedAt !== undefined && observedAt > index.observedAt
     ? new Map<string, NavigationAttentionRowEdit>() : undefined;
-  const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index })) };
+  const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index, inSettled: sidebarSettledResolver(projection) })) };
   const nextIndexKeys = sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys);
   const nextApprovalKeys = sameApprovalKeys ? index.approvalRequestThreadKeys : detachSnapshotKeys(requestKindKeys!.approvalRequestThreadKeys!);
   const nextUserInputKeys = sameUserInputKeys ? index.userInputRequestThreadKeys : detachSnapshotKeys(requestKindKeys!.userInputRequestThreadKeys!);
@@ -709,8 +711,12 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   for (const position of replacements.keys()) {
     const old = index.threads[position]!;
     const row = detached[position]!;
+    const sameGeometry = attentionGeometryMatches(old, row);
+    filingChanged ||= isSettledDirectoryRoot(old) !== isSettledDirectoryRoot(row)
+      || (!sameGeometry && projection.filedThreads.size > 0);
+    sameAttentionGeometry &&= sameGeometry;
     if (attentionRows) {
-      if (attentionGeometryMatches(old, row)) attentionRows.set(navigationAttentionIdentity(row), { row, position });
+      if (sameAttentionGeometry) attentionRows.set(navigationAttentionIdentity(row), { row, position });
       else attentionRows = undefined;
     }
     ownersChanged ||= row.parentThreadInstanceId !== old.parentThreadInstanceId;
@@ -745,9 +751,10 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
     ...(nextUserInputKeys !== undefined ? { userInputRequestThreadKeys: nextUserInputKeys } : {}),
     ...(nextQuestionKeys !== undefined ? { openQuestionThreadKeys: nextQuestionKeys } : {}),
   });
+  if (filingChanged) bytes += refreshSidebarFiling(next, projection);
   const token = Symbol("navigation-index");
   snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: undefined,
-    acceleration: { projection }, bytes, counts: !evaluatedAtAdvanced ? compactThreadCounts(counts) : undefined,
+    acceleration: { projection }, bytes, counts: sameAttentionGeometry ? compactThreadCounts(counts) : undefined,
     rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
     attentionDelta: attentionRows && { from: previous.token, rows: attentionRows } });
   return next;
@@ -886,6 +893,7 @@ function isOrdinaryThread(thread: NavigationThreadSummary): boolean {
  * and the walk stops at the same 32 levels the group budget allows.
  */
 function lensRootResolver(params: {
+  filedThreads: ReadonlySet<string>;
   threadsByIdentity: ReadonlyMap<string, NavigationThreadSummary>;
   parentCandidates: ReadonlyMap<string, readonly NavigationThreadSummary[]>;
 }): (thread: NavigationThreadSummary) => NavigationThreadSummary {
@@ -898,7 +906,7 @@ function lensRootResolver(params: {
     for (let depth = 0; depth < 32; depth += 1) {
       const parent = parentIdentity(root, params.parentCandidates);
       const parentThread = parent ? params.threadsByIdentity.get(identityKey(parent)) : undefined;
-      if (!parentThread || visited.has(parentThread)) break;
+      if (!parentThread || params.filedThreads.has(threadKey(parentThread)) || visited.has(parentThread)) break;
       visited.add(parentThread);
       root = parentThread;
     }
@@ -1053,6 +1061,99 @@ function settledThreadResolver(parentThreadOf: (thread: NavigationThreadSummary)
   };
 }
 
+/** The caller certified a single leaf and at most one project for this edit.
+ * Only a chain that reaches a settle needs its project boundary checked. */
+function isolatedMemberIsFiled(row: NavigationThreadSummary, directory: NavigationDirectorySummary | undefined,
+  index: NavigationQueryIndex, projection: ProjectionIndex): boolean {
+  if (isSettledDirectoryRoot(row)) return true;
+  if (!row.parentThreadId || !projection.filedThreads.size) return false;
+  const ancestors: string[] = [];
+  const reachesSettle = settledThreadResolver((thread) => {
+    const parent = parentIdentity(thread, projection.parentCandidates);
+    const ancestor = parent && projection.threadsByIdentity.get(identityKey(parent));
+    if (ancestor) ancestors.push(directoryThreadKey(ancestor));
+    return ancestor;
+  })(row);
+  if (!reachesSettle) return false;
+  return directory
+    ? ancestors.every((key) => directory.threadKeys.includes(key))
+    : !index.directories.some((project) => ancestors.some((key) => project.threadKeys.includes(key)));
+}
+
+function adjustChildCount(map: Map<string, number>, key: string, sign: number): number {
+  const before = map.get(key) ?? 0;
+  const after = before + sign;
+  if (after) map.set(key, after);
+  else map.delete(key);
+  return 2 * key.length * (Number(Boolean(after)) - Number(Boolean(before)));
+}
+
+function adjustFiledMember(projection: Pick<ProjectionIndex, "filedThreads" | "filedChildren" | "filedViewerChildren" | "parentCandidates">,
+  row: NavigationThreadSummary, sign: 1 | -1): number {
+  const key = threadKey(row);
+  if (sign === 1) projection.filedThreads.add(key);
+  else projection.filedThreads.delete(key);
+  let bytes = 2 * key.length * sign;
+  const parent = parentIdentity(row, projection.parentCandidates);
+  if (parent && isOrdinaryThread(row)) {
+    const parentKey = identityKey(parent);
+    bytes += adjustChildCount(projection.filedChildren, parentKey, sign);
+    if (parent.ownerInstanceId && navigationIdentity(row).ownerInstanceId !== parent.ownerInstanceId) {
+      bytes += adjustChildCount(projection.filedViewerChildren, parentKey, sign);
+    }
+  }
+  return bytes;
+}
+
+/** A thread stays eligible when any project presents it outside Settled. */
+function buildSidebarFiling(index: NavigationQueryIndex, projection: Pick<ProjectionIndex,
+  "threadsByIdentity" | "threadsByLegacyKey" | "parentCandidates">) {
+  const filedThreads = new Set<string>();
+  const filedChildren = new Map<string, number>();
+  const filedViewerChildren = new Map<string, number>();
+  const filing = { filedThreads, filedChildren, filedViewerChildren, parentCandidates: projection.parentCandidates };
+  if (index.threads.some(isSettledDirectoryRoot)) {
+    const placement = new Map<NavigationThreadSummary, boolean>();
+    for (const directory of index.directories) {
+      const members = directoryMemberThreads(directory, projection.threadsByLegacyKey);
+      const sections = directoryThreadSections(members, directoryParentResolver(members, projection.parentCandidates), indexNow(index));
+      for (const row of members) placement.set(row, placement.get(row) !== false && sections.inSettled(row));
+    }
+    const unassigned = settledThreadResolver((row) => {
+      const parent = parentIdentity(row, projection.parentCandidates);
+      const ancestor = parent && projection.threadsByIdentity.get(identityKey(parent));
+      return ancestor && !placement.has(ancestor) ? ancestor : undefined;
+    });
+    for (const row of index.threads) {
+      if (!(placement.get(row) ?? unassigned(row))) continue;
+      adjustFiledMember(filing, row, 1);
+    }
+  }
+  return { filedThreads, filedChildren, filedViewerChildren };
+}
+
+function refreshSidebarFiling(index: NavigationQueryIndex, projection: ProjectionIndex): number {
+  const keyBytes = (filing: Pick<ProjectionIndex, "filedThreads" | "filedChildren" | "filedViewerChildren">) => {
+    let bytes = 0;
+    for (const keys of [filing.filedThreads, filing.filedChildren.keys(), filing.filedViewerChildren.keys()]) {
+      for (const key of keys) bytes += 2 * key.length;
+    }
+    return bytes;
+  };
+  const filed = buildSidebarFiling(index, projection);
+  const delta = keyBytes(filed) - keyBytes(projection);
+  Object.assign(projection, filed);
+  return delta;
+}
+
+function sidebarSettledResolver(projection: Pick<ProjectionIndex, "filedThreads">) {
+  return (row: NavigationThreadSummary) => projection.filedThreads.size > 0 && projection.filedThreads.has(threadKey(row));
+}
+
+export function sidebarThreadIsFiled(index: NavigationQueryIndex) {
+  return sidebarSettledResolver(snapshots.get(index)?.acceleration.projection ?? buildProjectionIndex(index));
+}
+
 /** The local trays Settle files away, independent of pages and project filters. */
 export function navigationSettledThreadResolver(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }) {
   if (!index.threads.some((thread) => !thread.federation && isSettledDirectoryRoot(thread))) return () => false;
@@ -1097,7 +1198,8 @@ export function navigationSettledThreadKeys(index: NavigationQueryIndex): Readon
 
 export function isExplicitSettledPrRequest(request: NavigationQueryRequest): boolean {
   const { query } = request;
-  return request.readReason === "demand" && (query.kind === "exact" || query.kind === "children"
+  return request.readReason === "demand" && (query.kind === "exact" && !query.settled
+    || query.kind === "children" && (query.directoryKey !== undefined || !query.settled)
     || query.kind === "directory" && query.settled === "only");
 }
 
@@ -1285,6 +1387,7 @@ function countsForThreads(
   threads: readonly NavigationThreadSummary[],
   options: {
     backends?: boolean;
+    inSettled?: (thread: NavigationThreadSummary) => boolean;
     index?: AttentionCountIndexContext;
   } = {},
 ): NavigationCounts {
@@ -1310,7 +1413,7 @@ function countsForThreads(
     const hasInputRequest = options.index ? threadHasUserInputRequest(thread, options.index) : false;
     const needsInput = (options.index ? threadNeedsInput(thread, options.index) : false) || hasApproval || hasInputRequest;
     const hasOpenQuestion = threadHasOpenQuestion(thread, options.index);
-    const inAttention = isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion });
+    const inAttention = !options.inSettled?.(thread) && isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion });
     const snoozed = isThreadSnoozed(thread, now);
     const threadActive = isActive(thread);
     const threadUnread = thread.inbox.inInbox && !snoozed;
@@ -1755,7 +1858,7 @@ function buildDirectoryRows(params: {
       ...(directory.localAvailability
         ? { localAvailability: directory.localAvailability }
         : {}),
-      counts: countsForThreads(memberThreads, { index: params.snapshot }),
+      counts: countsForThreads(memberThreads, { index: params.snapshot, inSettled: sections?.inSettled }),
       ...(params.includeMembershipRevision ? { ownerMembershipRevision: navigationDirectoryMembershipRevision(directory.key,
         memberThreads.filter((thread) => !thread.federation).map((thread) => buildThreadIdentityKey(thread.source, thread.id))) } : {}),
       pinnedRootCount,
@@ -2015,6 +2118,7 @@ function preservesBrowsingLensOrder(old: NavigationThreadSummary, row: Navigatio
 function attentionGeometryMatches(old: NavigationThreadSummary, row: NavigationThreadSummary): boolean {
   return old.id === row.id && old.source === row.source && isOrdinaryThread(old) === isOrdinaryThread(row)
     && old.parentThreadId === row.parentThreadId && old.parentThreadBackend === row.parentThreadBackend
+    && isSettledDirectoryRoot(old) === isSettledDirectoryRoot(row)
     && old.parentThreadInstanceId === row.parentThreadInstanceId && old.projectKey === row.projectKey
     && isDeepStrictEqual(old.federation, row.federation) && isDeepStrictEqual(old.handoffOrigin, row.handoffOrigin)
     && isDeepStrictEqual(old.linkedDirectories, row.linkedDirectories);
@@ -2102,6 +2206,7 @@ function starMapSignals(thread: NavigationThreadSummary, index: NavigationQueryI
 }
 
 function selectQueryThreads(params: {
+  filedThreads: Set<string>;
   query: NavigationQuery;
   index: NavigationQueryIndex;
   threadsByIdentity: Map<string, NavigationThreadSummary>;
@@ -2121,6 +2226,7 @@ function selectQueryThreads(params: {
   lensRootOf?: (thread: NavigationThreadSummary) => NavigationThreadSummary;
 }): NavigationThreadSummary[] {
   const query = params.query;
+  const inSettled = sidebarSettledResolver(params);
   const now = indexNow(params.index);
   if (query.kind === "children") {
     const key = identityKey(query.parent);
@@ -2136,6 +2242,7 @@ function selectQueryThreads(params: {
     const detachedSettled = members && query.settled === "exclude" ? params.detachedSettled : undefined;
     const detachedSnoozed = members && query.snoozed === "exclude" ? params.detachedSnoozed : undefined;
     const children = candidates.filter((thread) => (!members || members.has(thread))
+      && !(query.settled === "exclude" && !members && inSettled(thread))
       && !detachedSettled?.has(thread)
       && !detachedSnoozed?.has(thread)
       && (params.childrenByParent !== undefined || (isOrdinaryThread(thread)
@@ -2185,6 +2292,7 @@ function selectQueryThreads(params: {
     const rootOf = params.lensRootOf;
     const threads = ordinaryThreads
       .filter((thread) => {
+        if (inSettled(thread)) return false;
         if (query.lens === "attention" && !matchesAttentionScope(thread, query, params.index)) return false;
         // A subtree follows its root, so a pinned thread's children render
         // in its tray in the Pinned group and never orphaned in the list.
@@ -2284,14 +2392,14 @@ function selectQueryThreads(params: {
     const parent = parentOf ? parentOf(thread) : parentIdentity(thread, params.parentCandidates);
     if (query.includeAncestry && parent) {
       const parentThread = params.threadsByIdentity.get(identityKey(parent));
-      if (parentThread) addWithAncestry(parentThread);
+      if (parentThread && !(query.settled && inSettled(parentThread))) addWithAncestry(parentThread);
     }
     selected.set(key, thread);
     visiting.delete(key);
   };
   for (const identity of query.identities.slice(0, NAVIGATION_QUERY_MAX_PAGE_ROWS)) {
     const thread = params.threadsByIdentity.get(identityKey(identity));
-    if (thread) addWithAncestry(thread);
+    if (thread && !(query.settled === "exclude" && inSettled(thread))) addWithAncestry(thread);
   }
   return [...selected.values()];
 }
@@ -2356,13 +2464,13 @@ function buildHomeProjects(
   return homes;
 }
 
+function directoryThreadKey(thread: NavigationThreadSummary): string {
+  return thread.federation?.ref.target.scope === "remote"
+    ? federatedThreadIdentityKey(thread.federation.ref) : buildThreadIdentityKey(thread.source, thread.id);
+}
+
 function buildThreadsByLegacyKey(index: NavigationQueryIndex): Map<string, NavigationThreadSummary> {
-  return new Map(
-    index.threads.map((thread) => [
-      thread.federation?.ref.target.scope === "remote" ? federatedThreadIdentityKey(thread.federation.ref) : buildThreadIdentityKey(thread.source, thread.id),
-      thread,
-    ]),
-  );
+  return new Map(index.threads.map((thread) => [directoryThreadKey(thread), thread]));
 }
 
 function buildParentCandidates(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }): Map<string, NavigationThreadSummary[]> {
@@ -2527,7 +2635,7 @@ function buildProjectionIndex(index: NavigationQueryIndex, onWork?: NavigationPr
     checkoutProjects,
     workspaceProjects,
   };
-  return { ...maps, ...(includeChildCounts ? buildChildCounts(index.threads, maps, onWork)
+  return { ...maps, ...buildSidebarFiling(index, maps), ...(includeChildCounts ? buildChildCounts(index.threads, maps, onWork)
     : { childCountByParent: new Map<string, number>(), viewerChildCountByParent: new Map<string, number>() }) };
 }
 
@@ -2786,11 +2894,12 @@ export function projectRetainedAttention(params: {
   const retained = previous?.rows.fork();
   const initial: AttentionPageRow[] = [];
   const filter = query.filter?.trim().toLowerCase();
+  const inSettled = sidebarSettledResolver(projection);
   const inputs = previous ? previous.changed.values() : attentionRowInputs(index.threads);
   params.onMembership?.(previous?.changed.size ?? index.threads.length);
   for (const { row: thread, position: inputOrder } of inputs) {
     const key = threadKey(thread);
-    if (!isOrdinaryThread(thread) || !matchesAttentionScope(thread, query, index)
+    if (!isOrdinaryThread(thread) || inSettled(thread) || !matchesAttentionScope(thread, query, index)
       || (filter && !thread.title.toLowerCase().includes(filter)
         && !thread.linkedDirectories.some((directory) => directory.path.toLowerCase().includes(filter)))) {
       retained?.set(key, undefined);
@@ -2805,9 +2914,9 @@ export function projectRetainedAttention(params: {
       rank: order?.members.get(navigationAttentionIdentity(thread))?.rank,
       git: needsGitProof ? attentionGitInputs(thread, checkoutProject, checkoutRevisions) : undefined,
       row: projectNavigationRow({
-        childCount: projection.childCountByParent.get(key) ?? 0,
+        childCount: (projection.childCountByParent.get(key) ?? 0) - (projection.filedChildren.get(key) ?? 0),
         viewerChildCount: request.inventory === "viewer" && navigationIdentity(thread).ownerInstanceId
-          ? projection.viewerChildCountByParent.get(key) ?? 0 : undefined,
+          ? (projection.viewerChildCountByParent.get(key) ?? 0) - (projection.filedViewerChildren.get(key) ?? 0) : undefined,
         needsInput: threadNeedsInput(thread, index),
         hasOpenQuestion: threadHasOpenQuestion(thread, index),
         repositories: projection.repositories, checkoutProject,
@@ -2821,7 +2930,8 @@ export function projectRetainedAttention(params: {
   const rows = retained ?? NavigationAttentionPageRows.from(initial);
   const git = needsGitProof ? rows.gitInputs : undefined;
   const directoryGitProof = git && finishDirectoryGitProof(index, new Map(), git.paths, git.checkouts);
-  const counts = snapshot ? (snapshot.counts ??= countsForThreads(index.threads, { index })) : countsForThreads(index.threads, { index });
+  const counts = snapshot?.counts ?? countsForThreads(index.threads, { index, inSettled });
+  if (snapshot) snapshot.counts = counts;
   return { rows, directoryGitProof,
     materialization: { coverage: index.coverage ?? { state: "complete" },
       counts: { ...counts }, directories: [], entries: [],
@@ -2876,7 +2986,7 @@ export function projectNavigationQuery(params: {
     ? buildChildCounts(scopedMembers, prepared, onWork, pinnedSettledChildCounts)
     : snapshot?.acceleration.projection ?? buildChildCounts(params.index.threads, prepared, onWork));
   const lensRootOf = query.kind === "lens" && query.roots
-    ? lensRootResolver({ threadsByIdentity, parentCandidates }) : undefined;
+    ? lensRootResolver(prepared) : undefined;
   // Stable row patches transfer the projection maps only while directory geometry
   // is unchanged. A new inventory or an uncertified input must establish fresh provenance.
   const entrySources = snapshot?.acceleration.projection && params.entrySources;
@@ -2906,6 +3016,7 @@ export function projectNavigationQuery(params: {
     })()
     : undefined;
   const selectedThreads = previousOrder ? previousOrder.map(({ row }) => threadsByIdentity.get(identityKey(row.ref))!) : selectQueryThreads({
+    filedThreads: prepared.filedThreads,
     query,
     index: params.index,
     threadsByIdentity,
@@ -3011,11 +3122,18 @@ export function projectNavigationQuery(params: {
   const pullRequestPositions: number[] = [];
   const omitPullRequests = threadLink || (query.kind === "group-members" && query.membershipOnly)
     || query.kind === "directory-index" || query.kind === "star-map-geometry";
+  const activeTray = query.kind === "lens" || (query.kind === "exact" && query.settled === "exclude")
+    || (query.kind === "children" && query.settled === "exclude" && !query.directoryKey);
+  // The selected row and remote child pages can also supply the live row's
+  // disclosure count, independently of the page owning lens membership.
+  const activeChildCount = activeTray || (params.request.consumer === "main-sidebar"
+    && ((query.kind === "exact" && !query.ancestryScope) || (query.kind === "children" && !query.directoryKey)));
   const entries = selectedThreads.map((thread, index): NavigationQueryEntry => {
     const defer = params.deferPullRequests && !omitPullRequests && !thread.federation && Boolean(thread.prs?.length);
     if (defer) pullRequestPositions.push(index);
     const parent = parentIdentity(thread, parentCandidates);
-    const placementParent = attentionMemberKeys && parent && !attentionMemberKeys.has(identityKey(parent))
+    const placementParent = parent && ((activeTray && prepared.filedThreads.has(identityKey(parent)))
+      || (attentionMemberKeys && !attentionMemberKeys.has(identityKey(parent))))
       ? undefined
       : directoryParentOf
         ? (directorySections
@@ -3024,12 +3142,12 @@ export function projectNavigationQuery(params: {
       : query.kind === "exact" && query.includeAncestry
       ? availableParentIdentity(thread, parentCandidates, params.index.coverage) : parent;
     const identity = threadKey(thread);
-    const childCount = childCountByParent.get(identity) ?? 0;
+    const childCount = (childCountByParent.get(identity) ?? 0) - (activeChildCount ? prepared.filedChildren.get(identity) ?? 0 : 0);
     const settledChildCount = settledChildCounts.get(identity)
       ?? (placementParent === undefined ? pinnedSettledChildCounts?.get(identity) : undefined);
     const snoozedChildCount = snoozedChildCounts.get(identity);
     const viewerChildCount = params.request.inventory === "viewer" && navigationIdentity(thread).ownerInstanceId
-      ? viewerChildCountByParent.get(identity) ?? 0 : undefined;
+      ? (viewerChildCountByParent.get(identity) ?? 0) - (activeChildCount ? prepared.filedViewerChildren.get(identity) ?? 0 : 0) : undefined;
     const needsInput = threadNeedsInput(thread, params.index);
     const hasOpenQuestion = threadHasOpenQuestion(thread, params.index);
     const parentOwner = thread.parentThreadInstanceId ?? parent?.ownerInstanceId;
@@ -3049,6 +3167,20 @@ export function projectNavigationQuery(params: {
     const siblingOrder = siblingOrders.get(identity);
     const attentionRank = params.attentionOrder?.members.get(navigationAttentionIdentity(thread))?.rank;
     const placement: NavigationQueryEntry["placement"] = placementParent ? { kind: "child", parent: placementParent } : { kind: "root" };
+    if (placement.kind === "root" && thread.parentThreadId && query.kind === "exact"
+      && query.includeAncestry && directoryParentOf) {
+      const ancestors: NavigationIdentity[] = [];
+      const visited = new Set([thread]);
+      let ancestor = directoryParentOf(thread);
+      while (ancestor && ancestors.length < 32) {
+        const summary = threadsByIdentity.get(identityKey(ancestor));
+        if (!summary || visited.has(summary)) break;
+        ancestors.push(ancestor);
+        visited.add(summary);
+        ancestor = directoryParentOf(summary);
+      }
+      placement.directoryAncestors = ancestors;
+    }
     const entry = old && old.row === row && old.orderKey === orderKey && old.siblingOrder === siblingOrder
       && old.attentionRank === attentionRank && isDeepStrictEqual(old.placement, placement) ? old : {
         row, orderKey,
@@ -3106,7 +3238,8 @@ export function projectNavigationQuery(params: {
     // Both pages count every owner thread, so both can say which providers
     // the owner uses. Provider chips hide while that is a single provider.
     counts: countsThreads === params.index.threads && query.kind === "lens" && snapshot
-      ? { ...(snapshot.counts ??= countsForThreads(countsThreads, { index: params.index })) } : countsForThreads(countsThreads, {
+      ? { ...(snapshot.counts ??= countsForThreads(countsThreads, { index: params.index, inSettled: sidebarSettledResolver(prepared) })) } : countsForThreads(countsThreads, {
+      inSettled: sidebarSettledResolver(prepared),
       index: params.index,
       backends: query.kind === "directory-index"
         || (query.kind === "star-map" && query.projectKey === undefined),

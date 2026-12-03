@@ -907,7 +907,6 @@ export function CompactComposer(props: CompactComposerProps) {
               aria-label="Thread settings"
               className={[
                 "compact-composer__chip",
-                "compact-composer__chip--more",
                 "tooltip-target",
                 menuOpen ? "is-open" : "",
               ].filter(Boolean).join(" ")}

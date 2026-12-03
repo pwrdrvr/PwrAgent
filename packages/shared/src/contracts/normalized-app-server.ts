@@ -303,6 +303,24 @@ export type AppServerReviewOutput = {
   overall_confidence_score?: number;
 };
 
+/** What a reviewer may name as the reason it could not review. */
+export const REVIEW_COULD_NOT_RUN_REASONS = ["access_denied", "sandbox", "missing_context", "other"] as const;
+
+/**
+ * Why a review produced no verdict. `no_verdict` is PwrAgent's own reason:
+ * the reviewer finished without submitting a result or reporting why.
+ */
+export type AppServerReviewCouldNotRunReason = (typeof REVIEW_COULD_NOT_RUN_REASONS)[number] | "no_verdict";
+
+/**
+ * A review that did not happen. It is not a verdict: it never counts as a
+ * completed review, and it carries no findings.
+ */
+export type AppServerReviewCouldNotRun = {
+  reason: AppServerReviewCouldNotRunReason;
+  explanation: string;
+};
+
 /**
  * Identity of the pull request a review was about. Deliberately carries no
  * check, review, or merge status: this is frozen at review start and a status
@@ -1287,6 +1305,8 @@ export type AppServerThreadReviewEntry = {
    */
   context?: AppServerReviewContext;
   output?: AppServerReviewOutput;
+  /** Set instead of `output` when the reviewer could not review. */
+  couldNotRun?: AppServerReviewCouldNotRun;
   /** Owner proof paired with the terminal artifact for restart recovery. */
   pinnedBranchReview?: { attemptId: string; verdict: PinnedBranchReviewVerdict };
   turn?: AppServerThreadTurnMetadata;
@@ -2553,7 +2573,13 @@ export type AppServerNotification =
        * re-list watches; the event carries no watch rows.
        */
       method: "thread/prWatches/updated";
-      params: { backend: AppServerBackendKind; threadId: string; prKey?: string };
+      params: {
+        backend: AppServerBackendKind;
+        threadId: string;
+        prKey?: string;
+        /** Auto-fix changed without a change to the row's CI watch marks. */
+        ciWatchMarksChanged?: false;
+      };
     }
   | NavigationDirectoryGitStatusUpdatedNotification
   | NavigationThreadGitWorkingStateUpdatedNotification
@@ -3118,6 +3144,8 @@ export type AppServerNotification =
       method: "navigation/invalidated";
       params: {
         sourceMethod: string;
+        /** A PR watch notice that only changes Auto-fix detail. */
+        ciWatchMarksChanged?: false;
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
         threadId?: string;

@@ -14,6 +14,11 @@ import type {
   StarMapCommandResponse,
   StarMapViewSnapshot,
 } from "@pwragent/shared/contracts/star-map-tools";
+import type {
+  FactoryUiCommandInput,
+  FocusFactoryItemToolData,
+  PwrAgentFactoryResponse,
+} from "@pwragent/shared/contracts/factory-tools";
 import type { WindowShowThreadRequest } from "../shared/window-show-thread";
 import type { AppUpdateCancelResult, AppUpdateCheckResult, AppUpdateInstallResult, AppUpdateNotice, AppUpdateStatus } from "../shared/app-metadata";
 import type { ClaudeSessionReaderChild } from "./claude/claude-session-reader-contracts";
@@ -98,6 +103,10 @@ export interface OwnerHostServices {
   starMap: {
     sendCommand(command: StarMapCommandInput): Promise<StarMapCommandResponse | undefined>;
     readView(): StarMapViewSnapshot | undefined;
+    readFocus(): { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
+  };
+  factory?: {
+    sendCommand(command: FactoryUiCommandInput): Promise<PwrAgentFactoryResponse<FocusFactoryItemToolData> | undefined>;
     readFocus(): { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
   };
   updates: {

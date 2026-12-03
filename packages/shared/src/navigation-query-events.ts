@@ -82,6 +82,11 @@ const ROW_CHANGE_METHODS = new Set([
 
 /** Streamed text, token accounting and tool deltas do not refresh collection queries. */
 export function navigationQueryEventRequiresRefresh(method: string, params?: unknown): boolean {
+  if ((method === "thread/prWatches/updated" || method === "navigation/invalidated") && params && typeof params === "object") {
+    const { ciWatchMarksChanged, sourceMethod, threadId } = params as { ciWatchMarksChanged?: unknown; sourceMethod?: unknown; threadId?: unknown };
+    if (ciWatchMarksChanged === false && typeof threadId === "string" && threadId
+      && (method === "thread/prWatches/updated" || sourceMethod === "thread/prWatches/updated")) return false;
+  }
   if (method === "federation/eventStream/changed" && params && typeof params === "object"
     && "navigationContinuous" in params && params.navigationContinuous === true) return false;
   if ((method === "thread/subAgents/updated" || method === "thread/started") && params && typeof params === "object"

@@ -619,6 +619,7 @@ import {
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
+import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { DynamicToolPermissionCheck, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
 
@@ -1569,6 +1570,7 @@ export class DesktopBackendRegistry {
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
+  private factoryHandler?: PwrAgentFactoryHandler;
   private researchHandler?: ResearchAgentHandler;
   private checkoutHandler?: CheckoutToolHandler;
   private resourceCheckoutsEnabled: () => boolean = () => false;
@@ -2768,6 +2770,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
+      get factoryHandler() { return current().factoryHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
       resourceCheckoutToolMode: (thread: { backend: AppServerBackendKind; threadId?: string }) => this.resourceCheckoutToolMode(thread),
       get advertisedResearchHandler() { return current().advertisedResearchHandler; },
@@ -3409,6 +3412,12 @@ export class DesktopBackendRegistry {
     handler: PwrAgentOpenAIDecisionsHandler | null | undefined,
   ): void {
     this.openAIDecisionsHandler = handler ?? undefined;
+  }
+
+  setPwrAgentFactoryHandler(
+    handler: PwrAgentFactoryHandler | null | undefined,
+  ): void {
+    this.factoryHandler = handler ?? undefined;
   }
 
   private prepareQueuedTurnInput(entry: ThreadTurnQueueEntry): Promise<AppServerTurnInputItem[]> | undefined {
@@ -10752,6 +10761,7 @@ export class DesktopBackendRegistry {
       threadTodoHandler: this.threadTodoHandler,
       terminalOutputHandler: this.terminalOutputHandler,
       openAIDecisionsHandler: this.openAIDecisionsHandler,
+      factoryHandler: this.factoryHandler,
       researchHandler: this.advertisedResearchHandler,
       researchDecisionsReady: await this.isResearchDecisionsReady(),
       checkoutHandler: this.checkoutHandler,
@@ -20025,6 +20035,7 @@ export class DesktopBackendRegistry {
         threadTodoHandler: this.threadTodoHandler,
         terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
+        factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
         researchDecisionsReady,
         checkoutHandler: this.checkoutHandler,
@@ -23435,6 +23446,7 @@ export class DesktopBackendRegistry {
         threadTodoHandler: this.threadTodoHandler,
         terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
+        factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
         checkoutHandler: this.checkoutHandler,
         checkoutMode: this.resourceCheckoutToolMode(),

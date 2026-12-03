@@ -32,6 +32,7 @@ import {
   type AppServerBackendKind,
   type AppServerNotification,
   type AppServerReviewContext,
+  type AppServerReviewCouldNotRun,
   type AppServerReviewOutput,
   type PinnedBranchReviewVerdict,
   type AppServerReviewTarget,
@@ -63,7 +64,13 @@ import {
   prefersClaudeCodeReview,
   type NamedReviewPullRequest,
 } from "../../shared/review-command";
-import { formatReviewOutputText, parsePlainReview, parseReviewOutputText } from "../../shared/review-output";
+import {
+  formatReviewOutputText,
+  parsePlainReview,
+  parseReviewCouldNotRunText,
+  parseReviewOutputText,
+  readReviewContent,
+} from "../../shared/review-output";
 import type { CodexPwrdrvrTokenMiserActivation } from "../codex-app-server/desktop-client";
 import { getMainLogger } from "../log";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -144,6 +151,27 @@ function pinnedBranchVerdict(
   if (hasFindings || ledger.counts.keep > 0 || output?.overall_correctness === "patch is incorrect") return "findings";
   return output?.overall_correctness === "patch is correct" && output.overall_explanation.trim()
     && ledger.counts.pending === 0 ? "clear" : "inconclusive";
+}
+
+const NO_VERDICT_EXPLANATION_MAX_LENGTH = 600;
+
+/** The reviewer finished without a verdict or a report of why. */
+function noVerdictReport(output: string | undefined): AppServerReviewCouldNotRun {
+  const text = output?.trim() ?? "";
+  const report = (explanation: string): AppServerReviewCouldNotRun => ({ reason: "no_verdict", explanation });
+  if (!text) return report("The reviewer finished without submitting a verdict.");
+  // Broken review JSON says nothing a reader can use.
+  if (/^(?:```(?:json)?\s*)?\{/.test(text)) return report("The reviewer's report was not valid review JSON.");
+  if (text.length <= NO_VERDICT_EXPLANATION_MAX_LENGTH) return report(text);
+  // Never keep half of a surrogate pair at the cut.
+  const clipped = text.slice(0, NO_VERDICT_EXPLANATION_MAX_LENGTH).replace(/[\uD800-\uDBFF]$/u, "");
+  return report(`${clipped.trimEnd()}…`);
+}
+
+/** Findings, or a partial report, that a reader can still recover from the text. */
+function hasRecoverableReview(output: string | undefined): boolean {
+  const content = readReviewContent({ review: output ?? "" });
+  return content.findings.length > 0 || content.partialTitle !== undefined;
 }
 
 type ReviewSubAgentCardPatch = Partial<
@@ -349,13 +377,17 @@ export class ManagedReviewService {
     const submittedOutput = terminal.method === "turn/completed"
       ? terminal.submittedOutput ?? this.candidateLedger.submittedOutput(terminal)
       : undefined;
+    const submittedCouldNotRun = terminal.method === "turn/completed"
+      ? terminal.submittedCouldNotRun ?? this.candidateLedger.submittedCouldNotRun(terminal)
+      : undefined;
     // An early completion must carry its candidates until the start
     // acknowledgement supplies the review record and checkout root.
     const earlyCandidates = !record && ledgerSnapshot?.total ? ledgerSnapshot : undefined;
-    const evidence = submittedOutput || earlyCandidates
+    const evidence = submittedOutput || submittedCouldNotRun || earlyCandidates
       ? {
           ...terminal,
           ...(submittedOutput ? { submittedOutput } : {}),
+          ...(submittedCouldNotRun ? { submittedCouldNotRun } : {}),
           ...(earlyCandidates ? { candidateLedgerSnapshot: earlyCandidates } : {}),
         }
       : terminal;
@@ -2176,12 +2208,13 @@ export class ManagedReviewService {
     const completedAt = params.completedAt ?? Date.now();
     const completedItemOutput = this.takeManagedReviewOutput(params.record);
     if (params.method === "turn/completed") {
-      const { submittedOutput } = params;
-      const output = submittedOutput
+      const { submittedOutput, submittedCouldNotRun } = params;
+      const output = submittedOutput || submittedCouldNotRun
         ? undefined
         : await this.readManagedReviewOutput(params.record, params.output, completedItemOutput);
-      const parsedOutput = submittedOutput ?? parseReviewOutputText(output);
-      const recoveredFromLedger = !parsedOutput && parsePlainReview(output ?? "").findings.length === 0
+      const reportedCouldNotRun = submittedCouldNotRun ?? parseReviewCouldNotRunText(output);
+      const parsedOutput = reportedCouldNotRun ? undefined : submittedOutput ?? parseReviewOutputText(output);
+      const recoveredFromLedger = !reportedCouldNotRun && !parsedOutput && parsePlainReview(output ?? "").findings.length === 0
         ? buildReviewOutputFromCandidateLedger(
             ledgerSnapshot.candidates,
             {
@@ -2191,14 +2224,22 @@ export class ManagedReviewService {
           )
         : undefined;
       const parsed = parsedOutput ?? recoveredFromLedger;
-      const review = parsed
-        ? formatReviewOutputText(parsed)
-        : output ?? "Review completed without output.";
+      // A reply without a verdict or findings is not a review. Publishing it
+      // as one let a blocked reviewer's prose be marked handled.
+      const couldNotRun = reportedCouldNotRun
+        ?? (!parsed && !hasRecoverableReview(output) ? noVerdictReport(output) : undefined);
+      const review = couldNotRun
+        ? `Review could not run: ${couldNotRun.explanation}`
+        : parsed
+          ? formatReviewOutputText(parsed)
+          : output ?? "Review completed without output.";
       const pin = params.record.pinnedBranchReview;
       const pinnedBranchReview = pin ? {
         attemptId: pin.id,
-        verdict: pinnedBranchVerdict(submittedOutput ?? parseReviewOutputText(output, { exactVerdict: true }),
-          (parsed?.findings.length ?? parsePlainReview(review).findings.length) > 0, ledgerSnapshot),
+        verdict: couldNotRun
+          ? "inconclusive" as const
+          : pinnedBranchVerdict(submittedOutput ?? parseReviewOutputText(output, { exactVerdict: true }),
+              (parsed?.findings.length ?? parsePlainReview(review).findings.length) > 0, ledgerSnapshot),
       } : undefined;
       const entry: AppServerThreadReviewEntry = {
         type: "review",
@@ -2208,6 +2249,7 @@ export class ManagedReviewService {
         reviewer: reviewEntryReviewer(params.record),
         ...(params.record.context ? { context: params.record.context } : {}),
         ...(parsed ? { output: parsed } : {}),
+        ...(couldNotRun ? { couldNotRun } : {}),
         ...(pinnedBranchReview ? { pinnedBranchReview } : {}),
         turn: {
           id: params.record.turnId,
@@ -2238,6 +2280,7 @@ export class ManagedReviewService {
               // Same child-vs-parent key miss as the started item.
               data: {
                 ...(parsed ? { reviewOutput: parsed } : {}),
+                ...(couldNotRun ? { couldNotRun } : {}),
                 reviewer: entry.reviewer,
                 ...(entry.context ? { context: entry.context } : {}),
               },
@@ -2250,7 +2293,8 @@ export class ManagedReviewService {
         reviewThreadId: params.record.reviewThreadId,
         structured: Boolean(parsed),
         ...(recoveredFromLedger ? { recoveredFromCandidateLedger: true } : {}),
-        outputSource: submittedOutput ? "tool" : recoveredFromLedger ? "ledger" : output ? "text" : "none",
+        ...(couldNotRun ? { couldNotRun: couldNotRun.reason } : {}),
+        outputSource: submittedOutput || submittedCouldNotRun ? "tool" : recoveredFromLedger ? "ledger" : output ? "text" : "none",
         turnId: params.record.turnId,
         ...(ledgerSnapshot.total > 0
           ? {

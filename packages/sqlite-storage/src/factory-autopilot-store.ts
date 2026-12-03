@@ -81,6 +81,16 @@ export class SqliteFactoryAutopilotStore implements FactoryAutopilotStore {
     return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
   }
 
+  listActiveConditionalMergeRuns(limit = 100): FactoryRun[] {
+    const rows = this.state.raw.prepare(`
+      SELECT run_json FROM factory_autopilot_runs
+      WHERE json_extract(run_json, '$.conditionalMergeGate.status') IN ('waiting_turn', 'waiting_review_and_ci')
+      ORDER BY updated_at DESC, created_at DESC
+      LIMIT ?
+    `).all(limit) as Array<{ run_json: string }>;
+    return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
+  }
+
   saveRunAndObserveEntries(
     previousRevision: number | undefined,
     nextRun: FactoryRun,

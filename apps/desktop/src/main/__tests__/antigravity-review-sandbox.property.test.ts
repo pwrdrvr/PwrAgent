@@ -147,7 +147,10 @@ describe("Antigravity review prompt", () => {
     const prompt = buildManagedReviewPrompt(target, { antigravityCommands: "unavailable" });
     expect(prompt).toMatch(/shell commands are unavailable/i);
     expect(prompt).toMatch(/file-reading/);
-    expect(prompt).not.toContain("sandbox");
+    // The could-not-run guidance names "sandbox" as a reason; only the
+    // sandboxed-command guidance must be absent.
+    expect(prompt).not.toContain("terminal sandbox");
+    expect(prompt).not.toContain("sandbox bypass");
     expect(prompt).not.toContain("GIT_CONFIG_GLOBAL");
   });
 

@@ -3866,7 +3866,11 @@ describe("DesktopBackendRegistry", () => {
     if (status === "completed") {
       expect(events.filter((event) => isCompletedItemType(event, "exitedReviewMode"))).toEqual([
         expect.objectContaining({ notification: expect.objectContaining({
-          params: expect.objectContaining({ item: expect.objectContaining({ review: "Early reviewer output." }) }),
+          // Prose without a verdict is a review that could not run.
+          params: expect.objectContaining({ item: expect.objectContaining({
+            review: "Review could not run: Early reviewer output.",
+            data: expect.objectContaining({ couldNotRun: { reason: "no_verdict", explanation: "Early reviewer output." } }),
+          }) }),
         }) }),
       ]);
     } else {

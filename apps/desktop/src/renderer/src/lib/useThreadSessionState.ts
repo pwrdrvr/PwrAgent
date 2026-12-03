@@ -257,8 +257,6 @@ type ThreadSessionEntry = ThreadActiveTurnState & ThreadPendingInteractionState 
   response?: AppServerReadThreadResponse;
   /** The running turn's output is held for a provider safety review. */
   safetyBuffering?: SafetyBufferingState;
-  // Compaction resets pages, but a matching row must keep its observed order.
-  compactionOrderSources?: AppServerThreadEntry[];
   // Lightweight reading state belongs beside the bounded transcript cache.
   // ThreadView is allowed to unmount while thread navigation resolves.
   expandedTranscriptActivityIds?: string[];
@@ -616,6 +614,13 @@ function mergeTranscriptEntries(
   // user message is an ordering boundary too, even before its provider id lands.
   let mergedTurnIds = new Set<string>();
   let lastMergedTurnId: string | undefined;
+  // Live rows of a turn usually arrive in sequence order, each placed before
+  // a finished message that followed it. Every row of the turn that the last
+  // placement scanned past had a sequence no greater than that row's, so a
+  // row with a greater sequence resumes after it instead of rescanning the
+  // turn: otherwise placing a long turn's rows is quadratic in its length.
+  // Any insertion or replacement voids that proof; an append does not.
+  let timedScanResume: { turnId: string; sequence: number; index: number } | undefined;
   const recordEntryMetadata = (
     entry: AppServerThreadEntry,
     entryId: string,
@@ -678,6 +683,7 @@ function mergeTranscriptEntries(
     indexMapsDirty = false;
   };
   const insertIndexedEntry = (index: number, entry: AppServerThreadEntry): void => {
+    timedScanResume = undefined;
     merged.splice(index, 0, entry);
     recordEntryMetadata(entry, entry.id, index === merged.length - 1);
     indexMapsDirty = true;
@@ -726,6 +732,7 @@ function mergeTranscriptEntries(
           optimisticEntry,
         );
         merged[existingIndex] = replaced;
+        timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, existingIndex === merged.length - 1);
         continue;
       }
@@ -751,6 +758,7 @@ function mergeTranscriptEntries(
           optimisticEntry,
         );
         merged[matchingReviewIndex] = replaced;
+        timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, matchingReviewIndex === merged.length - 1);
         indexMapsDirty = true;
         continue;
@@ -883,40 +891,51 @@ function mergeTranscriptEntries(
       }
     }
 
-    const timedIndex =
+    let timedIndex = -1;
+    let timedScanResumable = typeof optimisticSequence === "number";
+    if (
       optimisticTurnId &&
       !isTokenUsageActivityEntry(optimisticEntry) &&
       (typeof optimisticCreatedAt === "number" || typeof optimisticSequence === "number")
-        ? merged.findIndex((entry) => {
-            if (entry.turn?.id !== optimisticTurnId) {
-              return false;
-            }
-            const entrySequence = readRendererSequence(entry);
-            if (
-              typeof entrySequence === "number" &&
-              typeof optimisticSequence === "number"
-            ) {
-              // Completion can restamp an earlier message, or omit createdAt.
-              // The live sequence is the authoritative record of observed order.
-              return entrySequence > optimisticSequence;
-            }
-            const entryCreatedAt =
-              typeof entry.createdAt === "number" ? entry.createdAt : undefined;
-            if (
-              typeof entryCreatedAt !== "number" ||
-              typeof optimisticCreatedAt !== "number"
-            ) {
-              return false;
-            }
-            if (entryCreatedAt > optimisticCreatedAt) {
-              return true;
-            }
-            if (entryCreatedAt < optimisticCreatedAt) {
-              return false;
-            }
-            return false;
-          })
-        : -1;
+    ) {
+      const resumeAt = timedScanResume
+        && timedScanResume.turnId === optimisticTurnId
+        && typeof optimisticSequence === "number"
+        && optimisticSequence >= timedScanResume.sequence
+        ? timedScanResume.index + 1
+        : 0;
+      for (let index = resumeAt; index < merged.length; index += 1) {
+        const entry = merged[index]!;
+        if (entry.turn?.id !== optimisticTurnId) {
+          continue;
+        }
+        const entrySequence = readRendererSequence(entry);
+        if (
+          typeof entrySequence === "number" &&
+          typeof optimisticSequence === "number"
+        ) {
+          // Completion can restamp an earlier message, or omit createdAt.
+          // The live sequence is the authoritative record of observed order.
+          if (entrySequence > optimisticSequence) {
+            timedIndex = index;
+            break;
+          }
+          continue;
+        }
+        // A timestamp comparison says nothing about a later row's sequence.
+        timedScanResumable = false;
+        const entryCreatedAt =
+          typeof entry.createdAt === "number" ? entry.createdAt : undefined;
+        if (
+          typeof entryCreatedAt === "number" &&
+          typeof optimisticCreatedAt === "number" &&
+          entryCreatedAt > optimisticCreatedAt
+        ) {
+          timedIndex = index;
+          break;
+        }
+      }
+    }
     // A finished turn's work goes above its answer, however late its stamp.
     // Only a turn with a terminal entry can have an answer to scan for.
     const placedIndex =
@@ -926,6 +945,13 @@ function mergeTranscriptEntries(
 
     if (placedIndex !== -1) {
       insertIndexedEntry(placedIndex, optimisticEntry);
+      if (placedIndex === timedIndex && timedScanResumable) {
+        timedScanResume = {
+          turnId: optimisticTurnId!,
+          sequence: optimisticSequence!,
+          index: placedIndex,
+        };
+      }
       continue;
     }
 
@@ -4402,6 +4428,30 @@ function sameMergePlacement(
   );
 }
 
+/**
+ * True when a new tool can join this live row: the row renders last, and no
+ * assistant message or thought of its turn has a later renderer sequence. A
+ * tool that starts after commentary belongs below that commentary, even when
+ * the merge has placed the older row underneath it.
+ */
+function isOpenLiveToolRow(
+  merged: AppServerThreadEntry[],
+  row: AppServerThreadActivityEntry,
+): boolean {
+  if (merged.at(-1)?.id !== row.id) {
+    return false;
+  }
+  const rowSequence = readRendererSequence(row);
+  if (typeof rowSequence !== "number") {
+    return true;
+  }
+  const followsRow = (entry: AppServerThreadEntry) =>
+    (entry.type === "reasoning" || (entry.type === "message" && entry.role === "assistant"))
+    && entry.turn?.id === row.turn?.id
+    && (readRendererSequence(entry) ?? -Infinity) > rowSequence;
+  return !merged.some(followsRow);
+}
+
 function upsertLiveActivityEntry(
   current: ThreadSessionEntry,
   params: {
@@ -4432,7 +4482,14 @@ function upsertLiveActivityEntry(
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
     const existing = optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
-    optimisticEntries[matchingIndex] = updateActivityEntry(existing, params.details, params.turn);
+    const updated = updateActivityEntry(existing, params.details, params.turn);
+    optimisticEntries[matchingIndex] = updated;
+    // A tool that finishes moves no row, so a last row shown open before the
+    // update stays open; the next tool joins it without merging again.
+    const verifiedAgainst = lastLiveActivityVerifiedAgainst.get(flushed.optimisticEntries);
+    if (verifiedAgainst && sameMergePlacement(existing, updated)) {
+      lastLiveActivityVerifiedAgainst.set(optimisticEntries, verifiedAgainst);
+    }
     return {
       ...flushed,
       expectOwnUpdate: true,
@@ -4475,15 +4532,20 @@ function upsertLiveActivityEntry(
   const lastOptimisticEntry = flushed.optimisticEntries[flushed.optimisticEntries.length - 1];
   const responseEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
   // New detail joins the last live tool row only while nothing renders below
-  // it. The cheap checks run first; the merge answers the rest, once per
-  // change to the response or to the other live rows.
+  // it and no commentary or thought of its turn was observed after it. Other
+  // live activity rows, such as a compaction notice, never take tools. The
+  // cheap checks run first; the merge answers the rest, once per change to
+  // the response or to the other live rows.
   const canMergeWithLastActivity =
     lastOptimisticEntry?.type === "activity" &&
+    lastOptimisticEntry.id.startsWith("live-tools-") &&
     lastOptimisticEntry.turn?.id === params.turn?.id &&
     (
       lastLiveActivityVerifiedAgainst.get(flushed.optimisticEntries) === responseEntries
-      || mergeTranscriptEntries(responseEntries, flushed.optimisticEntries)
-        .at(-1)?.id === lastOptimisticEntry.id
+      || isOpenLiveToolRow(
+        mergeTranscriptEntries(responseEntries, flushed.optimisticEntries),
+        lastOptimisticEntry,
+      )
     );
 
   if (canMergeWithLastActivity) {
@@ -5838,6 +5900,100 @@ function appendPendingAssistantMessage(
   ]);
 }
 
+const LIVE_COMPACTION_IN_PROGRESS_LABEL = "Summarizing conversation history";
+
+function readItemText(item: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = item?.[key];
+  return typeof value === "string" && value ? value : undefined;
+}
+
+/** Spellings match the Codex owner's `normalizeContextCompactionStatus`. */
+function liveCompactionStatus(
+  value: string | undefined,
+): NonNullable<AppServerThreadActivityEntry["status"]> {
+  const normalized = value?.trim().replace(/[-_\s]/g, "").toLowerCase();
+  if (normalized === "inprogress" || normalized === "running" || normalized === "started") {
+    return "in_progress";
+  }
+  if (normalized === "failed" || normalized === "error") {
+    return "failed";
+  }
+  if (
+    normalized === "cancelled"
+    || normalized === "canceled"
+    || normalized === "interrupted"
+    || normalized === "aborted"
+  ) {
+    return "cancelled";
+  }
+  return "completed";
+}
+
+/** The detail text a compaction item carries itself, without a fallback. */
+function liveCompactionDetailText(
+  backend: string,
+  item: Record<string, unknown> | undefined,
+): string | undefined {
+  if (backend === "claude") {
+    return readItemText(item, "text");
+  }
+  return readItemText(item, "error")
+    ?? readItemText(item, "summary")
+    ?? readItemText(item, "message")
+    ?? readItemText(item, "text");
+}
+
+/**
+ * Build the compaction row each owner's read returns for this live item, so
+ * the row shows now and a later read replaces it by id:
+ * - Claude's owner stores the boundary as its own row and sends its id and
+ *   label.
+ * - Codex reads name the row `context-compaction-<item id>`, and the item has
+ *   no status of its own.
+ * - The ACP normalizer and live mapper share the item's id, status, title,
+ *   summary and error.
+ */
+function liveCompactionEntry(
+  backend: string,
+  item: Record<string, unknown> | undefined,
+  turn: AppServerThreadTurnMetadata | undefined,
+): AppServerThreadActivityEntry | undefined {
+  const itemId = typeof item?.id === "string" ? item.id : undefined;
+  if (!itemId) {
+    return undefined;
+  }
+  const status = liveCompactionStatus(readItemText(item, "status"));
+  const summary = backend === "claude"
+    ? "Compacted context"
+    : readItemText(item, "title")
+      ?? (status === "completed"
+        ? "Compacted context"
+        : status === "failed"
+          ? "Context compaction failed"
+          : status === "cancelled"
+            ? "Context compaction stopped"
+            : "Compacting context");
+  const label = liveCompactionDetailText(backend, item)
+    ?? (backend === "claude"
+      ? "Compacted context"
+      : status === "completed"
+        ? "Older context was summarized"
+        : status === "in_progress"
+          ? LIVE_COMPACTION_IN_PROGRESS_LABEL
+          : summary);
+  const id = backend === "codex" ? `context-compaction-${itemId}` : itemId;
+  return {
+    type: "activity",
+    id,
+    createdAt: Date.now(),
+    summary,
+    status,
+    ...(status === "failed" ? { tone: "warning" as const } : {}),
+    details: [{ id: `${id}:detail`, kind: "read", label, status }],
+    ...(turn ? { turn } : {}),
+  };
+}
+
 function reviewEntryFromCompletedItem(params: {
   turnId?: string;
   item?: {
@@ -6731,10 +6887,9 @@ function transitionTransientMessagesAtBoundary(
   current: ThreadSessionEntry,
   notification: AppServerNotification
 ): ThreadSessionEntry {
-  if (
-    notification.method === "thread/compacted"
-    || notification.method === "thread/rewound"
-  ) {
+  // A rewind discards the transcript these messages sat in. Compaction keeps
+  // it, so compaction only settles the current message, like a boundary.
+  if (notification.method === "thread/rewound") {
     if (
       !current.transientMessage &&
       current.settledTransientMessages.length === 0
@@ -7343,9 +7498,7 @@ export function useThreadSessionState(params: {
             ...(current.pendingAssistantMessage ? [current.pendingAssistantMessage] : []),
           ];
           const transcriptOrderSources = mergeTranscriptEntries(
-            current.compactionOrderSources
-              ? mergeTranscriptEntries(current.compactionOrderSources, current.response?.replay.entries ?? [])
-              : current.response?.replay.entries ?? [],
+            current.response?.replay.entries ?? [],
             liveTranscriptSources
           );
           const orderedResponse = carryForwardTranscriptEntryOrder(
@@ -7648,7 +7801,6 @@ export function useThreadSessionState(params: {
             providerPageAnchorTurnId: [...pageTurnIds].at(-1),
             loading: false,
             completionHydrationRetries,
-            compactionOrderSources: undefined,
             needsHydrationAfterCompletion,
             retainedLiveEntryCount: nextRetainedLiveEntries.length,
             retainedLiveEntryVersion:
@@ -8380,10 +8532,14 @@ export function useThreadSessionState(params: {
         });
       }
 
-      if (retainTranscript && (
-        event.notification.method === "thread/compacted"
-        || event.notification.method === "thread/rewound"
-      )) {
+      // Compaction limits what the next request sends to the model; it does
+      // not change what happened in the thread. Every backend's read still
+      // returns the earlier turns, with the same item ids and order, plus a
+      // "Compacted context" row (apps/desktop/docs/protocol-captures.md#compaction-and-history).
+      // Earlier rows, cursors and the running turn all stay valid, so only a
+      // rewind resets the transcript.
+      const resetsTranscript = event.notification.method === "thread/rewound";
+      if (retainTranscript && resetsTranscript) {
         // Reads and pagination cursors from before the reset cannot rebuild
         // the new history. Invalidate them before scheduling a fresh read.
         hydrationsRef.current.set(targetThreadKey, transitionThreadHydration(
@@ -9394,6 +9550,80 @@ export function useThreadSessionState(params: {
           }
 
           if (isContextCompactionItemNotification(event.notification)) {
+            // Compaction keeps the transcript, so its boundary row appears now
+            // rather than after a reread at the end of the turn.
+            const compactionEntry = liveCompactionEntry(
+              event.backend,
+              item,
+              assistantTurn,
+            );
+            // The owner can store the row before sending it, so a read can
+            // already carry it, possibly from before the compaction finished.
+            const readEntry = compactionEntry
+              ? current.response?.replay.entries.find((entry) => entry.id === compactionEntry.id)
+              : undefined;
+            if (compactionEntry
+              && readEntry?.type === "activity"
+              && readEntry.status !== compactionEntry.status) {
+              // Like the ACP normalizer, keep a summary the read already
+              // streamed when the item that ends compaction carries none.
+              const readDetail = readEntry.details[0];
+              const keepsReadLabel = !liveCompactionDetailText(event.backend, item)
+                && readDetail !== undefined
+                && readDetail.label !== LIVE_COMPACTION_IN_PROGRESS_LABEL;
+              return {
+                ...current,
+                activeTurnId: current.activeTurnId ?? event.notification.params.turnId,
+                expectOwnUpdate: true,
+                interacted: true,
+                lastTouchedAt: nextLastTouchedAt,
+                // A failed or stopped compaction sends no `thread/compacted`
+                // to clear the status this item's start set.
+                pendingStatusText:
+                  current.activeTurnId || event.notification.params.turnId
+                    ? "Thinking"
+                    : undefined,
+                response: appendThreadEntries(
+                  current.response,
+                  { backend: event.backend, threadId: notificationThreadId },
+                  [{
+                    ...readEntry,
+                    summary: compactionEntry.summary,
+                    status: compactionEntry.status,
+                    ...(compactionEntry.tone ? { tone: compactionEntry.tone } : {}),
+                    details: keepsReadLabel
+                      ? [{ ...readDetail, status: compactionEntry.status }]
+                      : compactionEntry.details,
+                  }],
+                ),
+              };
+            }
+            if (compactionEntry && !readEntry) {
+              const flushed = flushPendingAssistantToOptimistic(current);
+              // A compaction's `item/started` only sets the status text, so
+              // its row first appears here.
+              const sequence = flushed.nextLiveEntrySequence;
+              // A read issued before this row cannot carry it, so keep the row
+              // after its turn ends until a read does.
+              for (const detail of compactionEntry.details) {
+                recordLiveItemVersion(detail.id);
+              }
+              return {
+                ...flushed,
+                activeTurnId: flushed.activeTurnId ?? event.notification.params.turnId,
+                expectOwnUpdate: true,
+                interacted: true,
+                lastTouchedAt: nextLastTouchedAt,
+                nextLiveEntrySequence: sequence + 1,
+                optimisticEntries: mergeItems(flushed.optimisticEntries, [
+                  withRendererSequence(compactionEntry, sequence),
+                ]),
+                pendingStatusText:
+                  flushed.activeTurnId || event.notification.params.turnId
+                    ? "Thinking"
+                    : undefined,
+              };
+            }
             return {
               ...current,
               activeTurnId: current.activeTurnId ?? event.notification.params.turnId,
@@ -9952,29 +10182,19 @@ export function useThreadSessionState(params: {
           }
         }
 
-        if (
-          event.notification.method === "thread/compacted"
-          || event.notification.method === "thread/rewound"
-        ) {
+        if (resetsTranscript) {
           delete loadedHistoryIndexesRef.current[targetThreadKey];
           return {
             ...current,
-            compactionOrderSources: event.notification.method === "thread/compacted"
-              ? mergeTranscriptEntries(
-                  current.compactionOrderSources
-                    ? mergeTranscriptEntries(current.compactionOrderSources, current.response?.replay.entries ?? [])
-                    : current.response?.replay.entries ?? [],
-                  [
-                    ...current.optimisticEntries,
-                    ...(retainedLiveEntriesRef.current[targetThreadKey]?.values() ?? []),
-                    ...(current.pendingAssistantMessage ? [current.pendingAssistantMessage] : []),
-                  ],
-                )
-              : undefined,
             activeTurnId: undefined,
             activeTurnStartedAt: undefined,
             contextWindow: event.backend === "claude" ? current.contextWindow : undefined,
             failedHydrationVersion: undefined,
+            // Live rows can rebuild `response` before the next read, and the
+            // active-turn guard then holds that read back until the turn
+            // ends, leaving only post-reset rows on screen. Without an owner
+            // snapshot the selection effect reads the thread regardless.
+            hydratedFromOwner: undefined,
             hydratedUpdatedAt: undefined,
             lastTouchedAt: nextLastTouchedAt,
             loadedHistory: undefined,
@@ -9982,12 +10202,27 @@ export function useThreadSessionState(params: {
             loadingMore: false,
             providerPageTurnIds: undefined,
             providerPageAnchorTurnId: undefined,
-            browserCompletionDrafts: event.notification.method === "thread/rewound"
-              ? undefined : current.browserCompletionDrafts,
+            browserCompletionDrafts: undefined,
             pendingUsageByTurn: undefined,
             pendingStatusText: undefined,
             response: undefined,
           };
+        }
+
+        if (event.notification.method === "thread/compacted") {
+          // Claude reports the new fill itself; another backend's old fill no
+          // longer describes the compacted context.
+          const contextWindow = event.backend === "claude" ? current.contextWindow : undefined;
+          // A backend can end compaction with this notice alone, without
+          // completing the item that set the status.
+          const pendingStatusText = current.pendingStatusText === "Compacting context"
+            ? current.activeTurnId ? "Thinking" : undefined
+            : current.pendingStatusText;
+          if (contextWindow === current.contextWindow
+            && pendingStatusText === current.pendingStatusText) {
+            return current;
+          }
+          return { ...current, contextWindow, pendingStatusText };
         }
 
         if (event.notification.method === "thread/pricing/updated") {

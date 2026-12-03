@@ -71,8 +71,10 @@ function FactoryMergeLane(props: {
   disconnectedInstanceIds?: ReadonlySet<string>;
   busyId?: string;
   confirmMergeId?: string;
+  selectedTodoId?: string;
   canRunAction: boolean;
   canResolve: boolean;
+  onSelectTodoId?: (todoId: string) => void;
   onConfirmMergeId: (id: string | undefined) => void;
   onMerge: (card: ThreadTodo) => void;
   onDismiss: (card: ThreadTodo) => void;
@@ -90,7 +92,9 @@ function FactoryMergeLane(props: {
     onDismiss,
     onMerge,
     onOpenThread,
+    onSelectTodoId,
     peerLabels,
+    selectedTodoId,
   } = props;
 
   if (cards.length === 0) return null;
@@ -116,6 +120,8 @@ function FactoryMergeLane(props: {
               className="factory-decision-card"
               data-kind="merge"
               data-stale={stale ? "true" : undefined}
+              data-selected={selectedTodoId === card.id ? "true" : undefined}
+              onClick={() => onSelectTodoId?.(card.id)}
             >
               <div className="factory-decision-card__head">
                 <span className="factory-card-pill" data-tone="success">Ready for merge</span>
@@ -208,7 +214,9 @@ function FactoryDecisionsLane(props: {
   peerLabels?: ReadonlyMap<string, string>;
   disconnectedInstanceIds?: ReadonlySet<string>;
   busyId?: string;
+  selectedTodoId?: string;
   canResolve: boolean;
+  onSelectTodoId?: (todoId: string) => void;
   onResolve: (card: ThreadTodo, status: "done" | "dismissed") => void;
   onOpenThread: (ref: string) => void;
 }) {
@@ -219,7 +227,9 @@ function FactoryDecisionsLane(props: {
     disconnectedInstanceIds,
     onOpenThread,
     onResolve,
+    onSelectTodoId,
     peerLabels,
+    selectedTodoId,
   } = props;
 
   if (cards.length === 0) return null;
@@ -243,6 +253,8 @@ function FactoryDecisionsLane(props: {
               className="factory-decision-card"
               data-kind={card.kind}
               data-stale={stale ? "true" : undefined}
+              data-selected={selectedTodoId === card.id ? "true" : undefined}
+              onClick={() => onSelectTodoId?.(card.id)}
             >
               <div className="factory-decision-card__head">
                 <span className="factory-card-pill" data-tone={card.kind === "review" ? "info" : "warning"}>{kindBadge}</span>
@@ -384,6 +396,8 @@ export function FactoryDecisionInbox(props: {
   localInstanceId?: string;
   localMachineLabel?: string;
   startHostOptions?: readonly BacklogStartHostOption[];
+  selectedTodoId?: string;
+  onSelectTodoId?: (todoId: string | undefined) => void;
 }) {
   const [refresh, setRefresh] = useState(0);
   const [localSnapshot, setLocalSnapshot] = useState<FederatedTodoSnapshotState>(createEmptyFederatedTodoSnapshotState);
@@ -405,9 +419,11 @@ export function FactoryDecisionInbox(props: {
     localMachineLabel,
     onCountChange,
     onPromoteToBrief,
+    onSelectTodoId,
     onTodosChanged,
     openThread,
     projectKey,
+    selectedTodoId,
     projectRepositoryKeys,
     resolveTodo,
     runAction,
@@ -637,8 +653,10 @@ export function FactoryDecisionInbox(props: {
         disconnectedInstanceIds={disconnectedInstanceIds}
         busyId={busyId}
         confirmMergeId={confirmMergeId}
+        selectedTodoId={selectedTodoId}
         canRunAction={Boolean(runAction)}
         canResolve={Boolean(resolveTodo)}
+        onSelectTodoId={onSelectTodoId}
         onConfirmMergeId={setConfirmMergeId}
         onMerge={(card) => void handleMerge(card)}
         onDismiss={(card) => void handleResolve(card, "dismissed")}
@@ -650,7 +668,9 @@ export function FactoryDecisionInbox(props: {
         peerLabels={peerLabels}
         disconnectedInstanceIds={disconnectedInstanceIds}
         busyId={busyId}
+        selectedTodoId={selectedTodoId}
         canResolve={Boolean(resolveTodo)}
+        onSelectTodoId={onSelectTodoId}
         onResolve={(card, status) => void handleResolve(card, status)}
         onOpenThread={openCardThread}
       />

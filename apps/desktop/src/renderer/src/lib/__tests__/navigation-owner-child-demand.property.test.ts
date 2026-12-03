@@ -54,6 +54,6 @@ function checkDemand(lens: "inbox" | "recents", pinsOnTop: boolean, count: numbe
   if (expected) {
     expect(children).toContainEqual(expect.objectContaining({ inventory: "owner", federationTarget: { scope: "remote", instanceId: "peer" },
       query: { kind: "children", parent: ref } }));
-    expect(children).toContainEqual(expect.objectContaining({ inventory: "viewer", query: { kind: "children", parent: ref } }));
+    expect(children).toContainEqual(expect.objectContaining({ inventory: "viewer", query: { kind: "children", parent: ref, settled: "exclude" } }));
   }
 }

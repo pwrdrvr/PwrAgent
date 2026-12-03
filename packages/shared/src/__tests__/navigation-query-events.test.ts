@@ -43,6 +43,18 @@ describe("navigation query events", () => {
     expect(navigationInvalidationMayChangeMembership("thread/prWatches/updated")).toBe(false);
   });
 
+  it.each([
+    ["thread/prWatches/updated", {}],
+    ["navigation/invalidated", { sourceMethod: "thread/prWatches/updated" }],
+  ] as const)("keeps an Auto-fix-only %s notice on the selected-thread path", (method, source) => {
+    const params = { ...source, threadId: "thread", ciWatchMarksChanged: false };
+    expect(navigationQueryEventRequiresRefresh(method, params)).toBe(false);
+    expect(isThreadPendingWakeInvalidation(method, params)).toBe(true);
+    // Old owners and notices without a named thread carry no exclusion proof.
+    expect(navigationQueryEventRequiresRefresh(method, { ...source, threadId: "thread" })).toBe(true);
+    expect(navigationQueryEventRequiresRefresh(method, { ...params, threadId: undefined })).toBe(true);
+  });
+
   it("ignores streamed output", () => {
     expect(navigationQueryEventRequiresRefresh("item/commandExecution/outputDelta")).toBe(false);
   });

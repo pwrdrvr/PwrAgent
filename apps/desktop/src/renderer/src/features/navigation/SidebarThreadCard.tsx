@@ -147,7 +147,7 @@ export const SidebarThreadCardHost = forwardRef<
   optionsRef.current = props.options;
   const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
   const tooltip = useViewportTooltip({
-    className: "pr-status-card pr-status-card--actions thread-info-card sidebar-thread-card",
+    className: "pr-status-card thread-info-card sidebar-thread-card",
     placement: "beside",
     getAnchorRect: sidebarAnchorRect,
     interactive: {

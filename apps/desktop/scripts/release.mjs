@@ -776,6 +776,12 @@ if (!signStageOnly) {
       ["--filter", "@pwragent/desktop", "build:native:dock"],
       { cwd: repoRoot, env: { PWRAGENT_MAC_ARCH: macArch } },
     );
+    step("native Apple speech transcriber build");
+    runChecked(
+      "pnpm",
+      ["--filter", "@pwragent/desktop", "build:native:speech"],
+      { cwd: repoRoot, env: { PWRAGENT_MAC_ARCH: macArch } },
+    );
   }
 
   // 3. Materialize the release stage. Windows must include electron-builder in
@@ -1042,6 +1048,12 @@ const dockTilePluginExecutable = join(
   "MacOS",
   "PwrAgentDockTilePlugin",
 );
+const speechTranscriberExecutable = join(
+  builtApp,
+  "Contents",
+  "Resources",
+  "PwrAgentSpeechTranscriber",
+);
 
 step("verify packaged Git and LFS");
 verifyBundledGit(join(builtApp, "Contents", "Resources"));
@@ -1050,6 +1062,7 @@ step(`verify ${macArch} binary slices`);
 verifyMacSlices(join(builtApp, "Contents", "MacOS", "PwrAgent"));
 verifyMacSlices(join(builtApp, "Contents", "Resources", "mcp-stdio-relay", mcpStdioRelayName("darwin")));
 verifyMacSlices(dockTilePluginExecutable);
+verifyMacSlices(speechTranscriberExecutable);
 runChecked("plutil", [
   "-lint",
   join(dockTilePlugin, "Contents", "Info.plist"),
@@ -1059,6 +1072,12 @@ runChecked("codesign", [
   "--strict",
   "--verbose=2",
   dockTilePlugin,
+]);
+runChecked("codesign", [
+  "--verify",
+  "--strict",
+  "--verbose=2",
+  speechTranscriberExecutable,
 ]);
 // beforePack stages each architecture's Node-API prebuilds at these paths, and
 // @electron/universal lipo-merges them.

@@ -337,6 +337,40 @@ export interface FactoryPostMergeState {
   evalCohortPath?: string;
 }
 
+export type FactoryConditionalMergeStatus =
+  | "waiting_turn"
+  | "waiting_review_and_ci"
+  | "merging"
+  | "queued"
+  | "merged"
+  | "aborted"
+  | "cancelled";
+
+export interface FactoryConditionalMergeGate {
+  id: string;
+  projectKey: string;
+  repository: string;
+  prNumber: number;
+  prUrl: string;
+  method: "squash" | "merge" | "rebase";
+  requestedSkills: string[];
+  instructions: string;
+  initialHeadOid?: string;
+  targetHeadOid?: string;
+  threadRef: string;
+  threadBackend: string;
+  threadId: string;
+  threadInstanceId?: string;
+  turnId?: string;
+  queueEntryId?: string;
+  status: FactoryConditionalMergeStatus;
+  armedAt: number;
+  updatedAt: number;
+  turnCompletedAt?: number;
+  decisionTodoId?: string;
+  reason?: string;
+}
+
 export interface FactoryRun {
   id: string;
   projectKey: string;
@@ -364,6 +398,7 @@ export interface FactoryRun {
   changedFiles: string[];
   queuedInMergeQueue?: boolean;
   clientMergeQueue?: FactoryClientMergeQueueEntry;
+  conditionalMergeGate?: FactoryConditionalMergeGate;
   snoozedUntil?: number;
   linkedThread?: FactoryLinkedThreadInfo;
   triage?: FactoryTriageResult;

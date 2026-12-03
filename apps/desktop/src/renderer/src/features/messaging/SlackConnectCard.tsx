@@ -207,7 +207,7 @@ export function SlackConnectCard(props: {
 
   return (
     <div
-      className={`slack-connect slack-connect--${props.variant}`}
+      className="slack-connect"
       data-testid="slack-connect-card"
     >
       <div className="slack-connect__intro">

@@ -47,6 +47,10 @@
   gap: 8px;
   margin-top: 6px;
 }
+/* Send matches the 28px field it submits. */
+.native-voice__text .button {
+  min-height: 28px;
+}
 /* Its own line under the field, so a long reason never squeezes the input. */
 .native-voice__text-error {
   flex: 0 0 100%;
@@ -311,9 +315,12 @@
 .director-voice-panel .native-voice-feed__say--assistant strong {
   color: var(--accent-bright);
 }
+/* The panel floats outside every sized pane, so the field and its error take
+   the voice bar's 12px rather than the browser's 16px. */
 .director-voice-panel .native-voice__text {
   flex: none;
   margin-top: 0;
+  font-size: 12px;
 }
 /* A 14px corner target drawn as two diagonal ticks, the platform's resize
    cue. It is a button so arrow keys can resize without a pointer. */

@@ -28,7 +28,7 @@ export type ShutdownBarrierObserver = {
 };
 
 export function createShutdownBarrier(options: {
-  phases: ShutdownPhase[];
+  phases: (ShutdownPhase | ShutdownPhase[])[];
   globalTimeoutMs: number;
   logger: ShutdownBarrierLogger;
   now?: () => number;
@@ -62,7 +62,7 @@ export function createShutdownBarrier(options: {
 }
 
 async function runShutdownPhases(options: {
-  phases: ShutdownPhase[];
+  phases: (ShutdownPhase | ShutdownPhase[])[];
   globalTimeoutMs: number;
   logger: ShutdownBarrierLogger;
   now?: () => number;
@@ -78,7 +78,7 @@ async function runShutdownPhases(options: {
     globalTimeoutMs: options.globalTimeoutMs,
   });
 
-  for (const phase of options.phases) {
+  async function runOne(phase: ShutdownPhase): Promise<ShutdownPhaseOutcome> {
     const remainingMs = Math.max(0, deadline - now());
     if (remainingMs === 0) {
       const outcome: ShutdownPhaseOutcome = {
@@ -86,13 +86,12 @@ async function runShutdownPhases(options: {
         outcome: "skipped",
         durationMs: 0,
       };
-      outcomes.push(outcome);
       options.observer?.phaseFinished?.(outcome);
       options.logger.warn("shutdown phase skipped after global deadline", {
         source: options.source,
         phase: phase.name,
       });
-      continue;
+      return outcome;
     }
 
     const phaseStartedAt = now();
@@ -105,7 +104,6 @@ async function runShutdownPhases(options: {
       durationMs: Math.max(0, now() - phaseStartedAt),
       ...(result.error ? { error: result.error } : {}),
     };
-    outcomes.push(outcome);
     options.observer?.phaseFinished?.(outcome);
     const detail = {
       source: options.source,
@@ -118,6 +116,15 @@ async function runShutdownPhases(options: {
       options.logger.info("shutdown phase completed", detail);
     } else {
       options.logger.warn(`shutdown phase ${outcome.outcome}`, detail);
+    }
+    return outcome;
+  }
+
+  for (const stage of options.phases) {
+    if (Array.isArray(stage)) {
+      outcomes.push(...await Promise.all(stage.map(runOne)));
+    } else {
+      outcomes.push(await runOne(stage));
     }
   }
 

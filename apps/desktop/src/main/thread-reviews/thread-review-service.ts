@@ -162,7 +162,11 @@ export class ThreadReviewService {
         ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
         ...(input.summary ? { summary: reviewTextExcerpt(input.summary, THREAD_REVIEW_TEXT_LIMITS.summary) } : {}),
         ...(context ? { context } : {}),
-        status: input.clean && input.items.length === 0 ? "handled" : "open",
+        ...(input.couldNotRun ? { couldNotRun: {
+          reason: input.couldNotRun.reason,
+          explanation: reviewTextExcerpt(input.couldNotRun.explanation, THREAD_REVIEW_TEXT_LIMITS.summary),
+        } } : {}),
+        status: input.clean && input.items.length === 0 && !input.couldNotRun ? "handled" : "open",
         items: input.items.map((item) => ({
           ...item,
           title: reviewTextExcerpt(item.title, THREAD_REVIEW_TEXT_LIMITS.title),
@@ -170,7 +174,7 @@ export class ThreadReviewService {
           id: randomUUID(), status: "open", createdAt, updatedAt: createdAt,
         })),
         createdAt, updatedAt: existing ? now : createdAt,
-        ...(input.clean && input.items.length === 0 ? { resolution: {
+        ...(input.clean && input.items.length === 0 && !input.couldNotRun ? { resolution: {
           note: "Review completed with no findings.", actor: "system", at: createdAt,
         } as ThreadReviewResolution } : {}),
       };
@@ -203,6 +207,19 @@ export class ThreadReviewService {
       && tracked.summary === reviewTextExcerpt(entry.review, THREAD_REVIEW_TEXT_LIMITS.summary)
       && looksLikeReviewJson(entry.review) ? tracked.summary : undefined;
     if (tracked && !isUnrecoveredJsonReview(tracked, replaySummary)) return isFailedAutomaticReview(tracked) ? undefined : tracked;
+    // A review that never ran has no verdict to address, but it is not done:
+    // it stays open until the operator runs it again or dismisses it.
+    if (entry.couldNotRun) {
+      return this.record(identity, {
+        sourceKey: entry.id,
+        title: "Review could not run",
+        summary: entry.couldNotRun.explanation,
+        context: entry.context,
+        createdAt: entry.createdAt,
+        couldNotRun: entry.couldNotRun,
+        items: [],
+      }, "automatic");
+    }
     const { output, invalid, findings, partialTitle, explanation, sourceIndices } = readReviewContent(entry);
     // An empty exit artifact has no result to address either.
     if (invalid || (partialTitle && !findings.length)) {

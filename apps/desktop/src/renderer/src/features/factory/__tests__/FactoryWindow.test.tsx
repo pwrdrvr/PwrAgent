@@ -588,6 +588,72 @@ it("re-lists registered projects when the window regains focus without reading G
   expect(read).not.toHaveBeenCalled();
 });
 
+it("registers a pinned project only when selected and opens its board after registration", async () => {
+  const read = vi.fn(async () => list(2));
+  const pick = vi.fn();
+  const register = vi.fn()
+    .mockResolvedValueOnce({ ok: false, reason: "inaccessible", message: "Folder unavailable." })
+    .mockResolvedValueOnce({ ok: true, directoryKey: projectKey });
+  const pin = { key: projectKey, label: aster.label, path: aster.path, requiresRegistration: true };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: vi.fn().mockResolvedValueOnce([pin]).mockResolvedValue([aster]),
+    readFactoryProject: read, openFactoryThread: vi.fn(), pickDirectoryFromDisk: pick, registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+  const option = () => screen.findByRole("option", { name: /^Aster\b/ });
+  await option();
+  expect(register).not.toHaveBeenCalled();
+  await click(await option());
+  expect(await screen.findByRole("alert")).toHaveTextContent("Folder unavailable.");
+  expect(read).not.toHaveBeenCalled();
+  await click(screen.getByRole("button", { name: "Choose a project" }));
+  await click(await option());
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(register.mock.calls).toEqual([[{ path: aster.path }], [{ path: aster.path }]]);
+  expect(pick).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+});
+
+it("clears the active project when only its pin survives a relist", async () => {
+  const pin = { ...aster, requiresRegistration: true };
+  const projects = vi.fn().mockResolvedValueOnce([pin]).mockResolvedValueOnce([aster]).mockResolvedValue([pin]);
+  const autopilot = vi.fn().mockResolvedValue(undefined);
+  const publish = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: projects, readFactoryProject: async () => list(2), openFactoryThread: vi.fn(),
+    pickDirectoryFromDisk: vi.fn(), registerDirectoryFromDisk: async () => ({ ok: true, directoryKey: projectKey }),
+    factoryAutopilot: autopilot, publishOperatorFocus: publish,
+  });
+  render(<FactoryWindow />);
+  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBe(projectKey));
+  autopilot.mockClear();
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await click(await screen.findByRole("button", { name: "Choose a project" }));
+  expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
+  expect(autopilot).not.toHaveBeenCalled();
+  await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBeUndefined());
+});
+
+it("selects the canonical checkout on each successful pick of a pinned subfolder", async () => {
+  const cedar = { key: "directory:/example/cedar", path: "/example/cedar", label: "Cedar" };
+  const pin = { key: projectKey + "/docs", path: aster.path + "/docs", label: "Docs", requiresRegistration: true };
+  const register = vi.fn().mockResolvedValue({ ok: true, directoryKey: projectKey });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, cedar, pin], readFactoryProject: async () => list(2),
+    openFactoryThread: vi.fn(), pickDirectoryFromDisk: vi.fn(), registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
+  await click(await screen.findByRole("button", { name: "Project: Aster" }));
+  await click(await screen.findByRole("option", { name: /^Cedar\b/ }));
+  await click(await screen.findByRole("button", { name: "Project: Cedar" }));
+  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
+  expect(register).toHaveBeenCalledTimes(2);
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+});
+
 it("adds a project from the first run and opens the board on it", async () => {
   const read = vi.fn(async () => list(2));
   const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([aster]);
@@ -3190,4 +3256,208 @@ it("scopes board rows to the active project so switching projects never bleeds t
   await click(screen.getByRole("button", { name: "To-dos" }));
   expect(screen.queryByText("Aster-only federated blocker")).toBeNull();
   expect(screen.getByText("All clear in Project to-dos")).toBeVisible();
+});
+
+it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode changes, and handles focus_factory_item commands before resolving", async () => {
+  const publishOperatorFocus = vi.fn(async () => {});
+  const reportFactoryUiCommandResult = vi.fn(async () => {});
+  const callOrder: string[] = [];
+  publishOperatorFocus.mockImplementation(async () => {
+    callOrder.push("publishOperatorFocus");
+  });
+  reportFactoryUiCommandResult.mockImplementation(async () => {
+    callOrder.push("reportFactoryUiCommandResult");
+  });
+
+  let commandHandler: ((command: unknown) => void) | undefined;
+  const openVoiceManager = vi.fn(async () => ({ status: "ready", threadId: "voice-manager-1", created: false }));
+
+  const inventory = list(2);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => inventory),
+    publishOperatorFocus,
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+    nativeVoiceCapability: vi.fn(async () => ({ supported: true, platform: "darwin" })),
+    openVoiceManager,
+    startNativeVoice: vi.fn(async () => ({ sessionId: "s-1" })),
+    stopNativeVoice: vi.fn(async () => ({})),
+    sendNativeVoiceText: vi.fn(async () => ({})),
+    sendNativeVoiceAudio: vi.fn(async () => ({})),
+    onNativeVoiceEvent: vi.fn(() => () => {}),
+    onAgentEvent: vi.fn(() => () => {}),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  // DirectorVoiceButton is mounted in the Factory titlebar.
+  expect(screen.getByRole("button", { name: /director voice/i })).toBeVisible();
+
+  // Initial Factory focus snapshot was published with view="factory".
+  await waitFor(() => {
+    expect(publishOperatorFocus).toHaveBeenCalledWith(expect.objectContaining({
+      view: "factory",
+      factory: expect.objectContaining({
+        projectKey: aster.key,
+        repository: "northwind-labs/Aster",
+        mode: "board",
+      }),
+    }));
+  });
+
+  // Drive FactoryWindow via focus_item to open PR #2 and check order:
+  // publishOperatorFocus MUST happen before reportFactoryUiCommandResult!
+  callOrder.length = 0;
+  expect(commandHandler).toBeDefined();
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-pr-2",
+      kind: "focus_item",
+      args: { prNumber: 2 },
+    });
+    await Promise.resolve();
+  });
+
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-pr-2",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: true,
+        data: expect.objectContaining({
+          focus: expect.objectContaining({
+            view: "factory",
+            factory: expect.objectContaining({
+              mode: "board",
+              focusedPr: expect.objectContaining({ number: 2 }),
+            }),
+          }),
+        }),
+      }),
+    }));
+  });
+  expect(callOrder.indexOf("publishOperatorFocus")).toBeGreaterThanOrEqual(0);
+  expect(callOrder.indexOf("publishOperatorFocus")).toBeLessThan(callOrder.indexOf("reportFactoryUiCommandResult"));
+
+  // Drive mode switch to "todos".
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-todos",
+      kind: "focus_item",
+      args: { mode: "todos" },
+    });
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-todos",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: true,
+        data: expect.objectContaining({
+          focus: expect.objectContaining({
+            view: "factory",
+            factory: expect.objectContaining({ mode: "todos" }),
+          }),
+        }),
+      }),
+    }));
+  });
+});
+
+it("queues cold-open focus_factory_item commands arriving before listFactoryProjects resolves and answers not_found when no projects exist", async () => {
+  let resolveProjects!: (projects: Array<typeof aster>) => void;
+  const projectsPromise = new Promise<Array<typeof aster>>((resolve) => { resolveProjects = resolve; });
+  const reportFactoryUiCommandResult = vi.fn(async () => {});
+  let commandHandler: ((command: unknown) => void) | undefined;
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: () => projectsPromise,
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(2)),
+    publishOperatorFocus: vi.fn(async () => {}),
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+  });
+
+  render(<FactoryWindow />);
+  expect(commandHandler).toBeDefined();
+
+  // Command arrives during cold open while projects are still loading -> must be queued, not dropped!
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-cold-open",
+      kind: "focus_item",
+      args: { mode: "policy" },
+    });
+    await Promise.resolve();
+  });
+  expect(reportFactoryUiCommandResult).not.toHaveBeenCalled();
+
+  // Projects finish loading -> FactoryBoard mounts and drains the queued command immediately!
+  await act(async () => {
+    resolveProjects([aster]);
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-cold-open",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: true,
+        data: expect.objectContaining({
+          focus: expect.objectContaining({
+            view: "factory",
+            factory: expect.objectContaining({ mode: "policy" }),
+          }),
+        }),
+      }),
+    }));
+  });
+
+  // Clean up and verify empty projects list answers not_found immediately instead of hanging.
+  cleanup();
+  reportFactoryUiCommandResult.mockClear();
+  commandHandler = undefined;
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(0)),
+    publishOperatorFocus: vi.fn(async () => {}),
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+  });
+
+  render(<FactoryWindow />);
+  await waitFor(() => expect(screen.getByText(/Add a project/i)).toBeVisible());
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-empty",
+      kind: "focus_item",
+      args: { prNumber: 1 },
+    });
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-empty",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: false,
+        error: expect.objectContaining({ code: "not_found" }),
+      }),
+    }));
+  });
 });

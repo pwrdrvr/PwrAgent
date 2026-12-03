@@ -283,12 +283,14 @@ export function transition(
               if (!matches(terminal)) return terminal;
               // The tool ledger is already cleared on terminal redelivery.
               if (event.terminal.method === "turn/completed"
-                && (terminal.submittedOutput || terminal.candidateLedgerSnapshot)) {
+                && (terminal.submittedOutput || terminal.submittedCouldNotRun || terminal.candidateLedgerSnapshot)) {
                 const submittedOutput = event.terminal.submittedOutput ?? terminal.submittedOutput;
+                const submittedCouldNotRun = event.terminal.submittedCouldNotRun ?? terminal.submittedCouldNotRun;
                 const candidateLedgerSnapshot = event.terminal.candidateLedgerSnapshot ?? terminal.candidateLedgerSnapshot;
                 return {
                   ...event.terminal,
                   ...(submittedOutput ? { submittedOutput } : {}),
+                  ...(submittedCouldNotRun ? { submittedCouldNotRun } : {}),
                   ...(candidateLedgerSnapshot ? { candidateLedgerSnapshot } : {}),
                 };
               }

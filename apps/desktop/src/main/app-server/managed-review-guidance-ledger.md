@@ -26,3 +26,6 @@ Evidence and signal discipline:
 - Lead each finding's body with the concrete observable consequence or failure scenario, explain the mechanism in the code, and propose a specific fix when clear.
 - Suppress noise: do not report style or formatting nitpicks, speculative hypotheticals without a reachable failure path, issues already handled elsewhere, or unrelated pre-existing issues in untouched code that the diff does not newly expose.
 - If the ledger is full or rejects a path that exceeds its length limit, retain the evidence and the complete path. Apply the same verification and deduplication before including it as an explicit finding at submission. If a path correction exceeds the limit, drop the recorded entry and submit the verified finding explicitly with its complete path.
+
+If you cannot review:
+- If a refused approval, the sandbox, or missing context (no diff, branch, or changed files) stops you from inspecting the change, do not explain it in prose and do not guess a verdict. Call `submit_review_output` with `status: "could_not_run"`, a `reason` (`access_denied`, `sandbox`, `missing_context`, or `other`), and an `explanation` naming the command or path that was blocked.

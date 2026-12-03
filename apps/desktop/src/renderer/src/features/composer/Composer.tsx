@@ -250,7 +250,6 @@ import {
   PencilIcon,
   PlanIcon,
   PlayIcon,
-  MicIcon,
   PlusIcon,
   PullRequestIcon,
   StopIcon,
@@ -520,8 +519,12 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
-import { ComposerDictationFeedback } from "./ComposerDictationFeedback";
-import { DICTATION_PRICE } from "../../../../shared/audio-transcription";
+import {
+  ComposerDictationButton,
+  ComposerDictationFeedback,
+  describeComposerDictationControl,
+} from "./ComposerDictationFeedback";
+import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 
 function isEditingOutsideComposer(): boolean {
   const focused = document.activeElement;
@@ -562,6 +565,7 @@ export type ComposerProps = {
   desktopApi?: DesktopApi;
   composerCovered?: boolean;
   dictationAvailable?: boolean;
+  dictationProvider?: ActiveDictationProvider;
   /**
    * Surface a transient app-level toast (image attachment limit reached,
    * pasted image rejected on a non-vision model). Plumbed up to the shared
@@ -6796,10 +6800,10 @@ function useComposerController(props: ComposerProps) {
     sendAfterDictationRef.current = undefined;
     dictation.cancel();
   };
-  const dictationLabel = dictation.phase === "idle" ? "Dictate with OpenAI"
-    : dictation.phase === "connecting" ? "Cancel dictation"
-      : dictation.phase === "listening" ? "Stop dictation"
-        : "Finishing dictation";
+  const { label: dictationLabel, tooltip: dictationTooltip } = describeComposerDictationControl(
+    dictation.phase,
+    props.dictationProvider,
+  );
 
   useEffect(() => {
     if (!isReviewComposerOpen) {
@@ -13172,9 +13176,9 @@ function useComposerController(props: ComposerProps) {
       if (!command) return;
       const action = key === "Enter" ? immediateSlashAction(command) : undefined;
       if (action) {
-        // A description hit is visible for discovery. Running it requires a
-        // name or alias prefix, or an explicit choice in this listbox.
-        const typedNamePrefix = slashTrigger?.query
+        // A description-only hit is visible for discovery. Bare "/" and any
+        // name or alias prefix, or an explicit choice in this listbox, run it.
+        const typedNamePrefix = slashTrigger
           && slashCommandMatchesText(command, `/${slashTrigger.query.toLowerCase()}`, "prefix");
         if (selectedSlashIndex >= 0 || typedNamePrefix) {
           void action();
@@ -14472,6 +14476,7 @@ function useComposerController(props: ComposerProps) {
 
       <ComposerDictationFeedback
         phase={dictation.phase}
+        provider={dictation.provider ?? props.dictationProvider}
         text={dictation.text}
         error={dictation.error}
         onLevel={dictation.onLevel}
@@ -14562,7 +14567,7 @@ function useComposerController(props: ComposerProps) {
               previewState?.status === "error" ? "Retry preview" : "Preview";
             return (
               <div
-                className="composer__attachment composer__attachment--pdf"
+                className="composer__attachment"
                 key={reference.path}
               >
                 <div className="composer__attachment-thumb">
@@ -17019,17 +17024,14 @@ function useComposerController(props: ComposerProps) {
 
   function renderDictationButton(): ReactNode {
     return (
-      <button
-        type="button"
-        className={`composer__toggle tooltip-target${dictation.phase === "idle" ? "" : " is-active"}`}
-        aria-label={dictationLabel}
-        data-tooltip={dictation.phase === "idle" ? `Dictate with OpenAI · ${DICTATION_PRICE}` : dictationLabel}
+      <ComposerDictationButton
+        phase={dictation.phase}
+        label={dictationLabel}
+        tooltip={dictationTooltip}
         disabled={dictation.phase === "finishing"
           || (dictation.phase === "idle" && (launchpadSubmitting || forking))}
         onClick={toggleDictation}
-      >
-        <MicIcon size={15} aria-hidden="true" />
-      </button>
+      />
     );
   }
 

@@ -14,6 +14,7 @@ import {
   writeRevertEvalCaseToCohortFile,
 } from "./factory/factory-autopilot-post-merge";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
+import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import {
   closeGithubPullRequest,
   createClientAutoMergeCoordinator,
@@ -196,6 +197,7 @@ function invalidateNavigationEvent(event: AgentEvent): void {
   store.observeAttentionEvent(event);
   store.observePrEligibilityEvent(event);
   if (event.notification.method === "federation/eventStream/changed" && event.notification.params.navigationContinuous) return;
+  // A PR watch notice can leave collections current and still fence exact detail.
   if (!navigationQueryEventRequiresRefresh(event.notification.method)) return;
   const params = event.notification.params as { threadId?: string; parentThreadId?: string; thread?: { id?: string } } | undefined;
   const threadId = params?.threadId ?? params?.parentThreadId ?? params?.thread?.id;
@@ -415,29 +417,31 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           await options.shutdown?.closeTerminal?.();
         },
       },
-      {
-        name: "messaging",
-        timeoutMs: MESSAGING_SHUTDOWN_TIMEOUT_MS,
-        run: async () => {
-          await options.shutdown?.closeMessagingStatus?.();
-          disposeOwnerMessagingServices();
-          await disposeDesktopMessagingRuntime();
-          if (host.runtimePolicy?.exclusiveProfileOwner) getExistingRuntimeLeaseManager()?.release("messaging", "thread_owner");
+      [
+        {
+          name: "messaging",
+          timeoutMs: MESSAGING_SHUTDOWN_TIMEOUT_MS,
+          run: async () => {
+            await options.shutdown?.closeMessagingStatus?.();
+            disposeOwnerMessagingServices();
+            await disposeDesktopMessagingRuntime();
+            if (host.runtimePolicy?.exclusiveProfileOwner) getExistingRuntimeLeaseManager()?.release("messaging", "thread_owner");
+          },
         },
-      },
-      {
-        name: "federation",
-        timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
-        run: async () => {
-          await disposeDesktopFederationRuntime();
-          // Release the profile lease only after the listener is down: a
-          // replacement that acquired while the old socket was still bound
-          // would hit EADDRINUSE, keep the lease, and stay degraded even
-          // after this process exits. If this phase rejects or times out,
-          // the will-quit/process-exit sync dispose releases instead.
-          releaseOwnerFederationLeaseSync();
+        {
+          name: "federation",
+          timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
+          run: async () => {
+            await disposeDesktopFederationRuntime();
+            // Release the profile lease only after the listener is down: a
+            // replacement that acquired while the old socket was still bound
+            // would hit EADDRINUSE, keep the lease, and stay degraded even
+            // after this process exits. If this phase rejects or times out,
+            // the will-quit/process-exit sync dispose releases instead.
+            releaseOwnerFederationLeaseSync();
+          },
         },
-      },
+      ],
       {
         name: "settings-discovery",
         timeoutMs: APP_SERVER_SHUTDOWN_TIMEOUT_MS,
@@ -647,6 +651,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   let factoryAutopilotExecutionRef: ReturnType<typeof createFactoryAutopilotExecution> | undefined;
   let factoryAutopilotPostMergeRef: ReturnType<typeof createFactoryAutopilotPostMerge> | undefined;
   let factoryClientAutoMergeRef: ReturnType<typeof createClientAutoMergeCoordinator> | undefined;
+  let factoryConditionalMergeRef: ReturnType<typeof wireOwnerFactoryTools>["conditionalMerge"];
   const MAX_TRACKED_AUTOPILOT_HOOKS = 200;
   const setBoundedMap = <K, V>(map: Map<K, V>, key: K, value: V) => {
     map.set(key, value);
@@ -1260,6 +1265,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
                 findings,
                 threadRef: reviewerRef,
               });
+              if (run.prNumber !== undefined) {
+                await factoryConditionalMergeRef?.observeReviewSettled({
+                  projectKey: run.projectKey,
+                  prNumber: run.prNumber,
+                });
+              }
             })().catch((error) => {
               mainLog.warn("Factory Autopilot failed to ingest pinned managed review verdict", {
                 runId: run.id,
@@ -1414,6 +1425,18 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     }));
   }
+  factoryConditionalMergeRef = wireOwnerFactoryTools({
+    host,
+    registry,
+    service,
+    settings,
+    federationRuntime,
+    decisionHandler,
+    factoryAutopilot,
+    factoryAutopilotLanding: factoryAutopilotLandingRef,
+    recordTerminalPrLifecycle,
+    ownerSubscriptions,
+  }).conditionalMerge;
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));

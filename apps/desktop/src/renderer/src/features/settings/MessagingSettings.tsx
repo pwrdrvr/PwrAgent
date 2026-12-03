@@ -2620,10 +2620,8 @@ function DiscordThreadPermissionsField(props: {
               >
                 {checkedPermissions.map((permission) => (
                   <li
-                    className={`discord-permission-result__item ${
-                      permission.granted
-                        ? "discord-permission-result__item--granted"
-                        : "discord-permission-result__item--missing"
+                    className={`discord-permission-result__item${
+                      permission.granted ? "" : " discord-permission-result__item--missing"
                     }`}
                     key={permission.id}
                   >

@@ -75,7 +75,6 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
     <div
       className={[
         "composer-run",
-        hasEnvironment ? "" : "composer-run--bare",
         open ? "is-open" : "",
       ].filter(Boolean).join(" ")}
     >

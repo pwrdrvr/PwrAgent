@@ -24,6 +24,7 @@ import {
   reviewEntryFailure,
   reviewFindingTag,
 } from "../../../../shared/review-output";
+import { useTranscriptRunReviewAgain } from "./TranscriptReviewActionContext";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -212,18 +213,24 @@ function ReviewVerdictBadge(props: {
 }
 
 export function TranscriptReview(props: TranscriptReviewProps) {
-  const { review, reviewer, output: suppliedOutput } = props.entry;
+  const { review, reviewer, output: suppliedOutput, couldNotRun } = props.entry;
   const lifecycleFailure = reviewEntryFailure(props.entry);
-  const resultEntry = isReviewResultEntry(props.entry);
+  const resultEntry = isReviewResultEntry(props.entry) || couldNotRun !== undefined;
+  const runReviewAgain = useTranscriptRunReviewAgain();
   const content = useMemo(
     () => {
       if (lifecycleFailure) return undefined;
+      // The reviewer reported why it could not review. There is no verdict
+      // to read, and its prose is the reason, not findings.
+      if (couldNotRun) {
+        return { explanation: couldNotRun.explanation, findings: [], output: undefined, invalid: false, partialTitle: undefined };
+      }
       if (resultEntry || suppliedOutput) return readReviewContent({ review, reviewer, output: suppliedOutput });
       // Historical display-text entries may carry plain review comments. The
       // same field also labels starts whose instructions can include example JSON.
       return { ...parsePlainReview(review), output: undefined, invalid: false, partialTitle: undefined };
     },
-    [resultEntry, lifecycleFailure, review, reviewer, suppliedOutput],
+    [couldNotRun, resultEntry, lifecycleFailure, review, reviewer, suppliedOutput],
   );
   const invalid = content?.invalid;
   const failure = lifecycleFailure ?? (invalid ? "failed" : undefined);
@@ -241,6 +248,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     : undefined;
   const trackable = !failure && (!content?.partialTitle || content.findings.length > 0) && !isPendingEntryId(props.entry.id) && resultEntry;
   const tracking = useTrackedReview(trackable ? reviewThread : undefined, { sourceKey: props.entry.id });
+  const trackedReview = tracking.review;
   // A review still running: the owner says whether it will auto-fix.
   const runningTurnId = !failure && props.entry.turn?.status === "in_progress" ? props.entry.turn.id : undefined;
   const autoFix = useReviewAutoFix(runningTurnId ? reviewThread : undefined);
@@ -289,6 +297,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   const displayText = props.entry.displayText;
   const summary = failure
     ? failure === "stopped" ? "Review stopped" : failure === "failed" ? "Review failed" : "Review did not complete"
+    : couldNotRun ? "Review could not run"
     : content?.partialTitle ?? (displayText && pullRequestReviewPromptUrl(displayText)
       ? normalizeReviewDisplayText(displayText)
       : displayText) ??
@@ -298,6 +307,8 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   const body = failure
     ? invalid ? INVALID_REVIEW_JSON_MESSAGE
       : "Run the review again and let it finish to get a result."
+    // The status row below shows the reason while the tracked review is open.
+    : couldNotRun ? (tracking.review?.couldNotRun && tracking.review.status === "open" ? "" : couldNotRun.explanation)
     : output?.overall_explanation ??
     (shouldHideReviewBody(summary, props.entry.review)
       ? ""
@@ -417,8 +428,13 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         </div>
       ) : null}
 
-      {trackable && tracking.review ? (
-        <ReviewStatusRow review={tracking.review} busy={tracking.busy} update={tracking.update} />
+      {trackable && trackedReview ? (
+        <ReviewStatusRow
+          review={trackedReview}
+          busy={tracking.busy}
+          update={tracking.update}
+          {...(runReviewAgain ? { onRunAgain: () => runReviewAgain(trackedReview) } : {})}
+        />
       ) : null}
       {armed ? (
         <ReviewAutoFixArmedRow

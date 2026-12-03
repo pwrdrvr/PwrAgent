@@ -11,6 +11,7 @@ import type { ThreadTodo, ThreadTodosChangedEvent } from "@pwragent/shared/contr
 import { threadReviewDisplayTitle, threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { TranscriptReview } from "../../thread-detail/TranscriptReview";
+import { TranscriptReviewActionContext } from "../../thread-detail/TranscriptReviewActionContext";
 import { ThreadTodoCard } from "../ThreadTodoCard";
 import { formatEvidenceLabel } from "../review-tracking";
 import { reducedMotionPairedRingSelectors } from "../../../styles/__tests__/css-style-rules";
@@ -680,5 +681,56 @@ describe("review naming", () => {
     expect(formatEvidenceLabel("https://github.com/example/atlas/commit/9c41e07aa")).toBe("Commit 9c41e07");
     expect(formatEvidenceLabel("https://github.com/example/atlas/pull/412#discussion_r1")).toBe("PR #412");
     expect(formatEvidenceLabel("https://www.example.com/notes")).toBe("example.com");
+  });
+});
+
+describe("reviews that could not run", () => {
+  const couldNotRun = { reason: "sandbox" as const, explanation: "git diff was blocked by the sandbox." };
+  const blocked: ThreadReview = { ...review, items: [], couldNotRun };
+  const blockedEntry: AppServerThreadReviewEntry = {
+    type: "review", id: "artifact", review: `Review could not run: ${couldNotRun.explanation}`, couldNotRun,
+    pinnedBranchReview: { verdict: "inconclusive" },
+  } as AppServerThreadReviewEntry;
+
+  it("shows the reason on the transcript card and offers Run again and Dismiss, not Mark handled", async () => {
+    const api = installApi({ ...blocked, status: "dismissed" }, blocked);
+    const runAgain = vi.fn();
+    render(
+      <TranscriptReviewActionContext.Provider value={runAgain}>
+        <TranscriptReview entry={blockedEntry} parentThreadId="owner" />
+      </TranscriptReviewActionContext.Provider>,
+    );
+    const row = await waitFor(() => {
+      const found = document.querySelector('.review-status[data-status="could-not-run"]');
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    expect(within(row).getByText("Review could not run")).toBeInTheDocument();
+    expect(within(row).getByText("· Blocked by sandbox")).toBeInTheDocument();
+    expect(within(row).getByText(couldNotRun.explanation)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark handled" })).not.toBeInTheDocument();
+    fireEvent.click(within(row).getByRole("button", { name: "Run again" }));
+    // The tracked review goes along, so the new review replaces it.
+    expect(runAgain).toHaveBeenCalledWith(expect.objectContaining({ id: "review", couldNotRun }));
+    fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(api.updateThreadReview).toHaveBeenCalledWith({ id: "review", status: "dismissed" }));
+  });
+
+  it("keeps the reason on the transcript card once the review is dismissed", async () => {
+    installApi(blocked, { ...blocked, status: "dismissed" });
+    render(<TranscriptReview entry={blockedEntry} parentThreadId="owner" />);
+    await waitFor(() => expect(document.querySelector(".review-status")).not.toBeNull());
+    expect(screen.getByText(couldNotRun.explanation)).toBeInTheDocument();
+  });
+
+  it("runs the review again from its To-do card instead of marking it handled", async () => {
+    const { handlers, todo } = renderCard(blocked);
+    await screen.findByText("Blocked by sandbox");
+    expect(screen.queryByText("No findings to settle")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark handled" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Run again" }));
+    expect(handlers.onStartReview).toHaveBeenCalledWith(expect.objectContaining({
+      id: todo.id, action: { type: "start_review" },
+    }));
   });
 });

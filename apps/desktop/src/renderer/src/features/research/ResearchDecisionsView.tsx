@@ -459,7 +459,7 @@ function RunBatchCard({
         {running && canStop && (
           <button
             type="button"
-            className="research-button research-button--danger"
+            className="research-button button--danger"
             disabled={stopping || batch.stopping}
             onClick={onStop}
           >

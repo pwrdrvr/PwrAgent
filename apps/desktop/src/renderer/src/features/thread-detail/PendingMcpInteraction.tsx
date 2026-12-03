@@ -142,7 +142,7 @@ export function PendingMcpInteraction(props: PendingMcpInteractionProps) {
                     </dd>
                   ) : markdown ? (
                     <dd className="transcript-mcp__param-markdown">
-                      <ThreadMarkdown allowHtml={false} text={value} variant="summary" />
+                      <ThreadMarkdown allowHtml={false} text={value} />
                     </dd>
                   ) : (
                     <dd>{value}</dd>
