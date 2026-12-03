@@ -2576,6 +2576,11 @@
   color: var(--danger-text);
 }
 
+.factory-drawer__nav-error {
+  flex: none;
+  margin: 10px 16px 0;
+}
+
 .factory-drawer__panel {
   flex: 1;
   min-height: 0;

@@ -27,6 +27,17 @@ export interface FactoryHostBadgeProps {
   className?: string;
 }
 
+/** Resolves a human-readable host label ("Local", host name, or "Peer" for opaque remote IDs). */
+export function formatFactoryHostLabel(params: {
+  instanceId?: string;
+  instanceLabel?: string;
+}): string {
+  const cleanLabel = params.instanceLabel?.trim();
+  if (cleanLabel) return cleanLabel;
+  if (!params.instanceId) return "Local";
+  return !isRawFactoryIdentifier(params.instanceId) ? params.instanceId : "Peer";
+}
+
 /**
  * Host identity badge shared across Factory v2 surfaces.
  * Accent dot = this machine; muted dot = online peer; hollow ring + `· offline` = offline peer.
@@ -34,12 +45,10 @@ export interface FactoryHostBadgeProps {
 export function FactoryHostBadge(props: FactoryHostBadgeProps) {
   const local = !props.instanceId;
   const online = local || !props.peerStatus || props.peerStatus === "connected";
-  const label = props.instanceLabel?.trim()
-    || (local
-      ? "Local"
-      : props.instanceId && !isRawFactoryIdentifier(props.instanceId)
-        ? props.instanceId
-        : "Peer");
+  const label = formatFactoryHostLabel({
+    instanceId: props.instanceId,
+    instanceLabel: props.instanceLabel,
+  });
 
   return (
     <span
@@ -50,7 +59,7 @@ export function FactoryHostBadge(props: FactoryHostBadgeProps) {
       <span className="factory-host__dot" aria-hidden="true" />
       <span className="factory-host__label">
         {label}
-        {local ? <span className="factory-sr"> (this Mac)</span> : null}
+        {local ? <span className="factory-sr"> (this machine)</span> : null}
       </span>
       {!online ? <span className="factory-host__offline">· offline</span> : null}
       {props.suffix}

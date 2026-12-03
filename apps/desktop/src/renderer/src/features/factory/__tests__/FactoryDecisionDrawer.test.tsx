@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { createRef } from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
@@ -190,7 +190,7 @@ describe("Factory v2 shared primitives", () => {
     const hosts = container.querySelectorAll(".factory-host");
     expect(hosts[0]).toHaveAttribute("data-local", "true");
     expect(hosts[0]).toHaveAttribute("data-online", "true");
-    expect(hosts[0]).toHaveTextContent("MacBook Pro (this Mac)");
+    expect(hosts[0]).toHaveTextContent("MacBook Pro (this machine)");
     expect(hosts[1]).toHaveAttribute("data-local", "false");
     expect(hosts[1]).toHaveAttribute("data-online", "true");
     expect(hosts[2]).toHaveAttribute("data-local", "false");
@@ -274,8 +274,12 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     fireEvent.click(openButtons[0]!);
     expect(openThread).toHaveBeenCalledWith(`pwragent://thread/${UUID_OWNER}?backend=codex`);
 
-    // Metric strip is a named Summary group with 4 cells.
+    // Metric strip is a named Summary group with 4 cells and attributes activeRole (Reviewer)
+    // to the reviewer thread's host & harness rather than the local builder owner thread.
     const summaryGroup = drawer.getByRole("group", { name: "Summary" });
+    expect(within(summaryGroup).getByText("Reviewer")).toBeVisible();
+    expect(within(summaryGroup).getByText("Linux Outpost")).toBeVisible();
+    expect(within(summaryGroup).getByText("Claude · sonnet-4.6")).toBeVisible();
     expect(within(summaryGroup).getByText("$1.84")).toBeVisible();
     expect(within(summaryGroup).getByText("2 of 4 passed")).toBeVisible();
 
@@ -319,7 +323,7 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps offline owner Open thread button in place, disabled, with peer offline tooltip", () => {
+  it("keeps offline owner Open thread button in place, disabled, with portal tooltip only (no native title)", () => {
     const row = makeFixtureRow({ ownerOffline: true });
     render(
       <FactoryDecisionDrawer
@@ -337,8 +341,121 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     );
     const openBtn = within(screen.getByRole("complementary")).getByRole("button", { name: "Open thread" });
     expect(openBtn).toBeDisabled();
-    expect(openBtn).toHaveAttribute("title", "Mac Studio is offline");
+    expect(openBtn).toHaveClass("tooltip-target");
     expect(openBtn).toHaveAttribute("data-tooltip", "Mac Studio is offline");
+    expect(openBtn).not.toHaveAttribute("title");
+  });
+
+  it("uses portal tooltip (no native title) on empty-state Open thread button", () => {
+    const row: FactoryRow = {
+      key: "github:R_aster:99",
+      title: "Unlinked PR",
+      context: "#99 · Pull request",
+      lane: "Waiting",
+      reason: "Waiting for checks",
+      pr: {
+        number: 99,
+        title: "Unlinked PR",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/99",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+      },
+    };
+    render(
+      <FactoryDecisionDrawer
+        row={row}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={vi.fn(async () => {})}
+      />,
+    );
+    const openBtn = within(screen.getByRole("complementary")).getByRole("button", { name: "Open thread" });
+    expect(openBtn).toBeDisabled();
+    expect(openBtn).toHaveClass("tooltip-target");
+    expect(openBtn).toHaveAttribute("data-tooltip", "No linked thread yet");
+    expect(openBtn).not.toHaveAttribute("title");
+  });
+
+  it("surfaces thread navigation error alert even when Timeline & Threads tab is active", async () => {
+    const openThread = vi.fn(async () => {
+      throw new Error("boom");
+    });
+    const run = makeRun("semi_auto", "active");
+    const row = makeFixtureRow({ run });
+
+    render(
+      <FactoryDecisionDrawer
+        row={row}
+        evidence={makeEvidence()}
+        observedAt={Date.now() - 40_000}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={openThread}
+      />,
+    );
+
+    const drawer = within(screen.getByRole("complementary"));
+    fireEvent.click(drawer.getByRole("tab", { name: /^Timeline & Threads/ }));
+    const secondaryOpen = drawer.getByRole("button", { name: "Open thread: Independent review on backpressure PR" });
+    await act(async () => {
+      fireEvent.click(secondaryOpen);
+      await Promise.resolve();
+    });
+
+    const alert = drawer.getByRole("alert");
+    expect(alert).toBeVisible();
+    expect(alert).toHaveTextContent("Could not open the evidence thread.");
+  });
+
+  it("ticks the Elapsed metric live while the drawer stays open", () => {
+    vi.useFakeTimers();
+    try {
+      const startTime = 1_700_000_000_000;
+      vi.setSystemTime(startTime);
+      const run = makeRun("semi_auto", "active");
+      run.createdAt = startTime;
+      const row = makeFixtureRow({ run });
+
+      render(
+        <FactoryDecisionDrawer
+          row={row}
+          evidence={makeEvidence()}
+          observedAt={startTime}
+          busy={false}
+          online={true}
+          canCompare={false}
+          drawerRef={createRef()}
+          titleRef={createRef()}
+          onClose={vi.fn()}
+          onRefresh={vi.fn()}
+          onCompare={vi.fn()}
+          openThread={vi.fn(async () => {})}
+        />,
+      );
+
+      const summaryGroup = within(screen.getByRole("complementary")).getByRole("group", { name: "Summary" });
+      expect(within(summaryGroup).getByText("<1m")).toBeVisible();
+
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      expect(within(summaryGroup).getByText("2m")).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([

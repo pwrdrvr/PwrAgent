@@ -4,6 +4,7 @@ import type {
   FactoryAutopilotMode,
   FactoryPolicy,
   FactoryRun,
+  FactoryRunRole,
   FactoryRunStatus,
 } from "@pwragent/shared/factory-autopilot";
 import {
@@ -285,23 +286,292 @@ describe("factory-drawer-model properties and state machine", () => {
           expect(resolved.ownerThread).toBeUndefined();
         }
 
-        // Zero raw UUIDs in any display title.
+        // Monotonic merge: refs[0] was reported running=true & titled "Human thread 1"
+        // before a trailing duplicate with running=false and no title.
+        const firstMerged = resolved.threads.find((item) => item.threadRef === refs[0]!.ref);
+        expect(firstMerged?.running).toBe(true);
+        expect(firstMerged?.displayTitle).toBe("Human thread 1");
+
+        // Zero raw UUIDs in any display title, and offline/local hostLabel invariant.
         for (const item of resolved.threads) {
           expect(isRawFactoryIdentifier(item.displayTitle)).toBe(false);
           for (const rawId of ids) {
             expect(item.displayTitle).not.toContain(rawId);
           }
+          if (item.instanceId && !item.instanceLabel) {
+            expect(item.hostLabel).not.toBe("Local");
+          }
         }
-
-        // Metrics and landing gates always produce fixed structural shapes.
-        const metrics = resolveDrawerMetrics({ row, ownerThread: resolved.ownerThread, now: 600_000 });
-        expect(metrics.elapsedValue.length).toBeGreaterThan(0);
-        expect(metrics.costValue.length).toBeGreaterThan(0);
-
-        const gates = resolveDrawerLandingGates({ row });
-        expect(gates.map((gate) => gate.key)).toEqual(["ci", "review", "approval"]);
       },
     ), { numRuns: 80 });
+  });
+
+  it("merges duplicate threads monotonically, ignores expired snooze, and labels raw remote peers as Peer", () => {
+    const uuidArb = fc.uuid();
+    fc.assert(fc.property(
+      uuidArb,
+      uuidArb,
+      fc.boolean(),
+      fc.boolean(),
+      fc.integer({ min: 0, max: 2000 }),
+      (threadUuid, rawPeerUuid, linkedRunning, summaryRunning, snoozeOffset) => {
+        const now = 1_000_000;
+        const threadRef = `pwragent://thread/${threadUuid}?backend=codex&instanceId=${rawPeerUuid}`;
+        const snoozedUntil = now + (snoozeOffset - 1000);
+        const row: FactoryRow = {
+          key: "github:R_aster:42",
+          title: "Merge test",
+          context: "#42 · Pull request",
+          lane: "Agents working",
+          reason: "Working",
+          pr: {
+            number: 42,
+            title: "Merge test",
+            url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/42",
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            localState: {
+              threads: [
+                {
+                  threadRef,
+                  title: threadUuid, // Raw UUID must NOT clobber linkedThread's human title.
+                  running: summaryRunning,
+                  snoozed: false,
+                  settled: false,
+                  instanceId: rawPeerUuid,
+                  peerStatus: "connected",
+                },
+                {
+                  threadRef,
+                  running: false,
+                  snoozed: false,
+                  settled: false,
+                },
+              ],
+              agentRunning: linkedRunning || summaryRunning,
+              snoozed: false,
+              settled: false,
+            },
+          },
+          linkedThread: {
+            backend: "codex",
+            threadId: threadUuid,
+            threadRef,
+            title: "Human linked title",
+            running: linkedRunning,
+            snoozedUntil,
+            openPrCount: 1,
+            canCloseAndSettle: true,
+          },
+        };
+
+        const resolved = resolveDrawerThreads(row, now);
+        expect(resolved.threads).toHaveLength(1);
+        const merged = resolved.threads[0]!;
+        expect(merged.displayTitle).toBe("Human linked title");
+        expect(merged.running).toBe(linkedRunning || summaryRunning);
+        expect(merged.hostLabel).toBe("Peer");
+        const expectedSnoozed = !merged.running && now < snoozedUntil;
+        expect(merged.snoozed).toBe(expectedSnoozed);
+      },
+    ), { numRuns: 80 });
+  });
+
+  it("attributes the metric strip host and harness to run.activeRole thread when present, else ownerThread", () => {
+    const activeRoleArb = fc.constantFrom<FactoryRunRole>(
+      "Builder", "Reviewer", "Verifier", "Steward", "Spec", "Triage", "Intake",
+    );
+    const hasActiveThreadArb = fc.boolean();
+
+    fc.assert(fc.property(
+      activeRoleArb,
+      hasActiveThreadArb,
+      (activeRole, hasActiveThread) => {
+        const ownerRef = "pwragent://thread/11111111-1111-4111-8111-111111111111?backend=codex";
+        const peerRef = "pwragent://thread/22222222-2222-4222-8222-222222222222?backend=claude&instanceId=peer-linux";
+        const roleKeyMap: Partial<Record<FactoryRunRole, keyof FactoryRun["threads"]>> = {
+          Builder: "builder",
+          Reviewer: "reviewer",
+          Verifier: "verifier",
+          Steward: "steward",
+          Spec: "spec",
+        };
+        const slot = roleKeyMap[activeRole];
+        const runThreads: FactoryRun["threads"] = {
+          builder: ownerRef,
+          ...(slot && slot !== "builder" && hasActiveThread ? { [slot]: peerRef } : {}),
+        };
+        const run = makeRun("semi_auto", "active", {
+          activeRole,
+          threads: runThreads,
+        });
+        const row: FactoryRow = {
+          key: "github:R_aster:42",
+          title: "Role attribution test",
+          context: "#42 · Pull request",
+          lane: "Agents working",
+          reason: "Active",
+          pr: {
+            number: 42,
+            title: "Role attribution test",
+            url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/42",
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            localState: {
+              threads: [
+                {
+                  threadRef: ownerRef,
+                  title: "Owner builder thread",
+                  running: true,
+                  snoozed: false,
+                  settled: false,
+                  harnessLabel: "Codex · gpt-5.5-codex",
+                },
+                {
+                  threadRef: peerRef,
+                  title: "Remote role thread",
+                  running: true,
+                  snoozed: false,
+                  settled: false,
+                  instanceId: "peer-linux",
+                  instanceLabel: "Linux Outpost",
+                  peerStatus: "connected",
+                  harnessLabel: "Claude · sonnet-4.6",
+                },
+              ],
+              agentRunning: true,
+              snoozed: false,
+              settled: false,
+            },
+          },
+          linkedThread: {
+            backend: "codex",
+            threadId: "11111111-1111-4111-8111-111111111111",
+            threadRef: ownerRef,
+            title: "Owner builder thread",
+            running: true,
+            openPrCount: 1,
+            canCloseAndSettle: true,
+          },
+          run,
+        };
+
+        const resolved = resolveDrawerThreads(row, 600_000);
+        const threadsByRef = new Map(resolved.threads.map((item) => [item.threadRef, item]));
+        const metrics = resolveDrawerMetrics({
+          row,
+          ownerThread: resolved.ownerThread,
+          threadsByRef,
+          now: 600_000,
+        });
+
+        expect(metrics.agentLabel).toBe(activeRole);
+        const usesPeerThread = Boolean(slot && slot !== "builder" && hasActiveThread);
+        if (usesPeerThread) {
+          expect(metrics.host?.instanceId).toBe("peer-linux");
+          expect(metrics.host?.instanceLabel).toBe("Linux Outpost");
+          expect(metrics.agentSub).toBe("Claude · sonnet-4.6");
+        } else {
+          expect(metrics.host?.instanceId).toBeUndefined();
+          expect(metrics.agentSub).toBe("Codex · gpt-5.5-codex");
+        }
+      },
+    ), { numRuns: 50 });
+  });
+
+  it("enforces authoritative evidence.review and revisionState precedence in Agent review landing gate", () => {
+    const evidenceReviewArb = fc.constantFrom<FactoryEvidenceSnapshot["review"]>(
+      "absent", "stale_head", "inconclusive", "blocked", "conflict",
+    );
+    const revisionStateArb = fc.constantFrom<FactoryEvidenceSnapshot["revisionState"]>(
+      "current", "absent", "head_changed", "base_changed", "head_and_base_changed", "outside_scope",
+    );
+    const managedReviewArb = fc.constantFrom<undefined | "running" | "open_findings" | "settled">(
+      undefined, "running", "open_findings", "settled",
+    );
+
+    fc.assert(fc.property(
+      evidenceReviewArb,
+      revisionStateArb,
+      managedReviewArb,
+      fc.boolean(),
+      (evidenceReview, revisionState, managedReview, runSettled) => {
+        const pr = {
+          number: 42,
+          title: "Gate precedence test",
+          url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/42",
+          lifecycle: "open" as const,
+          draft: false,
+          firstParty: true,
+          localState: {
+            threads: [],
+            agentRunning: managedReview === "running",
+            snoozed: false,
+            settled: false,
+            ...(managedReview ? { managedReview } : {}),
+            ...(managedReview === "open_findings" ? { openReviewFindings: 2 } : {}),
+          },
+        };
+        const row: FactoryRow = {
+          key: "github:R_aster:42",
+          title: pr.title,
+          context: "#42 · Pull request",
+          lane: "Needs you",
+          reason: "Gate check",
+          pr,
+          run: makeRun("semi_auto", "active", {
+            review: {
+              round: 1,
+              maxRounds: 3,
+              postedFindingKeys: [],
+              settled: runSettled,
+              openBlockers: 0,
+              roundCapHit: false,
+              stewardPushes: 0,
+            },
+          }),
+        };
+        const evidence: FactoryEvidenceSnapshot = {
+          pullRequest: pr,
+          revision: { headOid: HEAD, baseOid: BASE },
+          revisionState,
+          ci: "passed",
+          review: evidenceReview,
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          receipts: [],
+          digest: "d",
+        };
+
+        const gates = resolveDrawerLandingGates({ row, evidence });
+        expect(gates.map((gate) => gate.key)).toEqual(["ci", "review", "approval"]);
+        const reviewGate = gates[1]!;
+
+        if (evidenceReview === "conflict" || evidenceReview === "blocked") {
+          expect(reviewGate.ok).toBe(false);
+          expect(reviewGate.status).toBe("fail");
+          expect(reviewGate.value).not.toBe("Settled at head");
+        } else if (revisionState !== "current" || evidenceReview === "stale_head") {
+          expect(reviewGate.ok).toBe(false);
+          expect(reviewGate.status).toBe("wait");
+          expect(reviewGate.value).not.toBe("Settled at head");
+        } else if (managedReview === "open_findings") {
+          expect(reviewGate.ok).toBe(false);
+          expect(reviewGate.status).toBe("fail");
+        } else if (managedReview === "running") {
+          expect(reviewGate.ok).toBe(false);
+          expect(reviewGate.status).toBe("run");
+        } else if (managedReview === "settled" || runSettled) {
+          expect(reviewGate.ok).toBe(true);
+          expect(reviewGate.status).toBe("pass");
+          expect(reviewGate.value).toBe("Settled at head");
+        } else {
+          expect(reviewGate.ok).toBe(false);
+        }
+      },
+    ), { numRuns: 100 });
   });
 
   it("sorts required checks ahead of optional checks and counts failing checks accurately", () => {
@@ -391,5 +661,7 @@ describe("factory-drawer-model properties and state machine", () => {
     expect(resolved.threads).toHaveLength(1);
     expect(resolved.ownerThread?.threadRef).toBe(ref);
     expect(resolved.threads[0]?.isOwner).toBe(true);
+    expect(resolved.threads[0]?.running).toBe(true);
+    expect(resolved.threads[0]?.displayTitle).toBe("Fix queue");
   });
 });

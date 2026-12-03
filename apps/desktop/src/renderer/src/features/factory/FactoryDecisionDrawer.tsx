@@ -136,8 +136,15 @@ export function FactoryDecisionDrawer(props: {
   const moved = !!row.compared || (!!evidence && evidence.revisionState !== "current")
     || (!!expected && !!revision && (expected.headOid !== revision.headOid || expected.baseOid !== revision.baseOid));
 
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const effectiveNow = Math.max(now, props.observedAt ?? 0);
+
   const prThreads = row.pr?.localState?.threads ?? [];
-  const { ownerThread, threads } = useMemo(() => resolveDrawerThreads(row), [row]);
+  const { ownerThread, threads } = useMemo(() => resolveDrawerThreads(row, effectiveNow), [row, effectiveNow]);
   const threadsByRef = useMemo(
     () => new Map(threads.map((entry) => [entry.threadRef, entry])),
     [threads],
@@ -176,10 +183,9 @@ export function FactoryDecisionDrawer(props: {
   const contextInfo = useMemo(() => resolveFactoryDrawerContext(row), [row]);
   const runBar = useMemo(() => resolveDrawerRunBar(run), [run]);
   const failingCount = useMemo(() => countFailingChecks(evidence, row), [evidence, row]);
-  const [now] = useState(Date.now);
   const metrics = useMemo(
-    () => resolveDrawerMetrics({ row, evidence, observedAt: props.observedAt, ownerThread, now }),
-    [row, evidence, props.observedAt, ownerThread, now],
+    () => resolveDrawerMetrics({ row, evidence, observedAt: props.observedAt, ownerThread, threadsByRef, now: effectiveNow }),
+    [row, evidence, props.observedAt, ownerThread, threadsByRef, effectiveNow],
   );
   const landingGates = useMemo(
     () => resolveDrawerLandingGates({ row, evidence }),
@@ -363,6 +369,12 @@ export function FactoryDecisionDrawer(props: {
         onChange={setActiveTab}
       />
 
+      {navigationError ? (
+        <p className="factory-warning factory-drawer__nav-error" role="alert">
+          {navigationError}
+        </p>
+      ) : null}
+
       <div
         className="factory-drawer__panel"
         role="tabpanel"
@@ -378,7 +390,6 @@ export function FactoryDecisionDrawer(props: {
           currentHeadOid={currentHeadOid}
           stale={stale}
           unavailable={props.unavailable}
-          navigationError={navigationError}
           landingGates={landingGates}
           isReadyToLand={isReadyToLand}
           canDispatchPr={canDispatchPr}
@@ -583,10 +594,10 @@ function DrawerOwnerThread(props: {
           <span>No PwrAgent thread attached to this item</span>
         </div>
         <button
-          className="button button--primary factory-owner__open"
+          className="button button--primary factory-owner__open tooltip-target"
           type="button"
           disabled
-          title="No linked thread yet"
+          data-tooltip="No linked thread yet"
         >
           <PopoutIcon size={14} />
           Open thread
@@ -621,7 +632,6 @@ function DrawerOwnerThread(props: {
         type="button"
         disabled={ownerThread.offline || !ownerThread.canOpen}
         data-tooltip={offlineTooltip}
-        title={offlineTooltip}
         onClick={() => props.onOpenThread(ownerThread.threadRef)}
       >
         <PopoutIcon size={14} />
@@ -695,7 +705,6 @@ function OverviewTabPanel(props: {
   currentHeadOid?: string;
   stale?: string;
   unavailable?: "missing" | "mismatch" | "revision_changed";
-  navigationError: string;
   landingGates: readonly FactoryDrawerLandingGate[];
   isReadyToLand: boolean;
   canDispatchPr: boolean;
@@ -754,7 +763,6 @@ function OverviewTabPanel(props: {
 
   return (
     <>
-      {props.navigationError ? <p className="factory-warning" role="alert">{props.navigationError}</p> : null}
       {row.branch ? <TrackingRecord item={row.branch.workItem} /> : null}
       {props.stale && props.stale !== row.reason ? <p className="factory-warning">{props.stale}</p> : null}
       {props.unavailable ? (
@@ -1208,7 +1216,6 @@ function TimelineTabPanel(props: {
                       type="button"
                       disabled={thread.offline}
                       data-tooltip={offlineTooltip}
-                      title={offlineTooltip}
                       aria-label={`Open thread: ${thread.displayTitle}`}
                       onClick={() => props.onOpenThread(thread.threadRef)}
                     >
