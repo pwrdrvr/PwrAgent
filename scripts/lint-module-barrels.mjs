@@ -107,6 +107,8 @@ export function checkImportBoundaries(root) {
       "**/node_modules", "**/dist", "**/out", "**/coverage", "**/.local",
       "apps/desktop/release-stage", "apps/desktop/release-stage-arm64", "apps/desktop/release-stage-x64",
       "packages/pwragent/runtime",
+      // Vite and Electron Vite remove these bundles after loading the config.
+      "**/*.config.{ts,js,mts,mjs,cts,cjs}.?(timestamp-)+([0-9])-*([0-9a-f]).mjs",
     ],
   });
   return files.sort().flatMap((file) => importBoundaryViolations(
