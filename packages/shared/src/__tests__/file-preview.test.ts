@@ -116,5 +116,6 @@ describe("file preview kinds", () => {
     expect(filePreviewKindLabel("jsonl")).toBe("JSON Lines");
     expect(filePreviewKindLabel("text")).toBe("text");
     expect(filePreviewKindLabel("code")).toBe("code");
+    expect(filePreviewKindLabel("pdf")).toBe("PDF");
   });
 });

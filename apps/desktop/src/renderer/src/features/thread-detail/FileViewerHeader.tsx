@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode, type Ref } from "react";
-import { filePreviewKindLabel, type FilePreviewKind } from "@pwragent/shared/file-preview";
+import { filePreviewKindLabel, type FileViewerKind } from "@pwragent/shared/file-preview";
 import { CheckIcon, CopyIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -20,7 +20,7 @@ export function FileViewerHeader(props: {
   desktopApi?: Pick<DesktopApi, "copyText">;
   /** h2 inside a dialog, h1 when the file fills its own window. */
   headingLevel: 1 | 2;
-  kind?: FilePreviewKind;
+  kind?: FileViewerKind;
   path?: string;
   /** Shown in place of the name when no file is selected. */
   placeholder?: string;
@@ -91,7 +91,7 @@ export function splitFilePath(filePath: string): { folder: string; name: string 
 }
 
 /** "HTML", "MD", "JSON": the extension, which is how a file names its kind. */
-function fileKindBadge(name: string, kind: FilePreviewKind | undefined): string | undefined {
+function fileKindBadge(name: string, kind: FileViewerKind | undefined): string | undefined {
   const extension = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1];
   if (extension) return extension.toUpperCase();
   return kind ? filePreviewKindLabel(kind).toUpperCase() : undefined;

@@ -96,6 +96,7 @@ type TranscriptMessageProps = {
     | "readMarkdownFile"
     | "readThread"
     | "openTranscriptPdf"
+    | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
   fileViewerContext?: MarkdownFileViewerContext;
@@ -1413,6 +1414,7 @@ function renderMessageSegment(params: {
     | "openPath"
     | "readMarkdownFile"
     | "openTranscriptPdf"
+    | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
   fileViewerContext?: MarkdownFileViewerContext;
@@ -1448,6 +1450,7 @@ function renderMessageSegment(params: {
             key={`file:${fileSegment.startIndex + fileIndex}`}
             desktopApi={params.desktopApi}
             filePart={filePart}
+            fileViewerContext={params.fileViewerContext}
           />
         ))}
       </div>

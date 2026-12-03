@@ -37121,7 +37121,8 @@ ul.transcript-message__list > li::marker {
   padding: 0 26px;
 }
 
-.markdown-files-window__markdown-scroll--html {
+.markdown-files-window__markdown-scroll--html,
+.markdown-files-window__markdown-scroll--pdf {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -37131,6 +37132,381 @@ ul.transcript-message__list > li::marker {
 
 .markdown-files-window__markdown-scroll--html > .markdown-files-window__status {
   padding: 16px 26px;
+}
+
+/* PDF viewer: a sent PDF's pages in one scrolling column under a one-line bar
+   for find and zoom. pdf.js builds the pages; its own stylesheet is not
+   loaded, so the rules it needs are ported below on theme tokens. */
+.pdf-preview {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.pdf-preview__toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.pdf-preview__find {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pdf-preview__find-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.pdf-preview__find-input {
+  width: 200px;
+  min-width: 96px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: 12px var(--font-sans);
+}
+
+.pdf-preview__find-input::placeholder {
+  color: var(--text-muted);
+}
+
+.pdf-preview__find-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.pdf-preview__find-input:disabled {
+  color: var(--text-subtle);
+  cursor: default;
+}
+
+.pdf-preview__find-count {
+  min-width: 64px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.pdf-preview__find-count--empty {
+  color: var(--danger-text);
+}
+
+.pdf-preview__spring {
+  flex: 1;
+}
+
+.pdf-preview__pages,
+.pdf-preview__zoom {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pdf-preview__zoom {
+  min-width: 44px;
+  text-align: center;
+}
+
+.pdf-preview__divider {
+  align-self: stretch;
+  width: 1px;
+  margin: 4px 6px;
+  background: var(--border-subtle);
+}
+
+.pdf-preview__tool {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pdf-preview__tool:hover:not([aria-disabled="true"]):not([aria-pressed="true"]) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.pdf-preview__tool[aria-pressed="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.pdf-preview__tool[aria-disabled="true"] {
+  color: var(--text-subtle);
+  cursor: default;
+}
+
+.pdf-preview__tool:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.pdf-preview__viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-app);
+}
+
+.pdf-preview__status {
+  margin: 0;
+  padding: 16px 26px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.pdf-preview__status--error {
+  color: var(--danger-text);
+}
+
+/* pdf.js requires an absolutely positioned scroll container. */
+.pdf-preview__scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+}
+
+.pdf-preview__scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.pdf-preview__scroll[hidden] {
+  display: none;
+}
+
+.pdf-preview .pdfViewer {
+  --scale-factor: 1;
+  padding: 8px 0 24px;
+}
+
+.pdf-preview .pdfViewer .page {
+  --user-unit: 1;
+  --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  position: relative;
+  direction: ltr;
+  overflow: visible;
+  /* pdf.js fits a page width with room for this transparent border, which
+     keeps a gutter between the page and the window at every fitted zoom. */
+  margin: 1px auto -8px;
+  border: 9px solid transparent;
+  background-clip: content-box;
+}
+
+.pdf-preview .pdfViewer .canvasWrapper {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+
+.pdf-preview .pdfViewer .canvasWrapper canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  contain: content;
+}
+
+.pdf-preview .pdfViewer .canvasWrapper canvas.detailView {
+  image-rendering: pixelated;
+}
+
+.pdf-preview .pdfViewer .canvasWrapper .selection {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  pointer-events: none;
+}
+
+.pdf-preview .pdfViewer .dummyPage {
+  position: relative;
+  width: 0;
+  height: var(--viewer-container-height);
+}
+
+.pdf-preview .hiddenCanvasElement {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* The selectable text, laid transparently over each page's canvas. */
+.pdf-preview .textLayer {
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  opacity: 1;
+}
+
+.pdf-preview .textLayer span,
+.pdf-preview .textLayer br {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+
+.pdf-preview .textLayer > :not(.markedContent),
+.pdf-preview .textLayer .markedContent span:not(.markedContent) {
+  --font-height: 0;
+  --scale-x: 1;
+  --rotate: 0deg;
+  z-index: 1;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.pdf-preview .textLayer .markedContent {
+  display: contents;
+}
+
+.pdf-preview .textLayer span[role="img"] {
+  cursor: default;
+  user-select: none;
+}
+
+.pdf-preview .textLayer ::selection {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: transparent;
+}
+
+.pdf-preview .textLayer.selectionRendering ::selection,
+.pdf-preview .textLayer br::selection {
+  background: transparent;
+  color: transparent;
+}
+
+.pdf-preview .textLayer .highlight {
+  margin: -1px;
+  padding: 1px;
+  border-radius: 4px;
+  background-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.pdf-preview .textLayer .highlight.appended {
+  position: initial;
+}
+
+.pdf-preview .textLayer .highlight.begin {
+  border-radius: 4px 0 0 4px;
+}
+
+.pdf-preview .textLayer .highlight.end {
+  border-radius: 0 4px 4px 0;
+}
+
+.pdf-preview .textLayer .highlight.middle {
+  border-radius: 0;
+}
+
+.pdf-preview .textLayer .highlight.selected {
+  background-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  scroll-margin-top: 50px;
+}
+
+.pdf-preview .textLayer .endOfContent {
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  display: block;
+  cursor: default;
+  user-select: none;
+}
+
+.pdf-preview .textLayer.selecting .endOfContent {
+  top: 0;
+}
+
+/* Links on the page. Other annotation kinds render into the canvas. */
+.pdf-preview .annotationLayer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+
+.pdf-preview .annotationLayer section {
+  position: absolute;
+  box-sizing: border-box;
+  text-align: initial;
+  pointer-events: auto;
+  transform-origin: 0 0;
+  user-select: none;
+}
+
+.pdf-preview .textLayer.selecting ~ .annotationLayer section {
+  pointer-events: none;
+}
+
+.pdf-preview .annotationLayer .linkAnnotation > a {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  font-size: 1em;
+}
+
+.pdf-preview .annotationLayer .linkAnnotation > a:hover {
+  background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.pdf-preview .annotationLayer .linkAnnotation > a:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
 }
 
 /* HTML file preview: the page in a sandboxed frame under a one-line bar that

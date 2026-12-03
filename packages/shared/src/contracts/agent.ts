@@ -1608,6 +1608,19 @@ export type OpenTranscriptPdfResponse = {
   error?: string;
 };
 
+/** The whole of a sent PDF that the owner retained in the thread's assets. */
+export type ReadTranscriptPdfRequest = {
+  path: string;
+};
+
+/**
+ * The retained copy's bytes, for the Files window's PDF viewer. The owner
+ * returns bytes rather than a URL, so the viewer never loads a local file.
+ */
+export type ReadTranscriptPdfResponse = {
+  data: Uint8Array;
+};
+
 /**
  * Recently referenced files for the composer's reference picker. The main
  * process persists a small most-recent-first list of paths (capped,

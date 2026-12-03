@@ -42,6 +42,73 @@ describe("TranscriptFileAttachment", () => {
     expect(openTranscriptPdf).toHaveBeenCalledWith({ path: retainedPdf });
   });
 
+  it("opens a retained PDF in the thread's Files window when the owner can read it", async () => {
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    const readTranscriptPdf = vi.fn(async () => ({ data: new Uint8Array() }));
+    const fileViewerContext = { key: "claude:t1", title: "Files - Resume review" };
+    render(
+      <TranscriptFileAttachment
+        desktopApi={{
+          openMarkdownFileViewer,
+          openTranscriptPdf,
+          readTranscriptPdf,
+          renderTranscriptPdfCover,
+        }}
+        filePart={pdfPart}
+        fileViewerContext={fileViewerContext}
+      />,
+    );
+    // Not clickable until the cover proves the copy is local.
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    await screen.findByText("PDF · 3 pages · 270 KB");
+
+    const card = screen.getByRole("button", { name: "Open Resume.pdf" });
+    // One control: the card is the only button, with nothing nested in it.
+    expect(screen.getAllByRole("button")).toEqual([card]);
+    fireEvent.click(card);
+
+    expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+      context: fileViewerContext,
+      file: { path: retainedPdf, label: "Resume.pdf" },
+    });
+    expect(openTranscriptPdf).not.toHaveBeenCalled();
+    // The viewer reads the bytes itself; the card only names the file.
+    expect(readTranscriptPdf).not.toHaveBeenCalled();
+  });
+
+  it("opens the default app when the Files window cannot read the PDF", async () => {
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    render(
+      <TranscriptFileAttachment
+        desktopApi={{ openMarkdownFileViewer, openTranscriptPdf, renderTranscriptPdfCover }}
+        filePart={pdfPart}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Open Resume.pdf" }));
+    expect(openTranscriptPdf).toHaveBeenCalledWith({ path: retainedPdf });
+    expect(openMarkdownFileViewer).not.toHaveBeenCalled();
+  });
+
+  it("keeps a peer thread's PDF static even after its owner renders the cover", async () => {
+    // The federation-scoped API routes the cover to the owner but has neither
+    // a local byte read nor a default-app open for the owner's path.
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    render(
+      <TranscriptFileAttachment
+        desktopApi={{ openMarkdownFileViewer, renderTranscriptPdfCover }}
+        filePart={pdfPart}
+      />,
+    );
+    expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(openMarkdownFileViewer).not.toHaveBeenCalled();
+  });
+
   it("does not offer to open a PDF before its cover proves the copy is local", () => {
     const renderTranscriptPdfCover = vi.fn(() => new Promise<typeof cover>(() => undefined));
     const openTranscriptPdf = vi.fn(async () => ({ opened: true }));

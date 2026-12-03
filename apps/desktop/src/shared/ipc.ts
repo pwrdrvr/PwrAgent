@@ -832,6 +832,9 @@ export const NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL =
 /** Open a retained sent PDF in the default app; never an arbitrary path. */
 export const NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL =
   "navigation:open-transcript-pdf";
+/** Bytes of a PDF the owner retained when it was sent, for the Files window. */
+export const NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL =
+  "navigation:read-transcript-pdf";
 /**
  * Recently referenced files for the reference picker's Files tab —
  * `list` reads the persisted most-recent-first list; `record` is a

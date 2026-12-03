@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { filePreviewKind } from "@pwragent/shared/file-preview";
+import { fileViewerKind, type FilePreviewKind } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import { scopeDesktopApiToFederationTarget } from "../../lib/federation-desktop-api";
 import type {
@@ -8,7 +8,7 @@ import type {
   MarkdownFileViewerSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import { AppIcon } from "../../components/AppIcon";
-import { CloseIcon } from "../../icons";
+import { CloseIcon, PopoutIcon } from "../../icons";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
@@ -17,6 +17,7 @@ import { useFilePreviewRead } from "./useFilePreviewRead";
 import { FilePreviewBody, FilePreviewCopyButton } from "./FilePreview";
 import { FileViewerHeader } from "./FileViewerHeader";
 import { HtmlFilePreview } from "./HtmlFilePreview";
+import { PdfFilePreview } from "./PdfFilePreview";
 
 export function MarkdownFilesWindow() {
   const desktopApi = useDesktopApi();
@@ -32,7 +33,10 @@ export function MarkdownFilesWindow() {
     (file) => file.path === snapshot.selectedPath,
   ) ?? snapshot?.files[0];
   const selectedPath = selectedFile?.path;
-  const previewKind = filePreviewKind(selectedPath ?? "") ?? "markdown";
+  const viewerKind = fileViewerKind(selectedPath ?? "") ?? "markdown";
+  // A PDF has its own owner-side read; it never goes through the text read.
+  const pdfSelected = viewerKind === "pdf";
+  const previewKind: FilePreviewKind = pdfSelected ? "markdown" : viewerKind;
   // The HTML preview renders its permissions into the header row.
   const [headerControls, setHeaderControls] = useState<HTMLDivElement | null>(null);
   const markdownApplications = useMemo(
@@ -44,7 +48,13 @@ export function MarkdownFilesWindow() {
     [snapshot?.context],
   );
   const readMarkdownFile = viewerApi?.readMarkdownFile;
-  const loadState = useFilePreviewRead(readMarkdownFile, selectedPath, thread, federationTarget, snapshot?.openSequence);
+  const loadState = useFilePreviewRead(
+    readMarkdownFile,
+    pdfSelected ? undefined : selectedPath,
+    thread,
+    federationTarget,
+    snapshot?.openSequence,
+  );
   const remoteSource = Boolean(federationTarget && isRemoteFederationTarget(federationTarget));
 
   useEffect(() => {
@@ -138,6 +148,25 @@ export function MarkdownFilesWindow() {
       });
   }, [viewerApi, selectedFile, snapshot?.editorApplication]);
 
+  // A PDF here is a thread's retained copy: open only that, through the
+  // owner's check, never an arbitrary path through the default handler.
+  const openTranscriptPdf = viewerApi?.openTranscriptPdf;
+  const openSelectedPdfWithOsDefault = useCallback(() => {
+    if (!openTranscriptPdf || !selectedFile) {
+      return;
+    }
+    void openTranscriptPdf({ path: selectedFile.path }).then(
+      (response) => {
+        if (!response.opened) {
+          console.error("Failed to open the PDF in its default app", response.error);
+        }
+      },
+      (error: unknown) => {
+        console.error("Failed to open the PDF in its default app", error);
+      },
+    );
+  }, [openTranscriptPdf, selectedFile]);
+
   return (
     <div className="document-window markdown-files-window">
       <section aria-label="Files" className="activity-screen">
@@ -206,7 +235,18 @@ export function MarkdownFilesWindow() {
                       kind={previewKind}
                     />
                   ) : null}
-                  {snapshot?.editorApplication && selectedFile ? (
+                  {pdfSelected && selectedFile && openTranscriptPdf ? (
+                    <button
+                      type="button"
+                      className="markdown-files-window__icon-button tooltip-target"
+                      aria-label={`Open in default app: ${selectedFile.label}`}
+                      data-tooltip="Open in default app"
+                      onClick={openSelectedPdfWithOsDefault}
+                    >
+                      <PopoutIcon size={16} aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  {snapshot?.editorApplication && selectedFile && !pdfSelected ? (
                     <button
                       type="button"
                       className="markdown-files-window__icon-button"
@@ -235,7 +275,7 @@ export function MarkdownFilesWindow() {
               controlsRef={setHeaderControls}
               desktopApi={viewerApi}
               headingLevel={1}
-              kind={selectedFile ? previewKind : undefined}
+              kind={selectedFile ? viewerKind : undefined}
               path={selectedFile?.path}
               placeholder="No file selected"
             />
@@ -245,8 +285,17 @@ export function MarkdownFilesWindow() {
                 "markdown-files-window__markdown-scroll",
                 previewKind === "markdown" ? undefined : "markdown-files-window__markdown-scroll--file",
                 previewKind === "html" ? "markdown-files-window__markdown-scroll--html" : undefined,
+                pdfSelected ? "markdown-files-window__markdown-scroll--pdf" : undefined,
               ].filter(Boolean).join(" ")}
             >
+              {pdfSelected && selectedFile ? (
+                <PdfFilePreview
+                  key={selectedFile.path}
+                  desktopApi={viewerApi}
+                  label={selectedFile.label}
+                  path={selectedFile.path}
+                />
+              ) : null}
               {loadState.status === "loading" ? (
                 <p className="markdown-files-window__status">Loading file…</p>
               ) : null}

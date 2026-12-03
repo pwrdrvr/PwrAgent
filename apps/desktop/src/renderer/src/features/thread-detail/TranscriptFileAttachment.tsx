@@ -1,12 +1,22 @@
 import { memo, useEffect, useState } from "react";
 import type { RenderTranscriptPdfCoverResponse } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadFilePart } from "@pwragent/shared/contracts/normalized-app-server";
+import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 
 export type TranscriptFileAttachmentApi = Pick<
   DesktopApi,
-  "openTranscriptPdf" | "renderTranscriptPdfCover"
+  | "openMarkdownFileViewer"
+  | "openTranscriptPdf"
+  | "readTranscriptPdf"
+  | "renderTranscriptPdfCover"
 >;
+
+/** Groups attachments opened from a transcript without a thread's own context. */
+const FALLBACK_FILE_VIEWER_CONTEXT: MarkdownFileViewerContext = {
+  key: "files:attachments",
+  title: "Files",
+};
 
 type CoverState =
   | { status: "loading" }
@@ -96,12 +106,18 @@ function initialCoverState(wantsCover: boolean, filePath: string | undefined): C
 export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(props: {
   desktopApi?: TranscriptFileAttachmentApi;
   filePart: AppServerThreadFilePart;
+  /** The thread's Files window, which a retained PDF opens in. */
+  fileViewerContext?: MarkdownFileViewerContext;
 }) {
-  const { desktopApi, filePart } = props;
+  const { desktopApi, fileViewerContext, filePart } = props;
   const isPdf = isPdfFilePart(filePart);
   const filePath = filePart.path;
   const renderCover = desktopApi?.renderTranscriptPdfCover;
   const openPdf = desktopApi?.openTranscriptPdf;
+  const openFileViewer = desktopApi?.openMarkdownFileViewer;
+  // The Files window reads the retained copy through the owner. Without that
+  // read, the card opens the PDF in the default app instead.
+  const viewsInFilesWindow = Boolean(desktopApi?.readTranscriptPdf) && Boolean(openFileViewer);
   const wantsCover = isPdf && Boolean(filePath) && Boolean(renderCover);
   const [cover, setCover] = useState<CoverState>(() =>
     initialCoverState(wantsCover, filePath));
@@ -152,11 +168,22 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
 
   // Only a cover the owner rendered proves the path is a retained PDF on this
   // machine, so only then does the card open it.
-  const open = cover.status === "ready" && filePath && openPdf
-    ? () => {
-        void openPdf({ path: filePath }).catch(() => undefined);
-      }
-    : undefined;
+  const open = cover.status !== "ready" || !filePath
+    ? undefined
+    : viewsInFilesWindow && openFileViewer
+      ? () => {
+          void openFileViewer({
+            context: fileViewerContext ?? FALLBACK_FILE_VIEWER_CONTEXT,
+            file: { path: filePath, label: filePart.name },
+          }).catch((error: unknown) => {
+            console.error("Failed to open the PDF in the Files window", error);
+          });
+        }
+      : openPdf
+        ? () => {
+            void openPdf({ path: filePath }).catch(() => undefined);
+          }
+        : undefined;
   const meta = [
     badge,
     cover.status === "ready" ? pageCountLabel(cover.cover.pageCount) : undefined,

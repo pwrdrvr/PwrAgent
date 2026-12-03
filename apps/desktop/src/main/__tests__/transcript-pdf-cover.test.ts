@@ -2,10 +2,12 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { storeThreadAsset } from "../app-server/thread-assets";
 import {
   clearRetainedTranscriptPdfCoverCache,
+  readRetainedTranscriptPdf,
   renderRetainedTranscriptPdfCover,
   resolveRetainedTranscriptPdf,
 } from "../pdf/transcript-pdf-cover";
@@ -82,5 +84,68 @@ describe("transcript PDF covers", () => {
       .resolves.toMatch(/sticker\.pdf$/);
     await expect(resolveRetainedTranscriptPdf({ path: "/Applications/Calculator.app" }))
       .rejects.toThrow("Only attachments retained with a thread");
+  });
+});
+
+describe("retained transcript PDF reads", () => {
+  it("returns the retained copy's exact bytes", async () => {
+    const bytes = await readFile(jeepStickerPageFixture);
+    const retained = await storeThreadAsset(owner, bytes, "sticker.pdf");
+
+    const { data } = await readRetainedTranscriptPdf({ path: retained });
+
+    expect(data).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(data).equals(bytes)).toBe(true);
+  });
+
+  it("refuses a PDF outside the thread asset store, even through a link inside it", async () => {
+    const outside = path.join(testRoot, "outside.pdf");
+    await writeFile(outside, await readFile(jeepStickerPageFixture));
+    await expect(readRetainedTranscriptPdf({ path: outside }))
+      .rejects.toThrow("Only attachments retained with a thread");
+
+    const retained = await storeThreadAsset(owner, Buffer.from("%PDF-placeholder"), "real.pdf");
+    const alias = path.join(path.dirname(retained), "alias.pdf");
+    await symlink(outside, alias);
+    await expect(readRetainedTranscriptPdf({ path: alias }))
+      .rejects.toThrow("Only attachments retained with a thread");
+  });
+
+  it("refuses the asset store's directories, which are not files", async () => {
+    const retained = await storeThreadAsset(owner, Buffer.from("%PDF-1.7"), "a.pdf");
+    await expect(readRetainedTranscriptPdf({ path: path.dirname(retained) })).rejects.toThrow();
+  });
+
+  it.each([
+    ["a relative path", "sticker.pdf"],
+    ["an empty path", "  "],
+    ["a missing retained path", "/nonexistent/thread-assets/sticker.pdf"],
+    ["a non-string path", 42],
+  ])("refuses %s", async (_label, candidate) => {
+    await expect(readRetainedTranscriptPdf({ path: candidate as string })).rejects.toThrow();
+  });
+
+  it("serves a retained attachment exactly when it starts with the PDF signature", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(
+          fc.uint8Array({ maxLength: 32 }),
+          fc.uint8Array({ maxLength: 32 }).map((tail) =>
+            Uint8Array.from([...Buffer.from("%PDF-"), ...tail])),
+        ),
+        async (bytes) => {
+          const data = Buffer.from(bytes);
+          const retained = await storeThreadAsset(owner, data, "candidate.pdf");
+          const signed = data.subarray(0, 5).equals(Buffer.from("%PDF-"));
+          const read = readRetainedTranscriptPdf({ path: retained });
+          if (signed) {
+            expect(Buffer.from((await read).data).equals(data)).toBe(true);
+          } else {
+            await expect(read).rejects.toThrow("not a PDF");
+          }
+        },
+      ),
+      { numRuns: 25 },
+    );
   });
 });
