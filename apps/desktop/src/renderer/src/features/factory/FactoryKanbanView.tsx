@@ -296,7 +296,19 @@ function FactoryKanbanCard(props: {
   const isSnoozed = Boolean(localState?.snoozed && !localState.agentRunning && row.run?.status !== "active");
   const size = activity?.size;
   const hasFooterMeta = Boolean(activity?.author || activity?.updatedAt !== undefined || size || threads > 0 || isSnoozed);
-  const detailsId = useId();
+  // The select button is described by the card's facts, not by the PR chip
+  // (its name is "Open … in browser", which would misdescribe the button).
+  const factsId = useId();
+  const showRole = Boolean(row.role && !status.label.startsWith(row.role));
+  const showPrepared = Boolean(prepared && !agentActive && row.pr?.lifecycle === "open");
+  const describedBy = [
+    `${factsId}-status`,
+    remoteHostLabel ? `${factsId}-host` : "",
+    showRole ? `${factsId}-role` : "",
+    showPrepared ? `${factsId}-prepared` : "",
+    `${factsId}-pipeline`,
+    hasFooterMeta ? `${factsId}-footer` : "",
+  ].filter(Boolean).join(" ");
 
   // The card's select control covers its title band only. The PR chip below
   // it is its own control, and a button inside a button is neither valid nor
@@ -317,47 +329,47 @@ function FactoryKanbanCard(props: {
         data-pr-number={row.pr?.number}
         aria-expanded={selected}
         aria-controls={selected ? "factory-drawer" : undefined}
-        aria-describedby={detailsId}
+        aria-describedby={describedBy}
         onClick={() => props.onSelect(row)}
       >
         <strong className="factory-card-title">{row.title}</strong>{" "}
         <span className="factory-sr">{cardReferenceBadge(row)}</span>
       </button>
 
-      <span className="factory-card-details" id={detailsId}>
+      <span className="factory-card-details">
         <span className="factory-card-badges">
           {row.pr ? (
             <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={factoryPrSummary(row.pr, row.evidence)} />
           ) : (
             <span className="factory-card-ref">{cardReferenceBadge(row)}</span>
           )}{" "}
-          <span className="factory-card-pill" data-tone={status.tone}>
+          <span className="factory-card-pill" data-tone={status.tone} id={`${factsId}-status`}>
             {agentActive ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}
             {status.label}
           </span>{" "}
           {remoteHostLabel ? (
-            <span className="factory-card-pill" data-tone={remoteOffline ? "warning" : "neutral"}>
+            <span className="factory-card-pill" data-tone={remoteOffline ? "warning" : "neutral"} id={`${factsId}-host`}>
               {remoteOffline ? `${remoteHostLabel} · offline` : remoteHostLabel}
             </span>
           ) : null}
-          {row.role && !status.label.startsWith(row.role) ? (
-            <span className="factory-role-chip">
+          {showRole ? (
+            <span className="factory-role-chip" id={`${factsId}-role`}>
               <span className="factory-role-dot" aria-hidden="true" />
               {row.role}
             </span>
           ) : null}
-          {prepared && !agentActive && row.pr?.lifecycle === "open" ? (
-            <span className="factory-card-pill" data-tone="info">Prepared</span>
+          {showPrepared ? (
+            <span className="factory-card-pill" data-tone="info" id={`${factsId}-prepared`}>Prepared</span>
           ) : null}
         </span>{" "}
 
-        <span className="factory-card-pipeline">
+        <span className="factory-card-pipeline" id={`${factsId}-pipeline`}>
           <FactoryTrackView track={factoryTrack(row)} compact />{" "}
           <span className="factory-row-reason factory-card-reason">{row.reason}</span>
         </span>{" "}
 
         {hasFooterMeta ? (
-          <span className="factory-card-footer">
+          <span className="factory-card-footer" id={`${factsId}-footer`}>
             <span className="factory-card-meta">
               {activity?.author ? <span className="factory-card-author">{activity.author} </span> : null}
               {activity?.updatedAt !== undefined ? (

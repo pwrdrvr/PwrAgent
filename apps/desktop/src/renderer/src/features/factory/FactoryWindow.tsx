@@ -1494,7 +1494,7 @@ function FactoryLaneView(props: { lane: FactoryLane; rows: FactoryRow[]; selecte
  */
 function FactoryLaneRow(props: { row: FactoryRow; selected: boolean; onSelect: (row: FactoryRow) => void }) {
   const { row, selected } = props;
-  const detailsId = useId();
+  const statusId = useId();
   const [, contextKind] = row.pr ? row.context.split(" · ", 2) : [];
   return (
     <li
@@ -1507,13 +1507,14 @@ function FactoryLaneRow(props: { row: FactoryRow; selected: boolean; onSelect: (
       <span className="factory-row-text">
         <button className="factory-row__open" type="button" aria-expanded={selected}
           aria-controls={selected ? "factory-drawer" : undefined}
-          aria-describedby={detailsId}
+          // Described by the row's status, not the PR chip ("Open … in browser").
+          aria-describedby={statusId}
           data-row-key={row.key} data-pr-number={row.pr?.number}
           onClick={() => props.onSelect(row)}>
           <strong>{row.title}</strong>{" "}
           {row.pr ? <span className="factory-sr">#{row.pr.number}</span> : null}
         </button>{" "}
-        <span className="factory-context" id={detailsId}>
+        <span className="factory-context">
           {row.pr ? (
             <>
               <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={factoryPrSummary(row.pr, row.evidence)} />
@@ -1523,7 +1524,7 @@ function FactoryLaneRow(props: { row: FactoryRow; selected: boolean; onSelect: (
         </span>
       </span>{" "}
       <RowActivity row={row} />
-      <span className="factory-row-status">
+      <span className="factory-row-status" id={statusId}>
         <FactoryTrackView track={factoryTrack(row)} />{" "}
         {row.role ? (
           <span className="factory-role-chip">

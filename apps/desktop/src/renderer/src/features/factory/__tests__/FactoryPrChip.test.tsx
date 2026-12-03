@@ -88,6 +88,8 @@ describe("Kanban card PR chip", () => {
     const open = within(card).getByRole("button", { name: "Keep sidebar scroll position across lens switches #5022" });
     expect(open).toHaveAttribute("data-row-key", "github:R_aster:5022");
     expect(open).toHaveAccessibleDescription(/Checks failed on GitHub/);
+    // The chip's own name ("Open … in browser") never describes the select button.
+    expect(open).not.toHaveAccessibleDescription(/in browser/);
     // No control inside the select button (axe `nested-interactive`).
     expect(open.querySelector("button, a, [role='button'], [tabindex]")).toBeNull();
     expect(open.contains(chipIn(card))).toBe(false);
