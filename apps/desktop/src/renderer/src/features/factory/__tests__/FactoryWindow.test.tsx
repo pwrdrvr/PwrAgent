@@ -1255,6 +1255,11 @@ it("anchors the selected card's own Kanban column beside the open drawer in ever
     expect(document.activeElement).toBe(prRow(4));
     await act(async () => { fireEvent.keyDown(prRow(4), { key: "ArrowLeft" }); });
     expect(document.activeElement).toBe(prRow(3));
+    // Escape from a card in the rail closes the drawer as it does from the drawer.
+    fireEvent.keyDown(prRow(3), { key: "Escape" });
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(document.activeElement).toBe(prRow(3));
+    await click(prRow(3));
 
     // The switcher shows another column without changing the selection, and a new selection re-anchors the rail.
     const switcher = within(queue).getByRole("group", { name: "Board columns" });

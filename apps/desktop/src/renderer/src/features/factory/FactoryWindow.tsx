@@ -726,7 +726,10 @@ function FactoryBoard(props: {
   }
   if (api?.listThreadTodos) taskTabs.push({ id: "decisions", label: "To-dos", tooltip: "Project to-dos" });
   if (canStart && props.submit) taskTabs.push({ id: "brief", label: "Brief", tooltip: "Start a project brief" });
-  useDismissableLayer({ open, onDismiss: close, surfaceRef: drawerRef });
+  // Beside the drawer, the Kanban board is one column of the drawer's own
+  // master-detail pair, so Escape from a card there closes the drawer too.
+  const boardRail = open && currentMode === "board" && viewMode === "kanban";
+  useDismissableLayer({ open, onDismiss: close, surfaceRef: drawerRef, triggerRef: boardRail ? queueRef : undefined });
   useLayoutEffect(() => {
     if (open) {
       titleRef.current?.focus({ preventScroll: true });
@@ -791,7 +794,7 @@ function FactoryBoard(props: {
     <div
       className="factory-screen"
       data-drawer={open}
-      data-board-layout={open && currentMode === "board" && viewMode === "kanban" ? "rail" : undefined}
+      data-board-layout={boardRail ? "rail" : undefined}
     >
       {/* One toolbar row: the titlebar already names Factory, so the page
           title is for assistive technology only. */}
