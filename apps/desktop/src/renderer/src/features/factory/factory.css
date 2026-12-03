@@ -105,6 +105,23 @@
   white-space: nowrap;
 }
 
+/* The label and an invisible copy share one grid cell, so the slot is as wide
+   idle as busy and the row wraps the same way either way. */
+.factory-refresh-status {
+  display: inline-grid;
+  flex: none;
+  justify-items: end;
+}
+
+.factory-refresh-status > * {
+  grid-area: 1 / 1;
+}
+
+/* Shares .factory-context typography with the live label it sizes. */
+.factory-refresh-status__sizer {
+  visibility: hidden;
+}
+
 /* Flat icon button, the same 28px box as the main window's toolbar. */
 .factory-icon-button {
   display: inline-flex;

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import type { FactoryBranchSelection, FactoryProjectOption, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import { RefreshIcon } from "../../icons";
 import { ProjectPicker } from "../composer/ProjectPicker";
@@ -55,14 +56,22 @@ export function FactoryProjectBar(props: {
         <span className="factory-warning" role="status">No GitHub origin. Factory reads pull requests from origin.</span>
       ) : null}
       <span className="factory-project-bar__spacer" />
+      {/* A read reports itself inside this row, never as a banner above the
+          board: the slot always holds the label's width, so refreshing or
+          selecting a card cannot reflow or re-wrap the toolbar. It is mounted
+          before any project is chosen, so the first read is announced too. */}
+      <span className="factory-refresh-status" data-testid="factory-refresh-status">
+        <span className="factory-context factory-refresh-status__sizer" aria-hidden="true">Refreshing…</span>
+        <span className="factory-context" aria-live="polite" aria-atomic="true">{props.busy ? "Refreshing…" : ""}</span>
+      </span>
       {props.observedAt !== undefined ? (
         <FactoryObservationTime label="Pull requests observed" value={props.observedAt} />
       ) : null}
       {origin ? (
         <button className="factory-icon-button tooltip-target" type="button" onClick={props.onRefresh}
           aria-label="Refresh pull requests" data-tooltip="Refresh pull requests"
-          disabled={props.busy || !props.online}>
-          <RefreshIcon size={14} />
+          aria-busy={props.busy || undefined} disabled={props.busy || !props.online}>
+          {props.busy ? <PendingSpinner pairing="paired" /> : <RefreshIcon size={14} />}
         </button>
       ) : null}
     </div>

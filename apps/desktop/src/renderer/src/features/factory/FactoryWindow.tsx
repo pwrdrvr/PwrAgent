@@ -813,12 +813,14 @@ function FactoryBoard(props: {
             if (scope) void readScope(scope, undefined, true);
           }} />
       </header>
+      {/* Banners are for conditions the operator must act on or know about.
+          Routine reads report in the toolbar's refresh slot, so they never
+          push the board down and snap it back. */}
       {props.listError ? <p className="factory-banner" role="alert">Could not load registered projects.</p> : null}
       {!online ? <p className="factory-banner">Network offline. Local branch evidence is still available.</p> : null}
       {error ? <p className="factory-banner" role="alert">{error}{board ? " Showing last confirmed evidence." : ""}</p> : null}
       {autopilotError ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
       {autopilotNotice ? <p className="factory-banner" role="status">{autopilotNotice}</p> : null}
-      {pending ? <p className="factory-banner" role="status">Reading Factory evidence…</p> : null}
 
       {props.showPolicy ? (
         matchedAutopilotSnapshot ? (
@@ -1116,7 +1118,11 @@ function FactoryBoard(props: {
 
             {board?.inventory?.truncated && (!task || task === "prepare") ? <p className="factory-queue-note">Showing the newest {board.inventory.pullRequests.length} open pull requests.</p> : null}
             {board?.branch && !board.inventory && !task ? <p className="factory-queue-note">Local evidence · pull requests have yet to be read.</p> : null}
-            {task ? null : board && !rows.length ? (
+            {/* The first read of a project has no board to keep painted, so it
+                says so where the board will appear; nothing sits below it to shift. */}
+            {task ? null : !board && pending ? (
+              <p className="factory-queue-note">Reading pull requests…</p>
+            ) : board && !rows.length ? (
               <div className="factory-empty">
                 <h2>No open pull requests</h2>
                 <p>Open a pull request on {board.repository.owner}/{board.repository.name} and refresh, or read a local branch.</p>
