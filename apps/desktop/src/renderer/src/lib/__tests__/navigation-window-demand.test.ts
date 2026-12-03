@@ -90,8 +90,9 @@ it("routes disclosed children to their explicit owners", () => {
   const local = { backend: "codex" as const, threadId: "same-id" };
   const demand = buildNavigationWindowDemand({ ...base, browseMode: "drafts", disclosedParents: [remote], draftRefs: [remote, local] });
   expect([...demand.values()].find((value) => value.query.kind === "children")).toMatchObject({ federationTarget: { scope: "remote", instanceId: "peer" } });
+  expect(demand.get('children:["peer","codex","same-id"]')?.query).toEqual({ kind: "children", parent: remote });
   expect(demand.get('children:["peer","codex","same-id"]:viewer')).toMatchObject({
-    inventory: "viewer", query: { kind: "children", parent: remote }, pageSize: 10,
+    inventory: "viewer", query: { kind: "children", parent: remote, settled: "exclude" }, pageSize: 10,
   });
   expect(demand.get('children:["peer","codex","same-id"]:viewer')?.federationTarget).toBeUndefined();
   const remoteWindow = buildNavigationWindowDemand({ ...base, target: { scope: "remote", instanceId: "peer" }, disclosedParents: [remote] });

@@ -215,16 +215,21 @@ export function buildNavigationWindowDemand(params: {
         ...(snoozedDirectoryKeys.has(directoryKey) ? { snoozed: "exclude" as const } : {}) }));
       continue;
     }
-    const query: NavigationQueryRequest["query"] = { kind: "children", parent,
+    // Older peer owners reject an unscoped Settled split. Their rows still
+    // carry settlement for the viewer to filter, while local reads can page
+    // only the eligible children.
+    const localQuery: NavigationQueryRequest["query"] = { kind: "children", parent,
       ...(params.browseMode !== "directories" ? { settled: "exclude" as const } : {}) };
-    demand.set(`children:${navigationIdentityKey(parent)}`, { ...request(query),
+    const ownerQuery: NavigationQueryRequest["query"] = parent.ownerInstanceId || params.target?.scope === "remote"
+      ? { kind: "children", parent } : localQuery;
+    demand.set(`children:${navigationIdentityKey(parent)}`, { ...request(ownerQuery),
       inventory: parent.ownerInstanceId || params.target?.scope === "remote" ? "owner" : "viewer",
       federationTarget: parent.ownerInstanceId ? { scope: "remote", instanceId: parent.ownerInstanceId } : params.target,
     });
     if (parent.ownerInstanceId && params.target?.scope !== "remote") {
       // A child can belong to this viewer while its parent belongs to a peer.
       // Keep the two owner inventories independently paged and releasable.
-      demand.set(`children:${navigationIdentityKey(parent)}:viewer`, request(query));
+      demand.set(`children:${navigationIdentityKey(parent)}:viewer`, request(localQuery));
     }
   }
   return demand;

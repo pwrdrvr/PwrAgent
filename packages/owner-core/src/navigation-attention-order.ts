@@ -110,6 +110,7 @@ export function navigationAttentionIdentity(thread: NavigationThreadSummary): st
 
 type AttentionEligibilityContext = {
   now?: number;
+  isFiled?: (thread: NavigationThreadSummary) => boolean;
   inputRequestThreadKeys?: ReadonlySet<string>;
   approvalRequestThreadKeys?: ReadonlySet<string>;
   userInputRequestThreadKeys?: ReadonlySet<string>;
@@ -117,6 +118,7 @@ type AttentionEligibilityContext = {
 };
 
 function eligibleForRank(thread: NavigationThreadSummary, context?: AttentionEligibilityContext): boolean {
+  if (context?.isFiled?.(thread)) return false;
   const localKey = !thread.federation ? buildThreadIdentityKey(thread.source, thread.id) : undefined;
   const needsInput = localKey !== undefined
     && ((context?.inputRequestThreadKeys?.has(localKey) ?? false)
@@ -165,6 +167,7 @@ export function reconcileNavigationAttentionDelta(params: {
   promoteOnTurnEnd: boolean;
   observedAt: number;
   now?: number;
+  isFiled?: (thread: NavigationThreadSummary) => boolean;
   inputRequestThreadKeys?: ReadonlySet<string>;
   approvalRequestThreadKeys?: ReadonlySet<string>;
   userInputRequestThreadKeys?: ReadonlySet<string>;
@@ -174,6 +177,7 @@ export function reconcileNavigationAttentionDelta(params: {
   const members = new Map<string, Member | undefined>();
   const context: AttentionEligibilityContext = {
     now: params.now,
+    isFiled: params.isFiled,
     inputRequestThreadKeys: params.inputRequestThreadKeys,
     approvalRequestThreadKeys: params.approvalRequestThreadKeys,
     userInputRequestThreadKeys: params.userInputRequestThreadKeys,
@@ -184,7 +188,7 @@ export function reconcileNavigationAttentionDelta(params: {
     const previous = params.order.members.get(key);
     const member = eligibleForRank(thread, context)
       ? listedMember(thread, previous, params.promoteOnTurnEnd, nextRank, params.observedAt)
-      : !thread.codexNativeSubAgent && previous?.awaitingBaseline && previous.active ? previous : undefined;
+      : !params.isFiled?.(thread) && !thread.codexNativeSubAgent && previous?.awaitingBaseline && previous.active ? previous : undefined;
     if (member?.rank === nextRank) nextRank++;
     members.set(key, member);
   }
@@ -215,6 +219,7 @@ export function reconcileNavigationAttentionOrder(params: {
   complete?: boolean;
   observedAt?: number;
   now?: number;
+  isFiled?: (thread: NavigationThreadSummary) => boolean;
   inputRequestThreadKeys?: ReadonlySet<string>;
   approvalRequestThreadKeys?: ReadonlySet<string>;
   userInputRequestThreadKeys?: ReadonlySet<string>;
@@ -224,6 +229,7 @@ export function reconcileNavigationAttentionOrder(params: {
   const { observedAt } = params;
   const context: AttentionEligibilityContext = {
     now: params.now,
+    isFiled: params.isFiled,
     inputRequestThreadKeys: params.inputRequestThreadKeys,
     approvalRequestThreadKeys: params.approvalRequestThreadKeys,
     userInputRequestThreadKeys: params.userInputRequestThreadKeys,
@@ -250,7 +256,7 @@ export function reconcileNavigationAttentionOrder(params: {
     const key = navigationAttentionIdentity(thread);
     const previous = params.previous?.members.get(key);
     if (decides(key) && (!eligibleForRank(thread, context)
-      && (!previous?.awaitingBaseline || !previous.active || thread.codexNativeSubAgent !== undefined))) members.delete(key);
+      && (!previous?.awaitingBaseline || !previous.active || thread.codexNativeSubAgent !== undefined || params.isFiled?.(thread)))) members.delete(key);
   }
   let nextRank = params.previous?.nextRank ?? 1;
   const eligible = params.threads

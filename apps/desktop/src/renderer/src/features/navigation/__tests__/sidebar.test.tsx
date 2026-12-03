@@ -1726,6 +1726,17 @@ describe("Sidebar", () => {
     expect(onSetThreadParent).toHaveBeenCalledWith(child, "other", "codex", true);
   });
 
+  it("keeps a peer's promoted unread child when a local same-ID parent is settled", () => {
+    const child: NavigationThreadSummary = { ...sharedThread, id: "peer-child", title: "Peer review",
+      parentThreadId: sharedThread.id, federation: { instanceLabel: "Peer", peerStatus: "connected",
+        ref: { backend: "codex", threadId: "peer-child", target: { scope: "remote", instanceId: "peer" } } } };
+    const localParent = { ...sharedThread, settledAt: 10 };
+    render(<Sidebar backends={backends} browseMode="attention" directories={directories}
+      inboxThreads={[child]} threads={[child, localParent]} loading={false} onSelectThread={() => undefined}
+      onBrowseModeChange={() => undefined} onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    expect(screen.getByRole("button", { name: "Peer review" })).toBeInTheDocument();
+  });
+
   it("does not expose sub-thread disclosure controls for an older remote peer", () => {
     const remoteParent: NavigationThreadSummary = {
       ...sharedThread,
@@ -5710,6 +5721,15 @@ describe("Sidebar", () => {
           onSelectThread={() => undefined}
         />,
       );
+
+    it("explains where a filed unsent draft can be resumed", () => {
+      render(<Sidebar backends={backends} browseMode="drafts" directories={directories} draftThreadKeys={draftThreadKeys}
+        inboxThreads={[]} threads={[{ ...draftThread, settledAt: 1 }]} loading={false}
+        onBrowseModeChange={() => undefined} onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined} onSelectThread={() => undefined} />);
+      expect(screen.getByRole("tab", { name: "Drafts, 1 thread with an unsent draft" })).toBeInTheDocument();
+      expect(screen.getByText(/under Settled in its project to resume its draft/)).toBeInTheDocument();
+    });
 
     it("lists only threads holding unsent composer text", () => {
       renderDrafts();

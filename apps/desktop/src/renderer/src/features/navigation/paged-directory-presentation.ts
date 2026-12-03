@@ -3,6 +3,7 @@ import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import type { NavigationQueryPage, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { earliestNextSnoozeWakeAt, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { comparePinnedThreads, isPinnedThread } from "@pwragent/shared/thread-pins";
+import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
@@ -17,12 +18,16 @@ export function isSettledThread(thread: Pick<NavigationThreadSummary, "pinnedRan
  * Whether live summaries file a thread in Settled: its own settle, or a
  * loaded ancestor's. Pages can lag a Settle or Unsettle; this does not.
  */
-export function inSettledLive(thread: NavigationThreadSummary, threadsByKey: ReadonlyMap<string, NavigationThreadSummary>): boolean {
+function inSettledLive(thread: NavigationThreadSummary, threadsByKey: ReadonlyMap<string, NavigationThreadSummary>): boolean {
   const seen = new Set<NavigationThreadSummary>();
   for (let current: NavigationThreadSummary | undefined = thread; current && seen.size < 32 && !seen.has(current);) {
     if (isSettledThread(current)) return true;
     seen.add(current);
-    const parentKey: string | undefined = resolveThreadParentKey(current, threadsByKey);
+    if (!current.parentThreadId) break;
+    const owner: string | undefined = current.parentThreadInstanceId
+      ?? (current.federation?.ref.target.scope === "remote" ? current.federation.ref.target.instanceId : undefined);
+    const parentKey: string | undefined = owner ? federatedThreadIdentityKey({ target: { scope: "remote", instanceId: owner },
+      backend: current.parentThreadBackend ?? current.source, threadId: current.parentThreadId }) : resolveThreadParentKey(current, threadsByKey);
     current = parentKey ? threadsByKey.get(parentKey) : undefined;
   }
   return false;

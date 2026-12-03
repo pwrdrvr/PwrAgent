@@ -112,11 +112,15 @@ it("removes and restores unread descendants on a retained Attention page when th
     return { ids: page.entries.map(({ row }) => row.id).sort(), review: page.counts.review };
   };
   expect(await read()).toEqual({ ids: ["child", "parent"], review: 2 });
+  const childRank = async () => (await store.readPage({ incremental: true, request, scopeKey: "viewer", loadIndex: async () => index }))
+    .entries.find(({ row }) => row.id === "child")!.attentionRank!;
+  const originalRank = await childRank();
   for (const settled of [true, false]) {
     index = replaceNavigationQueryRows(index, new Map([[0, settled ? { ...parent, settledAt: 50 } : parent]]),
       new Set(), nextNavigationObservation(), new Map());
     expect(await read()).toEqual(settled ? { ids: [], review: 0 } : { ids: ["child", "parent"], review: 2 });
   }
+  expect(await childRank()).toBeGreaterThan(originalRank);
 });
 
 it("keeps child placement on old cursors while a parent leaves the active scope", async () => {
