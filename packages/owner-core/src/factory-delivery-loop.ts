@@ -477,7 +477,14 @@ export function evaluateTrustedReviewsAndThreads(
   const trustedNotes: string[] = [];
 
   const sortedReviews = [...pr.reviews].sort((a, b) => a.submittedAt - b.submittedAt);
-  let latestTrustedDecision: EvaluatedReviews["latestTrustedDecision"];
+  const latestByReviewer = new Map<string, {
+    state: "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED";
+    authorLogin: string;
+    commitOid?: string;
+    body: string;
+    submittedAt: number;
+  }>();
+  let lastChronologicalDecision: EvaluatedReviews["latestTrustedDecision"];
 
   for (const review of sortedReviews) {
     if (review.isBot) continue;
@@ -495,15 +502,44 @@ export function evaluateTrustedReviewsAndThreads(
       continue;
     }
     if (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED" || review.state === "DISMISSED") {
-      latestTrustedDecision = {
+      const decision = {
         state: review.state,
         authorLogin: review.authorLogin,
         commitOid: review.commitOid,
         body: review.body,
+        submittedAt: review.submittedAt,
       };
-      if (review.state === "CHANGES_REQUESTED" && review.body.trim()) {
-        trustedNotes.push(`@${review.authorLogin}: ${review.body.trim()}`);
+      latestByReviewer.set(normalizeLogin(review.authorLogin), decision);
+      lastChronologicalDecision = {
+        state: decision.state,
+        authorLogin: decision.authorLogin,
+        commitOid: decision.commitOid,
+        body: decision.body,
+      };
+    }
+  }
+
+  let latestActiveChangesRequested: EvaluatedReviews["latestTrustedDecision"];
+  let latestExactHeadApproval: EvaluatedReviews["latestTrustedDecision"];
+  for (const decision of latestByReviewer.values()) {
+    const appliesToHead = !decision.commitOid || decision.commitOid === pr.headOid;
+    if (decision.state === "CHANGES_REQUESTED" && appliesToHead) {
+      latestActiveChangesRequested = {
+        state: decision.state,
+        authorLogin: decision.authorLogin,
+        commitOid: decision.commitOid,
+        body: decision.body,
+      };
+      if (decision.body.trim()) {
+        trustedNotes.push(`@${decision.authorLogin}: ${decision.body.trim()}`);
       }
+    } else if (decision.state === "APPROVED" && appliesToHead) {
+      latestExactHeadApproval = {
+        state: decision.state,
+        authorLogin: decision.authorLogin,
+        commitOid: decision.commitOid,
+        body: decision.body,
+      };
     }
   }
 
@@ -534,15 +570,11 @@ export function evaluateTrustedReviewsAndThreads(
     }
   }
 
-  const trustedChangesRequestedAtHead = Boolean(
-    latestTrustedDecision
-    && latestTrustedDecision.state === "CHANGES_REQUESTED"
-    && (!latestTrustedDecision.commitOid || latestTrustedDecision.commitOid === pr.headOid),
-  );
-  const trustedApproved = Boolean(
-    latestTrustedDecision
-    && latestTrustedDecision.state === "APPROVED",
-  );
+  const trustedChangesRequestedAtHead = Boolean(latestActiveChangesRequested);
+  const trustedApproved = Boolean(!trustedChangesRequestedAtHead && latestExactHeadApproval);
+  const latestTrustedDecision = latestActiveChangesRequested
+    ?? latestExactHeadApproval
+    ?? lastChronologicalDecision;
 
   return {
     latestTrustedDecision,
@@ -718,6 +750,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       let disarmAutoMerge = decision.disarmAutoMerge === true;
       let autoMergeDisarmed = decision.autoMergeDisarmed;
       const dispatchCategory = decision.dispatchCategory;
+      let notifyEscalation: boolean | undefined;
 
       // Enforce per-tick dispatch caps.
       const bucket = tickBucketForAction(action);
@@ -742,6 +775,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         nextAttempts = resetAttemptsAfterEscalation(nextAttempts);
         if (tickBudgetUsed.notifications < config.caps.perTick.notifications) {
           tickBudgetUsed.notifications += 1;
+          notifyEscalation = true;
+        } else {
+          notifyEscalation = false;
         }
       }
 
@@ -766,6 +802,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         blockedByKeys,
         ...(cycleDetected ? { cycleDetected } : {}),
         ...(dispatchCategory && !deferredByTickCap ? { dispatchCategory } : {}),
+        ...(notifyEscalation !== undefined ? { notifyEscalation } : {}),
       };
     };
 
@@ -1013,26 +1050,41 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       || (issue.agentReviewedHeadOid === pr.headOid && issue.agentReviewVerdict === "approve");
 
     if (issue.state === "applying_feedback") {
-      const headChangedSinceReview = Boolean(issue.agentReviewedHeadOid && issue.agentReviewedHeadOid !== pr.headOid);
-      const stillNeedsFix = Boolean(
-        evaluatedReviews
-        && (evaluatedReviews.openTrustedThreadCount > 0 || evaluatedReviews.trustedChangesRequestedAtHead),
+      const openThreadCount = evaluatedReviews?.openTrustedThreadCount ?? 0;
+      const changesRequestedAtHead = Boolean(evaluatedReviews?.trustedChangesRequestedAtHead);
+      const agentRequestedChangesAtHead = Boolean(
+        config.reviewGateEnabled
+        && issue.agentReviewedHeadOid === pr.headOid
+        && issue.agentReviewVerdict === "request_changes",
       );
-      if (headChangedSinceReview || !stillNeedsFix) {
+      const stillNeedsFix = openThreadCount > 0 || changesRequestedAtHead || agentRequestedChangesAtHead;
+      if (!stillNeedsFix) {
         actions.push(finalize({
           action: "transition_state",
           nextState: "pending_ci",
           reason: `Feedback applied on ${pr.headOid.slice(0, 7)}; moving back to Pending CI for CI and agent review.`,
         }));
       } else {
+        const reason = openThreadCount > 0 && changesRequestedAtHead
+          ? `${openThreadCount} open trusted review thread(s) and trusted changes requested remain; dispatching fixer.`
+          : openThreadCount > 0
+            ? `${openThreadCount} open trusted review thread(s) remain; dispatching fixer.`
+            : changesRequestedAtHead
+              ? `Trusted review from @${evaluatedReviews!.latestTrustedDecision!.authorLogin} still requests changes on ${pr.headOid.slice(0, 7)}; dispatching fixer.`
+              : `Agent reviewer changes requested on ${pr.headOid.slice(0, 7)} remain; dispatching fixer.`;
+        const briefActionSummary = openThreadCount > 0
+          ? `Address remaining open trusted review threads on PR #${pr.number}.`
+          : changesRequestedAtHead
+            ? `Address trusted review changes requested on PR #${pr.number} at ${pr.headOid.slice(0, 7)}.`
+            : `Address independent agent review findings on PR #${pr.number} at ${pr.headOid.slice(0, 7)}.`;
         actions.push(maybeDispatchWithCaps({
           action: "dispatch_review_fix",
           category: "review_fix",
           nextState: "applying_feedback",
-          reason: `${evaluatedReviews!.openTrustedThreadCount} open trusted review thread(s) remain; dispatching fixer.`,
+          reason,
           disarmIfArmed: true,
           disarmReason: "Disarmed before dispatching follow-up review fix.",
-          briefActionSummary: `Address remaining open trusted review threads on PR #${pr.number}.`,
+          briefActionSummary,
         }));
       }
       continue;
@@ -1219,6 +1271,38 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     }
 
     if (issue.state === "external_review_required") {
+      if (hasConflict || checks.status === "failed") {
+        const cause = hasConflict ? "merge conflict" : `failed check(s): ${checks.failedNames.join(", ")}`;
+        actions.push(maybeDispatchWithCaps({
+          action: "dispatch_ci_fix",
+          category: "ci_fix",
+          nextState: "pending_ci",
+          reason: `CI/conflict regression during external review (${cause}).`,
+          disarmIfArmed: true,
+          disarmReason: `Disarmed auto-merge before dispatching CI fix (${cause}).`,
+          briefActionSummary: `Fix ${cause} on PR #${pr.number}.`,
+        }));
+        continue;
+      }
+      if (!headApprovedByAgent) {
+        const disarm = pr.autoMergeArmed;
+        actions.push(finalize({
+          action: "transition_state",
+          nextState: "pending_ci",
+          reason: `Head ${pr.headOid.slice(0, 7)} lacks agent review approval during external review; returning to Pending CI.`,
+          disarmAutoMerge: disarm,
+          ...(disarm ? {
+            autoMergeDisarmed: {
+              prNumber: pr.number,
+              previousHeadOid: issue.agentReviewedHeadOid,
+              currentHeadOid: pr.headOid,
+              reason: "New head is not agent-reviewed; disarmed auto-merge.",
+              disarmedAt: now,
+            },
+          } : {}),
+        }));
+        continue;
+      }
       if (evaluatedReviews && evaluatedReviews.openTrustedThreadCount > 0) {
         actions.push(maybeDispatchWithCaps({
           action: "dispatch_review_fix",

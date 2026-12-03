@@ -16,6 +16,9 @@ function buildContrivedSnapshot(overrides?: {
   enrolled?: boolean;
   mode?: "dry_run" | "live";
   ciFixCap?: number;
+  liveExecutionAvailable?: boolean;
+  ownerLogins?: string[];
+  issues?: FactoryDeliveryLoopIssueInput[];
 }): FactoryDeliveryLoopSnapshot {
   const projectKey = "directory:/example/aster";
   const now = new Date("2026-12-02T11:42:00Z").getTime();
@@ -27,7 +30,7 @@ function buildContrivedSnapshot(overrides?: {
     ...baseConfig,
     enrolled: overrides?.enrolled ?? true,
     mode: overrides?.mode ?? "dry_run",
-    ownerLogins: ["rivera-ops"],
+    ownerLogins: overrides?.ownerLogins ?? ["rivera-ops"],
     caps: {
       ...baseConfig.caps,
       ...(overrides?.ciFixCap !== undefined ? { ciFix: overrides.ciFixCap } : {}),
@@ -225,12 +228,14 @@ function buildContrivedSnapshot(overrides?: {
       },
     ],
   };
+  const finalIssues = overrides?.issues ?? issues;
   return {
     projectKey,
     linearConnected: true,
+    liveExecutionAvailable: overrides?.liveExecutionAvailable ?? true,
     config,
-    issues,
-    lastTick,
+    issues: finalIssues,
+    lastTick: overrides?.issues ? undefined : lastTick,
   };
 }
 
@@ -352,5 +357,97 @@ describe("FactoryDeliveryLoopPanel", () => {
         caps: expect.objectContaining({ ciFix: 6 }),
       }));
     });
+  });
+
+  it("gates Live mode when unavailable, aligns trusted reviewers UI, edits caps with 0 issues, preserves drafts on command failure, and scales >25 cap meters", async () => {
+    // 1. Live mode gated when liveExecutionAvailable=false; empty ownerLogins shows association defaults;
+    //    Edit caps works when issues is empty.
+    const onCommandFail = vi.fn(async () => false);
+    const emptySnap = buildContrivedSnapshot({
+      enrolled: true,
+      mode: "dry_run",
+      liveExecutionAvailable: false,
+      ownerLogins: [],
+      issues: [],
+    });
+    const { rerender } = render(
+      <FactoryDeliveryLoopPanel
+        projectLabel="Aster"
+        snapshot={emptySnap}
+        onCommand={onCommandFail}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Live" })).toBeDisabled();
+    expect(screen.getByText(/Dry run only\./)).toBeVisible();
+    expect(screen.getByText("Repo owners")).toBeVisible();
+    expect(screen.getByText("Org members")).toBeVisible();
+    expect(screen.getByText("Collaborators")).toBeVisible();
+
+    // Edit caps with 0 issues renders steppers and preserves draft when onCommand fails.
+    fireEvent.click(screen.getByRole("button", { name: "Edit caps" }));
+    fireEvent.click(screen.getByRole("button", { name: "Raise CI fixes (failed checks, conflicts) cap" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save caps" }));
+    });
+    // Because onCommand returned false, editing remains open with dirty value 6.
+    const ciGroup = screen.getByRole("group", { name: "CI fixes (failed checks, conflicts) cap" });
+    expect(within(ciGroup).getByText("6")).toBeVisible();
+
+    // Add login preserves typed input when onCommand fails.
+    fireEvent.click(screen.getByRole("button", { name: "Add login" }));
+    fireEvent.change(screen.getByLabelText("GitHub login"), { target: { value: "ops-lead" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    });
+    expect(screen.getByLabelText("GitHub login")).toHaveValue("ops-lead");
+
+    // Cancel edit mode so incoming cap=100 is reflected cleanly.
+    fireEvent.click(screen.getAllByRole("button", { name: "Cancel" })[0]!);
+
+    // 2. Non-empty ownerLogins hides default association chips, and >25 cap meter scales proportionally.
+    const scaledIssue: FactoryDeliveryLoopIssueInput = {
+      id: "iss-scale",
+      key: "AST-900",
+      title: "High-budget issue",
+      state: "pending_ci",
+      labels: [],
+      updatedAt: 1_790_000_000_000,
+      blockedBy: [],
+      preflightStatus: "posted",
+      attempts: {
+        ...createEmptyDeliveryLoopAttempts(),
+        ciFix: 25,
+        total: 25,
+        refundedTotal: 10,
+        refundedBy: { ci_fix: 10 },
+      },
+    };
+    const explicitSnap = buildContrivedSnapshot({
+      enrolled: true,
+      mode: "dry_run",
+      liveExecutionAvailable: true,
+      ownerLogins: ["rivera-ops"],
+      ciFixCap: 100,
+      issues: [scaledIssue],
+    });
+    rerender(
+      <FactoryDeliveryLoopPanel
+        projectLabel="Aster"
+        snapshot={explicitSnap}
+        onCommand={vi.fn(async () => true)}
+      />,
+    );
+
+    expect(screen.queryByText("Repo owners")).not.toBeInTheDocument();
+    expect(screen.queryByText("Collaborators")).not.toBeInTheDocument();
+    expect(screen.getByText(/Explicit allowlist active/)).toBeVisible();
+
+    // 25 / 100 with 10 refunded across 25 cells -> round(25/100*25)=6 filled, round(10/100*25)=3 refunded.
+    const ciMeter = screen.getByRole("meter", { name: "CI fixes (failed checks, conflicts)" });
+    const onCells = ciMeter.querySelectorAll('i[data-on="true"]');
+    const refundCells = ciMeter.querySelectorAll('i[data-refund="true"]');
+    expect(onCells).toHaveLength(6);
+    expect(refundCells).toHaveLength(3);
   });
 });

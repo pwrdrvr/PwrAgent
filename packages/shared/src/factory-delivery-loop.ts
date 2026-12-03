@@ -361,6 +361,7 @@ export interface FactoryDeliveryLoopPlannedAction {
   blockedByKeys: string[];
   cycleDetected?: string[];
   dispatchCategory?: FactoryDeliveryLoopAttemptCategory | "preflight";
+  notifyEscalation?: boolean;
 }
 
 export interface FactoryDeliveryLoopTickControls {
@@ -381,6 +382,7 @@ export interface FactoryDeliveryLoopTickResult {
 export interface FactoryDeliveryLoopSnapshot {
   projectKey: string;
   linearConnected: boolean;
+  liveExecutionAvailable: boolean;
   config: FactoryDeliveryLoopConfig;
   issues: FactoryDeliveryLoopIssueInput[];
   lastTick?: FactoryDeliveryLoopTickResult;

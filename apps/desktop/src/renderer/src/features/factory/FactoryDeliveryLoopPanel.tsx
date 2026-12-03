@@ -126,6 +126,26 @@ function CapMeterRow(props: {
   const near = props.used >= props.cap - 1 && props.used < props.cap;
   const hit = props.used >= props.cap;
   const cellCount = Math.min(Math.max(props.cap, 1), 25);
+  const clampedUsed = Math.min(Math.max(props.used, 0), props.cap);
+  const filledCells = props.cap > cellCount
+    ? clampedUsed === 0
+      ? 0
+      : clampedUsed >= props.cap
+        ? cellCount
+        : Math.max(
+          1,
+          Math.min(
+            Math.max(1, cellCount - 1),
+            Math.round((clampedUsed / props.cap) * cellCount),
+          ),
+        )
+    : clampedUsed;
+  const remainingCells = Math.max(0, cellCount - filledCells);
+  const refundedCells = props.cap > cellCount
+    ? props.refunded > 0 && remainingCells > 0
+      ? Math.max(1, Math.min(remainingCells, Math.round((props.refunded / props.cap) * cellCount)))
+      : 0
+    : Math.min(remainingCells, Math.max(0, props.refunded));
   const cells = Array.from({ length: cellCount }, (_, index) => index);
   const valueText = `${props.used} of ${props.cap}${props.refunded > 0 ? `, ${props.refunded} refunded` : ""}${hit ? ", escalates" : ""}`;
 
@@ -170,8 +190,8 @@ function CapMeterRow(props: {
         {cells.map((index) => (
           <i
             key={index}
-            data-on={index < props.used}
-            data-refund={index >= props.used && index < props.used + props.refunded}
+            data-on={index < filledCells}
+            data-refund={index >= filledCells && index < filledCells + refundedCells}
           />
         ))}
       </span>
@@ -260,7 +280,7 @@ export function useFactoryDeliveryLoop(options: {
   snapshot?: FactoryDeliveryLoopSnapshot;
   busy: boolean;
   error?: string;
-  runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<void>;
+  runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<boolean>;
 } {
   const { command, projectKey, linearTeamKey, refreshNonce } = options;
   const [snapshot, setSnapshot] = useState<FactoryDeliveryLoopSnapshot>();
@@ -295,8 +315,8 @@ export function useFactoryDeliveryLoop(options: {
     return () => { active = false; };
   }, [command, projectKey, linearTeamKey, refreshNonce]);
 
-  const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand) => {
-    if (!command || !projectKey) return;
+  const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
+    if (!command || !projectKey) return false;
     const requestedKey = projectKey;
     setBusy(true);
     setError(undefined);
@@ -305,10 +325,12 @@ export function useFactoryDeliveryLoop(options: {
       if (activeKeyRef.current === requestedKey) {
         setSnapshot(next);
       }
+      return true;
     } catch (cause) {
       if (activeKeyRef.current === requestedKey) {
         setError(cause instanceof Error ? cause.message : "Could not update delivery loop.");
       }
+      return false;
     } finally {
       if (activeKeyRef.current === requestedKey) {
         setBusy(false);
@@ -325,7 +347,7 @@ export function FactoryDeliveryLoopPanel(props: {
   snapshot: FactoryDeliveryLoopSnapshot;
   busy?: boolean;
   error?: string;
-  onCommand: (command: FactoryDeliveryLoopCommand) => Promise<void> | void;
+  onCommand: (command: FactoryDeliveryLoopCommand) => Promise<boolean | void> | boolean | void;
 }) {
   const { snapshot, onCommand } = props;
   const { config, issues, lastTick } = snapshot;
@@ -415,6 +437,7 @@ export function FactoryDeliveryLoopPanel(props: {
     && (attempts.total > 0 || attempts.infra > 0 || attempts.failureLog.length > 0),
   );
   const dryRun = config.mode === "dry_run";
+  const liveAvailable = snapshot.liveExecutionAvailable;
   const disarmedInfo = selectedIssue?.autoMergeDisarmed ?? selectedPlanned?.autoMergeDisarmed;
   const latestUntrustedComment: FactoryDeliveryLoopQuotedComment | undefined = (
     selectedPlanned?.quotedUntrustedComments[0]
@@ -427,19 +450,24 @@ export function FactoryDeliveryLoopPanel(props: {
       setEditingCaps(false);
       return;
     }
-    await onCommand({
-      action: "update_caps",
-      projectKey: snapshot.projectKey,
-      caps: {
-        implement: capsDraft.values.implement,
-        ciFix: capsDraft.values.ciFix,
-        reviewFix: capsDraft.values.reviewFix,
-        mergeQueueFix: capsDraft.values.mergeQueueFix,
-        noCiTicks: capsDraft.values.noCiTicks,
-        totalAttempts: capsDraft.values.totalAttempts,
-        infraFailures: capsDraft.values.infraFailures,
-      },
-    });
+    try {
+      const ok = await onCommand({
+        action: "update_caps",
+        projectKey: snapshot.projectKey,
+        caps: {
+          implement: capsDraft.values.implement,
+          ciFix: capsDraft.values.ciFix,
+          reviewFix: capsDraft.values.reviewFix,
+          mergeQueueFix: capsDraft.values.mergeQueueFix,
+          noCiTicks: capsDraft.values.noCiTicks,
+          totalAttempts: capsDraft.values.totalAttempts,
+          infraFailures: capsDraft.values.infraFailures,
+        },
+      });
+      if (ok === false) return;
+    } catch {
+      return;
+    }
     capsDraft.discard();
     setEditingCaps(false);
   }
@@ -457,11 +485,16 @@ export function FactoryDeliveryLoopPanel(props: {
       return;
     }
     setLoginError("");
-    await onCommand({
-      action: "add_owner_login",
-      projectKey: snapshot.projectKey,
-      login: cleaned,
-    });
+    try {
+      const ok = await onCommand({
+        action: "add_owner_login",
+        projectKey: snapshot.projectKey,
+        login: cleaned,
+      });
+      if (ok === false) return;
+    } catch {
+      return;
+    }
     setLoginInput("");
     setAddingLogin(false);
   }
@@ -479,7 +512,15 @@ export function FactoryDeliveryLoopPanel(props: {
                 {config.linearTeamKey ? ` · Linear team ${config.linearTeamKey}` : ""}
               </h2>
               <p>
-                Issues enter only when a person moves them from <strong>Backlog</strong> to <strong>Todo</strong>. One action per issue per tick, every {Math.max(1, Math.round(config.tickIntervalMs / 60_000))} minutes.
+                {liveAvailable ? (
+                  <>
+                    Issues enter only when a person moves them from <strong>Backlog</strong> to <strong>Todo</strong>. One action per issue per tick, every {Math.max(1, Math.round(config.tickIntervalMs / 60_000))} minutes.
+                  </>
+                ) : (
+                  <>
+                    Issues enter only when a person moves them from <strong>Backlog</strong> to <strong>Todo</strong>. Dry-run preview evaluates one action per issue per tick; background sync and live dispatch are not yet wired.
+                  </>
+                )}
               </p>
             </div>
             <div className="factory-dl-enroll__controls">
@@ -501,9 +542,10 @@ export function FactoryDeliveryLoopPanel(props: {
                   type="button"
                   className="factory-view-switch__button"
                   aria-pressed={!dryRun}
-                  disabled={busy}
+                  disabled={busy || !liveAvailable}
+                  title={!liveAvailable ? "Live execution is unavailable until Linear/GitHub sync and dispatch ports are wired." : undefined}
                   onClick={() => {
-                    if (dryRun) {
+                    if (dryRun && liveAvailable) {
                       void onCommand({ action: "set_mode", projectKey: snapshot.projectKey, mode: "live" });
                     }
                   }}
@@ -554,7 +596,15 @@ export function FactoryDeliveryLoopPanel(props: {
             <div className="factory-dl-callout" data-tone="info" role="status">
               <InfoIcon size={14} />
               <span>
-                <strong>Dry run.</strong> The loop reads Linear and GitHub and writes the plan below. It dispatches nothing, comments nothing and changes no issue state.
+                {liveAvailable ? (
+                  <>
+                    <strong>Dry run.</strong> The loop reads Linear and GitHub and writes the plan below. It dispatches nothing, comments nothing and changes no issue state.
+                  </>
+                ) : (
+                  <>
+                    <strong>Dry run only.</strong> Live dispatch and automatic Linear/GitHub background ticks are not yet wired; this view previews each tick without changing external state.
+                  </>
+                )}
               </span>
             </div>
           ) : null}
@@ -666,16 +716,16 @@ export function FactoryDeliveryLoopPanel(props: {
               )}
             </div>
 
-            {selectedIssue && attempts && (hasAttempts || editingCaps) ? (
+            {editingCaps || (selectedIssue && attempts && hasAttempts) ? (
               <>
                 <div className="factory-dl-caps">
                   {CAP_ROWS.map((row) => (
                     <CapMeterRow
                       key={row.key}
                       label={row.label}
-                      used={attempts[row.attemptKey]}
+                      used={attempts ? attempts[row.attemptKey] : 0}
                       cap={capsDraft.values[row.key]}
-                      refunded={row.refundKey ? (attempts.refundedBy[row.refundKey] ?? 0) : 0}
+                      refunded={attempts && row.refundKey ? (attempts.refundedBy[row.refundKey] ?? 0) : 0}
                       editing={editingCaps}
                       disabled={busy}
                       onChangeCap={(value) => capsDraft.set(row.key, value)}
@@ -685,7 +735,7 @@ export function FactoryDeliveryLoopPanel(props: {
                 <div className="factory-dl-caps factory-dl-caps--infra">
                   <CapMeterRow
                     label="Infra failures (separate budget)"
-                    used={attempts.infra}
+                    used={attempts?.infra ?? 0}
                     cap={capsDraft.values.infraFailures}
                     refunded={0}
                     editing={editingCaps}
@@ -693,13 +743,13 @@ export function FactoryDeliveryLoopPanel(props: {
                     onChangeCap={(value) => capsDraft.set("infraFailures", value)}
                   />
                   <span className="factory-dl-muted-note">
-                    {attempts.refundedTotal > 0
-                      ? `${attempts.refundedTotal} functional ${attempts.refundedTotal === 1 ? "attempt" : "attempts"} refunded. `
+                    {(attempts?.refundedTotal ?? 0) > 0
+                      ? `${attempts!.refundedTotal} functional ${attempts!.refundedTotal === 1 ? "attempt" : "attempts"} refunded. `
                       : ""}
                     Auth errors, rate limits, exhausted credits, and crashes under 3 minutes with no progress count here instead.
                   </span>
                 </div>
-                {attempts.failureLog.length > 0 ? (
+                {attempts && attempts.failureLog.length > 0 ? (
                   <ul className="factory-dl-log" aria-label="Failure classification">
                     {attempts.failureLog.map((entry, idx) => (
                       <li key={`${entry.taskId ?? entry.at}-${idx}`}>
@@ -755,33 +805,42 @@ export function FactoryDeliveryLoopPanel(props: {
               <span className="factory-dl-sect__aside">can trigger fixes and approve</span>
             </div>
             <div className="factory-dl-allow">
-              <span className="factory-dl-chip">
-                <UserIcon size={12} />
-                <span className="factory-dl-chip__text">Repo owners</span>
-              </span>
-              <span className="factory-dl-chip">
-                <UserIcon size={12} />
-                <span className="factory-dl-chip__text">Collaborators</span>
-              </span>
-              {config.ownerLogins.map((login) => (
-                <span key={login} className="factory-dl-chip factory-dl-chip--mono">
-                  <UserIcon size={12} />
-                  <span className="factory-dl-chip__text">ownerLogins: {login}</span>
-                  <button
-                    type="button"
-                    className="factory-dl-chip__remove"
-                    aria-label={`Remove trusted reviewer ${login}`}
-                    disabled={busy}
-                    onClick={() => void onCommand({
-                      action: "remove_owner_login",
-                      projectKey: snapshot.projectKey,
-                      login,
-                    })}
-                  >
-                    <CloseIcon size={11} />
-                  </button>
-                </span>
-              ))}
+              {config.ownerLogins.length === 0 ? (
+                <>
+                  <span className="factory-dl-chip">
+                    <UserIcon size={12} />
+                    <span className="factory-dl-chip__text">Repo owners</span>
+                  </span>
+                  <span className="factory-dl-chip">
+                    <UserIcon size={12} />
+                    <span className="factory-dl-chip__text">Org members</span>
+                  </span>
+                  <span className="factory-dl-chip">
+                    <UserIcon size={12} />
+                    <span className="factory-dl-chip__text">Collaborators</span>
+                  </span>
+                </>
+              ) : (
+                config.ownerLogins.map((login) => (
+                  <span key={login} className="factory-dl-chip factory-dl-chip--mono">
+                    <UserIcon size={12} />
+                    <span className="factory-dl-chip__text">ownerLogins: {login}</span>
+                    <button
+                      type="button"
+                      className="factory-dl-chip__remove"
+                      aria-label={`Remove trusted reviewer ${login}`}
+                      disabled={busy}
+                      onClick={() => void onCommand({
+                        action: "remove_owner_login",
+                        projectKey: snapshot.projectKey,
+                        login,
+                      })}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  </span>
+                ))
+              )}
               {!addingLogin ? (
                 <button
                   type="button"
@@ -796,6 +855,11 @@ export function FactoryDeliveryLoopPanel(props: {
                 </button>
               ) : null}
             </div>
+            <p className="factory-dl-muted-note">
+              {config.ownerLogins.length === 0
+                ? "Default repository association trust is active. Adding a login restricts trust strictly to the listed accounts."
+                : "Explicit allowlist active — only these logins can trigger fixes or approve. Remove all logins to restore repo owner, org member, and collaborator defaults."}
+            </p>
 
             {addingLogin ? (
               <form className="factory-dl-add-login" onSubmit={(event) => void submitOwnerLogin(event)}>

@@ -4,20 +4,74 @@ import {
 } from "@pwragent/owner-core/factory-delivery-loop";
 import {
   defaultFactoryDeliveryLoopConfig,
+  FACTORY_DELIVERY_LOOP_STATES,
+  type FactoryDeliveryLoopActionKind,
+  type FactoryDeliveryLoopAttemptCategory,
+  type FactoryDeliveryLoopBlockingIssueRef,
   type FactoryDeliveryLoopCaps,
+  type FactoryDeliveryLoopCheckRun,
   type FactoryDeliveryLoopCommand,
   type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopIssueAttempts,
   type FactoryDeliveryLoopIssueInput,
+  type FactoryDeliveryLoopLiveTask,
   type FactoryDeliveryLoopMode,
   type FactoryDeliveryLoopPerTickCaps,
   type FactoryDeliveryLoopPlannedAction,
+  type FactoryDeliveryLoopPreflightStatus,
+  type FactoryDeliveryLoopPullRequest,
   type FactoryDeliveryLoopSnapshot,
   type FactoryDeliveryLoopState,
+  type FactoryDeliveryLoopTaskRole,
   type FactoryDeliveryLoopTickResult,
+  type FactoryGitHubAuthorAssociation,
 } from "@pwragent/shared/factory-delivery-loop";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
 
 const GITHUB_LOGIN_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
+
+const VALID_STATES = new Set<string>(FACTORY_DELIVERY_LOOP_STATES);
+const VALID_PREFLIGHT_STATUSES = new Set<string>(["none", "running", "posted", "skipped"]);
+const VALID_PR_STATES = new Set<string>(["open", "closed", "merged"]);
+const VALID_MERGEABLE_STATES = new Set<string>(["clean", "dirty", "conflicting", "blocked", "unknown"]);
+const VALID_CHECK_STATUSES = new Set<string>(["queued", "in_progress", "completed"]);
+const VALID_CHECK_CONCLUSIONS = new Set<string>([
+  "success",
+  "failure",
+  "neutral",
+  "cancelled",
+  "skipped",
+  "timed_out",
+  "action_required",
+]);
+const VALID_REVIEW_STATES = new Set<string>(["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"]);
+const VALID_AUTHOR_ASSOCIATIONS = new Set<string>([
+  "OWNER",
+  "MEMBER",
+  "COLLABORATOR",
+  "CONTRIBUTOR",
+  "FIRST_TIME_CONTRIBUTOR",
+  "FIRST_TIMER",
+  "MANNEQUIN",
+  "NONE",
+]);
+const VALID_TASK_ROLES = new Set<string>(["builder", "fixer", "reviewer", "researcher"]);
+const VALID_TASK_CATEGORIES = new Set<string>([
+  "implement",
+  "ci_fix",
+  "review_fix",
+  "merge_queue_fix",
+  "no_ci",
+  "reviewer_boot",
+  "preflight",
+]);
+const VALID_TASK_STATUSES = new Set<string>(["running", "completed", "failed", "cancelled", "superseded"]);
+const MAX_TICK_ISSUES = 500;
+
+export interface FactoryDeliveryLoopDispatchResult {
+  taskId?: string;
+  hostLabel?: string;
+}
 
 export interface FactoryDeliveryLoopLivePorts {
   disarmAutoMerge?: (input: {
@@ -35,7 +89,7 @@ export interface FactoryDeliveryLoopLivePorts {
     projectKey: string;
     action: FactoryDeliveryLoopPlannedAction;
     issue: FactoryDeliveryLoopIssueInput;
-  }) => Promise<void>;
+  }) => Promise<FactoryDeliveryLoopDispatchResult | void>;
   transitionIssueState?: (input: {
     projectKey: string;
     issueId: string;
@@ -138,6 +192,341 @@ function parseCapsPatch(raw: unknown): Partial<Omit<FactoryDeliveryLoopCaps, "pe
   return patch;
 }
 
+function parseFiniteNumber(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.`);
+  }
+  return value;
+}
+
+function parseNonNegInt(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`Invalid Factory delivery loop ${field}.`);
+  }
+  return value;
+}
+
+function parseState(value: unknown, field: string): FactoryDeliveryLoopState {
+  if (typeof value !== "string" || !VALID_STATES.has(value)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.`);
+  }
+  return value as FactoryDeliveryLoopState;
+}
+
+function parseAttempts(raw: unknown, prefix: string): FactoryDeliveryLoopIssueAttempts {
+  const input = asRecord(raw);
+  const refundedRaw = asRecord(input.refundedBy);
+  const refundedBy: Partial<Record<FactoryDeliveryLoopAttemptCategory, number>> = {};
+  for (const [key, val] of Object.entries(refundedRaw)) {
+    if (!VALID_TASK_CATEGORIES.has(key) || key === "preflight") {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.attempts.refundedBy key.`);
+    }
+    refundedBy[key as FactoryDeliveryLoopAttemptCategory] = parseNonNegInt(
+      val,
+      `${prefix}.attempts.refundedBy.${key}`,
+    );
+  }
+  if (!Array.isArray(input.failureLog)) {
+    throw new Error(`Invalid Factory delivery loop ${prefix}.attempts.failureLog.`);
+  }
+  const failureLog = input.failureLog.map((entry, idx) => {
+    const rec = asRecord(entry);
+    if (typeof rec.category !== "string" || !VALID_TASK_CATEGORIES.has(rec.category) || rec.category === "preflight") {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.attempts.failureLog[${idx}].category.`);
+    }
+    if (rec.classification !== "infra" && rec.classification !== "functional") {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.attempts.failureLog[${idx}].classification.`);
+    }
+    const classification: "infra" | "functional" = rec.classification;
+    return {
+      at: parseFiniteNumber(rec.at, `${prefix}.attempts.failureLog[${idx}].at`),
+      ...(rec.taskId !== undefined ? { taskId: requireText(rec.taskId, `${prefix}.attempts.failureLog[${idx}].taskId`, 256) } : {}),
+      category: rec.category as FactoryDeliveryLoopAttemptCategory,
+      classification,
+      reason: requireText(rec.reason, `${prefix}.attempts.failureLog[${idx}].reason`, 1024),
+      ...(rec.refundedCategory !== undefined
+        ? {
+          refundedCategory: (
+            typeof rec.refundedCategory === "string"
+            && VALID_TASK_CATEGORIES.has(rec.refundedCategory)
+            && rec.refundedCategory !== "preflight"
+          )
+            ? rec.refundedCategory as FactoryDeliveryLoopAttemptCategory
+            : (() => {
+              throw new Error(`Invalid Factory delivery loop ${prefix}.attempts.failureLog[${idx}].refundedCategory.`);
+            })(),
+        }
+        : {}),
+      ...(rec.durationMs !== undefined ? { durationMs: parseFiniteNumber(rec.durationMs, `${prefix}.attempts.failureLog[${idx}].durationMs`) } : {}),
+    };
+  });
+  return {
+    implement: parseNonNegInt(input.implement, `${prefix}.attempts.implement`),
+    ciFix: parseNonNegInt(input.ciFix, `${prefix}.attempts.ciFix`),
+    reviewFix: parseNonNegInt(input.reviewFix, `${prefix}.attempts.reviewFix`),
+    mergeQueueFix: parseNonNegInt(input.mergeQueueFix, `${prefix}.attempts.mergeQueueFix`),
+    noCiTicks: parseNonNegInt(input.noCiTicks, `${prefix}.attempts.noCiTicks`),
+    reviewerBootRetries: parseNonNegInt(input.reviewerBootRetries, `${prefix}.attempts.reviewerBootRetries`),
+    total: parseNonNegInt(input.total, `${prefix}.attempts.total`),
+    infra: parseNonNegInt(input.infra, `${prefix}.attempts.infra`),
+    refundedTotal: parseNonNegInt(input.refundedTotal, `${prefix}.attempts.refundedTotal`),
+    refundedBy,
+    failureLog,
+    ...(input.lastClassifiedTaskId !== undefined
+      ? { lastClassifiedTaskId: requireText(input.lastClassifiedTaskId, `${prefix}.attempts.lastClassifiedTaskId`, 256) }
+      : {}),
+    resetCount: parseNonNegInt(input.resetCount, `${prefix}.attempts.resetCount`),
+  };
+}
+
+function parseLiveTask(raw: unknown, field: string): FactoryDeliveryLoopLiveTask {
+  const input = asRecord(raw);
+  if (typeof input.role !== "string" || !VALID_TASK_ROLES.has(input.role)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.role.`);
+  }
+  if (typeof input.category !== "string" || !VALID_TASK_CATEGORIES.has(input.category)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.category.`);
+  }
+  if (typeof input.status !== "string" || !VALID_TASK_STATUSES.has(input.status)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.status.`);
+  }
+  return {
+    taskId: requireText(input.taskId, `${field}.taskId`, 256),
+    role: input.role as FactoryDeliveryLoopTaskRole,
+    category: input.category as FactoryDeliveryLoopAttemptCategory | "preflight",
+    startedAt: parseFiniteNumber(input.startedAt, `${field}.startedAt`),
+    lastUpdatedAt: parseFiniteNumber(input.lastUpdatedAt, `${field}.lastUpdatedAt`),
+    status: input.status as FactoryDeliveryLoopLiveTask["status"],
+    ...(input.hostLabel !== undefined ? { hostLabel: requireText(input.hostLabel, `${field}.hostLabel`, 256) } : {}),
+    ...(input.failureReason !== undefined ? { failureReason: requireText(input.failureReason, `${field}.failureReason`, 2048) } : {}),
+    ...(typeof input.madeProgress === "boolean" ? { madeProgress: input.madeProgress } : {}),
+    ...(input.output !== undefined ? { output: input.output } : {}),
+  };
+}
+
+function parsePullRequest(raw: unknown, prefix: string): FactoryDeliveryLoopPullRequest {
+  const input = asRecord(raw);
+  const number = parseNonNegInt(input.number, `${prefix}.pr.number`);
+  if (number < 1) {
+    throw new Error(`Invalid Factory delivery loop ${prefix}.pr.number.`);
+  }
+  if (typeof input.state !== "string" || !VALID_PR_STATES.has(input.state)) {
+    throw new Error(`Invalid Factory delivery loop ${prefix}.pr.state.`);
+  }
+  if (typeof input.mergeableState !== "string" || !VALID_MERGEABLE_STATES.has(input.mergeableState)) {
+    throw new Error(`Invalid Factory delivery loop ${prefix}.pr.mergeableState.`);
+  }
+  if (typeof input.autoMergeArmed !== "boolean") {
+    throw new Error(`Invalid Factory delivery loop ${prefix}.pr.autoMergeArmed.`);
+  }
+  if (!Array.isArray(input.checks) || !Array.isArray(input.reviews) || !Array.isArray(input.reviewThreads)) {
+    throw new Error(`Invalid Factory delivery loop ${prefix}.pr collections.`);
+  }
+  const checks: FactoryDeliveryLoopCheckRun[] = input.checks.map((check, idx) => {
+    const rec = asRecord(check);
+    if (typeof rec.status !== "string" || !VALID_CHECK_STATUSES.has(rec.status)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.pr.checks[${idx}].status.`);
+    }
+    if (rec.conclusion !== undefined && (typeof rec.conclusion !== "string" || !VALID_CHECK_CONCLUSIONS.has(rec.conclusion))) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.pr.checks[${idx}].conclusion.`);
+    }
+    return {
+      name: requireText(rec.name, `${prefix}.pr.checks[${idx}].name`, 256),
+      status: rec.status as FactoryDeliveryLoopCheckRun["status"],
+      ...(rec.conclusion !== undefined ? { conclusion: rec.conclusion as FactoryDeliveryLoopCheckRun["conclusion"] } : {}),
+      ...(typeof rec.isRequired === "boolean" ? { isRequired: rec.isRequired } : {}),
+    };
+  });
+  const reviews = input.reviews.map((review, idx) => {
+    const rec = asRecord(review);
+    if (typeof rec.authorAssociation !== "string" || !VALID_AUTHOR_ASSOCIATIONS.has(rec.authorAssociation)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.pr.reviews[${idx}].authorAssociation.`);
+    }
+    if (typeof rec.state !== "string" || !VALID_REVIEW_STATES.has(rec.state)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.pr.reviews[${idx}].state.`);
+    }
+    if (typeof rec.body !== "string") {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.pr.reviews[${idx}].body.`);
+    }
+    return {
+      id: requireText(rec.id, `${prefix}.pr.reviews[${idx}].id`, 256),
+      authorLogin: requireText(rec.authorLogin, `${prefix}.pr.reviews[${idx}].authorLogin`, 128),
+      authorAssociation: rec.authorAssociation as FactoryGitHubAuthorAssociation,
+      state: rec.state as FactoryDeliveryLoopPullRequest["reviews"][number]["state"],
+      ...(rec.commitOid !== undefined ? { commitOid: requireText(rec.commitOid, `${prefix}.pr.reviews[${idx}].commitOid`, 128) } : {}),
+      body: rec.body,
+      submittedAt: parseFiniteNumber(rec.submittedAt, `${prefix}.pr.reviews[${idx}].submittedAt`),
+      ...(typeof rec.isBot === "boolean" ? { isBot: rec.isBot } : {}),
+    };
+  });
+  const reviewThreads = input.reviewThreads.map((thread, idx) => {
+    const rec = asRecord(thread);
+    if (typeof rec.isResolved !== "boolean" || !Array.isArray(rec.comments)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.pr.reviewThreads[${idx}].`);
+    }
+    return {
+      id: requireText(rec.id, `${prefix}.pr.reviewThreads[${idx}].id`, 256),
+      isResolved: rec.isResolved,
+      commentCount: parseNonNegInt(rec.commentCount, `${prefix}.pr.reviewThreads[${idx}].commentCount`),
+      comments: rec.comments.map((comment, cIdx) => {
+        const c = asRecord(comment);
+        if (typeof c.authorAssociation !== "string" || !VALID_AUTHOR_ASSOCIATIONS.has(c.authorAssociation)) {
+          throw new Error(`Invalid Factory delivery loop ${prefix}.pr.reviewThreads[${idx}].comments[${cIdx}].authorAssociation.`);
+        }
+        if (typeof c.body !== "string") {
+          throw new Error(`Invalid Factory delivery loop ${prefix}.pr.reviewThreads[${idx}].comments[${cIdx}].body.`);
+        }
+        return {
+          id: requireText(c.id, `${prefix}.pr.reviewThreads[${idx}].comments[${cIdx}].id`, 256),
+          authorLogin: requireText(c.authorLogin, `${prefix}.pr.reviewThreads[${idx}].comments[${cIdx}].authorLogin`, 128),
+          authorAssociation: c.authorAssociation as FactoryGitHubAuthorAssociation,
+          ...(typeof c.isBot === "boolean" ? { isBot: c.isBot } : {}),
+          body: c.body,
+          createdAt: parseFiniteNumber(c.createdAt, `${prefix}.pr.reviewThreads[${idx}].comments[${cIdx}].createdAt`),
+        };
+      }),
+    };
+  });
+  let externalTeamsPending: string[] | undefined;
+  if (input.externalTeamsPending !== undefined) {
+    if (!Array.isArray(input.externalTeamsPending)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.pr.externalTeamsPending.`);
+    }
+    externalTeamsPending = input.externalTeamsPending.map((team, idx) =>
+      requireText(team, `${prefix}.pr.externalTeamsPending[${idx}]`, 128));
+  }
+  return {
+    number,
+    url: requireText(input.url, `${prefix}.pr.url`, 1024),
+    title: requireText(input.title, `${prefix}.pr.title`, 512),
+    state: input.state as FactoryDeliveryLoopPullRequest["state"],
+    headBranch: requireText(input.headBranch, `${prefix}.pr.headBranch`, 256),
+    headOid: requireText(input.headOid, `${prefix}.pr.headOid`, 128),
+    ...(input.headCommittedAt !== undefined ? { headCommittedAt: parseFiniteNumber(input.headCommittedAt, `${prefix}.pr.headCommittedAt`) } : {}),
+    mergeableState: input.mergeableState as FactoryDeliveryLoopPullRequest["mergeableState"],
+    autoMergeArmed: input.autoMergeArmed,
+    checks,
+    reviews,
+    reviewThreads,
+    ...(externalTeamsPending ? { externalTeamsPending } : {}),
+  };
+}
+
+function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
+  if (!Array.isArray(raw)) {
+    throw new Error("Factory delivery loop evaluate_tick 'issues' must be an array.");
+  }
+  if (raw.length > MAX_TICK_ISSUES) {
+    throw new Error(`Factory delivery loop evaluate_tick accepts at most ${MAX_TICK_ISSUES} issues.`);
+  }
+  return raw.map((item, idx) => {
+    const prefix = `issues[${idx}]`;
+    const input = asRecord(item);
+    if (!Array.isArray(input.labels)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.labels.`);
+    }
+    const labels = input.labels.map((label, lIdx) => {
+      if (typeof label !== "string" || label.length > 128) {
+        throw new Error(`Invalid Factory delivery loop ${prefix}.labels[${lIdx}].`);
+      }
+      return label;
+    });
+    if (!Array.isArray(input.blockedBy)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.blockedBy.`);
+    }
+    const blockedBy: FactoryDeliveryLoopBlockingIssueRef[] = input.blockedBy.map((ref, bIdx) => {
+      const rec = asRecord(ref);
+      return {
+        id: requireText(rec.id, `${prefix}.blockedBy[${bIdx}].id`, 256),
+        key: requireText(rec.key, `${prefix}.blockedBy[${bIdx}].key`, 64),
+        state: parseState(rec.state, `${prefix}.blockedBy[${bIdx}].state`),
+      };
+    });
+    if (typeof input.preflightStatus !== "string" || !VALID_PREFLIGHT_STATUSES.has(input.preflightStatus)) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.preflightStatus.`);
+    }
+    if (
+      input.agentReviewVerdict !== undefined
+      && input.agentReviewVerdict !== "approve"
+      && input.agentReviewVerdict !== "request_changes"
+    ) {
+      throw new Error(`Invalid Factory delivery loop ${prefix}.agentReviewVerdict.`);
+    }
+    let autoMergeDisarmed: FactoryDeliveryLoopIssueInput["autoMergeDisarmed"];
+    if (input.autoMergeDisarmed !== undefined) {
+      const rec = asRecord(input.autoMergeDisarmed);
+      autoMergeDisarmed = {
+        prNumber: parseNonNegInt(rec.prNumber, `${prefix}.autoMergeDisarmed.prNumber`),
+        ...(rec.previousHeadOid !== undefined
+          ? { previousHeadOid: requireText(rec.previousHeadOid, `${prefix}.autoMergeDisarmed.previousHeadOid`, 128) }
+          : {}),
+        currentHeadOid: requireText(rec.currentHeadOid, `${prefix}.autoMergeDisarmed.currentHeadOid`, 128),
+        reason: requireText(rec.reason, `${prefix}.autoMergeDisarmed.reason`, 1024),
+        disarmedAt: parseFiniteNumber(rec.disarmedAt, `${prefix}.autoMergeDisarmed.disarmedAt`),
+      };
+    }
+    let untrustedComments: FactoryDeliveryLoopIssueInput["untrustedComments"];
+    if (input.untrustedComments !== undefined) {
+      if (!Array.isArray(input.untrustedComments)) {
+        throw new Error(`Invalid Factory delivery loop ${prefix}.untrustedComments.`);
+      }
+      untrustedComments = input.untrustedComments.map((comment, cIdx) => {
+        const rec = asRecord(comment);
+        if (rec.source !== "review" && rec.source !== "review_thread" && rec.source !== "issue_comment") {
+          throw new Error(`Invalid Factory delivery loop ${prefix}.untrustedComments[${cIdx}].source.`);
+        }
+        if (typeof rec.quotedBody !== "string" || typeof rec.fencedData !== "string") {
+          throw new Error(`Invalid Factory delivery loop ${prefix}.untrustedComments[${cIdx}].`);
+        }
+        return {
+          authorLogin: requireText(rec.authorLogin, `${prefix}.untrustedComments[${cIdx}].authorLogin`, 128),
+          ...(rec.prNumber !== undefined ? { prNumber: parseNonNegInt(rec.prNumber, `${prefix}.untrustedComments[${cIdx}].prNumber`) } : {}),
+          source: rec.source,
+          createdAt: parseFiniteNumber(rec.createdAt, `${prefix}.untrustedComments[${cIdx}].createdAt`),
+          quotedBody: rec.quotedBody,
+          fencedData: rec.fencedData,
+        };
+      });
+    }
+    return {
+      id: requireText(input.id, `${prefix}.id`, 256),
+      key: requireText(input.key, `${prefix}.key`, 64),
+      title: requireText(input.title, `${prefix}.title`, 512),
+      ...(input.description !== undefined
+        ? {
+          description: typeof input.description === "string" && input.description.length <= 16_384
+            ? input.description
+            : (() => {
+              throw new Error(`Invalid Factory delivery loop ${prefix}.description.`);
+            })(),
+        }
+        : {}),
+      state: parseState(input.state, `${prefix}.state`),
+      labels,
+      ...(input.branchName !== undefined ? { branchName: requireText(input.branchName, `${prefix}.branchName`, 256) } : {}),
+      ...(input.releasedAt !== undefined ? { releasedAt: parseFiniteNumber(input.releasedAt, `${prefix}.releasedAt`) } : {}),
+      updatedAt: parseFiniteNumber(input.updatedAt, `${prefix}.updatedAt`),
+      blockedBy,
+      preflightStatus: input.preflightStatus as FactoryDeliveryLoopPreflightStatus,
+      ...(input.pr !== undefined ? { pr: parsePullRequest(input.pr, prefix) } : {}),
+      ...(input.liveTask !== undefined ? { liveTask: parseLiveTask(input.liveTask, `${prefix}.liveTask`) } : {}),
+      ...(input.lastCompletedTask !== undefined
+        ? { lastCompletedTask: parseLiveTask(input.lastCompletedTask, `${prefix}.lastCompletedTask`) }
+        : {}),
+      ...(input.agentReviewedHeadOid !== undefined
+        ? { agentReviewedHeadOid: requireText(input.agentReviewedHeadOid, `${prefix}.agentReviewedHeadOid`, 128) }
+        : {}),
+      ...(input.agentReviewVerdict !== undefined ? { agentReviewVerdict: input.agentReviewVerdict } : {}),
+      ...(autoMergeDisarmed ? { autoMergeDisarmed } : {}),
+      attempts: parseAttempts(input.attempts, prefix),
+      ...(input.previousStateBeforeEscalation !== undefined
+        ? { previousStateBeforeEscalation: parseState(input.previousStateBeforeEscalation, `${prefix}.previousStateBeforeEscalation`) }
+        : {}),
+      ...(untrustedComments ? { untrustedComments } : {}),
+    };
+  });
+}
+
 function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
   const input = asRecord(rawRequest);
   const action = requireText(input.action, "action", 64);
@@ -183,7 +572,7 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       return {
         action: "evaluate_tick",
         projectKey,
-        ...(Array.isArray(input.issues) ? { issues: input.issues as FactoryDeliveryLoopIssueInput[] } : {}),
+        ...(input.issues !== undefined ? { issues: parseIssueInputList(input.issues) } : {}),
         ...(typeof input.dryRunOverride === "boolean" ? { dryRunOverride: input.dryRunOverride } : {}),
       };
     default:
@@ -191,10 +580,42 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
   }
 }
 
+function liveTaskSpecForAction(action: FactoryDeliveryLoopActionKind): {
+  role: FactoryDeliveryLoopTaskRole;
+  category: FactoryDeliveryLoopAttemptCategory;
+} | undefined {
+  switch (action) {
+    case "dispatch_implement":
+      return { role: "builder", category: "implement" };
+    case "dispatch_ci_fix":
+      return { role: "fixer", category: "ci_fix" };
+    case "dispatch_review_fix":
+      return { role: "fixer", category: "review_fix" };
+    case "dispatch_merge_queue_fix":
+      return { role: "fixer", category: "merge_queue_fix" };
+    case "dispatch_review":
+      return { role: "reviewer", category: "reviewer_boot" };
+    default:
+      return undefined;
+  }
+}
+
+function hasLiveExecutionPorts(ports?: FactoryDeliveryLoopLivePorts): boolean {
+  return Boolean(
+    ports
+    && (ports.disarmAutoMerge
+      || ports.armAutoMerge
+      || ports.dispatchTask
+      || ports.transitionIssueState
+      || ports.postEscalationComment),
+  );
+}
+
 function applyPlannedActionToIssue(
   issue: FactoryDeliveryLoopIssueInput,
   planned: FactoryDeliveryLoopPlannedAction,
   now: number,
+  dispatchMeta?: FactoryDeliveryLoopDispatchResult,
 ): FactoryDeliveryLoopIssueInput {
   let preflightStatus = issue.preflightStatus;
   if (planned.action === "dispatch_preflight") {
@@ -221,24 +642,50 @@ function applyPlannedActionToIssue(
       ? undefined
       : issue.previousStateBeforeEscalation;
 
+  const liveTaskSpec = !planned.deferredByTickCap ? liveTaskSpecForAction(planned.action) : undefined;
+  const nextLiveTask: FactoryDeliveryLoopLiveTask | undefined = liveTaskSpec
+    ? {
+      taskId: dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${now}`,
+      role: liveTaskSpec.role,
+      category: planned.dispatchCategory && planned.dispatchCategory !== "preflight"
+        ? planned.dispatchCategory
+        : liveTaskSpec.category,
+      startedAt: now,
+      lastUpdatedAt: now,
+      status: "running",
+      ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
+    }
+    : planned.action === "escalate"
+      ? undefined
+      : issue.liveTask;
+
   const changed = planned.nextState !== issue.state
     || preflightStatus !== issue.preflightStatus
     || planned.disarmAutoMerge
     || planned.action === "arm_auto_merge"
     || JSON.stringify(planned.nextAttempts) !== JSON.stringify(issue.attempts)
     || JSON.stringify(autoMergeDisarmed) !== JSON.stringify(issue.autoMergeDisarmed)
-    || previousStateBeforeEscalation !== issue.previousStateBeforeEscalation;
+    || previousStateBeforeEscalation !== issue.previousStateBeforeEscalation
+    || JSON.stringify(nextLiveTask) !== JSON.stringify(issue.liveTask);
 
   if (!changed) return issue;
 
+  const {
+    liveTask: _prevLiveTask,
+    autoMergeDisarmed: _prevDisarmed,
+    previousStateBeforeEscalation: _prevBeforeEscalation,
+    ...restIssue
+  } = issue;
+
   return {
-    ...issue,
+    ...restIssue,
     state: planned.nextState,
     preflightStatus,
     ...(nextPr ? { pr: nextPr } : {}),
-    autoMergeDisarmed,
+    ...(nextLiveTask ? { liveTask: nextLiveTask } : {}),
+    ...(autoMergeDisarmed ? { autoMergeDisarmed } : {}),
     attempts: planned.nextAttempts,
-    previousStateBeforeEscalation,
+    ...(previousStateBeforeEscalation ? { previousStateBeforeEscalation } : {}),
     updatedAt: now,
   };
 }
@@ -248,6 +695,7 @@ export function createFactoryDeliveryLoopRuntime(
 ): FactoryDeliveryLoopRuntime {
   const store = options.store ?? createFactoryDeliveryLoopStorage();
   const now = options.now ?? Date.now;
+  const liveExecutionAvailable = hasLiveExecutionPorts(options.ports);
   const lastTickByProject = new Map<string, FactoryDeliveryLoopTickResult>();
 
   async function resolveConfig(projectKey: string, linearTeamKeyHint?: string): Promise<{
@@ -288,6 +736,7 @@ export function createFactoryDeliveryLoopRuntime(
     return {
       projectKey,
       linearConnected,
+      liveExecutionAvailable,
       config,
       issues,
       ...(tick ? { lastTick: tick } : {}),
@@ -308,17 +757,20 @@ export function createFactoryDeliveryLoopRuntime(
       now: evaluatedAt,
       dryRunOverride: input.dryRunOverride,
     });
-    lastTickByProject.set(input.projectKey, tick);
-
     // Dry run: zero side effects and zero SQLite commits.
     if (tick.dryRun) {
+      lastTickByProject.set(input.projectKey, tick);
       return {
         snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick),
         tick,
       };
     }
 
-    // Live mode: require owner lease before persisting or executing side effects.
+    // Live mode: require wired live ports and active owner lease BEFORE caching,
+    // executing side effects, or persisting state.
+    if (!liveExecutionAvailable) {
+      throw new Error("Live delivery loop execution is not yet wired for this host; dry run is available.");
+    }
     requireLease();
 
     const actionByIssueId = new Map<string, FactoryDeliveryLoopPlannedAction>();
@@ -326,59 +778,79 @@ export function createFactoryDeliveryLoopRuntime(
       actionByIssueId.set(action.issueId, action);
     }
 
-    const updatedIssues = currentIssues.map((issue) => {
-      const planned = actionByIssueId.get(issue.id);
-      return planned ? applyPlannedActionToIssue(issue, planned, evaluatedAt) : issue;
-    });
-
-    // Batches all changed issues into at most 1 transaction; 0 commits when idle.
-    store.saveIssuesBatch(input.projectKey, updatedIssues);
-
     const ports = options.ports;
-    if (ports) {
+    const appliedByIssueId = new Map<string, FactoryDeliveryLoopIssueInput>();
+    let mutatedAny = false;
+    try {
       for (const issue of currentIssues) {
         const planned = actionByIssueId.get(issue.id);
-        if (!planned) continue;
-        // Exact-head safety: always disarm auto-merge BEFORE dispatching any fix.
-        if (planned.disarmAutoMerge && issue.pr && ports.disarmAutoMerge) {
-          await ports.disarmAutoMerge({
-            projectKey: input.projectKey,
-            prNumber: issue.pr.number,
-            headOid: issue.pr.headOid,
-            reason: planned.autoMergeDisarmed?.reason ?? planned.reason,
-          });
+        if (!planned) {
+          appliedByIssueId.set(issue.id, issue);
+          continue;
         }
-        if (planned.nextState !== planned.state && ports.transitionIssueState) {
-          await ports.transitionIssueState({
-            projectKey: input.projectKey,
-            issueId: issue.id,
-            issueKey: issue.key,
-            nextState: planned.nextState,
-            reason: planned.reason,
-          });
+        let dispatchMeta: FactoryDeliveryLoopDispatchResult | undefined;
+        if (ports) {
+          // Exact-head safety: always disarm auto-merge BEFORE dispatching any fix
+          // or persisting mutated state.
+          if (planned.disarmAutoMerge && issue.pr && ports.disarmAutoMerge) {
+            await ports.disarmAutoMerge({
+              projectKey: input.projectKey,
+              prNumber: issue.pr.number,
+              headOid: issue.pr.headOid,
+              reason: planned.autoMergeDisarmed?.reason ?? planned.reason,
+            });
+          }
+          if (planned.nextState !== planned.state && ports.transitionIssueState) {
+            await ports.transitionIssueState({
+              projectKey: input.projectKey,
+              issueId: issue.id,
+              issueKey: issue.key,
+              nextState: planned.nextState,
+              reason: planned.reason,
+            });
+          }
+          if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
+            await ports.armAutoMerge({
+              projectKey: input.projectKey,
+              prNumber: issue.pr.number,
+              headOid: issue.pr.headOid,
+            });
+          } else if (
+            planned.action === "escalate"
+            && planned.notifyEscalation !== false
+            && ports.postEscalationComment
+          ) {
+            await ports.postEscalationComment({
+              projectKey: input.projectKey,
+              issueId: issue.id,
+              issueKey: issue.key,
+              reason: planned.reason,
+            });
+          } else if (planned.action.startsWith("dispatch_") && ports.dispatchTask) {
+            const result = await ports.dispatchTask({
+              projectKey: input.projectKey,
+              action: planned,
+              issue,
+            });
+            if (result && typeof result === "object") {
+              dispatchMeta = result;
+            }
+          }
         }
-        if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
-          await ports.armAutoMerge({
-            projectKey: input.projectKey,
-            prNumber: issue.pr.number,
-            headOid: issue.pr.headOid,
-          });
-        } else if (planned.action === "escalate" && ports.postEscalationComment) {
-          await ports.postEscalationComment({
-            projectKey: input.projectKey,
-            issueId: issue.id,
-            issueKey: issue.key,
-            reason: planned.reason,
-          });
-        } else if (planned.action.startsWith("dispatch_") && ports.dispatchTask) {
-          await ports.dispatchTask({
-            projectKey: input.projectKey,
-            action: planned,
-            issue,
-          });
-        }
+        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta);
+        if (applied !== issue) mutatedAny = true;
+        appliedByIssueId.set(issue.id, applied);
+      }
+    } finally {
+      if (mutatedAny) {
+        const persistedIssues = currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
+        // Batches all successfully applied issue updates into 1 transaction; 0 commits when idle.
+        store.saveIssuesBatch(input.projectKey, persistedIssues);
       }
     }
+
+    const updatedIssues = currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
+    lastTickByProject.set(input.projectKey, tick);
 
     return {
       snapshot: buildSnapshot(input.projectKey, config, linearConnected, updatedIssues, tick),
@@ -438,6 +910,9 @@ export function createFactoryDeliveryLoopRuntime(
         };
         break;
       case "set_mode":
+        if (cmd.mode === "live" && !liveExecutionAvailable) {
+          throw new Error("Live delivery loop execution is not yet wired for this host; dry run is available.");
+        }
         if (!current.enrolled && cmd.mode === "live") {
           throw new Error("Enroll the project in dry run before switching to live mode.");
         }

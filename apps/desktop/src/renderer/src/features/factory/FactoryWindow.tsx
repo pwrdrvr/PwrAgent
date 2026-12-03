@@ -463,6 +463,7 @@ function FactoryBoard(props: {
     : props.showPolicy
       ? "policy"
       : "board";
+  const [autopilotSettledKey, setAutopilotSettledKey] = useState<string>();
   const { onTogglePolicy: togglePolicy, onToggleDeliveryLoop: toggleDeliveryLoop } = props;
   const selectSurface = useCallback((next: FactorySurfaceMode) => {
     if (next === "policy") {
@@ -476,6 +477,27 @@ function FactoryBoard(props: {
   }, [toggleDeliveryLoop, togglePolicy]);
 
   useEffect(() => {
+    if (!props.showDeliveryLoop) return;
+    if (!projectKey) {
+      toggleDeliveryLoop(false);
+      return;
+    }
+    const deliverySettled = deliveryLoopState.snapshot?.projectKey === projectKey;
+    const autopilotSettled = !autopilot || autopilotSettledKey === projectKey;
+    if (deliverySettled && autopilotSettled && !linearConnected) {
+      toggleDeliveryLoop(false);
+    }
+  }, [
+    autopilot,
+    autopilotSettledKey,
+    deliveryLoopState.snapshot?.projectKey,
+    linearConnected,
+    projectKey,
+    props.showDeliveryLoop,
+    toggleDeliveryLoop,
+  ]);
+
+  useEffect(() => {
     onAutopilotSnapshot(matchedAutopilotSnapshot);
   }, [matchedAutopilotSnapshot, onAutopilotSnapshot]);
 
@@ -483,6 +505,7 @@ function FactoryBoard(props: {
   useEffect(() => {
     if (!autopilot || !projectKey) {
       setAutopilotSnapshot(undefined);
+      setAutopilotSettledKey(undefined);
       return;
     }
     let active = true;
@@ -495,11 +518,13 @@ function FactoryBoard(props: {
       (result) => {
         if (!active || activeProjectKeyRef.current !== requestedKey) return;
         setAutopilotSnapshot(result as FactoryAutopilotProjectSnapshot);
+        setAutopilotSettledKey(requestedKey);
         setAutopilotError(undefined);
       },
       () => {
         if (!active || activeProjectKeyRef.current !== requestedKey) return;
         setAutopilotSnapshot(undefined);
+        setAutopilotSettledKey(requestedKey);
       },
     );
     return () => { active = false; };
@@ -867,6 +892,7 @@ function FactoryBoard(props: {
       {props.showDeliveryLoop ? (
         deliveryLoopState.snapshot ? (
           <FactoryDeliveryLoopPanel
+            key={deliveryLoopState.snapshot.projectKey}
             projectLabel={project?.label ?? "this project"}
             snapshot={deliveryLoopState.snapshot}
             busy={deliveryLoopState.busy}

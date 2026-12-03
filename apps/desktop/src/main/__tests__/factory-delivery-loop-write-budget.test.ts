@@ -50,6 +50,10 @@ it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks",
   const runtime = createFactoryDeliveryLoopRuntime({
     store,
     leaseHeld: () => true,
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: async () => undefined,
+    },
     now: () => ++clock,
   });
 
@@ -112,6 +116,10 @@ it("batches live delivery loop tick transitions and skips unchanged config or id
   const runtime = createFactoryDeliveryLoopRuntime({
     store,
     leaseHeld: () => true,
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: async () => undefined,
+    },
     now: () => ++clock,
   });
 
@@ -141,10 +149,9 @@ it("batches live delivery loop tick transitions and skips unchanged config or id
     expect(activeTick.tick.dryRun).toBe(false);
     expect(activeTick.tick.actions.filter((a) => a.action.startsWith("dispatch_"))).toHaveLength(3);
 
-    // 5. Follow-up idle live tick on backlog issue (preflightStatus already running) writes nothing (0 commits).
-    const backlogOnly = store.listIssues(projectKey).filter((item) => item.state === "backlog");
-    const idleTick = await runtime.evaluateTick({ projectKey, issues: backlogOnly });
-    expect(idleTick.tick.actions[0]?.action).toBe("wait");
+    // 5. Follow-up idle live tick across ALL 3 persisted issues (2 fenced by liveTask + 1 preflight running) writes nothing (0 commits).
+    const idleTick = await runtime.evaluateTick({ projectKey });
+    expect(idleTick.tick.actions.every((a) => a.action === "wait")).toBe(true);
   });
 
   expect(writes.commits).toBe(4);

@@ -914,4 +914,216 @@ describe("factory-delivery-loop property and MBT invariants", () => {
       expect(result.tickBudgetUsed.preflight).toBeLessThanOrEqual(config.caps.perTick.preflight);
     }
   });
+
+  it("tracks per-reviewer decisions and exact-head commitOid for trusted approvals", () => {
+    const config = makeConfig({ ownerLogins: [] });
+    const head1 = "1111111" + "a".repeat(33);
+    const head2 = "2222222" + "b".repeat(33);
+
+    // Reviewer A requests changes; later approval from Reviewer B must NOT overwrite A's block.
+    const blockedByA = makeIssue({
+      state: "ready_for_owner_review",
+      agentReviewedHeadOid: head1,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid: head1,
+        autoMergeArmed: true,
+        reviews: [
+          {
+            id: "rev-a",
+            authorLogin: "reviewer-a",
+            authorAssociation: "OWNER",
+            state: "CHANGES_REQUESTED",
+            commitOid: head1,
+            body: "Add null guard",
+            submittedAt: 100,
+          },
+          {
+            id: "rev-b",
+            authorLogin: "reviewer-b",
+            authorAssociation: "COLLABORATOR",
+            state: "APPROVED",
+            commitOid: head1,
+            body: "LGTM",
+            submittedAt: 200,
+          },
+        ],
+      }),
+    });
+    const tick1 = evaluateDeliveryLoopTick({ config, issues: [blockedByA], now: 1_790_000_000_000 });
+    expect(tick1.actions[0]!.action).toBe("dispatch_review_fix");
+    expect(tick1.actions[0]!.nextState).toBe("applying_feedback");
+    expect(tick1.actions[0]!.disarmAutoMerge).toBe(true);
+
+    // Stale approval on older head1 must NOT approve head2.
+    const staleApproval = makeIssue({
+      state: "ready_for_owner_review",
+      agentReviewedHeadOid: head2,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid: head2,
+        reviews: [
+          {
+            id: "rev-stale",
+            authorLogin: "reviewer-b",
+            authorAssociation: "OWNER",
+            state: "APPROVED",
+            commitOid: head1,
+            body: "Approved old head",
+            submittedAt: 200,
+          },
+        ],
+      }),
+    });
+    const tick2 = evaluateDeliveryLoopTick({ config, issues: [staleApproval], now: 1_790_000_000_000 });
+    expect(tick2.actions[0]!.action).toBe("wait");
+    expect(tick2.actions[0]!.nextState).toBe("ready_for_owner_review");
+
+    // Once Reviewer A clears their request and an exact-head approval exists on head2, PR advances to approved.
+    const clearedApproval = makeIssue({
+      state: "ready_for_owner_review",
+      agentReviewedHeadOid: head2,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid: head2,
+        reviews: [
+          {
+            id: "rev-a-1",
+            authorLogin: "reviewer-a",
+            authorAssociation: "OWNER",
+            state: "CHANGES_REQUESTED",
+            commitOid: head2,
+            body: "Fix edge case",
+            submittedAt: 100,
+          },
+          {
+            id: "rev-b-1",
+            authorLogin: "reviewer-b",
+            authorAssociation: "OWNER",
+            state: "APPROVED",
+            commitOid: head2,
+            body: "LGTM",
+            submittedAt: 200,
+          },
+          {
+            id: "rev-a-2",
+            authorLogin: "reviewer-a",
+            authorAssociation: "OWNER",
+            state: "DISMISSED",
+            commitOid: head2,
+            body: "Dismissed",
+            submittedAt: 300,
+          },
+        ],
+      }),
+    });
+    const tick3 = evaluateDeliveryLoopTick({ config, issues: [clearedApproval], now: 1_790_000_000_000 });
+    expect(tick3.actions[0]!.action).toBe("transition_state");
+    expect(tick3.actions[0]!.nextState).toBe("approved");
+  });
+
+  it("does not bounce applying_feedback back to pending_ci while trusted feedback remains unresolved", () => {
+    const config = makeConfig({ ownerLogins: [] });
+    const oldHead = "aaaaaaa" + "0".repeat(33);
+    const currentHead = "bbbbbbb" + "0".repeat(33);
+
+    // Older agentReviewedHeadOid !== pr.headOid, but trusted CHANGES_REQUESTED is active on currentHead with 0 open threads.
+    const issue = makeIssue({
+      state: "applying_feedback",
+      agentReviewedHeadOid: oldHead,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid: currentHead,
+        reviews: [
+          {
+            id: "rev-cr",
+            authorLogin: "owner-1",
+            authorAssociation: "OWNER",
+            state: "CHANGES_REQUESTED",
+            commitOid: currentHead,
+            body: "Please tighten validation",
+            submittedAt: 500,
+          },
+        ],
+        reviewThreads: [],
+      }),
+    });
+    const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now: 1_790_000_000_000 });
+    expect(tick.actions[0]!.action).toBe("dispatch_review_fix");
+    expect(tick.actions[0]!.nextState).toBe("applying_feedback");
+    expect(tick.actions[0]!.reason).toContain("@owner-1");
+    expect(tick.actions[0]!.reason).not.toContain("0 open trusted");
+
+    // Once fixer pushes a newer head past the CHANGES_REQUESTED commitOid and no open threads remain, it returns to pending_ci.
+    const resolvedIssue = makeIssue({
+      ...issue,
+      pr: makePr({
+        ...issue.pr!,
+        headOid: "ccccccc" + "0".repeat(33),
+      }),
+    });
+    const tick2 = evaluateDeliveryLoopTick({ config, issues: [resolvedIssue], now: 1_790_000_000_000 });
+    expect(tick2.actions[0]!.action).toBe("transition_state");
+    expect(tick2.actions[0]!.nextState).toBe("pending_ci");
+  });
+
+  it("guards external_review_required against CI failures, conflicts, and unreviewed new heads", () => {
+    const config = makeConfig();
+    const reviewedHead = "1111111" + "a".repeat(33);
+    const unreviewedHead = "2222222" + "b".repeat(33);
+
+    const ciFailed = makeIssue({
+      state: "external_review_required",
+      agentReviewedHeadOid: reviewedHead,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid: reviewedHead,
+        autoMergeArmed: true,
+        externalTeamsPending: ["security-team"],
+        checks: [{ name: "unit", status: "completed", conclusion: "failure", isRequired: true }],
+      }),
+    });
+    const tick1 = evaluateDeliveryLoopTick({ config, issues: [ciFailed], now: 1_790_000_000_000 });
+    expect(tick1.actions[0]!.action).toBe("dispatch_ci_fix");
+    expect(tick1.actions[0]!.nextState).toBe("pending_ci");
+    expect(tick1.actions[0]!.disarmAutoMerge).toBe(true);
+
+    const pushedNewHead = makeIssue({
+      state: "external_review_required",
+      agentReviewedHeadOid: reviewedHead,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid: unreviewedHead,
+        autoMergeArmed: true,
+        externalTeamsPending: [],
+      }),
+    });
+    const tick2 = evaluateDeliveryLoopTick({ config, issues: [pushedNewHead], now: 1_790_000_000_000 });
+    expect(tick2.actions[0]!.action).toBe("transition_state");
+    expect(tick2.actions[0]!.nextState).toBe("pending_ci");
+    expect(tick2.actions[0]!.disarmAutoMerge).toBe(true);
+  });
+
+  it("enforces perTick.notifications via notifyEscalation flag", () => {
+    const baseCaps = makeConfig().caps;
+    const config = makeConfig({
+      caps: {
+        ...baseCaps,
+        perTick: { ...baseCaps.perTick, notifications: 2 },
+      },
+    });
+    const issues = [1, 2, 3].map((idx) => makeIssue({
+      id: `esc-${idx}`,
+      key: `AST-${400 + idx}`,
+      state: "todo",
+      attempts: {
+        ...createEmptyDeliveryLoopAttempts(),
+        infra: baseCaps.infraFailures,
+      },
+    }));
+    const tick = evaluateDeliveryLoopTick({ config, issues, now: 1_790_000_000_000 });
+    expect(tick.tickBudgetUsed.notifications).toBe(2);
+    expect(tick.actions.map((a) => a.action)).toEqual(["escalate", "escalate", "escalate"]);
+    expect(tick.actions.map((a) => a.notifyEscalation)).toEqual([true, true, false]);
+  });
 });
