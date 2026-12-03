@@ -47,6 +47,8 @@ import {
 } from "./factory-board";
 import {
   countFailingChecks,
+  formatElapsedDuration,
+  nextDrawerSnoozeExpiry,
   receiptGlyphStatus,
   resolveDrawerLandingGates,
   resolveDrawerMetrics,
@@ -69,7 +71,6 @@ import {
   assessmentMessage,
   factoryThreadTargetUrl,
   formatFactoryError,
-  isFactoryThreadOffline,
   parseFactoryThreadTarget,
   prepareForFinalMerge,
   preparationMessage,
@@ -112,6 +113,8 @@ export function FactoryDecisionDrawer(props: {
   const [activeTab, setActiveTab] = useState<FactoryDrawerTabId>("overview");
   const [copiedLink, setCopiedLink] = useState(false);
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const openRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
   const [navigationError, setNavigationError] = useState("");
   const [prepFeedback, setPrepFeedback] = useState("");
   const [prepBusy, setPrepBusy] = useState<"prepare" | "assess">();
@@ -123,10 +126,14 @@ export function FactoryDecisionDrawer(props: {
     headOid?: string;
   }>();
 
-  useEffect(() => () => {
-    if (copyTimerRef.current !== undefined) {
-      window.clearTimeout(copyTimerRef.current);
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== undefined) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
   }, []);
 
   const revision = evidence?.revision ?? (row.branch
@@ -136,15 +143,22 @@ export function FactoryDecisionDrawer(props: {
   const moved = !!row.compared || (!!evidence && evidence.revisionState !== "current")
     || (!!expected && !!revision && (expected.headOid !== revision.headOid || expected.baseOid !== revision.baseOid));
 
-  const [now, setNow] = useState(Date.now);
+  // Only wake the parent drawer on a snooze boundary; Elapsed ticks in its own leaf component.
+  const [snoozeBoundaryNow, setSnoozeBoundaryNow] = useState(Date.now);
+  const nextSnoozeExpiry = nextDrawerSnoozeExpiry(row, snoozeBoundaryNow);
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const effectiveNow = Math.max(now, props.observedAt ?? 0);
+    if (nextSnoozeExpiry === undefined) return;
+    const delayMs = Math.max(50, Math.min(nextSnoozeExpiry - Date.now() + 50, 2_147_483_647));
+    const timer = window.setTimeout(() => setSnoozeBoundaryNow(Date.now()), delayMs);
+    return () => window.clearTimeout(timer);
+  }, [nextSnoozeExpiry]);
+  const threadClockNow = Math.max(snoozeBoundaryNow, props.observedAt ?? 0);
 
   const prThreads = row.pr?.localState?.threads ?? [];
-  const { ownerThread, threads } = useMemo(() => resolveDrawerThreads(row, effectiveNow), [row, effectiveNow]);
+  const { ownerThread, threads } = useMemo(
+    () => resolveDrawerThreads(row, threadClockNow),
+    [row, threadClockNow],
+  );
   const threadsByRef = useMemo(
     () => new Map(threads.map((entry) => [entry.threadRef, entry])),
     [threads],
@@ -152,12 +166,12 @@ export function FactoryDecisionDrawer(props: {
 
   const uniquePrRefs = useMemo(() => new Set(prThreads.map((candidate) => candidate.threadRef)), [prThreads]);
   const candidateRef = row.linkedThread?.threadRef ?? (uniquePrRefs.size === 1 ? prThreads[0]?.threadRef : undefined);
-  const candidateThread = candidateRef ? prThreads.find((candidate) => candidate.threadRef === candidateRef) : undefined;
-  const candidateOffline = candidateThread ? isFactoryThreadOffline(candidateThread) : false;
+  const candidateThread = candidateRef ? threadsByRef.get(candidateRef) : undefined;
+  const candidateOffline = candidateThread?.offline ?? false;
   const candidateTarget = candidateOffline ? undefined : parseFactoryThreadTarget(candidateRef);
   const createdTarget = parseFactoryThreadTarget(prepReceipt?.threadRef);
   const effectiveTarget = candidateTarget ?? createdTarget;
-  const effectiveHostLabel = candidateThread?.instanceLabel ?? candidateThread?.instanceId;
+  const effectiveHostLabel = candidateThread?.instanceLabel ?? candidateThread?.hostLabel;
   const currentHeadOid = revision?.headOid ?? row.pr?.revision?.headOid;
   const alreadyPreparedForHead = Boolean(
     prepReceipt && !prepReceipt.error && prepReceipt.action === "prepare" && prepReceipt.headOid === currentHeadOid,
@@ -184,8 +198,8 @@ export function FactoryDecisionDrawer(props: {
   const runBar = useMemo(() => resolveDrawerRunBar(run), [run]);
   const failingCount = useMemo(() => countFailingChecks(evidence, row), [evidence, row]);
   const metrics = useMemo(
-    () => resolveDrawerMetrics({ row, evidence, observedAt: props.observedAt, ownerThread, threadsByRef, now: effectiveNow }),
-    [row, evidence, props.observedAt, ownerThread, threadsByRef, effectiveNow],
+    () => resolveDrawerMetrics({ row, evidence, observedAt: props.observedAt, ownerThread, threadsByRef, now: threadClockNow }),
+    [row, evidence, props.observedAt, ownerThread, threadsByRef, threadClockNow],
   );
   const landingGates = useMemo(
     () => resolveDrawerLandingGates({ row, evidence }),
@@ -271,8 +285,14 @@ export function FactoryDecisionDrawer(props: {
   }
 
   function open(reference: string) {
+    const requestId = openRequestIdRef.current + 1;
+    openRequestIdRef.current = requestId;
     setNavigationError("");
-    void props.openThread(reference).catch(() => setNavigationError("Could not open the evidence thread."));
+    void props.openThread(reference).catch(() => {
+      if (mountedRef.current && openRequestIdRef.current === requestId) {
+        setNavigationError("Could not open the evidence thread.");
+      }
+    });
   }
 
   const tabs = useMemo(
@@ -535,12 +555,22 @@ function DrawerContextBar(props: {
   );
 }
 
+function FactoryElapsedTime({ from, observedAt }: { from?: number; observedAt?: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (from === undefined) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [from]);
+  return <span className="factory-metric__v factory-num">{formatElapsedDuration(from, Math.max(now, observedAt ?? 0))}</span>;
+}
+
 function DrawerMetricStrip({ metrics }: { metrics: FactoryDrawerMetrics }) {
   return (
     <div className="factory-metrics" role="group" aria-label="Summary">
       <div className="factory-metric">
         <span className="factory-metric__k">Elapsed</span>
-        <span className="factory-metric__v factory-num">{metrics.elapsedValue}</span>
+        <FactoryElapsedTime from={metrics.elapsedFrom} observedAt={metrics.observedAt} />
         <span className="factory-metric__sub">
           {metrics.observedAt !== undefined
             ? <FactoryObservationTime label="observed" value={metrics.observedAt} />

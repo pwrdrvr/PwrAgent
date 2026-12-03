@@ -127,6 +127,12 @@ function cleanCachedThreadTitle(
   return trimmed.slice(0, 120);
 }
 
+function cleanCachedModel(model: string | undefined): string | undefined {
+  const trimmed = model?.trim();
+  if (!trimmed || isRawFactoryIdentifier(trimmed)) return undefined;
+  return trimmed;
+}
+
 function summarizeFederatedPrThread(
   thread: NavigationThreadSummary,
   now: number,
@@ -135,7 +141,10 @@ function summarizeFederatedPrThread(
   if (!ref || ref.target.scope !== "remote" || !isAppServerBackendKind(thread.source)) return undefined;
   if (thread.archivedAt !== undefined) return undefined;
   const instanceId = ref.target.instanceId;
-  const instanceLabel = thread.federation?.instanceLabel?.trim() || instanceId;
+  const rawLabel = thread.federation?.instanceLabel?.trim();
+  const instanceLabel = rawLabel && !isRawFactoryIdentifier(rawLabel)
+    ? rawLabel
+    : (!isRawFactoryIdentifier(instanceId) ? instanceId : undefined);
   const peerStatus = thread.federation?.peerStatus ?? "connected";
   const online = peerStatus === "connected";
   const running = online && (
@@ -150,7 +159,7 @@ function summarizeFederatedPrThread(
     && Number.isFinite(snoozedUntil)
     && now < snoozedUntil;
   const title = cleanCachedThreadTitle(thread.title, thread.titleSource, thread.id);
-  const harnessLabel = formatFactoryHarnessLabel(thread.source, thread.model);
+  const harnessLabel = formatFactoryHarnessLabel(thread.source, cleanCachedModel(thread.model));
   return {
     threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, instanceId }),
     running,
@@ -158,7 +167,7 @@ function summarizeFederatedPrThread(
     ...(snoozed ? { snoozedUntil } : {}),
     settled,
     instanceId,
-    instanceLabel,
+    ...(instanceLabel ? { instanceLabel } : {}),
     peerStatus,
     ...(title ? { title } : {}),
     ...(harnessLabel ? { harnessLabel } : {}),
@@ -325,6 +334,16 @@ export async function collectFactoryLocalPrStates(
     }
   }));
 
+  // Cache in-memory navigation metadata per unique thread so stacked PRs sharing a thread look it up once.
+  const metaByThreadKey = new Map<string, { title?: string; model?: string } | undefined>();
+  const getCachedThreadMeta = (identity: { key: string; backend: AppServerBackendKind; threadId: string }) => {
+    if (!ports.cachedThreadMeta) return undefined;
+    if (metaByThreadKey.has(identity.key)) return metaByThreadKey.get(identity.key);
+    const meta = ports.cachedThreadMeta(identity);
+    metaByThreadKey.set(identity.key, meta);
+    return meta;
+  };
+
   // Cache bounded review lists per unique linked thread so a thread with multiple PRs is read once.
   const reviewsByThreadKey = new Map<string, ThreadReview[]>();
   const getThreadReviews = (identity: { key: string; backend: AppServerBackendKind; threadId: string }) => {
@@ -394,23 +413,33 @@ export async function collectFactoryLocalPrStates(
         && snoozedUntil !== undefined
         && Number.isFinite(snoozedUntil)
         && now < snoozedUntil;
-      const meta = ports.cachedThreadMeta?.(identity);
-      const title = cleanCachedThreadTitle(meta?.title, undefined, identity.threadId)
-        ?? cleanCachedThreadTitle(overlay?.title, overlay?.titleSource, identity.threadId);
-      const model = meta?.model?.trim() || overlay?.model?.trim();
-      const harnessLabel = model || meta ? formatFactoryHarnessLabel(identity.backend, model) : undefined;
       const summary: FactoryLinkedThreadSummary = {
         threadRef: buildThreadUrl({ backend: identity.backend, threadId: identity.threadId }),
         running: identity.running,
         snoozed,
         ...(snoozed ? { snoozedUntil } : {}),
         settled,
-        ...(title ? { title } : {}),
-        ...(harnessLabel ? { harnessLabel } : {}),
       };
-      return { identity, summary };
+      return { identity, overlay, summary };
     });
     pairedSummaries.sort((left, right) => compareThreadSummaries(left.summary, right.summary));
+    // Only enrich title/harness for the bounded top MAX_THREADS_PER_PR threads that can survive slicing.
+    for (const entry of pairedSummaries.slice(0, MAX_THREADS_PER_PR)) {
+      const meta = getCachedThreadMeta(entry.identity);
+      const overlayTitle = cleanCachedThreadTitle(
+        entry.overlay?.title,
+        entry.overlay?.titleSource,
+        entry.identity.threadId,
+      );
+      const cachedTitle = cleanCachedThreadTitle(meta?.title, undefined, entry.identity.threadId);
+      const title = entry.overlay?.titleSource === "explicit"
+        ? (overlayTitle ?? cachedTitle)
+        : (cachedTitle ?? overlayTitle);
+      const model = cleanCachedModel(meta?.model) ?? cleanCachedModel(entry.overlay?.model);
+      const harnessLabel = model || meta ? formatFactoryHarnessLabel(entry.identity.backend, model) : undefined;
+      if (title) entry.summary.title = title;
+      if (harnessLabel) entry.summary.harnessLabel = harnessLabel;
+    }
     const localSummaries = pairedSummaries.map((entry) => entry.summary);
     const seenRefs = new Set(localSummaries.map((entry) => entry.threadRef));
     const summaries = [

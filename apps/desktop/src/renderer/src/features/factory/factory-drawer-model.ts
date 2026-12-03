@@ -77,6 +77,7 @@ export interface FactoryDrawerContextInfo {
 }
 
 export interface FactoryDrawerMetrics {
+  elapsedFrom?: number;
   elapsedValue: string;
   observedAt?: number;
   agentLabel: string;
@@ -244,7 +245,7 @@ function threadStateLabel(params: { offline: boolean; running: boolean; settled:
   return "idle";
 }
 
-function pickHumanTitle(...candidates: Array<string | undefined>): string | undefined {
+function pickHumanLabel(...candidates: Array<string | undefined>): string | undefined {
   for (const candidate of candidates) {
     const trimmed = candidate?.trim();
     if (trimmed && !isRawFactoryIdentifier(trimmed)) {
@@ -252,6 +253,92 @@ function pickHumanTitle(...candidates: Array<string | undefined>): string | unde
     }
   }
   return undefined;
+}
+
+const PEER_STATUS_RANK: Record<FederationConnectionState, number> = {
+  connected: 9,
+  degraded: 8,
+  handshaking: 7,
+  connecting: 6,
+  listening: 5,
+  disconnected: 4,
+  rejected: 3,
+  revoked: 2,
+  disabled: 1,
+};
+
+function mergePeerStatus(
+  left: FederationConnectionState | undefined,
+  right: FederationConnectionState | undefined,
+): FederationConnectionState | undefined {
+  if (!left) return right;
+  if (!right) return left;
+  return PEER_STATUS_RANK[left] >= PEER_STATUS_RANK[right] ? left : right;
+}
+
+function isSummarySnoozed(summary: FactoryLinkedThreadSummary, now: number): boolean {
+  if (summary.snoozedUntil !== undefined && Number.isFinite(summary.snoozedUntil)) {
+    return now < summary.snoozedUntil;
+  }
+  return Boolean(summary.snoozed);
+}
+
+function roleFromActiveRole(activeRole: FactoryRunRole | undefined): FactoryDrawerThreadRole | undefined {
+  switch (activeRole) {
+    case "Spec":
+    case "Builder":
+    case "Verifier":
+    case "Reviewer":
+    case "Steward":
+      return activeRole;
+    default:
+      return undefined;
+  }
+}
+
+const ROLE_PRIORITY: Record<FactoryDrawerThreadRole, number> = {
+  Steward: 6,
+  Reviewer: 5,
+  Verifier: 4,
+  Builder: 3,
+  Spec: 2,
+  Fixer: 2,
+  Owner: 1,
+  Linked: 0,
+};
+
+function mergeThreadRole(
+  existing: FactoryDrawerThreadRole | undefined,
+  incoming: FactoryDrawerThreadRole | undefined,
+  activeRoleForThread: FactoryDrawerThreadRole | undefined,
+): FactoryDrawerThreadRole | undefined {
+  if (activeRoleForThread) return activeRoleForThread;
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  return ROLE_PRIORITY[incoming] > ROLE_PRIORITY[existing] ? incoming : existing;
+}
+
+/**
+ * Returns the earliest future `snoozedUntil` timestamp across the row's linked
+ * threads so the drawer can schedule a single one-shot refresh only when needed.
+ */
+export function nextDrawerSnoozeExpiry(row: FactoryRow, now: number): number | undefined {
+  let earliest: number | undefined;
+  const consider = (until?: number) => {
+    if (until !== undefined && Number.isFinite(until) && until > now) {
+      earliest = earliest === undefined ? until : Math.min(earliest, until);
+    }
+  };
+  consider(row.linkedThread?.snoozedUntil);
+  for (const summary of row.pr?.localState?.threads ?? []) {
+    consider(summary.snoozedUntil);
+  }
+  return earliest;
+}
+
+/** Resolves the timestamp used as the start of the drawer's `Elapsed` metric. */
+export function resolveDrawerElapsedFrom(row: FactoryRow): number | undefined {
+  return row.run?.createdAt ?? row.pr?.activity?.updatedAt ?? row.branch?.authority.observedAt;
 }
 
 function activeRoleThreadRef(run: FactoryRun | undefined): string | undefined {
@@ -277,7 +364,8 @@ function activeRoleThreadRef(run: FactoryRun | undefined): string | undefined {
  * for the drawer. Enforces:
  * - Owner selection order: `row.linkedThread` -> single PR thread -> run's active thread.
  * - Zero duplicate `threadRef` entries.
- * - Monotonic merge of running/settled/snoozed state and human titles.
+ * - Monotonic, permutation-invariant merge of running/settled/snoozed state, peer status,
+ *   and human titles/host/harness labels.
  * - Zero raw UUID labels.
  */
 export function resolveDrawerThreads(row: FactoryRow, now = Date.now()): {
@@ -287,31 +375,54 @@ export function resolveDrawerThreads(row: FactoryRow, now = Date.now()): {
   const prNumber = row.pr?.number ?? row.run?.prNumber;
   const prThreads = row.pr?.localState?.threads ?? [];
   const run = row.run;
-  const activeRunThreadRef = run?.threads.steward ?? run?.threads.reviewer ?? run?.threads.verifier
+  const activeRunThreadRef = activeRoleThreadRef(run)
+    ?? run?.threads.steward ?? run?.threads.reviewer ?? run?.threads.verifier
     ?? run?.threads.builder ?? run?.threads.spec;
+  const activeRoleRef = activeRoleThreadRef(run);
+  const activeRoleLabel = roleFromActiveRole(run?.activeRole);
 
   const prSummaryByRef = new Map<string, FactoryLinkedThreadSummary>();
   for (const summary of prThreads) {
+    const parsedUrl = parseThreadUrl(summary.threadRef);
+    const summaryInstanceId = summary.instanceId ?? parsedUrl?.instanceId;
+    const summaryInstanceLabel = pickHumanLabel(summary.instanceLabel);
+    const summaryTitle = pickHumanLabel(summary.title);
+    const summaryHarness = pickHumanLabel(summary.harnessLabel);
+    const summarySnoozed = isSummarySnoozed(summary, now);
     const prev = prSummaryByRef.get(summary.threadRef);
     if (!prev) {
-      prSummaryByRef.set(summary.threadRef, summary);
+      prSummaryByRef.set(summary.threadRef, {
+        threadRef: summary.threadRef,
+        running: summary.running,
+        snoozed: summarySnoozed,
+        ...(summarySnoozed && summary.snoozedUntil !== undefined ? { snoozedUntil: summary.snoozedUntil } : {}),
+        settled: summary.settled,
+        ...(summaryInstanceId ? { instanceId: summaryInstanceId } : {}),
+        ...(summaryInstanceLabel ? { instanceLabel: summaryInstanceLabel } : {}),
+        ...(summary.peerStatus ? { peerStatus: summary.peerStatus } : {}),
+        ...(summaryTitle ? { title: summaryTitle } : {}),
+        ...(summaryHarness ? { harnessLabel: summaryHarness } : {}),
+      });
     } else {
-      const mergedTitle = pickHumanTitle(prev.title, summary.title);
-      const mergedHarness = prev.harnessLabel ?? summary.harnessLabel;
-      const mergedInstanceId = prev.instanceId ?? summary.instanceId;
-      const mergedInstanceLabel = prev.instanceLabel ?? summary.instanceLabel;
-      const mergedPeerStatus = prev.peerStatus ?? summary.peerStatus;
+      const mergedTitle = pickHumanLabel(prev.title, summaryTitle);
+      const mergedHarness = pickHumanLabel(prev.harnessLabel, summaryHarness);
+      const mergedInstanceId = prev.instanceId ?? summaryInstanceId;
+      const mergedInstanceLabel = pickHumanLabel(prev.instanceLabel, summaryInstanceLabel);
+      const mergedPeerStatus = mergePeerStatus(prev.peerStatus, summary.peerStatus);
       const mergedRunning = prev.running || summary.running;
       const mergedSettled = prev.settled || summary.settled;
-      const mergedSnoozed = !mergedRunning && !mergedSettled && (prev.snoozed || summary.snoozed);
+      const mergedSnoozed = !mergedRunning && !mergedSettled && (prev.snoozed || summarySnoozed);
+      const mergedSnoozedUntil = mergedSnoozed
+        ? (prev.snoozedUntil !== undefined && summary.snoozedUntil !== undefined
+          ? Math.max(prev.snoozedUntil, summary.snoozedUntil)
+          : (prev.snoozedUntil ?? summary.snoozedUntil))
+        : undefined;
       prSummaryByRef.set(summary.threadRef, {
         threadRef: summary.threadRef,
         running: mergedRunning,
         snoozed: mergedSnoozed,
+        ...(mergedSnoozedUntil !== undefined ? { snoozedUntil: mergedSnoozedUntil } : {}),
         settled: mergedSettled,
-        ...(prev.snoozedUntil !== undefined || summary.snoozedUntil !== undefined
-          ? { snoozedUntil: Math.max(prev.snoozedUntil ?? 0, summary.snoozedUntil ?? 0) }
-          : {}),
         ...(mergedInstanceId ? { instanceId: mergedInstanceId } : {}),
         ...(mergedInstanceLabel ? { instanceLabel: mergedInstanceLabel } : {}),
         ...(mergedPeerStatus ? { peerStatus: mergedPeerStatus } : {}),
@@ -345,15 +456,15 @@ export function resolveDrawerThreads(row: FactoryRow, now = Date.now()): {
     const prSummary = prSummaryByRef.get(params.threadRef);
     const isOwner = params.threadRef === ownerRef;
     const instanceId = params.instanceId ?? prSummary?.instanceId ?? existing?.instanceId;
-    const instanceLabel = params.instanceLabel ?? prSummary?.instanceLabel ?? existing?.instanceLabel;
-    const peerStatus = params.peerStatus ?? prSummary?.peerStatus ?? existing?.peerStatus;
+    const instanceLabel = pickHumanLabel(existing?.instanceLabel, params.instanceLabel, prSummary?.instanceLabel);
+    const peerStatus = mergePeerStatus(mergePeerStatus(existing?.peerStatus, params.peerStatus), prSummary?.peerStatus);
     const offline = isFactoryThreadOffline({ instanceId, peerStatus });
     const running = !offline && Boolean(existing?.running || params.running || prSummary?.running);
     const settled = Boolean(existing?.settled || params.settled || prSummary?.settled);
     const snoozed = !running && !settled && Boolean(existing?.snoozed || params.snoozed || prSummary?.snoozed);
     const hostLabel = formatFactoryHostLabel({ instanceId, instanceLabel });
 
-    const incomingHumanTitle = pickHumanTitle(params.title, prSummary?.title);
+    const incomingHumanTitle = pickHumanLabel(params.title, prSummary?.title);
     let displayTitle: string;
     let hasHumanTitle: boolean;
     if (existingEntry?.hasHumanTitle) {
@@ -375,9 +486,10 @@ export function resolveDrawerThreads(row: FactoryRow, now = Date.now()): {
       hasHumanTitle = false;
     }
 
-    const rawHarness = params.harnessLabel ?? prSummary?.harnessLabel ?? existing?.harnessLabel;
-    const harnessLabel = rawHarness && !isRawFactoryIdentifier(rawHarness) ? rawHarness : undefined;
-    const role = params.explicitRole ?? existing?.role ?? inferRoleFromRun(run, params.threadRef, isOwner);
+    const harnessLabel = pickHumanLabel(existing?.harnessLabel, params.harnessLabel, prSummary?.harnessLabel);
+    const activeRoleForThread = params.threadRef === activeRoleRef ? activeRoleLabel : undefined;
+    const inferredRole = inferRoleFromRun(run, params.threadRef, isOwner);
+    const role = mergeThreadRole(existing?.role, params.explicitRole, activeRoleForThread) ?? inferredRole;
 
     byRef.set(params.threadRef, {
       hasHumanTitle,
@@ -415,7 +527,7 @@ export function resolveDrawerThreads(row: FactoryRow, now = Date.now()): {
     });
   }
 
-  for (const summary of prThreads) {
+  for (const summary of prSummaryByRef.values()) {
     upsert({
       threadRef: summary.threadRef,
       title: summary.title,
@@ -607,7 +719,7 @@ export function resolveDrawerMetrics(params: {
 }): FactoryDrawerMetrics {
   const { row, evidence, ownerThread, threadsByRef, now } = params;
   const run = row.run;
-  const elapsedFrom = run?.createdAt ?? row.pr?.activity?.updatedAt ?? row.branch?.authority.observedAt;
+  const elapsedFrom = resolveDrawerElapsedFrom(row);
   const elapsedValue = formatElapsedDuration(elapsedFrom, now);
   const observedAt = params.observedAt ?? row.branch?.authority.observedAt;
 
@@ -633,10 +745,15 @@ export function resolveDrawerMetrics(params: {
         peerStatus: metricThread.peerStatus,
       }
     : undefined;
+  const metricBackendFallback = metricThread
+    ? formatFactoryBackendName(parseThreadUrl(metricThread.threadRef)?.backend)
+    : undefined;
   const harnessBase = shortHarnessLabel(metricThread?.harnessLabel)
+    ?? metricBackendFallback
     ?? (row.pr?.activity?.author ? `@${row.pr.activity.author}` : "—");
+  const offlineBase = shortHarnessLabel(metricThread?.harnessLabel) ?? metricBackendFallback;
   const agentSub = metricThread?.offline
-    ? (metricThread.harnessLabel ? `${metricThread.harnessLabel} · reconnecting` : "reconnecting")
+    ? (offlineBase ? `${offlineBase} · reconnecting` : "reconnecting")
     : harnessBase;
 
   const checkReceipts = (evidence?.receipts ?? []).filter(
@@ -677,14 +794,21 @@ export function resolveDrawerMetrics(params: {
     }
   }
 
+  const revisionStale = Boolean(evidence && evidence.revisionState !== "current");
   let reviewSub: string;
-  if (run && run.review.round > 0) {
+  if (evidence?.review === "conflict") {
+    reviewSub = "review conflict";
+  } else if (evidence?.review === "blocked") {
+    reviewSub = "review blockers";
+  } else if (revisionStale || evidence?.review === "stale_head") {
+    reviewSub = "stale head";
+  } else if (run && run.review.round > 0) {
     reviewSub = `round ${run.review.round} of ${run.review.maxRounds}`;
-  } else if (row.pr?.localState?.managedReview === "running") {
-    reviewSub = "review running";
   } else if (row.pr?.localState?.managedReview === "open_findings") {
     const count = row.pr.localState.openReviewFindings ?? 1;
     reviewSub = `${count} open ${count === 1 ? "finding" : "findings"}`;
+  } else if (row.pr?.localState?.managedReview === "running") {
+    reviewSub = "review running";
   } else if (row.pr?.localState?.managedReview === "settled") {
     reviewSub = "review settled";
   } else if (row.pr?.activity?.review === "approved") {
@@ -703,6 +827,7 @@ export function resolveDrawerMetrics(params: {
     : "no Factory run";
 
   return {
+    ...(elapsedFrom !== undefined ? { elapsedFrom } : {}),
     elapsedValue,
     observedAt,
     agentLabel: activeRole,
@@ -723,6 +848,7 @@ export function resolveDrawerLandingGates(params: {
 }): FactoryDrawerLandingGate[] {
   const { row, evidence } = params;
   const run = row.run;
+  const revisionStale = Boolean(evidence && evidence.revisionState !== "current");
   const checkReceipts = (evidence?.receipts ?? []).filter(
     (receipt) => receipt.kind === "test" || receipt.kind === "integration",
   );
@@ -735,6 +861,9 @@ export function resolveDrawerLandingGates(params: {
   if (failed > 0 || evidence?.ci === "failed" || evidence?.ci === "conflict" || (!evidence && row.pr?.activity?.checks === "failed")) {
     ciStatus = "fail";
     ciValue = failed > 0 ? `${failed} failed` : "Failed";
+  } else if (revisionStale) {
+    ciStatus = "wait";
+    ciValue = "Stale head";
   } else if (pending > 0 || evidence?.ci === "pending" || (!evidence && row.pr?.activity?.checks === "pending")) {
     ciStatus = "run";
     ciValue = pending > 0 ? `${pending} running` : "Running";
@@ -743,7 +872,6 @@ export function resolveDrawerLandingGates(params: {
     ciValue = checkReceipts.length > 0 ? `${passed}/${checkReceipts.length} passed` : "Passed";
   }
 
-  const revisionStale = Boolean(evidence && evidence.revisionState !== "current");
   let reviewStatus: FactoryGlyphStatus = "wait";
   let reviewValue = "Not started";
   if (evidence?.review === "conflict") {

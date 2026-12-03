@@ -546,17 +546,25 @@ describe("factory-drawer-model properties and state machine", () => {
         };
 
         const gates = resolveDrawerLandingGates({ row, evidence });
+        const metrics = resolveDrawerMetrics({ row, evidence, now: 600_000 });
         expect(gates.map((gate) => gate.key)).toEqual(["ci", "review", "approval"]);
+        const ciGate = gates[0]!;
         const reviewGate = gates[1]!;
+
+        if (revisionState !== "current") {
+          expect(ciGate.ok).toBe(false);
+        }
 
         if (evidenceReview === "conflict" || evidenceReview === "blocked") {
           expect(reviewGate.ok).toBe(false);
           expect(reviewGate.status).toBe("fail");
           expect(reviewGate.value).not.toBe("Settled at head");
+          expect(metrics.reviewSub).not.toBe("review settled");
         } else if (revisionState !== "current" || evidenceReview === "stale_head") {
           expect(reviewGate.ok).toBe(false);
           expect(reviewGate.status).toBe("wait");
           expect(reviewGate.value).not.toBe("Settled at head");
+          expect(metrics.reviewSub).not.toBe("review settled");
         } else if (managedReview === "open_findings") {
           expect(reviewGate.ok).toBe(false);
           expect(reviewGate.status).toBe("fail");
@@ -663,5 +671,80 @@ describe("factory-drawer-model properties and state machine", () => {
     expect(resolved.threads[0]?.isOwner).toBe(true);
     expect(resolved.threads[0]?.running).toBe(true);
     expect(resolved.threads[0]?.displayTitle).toBe("Fix queue");
+  });
+
+  it("is permutation-invariant over duplicate prThreads with raw labels, URL-only instanceId, expired snooze, and overlapping run roles", () => {
+    const rawPeerUuid = "550e8400-e29b-41d4-a716-446655440000";
+    const threadRef = `pwragent://thread/123e4567-e89b-12d3-a456-426614174000?backend=claude&instanceId=${rawPeerUuid}`;
+    const entryA: FactoryLinkedThreadSummary = {
+      threadRef,
+      running: false,
+      snoozed: true,
+      snoozedUntil: 50_000, // expired at now=60_000
+      settled: false,
+      // instanceId intentionally omitted here to verify URL extraction.
+      instanceLabel: rawPeerUuid,
+      peerStatus: "disconnected",
+      title: "123e4567-e89b-12d3-a456-426614174000",
+      harnessLabel: rawPeerUuid,
+    };
+    const entryB: FactoryLinkedThreadSummary = {
+      threadRef,
+      running: true,
+      snoozed: false,
+      settled: false,
+      instanceId: rawPeerUuid,
+      instanceLabel: "Linux Outpost",
+      peerStatus: "connected",
+      title: "Fix queue deadlock",
+      harnessLabel: "Claude · sonnet-4.6",
+    };
+
+    const buildRow = (threads: FactoryLinkedThreadSummary[]): FactoryRow => ({
+      key: "github:R_aster:42",
+      title: "Permutation test",
+      context: "#42 · Pull request",
+      lane: "Agents working",
+      reason: "Working",
+      pr: {
+        number: 42,
+        title: "Permutation test",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/42",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        activity: { author: "alice" },
+        localState: { threads, agentRunning: true, snoozed: false, settled: false },
+      },
+      run: makeRun("semi_auto", "active", {
+        activeRole: "Reviewer",
+        threads: { builder: threadRef, reviewer: threadRef },
+      }),
+    });
+
+    const ab = resolveDrawerThreads(buildRow([entryA, entryB]), 60_000);
+    const ba = resolveDrawerThreads(buildRow([entryB, entryA]), 60_000);
+    expect(ab.ownerThread).toEqual(ba.ownerThread);
+    expect(ab.ownerThread?.instanceId).toBe(rawPeerUuid);
+    expect(ab.ownerThread?.hostLabel).toBe("Linux Outpost");
+    expect(ab.ownerThread?.displayTitle).toBe("Fix queue deadlock");
+    expect(ab.ownerThread?.harnessLabel).toBe("Claude · sonnet-4.6");
+    expect(ab.ownerThread?.offline).toBe(false);
+    expect(ab.ownerThread?.running).toBe(true);
+    expect(ab.ownerThread?.snoozed).toBe(false);
+    expect(ab.ownerThread?.role).toBe("Reviewer");
+
+    // When a remote active-role thread lacks harnessLabel, metrics falls back to backend name (never @author).
+    const noHarnessRow = buildRow([{ ...entryA, running: false, peerStatus: "connected", instanceLabel: undefined, harnessLabel: undefined }]);
+    const resolvedNoHarness = resolveDrawerThreads(noHarnessRow, 60_000);
+    const metricsNoHarness = resolveDrawerMetrics({
+      row: noHarnessRow,
+      ownerThread: resolvedNoHarness.ownerThread,
+      threadsByRef: new Map(resolvedNoHarness.threads.map((item) => [item.threadRef, item])),
+      now: 60_000,
+    });
+    expect(resolvedNoHarness.ownerThread?.hostLabel).toBe("Peer");
+    expect(resolvedNoHarness.ownerThread?.snoozed).toBe(false);
+    expect(metricsNoHarness.agentSub).toBe("Claude");
   });
 });

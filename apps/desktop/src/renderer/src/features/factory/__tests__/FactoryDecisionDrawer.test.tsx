@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
 import type { FactoryRow } from "../factory-board";
+import * as drawerModel from "../factory-drawer-model";
 import { FactoryDecisionDrawer } from "../FactoryDecisionDrawer";
 import {
   FactoryChip,
@@ -196,6 +197,16 @@ describe("Factory v2 shared primitives", () => {
     expect(hosts[2]).toHaveAttribute("data-local", "false");
     expect(hosts[2]).toHaveAttribute("data-online", "false");
     expect(hosts[2]).toHaveTextContent("Mac Studio· offline");
+  });
+
+  it("falls back to Peer when a remote host badge receives a raw UUID as instanceLabel", () => {
+    const rawPeerUuid = "550e8400-e29b-41d4-a716-446655440000";
+    const { container } = render(
+      <FactoryHostBadge instanceId={rawPeerUuid} instanceLabel={rawPeerUuid} peerStatus="disconnected" />,
+    );
+    const host = container.querySelector(".factory-host");
+    expect(host).toHaveTextContent("Peer· offline");
+    expect(host).not.toHaveTextContent(rawPeerUuid);
   });
 
   it("omits unknown or raw-UUID harness labels and exposes accessible scanner & status glyphs", () => {
@@ -420,8 +431,10 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     expect(alert).toHaveTextContent("Could not open the evidence thread.");
   });
 
-  it("ticks the Elapsed metric live while the drawer stays open", () => {
+  it("ticks the Elapsed metric live without re-rendering or recomputing drawer threads/gates on idle ticks", () => {
     vi.useFakeTimers();
+    const resolveThreadsSpy = vi.spyOn(drawerModel, "resolveDrawerThreads");
+    const resolveGatesSpy = vi.spyOn(drawerModel, "resolveDrawerLandingGates");
     try {
       const startTime = 1_700_000_000_000;
       vi.setSystemTime(startTime);
@@ -448,14 +461,60 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
 
       const summaryGroup = within(screen.getByRole("complementary")).getByRole("group", { name: "Summary" });
       expect(within(summaryGroup).getByText("<1m")).toBeVisible();
+      const threadsCallsAfterMount = resolveThreadsSpy.mock.calls.length;
+      const gatesCallsAfterMount = resolveGatesSpy.mock.calls.length;
 
-      act(() => {
-        vi.advanceTimersByTime(120_000);
-      });
+      for (let tick = 0; tick < 8; tick += 1) {
+        act(() => {
+          vi.advanceTimersByTime(15_000);
+        });
+      }
       expect(within(summaryGroup).getByText("2m")).toBeVisible();
+      expect(resolveThreadsSpy.mock.calls.length).toBe(threadsCallsAfterMount);
+      expect(resolveGatesSpy.mock.calls.length).toBe(gatesCallsAfterMount);
     } finally {
+      resolveThreadsSpy.mockRestore();
+      resolveGatesSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("ignores stale openThread rejections when a newer thread navigation succeeds", async () => {
+    let rejectFirst: ((error: Error) => void) | undefined;
+    const openThread = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+        rejectFirst = reject;
+      }))
+      .mockResolvedValueOnce(undefined);
+    const run = makeRun("semi_auto", "active");
+    const row = makeFixtureRow({ run });
+
+    render(
+      <FactoryDecisionDrawer
+        row={row}
+        evidence={makeEvidence()}
+        observedAt={Date.now() - 40_000}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={openThread}
+      />,
+    );
+
+    const drawer = within(screen.getByRole("complementary"));
+    const ownerOpen = drawer.getByRole("button", { name: "Open thread" });
+    fireEvent.click(ownerOpen);
+    fireEvent.click(ownerOpen);
+    await act(async () => {
+      rejectFirst?.(new Error("stale failure"));
+      await Promise.resolve();
+    });
+    expect(drawer.queryByRole("alert")).toBeNull();
   });
 
   it.each([

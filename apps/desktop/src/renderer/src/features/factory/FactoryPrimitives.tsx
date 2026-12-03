@@ -33,7 +33,7 @@ export function formatFactoryHostLabel(params: {
   instanceLabel?: string;
 }): string {
   const cleanLabel = params.instanceLabel?.trim();
-  if (cleanLabel) return cleanLabel;
+  if (cleanLabel && !isRawFactoryIdentifier(cleanLabel)) return cleanLabel;
   if (!params.instanceId) return "Local";
   return !isRawFactoryIdentifier(params.instanceId) ? params.instanceId : "Peer";
 }
