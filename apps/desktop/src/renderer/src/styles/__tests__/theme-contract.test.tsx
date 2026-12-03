@@ -152,6 +152,30 @@ function collectAppCssRules(): CssRule[] {
   return appCssRules;
 }
 
+/** Every renderer stylesheet, `app.css` and the feature sheets beside their
+ *  components, each tagged with its path from the renderer source root. */
+const rendererStylesheets: { sheet: string; source: string }[] = readdirSync(
+  path.resolve(testDir, "../.."),
+  { recursive: true, withFileTypes: true },
+)
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+  .map((entry) => {
+    const file = path.join(entry.parentPath, entry.name);
+    return {
+      sheet: path.relative(path.resolve(testDir, "../.."), file),
+      source: readFileSync(file, "utf8"),
+    };
+  });
+
+/** `collectRules` over every renderer stylesheet, each rule tagged with its sheet. */
+function collectRendererCssRules(): (CssRule & { sheet: string })[] {
+  return rendererStylesheets.flatMap(({ sheet, source }) =>
+    sheet === "styles/app.css"
+      ? collectAppCssRules().map((rule) => ({ ...rule, sheet }))
+      : collectRules(source).map((rule) => ({ ...rule, sheet })),
+  );
+}
+
 /**
  * The class names on each selector's subject, the compound after its last
  * combinator, one array per selector in the list. Parenthesized arguments
@@ -1000,18 +1024,12 @@ describe("Tangerine Terminal theme contract", () => {
     // `.button--danger` was once selected only under the detach-PR dialog, so
     // the Delete profile and Delete key confirms that also carried it drew as
     // plain buttons. Five other classes each restated the tone their own way.
-    const sheets = readdirSync(path.resolve(testDir, "../.."), { recursive: true, withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
-      .map((entry) => path.join(entry.parentPath, entry.name));
-    const rules = sheets.flatMap((sheet) =>
-      parseStyleRules(readFileSync(sheet, "utf8")).map((rule) => ({
-        ...rule,
-        sheet: path.basename(sheet),
-      })),
+    const rules = rendererStylesheets.flatMap(({ sheet, source }) =>
+      parseStyleRules(source).map((rule) => ({ ...rule, sheet })),
     );
 
     const base = rules.filter((rule) => rule.selectors.includes(".button--danger"));
-    expect(base.map((rule) => [rule.sheet, rule.atRules])).toEqual([["app.css", []]]);
+    expect(base.map((rule) => [rule.sheet, rule.atRules])).toEqual([["styles/app.css", []]]);
     expect(base[0]?.body).toContain("border-color: var(--danger-border);");
     expect(base[0]?.body).toContain("color: var(--danger-text);");
 
@@ -1055,7 +1073,9 @@ describe("Tangerine Terminal theme contract", () => {
     // amber tint turned the Codex config warning into a beige panel in
     // blue-light (#2620). The accent tokens follow each theme's own hue and
     // stay allowed; the update banner frames itself in them on purpose.
-    const rules = collectAppCssRules();
+    // Feature stylesheets count too: the API key banners tinted their frames
+    // in api-keys-settings.css, which an app.css-only sweep never read.
+    const rules = collectRendererCssRules();
     const frames: string[][] = [];
     for (const rule of rules) {
       const fixed = /(?:^|[;{\s])position:\s*fixed\b/.test(rule.body);
@@ -1090,7 +1110,7 @@ describe("Tangerine Terminal theme contract", () => {
       }
       for (const [, property, value] of rule.body.matchAll(frameDeclaration)) {
         if (statusTone.test(value)) {
-          offenders.push(`app.css:${rule.line} ${rule.selector} { ${property}: ${value.trim()} }`);
+          offenders.push(`${rule.sheet}:${rule.line} ${rule.selector} { ${property}: ${value.trim()} }`);
         }
       }
     }

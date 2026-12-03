@@ -54064,7 +54064,6 @@ button.composer__subthread-source-parent:hover {
 .composer__setup .composer__toggle,
 .composer__setup .composer__fold-slot .composer-dropdown__button,
 .composer__setup .composer__fold-slot .composer__fixed-value,
-.composer__setup .composer__fold-slot .composer__action-button,
 .composer__setup .composer__fold-slot .composer__application-button {
   border-color: transparent;
   background: transparent;
@@ -54074,7 +54073,6 @@ button.composer__subthread-source-parent:hover {
 .composer__setup .composer__toggle:focus-visible:not(.is-active),
 .composer__setup .composer__fold-slot .composer-dropdown__button:hover,
 .composer__setup .composer__fold-slot .composer-dropdown--open .composer-dropdown__button,
-.composer__setup .composer__fold-slot .composer__action-button:hover:not(:disabled),
 .composer__setup .composer__fold-slot .composer__application-button:hover {
   border-color: transparent;
   background: var(--bg-panel-hover);
@@ -55626,30 +55624,6 @@ button.composer__subthread-source-parent:hover {
   font-size: 13px;
 }
 
-.composer__action-button {
-  min-height: 34px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 14px;
-}
-
-.composer__action-button:hover,
-.composer__action-button:focus-visible {
-  border-color: var(--accent-border);
-}
-
-.composer__action-button:disabled {
-  color: var(--text-secondary);
-  cursor: default;
-}
-
 /* Draft `@`-referenced directory (linked to the thread when the turn is
    sent). Informational — the reference is removed by deleting the path
    from the draft text, so the chip has no close affordance. */
@@ -55773,10 +55747,6 @@ button.composer__subthread-source-parent:hover {
   .composer__file-upload-ring-fill {
     transition: none;
   }
-}
-
-.composer__action-button--busy {
-  min-width: 54px;
 }
 
 /* =============================================}
