@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import fc from "fast-check";
@@ -19,6 +20,7 @@ import {
   installAppleSpeechAssets,
   mapAppleSpeechErrorCode,
   probeAppleSpeechStatus,
+  resolveSpeechTranscriberBinary,
   type SpeechHelperProcess,
 } from "../apple-speech-transcription";
 import {
@@ -646,4 +648,27 @@ describe("models.audio_transcription_provider config", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+// Development resolves the helper that dev setup builds into
+// build/native, from wherever Electron Vite placed this module.
+it.each([
+  "src/main/apple-speech-transcription.ts",
+  "out/main/index.js",
+  "out/main/chunks/git-remote-CTBbp73K.js",
+])("finds the development speech helper from %s", (module) => {
+  const desktop = mkdtempSync(join(tmpdir(), "pwragent-speech-helper-"));
+  try {
+    const helper = join(desktop, "build/native/speech-transcriber");
+    mkdirSync(join(desktop, "build/native"), { recursive: true });
+    writeFileSync(helper, "");
+    chmodSync(helper, 0o755);
+    expect(resolveSpeechTranscriberBinary({
+      platform: "darwin",
+      isPackaged: false,
+      moduleUrl: pathToFileURL(join(desktop, module)).href,
+    })).toBe(helper);
+  } finally {
+    rmSync(desktop, { recursive: true, force: true });
+  }
 });
