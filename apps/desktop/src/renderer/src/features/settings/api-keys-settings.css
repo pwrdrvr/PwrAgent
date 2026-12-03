@@ -404,21 +404,18 @@
   background: var(--bg-panel);
 }
 
+/* The frame stays neutral in every variant; the status tone is on the text.
+   A tinted border and fill read as an amber or salmon box in the dark and
+   tinted themes (status tone belongs on labels, not panels). */
 .api-key-banner--warn {
-  border-color: color-mix(in srgb, var(--status-warning-text) 36%, transparent);
-  background: color-mix(in srgb, var(--status-warning-text) 10%, transparent);
   color: var(--status-warning-text);
 }
 
 .api-key-banner--danger {
-  border-color: var(--danger-border);
-  background: var(--danger-soft);
   color: var(--danger-text);
 }
 
 .api-key-banner--ok {
-  border-color: var(--success-border);
-  background: var(--success-soft);
   color: var(--success-text);
 }
 

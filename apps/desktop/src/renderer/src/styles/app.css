@@ -7421,6 +7421,22 @@ a.button {
   color: var(--button-text);
 }
 
+/* The one destructive-action tone: every Delete, Remove, Detach, and Stop
+   button, in Settings, dialogs, Research, Resources, and Environments. The
+   tone sits on the border and label; the soft fill only answers the pointer.
+   It is one class (0,1,0) and sets no size, so a component rule sizes it, and
+   it comes after the other variants so it is the tone if one is stacked with
+   it. A dialog, banner, or toast around it keeps a neutral frame. */
+.button--danger {
+  border-color: var(--danger-border);
+  background: transparent;
+  color: var(--danger-text);
+}
+
+.button--danger:hover:not([disabled], [aria-disabled="true"]) {
+  background: var(--danger-soft);
+}
+
 .button[disabled],
 .incoming-files-folder .button[aria-disabled="true"] {
   cursor: not-allowed;
@@ -11590,16 +11606,24 @@ button.stack-display__thread,
 }
 
 .pr-detach-warning-dialog__actions button {
-  border: 1px solid var(--border-subtle);
+  border-width: 1px;
+  border-style: solid;
   border-radius: 6px;
-  background: var(--bg-panel-elevated);
-  color: var(--text-primary);
   padding: 6px 10px;
   font-size: 12px;
 }
 
-.pr-detach-warning-dialog__actions button:hover,
-.pr-detach-warning-dialog__actions button:focus-visible {
+/* The neutral tone, for every action that brings none of its own. Detach's
+   `.button--danger` takes the shared danger tone instead. The `:where` keeps
+   these at the specificity they had, under each dialog's own confirm rule. */
+.pr-detach-warning-dialog__actions button:where(:not(.button--danger)) {
+  border-color: var(--border-subtle);
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+}
+
+.pr-detach-warning-dialog__actions button:where(:not(.button--danger)):hover,
+.pr-detach-warning-dialog__actions button:where(:not(.button--danger)):focus-visible {
   border-color: var(--border-strong);
 }
 
@@ -11673,12 +11697,6 @@ button.stack-display__thread,
 .snooze-custom-time-dialog__input:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
-}
-
-.pr-detach-warning-dialog__actions .button--danger {
-  border-color: var(--danger-border);
-  background: var(--danger-soft);
-  color: var(--danger-text);
 }
 
 /* Merge Pull Request… (`MergePullRequestDialog`): the detach warning's
@@ -17965,10 +17983,6 @@ button.stack-display__thread,
   font-size: 12px;
 }
 
-.env-button--danger {
-  color: var(--danger-text);
-}
-
 /* A neutral frame; the tone is on the bold lead-in (status tone belongs on
    labels, not panels). The warn variant uses the accent, which follows each
    theme's own hue. */
@@ -22568,19 +22582,6 @@ button.stack-display__thread,
   clip: rect(0 0 0 0);
   clip-path: inset(50%);
   white-space: nowrap;
-}
-
-/* The destructive action in Settings: the profile Delete button, the
-   confirm button of every Settings delete or remove dialog, and the
-   Plugins pane's Remove server and Remove connection. The dialog frame stays
-   neutral; only this button carries the danger tone. */
-.settings-danger-button {
-  border-color: var(--danger-border);
-  color: var(--danger-text);
-}
-
-.settings-danger-button:hover:not([disabled]) {
-  background: var(--danger-soft);
 }
 
 /* ------------------------------------------------------------------
@@ -54113,7 +54114,6 @@ button.composer__subthread-source-parent:hover {
 .composer__setup .composer__toggle,
 .composer__setup .composer__fold-slot .composer-dropdown__button,
 .composer__setup .composer__fold-slot .composer__fixed-value,
-.composer__setup .composer__fold-slot .composer__action-button,
 .composer__setup .composer__fold-slot .composer__application-button {
   border-color: transparent;
   background: transparent;
@@ -54123,7 +54123,6 @@ button.composer__subthread-source-parent:hover {
 .composer__setup .composer__toggle:focus-visible:not(.is-active),
 .composer__setup .composer__fold-slot .composer-dropdown__button:hover,
 .composer__setup .composer__fold-slot .composer-dropdown--open .composer-dropdown__button,
-.composer__setup .composer__fold-slot .composer__action-button:hover:not(:disabled),
 .composer__setup .composer__fold-slot .composer__application-button:hover {
   border-color: transparent;
   background: var(--bg-panel-hover);
@@ -55675,30 +55674,6 @@ button.composer__subthread-source-parent:hover {
   font-size: 13px;
 }
 
-.composer__action-button {
-  min-height: 34px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 14px;
-}
-
-.composer__action-button:hover,
-.composer__action-button:focus-visible {
-  border-color: var(--accent-border);
-}
-
-.composer__action-button:disabled {
-  color: var(--text-secondary);
-  cursor: default;
-}
-
 /* Draft `@`-referenced directory (linked to the thread when the turn is
    sent). Informational — the reference is removed by deleting the path
    from the draft text, so the chip has no close affordance. */
@@ -55822,16 +55797,6 @@ button.composer__subthread-source-parent:hover {
   .composer__file-upload-ring-fill {
     transition: none;
   }
-}
-
-.composer__action-button--busy {
-  min-width: 54px;
-}
-
-.composer__action-button--danger {
-  border-color: var(--danger-border);
-  background: var(--danger-soft);
-  color: var(--danger-text);
 }
 
 /* =============================================}

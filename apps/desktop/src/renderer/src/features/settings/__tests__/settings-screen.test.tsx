@@ -9838,7 +9838,7 @@ describe("SettingsScreen", () => {
     });
     expect(
       within(createDialog).getByRole("button", { name: "Add profile" }),
-    ).not.toHaveClass("settings-danger-button");
+    ).not.toHaveClass("button--danger");
     fireEvent.change(
       within(createDialog).getByRole("textbox", {
         name: "PwrAgent profile name",
@@ -9893,7 +9893,7 @@ describe("SettingsScreen", () => {
     const dialog = await screen.findByRole("dialog", { name: "Delete profile?" });
     expect(
       within(dialog).getByRole("button", { name: "Move profile to Trash" }),
-    ).toHaveClass("settings-danger-button");
+    ).toHaveClass("button--danger");
     expect(dialog).toHaveTextContent("Move scratch to Trash.");
     expect(dialog).toHaveTextContent("Close any other PwrAgent windows using this profile first.");
     expect(dialog).toHaveTextContent("Codex auth homes are not deleted.");

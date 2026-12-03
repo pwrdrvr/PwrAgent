@@ -106,7 +106,8 @@
   font-size: 11px;
 }
 
-/* Preview banner: always visible on fixture data. */
+/* Preview banner: always visible on fixture data. A neutral strip; the amber
+   is on the "Preview data" label. */
 .resources-preview-banner {
   display: flex;
   flex-wrap: wrap;
@@ -114,7 +115,7 @@
   gap: 6px 12px;
   padding: 8px 24px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--warning-surface);
+  background: var(--bg-panel-elevated);
   color: var(--text-secondary);
   font-size: 12px;
 }
@@ -834,22 +835,17 @@
   border-style: dashed;
 }
 
-/* Buttons */
+/* Buttons: size only. The emphasis variant (`.button--primary`,
+   `--secondary`, `--ghost`, `--danger`) sets the border, fill, and label. */
 .button.resources-button {
   display: inline-flex;
   min-height: 28px;
   align-items: center;
   padding: 0 10px;
-  border: 1px solid var(--border-subtle);
   border-radius: 6px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-}
-
-.button.resources-button--danger {
-  border-color: var(--danger-border);
-  color: var(--danger-text);
 }
 
 /* A blocked action keeps its ring and stays readable: muted paint at full
