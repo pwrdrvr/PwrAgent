@@ -323,15 +323,15 @@ export function applyCompletedTaskClassification(
       didRefund = true;
     }
     next.infra += 1;
-    if (task.role === "reviewer" || category === "reviewer_boot") {
-      next.reviewerBootRetries += 1;
-    }
     if (didRefund) {
       next.refundedTotal += 1;
       next.refundedBy[category] = (next.refundedBy[category] ?? 0) + 1;
       event.refundedCategory = category;
       refundApplied = { category, reason: detail };
     }
+  }
+  if (task.role === "reviewer" || category === "reviewer_boot") {
+    next.reviewerBootRetries += 1;
   }
 
   next.failureLog = [...next.failureLog, event].slice(-MAX_FAILURE_LOG_ENTRIES);
@@ -749,6 +749,11 @@ export interface FactoryDeliveryLoopStore {
    * transaction. Returns the number of rows written (0 means zero SQLite commits).
    */
   saveIssuesBatch(projectKey: string, issues: readonly FactoryDeliveryLoopIssueInput[]): number;
+  /**
+   * Removes persisted issues for `projectKey` that are no longer in `keepIssueIds`.
+   * Performs zero SQLite commits when no rows need removal.
+   */
+  pruneIssuesNotIn?(projectKey: string, keepIssueIds: readonly string[]): number;
 }
 
 /**

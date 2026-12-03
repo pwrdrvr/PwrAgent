@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import { evaluateDeliveryLoopTick } from "@pwragent/owner-core/factory-delivery-loop";
 import {
   createEmptyDeliveryLoopAttempts,
+  defaultFactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
@@ -267,6 +269,7 @@ describe("factory-delivery-loop-github adapter", () => {
       { name: "lint", status: "completed", conclusion: "success" },
     ]);
 
+    let disarmMode: "errors_object" | "thrown_already_disabled" | "thrown_forbidden" = "errors_object";
     const calls: Array<{ query: string; variables: Record<string, unknown> }> = [];
     const client = createFactoryDeliveryLoopGithubClient({
       resolveRepository: async () => repo,
@@ -276,6 +279,12 @@ describe("factory-delivery-loop-github adapter", () => {
         calls.push(body);
         if (body.query.includes("openPullRequests")) return graphqlPayload;
         if (body.query.includes("disablePullRequestAutoMerge")) {
+          if (disarmMode === "thrown_already_disabled") {
+            throw new Error("GitHub GraphQL refused the request: Pull request Auto merge is not enabled");
+          }
+          if (disarmMode === "thrown_forbidden") {
+            throw new Error("GitHub GraphQL refused the request: Resource not accessible by integration");
+          }
           return { errors: [{ message: "Auto merge is not enabled on this pull request." }] };
         }
         return { data: { enablePullRequestAutoMerge: { pullRequest: { number: 428 } } } };
@@ -285,13 +294,30 @@ describe("factory-delivery-loop-github adapter", () => {
     const prs = await client.fetchPullRequests({ projectKey: "directory:/example/aster" });
     expect(prs).toHaveLength(1);
 
-    // Uses cached PR node ID and treats already-disabled auto-merge as idempotent success.
+    // Uses cached PR node ID and treats already-disabled auto-merge as idempotent success
+    // for both returned GraphQL errors and thrown ForgeCiClient errors.
     await expect(client.disarmAutoMerge({
       projectKey: "directory:/example/aster",
       prNumber: 428,
       headOid,
       reason: "New failure",
     })).resolves.toBeUndefined();
+
+    disarmMode = "thrown_already_disabled";
+    await expect(client.disarmAutoMerge({
+      projectKey: "directory:/example/aster",
+      prNumber: 428,
+      headOid,
+      reason: "Already disabled via ForgeCiClient throw",
+    })).resolves.toBeUndefined();
+
+    disarmMode = "thrown_forbidden";
+    await expect(client.disarmAutoMerge({
+      projectKey: "directory:/example/aster",
+      prNumber: 428,
+      headOid,
+      reason: "Real GraphQL failure must still throw",
+    })).rejects.toThrow("Resource not accessible");
 
     // Exact-head armAutoMerge sends expectedHeadOid + SQUASH.
     await client.armAutoMerge({
@@ -301,7 +327,7 @@ describe("factory-delivery-loop-github adapter", () => {
     });
 
     expect(calls[1]?.variables).toEqual({ pullRequestId: "PR_kwDO_428" });
-    expect(calls[2]?.variables).toEqual({ pullRequestId: "PR_kwDO_428", expectedHeadOid: headOid });
+    expect(calls[4]?.variables).toEqual({ pullRequestId: "PR_kwDO_428", expectedHeadOid: headOid });
   });
 
   it("reconciles completed reviewer and preflight liveTasks cleanly without churning updatedAt when idle", () => {
@@ -388,6 +414,140 @@ describe("factory-delivery-loop-github adapter", () => {
     expect(finished[0]?.lastCompletedTask?.status).toBe("completed");
     expect(finished[0]?.agentReviewedHeadOid).toBe(headOid);
     expect(finished[0]?.agentReviewVerdict).toBe("approve");
+
+    // Exact-head safety: if commit B is pushed while reviewer inspects commit A,
+    // approval must NOT stamp commit B as agent-approved.
+    const headB = "b2c3d4e" + "9".repeat(33);
+    const persistedWithTarget: FactoryDeliveryLoopIssueInput = {
+      ...persisted,
+      liveTask: { ...persisted.liveTask!, targetHeadOid: headOid },
+    };
+    const prMovedToB = { ...pr, headOid: headB };
+    const movedResult = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [linearIssue],
+      pullRequests: [prMovedToB],
+      persistedIssues: [persistedWithTarget],
+      taskStatuses: new Map([["thread-rev-1", observed]]),
+      now: 1_790_000_120_000,
+    });
+    expect(movedResult[0]?.agentReviewedHeadOid).toBe(headOid);
+    expect(movedResult[0]?.agentReviewedHeadOid).not.toBe(headB);
+    const nextTickAfterMove = evaluateDeliveryLoopTick({
+      config: { ...defaultFactoryDeliveryLoopConfig("directory:/example/aster"), enrolled: true },
+      issues: movedResult,
+      now: 1_790_000_125_000,
+    });
+    expect(nextTickAfterMove.actions[0]?.action).toBe("dispatch_review");
+
+    // Reviewer completing without a fenced JSON verdict fails closed and counts
+    // against reviewerBootRetries instead of spinning up to totalAttempts (25).
+    const missingVerdictObserved = observeThreadAsDeliveryLoopTaskStatus("thread-rev-1", {
+      backend: "codex",
+      fetchedAt: 1_790_000_360_000,
+      threadId: "thread-rev-1",
+      threadStatus: "idle",
+      replay: {
+        entries: [],
+        messages: [],
+        lastAssistantMessage: "Looks fine overall, forgot to include JSON block.",
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse);
+    const failedVerdict = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [linearIssue],
+      pullRequests: [pr],
+      persistedIssues: [
+        {
+          ...persistedWithTarget,
+          attempts: { ...createEmptyDeliveryLoopAttempts(), reviewerBootRetries: 1 },
+        },
+      ],
+      taskStatuses: new Map([["thread-rev-1", missingVerdictObserved]]),
+      now: 1_790_000_360_000,
+    });
+    expect(failedVerdict[0]?.lastCompletedTask?.status).toBe("failed");
+    expect(failedVerdict[0]?.agentReviewedHeadOid).toBeUndefined();
+    const escalateTick = evaluateDeliveryLoopTick({
+      config: { ...defaultFactoryDeliveryLoopConfig("directory:/example/aster"), enrolled: true },
+      issues: failedVerdict,
+      now: 1_790_000_365_000,
+    });
+    // reviewerBootRetries rises from 1 -> 2 (default cap 2) and escalates immediately.
+    expect(escalateTick.actions[0]?.action).toBe("escalate");
+    expect(escalateTick.actions[0]?.nextState).toBe("requires_human");
+  });
+
+  it("preserves local sub-states across coarse Linear fallbacks without looping and respects explicit moves", () => {
+    const standardStatuses = [
+      { id: "s1", name: "Backlog", type: "backlog" },
+      { id: "s2", name: "Todo", type: "unstarted" },
+      { id: "s3", name: "In Progress", type: "started" },
+      { id: "s4", name: "In Review", type: "started" },
+      { id: "s5", name: "Done", type: "completed" },
+      { id: "s6", name: "Canceled", type: "canceled" },
+    ];
+    const persistedPendingCi: FactoryDeliveryLoopIssueInput = {
+      id: "iss-1",
+      key: "AST-101",
+      title: "Standard Linear workflow",
+      state: "pending_ci",
+      labels: [],
+      updatedAt: 1_790_000_000_000,
+      blockedBy: [],
+      preflightStatus: "posted",
+      attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const linearInProgress: HydratedLinearIssue = {
+      id: "iss-1",
+      key: "AST-101",
+      title: "Standard Linear workflow",
+      state: "in_progress",
+      labels: [],
+      updatedAt: 1_790_000_000_000,
+      blockedBy: [],
+    };
+    // On a standard Linear team without "Pending CI", "In Progress" preserves local pending_ci.
+    const preservedPending = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [linearInProgress],
+      pullRequests: [],
+      persistedIssues: [persistedPendingCi],
+      teamStatuses: standardStatuses,
+      now: 1_790_000_060_000,
+    });
+    expect(preservedPending[0]?.state).toBe("pending_ci");
+
+    // Similarly, "In Review" preserves local approved so arm_auto_merge can run.
+    const persistedApproved: FactoryDeliveryLoopIssueInput = { ...persistedPendingCi, state: "approved" };
+    const linearInReview: HydratedLinearIssue = { ...linearInProgress, state: "ready_for_owner_review" };
+    const preservedApproved = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [linearInReview],
+      pullRequests: [],
+      persistedIssues: [persistedApproved],
+      teamStatuses: standardStatuses,
+      now: 1_790_000_060_000,
+    });
+    expect(preservedApproved[0]?.state).toBe("approved");
+
+    // A human moving approved -> backlog is always respected.
+    const movedToBacklog = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [{ ...linearInProgress, state: "backlog" }],
+      pullRequests: [],
+      persistedIssues: [persistedApproved],
+      teamStatuses: standardStatuses,
+      now: 1_790_000_060_000,
+    });
+    expect(movedToBacklog[0]?.state).toBe("backlog");
+
+    // When a team DOES define a dedicated "Pending CI" status, moving to "In Progress" is respected.
+    const customStatuses = [...standardStatuses, { id: "s7", name: "Pending CI", type: "started" }];
+    const movedBackCustom = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [linearInProgress],
+      pullRequests: [],
+      persistedIssues: [persistedPendingCi],
+      teamStatuses: customStatuses,
+      now: 1_790_000_060_000,
+    });
+    expect(movedBackCustom[0]?.state).toBe("in_progress");
   });
 });
 
@@ -544,5 +704,129 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
       },
     });
     expect(prompt).toContain("AST-101");
+  });
+
+  it("fails closed in live mode on degraded sync, aborts cleanly on stop/dry_run/unenroll, and prunes archived issues", async () => {
+    const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+    process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-dl-failclosed-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+      else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const store = new SqliteFactoryDeliveryLoopStore(db);
+    let clock = 1_790_000_000_000;
+    const projectKey = "directory:/example/aster";
+
+    let failGithub = true;
+    let linearList: HydratedLinearIssue[] = [
+      {
+        id: "iss-1",
+        key: "AST-101",
+        title: "Active issue",
+        state: "todo",
+        labels: [],
+        updatedAt: clock,
+        blockedBy: [],
+      },
+    ];
+    let syncGate: { promise: Promise<void>; resolve: () => void } | undefined;
+    const dispatched: string[] = [];
+    const polledTaskIds: string[] = [];
+
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient: {
+        hasLinearConnection: async () => true,
+        fetchTeamIssues: async ({ signal }) => {
+          if (syncGate) await syncGate.promise;
+          if (signal.aborted) {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            throw err;
+          }
+          return linearList;
+        },
+        transitionIssueState: async () => undefined,
+        postIssueComment: async () => undefined,
+      },
+      githubClient: {
+        fetchPullRequests: async () => {
+          if (failGithub) throw new Error("GitHub 503");
+          return [];
+        },
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      dispatchThread: async ({ issue }) => {
+        dispatched.push(issue.id);
+        return { threadId: `thread-${issue.id}` };
+      },
+      readTaskStatus: async (taskId) => {
+        polledTaskIds.push(taskId);
+        return { taskId, status: "running" };
+      },
+      now: () => clock,
+    });
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      readLinearTeamKey: async () => "AST",
+      syncProjectIssues: wiring.syncProjectIssues,
+      ports: wiring.ports,
+      now: () => clock,
+    });
+    cleanups.push(() => runtime.stop());
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    // 1. Degraded GitHub sync in live mode fails closed: 0 dispatches and 0 SQLite commits.
+    const degraded = await measureSqliteWrites(async () => await runtime.evaluateTick({ projectKey }));
+    expect(degraded.result.tick.controls.ok).toBe(false);
+    expect(degraded.result.tick.controls.errors[0]).toContain("GitHub 503");
+    expect(dispatched).toHaveLength(0);
+    expect(degraded.writes.commits).toBe(0);
+
+    // 2. Concurrent switch to dry_run during an in-flight sync prevents live dispatch.
+    failGithub = false;
+    let releaseGate!: () => void;
+    syncGate = { promise: new Promise<void>((resolve) => { releaseGate = resolve; }), resolve: () => releaseGate() };
+    const inFlightDryRace = runtime.evaluateTick({ projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "dry_run" });
+    releaseGate();
+    syncGate = undefined;
+    const dryRaceRes = await inFlightDryRace;
+    expect(dryRaceRes.tick.dryRun).toBe(true);
+    expect(dispatched).toHaveLength(0);
+
+    // 3. Normal live tick persists iss-1 with running liveTask, then archiving iss-1
+    // stops polling readTaskStatus for it and prunes it from SQLite.
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    await runtime.evaluateTick({ projectKey });
+    expect(dispatched).toEqual(["iss-1"]);
+    expect(store.listIssues(projectKey)).toHaveLength(1);
+
+    linearList = [];
+    polledTaskIds.length = 0;
+    await runtime.evaluateTick({ projectKey });
+    expect(polledTaskIds).toEqual([]);
+    expect(store.listIssues(projectKey)).toHaveLength(0);
+
+    // 4. Calling stop() while sync is in flight aborts cleanly with 0 dispatches and 0 commits.
+    linearList = [{ id: "iss-2", key: "AST-102", title: "After stop", state: "todo", labels: [], updatedAt: clock, blockedBy: [] }];
+    let releaseStopGate!: () => void;
+    syncGate = { promise: new Promise<void>((resolve) => { releaseStopGate = resolve; }), resolve: () => releaseStopGate() };
+    const inFlightStop = runtime.evaluateTick({ projectKey });
+    runtime.stop();
+    releaseStopGate();
+    syncGate = undefined;
+    await expect(inFlightStop).rejects.toThrow(/aborted|stopped/i);
+    expect(dispatched).toEqual(["iss-1"]);
+    expect(store.listIssues(projectKey)).toHaveLength(0);
   });
 });

@@ -140,4 +140,27 @@ export class SqliteFactoryDeliveryLoopStore implements FactoryDeliveryLoopStore 
     write.immediate();
     return toWrite.length;
   }
+
+  pruneIssuesNotIn(projectKey: string, keepIssueIds: readonly string[]): number {
+    const keepSet = new Set(keepIssueIds);
+    const existingRows = this.state.raw.prepare(`
+      SELECT issue_id FROM factory_delivery_loop_issues
+      WHERE project_key = ?
+    `).all(projectKey) as Array<{ issue_id: string }>;
+    const toDelete = existingRows
+      .map((row) => row.issue_id)
+      .filter((issueId) => !keepSet.has(issueId));
+    if (toDelete.length === 0) return 0;
+
+    const deleteIdsJson = JSON.stringify(toDelete);
+    const db = this.state.raw;
+    const write = db.transaction(() => {
+      db.prepare(`
+        DELETE FROM factory_delivery_loop_issues
+        WHERE project_key = ? AND issue_id IN (SELECT value FROM json_each(?))
+      `).run(projectKey, deleteIdsJson);
+    });
+    write.immediate();
+    return toDelete.length;
+  }
 }

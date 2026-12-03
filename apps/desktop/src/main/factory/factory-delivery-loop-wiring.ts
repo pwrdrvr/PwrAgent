@@ -12,7 +12,11 @@ import {
   type FactoryDeliveryLoopGithubClient,
   type ObservedDeliveryLoopTaskStatus,
 } from "./factory-delivery-loop-github";
-import type { FactoryDeliveryLoopLinearClient } from "./factory-delivery-loop-linear";
+import {
+  MAX_LINEAR_ISSUES_PER_TEAM,
+  type FactoryDeliveryLoopLinearClient,
+  type LinearWorkflowStatus,
+} from "./factory-delivery-loop-linear";
 import type {
   FactoryDeliveryLoopLivePorts,
   FactoryDeliveryLoopSyncResult,
@@ -171,7 +175,12 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
   }): Promise<FactoryDeliveryLoopSyncResult> {
     const warnings: string[] = [];
     if (!input.config.linearTeamKey) {
-      return { issues: [...input.persistedIssues], warnings };
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
+    }
+    if (input.signal.aborted) {
+      const abortError = new Error("Factory delivery loop sync aborted.");
+      abortError.name = "AbortError";
+      throw abortError;
     }
 
     let linearIssues;
@@ -182,8 +191,26 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         signal: input.signal,
       });
     } catch (error) {
+      if (input.signal.aborted) throw error;
       warnings.push(`Linear sync failed: ${error instanceof Error ? error.message : String(error)}`);
-      return { issues: [...input.persistedIssues], warnings };
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
+    }
+    if (input.signal.aborted) {
+      const abortError = new Error("Factory delivery loop sync aborted.");
+      abortError.name = "AbortError";
+      throw abortError;
+    }
+
+    let teamStatuses: LinearWorkflowStatus[] | undefined;
+    if (deps.linearClient.fetchTeamStatuses) {
+      try {
+        teamStatuses = await deps.linearClient.fetchTeamStatuses({
+          teamKey: input.config.linearTeamKey,
+          signal: input.signal,
+        });
+      } catch (error) {
+        if (input.signal.aborted) throw error;
+      }
     }
 
     let pullRequests: FactoryDeliveryLoopPullRequest[];
@@ -193,22 +220,36 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         signal: input.signal,
       });
     } catch (error) {
+      if (input.signal.aborted) throw error;
       warnings.push(`GitHub PR hydration failed: ${error instanceof Error ? error.message : String(error)}`);
       // Preserve previously known PR snapshots on transient GitHub failure.
       pullRequests = input.persistedIssues
         .map((issue) => issue.pr)
         .filter((pr): pr is FactoryDeliveryLoopPullRequest => Boolean(pr));
     }
+    if (input.signal.aborted) {
+      const abortError = new Error("Factory delivery loop sync aborted.");
+      abortError.name = "AbortError";
+      throw abortError;
+    }
 
+    const activeLinearIds = new Set(linearIssues.map((issue) => issue.id));
     const taskStatuses = new Map<string, ObservedDeliveryLoopTaskStatus>();
     if (deps.readTaskStatus) {
       for (const persisted of input.persistedIssues) {
+        if (!activeLinearIds.has(persisted.id)) continue;
         const liveTask = persisted.liveTask;
         if (!liveTask || liveTask.status !== "running") continue;
+        if (input.signal.aborted) {
+          const abortError = new Error("Factory delivery loop sync aborted.");
+          abortError.name = "AbortError";
+          throw abortError;
+        }
         try {
           const observed = await deps.readTaskStatus(liveTask.taskId);
           if (observed) taskStatuses.set(liveTask.taskId, observed);
         } catch (error) {
+          if (input.signal.aborted) throw error;
           warnings.push(`Task status check failed for ${liveTask.taskId}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -219,10 +260,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       pullRequests,
       persistedIssues: input.persistedIssues,
       taskStatuses,
+      ...(teamStatuses ? { teamStatuses } : {}),
       now: now(),
     });
 
-    return { issues, warnings };
+    return {
+      issues,
+      warnings,
+      fullLinearSync: linearIssues.length < MAX_LINEAR_ISSUES_PER_TEAM,
+    };
   }
 
   const ports: FactoryDeliveryLoopLivePorts = {
@@ -232,12 +278,13 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     armAutoMerge: async ({ projectKey, prNumber, headOid }) => {
       await deps.githubClient.armAutoMerge({ projectKey, prNumber, headOid });
     },
-    transitionIssueState: async ({ issueId, issueKey, teamKey, nextState }) => {
+    transitionIssueState: async ({ issueId, issueKey, teamKey, previousState, nextState }) => {
       const controller = new AbortController();
       await deps.linearClient.transitionIssueState({
         issueId,
         issueKey,
         teamKey,
+        previousState,
         nextState,
         signal: controller.signal,
       });

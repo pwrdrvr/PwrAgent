@@ -72,6 +72,8 @@ const DEFAULT_SCHEDULER_POLL_INTERVAL_MS = 15_000;
 export interface FactoryDeliveryLoopSyncResult {
   issues: FactoryDeliveryLoopIssueInput[];
   warnings?: string[];
+  /** True when the Linear sync returned the complete active issue set (not truncated or failed). */
+  fullLinearSync?: boolean;
 }
 
 export interface FactoryDeliveryLoopDispatchResult {
@@ -101,6 +103,7 @@ export interface FactoryDeliveryLoopLivePorts {
     issueId: string;
     issueKey: string;
     teamKey?: string;
+    previousState?: FactoryDeliveryLoopState;
     nextState: FactoryDeliveryLoopState;
     reason: string;
   }) => Promise<void>;
@@ -316,6 +319,7 @@ function parseLiveTask(raw: unknown, field: string): FactoryDeliveryLoopLiveTask
     lastUpdatedAt: parseFiniteNumber(input.lastUpdatedAt, `${field}.lastUpdatedAt`),
     status: input.status as FactoryDeliveryLoopLiveTask["status"],
     ...(input.hostLabel !== undefined ? { hostLabel: requireText(input.hostLabel, `${field}.hostLabel`, 256) } : {}),
+    ...(input.targetHeadOid !== undefined ? { targetHeadOid: requireText(input.targetHeadOid, `${field}.targetHeadOid`, 128) } : {}),
     ...(input.failureReason !== undefined ? { failureReason: requireText(input.failureReason, `${field}.failureReason`, 2048) } : {}),
     ...(typeof input.madeProgress === "boolean" ? { madeProgress: input.madeProgress } : {}),
     ...(input.output !== undefined ? { output: input.output } : {}),
@@ -672,6 +676,7 @@ function applyPlannedActionToIssue(
       lastUpdatedAt: now,
       status: "running",
       ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
+      ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
     }
     : planned.action === "escalate"
       ? undefined
@@ -777,7 +782,8 @@ export function createFactoryDeliveryLoopRuntime(
     issues?: readonly FactoryDeliveryLoopIssueInput[];
     dryRunOverride?: boolean;
   }): Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }> {
-    const { config, linearConnected } = await resolveConfig(input.projectKey);
+    const runSignal = abortController.signal;
+    const initialResolved = await resolveConfig(input.projectKey);
     const persistedIssues = input.issues ? undefined : store.listIssues(input.projectKey);
     const persistedById = new Map<string, string>();
     if (persistedIssues) {
@@ -789,35 +795,54 @@ export function createFactoryDeliveryLoopRuntime(
     let currentIssues: FactoryDeliveryLoopIssueInput[];
     let syncWarnings: string[] = [];
     let hydratedFromSync = false;
+    let fullLinearSync = false;
     if (input.issues) {
       currentIssues = [...input.issues];
     } else if (options.syncProjectIssues) {
       const synced = await options.syncProjectIssues({
         projectKey: input.projectKey,
-        config,
+        config: initialResolved.config,
         persistedIssues: persistedIssues ?? [],
-        signal: abortController.signal,
+        signal: runSignal,
       });
       currentIssues = [...synced.issues];
       syncWarnings = synced.warnings ? [...synced.warnings] : [];
       hydratedFromSync = true;
+      fullLinearSync = synced.fullLinearSync === true;
     } else {
       currentIssues = persistedIssues ?? [];
     }
+
+    // Re-check abort/stop and re-read persisted config after async sync so stop(),
+    // switching to dry_run, or unenrolling while sync was in flight cannot trigger
+    // live side effects against stale config.
+    if (hydratedFromSync && (stopped || runSignal.aborted)) {
+      const abortError = new Error("Factory delivery loop runtime stopped while tick was in flight.");
+      abortError.name = "AbortError";
+      throw abortError;
+    }
+    const { config, linearConnected } = hydratedFromSync
+      ? await resolveConfig(input.projectKey)
+      : initialResolved;
+    const effectiveDryRunOverride = input.dryRunOverride ?? (
+      hydratedFromSync && (!config.enrolled || config.mode === "dry_run")
+        ? true
+        : undefined
+    );
 
     const evaluatedAt = now();
     const rawTick = evaluateDeliveryLoopTick({
       config,
       issues: currentIssues,
       now: evaluatedAt,
-      dryRunOverride: input.dryRunOverride,
+      dryRunOverride: effectiveDryRunOverride,
     });
     const tick: FactoryDeliveryLoopTickResult = syncWarnings.length > 0
       ? {
         ...rawTick,
         controls: {
           ...rawTick.controls,
-          ok: rawTick.controls.ok && syncWarnings.length === 0,
+          ok: false,
           errors: [...rawTick.controls.errors, ...syncWarnings],
         },
       }
@@ -842,6 +867,16 @@ export function createFactoryDeliveryLoopRuntime(
     }
     requireLease();
 
+    // Fail closed in live mode when Linear/GitHub sync or task-status polling degraded:
+    // never execute live side effects or persist mutations from stale snapshots.
+    if (syncWarnings.length > 0) {
+      lastTickByProject.set(input.projectKey, tick);
+      return {
+        snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick),
+        tick,
+      };
+    }
+
     const actionByIssueId = new Map<string, FactoryDeliveryLoopPlannedAction>();
     for (const action of tick.actions) {
       actionByIssueId.set(action.issueId, action);
@@ -850,6 +885,7 @@ export function createFactoryDeliveryLoopRuntime(
     const ports = options.ports;
     const appliedByIssueId = new Map<string, FactoryDeliveryLoopIssueInput>();
     const mutatedIssues: FactoryDeliveryLoopIssueInput[] = [];
+    let portsCompletedCleanly = false;
     try {
       for (const issue of currentIssues) {
         const planned = actionByIssueId.get(issue.id);
@@ -878,6 +914,7 @@ export function createFactoryDeliveryLoopRuntime(
               issueId: issue.id,
               issueKey: issue.key,
               ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
+              previousState: planned.state,
               nextState: planned.nextState,
               reason: planned.reason,
             });
@@ -916,10 +953,14 @@ export function createFactoryDeliveryLoopRuntime(
         if (changed) mutatedIssues.push(applied);
         appliedByIssueId.set(issue.id, applied);
       }
+      portsCompletedCleanly = true;
     } finally {
       if (mutatedIssues.length > 0) {
         // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
         store.saveIssuesBatch(input.projectKey, mutatedIssues);
+      }
+      if (portsCompletedCleanly && hydratedFromSync && fullLinearSync && syncWarnings.length === 0) {
+        store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
       }
     }
 
@@ -975,7 +1016,9 @@ export function createFactoryDeliveryLoopRuntime(
         await evaluateTickInternal({ projectKey: cfg.projectKey });
         evaluatedCount += 1;
       } catch (error) {
-        options.onSchedulerError?.(cfg.projectKey, error);
+        if (!(error instanceof Error && error.name === "AbortError")) {
+          options.onSchedulerError?.(cfg.projectKey, error);
+        }
       } finally {
         inFlightByProject.delete(cfg.projectKey);
       }

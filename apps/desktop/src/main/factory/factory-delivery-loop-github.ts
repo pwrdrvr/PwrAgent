@@ -11,7 +11,12 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
-import type { HydratedLinearIssue } from "./factory-delivery-loop-linear";
+import {
+  hasDedicatedLinearState,
+  isLinearFallbackCoarseState,
+  type HydratedLinearIssue,
+  type LinearWorkflowStatus,
+} from "./factory-delivery-loop-linear";
 
 const DELIVERY_LOOP_PR_FIELDS = `
   id
@@ -448,6 +453,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
   pullRequests: readonly FactoryDeliveryLoopPullRequest[];
   persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
   taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
+  teamStatuses?: readonly LinearWorkflowStatus[];
   now: number;
 }): FactoryDeliveryLoopIssueInput[] {
   const persistedById = new Map<string, FactoryDeliveryLoopIssueInput>();
@@ -484,7 +490,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
               || (matchedPr.headCommittedAt !== undefined && matchedPr.headCommittedAt >= liveTask.startedAt)
             ),
           );
-          const finished: FactoryDeliveryLoopLiveTask = {
+          let finished: FactoryDeliveryLoopLiveTask = {
             ...liveTask,
             status: observed.status,
             lastUpdatedAt: observed.lastUpdatedAt ?? Math.max(liveTask.lastUpdatedAt, input.now),
@@ -492,25 +498,53 @@ export function mergeHydratedDeliveryLoopIssues(input: {
             madeProgress: observed.madeProgress ?? (observed.status === "completed" ? prProgressed : false),
             ...(observed.output !== undefined ? { output: observed.output } : {}),
           };
-          lastCompletedTask = finished;
-          liveTask = undefined;
 
           if (finished.category === "preflight") {
             preflightStatus = finished.status === "completed" ? "posted" : "skipped";
           }
-          if (finished.role === "reviewer" && finished.status === "completed" && matchedPr) {
+          if (finished.role === "reviewer" && finished.status === "completed") {
             const verdict = extractReviewerVerdictFromOutput(finished.output);
-            if (verdict) {
-              agentReviewedHeadOid = matchedPr.headOid;
-              agentReviewVerdict = verdict;
+            if (!verdict) {
+              // Fail closed: a reviewer thread that omits or malforms its JSON verdict
+              // counts against reviewerBootRetries instead of spinning up to totalAttempts.
+              finished = {
+                ...finished,
+                status: "failed",
+                failureReason: "Reviewer completed without a parseable JSON verdict.",
+                madeProgress: false,
+              };
+            } else {
+              // Exact-head safety: stamp ONLY the headOid the reviewer was dispatched for,
+              // never a newer commit pushed while the reviewer was running.
+              const reviewedHeadOid = finished.targetHeadOid ?? prev?.pr?.headOid;
+              if (reviewedHeadOid) {
+                agentReviewedHeadOid = reviewedHeadOid;
+                agentReviewVerdict = verdict;
+              }
             }
           }
+
+          lastCompletedTask = finished;
+          liveTask = undefined;
         }
       }
     }
 
-    // Keep state changes synchronized with Linear, while preserving local delivery-loop
-    // state when Linear hasn't moved and keeping updatedAt deterministic for zero-commit idle ticks.
+    // Preserve local delivery-loop sub-states (e.g. pending_ci, applying_feedback,
+    // external_review_required, approved) when Linear only has coarse fallback
+    // workflow buckets (In Progress / In Review) and lacks a dedicated status.
+    const preserveFallbackSubstate = Boolean(
+      prev
+      && isLinearFallbackCoarseState(prev.state, linear.state)
+      && (
+        !input.teamStatuses
+        || input.teamStatuses.length === 0
+        || !hasDedicatedLinearState(prev.state, input.teamStatuses)
+      ),
+    );
+    const resolvedState = preserveFallbackSubstate && prev ? prev.state : linear.state;
+
+    // Keep updatedAt deterministic for zero-commit idle ticks.
     const prChanged = JSON.stringify(matchedPr) !== JSON.stringify(prev?.pr);
     const taskChanged = JSON.stringify(liveTask) !== JSON.stringify(prev?.liveTask)
       || JSON.stringify(lastCompletedTask) !== JSON.stringify(prev?.lastCompletedTask);
@@ -526,7 +560,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       key: linear.key,
       title: linear.title,
       ...(linear.description ? { description: linear.description } : {}),
-      state: linear.state,
+      state: resolvedState,
       labels: linear.labels,
       ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
       ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
@@ -623,18 +657,27 @@ export function createFactoryDeliveryLoopGithubClient(
     async disarmAutoMerge({ projectKey, prNumber, signal }): Promise<void> {
       const repo = await requireRepo(projectKey);
       const pullRequestId = await resolvePullRequestNodeId(projectKey, repo, prNumber, signal);
-      const raw = await options.requestGithub(
-        repo,
-        {
-          graphql: true,
-          path: "",
-          body: {
-            query: DISABLE_AUTO_MERGE_MUTATION,
-            variables: { pullRequestId },
+      let raw: unknown;
+      try {
+        raw = await options.requestGithub(
+          repo,
+          {
+            graphql: true,
+            path: "",
+            body: {
+              query: DISABLE_AUTO_MERGE_MUTATION,
+              variables: { pullRequestId },
+            },
           },
-        },
-        signal,
-      );
+          signal,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/auto.?merge.*not enabled/i.test(message)) {
+          return;
+        }
+        throw error;
+      }
       const errors = asRecord(raw)?.errors;
       if (Array.isArray(errors) && errors.length > 0) {
         const messages = errors

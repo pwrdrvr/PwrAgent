@@ -9,7 +9,7 @@ import type { SandboxerCleanupTransport } from "../mcp-connections/sandboxer-pr-
 
 const LINEAR_SCOPE_KEY = JSON.stringify(["pwragent-factory-delivery-loop"]);
 const STATUS_CACHE_TTL_MS = 5 * 60_000;
-const MAX_ISSUES_PER_TEAM = 100;
+export const MAX_LINEAR_ISSUES_PER_TEAM = 100;
 
 export interface LinearWorkflowStatus {
   id?: string;
@@ -45,10 +45,15 @@ export interface FactoryDeliveryLoopLinearClient {
     projectId?: string;
     signal: AbortSignal;
   }): Promise<HydratedLinearIssue[]>;
+  fetchTeamStatuses?(input: {
+    teamKey: string;
+    signal: AbortSignal;
+  }): Promise<LinearWorkflowStatus[]>;
   transitionIssueState(input: {
     issueId: string;
     issueKey: string;
     teamKey?: string;
+    previousState?: FactoryDeliveryLoopState;
     nextState: FactoryDeliveryLoopState;
     signal: AbortSignal;
   }): Promise<void>;
@@ -197,6 +202,37 @@ const STATE_FALLBACK_ALIASES: Record<FactoryDeliveryLoopState, readonly string[]
   canceled: ["canceled", "cancelled"],
   duplicate: ["duplicate", "canceled", "cancelled"],
 };
+
+const LINEAR_FALLBACK_COARSE_BUCKETS: Partial<Record<FactoryDeliveryLoopState, FactoryDeliveryLoopState>> = {
+  pending_ci: "in_progress",
+  applying_feedback: "in_progress",
+  external_review_required: "ready_for_owner_review",
+  approved: "ready_for_owner_review",
+  duplicate: "canceled",
+};
+
+/**
+ * Returns true when `linearState` is the coarse Linear workflow fallback bucket
+ * that `localState` maps to on teams without dedicated delivery-loop sub-states.
+ */
+export function isLinearFallbackCoarseState(
+  localState: FactoryDeliveryLoopState,
+  linearState: FactoryDeliveryLoopState,
+): boolean {
+  return LINEAR_FALLBACK_COARSE_BUCKETS[localState] === linearState;
+}
+
+/**
+ * Returns true when a Linear team defines a dedicated workflow status matching
+ * `state` directly (rather than relying on a coarse fallback like "In Progress").
+ */
+export function hasDedicatedLinearState(
+  state: FactoryDeliveryLoopState,
+  teamStatuses: readonly LinearWorkflowStatus[],
+): boolean {
+  const dedicatedToken = normalizeStateToken(mapDeliveryLoopStateToLinearName(state));
+  return teamStatuses.some((entry) => normalizeStateToken(entry.name) === dedicatedToken);
+}
 
 export function resolveLinearTargetState(
   state: FactoryDeliveryLoopState,
@@ -515,7 +551,7 @@ export function createFactoryDeliveryLoopLinearClient(
         }
         const args: Record<string, unknown> = {
           team: teamKey,
-          limit: MAX_ISSUES_PER_TEAM,
+          limit: MAX_LINEAR_ISSUES_PER_TEAM,
           includeArchived: false,
           ...(projectId ? { project: projectId } : {}),
         };
@@ -524,7 +560,17 @@ export function createFactoryDeliveryLoopLinearClient(
       });
     },
 
-    async transitionIssueState({ issueId, issueKey, teamKey, nextState, signal }): Promise<void> {
+    async fetchTeamStatuses({ teamKey, signal }): Promise<LinearWorkflowStatus[]> {
+      const cached = statusCache.get(teamKey);
+      if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
+        return cached.statuses;
+      }
+      return await withLinearSession(signal, async (session, toolNames) => (
+        await loadTeamStatuses(session, toolNames, teamKey)
+      ));
+    },
+
+    async transitionIssueState({ issueId, issueKey, teamKey, previousState, nextState, signal }): Promise<void> {
       await withLinearSession(signal, async (session, toolNames) => {
         const updateTool = findMatchingTool(toolNames, [
           "save_issue",
@@ -534,10 +580,16 @@ export function createFactoryDeliveryLoopLinearClient(
           throw new Error("Connected Linear MCP server does not expose an issue update tool.");
         }
         const teamStatuses = await loadTeamStatuses(session, toolNames, teamKey);
-        const resolved = resolveLinearTargetState(nextState, teamStatuses);
+        const resolvedNext = resolveLinearTargetState(nextState, teamStatuses);
+        if (previousState) {
+          const resolvedPrev = resolveLinearTargetState(previousState, teamStatuses);
+          if ((resolvedPrev.id ?? resolvedPrev.name) === (resolvedNext.id ?? resolvedNext.name)) {
+            return;
+          }
+        }
         const result = await session.callTool(updateTool, {
           id: issueId || issueKey,
-          state: resolved.id ?? resolved.name,
+          state: resolvedNext.id ?? resolvedNext.name,
         });
         extractMcpToolJson(result);
       });

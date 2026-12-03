@@ -1,9 +1,10 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { FactoryDeliveryLoopStore } from "@pwragent/owner-core/factory-delivery-loop";
-import type {
-  FactoryDeliveryLoopConfig,
-  FactoryDeliveryLoopIssueInput,
+import {
+  defaultFactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
 import { mergeHydratedDeliveryLoopIssues } from "../factory/factory-delivery-loop-github";
 import type { HydratedLinearIssue } from "../factory/factory-delivery-loop-linear";
@@ -69,6 +70,8 @@ describe("factory-delivery-loop scheduler MBT", () => {
       fc.constant({ kind: "sweep" as const }),
       fc.constant({ kind: "stop" as const }),
     );
+
+    const defaultIntervalMs = defaultFactoryDeliveryLoopConfig("directory:/example/mbt-aster").tickIntervalMs;
 
     await fc.assert(
       fc.asyncProperty(fc.array(opArb, { minLength: 5, maxLength: 30 }), async (ops) => {
@@ -169,7 +172,7 @@ describe("factory-delivery-loop scheduler MBT", () => {
                 expect(portCalls).toBe(beforePorts);
                 expect(commitDelta).toBe(0);
               } else if (enrolled) {
-                const due = lastRunAt === undefined || clock - lastRunAt >= 180_000;
+                const due = lastRunAt === undefined || clock - lastRunAt >= defaultIntervalMs;
                 if (!due) {
                   expect(evaluated).toBe(0);
                   expect(portCalls).toBe(beforePorts);
@@ -194,5 +197,39 @@ describe("factory-delivery-loop scheduler MBT", () => {
       }),
       { numRuns: 60 },
     );
+  });
+
+  it("enforces single-flight locking across overlapping scheduled sweeps and manual evaluate_tick calls", async () => {
+    const projectKey = "directory:/example/single-flight";
+    const { store } = createInstrumentedMemoryStore();
+    let syncCalls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      syncProjectIssues: async ({ persistedIssues }) => {
+        syncCalls += 1;
+        if (syncCalls === 1) await firstGate;
+        return { issues: [...persistedIssues], fullLinearSync: true };
+      },
+      ports: { dispatchTask: async () => undefined },
+      now: () => 1_790_000_000_000,
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+    const firstSweep = runtime.runScheduledSweep();
+
+    // Overlapping scheduled sweep skips the in-flight project; manual evaluate_tick rejects cleanly.
+    expect(await runtime.runScheduledSweep()).toBe(0);
+    await expect(runtime.command({ action: "evaluate_tick", projectKey })).rejects.toThrow("already running");
+    expect(syncCalls).toBe(1);
+
+    releaseFirst();
+    expect(await firstSweep).toBe(1);
+    runtime.stop();
   });
 });
