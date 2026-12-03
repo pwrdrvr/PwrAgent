@@ -49,15 +49,15 @@ test("starts a planning thread and an isolated PR worktree through the owner and
   try {
     await expect(app.window.getByText("The replay harness is live.").last()).toBeVisible({ timeout: 10_000 });
     await app.window.locator(".thread-row-shell").first().hover({ position: { x: 40, y: 12 }, timeout: 5_000 });
-    const assessment = app.window.getByRole("button", { name: "Request review & risk assessment" });
+    const assessment = app.window.getByRole("button", { name: "Read-only review in this thread" });
     await expect(assessment).toBeVisible();
-    await expect(app.window.getByRole("button", { name: "Inspect checks & risk" })).toBeVisible();
+    await expect(app.window.getByRole("button", { name: "Read checks & risk here" })).toBeVisible();
     if (captureDir) {
       await mkdir(captureDir, { recursive: true });
       await app.window.screenshot({ path: path.join(captureDir, "sidebar-factory-actions.png") });
     }
     await assessment.click();
-    await expect(app.window.getByRole("button", { name: /Assessment · (?:Started|Queued) in thread/ })).toBeVisible();
+    await expect(app.window.getByRole("button", { name: /Review · (?:Started|Queued) in thread/ })).toBeVisible();
     const factory = await openFactoryBoard(app, "sidebar");
     await factory.getByRole("button", { name: "Brief", exact: true }).click();
     await factory.getByLabel("What should Aster deliver?").fill("Plan cancellation of a running import.");
@@ -79,7 +79,7 @@ test("starts a planning thread and an isolated PR worktree through the owner and
     await factory.getByRole("button", { name: "Refresh pull requests" }).click();
     await factory.getByRole("button", { name: "Prepare", exact: true }).click();
     await factory.getByRole("checkbox", { name: "#42 Fix import cancellation" }).check();
-    await factory.getByRole("button", { name: "Prepare 1 for final merge" }).click();
+    await factory.getByRole("button", { name: "Make 1 merge-ready" }).click();
     await expect(factory.getByText("Started in new worktree")).toBeVisible();
     await factory.getByRole("button", { name: /^To-dos\b/ }).click();
     await expect(factory.getByRole("button", { name: "Open thread for #42 · Fix import cancellation" })).toBeVisible();

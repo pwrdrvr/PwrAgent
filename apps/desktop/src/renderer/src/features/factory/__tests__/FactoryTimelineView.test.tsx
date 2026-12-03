@@ -622,10 +622,11 @@ describe("FactoryTimelineView", () => {
 
       // Reset counter after initial mount so we measure strictly interaction fanout.
       titleReads = 0;
-      const buttons = screen.getAllByRole("button").filter((btn) => btn.classList.contains("factory-timeline__row"));
+      // The row (not its title-band button) carries the hover card.
+      const timelineRows = Array.from(document.querySelectorAll<HTMLElement>(".factory-timeline__row"));
       for (let i = 0; i < 6; i += 1) {
-        fireEvent.mouseEnter(buttons[i]!);
-        fireEvent.mouseLeave(buttons[i]!);
+        fireEvent.mouseEnter(timelineRows[i]!);
+        fireEvent.mouseLeave(timelineRows[i]!);
       }
       for (let i = 0; i < 4; i += 1) {
         rerender(

@@ -210,14 +210,44 @@ function prRow(number: number) {
   return boardCard(new RegExp(`^Improve cache ${number}\\s+#${number}\\b`));
 }
 
-/** A board card. With the drawer open, the board shows one column, so this switches it as an operator would. */
+/**
+ * A board card's select button, by its name (title and reference) or by any
+ * text on the card. With the drawer open, the board shows one column, so this
+ * switches it as an operator would.
+ */
 function boardCard(name: RegExp) {
   const switcher = screen.queryByRole("group", { name: "Board columns" });
   for (const column of switcher ? within(switcher).getAllByRole("button") : []) {
-    if (screen.queryByRole("button", { name })) break;
+    if (findCard(name)) break;
     fireEvent.click(column);
   }
-  return screen.getByRole("button", { name });
+  return findCard(name) ?? screen.getByRole("button", { name });
+}
+
+function findCard(pattern: RegExp, container: ParentNode = document): HTMLElement | undefined {
+  return within(container as HTMLElement).queryAllByRole("button", { name: pattern })
+    .find((button) => button.hasAttribute("data-row-key"))
+    ?? Array.from(container.querySelectorAll<HTMLElement>("[data-row-key]"))
+      .find((button) => pattern.test(cardOf(button).textContent ?? ""));
+}
+
+/** The board card for a PR number. */
+function cardForPr(number: number): HTMLElement {
+  const card = document.querySelector<HTMLElement>(`[data-row-key][data-pr-number="${number}"]`);
+  if (!card) throw new Error(`No board card for #${number}`);
+  return card;
+}
+
+/** The whole card or row a select button belongs to: the button covers its title only. */
+function cardOf(button: HTMLElement): HTMLElement {
+  return button.closest<HTMLElement>(".factory-card, .factory-row, .factory-timeline__row") ?? button;
+}
+
+/** A card in one board region, found by any text on it. */
+function regionCard(region: string, pattern: RegExp): HTMLElement {
+  const card = findCard(pattern, screen.getByRole("region", { name: region }));
+  if (!card) throw new Error(`No card matching ${pattern} in ${region}`);
+  return card;
 }
 
 async function confirmPublication(read: ReturnType<typeof depot>["read"]) {
@@ -293,9 +323,9 @@ it("separates a target-only publication change from head drift while retaining a
   read.mockResolvedValueOnce(selectionResponse(1, { ...branch, publication: "revision_changed" }, { headOid, baseOid: nextBase }));
   await click(screen.getByRole("button", { name: "Refresh evidence" }));
 
-  const local = screen.getByRole("button", { name: /local and published target bases differ/i });
+  const local = boardCard(/local and published target bases differ/i);
   expect(local).toHaveAttribute("data-row-key", branch.outcomeId);
-  expect(prRow(1)).toHaveTextContent("Checks failed");
+  expect(cardOf(prRow(1))).toHaveTextContent("Checks failed");
   await click(local);
   const drawer = within(screen.getByRole("complementary"));
   await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
@@ -361,14 +391,10 @@ it.each([false, true])("uses updated draft metadata for cached PR evidence with 
   read.mockResolvedValueOnce(inventory);
   await load();
 
-  expect(within(screen.getByRole("region", { name: "Draft / Building" })).getByRole("button", {
-    name: /Improve cache 1.*Draft pull request/,
-  })).toBeVisible();
+  expect(regionCard("Draft / Building", /Improve cache 1.*Draft pull request/)).toBeVisible();
   expect(prRow(1)).toHaveAttribute("data-row-key", linked ? branch.outcomeId : "github:repo-A:1");
   await click(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" }));
-  expect(within(screen.getByRole("region", { name: "Waiting" })).getByRole("button", {
-    name: /Improve cache 1.*Draft pull request/,
-  })).toBeVisible();
+  expect(regionCard("Waiting", /Improve cache 1.*Draft pull request/)).toBeVisible();
 });
 
 it("shows local head divergence even if the published head and target have not moved", async () => {
@@ -383,7 +409,7 @@ it("shows local head divergence even if the published head and target have not m
   await click(screen.getByRole("button", { name: "Refresh evidence" }));
 
   expect(boardCard(/local and published heads differ/i)).toHaveAttribute("data-row-key", branch.outcomeId);
-  expect(prRow(1)).toHaveTextContent("Checks in progress");
+  expect(cardOf(prRow(1))).toHaveTextContent("Checks in progress");
 });
 
 it("keeps a published outcome in Needs you when its linked local review covers an older base", async () => {
@@ -399,9 +425,8 @@ it("keeps a published outcome in Needs you when its linked local review covers a
   result.selected.evidence.review = "absent";
   read.mockResolvedValueOnce(result);
   await click(screen.getByRole("button", { name: "Refresh evidence" }));
-  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", {
-    name: /Improve cache 1.*Review refers to an earlier base/,
-  })).toHaveAttribute("data-row-key", branch.outcomeId);
+  expect(regionCard("Needs you", /Improve cache 1.*Review refers to an earlier base/))
+    .toHaveAttribute("data-row-key", branch.outcomeId);
 });
 
 it("keeps the GitHub comparison baseline when comparing an unrelated branch", async () => {
@@ -452,7 +477,7 @@ it.each([false, true])("reconciles linked A when reading B from a page with trun
 
   if (truncated) {
     expect(prRow(1)).toHaveAttribute("data-row-key", branch.outcomeId);
-    expect(prRow(1)).not.toHaveTextContent(/merged|closed/i);
+    expect(cardOf(prRow(1))).not.toHaveTextContent(/merged|closed/i);
   } else {
     for (const column of within(screen.getByRole("group", { name: "Board columns" })).getAllByRole("button")) {
       fireEvent.click(column);
@@ -474,7 +499,7 @@ it.each([
   if (linked) await confirmPublication(read);
   else await click(prRow(1));
   const oldStatus = linked ? "Checks failed" : "Checks in progress";
-  expect(prRow(1)).toHaveTextContent(oldStatus);
+  expect(cardOf(prRow(1))).toHaveTextContent(oldStatus);
 
   const page = list(2);
   page.pullRequests[0] = { ...page.pullRequests[0]!, revision };
@@ -483,9 +508,9 @@ it.each([
   await click(prRow(2));
   await act(async () => { late.resolve({ ...selectionResponse(2), pullRequests: page.pullRequests }); });
 
-  expect(prRow(1)).not.toHaveTextContent(oldStatus);
+  expect(cardOf(prRow(1))).not.toHaveTextContent(oldStatus);
   if (linked) {
-    expect(boardCard(/^fix\/focus/)).toHaveTextContent(notice!);
+    expect(cardOf(boardCard(/^fix\/focus/))).toHaveTextContent(notice!);
   }
   await click(prRow(1));
   expect(read.mock.lastCall?.[0].selection).toMatchObject({ number: 1, expected: { headOid, baseOid } });
@@ -749,12 +774,14 @@ it("sorts unopened rows by what GitHub reported with the list and filters the la
   // Kanban is the default view: failing PR in Needs you, running/unopened PRs in Checks & Review.
   const failing = prRow(1);
   expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toBe(failing);
-  expect(failing).toHaveTextContent("Checks failed on GitHub");
-  expect(failing).toHaveTextContent("octo");
-  expect(failing).toHaveTextContent("+12 −3");
-  expect(failing).toHaveAccessibleName(/Verify needs you/);
-  expect(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
-  expect(prRow(3)).toHaveTextContent("Open to read evidence");
+  expect(cardOf(failing)).toHaveTextContent("Checks failed on GitHub");
+  expect(cardOf(failing)).toHaveTextContent("octo");
+  expect(cardOf(failing)).toHaveTextContent("+12 −3");
+  // The button names the card; the rest of the card describes it.
+  expect(failing).toHaveAccessibleName("Improve cache 1 #1");
+  expect(failing).toHaveAccessibleDescription(/Verify needs you/);
+  expect(cardOf(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 2\b/ }))).toHaveTextContent("Checks in progress");
+  expect(cardOf(prRow(3))).toHaveTextContent("Open to read evidence");
 
   // Switch to List view to use the lane filters.
   const viewSwitch = within(screen.getByRole("group", { name: "Board view" }));
@@ -762,7 +789,7 @@ it("sorts unopened rows by what GitHub reported with the list and filters the la
   await click(viewSwitch.getByRole("button", { name: "List" }));
   expect(viewSwitch.getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
 
-  expect(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
+  expect(cardOf(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ }))).toHaveTextContent("Checks in progress");
 
   const filters = within(screen.getByRole("group", { name: "Show lanes" }));
   expect(filters.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
@@ -1228,10 +1255,10 @@ it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread
   render(<FactoryWindow />);
   await load();
 
-  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toHaveTextContent("Conflicts");
-  expect(within(screen.getByRole("region", { name: "Draft / Building" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Draft · Agent running");
-  expect(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 3\b/ })).toHaveTextContent("Checks running");
-  expect(within(screen.getByRole("region", { name: "Ready to land" })).getByRole("button", { name: /^Improve cache 4\b/ })).toHaveTextContent("Mergeable");
+  expect(cardOf(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ }))).toHaveTextContent("Conflicts");
+  expect(cardOf(within(screen.getByRole("region", { name: "Draft / Building" })).getByRole("button", { name: /^Improve cache 2\b/ }))).toHaveTextContent("Draft · Agent running");
+  expect(cardOf(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 3\b/ }))).toHaveTextContent("Checks running");
+  expect(cardOf(within(screen.getByRole("region", { name: "Ready to land" })).getByRole("button", { name: /^Improve cache 4\b/ }))).toHaveTextContent("Mergeable");
 
   // Snoozed / Intake shelf starts collapsed to stay out of the main visual path.
   const snoozedToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
@@ -1241,7 +1268,7 @@ it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread
   // Expand Snoozed / Intake shelf to reveal PR #5.
   await click(snoozedToggle);
   expect(snoozedToggle).toHaveAttribute("aria-expanded", "true");
-  expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 5\b/ })).toHaveTextContent("Snoozed");
+  expect(cardOf(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 5\b/ }))).toHaveTextContent("Snoozed");
 
   // 2D keyboard navigation across columns with ArrowRight / ArrowLeft.
   const card1 = prRow(1);
@@ -1476,7 +1503,7 @@ it("resets the Snoozed/Intake shelf on project switch and keeps a conflicting PR
   // Clicking the conflicting PR loads evidence and MUST keep it in Needs you.
   await click(prRow(1));
   expect(screen.getByRole("complementary")).toBeVisible();
-  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toHaveTextContent("Conflicts");
+  expect(cardOf(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ }))).toHaveTextContent("Conflicts");
 
   // Explicitly expand and then collapse Snoozed / Intake on Aster (sets user override = false).
   const asterToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
@@ -1486,7 +1513,7 @@ it("resets the Snoozed/Intake shelf on project switch and keeps a conflicting PR
   expect(asterToggle).toHaveAttribute("aria-expanded", "false");
 
   // Switching to Birch (whose ONLY PR is snoozed) must reset the shelf override so Birch auto-expands.
-  await click(screen.getByRole("button", { name: /Aster/ }));
+  await click(screen.getByRole("button", { name: /^Project: Aster/ }));
   await click(await screen.findByRole("option", { name: /^Birch\b/ }));
   const birchCard = await screen.findByRole("button", { name: /^Birch snoozed PR\b/ });
   expect(birchCard).toBeVisible();
@@ -1567,8 +1594,8 @@ it("omits snoozed indicator on active Autopilot runs and does not mislabel exter
 
   const card1 = await within(screen.getByRole("region", { name: "Draft / Building" }))
     .findByRole("button", { name: /^Improve cache 1\b/ });
-  expect(card1).toHaveTextContent("Builder running");
-  expect(card1).not.toHaveTextContent("Snoozed");
+  expect(cardOf(card1)).toHaveTextContent("Builder running");
+  expect(cardOf(card1)).not.toHaveTextContent("Snoozed");
 
   const snoozedToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
   expect(snoozedToggle).not.toHaveTextContent(/intake$/i);
@@ -1606,13 +1633,13 @@ it("hands off ten selected PRs once each and retries only the failed delivery", 
   await click(screen.getByRole("button", { name: "Select eligible" }));
   fireEvent.change(screen.getByLabelText("Feedback for #2"), { target: { value: "Cover cancellation" } });
   fireEvent.change(screen.getByLabelText("Feedback for #8"), { target: { value: "Verify migration rollback" } });
-  await click(screen.getByRole("button", { name: "Prepare 10 for final merge" }));
+  await click(screen.getByRole("button", { name: "Make 10 merge-ready" }));
   await screen.findByText("Owner offline");
   expect(submit).toHaveBeenCalledTimes(10);
   expect(submit.mock.calls[1]?.[0]).toMatchObject({ threadId: "t2", input: [{ text: expect.stringContaining("Cover cancellation") }] });
   expect(submit.mock.calls[7]?.[0]).toMatchObject({ threadId: "t8", input: [{ text: expect.stringContaining("Verify migration rollback") }] });
   fail = false;
-  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(11));
   expect(submit.mock.calls[10]?.[0].threadId).toBe("t2");
   expect(read).toHaveBeenCalledTimes(1);
@@ -1620,7 +1647,8 @@ it("hands off ten selected PRs once each and retries only the failed delivery", 
   render(<FactoryWindow />);
   await click(await screen.findByRole("button", { name: /^To-dos\b/ }));
   const history = within(screen.getByRole("region", { name: "Recent handoffs" }));
-  expect(history.getAllByRole("button")).toHaveLength(10);
+  // Each handoff row: its PR chip and one Open thread button.
+  expect(history.getAllByRole("button", { name: /^Open thread/ })).toHaveLength(10);
   expect(await screen.findByText("Decide on cancellation")).toBeVisible();
   expect(screen.queryByText("Approval for another project")).toBeNull();
   await click(history.getByRole("button", { name: "Open thread for #2 · Improve cache 2" }));
@@ -1717,8 +1745,8 @@ it("skips drafts, merge-queued, snoozed, and active-agent PRs on Select eligible
   expect(screen.getByRole("combobox", { name: "Thread for #6" })).toBeVisible();
   await click(screen.getByRole("button", { name: "Select eligible" }));
   // Only #1 and #6 should be selected by default (draft #2, running #3, merge-queued #4, snoozed #5 skipped).
-  expect(screen.getByRole("button", { name: "Prepare 2 for final merge" })).toBeEnabled();
-  await click(screen.getByRole("button", { name: "Prepare 2 for final merge" }));
+  expect(screen.getByRole("button", { name: "Make 2 merge-ready" })).toBeEnabled();
+  await click(screen.getByRole("button", { name: "Make 2 merge-ready" }));
   expect(await screen.findByText("Owner timed out")).toBeVisible();
   expect(screen.queryByText(/Error invoking remote method/)).toBeNull();
   expect(screen.getByRole("button", { name: "Retry 1 failed" })).toBeVisible();
@@ -1804,7 +1832,7 @@ it("starts unlinked PRs in separate worktrees without replacing the project comp
   await load();
   await click(screen.getByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
-  await click(screen.getByRole("button", { name: "Prepare 3 for final merge" }));
+  await click(screen.getByRole("button", { name: "Make 3 merge-ready" }));
   expect(config).toHaveBeenCalledOnce();
   expect(start).toHaveBeenCalledTimes(3);
   for (const pr of inventory.pullRequests.slice(0, 3)) {
@@ -1898,11 +1926,11 @@ it("demotes Squash merge PR on failed checks in Walkthrough and omits contradict
   await load();
 
   // Open Ready to land PR #2 in Decision Drawer: should NOT say "Landing unavailable".
-  await click(screen.getByRole("button", { name: /#2/ }));
+  await click(cardForPr(2));
   const drawer = within(screen.getByRole("complementary"));
   expect(await drawer.findByText(/Ready for your final merge decision/)).toBeVisible();
   expect(drawer.queryByText(/Landing unavailable/)).toBeNull();
-  expect(drawer.getByRole("button", { name: "Prepare #2 for final merge" })).toBeVisible();
+  expect(drawer.getByRole("button", { name: /^Make merge-ready (in thread|in new thread)$/ })).toBeVisible();
   await click(drawer.getByRole("button", { name: "Close and return to the board" }));
 
   // Open Walkthrough on Needs you (PR #1 with failed checks): Squash merge PR must NOT be primary.
@@ -1990,7 +2018,7 @@ it("strips unsent composer draft fields when factoryTaskStarter creates a worktr
   await load();
   await click(screen.getByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
-  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
   expect(start).toHaveBeenCalledOnce();
   const materialized = (start.mock.calls[0] as unknown as [{ launchpad: Record<string, unknown> }])[0]!.launchpad;
   expect(materialized.backend).toBe("codex");
@@ -2174,20 +2202,21 @@ it("prevents duplicate worktree creation when retrying or re-clicking Prepare in
   render(<FactoryWindow />);
   await load();
 
-  await click(screen.getByRole("button", { name: /#1/ }));
+  await click(cardForPr(1));
   const drawer = within(screen.getByRole("complementary"));
-  await click(await drawer.findByRole("button", { name: "Prepare #1 for final merge" }));
+  // No thread owns the PR yet, so the action says it starts one.
+  await click(await drawer.findByRole("button", { name: "Make merge-ready in new thread" }));
   expect(start).toHaveBeenCalledOnce();
   expect(await drawer.findByText(/Initial turn timed out/)).toBeVisible();
 
   // Retry uses the already-created thread instead of spawning a second worktree.
-  await click(drawer.getByRole("button", { name: "Retry prepare #1" }));
+  await click(drawer.getByRole("button", { name: "Retry · Make merge-ready in thread" }));
   expect(start).toHaveBeenCalledOnce();
   expect(submit).toHaveBeenCalledOnce();
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId: "wt-drawer-1" }));
 
   // Once prepared without error for this head, the button disables so re-clicks cannot spawn duplicates.
-  expect(await drawer.findByRole("button", { name: "Prepared #1" })).toBeDisabled();
+  expect(await drawer.findByRole("button", { name: /^Sent (for head [0-9a-f]{7}|to thread)$/ })).toBeDisabled();
 });
 
 it("encodes slash default branches per segment and hides semi-auto setup in enforce mode in FactoryPolicyPanel", async () => {
@@ -2311,7 +2340,7 @@ it("preserves typed feedback across board refreshes and retries worktree turnSta
       starter={async () => startFn}
     />,
   );
-  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
   const retryBtn = await screen.findByRole("button", { name: "Retry 1 failed" });
   await click(retryBtn);
   expect(startFn).toHaveBeenCalledOnce();
@@ -2365,7 +2394,7 @@ it("batches handoff storage writes for multi-PR preparation and deduplicates tra
     render(<FactoryPreparation items={boardPreparationItems(rows, true, projectKey)} submit={submit} />);
     await click(screen.getByRole("button", { name: "Select eligible" }));
     setItemSpy.mockClear();
-    await click(screen.getByRole("button", { name: "Prepare 10 for final merge" }));
+    await click(screen.getByRole("button", { name: "Make 10 merge-ready" }));
     const handoffWrites = setItemSpy.mock.calls.filter(([k]) => k === "pwragent.factory.recentHandoffs.v1").length;
     expect(handoffWrites).toBe(1);
     expect(readFactoryHandoffs()).toHaveLength(10);
@@ -2456,12 +2485,12 @@ it("resets ThreadFactoryActions state when PR changes and ignores stale inspect 
   } as never;
 
   const { rerender } = render(<ThreadFactoryActions thread={thread} pr={pr1} api={api} />);
-  await click(screen.getByRole("button", { name: "Prepare #401 for final merge" }));
+  await click(screen.getByRole("button", { name: "Make merge-ready in this thread" }));
   expect(screen.getByRole("button", { name: "Started in thread" })).toBeDisabled();
 
-  fireEvent.click(screen.getByRole("button", { name: "Inspect checks & risk" }));
+  fireEvent.click(screen.getByRole("button", { name: "Read checks & risk here" }));
   rerender(<ThreadFactoryActions thread={thread} pr={pr2} api={api} />);
-  expect(screen.getByRole("button", { name: "Prepare #402 for final merge" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Make merge-ready in this thread" })).toBeEnabled();
 
   await act(async () => {
     resolveInspect1({ repository: { owner: "other", name: "other", id: "x" }, pullRequests: [] });
@@ -2884,13 +2913,13 @@ it("folds federated PR ownership into Kanban and Prepare, prevents duplicate loc
 
   await click(screen.getByRole("button", { name: "Prepare" }));
   // None of the 3 remotely-owned PRs should offer a duplicate local New worktree.
-  expect(screen.queryByText("New worktree")).toBeNull();
-  expect(screen.getByText("Existing thread · Mac Studio")).toBeVisible();
+  expect(screen.queryByText("New thread · new worktree")).toBeNull();
+  expect(screen.getByText("Messages its thread · Mac Studio")).toBeVisible();
   expect(screen.getByText("Linux Outpost is offline")).toBeVisible();
 
   await click(screen.getByRole("button", { name: "Select eligible" }));
-  expect(screen.getByRole("button", { name: "Prepare 1 for final merge" })).toBeEnabled();
-  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  expect(screen.getByRole("button", { name: "Make 1 merge-ready" })).toBeEnabled();
+  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
     backend: "codex",
@@ -3211,9 +3240,9 @@ it("dispatches federated sidebar ThreadFactoryActions with federationTarget and 
     />,
   );
   // Local-only Inspect button is hidden for remote federated threads.
-  expect(screen.queryByRole("button", { name: /Inspect/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Read checks/ })).toBeNull();
   expect(screen.getByText(/Factory · #77 · Mac Studio/)).toBeVisible();
-  await click(screen.getByRole("button", { name: "Request review & risk assessment" }));
+  await click(screen.getByRole("button", { name: "Read-only review in this thread" }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
     backend: "codex",
     threadId: "t-fed-77",
@@ -3229,7 +3258,7 @@ it("dispatches federated sidebar ThreadFactoryActions with federationTarget and 
     />,
   );
   expect(screen.getByText(/Factory · #77 · Mac Studio \(offline\)/)).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Request review & risk assessment" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Read-only review in this thread" })).toBeNull();
 });
 
 it("updates stale cards and Start-on peer options live when peer connectivity changes while Factory stays focused", async () => {

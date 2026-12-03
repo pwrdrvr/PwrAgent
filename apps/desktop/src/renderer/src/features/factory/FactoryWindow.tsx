@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { FactoryAutopilotCommand, FactoryAutopilotMode, FactoryAutopilotProjectSnapshot, FactoryAutopilotSyncPrInput, FactoryWalkthroughQueueId, FactoryWalkthroughReviewTiming } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
@@ -67,6 +67,8 @@ import {
   writeFactoryViewPreferences,
   type FactoryViewMode,
 } from "./factory-view-preferences";
+import { factoryPrSummaries, factoryPrSummary } from "./factory-pr-summary";
+import { FactoryPrChip, FactoryPrSummariesContext, isFactoryCardControlClick } from "./FactoryPrChip";
 import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryReads } from "./useFactoryReads";
 import "./factory.css";
@@ -693,6 +695,8 @@ function FactoryBoard(props: {
     return factoryRows(board?.inventory, board?.branch, evidence, runsForProject, linkedThreadsByPrUrl);
   }, [board?.branch, board?.details, board?.inventory, linkedThreadsByPrUrl, runsForProject]);
   const activeProjectRows = board?.scope.projectKey === projectKey ? rows : EMPTY_PROJECT_ROWS;
+  // One chip summary per board PR, so every Factory surface shows the same status.
+  const prSummaries = useMemo(() => factoryPrSummaries(activeProjectRows), [activeProjectRows]);
   const federationTodos = useFactoryFederationTodos({
     api: api ?? undefined,
     project,
@@ -822,7 +826,7 @@ function FactoryBoard(props: {
   const setupSemiAuto = policyMode === "off" || policyMode === "observe" ? () => props.onTogglePolicy(true) : undefined;
   const taskTabs: { id: NonNullable<typeof task>; label: string; tooltip: string }[] = [];
   if (props.submit && board?.scope.projectKey === projectKey && board?.inventory?.pullRequests.length) {
-    taskTabs.push({ id: "prepare", label: "Prepare", tooltip: "Prepare pull requests for final merge" });
+    taskTabs.push({ id: "prepare", label: "Prepare", tooltip: "Send pull requests to agents to make them merge-ready. You merge." });
   }
   if (api?.listThreadTodos) taskTabs.push({ id: "decisions", label: "To-dos", tooltip: "Project to-dos" });
   if (canStart && props.submit) taskTabs.push({ id: "brief", label: "Brief", tooltip: "Start a project brief" });
@@ -890,7 +894,7 @@ function FactoryBoard(props: {
     }
   }, [autopilot, projectKey, projectOriginRepo]);
 
-  return (
+  const screen = (
     <div
       className="factory-screen"
       data-drawer={open}
@@ -903,7 +907,7 @@ function FactoryBoard(props: {
           {props.showDeliveryLoop
             ? "Delivery loop"
             : !props.showPolicy && task
-              ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task]
+              ? { prepare: "Make pull requests merge-ready", brief: "New project brief", decisions: "Project to-dos" }[task]
               : "Factory board"}
         </h1>
         <FactoryProjectBar projects={props.pickerProjects} selected={project} recents={recents} busy={pending}
@@ -1416,6 +1420,7 @@ function FactoryBoard(props: {
       )}
     </div>
   );
+  return <FactoryPrSummariesContext.Provider value={prSummaries}>{screen}</FactoryPrSummariesContext.Provider>;
 
   function showTask(next: typeof task) {
     setSelection(undefined);
@@ -1475,31 +1480,63 @@ function FactoryLaneView(props: { lane: FactoryLane; rows: FactoryRow[]; selecte
       </h2>
       {rows.length ? (
         <ul>{rows.map((row) => (
-          <li key={row.key}>
-            <button className="factory-row" type="button" aria-expanded={props.selectedKey === row.key}
-              aria-controls={props.selectedKey === row.key ? "factory-drawer" : undefined}
-              data-row-key={row.key} data-pr-number={row.pr?.number}
-              onClick={() => props.onSelect(row)}>
-              <span className="factory-row-text">
-                <strong>{row.title}</strong>{" "}
-                <span className="factory-context">{row.context}</span>
-              </span>{" "}
-              <RowActivity row={row} />
-              <span className="factory-row-status">
-                <FactoryTrackView track={factoryTrack(row)} />{" "}
-                {row.role ? (
-                  <span className="factory-role-chip">
-                    <span className="factory-role-dot" aria-hidden="true" />
-                    {row.role}
-                  </span>
-                ) : null}
-                <span className="factory-row-reason">{row.reason}</span>
-              </span>
-            </button>
-          </li>
+          <FactoryLaneRow key={row.key} row={row} selected={props.selectedKey === row.key} onSelect={props.onSelect} />
         ))}</ul>
       ) : <p className="factory-lane-empty">No outcomes</p>}
     </section>
+  );
+}
+
+/**
+ * A list row. Like a Kanban card, its select button covers the title only:
+ * the PR chip in the context line is its own control, and other clicks on the
+ * row select it.
+ */
+function FactoryLaneRow(props: { row: FactoryRow; selected: boolean; onSelect: (row: FactoryRow) => void }) {
+  const { row, selected } = props;
+  const statusId = useId();
+  // Stable per PR revision, so the chip's memo holds across selections.
+  const prSummary = useMemo(() => (row.pr ? factoryPrSummary(row.pr, row.evidence) : undefined), [row.pr, row.evidence]);
+  const [, contextKind] = row.pr ? row.context.split(" · ", 2) : [];
+  return (
+    <li
+      className="factory-row"
+      data-selected={selected || undefined}
+      onClick={(event) => {
+        if (!isFactoryCardControlClick(event)) props.onSelect(row);
+      }}
+    >
+      <span className="factory-row-text">
+        <button className="factory-row__open" type="button" aria-expanded={selected}
+          aria-controls={selected ? "factory-drawer" : undefined}
+          // Described by the row's status, not the PR chip ("Open … in browser").
+          aria-describedby={statusId}
+          data-row-key={row.key} data-pr-number={row.pr?.number}
+          onClick={() => props.onSelect(row)}>
+          <strong>{row.title}</strong>{" "}
+          {row.pr ? <span className="factory-sr">#{row.pr.number}</span> : null}
+        </button>{" "}
+        <span className="factory-context">
+          {row.pr ? (
+            <>
+              <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
+              {contextKind ? ` · ${contextKind}` : null}
+            </>
+          ) : row.context}
+        </span>
+      </span>{" "}
+      <RowActivity row={row} />
+      <span className="factory-row-status" id={statusId}>
+        <FactoryTrackView track={factoryTrack(row)} />{" "}
+        {row.role ? (
+          <span className="factory-role-chip">
+            <span className="factory-role-dot" aria-hidden="true" />
+            {row.role}
+          </span>
+        ) : null}
+        <span className="factory-row-reason">{row.reason}</span>
+      </span>
+    </li>
   );
 }
 

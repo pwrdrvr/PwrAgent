@@ -66,6 +66,11 @@ for (const theme of themes) {
       await factory.getByRole("button", { name: "Refresh pull requests", exact: true }).click();
       const queue = factory.getByRole("region", { name: "Outcomes", exact: true });
       const row = (number: number) => queue.locator(`[data-pr-number="${number}"]`);
+      // The select button covers a card's title only; its status is elsewhere on the card.
+      const card = (number: number) => row(number).locator(
+        "xpath=ancestor-or-self::*[contains(concat(' ', normalize-space(@class), ' '), ' factory-card ')"
+          + " or contains(concat(' ', normalize-space(@class), ' '), ' factory-row ')][1]",
+      );
       await expect(queue.locator("[data-pr-number]")).toHaveCount(25);
       expect(await calls()).toEqual([null]);
       await row(1).click();
@@ -113,13 +118,13 @@ for (const theme of themes) {
       });
       await row(2).click();
       await expect(drawer.getByRole("heading", { name: "Update documentation 2", exact: true })).toBeFocused();
-      await expect(row(2)).toContainText("Checks failed");
+      await expect(card(2)).toContainText("Checks failed");
       if (!baseline) {
         // Beside the drawer the board shows the selected card's column; row 1 stays in Checks & Review.
         await queue.getByRole("group", { name: "Board columns", exact: true })
           .getByRole("button", { name: /^Checks & Review\b/ }).click();
       }
-      await expect(row(1)).toContainText(baseline ? "Checks failed" : "Open to read evidence");
+      await expect(card(1)).toContainText(baseline ? "Checks failed" : "Open to read evidence");
       expect(await calls()).toEqual([null, 1, 2]);
       if (captureDir) {
         const version = baseline ? "before" : "after";
@@ -336,7 +341,7 @@ for (const theme of themes) {
           threadId: request.threadId, backend: "codex", queueStatus: "queued", queueEntryId: `fixture-${request.threadId}`,
         }));
       }, AGENT_SUBMIT_THREAD_REPLY_CHANNEL));
-      await queue.getByRole("button", { name: "Prepare 2 for final merge", exact: true }).click();
+      await queue.getByRole("button", { name: "Make 2 merge-ready", exact: true }).click();
       await expect(queue.getByText("Queued in thread", { exact: true })).toHaveCount(2);
       // Board, not a second Prepare click, returns from a task view.
       await queue.getByRole("group", { name: "Project view" }).getByRole("button", { name: "Board", exact: true }).click();

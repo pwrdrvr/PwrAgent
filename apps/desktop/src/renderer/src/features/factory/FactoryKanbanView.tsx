@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { SignalCount } from "../../components/SignalCount";
 import { ChevronDownIcon } from "../../icons/ChevronDownIcon";
@@ -6,6 +6,8 @@ import { ChevronRightIcon } from "../../icons/ChevronRightIcon";
 import { ClockIcon } from "../../icons/ClockIcon";
 import { ThreadIcon } from "../../icons/ThreadIcon";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
+import { factoryPrSummary } from "./factory-pr-summary";
+import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
 import { FactoryTrackView } from "./FactoryTrackView";
 import {
   FACTORY_PRIMARY_KANBAN_COLUMNS,
@@ -294,98 +296,133 @@ function FactoryKanbanCard(props: {
   const isSnoozed = Boolean(localState?.snoozed && !localState.agentRunning && row.run?.status !== "active");
   const size = activity?.size;
   const hasFooterMeta = Boolean(activity?.author || activity?.updatedAt !== undefined || size || threads > 0 || isSnoozed);
+  // The select button is described by the card's facts, not by the PR chip
+  // (its name is "Open … in browser", which would misdescribe the button).
+  const factsId = useId();
+  // One summary per PR revision: a fresh object each render would defeat the
+  // chip's memo and re-render every chip on the board per selection.
+  const prSummary = useMemo(() => (row.pr ? factoryPrSummary(row.pr, row.evidence) : undefined), [row.pr, row.evidence]);
+  const showRole = Boolean(row.role && !status.label.startsWith(row.role));
+  const showPrepared = Boolean(prepared && !agentActive && row.pr?.lifecycle === "open");
+  const describedBy = [
+    `${factsId}-status`,
+    remoteHostLabel ? `${factsId}-host` : "",
+    showRole ? `${factsId}-role` : "",
+    showPrepared ? `${factsId}-prepared` : "",
+    `${factsId}-pipeline`,
+    hasFooterMeta ? `${factsId}-footer` : "",
+  ].filter(Boolean).join(" ");
 
+  // The card's select control covers its title band only. The PR chip below
+  // it is its own control, and a button inside a button is neither valid nor
+  // operable (axe `nested-interactive`); other clicks on the card select it.
   return (
-    <button
-      type="button"
+    <div
       className="factory-card"
-      data-row-key={row.key}
-      data-pr-number={row.pr?.number}
       data-column={column}
-      aria-expanded={selected}
-      aria-controls={selected ? "factory-drawer" : undefined}
-      onClick={() => props.onSelect(row)}
+      data-selected={selected || undefined}
+      onClick={(event) => {
+        if (!isFactoryCardControlClick(event)) props.onSelect(row);
+      }}
     >
-      <strong className="factory-card-title">{row.title}</strong>{" "}
+      <button
+        type="button"
+        className="factory-card__open"
+        data-row-key={row.key}
+        data-pr-number={row.pr?.number}
+        aria-expanded={selected}
+        aria-controls={selected ? "factory-drawer" : undefined}
+        aria-describedby={describedBy}
+        onClick={() => props.onSelect(row)}
+      >
+        <strong className="factory-card-title">{row.title}</strong>{" "}
+        <span className="factory-sr">{cardReferenceBadge(row)}</span>
+      </button>
 
-      <span className="factory-card-badges">
-        <span className="factory-card-ref">{cardReferenceBadge(row)}</span>{" "}
-        <span className="factory-card-pill" data-tone={status.tone}>
-          {agentActive ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}
-          {status.label}
+      <span className="factory-card-details">
+        <span className="factory-card-badges">
+          {row.pr ? (
+            <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
+          ) : (
+            <span className="factory-card-ref">{cardReferenceBadge(row)}</span>
+          )}{" "}
+          <span className="factory-card-pill" data-tone={status.tone} id={`${factsId}-status`}>
+            {agentActive ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}
+            {status.label}
+          </span>{" "}
+          {remoteHostLabel ? (
+            <span className="factory-card-pill" data-tone={remoteOffline ? "warning" : "neutral"} id={`${factsId}-host`}>
+              {remoteOffline ? `${remoteHostLabel} · offline` : remoteHostLabel}
+            </span>
+          ) : null}
+          {showRole ? (
+            <span className="factory-role-chip" id={`${factsId}-role`}>
+              <span className="factory-role-dot" aria-hidden="true" />
+              {row.role}
+            </span>
+          ) : null}
+          {showPrepared ? (
+            <span className="factory-card-pill" data-tone="info" id={`${factsId}-prepared`}>Prepared</span>
+          ) : null}
         </span>{" "}
-        {remoteHostLabel ? (
-          <span className="factory-card-pill" data-tone={remoteOffline ? "warning" : "neutral"}>
-            {remoteOffline ? `${remoteHostLabel} · offline` : remoteHostLabel}
-          </span>
-        ) : null}
-        {row.role && !status.label.startsWith(row.role) ? (
-          <span className="factory-role-chip">
-            <span className="factory-role-dot" aria-hidden="true" />
-            {row.role}
-          </span>
-        ) : null}
-        {prepared && !agentActive && row.pr?.lifecycle === "open" ? (
-          <span className="factory-card-pill" data-tone="info">Prepared</span>
-        ) : null}
-      </span>{" "}
 
-      <span className="factory-card-pipeline">
-        <FactoryTrackView track={factoryTrack(row)} compact />{" "}
-        <span className="factory-row-reason factory-card-reason">{row.reason}</span>
-      </span>{" "}
+        <span className="factory-card-pipeline" id={`${factsId}-pipeline`}>
+          <FactoryTrackView track={factoryTrack(row)} compact />{" "}
+          <span className="factory-row-reason factory-card-reason">{row.reason}</span>
+        </span>{" "}
 
-      {hasFooterMeta ? (
-        <span className="factory-card-footer">
-          <span className="factory-card-meta">
-            {activity?.author ? <span className="factory-card-author">{activity.author} </span> : null}
-            {activity?.updatedAt !== undefined ? (
-              <time
-                dateTime={new Date(activity.updatedAt).toISOString()}
-                title={`Updated ${formatFullTimestamp(activity.updatedAt)}`}
-              >
-                {formatRelativeTime(activity.updatedAt)}{" "}
-              </time>
-            ) : null}
-            {size ? (
-              <span className="factory-card-diff">
-                <span aria-hidden="true">+{size.additions} −{size.deletions}</span>
-                <span className="factory-sr">{size.additions} lines added, {size.deletions} removed</span>{" "}
-              </span>
-            ) : null}
-          </span>
-
-          {threads > 0 || isSnoozed ? (
-            <span className="factory-card-cues">
-              {isSnoozed ? (
-                <span className="factory-card-cue" title="Snoozed thread">
-                  <ClockIcon size={12} />
-                  <span className="factory-sr">Snoozed </span>
-                </span>
-              ) : null}
-              {threads > 0 ? (
-                <span
-                  className="factory-card-cue"
-                  data-running={agentActive || undefined}
-                  title={
-                    agentActive
-                      ? `${threads} linked ${threads === 1 ? "thread" : "threads"} · agent running`
-                      : localState?.settled
-                        ? `${threads} linked ${threads === 1 ? "thread" : "threads"} · settled`
-                        : `${threads} linked ${threads === 1 ? "thread" : "threads"}`
-                  }
+        {hasFooterMeta ? (
+          <span className="factory-card-footer" id={`${factsId}-footer`}>
+            <span className="factory-card-meta">
+              {activity?.author ? <span className="factory-card-author">{activity.author} </span> : null}
+              {activity?.updatedAt !== undefined ? (
+                <time
+                  dateTime={new Date(activity.updatedAt).toISOString()}
+                  title={`Updated ${formatFullTimestamp(activity.updatedAt)}`}
                 >
-                  <ThreadIcon size={12} />
-                  <span>{threads}</span>
-                  <span className="factory-sr">
-                    {" "}linked {threads === 1 ? "thread" : "threads"}{agentActive ? ", running" : localState?.settled ? ", settled" : ""}
-                  </span>
+                  {formatRelativeTime(activity.updatedAt)}{" "}
+                </time>
+              ) : null}
+              {size ? (
+                <span className="factory-card-diff">
+                  <span aria-hidden="true">+{size.additions} −{size.deletions}</span>
+                  <span className="factory-sr">{size.additions} lines added, {size.deletions} removed</span>{" "}
                 </span>
               ) : null}
             </span>
-          ) : null}
-        </span>
-      ) : null}
-    </button>
+
+            {threads > 0 || isSnoozed ? (
+              <span className="factory-card-cues">
+                {isSnoozed ? (
+                  <span className="factory-card-cue" title="Snoozed thread">
+                    <ClockIcon size={12} />
+                    <span className="factory-sr">Snoozed </span>
+                  </span>
+                ) : null}
+                {threads > 0 ? (
+                  <span
+                    className="factory-card-cue"
+                    data-running={agentActive || undefined}
+                    title={
+                      agentActive
+                        ? `${threads} linked ${threads === 1 ? "thread" : "threads"} · agent running`
+                        : localState?.settled
+                          ? `${threads} linked ${threads === 1 ? "thread" : "threads"} · settled`
+                          : `${threads} linked ${threads === 1 ? "thread" : "threads"}`
+                    }
+                  >
+                    <ThreadIcon size={12} />
+                    <span>{threads}</span>
+                    <span className="factory-sr">
+                      {" "}linked {threads === 1 ? "thread" : "threads"}{agentActive ? ", running" : localState?.settled ? ", settled" : ""}
+                    </span>
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
+          </span>
+        ) : null}
+      </span>
+    </div>
   );
 }

@@ -8,11 +8,11 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import { EXPLICIT_REVIEW_PULL_REQUEST_URL } from "@pwragent/shared/pull-request-review";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { openExternalUrl } from "../../lib/open-external-url";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { useThreadTodoFullAccessGate } from "../thread-todos/useThreadTodoFullAccessGate";
 import type { FactoryRow } from "./factory-board";
 import { FactoryBacklogLane } from "./FactoryBacklogLane";
+import { FactoryPrChip } from "./FactoryPrChip";
 import {
   buildBacklogStartRequest,
   buildHandoffStatusIndex,
@@ -130,7 +130,7 @@ function FactoryMergeLane(props: {
                     {stale ? `Stale · ${hostLabel} offline` : hostLabel}
                   </span>
                 ) : null}
-                {pr ? <span className="factory-preparation-num">#{pr[4]}</span> : null}
+                {pr ? <FactoryPrChip url={pr[0]} number={Number(pr[4])} /> : null}
                 <strong className="factory-decision-card__title">{card.title}</strong>
                 {card.updatedAt ? (
                   <time className="factory-context" dateTime={new Date(card.updatedAt).toISOString()}>
@@ -181,11 +181,6 @@ function FactoryMergeLane(props: {
                       {methodLabel.button}{pr ? ` #${pr[4]}` : ""}
                     </button>
                   )
-                ) : null}
-                {pr ? (
-                  <button type="button" className="button button--secondary" onClick={() => openExternalUrl(pr[0])}>
-                    View PR #{pr[4]} on GitHub
-                  </button>
                 ) : null}
                 <button type="button" className="button button--secondary" onClick={() => onOpenThread(threadTodoUrl(card))}>
                   Open thread
@@ -350,6 +345,8 @@ function FactoryHandoffsSection(props: {
                   <span className="factory-preparation-num">Brief</span>
                 ) : isPolicy ? (
                   <span className="factory-preparation-num">Policy</span>
+                ) : item.prUrl ? (
+                  <FactoryPrChip url={item.prUrl} number={item.number} title={item.title} />
                 ) : (
                   <span className="factory-preparation-num">#{item.number}</span>
                 )}

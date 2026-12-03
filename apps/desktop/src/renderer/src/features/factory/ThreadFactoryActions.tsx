@@ -6,13 +6,18 @@ import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { rollupPassedAtHead } from "./factory-board";
 import { rememberFactoryHandoffs } from "./factory-handoffs";
+import { FactoryDispatchAction } from "./FactoryDispatchAction";
+import { formatFactoryHostLabel } from "./FactoryPrimitives";
 import {
+  FACTORY_INSPECT_COPY,
   assessmentMessage,
   attachedPrProjectKey,
   canPrepareAttachedPr,
+  factoryDispatchCopy,
   factoryThreadTargetUrl,
   formatFactoryError,
   preparationMessage,
+  type FactoryDispatchTarget,
   type FactoryThreadTarget,
 } from "./prepare-for-merge";
 
@@ -144,6 +149,15 @@ export function ThreadFactoryActions({
     backend,
     threadId: thread.id,
     ...(remoteInstanceId ? { federationTarget: { scope: "remote" as const, instanceId: remoteInstanceId } } : {}),
+  };
+  // This card belongs to the thread the actions message.
+  const dispatchTarget: FactoryDispatchTarget = {
+    kind: "thread",
+    self: true,
+    // A raw instance id reads as "Peer" in the effect line.
+    ...(remoteInstanceId
+      ? { hostLabel: formatFactoryHostLabel({ instanceId: remoteInstanceId, instanceLabel: thread.federation?.instanceLabel }) }
+      : {}),
   };
   const delivery = deliveryByKey[identityKey] ?? {};
   const inspection = inspectionByKey[identityKey];
@@ -359,40 +373,35 @@ export function ThreadFactoryActions({
         />
       ) : null}
       {api.submitThreadReply && !thread.lock ? (
-        <div className="thread-factory-actions__primary">
-          <button
-            type="button"
-            className={delivery.prepare ? "button button--secondary thread-factory-actions__btn" : "button button--primary thread-factory-actions__btn"}
-            disabled={Boolean(delivery.prepare) || peerOffline}
-            onClick={() => void dispatch("prepare")}
-          >
-            {delivery.prepare?.label
-              || (peerOffline ? `${hostLabel ?? "Host"} is offline` : `Prepare #${currentPr.number} for final merge`)}
-          </button>
-        </div>
+        <FactoryDispatchAction
+          copy={factoryDispatchCopy("prepare", dispatchTarget)}
+          tone={delivery.prepare ? "secondary" : "primary"}
+          buttonClassName="thread-factory-actions__btn"
+          disabled={Boolean(delivery.prepare) || peerOffline}
+          label={delivery.prepare?.label || (peerOffline ? `${hostLabel ?? "Host"} is offline` : undefined)}
+          onClick={() => void dispatch("prepare")}
+        />
       ) : null}
-      <div className="thread-factory-actions__secondary">
-        {api.submitThreadReply && !thread.lock ? (
-          <button
-            type="button"
-            className="button button--secondary thread-factory-actions__btn"
-            disabled={Boolean(delivery.assess) || peerOffline}
-            onClick={() => void dispatch("assess")}
-          >
-            {delivery.assess ? `Assessment · ${delivery.assess.label}` : "Request review & risk assessment"}
-          </button>
-        ) : null}
-        {!remoteInstanceId && api.readFactoryProject && projectKey ? (
-          <button
-            type="button"
-            className="button button--secondary thread-factory-actions__btn"
-            disabled={reading}
-            onClick={() => void inspect()}
-          >
-            {reading ? "Reading…" : "Inspect checks & risk"}
-          </button>
-        ) : null}
-      </div>
+      {api.submitThreadReply && !thread.lock ? (
+        <FactoryDispatchAction
+          copy={factoryDispatchCopy("assess", dispatchTarget)}
+          tone="secondary"
+          buttonClassName="thread-factory-actions__btn"
+          disabled={Boolean(delivery.assess) || peerOffline}
+          label={delivery.assess ? `Review · ${delivery.assess.label}` : undefined}
+          onClick={() => void dispatch("assess")}
+        />
+      ) : null}
+      {!remoteInstanceId && api.readFactoryProject && projectKey ? (
+        <FactoryDispatchAction
+          copy={FACTORY_INSPECT_COPY}
+          tone="secondary"
+          buttonClassName="thread-factory-actions__btn"
+          disabled={reading}
+          label={reading ? "Reading…" : undefined}
+          onClick={() => void inspect()}
+        />
+      ) : null}
       {inspection ? (
         <div className="thread-factory-actions__status" role="status">
           <div>{inspection.summary}</div>

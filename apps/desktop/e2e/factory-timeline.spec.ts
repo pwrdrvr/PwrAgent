@@ -142,7 +142,8 @@ test("switches to Timeline, supports keyboard/hover-card/collapse, zooms 55+ PRs
         el.scrollTop = 0;
       });
     });
-    const firstRow = timeline.locator(".factory-timeline__row").first();
+    // The row's select button (its title band) takes focus and names the hover card.
+    const firstRow = timeline.locator(".factory-timeline__row-open").first();
     await firstRow.focus();
     const hoverCard = factory.locator("body > .factory-timeline__hovercard");
     await expect(hoverCard).toBeVisible();
@@ -152,7 +153,7 @@ test("switches to Timeline, supports keyboard/hover-card/collapse, zooms 55+ PRs
 
     // Keyboard navigation: ArrowDown moves to next row, Enter opens Decision Drawer, Escape restores focus
     await firstRow.press("ArrowDown");
-    const secondRow = timeline.locator(".factory-timeline__row").nth(1);
+    const secondRow = timeline.locator(".factory-timeline__row-open").nth(1);
     await expect(secondRow).toBeFocused();
     await secondRow.press("Enter");
     const drawer = factory.getByRole("complementary");

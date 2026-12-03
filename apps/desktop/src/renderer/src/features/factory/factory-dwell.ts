@@ -145,6 +145,8 @@ export interface FactoryTimelineActiveAgent {
   remote: boolean;
   harnessLabel?: string;
   prNumber?: number;
+  /** The PR's URL, so the strip can draw the shared PR chip. */
+  prUrl?: string;
   rowKey?: string;
   elapsedLabel: string;
   startedAtMs?: number;
@@ -1227,6 +1229,7 @@ export function collectActiveAgents(
 
   for (const row of rows) {
     const prNumber = row.pr?.number ?? row.run?.prNumber;
+    const prUrl = row.pr?.url ?? row.run?.prUrl;
     const threads = precomputedThreadsByKey?.get(row.key) ?? resolveDrawerThreads(row, anchorNowMs).threads;
     const activeStartMs = row.run?.steps.find((step) => step.status === "running")?.startedAt
       ?? row.run?.updatedAt
@@ -1255,6 +1258,7 @@ export function collectActiveAgents(
         remote,
         ...(thread.harnessLabel ? { harnessLabel: thread.harnessLabel } : {}),
         ...(prNumber !== undefined ? { prNumber } : {}),
+        ...(prNumber !== undefined && prUrl ? { prUrl } : {}),
         rowKey: row.key,
         elapsedLabel: formatElapsedDuration(activeStartMs, anchorNowMs),
         ...(activeStartMs !== undefined ? { startedAtMs: activeStartMs } : {}),
@@ -1301,6 +1305,7 @@ export function collectActiveAgents(
           remote,
           ...(harnessLabel ? { harnessLabel } : {}),
           ...(prNumber !== undefined ? { prNumber } : {}),
+          ...(prNumber !== undefined && prUrl ? { prUrl } : {}),
           rowKey: row.key,
           elapsedLabel: formatElapsedDuration(activeStartMs, anchorNowMs),
           ...(activeStartMs !== undefined ? { startedAtMs: activeStartMs } : {}),

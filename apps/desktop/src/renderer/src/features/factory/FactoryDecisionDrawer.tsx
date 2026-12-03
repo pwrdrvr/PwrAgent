@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRun, FactoryRunStep } from "@pwragent/shared/factory-autopilot";
 import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
@@ -31,6 +32,7 @@ import {
   FactoryChip,
   FactoryHarnessLabel,
   FactoryHostBadge,
+  formatFactoryHostLabel,
   FactoryScanner,
   FactoryStatusGlyph,
   FactoryTabs,
@@ -68,13 +70,18 @@ import {
 import { rememberFactoryHandoff } from "./factory-handoffs";
 import { landingRisk, RISK_LABELS, type RiskBand } from "./factory-landing-risk";
 import type { factoryTaskStarter } from "./factory-start-task";
+import { FactoryDispatchAction } from "./FactoryDispatchAction";
+import { factoryPrSummary } from "./factory-pr-summary";
+import { FactoryPrChip } from "./FactoryPrChip";
 import {
   assessmentMessage,
+  factoryDispatchCopy,
   factoryThreadTargetUrl,
   formatFactoryError,
   parseFactoryThreadTarget,
   prepareForFinalMerge,
   preparationMessage,
+  type FactoryDispatchTarget,
   type SubmitPreparation,
 } from "./prepare-for-merge";
 
@@ -172,7 +179,8 @@ export function FactoryDecisionDrawer(props: {
   const candidateTarget = candidateOffline ? undefined : parseFactoryThreadTarget(candidateRef);
   const createdTarget = parseFactoryThreadTarget(prepReceipt?.threadRef);
   const effectiveTarget = candidateTarget ?? createdTarget;
-  const effectiveHostLabel = candidateThread?.instanceLabel ?? candidateThread?.hostLabel;
+  // Already formatted: a raw instance id reads as "Peer", never as a UUID.
+  const effectiveHostLabel = candidateThread?.hostLabel;
   const currentHeadOid = revision?.headOid ?? row.pr?.revision?.headOid;
   const alreadyPreparedForHead = Boolean(
     prepReceipt && !prepReceipt.error && prepReceipt.action === "prepare" && prepReceipt.headOid === currentHeadOid,
@@ -186,6 +194,13 @@ export function FactoryDecisionDrawer(props: {
     row.pr?.lifecycle === "open" && row.pr.firstParty && props.unavailable !== "missing"
     && ((effectiveTarget && props.submitPreparation) || canCreateWorktree),
   );
+  // Where the drawer's agent actions go, so their labels can say so.
+  const remoteHost = effectiveTarget?.federationTarget?.scope === "remote"
+    ? (effectiveHostLabel ?? formatFactoryHostLabel({ instanceId: effectiveTarget.federationTarget.instanceId }))
+    : undefined;
+  const dispatchTarget: FactoryDispatchTarget | undefined = effectiveTarget
+    ? { kind: "thread", ...(remoteHost ? { hostLabel: remoteHost } : {}) }
+    : canCreateWorktree ? { kind: "new_thread" } : undefined;
   const prepareDisabled = Boolean(
     prepBusy
     || (alreadyPreparedForHead && (!prepFeedback.trim() || !props.submitPreparation))
@@ -196,6 +211,7 @@ export function FactoryDecisionDrawer(props: {
   const kanbanColumn = factoryKanbanColumn(rowWithEvidence);
   const isReadyToLand = kanbanColumn === "Ready to land";
   const contextInfo = useMemo(() => resolveFactoryDrawerContext(row), [row]);
+  const prSummary = useMemo(() => (row.pr ? factoryPrSummary(row.pr, evidence) : undefined), [row.pr, evidence]);
   const runBar = useMemo(() => resolveDrawerRunBar(run), [run]);
   const failingCount = useMemo(() => countFailingChecks(evidence, row), [evidence, row]);
   const metrics = useMemo(
@@ -334,6 +350,7 @@ export function FactoryDecisionDrawer(props: {
     >
       <DrawerContextBar
         contextInfo={contextInfo}
+        prSummary={prSummary}
         githubAvailable={Boolean(contextInfo.prUrl && props.unavailable !== "missing")}
         copiedLink={copiedLink}
         onCopyLink={handleCopyLink}
@@ -422,6 +439,7 @@ export function FactoryDecisionDrawer(props: {
           prepBusy={prepBusy}
           prepReceipt={prepReceipt}
           ownerThreadRef={ownerThread?.threadRef}
+          dispatchTarget={dispatchTarget}
           effectiveTargetAvailable={Boolean(effectiveTarget && props.submitPreparation)}
           createdTargetAvailable={Boolean(createdTarget)}
           busy={props.busy}
@@ -490,6 +508,7 @@ export function FactoryDecisionDrawer(props: {
 
 function DrawerContextBar(props: {
   contextInfo: FactoryDrawerContextInfo;
+  prSummary?: PrSummary;
   githubAvailable: boolean;
   copiedLink: boolean;
   onCopyLink: () => void;
@@ -505,7 +524,9 @@ function DrawerContextBar(props: {
           <>
             {contextInfo.repoSlug ? <span>{contextInfo.repoSlug}</span> : null}
             {contextInfo.repoSlug && contextInfo.prNumber !== undefined ? " · " : null}
-            {contextInfo.prNumber !== undefined ? <code>#{contextInfo.prNumber}</code> : null}
+            {contextInfo.prNumber !== undefined ? (
+              <FactoryPrChip url={contextInfo.prUrl} number={contextInfo.prNumber} summary={props.prSummary} />
+            ) : null}
             {contextInfo.issueKey ? <>{" · "}<code>{contextInfo.issueKey}</code></> : null}
           </>
         ) : (
@@ -753,6 +774,7 @@ function OverviewTabPanel(props: {
     headOid?: string;
   };
   ownerThreadRef?: string;
+  dispatchTarget?: FactoryDispatchTarget;
   effectiveTargetAvailable: boolean;
   createdTargetAvailable: boolean;
   busy: boolean;
@@ -827,78 +849,80 @@ function OverviewTabPanel(props: {
           </div>
         </div>
 
-        <div className="factory-decision__actions">
-          {props.canApproveSpec && props.onApproveSpec ? (
-            <button
-              className="button button--primary"
-              type="button"
-              onClick={props.onApproveSpec}
-              disabled={props.autopilotBusy}
-            >
-              Approve spec &amp; start builder
-            </button>
-          ) : null}
-          {props.canApproveCommit && props.onApproveCommit && run?.seats ? (
-            <button
-              className="button button--primary"
-              type="button"
-              onClick={props.onApproveCommit}
-              disabled={props.autopilotBusy}
-            >
-              Record human approval for {run.seats.commitOid.slice(0, 7)}
-            </button>
-          ) : null}
-          {props.canDispatchPr && row.pr ? (
-            <>
+        {(props.canApproveSpec && props.onApproveSpec) || (props.canApproveCommit && props.onApproveCommit && run?.seats) ? (
+          <div className="factory-decision__actions">
+            {props.canApproveSpec && props.onApproveSpec ? (
               <button
-                className={props.alreadyPreparedForHead && !props.prepFeedback.trim()
-                  ? "button button--secondary"
-                  : "button button--primary"}
+                className="button button--primary"
                 type="button"
-                disabled={props.prepareDisabled}
-                onClick={() => props.onDispatchPr("prepare")}
+                onClick={props.onApproveSpec}
+                disabled={props.autopilotBusy}
               >
-                {props.prepBusy === "prepare"
-                  ? "Sending…"
-                  : props.prepReceipt?.error && props.createdTargetAvailable
-                    ? `Retry prepare #${row.pr.number}`
-                    : props.alreadyPreparedForHead && !props.prepFeedback.trim()
-                      ? `Prepared #${row.pr.number}`
-                      : `Prepare #${row.pr.number} for final merge`}
+                Approve spec &amp; start builder
               </button>
-              {props.effectiveTargetAvailable ? (
-                <button
-                  className="button button--secondary"
-                  type="button"
-                  disabled={Boolean(props.prepBusy)}
-                  onClick={() => props.onDispatchPr("assess")}
-                >
-                  {props.prepBusy === "assess" ? "Sending…" : "Request review & risk assessment"}
-                </button>
-              ) : null}
-            </>
-          ) : null}
-          <button
-            className="button button--secondary"
-            type="button"
-            onClick={props.onRefresh}
-            disabled={props.busy || ((!!row.pr || props.trackedNumber !== undefined) && !props.online)}
-          >
-            {row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
-          </button>
-          {props.canCompare || props.trackedNumber !== undefined ? (
-            <button
-              className="button button--secondary"
-              type="button"
-              onClick={props.onCompare}
-              disabled={props.busy || !props.online}
-            >
-              {props.trackedNumber === undefined
-                ? "Compare with local branch"
-                : `Compare tracked PR #${props.trackedNumber}`}
-            </button>
-          ) : null}
-        </div>
+            ) : null}
+            {props.canApproveCommit && props.onApproveCommit && run?.seats ? (
+              <button
+                className="button button--primary"
+                type="button"
+                onClick={props.onApproveCommit}
+                disabled={props.autopilotBusy}
+              >
+                Record human approval for {run.seats.commitOid.slice(0, 7)}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {props.canDispatchPr && row.pr && props.dispatchTarget ? (
+          <div className="factory-dispatch-list">
+            <FactoryDispatchAction
+              copy={factoryDispatchCopy("prepare", props.dispatchTarget)}
+              tone={props.alreadyPreparedForHead && !props.prepFeedback.trim() ? "secondary" : "primary"}
+              disabled={props.prepareDisabled}
+              label={props.prepBusy === "prepare"
+                ? "Sending…"
+                : props.prepReceipt?.error && props.createdTargetAvailable
+                  ? `Retry · ${factoryDispatchCopy("prepare", props.dispatchTarget).label}`
+                  : props.alreadyPreparedForHead && !props.prepFeedback.trim()
+                    ? (props.currentHeadOid ? `Sent for head ${props.currentHeadOid.slice(0, 7)}` : "Sent to thread")
+                    : undefined}
+              onClick={() => props.onDispatchPr("prepare")}
+            />
+            {props.effectiveTargetAvailable && props.dispatchTarget.kind === "thread" ? (
+              <FactoryDispatchAction
+                copy={factoryDispatchCopy("assess", props.dispatchTarget)}
+                tone="secondary"
+                disabled={Boolean(props.prepBusy)}
+                label={props.prepBusy === "assess" ? "Sending…" : undefined}
+                onClick={() => props.onDispatchPr("assess")}
+              />
+            ) : null}
+            <details className="factory-fold factory-fold--inline">
+              <summary>
+                <ChevronRightIcon size={12} />
+                <span>
+                  {props.prepFeedback.trim()
+                    ? "Feedback added · sent with Make merge-ready"
+                    : "Add feedback for the agent (optional)"}
+                </span>
+              </summary>
+              <div className="factory-fold__body">
+                <label className="factory-sr" htmlFor="factory-drawer-feedback">
+                  Feedback for #{row.pr.number}
+                </label>
+                <textarea
+                  id="factory-drawer-feedback"
+                  className="factory-textarea"
+                  aria-label={`Feedback for #${row.pr.number}`}
+                  placeholder="Say what should change before this lands"
+                  value={props.prepFeedback}
+                  onChange={(event) => props.onChangeFeedback(event.target.value)}
+                />
+              </div>
+            </details>
+          </div>
+        ) : null}
 
         {props.prepReceipt ? (
           <div className="factory-drawer-receipt" role="status">
@@ -919,6 +943,29 @@ function OverviewTabPanel(props: {
             ) : null}
           </div>
         ) : null}
+
+        <div className="factory-decision__evidence-actions">
+          <button
+            className="button button--secondary factory-btn--sm"
+            type="button"
+            onClick={props.onRefresh}
+            disabled={props.busy || ((!!row.pr || props.trackedNumber !== undefined) && !props.online)}
+          >
+            {row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
+          </button>
+          {props.canCompare || props.trackedNumber !== undefined ? (
+            <button
+              className="button button--secondary factory-btn--sm"
+              type="button"
+              onClick={props.onCompare}
+              disabled={props.busy || !props.online}
+            >
+              {props.trackedNumber === undefined
+                ? "Compare with local branch"
+                : `Compare tracked PR #${props.trackedNumber}`}
+            </button>
+          ) : null}
+        </div>
       </div>
 
       <section className="factory-sect" aria-labelledby="factory-ov-gates">
@@ -950,32 +997,6 @@ function OverviewTabPanel(props: {
           evidence={evidence}
           rollupPassed={!!evidence && rollupPassedAtHead(row.pr, evidence)}
         />
-      ) : null}
-
-      {props.canDispatchPr && row.pr ? (
-        <details className="factory-fold">
-          <summary>
-            <ChevronRightIcon size={12} />
-            <span>
-              {props.prepFeedback.trim()
-                ? `Feedback ready for #${row.pr.number}`
-                : "Send feedback to the PR thread"}
-            </span>
-          </summary>
-          <div className="factory-fold__body">
-            <label className="factory-sr" htmlFor="factory-drawer-feedback">
-              Feedback for #{row.pr.number}
-            </label>
-            <textarea
-              id="factory-drawer-feedback"
-              className="factory-textarea"
-              aria-label={`Feedback for #${row.pr.number}`}
-              placeholder="Say what should change before this lands"
-              value={props.prepFeedback}
-              onChange={(event) => props.onChangeFeedback(event.target.value)}
-            />
-          </div>
-        </details>
       ) : null}
     </>
   );

@@ -1465,22 +1465,22 @@ it("reads Factory evidence only on demand and sends preparation to the thread on
   renderSidebar({ threads: [thread("factory-thread", { homeProject: { directoryKey: "dir1" }, prs: [pr(7)] })] });
   const shown = hoverOpen("factory-thread");
   expect(read).not.toHaveBeenCalled();
-  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" })); });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Read checks & risk here" })); });
   expect(read).toHaveBeenCalledTimes(2);
   expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ projectKey: "dir1", selection: expect.objectContaining({ repositoryId: "R1", number: 7 }) }));
   expect(shown).toHaveTextContent("Head abc1234 · Checks pending");
   fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
   fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Verify edge case" } });
-  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #7 for final merge" })); });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Make merge-ready in this thread" })); });
   expect(submit).toHaveBeenCalledWith({ backend: "codex", threadId: "factory-thread", input: [
     { type: "text", text: expect.stringContaining("Verify edge case") },
   ] });
   expect(shown).toHaveTextContent("Queued in thread");
-  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Request review & risk assessment" })); });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Read-only review in this thread" })); });
   expect(submit).toHaveBeenLastCalledWith({ backend: "codex", threadId: "factory-thread", input: [
     { type: "text", text: expect.stringContaining("Keep this pass read-only") },
   ] });
-  expect(shown).toHaveTextContent("Assessment · Queued in thread");
+  expect(shown).toHaveTextContent("Review · Queued in thread");
 });
 
 it("prepares the sidebar selection with its own feedback and excludes legacy fork attachments", async () => {
@@ -1494,11 +1494,11 @@ it("prepares the sidebar selection with its own feedback and excludes legacy for
   const open = (id: string) => row(id).querySelector<HTMLElement>(".thread-row__open")!;
   fireEvent.click(open("b"), { metaKey: true, ctrlKey: true });
   fireEvent.contextMenu(open("a"));
-  fireEvent.click(screen.getByRole("menuitem", { name: /Prepare for final merge/ }));
-  const dialog = within(screen.getByRole("dialog", { name: "Prepare for final merge" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /merge-ready/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "Make pull requests merge-ready" }));
   expect(dialog.getAllByRole("checkbox")).toHaveLength(2);
   fireEvent.change(dialog.getByLabelText("Feedback for #8"), { target: { value: "Cover the migration" } });
-  await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Prepare 2 for final merge" })); });
+  await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Make 2 merge-ready" })); });
   expect(submit.mock.calls.map(([request]) => request.threadId).sort()).toEqual(["a", "b"]);
   for (const [request] of submit.mock.calls) {
     expect(request.input[0].text.includes("Cover the migration")).toBe(request.threadId === "b");
@@ -1537,7 +1537,7 @@ it("switches between multiple open PRs on one thread inside the hover card Facto
   // Prepare #7 with its own feedback.
   fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
   fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Focus on retry backoff" } });
-  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #7 for final merge" })); });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Make merge-ready in this thread" })); });
   expect(submit).toHaveBeenCalledTimes(1);
   expect(submit).toHaveBeenLastCalledWith({
     backend: "codex",
@@ -1552,16 +1552,16 @@ it("switches between multiple open PRs on one thread inside the hover card Facto
   expect(within(switcher).getByRole("button", { name: "#8" })).toHaveAttribute("aria-pressed", "true");
   expect(within(switcher).getByRole("button", { name: "#7" })).toHaveAttribute("data-prepared", "true");
   expect(shown).toHaveTextContent("Second follow-up PR");
-  expect(within(shown).getByRole("button", { name: "Prepare #8 for final merge" })).toBeEnabled();
+  expect(within(shown).getByRole("button", { name: "Make merge-ready in this thread" })).toBeEnabled();
 
-  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" })); });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Read checks & risk here" })); });
   expect(read).toHaveBeenLastCalledWith(expect.objectContaining({
     projectKey: "dir1",
     selection: expect.objectContaining({ repositoryId: "R1", number: 8 }),
   }));
   expect(shown).toHaveTextContent("Head bbb2222");
 
-  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #8 for final merge" })); });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Make merge-ready in this thread" })); });
   expect(submit).toHaveBeenCalledTimes(2);
   expect(submit.mock.calls[1]?.[0]?.input?.[0]?.text).toContain("/pull/8");
   expect(submit.mock.calls[1]?.[0]?.input?.[0]?.text).not.toContain("Focus on retry backoff");
@@ -1622,7 +1622,7 @@ it("preserves typed feedback across revision updates, isolates concurrent per-PR
   expect(within(shown).getByLabelText("Feedback for #7")).toHaveValue("Keep migration idempotent");
 
   // Rapid double-click on Prepare sends only one submitThreadReply and does not mark pill prepared until accepted.
-  const prepareBtn = within(shown).getByRole("button", { name: "Prepare #7 for final merge" });
+  const prepareBtn = within(shown).getByRole("button", { name: "Make merge-ready in this thread" });
   fireEvent.click(prepareBtn);
   fireEvent.click(prepareBtn);
   expect(submit).toHaveBeenCalledTimes(1);
@@ -1632,9 +1632,9 @@ it("preserves typed feedback across revision updates, isolates concurrent per-PR
 
   // Start concurrent inspects on orbit#7 and docs#7, switch back to orbit#7 before either settles,
   // and resolve docs#7 before orbit#7.
-  fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" }));
+  fireEvent.click(within(shown).getByRole("button", { name: "Read checks & risk here" }));
   fireEvent.click(within(switcher).getByRole("button", { name: "docs#7" }));
-  fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" }));
+  fireEvent.click(within(shown).getByRole("button", { name: "Read checks & risk here" }));
   fireEvent.click(within(switcher).getByRole("button", { name: "orbit#7" }));
   expect(within(shown).getByRole("button", { name: "Reading…" })).toBeDisabled();
   expect(read).toHaveBeenCalledTimes(2);

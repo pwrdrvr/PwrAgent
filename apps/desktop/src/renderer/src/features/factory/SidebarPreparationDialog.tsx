@@ -8,6 +8,7 @@ import {
   attachedPrProjectKey,
   canPrepareAttachedPr,
   factoryThreadTargetUrl,
+  formatFactoryThreadTargetLabel,
   type FactoryThreadTarget,
   type SubmitPreparation,
 } from "./prepare-for-merge";
@@ -39,10 +40,11 @@ function compareSidebarCandidates(left: SidebarThreadCandidate, right: SidebarTh
 }
 
 function sidebarTargetLabel(candidate: SidebarThreadCandidate): string {
-  const host = candidate.option.hostLabel;
-  if (!host) return candidate.running ? "Agent running" : "Existing thread";
-  if (candidate.offline) return `Offline · ${host}`;
-  return candidate.running ? `Running on ${host}` : `Existing thread · ${host}`;
+  return formatFactoryThreadTargetLabel({
+    running: candidate.running,
+    instanceLabel: candidate.option.hostLabel,
+    ...(candidate.offline ? { instanceId: candidate.option.hostLabel, peerStatus: "disconnected" as const } : {}),
+  });
 }
 
 export function sidebarPreparationItems(threads: readonly NavigationThreadSummary[], prUrl?: string) {
@@ -93,6 +95,8 @@ export function sidebarPreparationItems(threads: readonly NavigationThreadSummar
           key,
           revisionKey: key,
           pr: { number: pr.number, url: pr.url, title: `${pr.org}/${pr.repo} · ${pr.title ?? thread.title}` },
+          // The thread's own PR status (registry-backed) colors the dialog's chip.
+          prSummary: pr,
         },
         candidates: [candidate],
         seenThreads: new Set([threadRef]),
@@ -126,7 +130,7 @@ export function sidebarPrepareMenuSection(
   return (
     <div key="prepare-prs" className="thread-context-menu__section">
       <button type="button" role="menuitem" onClick={() => onSelect(candidates)}>
-        {candidates.length > 1 ? `Prepare for final merge (${candidates.length} PRs)…` : "Prepare for final merge…"}
+        {candidates.length > 1 ? `Make ${candidates.length} PRs merge-ready…` : "Make PR merge-ready…"}
       </button>
     </div>
   );
@@ -145,7 +149,7 @@ export function SidebarPreparationDialog(props: {
       <div ref={ref} className="pr-detach-warning-dialog sidebar-preparation-dialog"
         role="dialog" aria-modal="true" aria-labelledby="sidebar-preparation-title">
         <div className="sidebar-preparation-dialog__header">
-          <h2 id="sidebar-preparation-title">Prepare for final merge</h2>
+          <h2 id="sidebar-preparation-title">Make pull requests merge-ready</h2>
           <span className="factory-context">{props.items.length} {props.items.length === 1 ? "PR" : "PRs"} selected</span>
         </div>
         <FactoryPreparation items={props.items} submit={props.submit} preselected />

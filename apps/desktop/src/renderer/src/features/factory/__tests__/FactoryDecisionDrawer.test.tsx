@@ -550,3 +550,121 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     expect(Boolean(drawer.queryByRole("button", { name: "Take over" }))).toBe(takeOver);
   });
 });
+
+describe("FactoryDecisionDrawer actions say what they do", () => {
+  function renderDrawer(row: FactoryRow, extra: Partial<Parameters<typeof FactoryDecisionDrawer>[0]> = {}) {
+    return render(
+      <FactoryDecisionDrawer
+        row={row}
+        evidence={makeEvidence()}
+        observedAt={Date.now() - 40_000}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={vi.fn(async () => {})}
+        {...extra}
+      />,
+    );
+  }
+
+  it("labels each agent action by its thread and machine, with an effect line ending in Never merges", async () => {
+    const submit = vi.fn(async () => ({ queueStatus: "started" as const }));
+    renderDrawer(makeFixtureRow(), { submitPreparation: submit as never });
+    const drawer = within(screen.getByRole("complementary"));
+
+    expect(drawer.queryByRole("button", { name: /final merge/ })).toBeNull();
+    const prepare = drawer.getByRole("button", { name: "Make merge-ready in thread" });
+    expect(prepare).toHaveAccessibleDescription(
+      "Messages its thread · this machine; May commit & push to the PR branch; Raises a merge to-do; Never merges",
+    );
+    const review = drawer.getByRole("button", { name: "Read-only review in thread" });
+    expect(review).toHaveAccessibleDescription(/Read-only · no commits.*Never merges/);
+
+    await act(async () => { fireEvent.click(review); });
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: UUID_OWNER,
+      input: [{ type: "text", text: expect.stringContaining("Keep this pass read-only") }],
+    }));
+  });
+
+  it("offers a new thread, and says so, only when no thread owns the PR", () => {
+    const row = makeFixtureRow();
+    const unowned: FactoryRow = {
+      ...row,
+      linkedThread: undefined,
+      pr: { ...row.pr!, localState: { ...row.pr!.localState!, threads: [] } },
+    };
+    renderDrawer(unowned, { submitPreparation: vi.fn() as never, taskStarter: vi.fn() as never });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.getByRole("button", { name: "Make merge-ready in new thread" }))
+      .toHaveAccessibleDescription(/^Starts a new thread · new worktree · this machine;.*Never merges$/);
+    // A read-only review needs a thread to message.
+    expect(drawer.queryByRole("button", { name: /Read-only review/ })).toBeNull();
+  });
+
+  it("names the peer when the owning thread runs on another machine", () => {
+    const row = makeFixtureRow();
+    const peerRef = `pwragent://thread/${UUID_OWNER}?backend=codex&instanceId=peer-studio`;
+    const remote: FactoryRow = {
+      ...row,
+      linkedThread: { ...row.linkedThread!, threadRef: peerRef },
+      pr: {
+        ...row.pr!,
+        localState: {
+          ...row.pr!.localState!,
+          threads: [{
+            threadRef: peerRef, running: false, snoozed: false, settled: false,
+            instanceId: "peer-studio", instanceLabel: "Mac Studio", peerStatus: "connected", title: "Fix streaming queue deadlock",
+          }],
+        },
+      },
+    };
+    renderDrawer(remote, { submitPreparation: vi.fn() as never });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.getByRole("button", { name: "Make merge-ready on Mac Studio" }))
+      .toHaveAccessibleDescription(/^Messages its thread · Mac Studio;/);
+    expect(drawer.getByRole("button", { name: "Read-only review on Mac Studio" })).toBeVisible();
+  });
+
+  it("never puts a raw peer instance id in an action label", () => {
+    const row = makeFixtureRow();
+    const rawPeer = "3f2a9c1e-7b4d-4e8a-9c21-5d6e7f8a9b0c";
+    const peerRef = `pwragent://thread/${UUID_OWNER}?backend=codex&instanceId=${rawPeer}`;
+    const remote: FactoryRow = {
+      ...row,
+      linkedThread: { ...row.linkedThread!, threadRef: peerRef },
+      pr: {
+        ...row.pr!,
+        localState: {
+          ...row.pr!.localState!,
+          threads: [{
+            threadRef: peerRef, running: false, snoozed: false, settled: false,
+            instanceId: rawPeer, instanceLabel: rawPeer, peerStatus: "connected", title: "Fix streaming queue deadlock",
+          }],
+        },
+      },
+    };
+    renderDrawer(remote, { submitPreparation: vi.fn() as never });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.getByRole("button", { name: "Make merge-ready on Peer" }))
+      .toHaveAccessibleDescription(/^Messages its thread · Peer;/);
+    expect(drawer.queryByText(new RegExp(rawPeer))).toBeNull();
+  });
+
+  it("puts the PR chip in the context bar: it opens the PR without closing or reselecting anything", () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const onClose = vi.fn();
+    renderDrawer(makeFixtureRow(), { onClose });
+    const drawer = screen.getByRole("complementary");
+    const chip = within(drawer).getByRole("button", { name: /^Open northwind-labs\/Aster-Factory-Fixture#42 \(/ });
+    expect(chip).toHaveClass("pr-chip--failing");
+    fireEvent.click(chip);
+    expect(open).toHaveBeenCalledWith(makeFixtureRow().pr!.url, "_blank", "noopener,noreferrer");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
