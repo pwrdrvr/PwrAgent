@@ -159,6 +159,18 @@ export function buildSpeechTranscriber(options = {}) {
   return 0;
 }
 
+export function runSpeechTranscriberCli(argv, build = buildSpeechTranscriber, warn = console.warn) {
+  try {
+    return build();
+  } catch (error) {
+    if (!argv.includes("--optional")) throw error;
+    // Settings reports Apple on-device Speech as unavailable without the
+    // helper; a missing Swift toolchain must not block development.
+    warn(`Apple on-device Speech is unavailable: ${error.message}`);
+    return 0;
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
-  process.exitCode = buildSpeechTranscriber();
+  process.exitCode = runSpeechTranscriberCli(process.argv.slice(2));
 }

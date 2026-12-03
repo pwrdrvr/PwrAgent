@@ -1,5 +1,8 @@
 import { DICTATION_BATCH_SAMPLES, DICTATION_RATE } from "../../../../shared/audio-transcription";
 
+// The tone lasts 0.18 s; Bluetooth output adds up to ~0.3 s of latency.
+export const READY_TONE_CLOSE_MS = 1_000;
+
 export async function startDictationCapture(
   signal: AbortSignal,
   onAudio: (pcm: Uint8Array) => void,
@@ -49,24 +52,37 @@ export async function startDictationCapture(
     await context.resume();
     checkMicrophone();
 
-    const audio = context;
     return { playReadyTone: () => {
-      if (audio.state !== "running") return;
-      // Two short rising notes, quiet enough to sit under speech.
-      const gain = audio.createGain();
-      gain.connect(audio.destination);
-      const start = audio.currentTime;
-      for (const [index, frequency] of [660, 880].entries()) {
-        const at = start + index * 0.09;
-        const note = audio.createOscillator();
-        note.frequency.value = frequency;
-        note.connect(gain);
-        gain.gain.setValueAtTime(0, at);
-        gain.gain.linearRampToValueAtTime(0.08, at + 0.01);
-        gain.gain.linearRampToValueAtTime(0, at + 0.08);
-        note.start(at);
-        note.stop(at + 0.09);
+      if (signal.aborted) return;
+      // The capture context opened its output before a Bluetooth headset
+      // switched to its call profile, and that output can stay silent after
+      // the switch. A context opened now plays on the current route.
+      // The tone is a courtesy: failing to play it never ends dictation.
+      let audio: AudioContext | undefined;
+      try {
+        audio = new AudioContext();
+        // Two short rising notes, quiet enough to sit under speech.
+        const gain = audio.createGain();
+        gain.connect(audio.destination);
+        const start = audio.currentTime;
+        for (const [index, frequency] of [660, 880].entries()) {
+          const at = start + index * 0.09;
+          const note = audio.createOscillator();
+          note.frequency.value = frequency;
+          note.connect(gain);
+          gain.gain.setValueAtTime(0, at);
+          gain.gain.linearRampToValueAtTime(0.08, at + 0.01);
+          gain.gain.linearRampToValueAtTime(0, at + 0.08);
+          note.start(at);
+          note.stop(at + 0.09);
+        }
+      } catch {
+        // Closed below.
       }
+      // A context that never renders never ends its notes, so close it on a
+      // timer that covers the tone and output latency.
+      const played = audio;
+      if (played) setTimeout(() => void played.close().catch(() => undefined), READY_TONE_CLOSE_MS);
     }, finish: async () => {
       stopTracks();
       capture.port.postMessage("flush");

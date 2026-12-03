@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type {
@@ -73,6 +73,7 @@ export function resolveSpeechTranscriberBinary(options?: {
   isPackaged?: boolean;
   resourcesPath?: string;
   devBinaryPath?: string;
+  moduleUrl?: string;
 }): string | undefined {
   const platform = options?.platform ?? process.platform;
   if (platform !== "darwin") return undefined;
@@ -81,10 +82,17 @@ export function resolveSpeechTranscriberBinary(options?: {
     ? (options?.resourcesPath ?? process.resourcesPath)
       ? join(options?.resourcesPath ?? process.resourcesPath, PACKAGED_HELPER_NAME)
       : undefined
-    : options?.devBinaryPath
-      ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../build/native", DEV_HELPER_NAME);
+    : options?.devBinaryPath ?? devHelperPath(options?.moduleUrl ?? import.meta.url);
   if (!candidate || !isExecutable(candidate)) return undefined;
   return candidate;
+}
+
+// src/main and out/main both sit two levels below the desktop package, but
+// Electron Vite emits shared main modules one level deeper, in out/main/chunks.
+function devHelperPath(moduleUrl: string): string {
+  const moduleDirectory = dirname(fileURLToPath(moduleUrl));
+  const mainDirectory = basename(moduleDirectory) === "chunks" ? dirname(moduleDirectory) : moduleDirectory;
+  return resolve(mainDirectory, "../../build/native", DEV_HELPER_NAME);
 }
 
 function normalizeAvailability(value: unknown): DesktopAppleSpeechAvailability {

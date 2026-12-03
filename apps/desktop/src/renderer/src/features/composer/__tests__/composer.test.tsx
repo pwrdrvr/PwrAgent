@@ -105,6 +105,7 @@ import { TOOLTIP_BOUNDS_WIDTH_PROPERTY } from "../../../lib/useViewportTooltip";
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
+import { LIVE_MICROPHONE_PEAK, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
 
@@ -9248,8 +9249,11 @@ describe("Composer", () => {
       let receive: ((event: DictationEvent) => void) | undefined;
       vi.mocked(startDictationCapture).mockReset().mockImplementation(async (abort, onAudio) => {
         signal.current = abort;
-        // Listening needs audio from the microphone, not only an open device.
-        onAudio(new Uint8Array(2));
+        // Listening needs audio from the microphone, not only an open device;
+        // the ready tone waits for that audio to carry signal.
+        for (let batch = 0; batch < READY_TONE_LIVE_BATCHES; batch++) {
+          onAudio(new Uint8Array([LIVE_MICROPHONE_PEAK, 0]));
+        }
         return { finish: finishCapture, playReadyTone };
       });
       const dictation = {

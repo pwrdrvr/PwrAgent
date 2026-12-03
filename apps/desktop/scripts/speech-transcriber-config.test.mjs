@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildSpeechTranscriber,
   hasExactSlices,
+  runSpeechTranscriberCli,
 } from "./build-speech-transcriber.mjs";
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -114,5 +115,23 @@ describe("macOS Apple speech transcriber packaging", () => {
     expect(source).toContain("if initialStatus == .unsupported");
     expect(source).toContain("guard finalStatus == .installed else");
     expect(source).toContain("Propagate mid-session recognizer errors immediately");
+  });
+});
+
+// Development builds the helper on every launch; a missing Swift toolchain
+// leaves Apple on-device Speech unavailable but must not block the app.
+describe("speech transcriber build command", () => {
+  const failingBuild = () => {
+    throw new Error("swiftc not found");
+  };
+
+  it("warns and succeeds when an optional build fails", () => {
+    const warnings = [];
+    expect(runSpeechTranscriberCli(["--optional"], failingBuild, (message) => warnings.push(message))).toBe(0);
+    expect(warnings).toEqual(["Apple on-device Speech is unavailable: swiftc not found"]);
+  });
+
+  it("fails a required build", () => {
+    expect(() => runSpeechTranscriberCli([], failingBuild, () => {})).toThrow("swiftc not found");
   });
 });
