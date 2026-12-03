@@ -152,8 +152,11 @@ function collectAppCssRules(): CssRule[] {
   return appCssRules;
 }
 
+const APP_CSS_SHEET = "styles/app.css";
+
 /** Every renderer stylesheet, `app.css` and the feature sheets beside their
- *  components, each tagged with its path from the renderer source root. */
+ *  components, each tagged with its `/`-separated path from the renderer
+ *  source root on every platform. `app.css` reuses the copy read above. */
 const rendererStylesheets: { sheet: string; source: string }[] = readdirSync(
   path.resolve(testDir, "../.."),
   { recursive: true, withFileTypes: true },
@@ -161,16 +164,14 @@ const rendererStylesheets: { sheet: string; source: string }[] = readdirSync(
   .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
   .map((entry) => {
     const file = path.join(entry.parentPath, entry.name);
-    return {
-      sheet: path.relative(path.resolve(testDir, "../.."), file),
-      source: readFileSync(file, "utf8"),
-    };
+    const sheet = path.relative(path.resolve(testDir, "../.."), file).split(path.sep).join("/");
+    return { sheet, source: sheet === APP_CSS_SHEET ? css : readFileSync(file, "utf8") };
   });
 
 /** `collectRules` over every renderer stylesheet, each rule tagged with its sheet. */
 function collectRendererCssRules(): (CssRule & { sheet: string })[] {
   return rendererStylesheets.flatMap(({ sheet, source }) =>
-    sheet === "styles/app.css"
+    sheet === APP_CSS_SHEET
       ? collectAppCssRules().map((rule) => ({ ...rule, sheet }))
       : collectRules(source).map((rule) => ({ ...rule, sheet })),
   );
@@ -1018,6 +1019,15 @@ describe("Tangerine Terminal theme contract", () => {
       expect(frame).toContain("border: 1px solid var(--border-subtle);");
       expect(frame).not.toContain("--danger");
     }
+
+    // Seven dialogs share these action rules. The (0,1,1) tone rule once
+    // outranked `.button--danger`, so Detach drew neutral; it may size every
+    // button but must exempt the danger action from its tone.
+    const actionButton = extractRuleBody(css, ".pr-detach-warning-dialog__actions button");
+    expect(actionButton).not.toMatch(/(^|\s)(border|border-color|background|background-color|color)\s*:/);
+    expect(
+      extractRuleBody(css, ".pr-detach-warning-dialog__actions button:where(:not(.button--danger))"),
+    ).toContain("border-color: var(--border-subtle);");
   });
 
   it("tones every destructive button through one unscoped .button--danger", () => {
@@ -1029,7 +1039,7 @@ describe("Tangerine Terminal theme contract", () => {
     );
 
     const base = rules.filter((rule) => rule.selectors.includes(".button--danger"));
-    expect(base.map((rule) => [rule.sheet, rule.atRules])).toEqual([["styles/app.css", []]]);
+    expect(base.map((rule) => [rule.sheet, rule.atRules])).toEqual([[APP_CSS_SHEET, []]]);
     expect(base[0]?.body).toContain("border-color: var(--danger-border);");
     expect(base[0]?.body).toContain("color: var(--danger-text);");
 
