@@ -1,3 +1,4 @@
+import { assistantTextStream, type AssistantTextStream } from "../../lib/assistant-text-stream";
 import { PendingMessageBody, pendingMessagePosition } from "./usePendingMarkdownPreview";
 import { useTranscriptDisclosure } from "./transcript-disclosure-state";
 import {
@@ -940,6 +941,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           })}
           <div className="transcript-message__text">
             {renderMessageSegment({
+              stream: assistantTextStream(props.message),
               segment,
               index,
               applications: props.applications,
@@ -1353,6 +1355,7 @@ function isOnlyMarkdownReferenceDefinitionLines(lines: readonly string[]): boole
 }
 
 function renderMessageSegment(params: {
+  stream?: AssistantTextStream;
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: Pick<
     DesktopApi,
@@ -1415,6 +1418,7 @@ function renderMessageSegment(params: {
       onOpenImage={params.onOpenImage}
       skills={params.skills}
       text={text}
+      stream={params.stream}
       threadLinkSource={params.threadLinkSource}
     />
   );

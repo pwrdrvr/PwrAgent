@@ -26,6 +26,9 @@ export type TranscriptSearchResults = {
   complete: boolean;
   ordinalOf: (hit: TranscriptIndexedMatch) => number | undefined;
   length: number;
+  range: (rowId: string, occurrence: number) => Range | undefined;
+  tailCount: number;
+  tailRange: (ordinal: number) => Range | undefined;
   at: (ordinal: number) => TranscriptIndexedMatch | undefined;
   hasTurn: (turnId: string) => boolean;
   firstInTurn: (turnId: string) => TranscriptIndexedMatch | undefined;
@@ -33,6 +36,8 @@ export type TranscriptSearchResults = {
 
 export type TranscriptWindowSearch = {
   query: string;
+  container?: HTMLElement;
+  highlight?: Highlight;
   report: (results: TranscriptSearchResults) => void;
 };
 

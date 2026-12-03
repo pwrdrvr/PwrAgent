@@ -137,8 +137,12 @@ import {
 } from "./markdown-html-sanitize";
 import { TranscriptDisclosureEntry, TranscriptDisclosures } from "./transcript-disclosure-state";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
+import type { AssistantTextStream } from "../../lib/assistant-text-stream";
+import { remarkBreaksWithTextOrigin, rehypeTextOrigin } from "./markdown-text-origin";
+import { MarkdownStreamContext, MarkdownTextBlock, type HeadingTag } from "./MarkdownTextBlock";
 
 type ThreadMarkdownProps = {
+  stream?: AssistantTextStream;
   allowHtml?: boolean;
   applications?: DesktopApplicationsSnapshot;
   className?: string;
@@ -797,6 +801,17 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
   );
 }
 
+function markdownHeading(tag: HeadingTag) {
+  return function MarkdownHeading({ node, className, children, id }: ExtraProps & {
+    className?: string; children?: ReactNode; id?: string;
+  }) {
+    return <MarkdownTextBlock tag={tag} node={node} id={id} dir="auto"
+      className={["transcript-message__heading", className].filter(Boolean).join(" ")}>
+      {children}
+    </MarkdownTextBlock>;
+  };
+}
+
 // Component types must outlive snapshot updates. Recreating them replaces the
 // document's DOM, clearing selections and closing nested document viewers.
 const MarkdownDetails: NonNullable<Components["details"]> = function MarkdownDetails(props) {
@@ -901,72 +916,12 @@ const markdownComponents: Components = {
     );
   },
   details: MarkdownDetails,
-  h1(headingProps) {
-    return (
-      <h1
-        className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
-        dir="auto"
-        id={headingProps.id}
-      >
-        {headingProps.children}
-      </h1>
-    );
-  },
-  h2(headingProps) {
-    return (
-      <h2
-        className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
-        dir="auto"
-        id={headingProps.id}
-      >
-        {headingProps.children}
-      </h2>
-    );
-  },
-  h3(headingProps) {
-    return (
-      <h3
-        className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
-        dir="auto"
-        id={headingProps.id}
-      >
-        {headingProps.children}
-      </h3>
-    );
-  },
-  h4(headingProps) {
-    return (
-      <h4
-        className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
-        dir="auto"
-        id={headingProps.id}
-      >
-        {headingProps.children}
-      </h4>
-    );
-  },
-  h5(headingProps) {
-    return (
-      <h5
-        className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
-        dir="auto"
-        id={headingProps.id}
-      >
-        {headingProps.children}
-      </h5>
-    );
-  },
-  h6(headingProps) {
-    return (
-      <h6
-        className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
-        dir="auto"
-        id={headingProps.id}
-      >
-        {headingProps.children}
-      </h6>
-    );
-  },
+  h1: markdownHeading("h1"),
+  h2: markdownHeading("h2"),
+  h3: markdownHeading("h3"),
+  h4: markdownHeading("h4"),
+  h5: markdownHeading("h5"),
+  h6: markdownHeading("h6"),
   hr() {
     return <hr className="transcript-message__rule" />;
   },
@@ -995,7 +950,7 @@ const markdownComponents: Components = {
     const dir = hasBlockDirectionChild(node)
       ? resolveMarkdownContainerDirection(node, listItemProps.children)
       : "auto";
-    return <li dir={dir} {...listItemProps} />;
+    return <MarkdownTextBlock tag="li" node={node} dir={dir} {...listItemProps} />;
   },
   ol(listProps) {
     const gutter = orderedListGutter(
@@ -1020,12 +975,8 @@ const markdownComponents: Components = {
       </ol>
     );
   },
-  p(paragraphProps) {
-    return (
-      <p className="transcript-message__paragraph" dir="auto">
-        {paragraphProps.children}
-      </p>
-    );
+  p({ node, children }) {
+    return <MarkdownTextBlock tag="p" node={node} className="transcript-message__paragraph" dir="auto">{children}</MarkdownTextBlock>;
   },
   pre: MarkdownPre,
   summary(summaryProps) {
@@ -1225,13 +1176,14 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
   IncrementalRenderer: ReturnType<typeof useIncrementalMarkdownRenderer>;
 }) {
   const { IncrementalRenderer } = props;
+  const trackOrigin = Boolean(useContext(MarkdownStreamContext));
   const { catalog: emojiCatalog, requestCatalog: requestEmojiCatalog } =
     useDeferredEmojiShortcodeCatalog();
   const remarkPlugins = useMemo<Options["remarkPlugins"]>(() => [
     ...(props.mathRuntime?.remarkPlugins ?? []),
-    // First transformer: it may replace the parsed tree with a re-parse.
+    // May reparse the tree before the line-break transform.
     remarkBareAutolinkProseBoundary,
-    remarkBreaks,
+    trackOrigin ? remarkBreaksWithTextOrigin : remarkBreaks,
     [remarkGfm, { singleTilde: false }],
     remarkPullRequestReferences,
     [
@@ -1243,16 +1195,12 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
     ],
     remarkTableProfile,
     ...(props.allowHtml ? [remarkDetailsBlocks] : []),
-  ], [emojiCatalog, props.allowHtml, props.mathRuntime, requestEmojiCatalog]);
-  const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => {
-    const mathPlugins = props.mathRuntime?.rehypePlugins;
-    if (!props.allowHtml) {
-      return mathPlugins;
-    }
-    return mathPlugins?.length
-      ? [...markdownHtmlRehypePlugins, ...mathPlugins]
-      : markdownHtmlRehypePlugins;
-  }, [props.allowHtml, props.mathRuntime]);
+  ], [emojiCatalog, props.allowHtml, props.mathRuntime, requestEmojiCatalog, trackOrigin]);
+  const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => [
+    ...(props.allowHtml ? markdownHtmlRehypePlugins : []),
+    ...(props.mathRuntime?.rehypePlugins ?? []),
+    ...(trackOrigin ? [rehypeTextOrigin] : []),
+  ], [props.allowHtml, props.mathRuntime, trackOrigin]);
   const components = useMemo(() => ({
     ...markdownComponents, ...props.mathRuntime?.components,
   }), [props.mathRuntime]);
@@ -1579,11 +1527,13 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           <MarkdownCodeApiContext.Provider value={props.desktopApi}>
             <MarkdownFragmentLinkContext.Provider value={openFragmentLink}>
               <MathClipboardApiContext.Provider value={props.desktopApi}>
-                <MarkdownDocument
-                  allowHtml={props.allowHtml !== false}
-                  text={markdownText}
-                  mathRuntime={mathRuntime}
-                />
+                <MarkdownStreamContext.Provider value={props.stream?.source === markdownText ? props.stream.lineage : undefined}>
+                  <MarkdownDocument
+                    allowHtml={props.allowHtml !== false}
+                    text={markdownText}
+                    mathRuntime={mathRuntime}
+                  />
+                </MarkdownStreamContext.Provider>
               </MathClipboardApiContext.Provider>
             </MarkdownFragmentLinkContext.Provider>
           </MarkdownCodeApiContext.Provider>

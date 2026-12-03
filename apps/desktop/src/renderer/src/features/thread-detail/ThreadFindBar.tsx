@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { CloseIcon, SearchIcon } from "../../icons";
-import { transcriptMatchRanges as collectMatchRanges } from "./TranscriptSearchIndex";
+import { MountedTranscriptSearch, transcriptMatchRange } from "./mounted-transcript-search";
 import { subscribeTranscriptWindow, transcriptWindowIn, type TranscriptSearchResults } from "./transcript-window-navigation";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
@@ -88,19 +88,16 @@ type FindMatch = { range?: Range; rowId?: string; occurrence?: number };
 type FindResults = {
   pending?: boolean;
   length: number;
-  ranges: Range[];
   at: (ordinal: number) => FindMatch | undefined;
   firstInTurn?: TranscriptSearchResults["firstInTurn"];
 };
 
-function visibleResults(ranges: Range[]): FindResults {
-  return { length: ranges.length, ranges, at: i => ranges[i] && { range: ranges[i] } };
-}
+const emptyResults: FindResults = { length: 0, at: () => undefined };
 
 export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   const [query, setQuery] = useState("");
   const [{ matches, matchedQuery }, setMatches] = useState<{ matches: FindResults; matchedQuery: string }>({
-    matches: visibleResults([]), matchedQuery: "",
+    matches: emptyResults, matchedQuery: "",
   });
   // Whether the deep-link target is on screen yet: the matched turn's
   // `data-turn-id` anchor has rendered, or a text match was found. Drives the
@@ -119,11 +116,12 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   // Armed only when the operator asks to be taken somewhere — typing a query,
   // or stepping between matches. Consumed by the paint effect below, which is
   // the sole owner of the manual scroll. Nothing else may move the transcript:
-  // matches are re-collected on every transcript change (new messages, older
-  // pages), and scrolling on that alone yanked the viewport back to a stale
+  // new messages and older pages can change the results, and scrolling
+  // on that alone yanked the viewport back to a stale
   // match while the operator was reading elsewhere.
   const [scrollIntent, setScrollIntent] = useState<{ query: string; index: number }>();
   const handledIntent = useRef<typeof scrollIntent>(undefined);
+  const searchGeneration = useRef(0);
   // The query the current `matches` were collected for, so the recompute below
   // can tell "the operator retyped" from "the transcript moved under us".
   const collectedQueryRef = useRef(query);
@@ -188,45 +186,35 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   // Recompute matches when the query or the underlying transcript changes.
   useEffect(() => {
     const container = props.containerRef.current;
-    if (!container || !highlightsSupported()) {
-      setMatches({ matches: visibleResults([]), matchedQuery: query });
+    if (!container || !query || !highlightsSupported()) {
+      clearHighlights();
+      collectedQueryRef.current = query;
+      setActiveIndex(0);
+      setMatches({ matches: emptyResults, matchedQuery: query });
       setTargetFound(false);
       targetFoundRef.current = false;
       return;
     }
+    searchGeneration.current++;
     let indexed: TranscriptSearchResults | undefined;
     let live = true;
+    const highlight = new Highlight();
+    CSS.highlights.set(HIGHLIGHT_ALL, highlight);
+    let mounted: MountedTranscriptSearch | undefined;
     const refresh = () => {
       if (!live) return;
-      const ranges = collectMatchRanges(container, query);
-      let result = visibleResults(ranges);
-      if (indexed) {
-        const index = indexed;
-        const byRow = new Map<string, Range[]>();
-        const tail: Range[] = [];
-        for (const range of ranges) {
-          const row = range.startContainer.parentElement?.closest(".transcript-list__item[id]");
-          if (row) {
-            const group = byRow.get(row.id) ?? [];
-            group.push(range);
-            byRow.set(row.id, group);
-          } else {
-            tail.push(range);
-          }
-        }
-        result = {
-          pending: !index.complete,
-          length: index.length + tail.length,
-          ranges,
-          firstInTurn: index.firstInTurn,
-          at(ordinal) {
-            const hit = index.at(ordinal);
-            if (hit) return { ...hit, range: byRow.get(hit.rowId)?.[hit.occurrence] };
-            const range = tail[ordinal - index.length];
-            return range && { range };
-          },
-        };
-      }
+      const index = indexed;
+      const result: FindResults = {
+        pending: index && !index.complete,
+        length: index ? index.length + index.tailCount : mounted?.count("") ?? 0,
+        firstInTurn: index?.firstInTurn,
+        at(ordinal) {
+          const hit = index?.at(ordinal);
+          if (hit) return { ...hit, range: index?.range(hit.rowId, hit.occurrence) };
+          const range = index ? index.tailRange(ordinal - index.length) : mounted?.range("", ordinal);
+          return range && { range };
+        },
+      };
       setMatches({ matches: result, matchedQuery: query });
       if (collectedQueryRef.current !== query) {
         collectedQueryRef.current = query;
@@ -244,16 +232,26 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       targetFoundRef.current = found || Boolean(result.pending);
       setTargetFound(found);
     };
-    if (!windowSearch || !query) {
+    if (!windowSearch) {
+      let frame: number | undefined;
+      mounted = new MountedTranscriptSearch(container, query, highlight, () => "", () => {
+        if (frame === undefined) frame = requestAnimationFrame(() => { frame = undefined; refresh(); });
+      });
       refresh();
-      return;
+      return () => {
+        live = false;
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        mounted?.disconnect();
+      };
     }
     // Start paging only after the index has exhausted the loaded history.
     targetFoundRef.current = true;
+    CSS.highlights.delete(HIGHLIGHT_ACTIVE);
     setMatches(current => current.matchedQuery === query ? current : {
-      matches: { ...visibleResults([]), pending: true }, matchedQuery: query,
+      matches: { ...emptyResults, pending: true }, matchedQuery: query,
     });
-    windowSearch({ query, report: counts => {
+    windowSearch({ query, container, highlight, report: counts => {
+      if (!live) return;
       const becameComplete = counts.complete && !indexed?.complete;
       indexed = counts;
       refresh();
@@ -263,52 +261,58 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
     } });
     return () => {
       live = false;
+      searchGeneration.current++;
       windowSearch();
     };
   }, [query, props.refreshKey, props.containerRef, props.turnId, windowSearch]);
 
-  // Paint the highlights, and scroll the active match into view only when the
-  // operator asked for it. This effect re-runs on every transcript change —
-  // `collectMatchRanges` hands back a fresh array each time — so an
-  // unconditional scroll here is what made a live thread keep dragging the
-  // viewport back to a match nobody was looking at any more. Consume an intent
-  // only when the matching query and ordinal have committed together.
+  // The mounted index paints passive ranges. Move the active highlight as
+  // counts change, and consume a scroll intent only when its query and
+  // ordinal have committed together.
   useEffect(() => {
     if (!highlightsSupported()) {
       return;
     }
     const scrollRequested = scrollIntent && scrollIntent !== handledIntent.current
       && scrollIntent.query === matchedQuery && scrollIntent.index === activeIndex;
-    CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...matches.ranges));
+
     const active = matches.at(activeIndex);
     partialSelection.current = matches.pending && active?.rowId
       ? { query: matchedQuery, rowId: active.rowId, occurrence: active.occurrence ?? 0 } : undefined;
     if (!active) {
-      CSS.highlights.delete(HIGHLIGHT_ACTIVE);
+      if (CSS.highlights.has(HIGHLIGHT_ACTIVE)) CSS.highlights.delete(HIGHLIGHT_ACTIVE);
       return;
     }
-    const resolveRange = (row: HTMLElement) => {
-      const current = active.range;
-      return current?.startContainer.nodeType === Node.TEXT_NODE && row.contains(current.startContainer)
-        ? current : collectMatchRanges(row, collectedQueryRef.current)[active.occurrence ?? 0];
+    const range = active.range?.startContainer.isConnected ? active.range : undefined;
+    const paint = (match: Range) => {
+      if (!CSS.highlights.get(HIGHLIGHT_ACTIVE)?.has(match)) {
+        CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(match));
+      }
     };
-    const mounted = active.rowId ? document.getElementById(active.rowId) : undefined;
-    const range = active.rowId ? mounted && resolveRange(mounted) : active.range;
-    if (range) CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(range));
-    else CSS.highlights.delete(HIGHLIGHT_ACTIVE);
+    if (range) paint(range);
+    else if (CSS.highlights.has(HIGHLIGHT_ACTIVE)) CSS.highlights.delete(HIGHLIGHT_ACTIVE);
     if (!scrollRequested) return;
     handledIntent.current = scrollIntent;
+    const generation = searchGeneration.current;
+    const stillRequested = () => generation === searchGeneration.current && handledIntent.current === scrollIntent;
     const scroll = (match?: Range) => {
       if (!match) return;
       const anchor = match.startContainer.parentElement;
       if (!anchor) return;
-      CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(match));
+      paint(match);
       detachTranscriptBottomGlue(anchor);
       anchor.scrollIntoView({ block: "center", behavior: "smooth" });
     };
     if (range) scroll(range);
     else if (active.rowId) {
-      transcriptWindowIn(props.containerRef.current)?.reveal(active.rowId, row => scroll(resolveRange(row)));
+      transcriptWindowIn(props.containerRef.current)?.reveal(active.rowId, row => {
+        if (!stillRequested()) return;
+        // Reveal can land during layout, before the observer sees the mount.
+        // Resolve that occurrence once for the explicit navigation.
+        const current = matches.at(activeIndex)?.range;
+        scroll(current && row.contains(current.startContainer)
+          ? current : transcriptMatchRange(row, matchedQuery, active.occurrence));
+      });
     }
   }, [matches, matchedQuery, activeIndex, scrollIntent, props.containerRef]);
 
@@ -385,7 +389,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
     let virtualAnchor: Element | null = null;
     if (navigation && seedRowId) {
       navigation.reveal(seedRowId, row => {
-        virtualAnchor = collectMatchRanges(row, seed)[seedMatch?.occurrence ?? 0]?.startContainer.parentElement
+        virtualAnchor = transcriptMatchRange(row, seed, seedMatch?.occurrence)?.startContainer.parentElement
           ?? row.firstElementChild ?? row;
       });
     }
@@ -402,7 +406,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
           `[data-turn-id="${CSS.escape(turnId)}"]`,
         );
         for (const item of items) {
-          const node = collectMatchRanges(item as HTMLElement, seed)[0]
+          const node = transcriptMatchRange(item, seed)
             ?.startContainer;
           if (node) {
             cached = node instanceof Element ? node : node.parentElement;

@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom/vitest";
+import { appendAssistantText, assistantTextStream } from "../../../lib/assistant-text-stream";
 import { StrictMode } from "react";
-import ReactMarkdown from "react-markdown";
+import { MarkdownStreamContext, MarkdownTextBlock } from "../MarkdownTextBlock";
+import { setLiteralTailLength } from "../markdown-text-origin";
+import ReactMarkdown, { type ExtraProps } from "react-markdown";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { ThreadMarkdown as ProductionThreadMarkdown } from "../ThreadMarkdown";
@@ -441,4 +444,69 @@ it("keeps incremental parsing linear and skips re-rendering frozen details block
   } finally {
     spy.mockRestore();
   }
+});
+
+it("preserves the source origin of a growing text node after splicing frozen Markdown blocks", () => {
+  const message = { id: "live", type: "message", role: "assistant" } as const;
+  let pending = appendAssistantText(message, undefined, "First block.\n\nSecond block.\n\n**bold** tail");
+  const draw = () => (
+    <MarkdownRenderingOptionsProvider mathEnabled={false} incrementalEnabled>
+      <ProductionThreadMarkdown text={pending.text} stream={assistantTextStream(pending)} />
+    </MarkdownRenderingOptionsProvider>
+  );
+  const view = render(draw());
+  const tail = view.container.querySelector("p:last-child")!.lastChild!;
+  const append = vi.spyOn(tail as Text, "appendData");
+  for (let i = 1; i <= 4; i++) {
+    pending = appendAssistantText(message, pending, " growing");
+    view.rerender(draw());
+    expect(tail.textContent).toBe(" tail" + " growing".repeat(i));
+    expect(append).toHaveBeenCalledTimes(i);
+    expect(append).toHaveBeenLastCalledWith(" growing");
+  }
+  const shared = pending;
+  pending = appendAssistantText(message, shared, " left");
+  view.rerender(draw());
+  pending = appendAssistantText(message, shared, " replacement");
+  view.rerender(draw());
+  expect(tail.textContent).toBe(" tail" + " growing".repeat(4) + " replacement");
+  expect(append).toHaveBeenCalledTimes(5);
+});
+
+it.each([false, true])("matches a fresh render when appended prose splits into an autolink (incremental=%s)", incrementalEnabled => {
+  const entry = { id: "live", type: "message", role: "assistant" } as const;
+  let pending = appendAssistantText(entry, undefined, "**b**(");
+  const draw = () => (
+    <MarkdownRenderingOptionsProvider mathEnabled={false} incrementalEnabled={incrementalEnabled}>
+      <ProductionThreadMarkdown text={pending.text} stream={assistantTextStream(pending)} />
+    </MarkdownRenderingOptionsProvider>
+  );
+  const view = render(draw());
+  for (const delta of ["https", "://example.com)", " next"]) {
+    pending = appendAssistantText(entry, pending, delta);
+    view.rerender(draw());
+    const reference = render(<ProductionThreadMarkdown text={pending.text} />);
+    expect(view.container.querySelector("p")?.innerHTML).toBe(reference.container.querySelector("p")?.innerHTML);
+    reference.unmount();
+  }
+});
+
+it("replaces a transformed prefix when the same literal source suffix keeps growing", () => {
+  const lineage = {};
+  function block(transformed: string, literal: string) {
+    const offset = 10 + literal.length;
+    const node: NonNullable<ExtraProps["node"]> = {
+      type: "element", tagName: "p", properties: {}, children: [],
+      position: { start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: offset + 1, offset } },
+    };
+    setLiteralTailLength(node, literal.length);
+    return <MarkdownStreamContext.Provider value={lineage}>
+      <MarkdownTextBlock tag="p" node={node}>{transformed + literal}</MarkdownTextBlock>
+    </MarkdownStreamContext.Provider>;
+  }
+  const view = render(block("🔴 ", "word"));
+  const node = view.container.querySelector("p")!.firstChild!;
+  view.rerender(block("🔴 ", "words"));
+  view.rerender(block("🔵 ", "words!"));
+  expect(node.textContent).toBe("🔵 words!");
 });

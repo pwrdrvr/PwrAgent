@@ -1,4 +1,5 @@
 import { recordTranscriptAppend } from "./transcript-append";
+import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
 import {
   hydrationLifecycleChanged,
@@ -9205,15 +9206,14 @@ export function useThreadSessionState(params: {
             ? current.nextLiveEntrySequence
             : current.nextLiveEntrySequence + 1;
 
-          const nextMessage = withRendererSequence<AppServerThreadMessageEntry>({
+          const nextMessage = appendAssistantText(withRendererSequence<Omit<AppServerThreadMessageEntry, "text">>({
             type: "message",
             id: itemId,
             role: "assistant",
             phase,
             createdAt: previousMessage ? previousMessage.createdAt : Date.now(),
             ...(turn ? { turn } : {}),
-            text: (previousMessage?.text ?? "") + delta,
-          }, allocatedSequence);
+          }, allocatedSequence), previousMessage, delta);
           const bufferBrowserCompletion = isPendingCodexBrowserCompletion(nextMessage, event.backend);
           const browserCompletionDrafts = bufferBrowserCompletion
             ? new Map(current.browserCompletionDrafts).set(itemId, nextMessage)
