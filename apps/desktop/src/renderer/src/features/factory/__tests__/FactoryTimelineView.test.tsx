@@ -473,7 +473,10 @@ describe("FactoryTimelineView", () => {
     expect(screen.queryByRole("button", { name: /^Ready, not queued\b/ })).toBeNull();
   });
 
-  it("does not freeze background board updates while keyboard focus rests on a row", async () => {
+  // Clicking a row focuses it, and closing the Decision Drawer after a click
+  // puts focus back on it, so click focus must not hold refreshes. Keyboard
+  // focus does: see factory-pr-chip-interactions.property.test.tsx.
+  it("does not freeze background board updates while click focus rests on a row", async () => {
     const initialRows = makeRichBoardRows();
     const { rerender } = render(
       <FactoryTimelineView
@@ -485,10 +488,13 @@ describe("FactoryTimelineView", () => {
     );
 
     const readyRow = screen.getByRole("button", { name: /Cache resolved feature flags per request/ });
-    fireEvent.focus(readyRow);
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    fireEvent.pointerDown(readyRow);
+    act(() => { readyRow.focus(); });
+    expect(readyRow).toHaveFocus();
     expect(document.body.querySelector(".factory-timeline__hovercard")).not.toBeNull();
 
-    // Background refresh moving #431 out of Ready must apply immediately even while #431 remains focused.
+    // Background refresh moving #431 out of Ready must apply immediately even while #431 remains click-focused.
     const updatedRows = initialRows.map((r) =>
       r.pr?.number === 431
         ? {
