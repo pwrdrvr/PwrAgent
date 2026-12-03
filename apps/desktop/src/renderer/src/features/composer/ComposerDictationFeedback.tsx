@@ -1,5 +1,50 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
+import { MicIcon } from "../../icons";
+import {
+  DICTATION_PRICE,
+  type ActiveDictationProvider,
+} from "../../../../shared/audio-transcription";
 import type { ComposerDictationView, DictationLevelListener } from "./useComposerDictation";
+
+export function describeComposerDictationControl(
+  phase: ComposerDictationView["phase"],
+  provider: ActiveDictationProvider | undefined,
+): { label: string; tooltip: string } {
+  const idleLabel = provider === "apple"
+    ? "Dictate on-device"
+    : "Dictate with OpenAI";
+  const label = phase === "idle" ? idleLabel
+    : phase === "connecting" ? "Cancel dictation"
+      : phase === "listening" ? "Stop dictation"
+        : "Finishing dictation";
+  const tooltip = phase === "idle"
+    ? (provider === "apple"
+      ? "Dictate on-device · Free, local"
+      : `Dictate with OpenAI · ${DICTATION_PRICE}`)
+    : label;
+  return { label, tooltip };
+}
+
+export function ComposerDictationButton(props: {
+  phase: ComposerDictationView["phase"];
+  label: string;
+  tooltip: string;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`composer__toggle tooltip-target${props.phase === "idle" ? "" : " is-active"}`}
+      aria-label={props.label}
+      data-tooltip={props.tooltip}
+      disabled={props.disabled}
+      onClick={props.onClick}
+    >
+      <MicIcon size={15} aria-hidden="true" />
+    </button>
+  );
+}
 
 type LevelSource = (listener: DictationLevelListener) => () => void;
 

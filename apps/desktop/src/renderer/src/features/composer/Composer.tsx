@@ -250,7 +250,6 @@ import {
   PencilIcon,
   PlanIcon,
   PlayIcon,
-  MicIcon,
   PlusIcon,
   PullRequestIcon,
   StopIcon,
@@ -520,11 +519,12 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
-import { ComposerDictationFeedback } from "./ComposerDictationFeedback";
 import {
-  DICTATION_PRICE,
-  type ActiveDictationProvider,
-} from "../../../../shared/audio-transcription";
+  ComposerDictationButton,
+  ComposerDictationFeedback,
+  describeComposerDictationControl,
+} from "./ComposerDictationFeedback";
+import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 
 function isEditingOutsideComposer(): boolean {
   const focused = document.activeElement;
@@ -6800,16 +6800,10 @@ function useComposerController(props: ComposerProps) {
     sendAfterDictationRef.current = undefined;
     dictation.cancel();
   };
-  const dictationIdleLabel = props.dictationProvider === "apple"
-    ? "Dictate on-device"
-    : "Dictate with OpenAI";
-  const dictationIdleTooltip = props.dictationProvider === "apple"
-    ? "Dictate on-device · Free, local"
-    : `Dictate with OpenAI · ${DICTATION_PRICE}`;
-  const dictationLabel = dictation.phase === "idle" ? dictationIdleLabel
-    : dictation.phase === "connecting" ? "Cancel dictation"
-      : dictation.phase === "listening" ? "Stop dictation"
-        : "Finishing dictation";
+  const { label: dictationLabel, tooltip: dictationTooltip } = describeComposerDictationControl(
+    dictation.phase,
+    props.dictationProvider,
+  );
 
   useEffect(() => {
     if (!isReviewComposerOpen) {
@@ -17030,17 +17024,14 @@ function useComposerController(props: ComposerProps) {
 
   function renderDictationButton(): ReactNode {
     return (
-      <button
-        type="button"
-        className={`composer__toggle tooltip-target${dictation.phase === "idle" ? "" : " is-active"}`}
-        aria-label={dictationLabel}
-        data-tooltip={dictation.phase === "idle" ? dictationIdleTooltip : dictationLabel}
+      <ComposerDictationButton
+        phase={dictation.phase}
+        label={dictationLabel}
+        tooltip={dictationTooltip}
         disabled={dictation.phase === "finishing"
           || (dictation.phase === "idle" && (launchpadSubmitting || forking))}
         onClick={toggleDictation}
-      >
-        <MicIcon size={15} aria-hidden="true" />
-      </button>
+      />
     );
   }
 
