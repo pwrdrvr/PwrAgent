@@ -29,10 +29,12 @@ import {
 } from "./provider-automation-policy-service";
 import { createAntigravityAutomationPolicyRule } from "../acp/antigravity-automation-policy";
 import { getAntigravityBillingDetector } from "../acp/antigravity-billing-singleton";
+import { getAppleSpeechStatusCache } from "../apple-speech-transcription";
 
 let unsubscribeAuth: (() => void) | undefined;
 let unsubscribeManagedGitFailure: (() => void) | undefined;
 let unsubscribeAntigravityBilling: (() => void) | undefined;
+let unsubscribeAppleSpeech: (() => void) | undefined;
 let unregisterAntigravityAutomationRule: (() => void) | undefined;
 let desktopSettingsService: DesktopSettingsService | undefined;
 let commandDiscoveryClosed = false;
@@ -110,6 +112,8 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
       resolveActiveManagedGrokCommand,
       readAntigravityBillingStatus: () =>
         getAntigravityBillingDetector().getStatus({ canRefresh: true }),
+      readAppleSpeechStatus: () =>
+        getAppleSpeechStatusCache().getStatus({ canRefresh: true }),
       resolveAppVersion: () => app.getVersion(),
       secretStore,
       configPath,
@@ -146,6 +150,7 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
     };
     unsubscribeAuth = codexAuthState.subscribe(announceRuntimeChange);
     unsubscribeAntigravityBilling = antigravityBillingDetector.subscribe(announceRuntimeChange);
+    unsubscribeAppleSpeech = getAppleSpeechStatusCache().subscribe(announceRuntimeChange);
     // The full check of the selected release runs after startup; when it
     // rejects the release, Settings must stop showing it as healthy.
     unsubscribeManagedGitFailure = onManagedGitVerificationFailed(() => {
@@ -186,6 +191,8 @@ export function disposeDesktopSettingsService(): void {
   unsubscribeManagedGitFailure = undefined;
   unsubscribeAntigravityBilling?.();
   unsubscribeAntigravityBilling = undefined;
+  unsubscribeAppleSpeech?.();
+  unsubscribeAppleSpeech = undefined;
   unregisterAntigravityAutomationRule?.();
   unregisterAntigravityAutomationRule = undefined;
   desktopSettingsService = undefined;

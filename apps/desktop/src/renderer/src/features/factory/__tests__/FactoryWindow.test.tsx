@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
@@ -9,6 +10,8 @@ import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { readFactoryHandoffs, rememberFactoryHandoff } from "../factory-handoffs";
 import { FactoryDecisionInbox } from "../FactoryDecisionInbox";
 import { FactoryPolicyPanel, semiAutoPolicyPrPrompt } from "../FactoryPolicyPanel";
+import { factoryRows } from "../factory-board";
+import { FactoryKanbanView } from "../FactoryKanbanView";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
 import { assessmentMessage, preparationMessage } from "../prepare-for-merge";
@@ -202,7 +205,17 @@ it.each<[string, FactoryWorkItem, string]>([
 });
 
 function prRow(number: number) {
-  return screen.getByRole("button", { name: new RegExp(`^Improve cache ${number}\\s+#${number}\\b`) });
+  return boardCard(new RegExp(`^Improve cache ${number}\\s+#${number}\\b`));
+}
+
+/** A board card. With the drawer open, the board shows one column, so this switches it as an operator would. */
+function boardCard(name: RegExp) {
+  const switcher = screen.queryByRole("group", { name: "Board columns" });
+  for (const column of switcher ? within(switcher).getAllByRole("button") : []) {
+    if (screen.queryByRole("button", { name })) break;
+    fireEvent.click(column);
+  }
+  return screen.getByRole("button", { name });
 }
 
 async function confirmPublication(read: ReturnType<typeof depot>["read"]) {
@@ -295,7 +308,7 @@ it("distinguishes a mismatched candidate from an absent PR and clears the old co
   await confirmPublication(read);
   read.mockResolvedValueOnce({ ...list(2), candidate: { ...branch, publication: "mismatch" } });
   await click(screen.getByRole("button", { name: "Refresh evidence" }));
-  expect(screen.getByRole("button", { name: /does not match the local branch and target/i })).toBeVisible();
+  expect(boardCard(/does not match the local branch and target/i)).toBeVisible();
   await click(prRow(1));
   const drawer = within(screen.getByRole("complementary"));
   expect(drawer.getByText("The selected PR does not match the local branch and target.")).toBeVisible();
@@ -363,7 +376,7 @@ it("shows local head divergence even if the published head and target have not m
   read.mockResolvedValueOnce(result);
   await click(screen.getByRole("button", { name: "Refresh evidence" }));
 
-  expect(screen.getByRole("button", { name: /local and published heads differ/i })).toHaveAttribute("data-row-key", branch.outcomeId);
+  expect(boardCard(/local and published heads differ/i)).toHaveAttribute("data-row-key", branch.outcomeId);
   expect(prRow(1)).toHaveTextContent("Checks in progress");
 });
 
@@ -432,8 +445,11 @@ it.each([false, true])("reconciles linked A when reading B from a page with trun
     expect(prRow(1)).toHaveAttribute("data-row-key", branch.outcomeId);
     expect(prRow(1)).not.toHaveTextContent(/merged|closed/i);
   } else {
-    expect(screen.queryByRole("button", { name: /^Improve cache 1/ })).toBeNull();
-    expect(screen.getByRole("button", { name: /^fix\/focus/ })).toHaveAttribute("data-row-key", branch.outcomeId);
+    for (const column of within(screen.getByRole("group", { name: "Board columns" })).getAllByRole("button")) {
+      fireEvent.click(column);
+      expect(screen.queryByRole("button", { name: /^Improve cache 1/ })).toBeNull();
+    }
+    expect(boardCard(/^fix\/focus/)).toHaveAttribute("data-row-key", branch.outcomeId);
   }
   expect(read.mock.calls.map(([args]) => args.selection?.number)).toEqual([undefined, undefined, 1, 1, 2]);
 });
@@ -460,7 +476,7 @@ it.each([
 
   expect(prRow(1)).not.toHaveTextContent(oldStatus);
   if (linked) {
-    expect(screen.getByRole("button", { name: /^fix\/focus/ })).toHaveTextContent(notice!);
+    expect(boardCard(/^fix\/focus/)).toHaveTextContent(notice!);
   }
   await click(prRow(1));
   expect(read.mock.lastCall?.[0].selection).toMatchObject({ number: 1, expected: { headOid, baseOid } });
@@ -586,6 +602,72 @@ it("re-lists registered projects when the window regains focus without reading G
   expect(await screen.findByRole("option", { name: /^Cedar\b/ })).toBeVisible();
   expect(projects).toHaveBeenCalledTimes(3);
   expect(read).not.toHaveBeenCalled();
+});
+
+it("registers a pinned project only when selected and opens its board after registration", async () => {
+  const read = vi.fn(async () => list(2));
+  const pick = vi.fn();
+  const register = vi.fn()
+    .mockResolvedValueOnce({ ok: false, reason: "inaccessible", message: "Folder unavailable." })
+    .mockResolvedValueOnce({ ok: true, directoryKey: projectKey });
+  const pin = { key: projectKey, label: aster.label, path: aster.path, requiresRegistration: true };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: vi.fn().mockResolvedValueOnce([pin]).mockResolvedValue([aster]),
+    readFactoryProject: read, openFactoryThread: vi.fn(), pickDirectoryFromDisk: pick, registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+  const option = () => screen.findByRole("option", { name: /^Aster\b/ });
+  await option();
+  expect(register).not.toHaveBeenCalled();
+  await click(await option());
+  expect(await screen.findByRole("alert")).toHaveTextContent("Folder unavailable.");
+  expect(read).not.toHaveBeenCalled();
+  await click(screen.getByRole("button", { name: "Choose a project" }));
+  await click(await option());
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(register.mock.calls).toEqual([[{ path: aster.path }], [{ path: aster.path }]]);
+  expect(pick).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+});
+
+it("clears the active project when only its pin survives a relist", async () => {
+  const pin = { ...aster, requiresRegistration: true };
+  const projects = vi.fn().mockResolvedValueOnce([pin]).mockResolvedValueOnce([aster]).mockResolvedValue([pin]);
+  const autopilot = vi.fn().mockResolvedValue(undefined);
+  const publish = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: projects, readFactoryProject: async () => list(2), openFactoryThread: vi.fn(),
+    pickDirectoryFromDisk: vi.fn(), registerDirectoryFromDisk: async () => ({ ok: true, directoryKey: projectKey }),
+    factoryAutopilot: autopilot, publishOperatorFocus: publish,
+  });
+  render(<FactoryWindow />);
+  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBe(projectKey));
+  autopilot.mockClear();
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await click(await screen.findByRole("button", { name: "Choose a project" }));
+  expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
+  expect(autopilot).not.toHaveBeenCalled();
+  await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBeUndefined());
+});
+
+it("selects the canonical checkout on each successful pick of a pinned subfolder", async () => {
+  const cedar = { key: "directory:/example/cedar", path: "/example/cedar", label: "Cedar" };
+  const pin = { key: projectKey + "/docs", path: aster.path + "/docs", label: "Docs", requiresRegistration: true };
+  const register = vi.fn().mockResolvedValue({ ok: true, directoryKey: projectKey });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, cedar, pin], readFactoryProject: async () => list(2),
+    openFactoryThread: vi.fn(), pickDirectoryFromDisk: vi.fn(), registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
+  await click(await screen.findByRole("button", { name: "Project: Aster" }));
+  await click(await screen.findByRole("option", { name: /^Cedar\b/ }));
+  await click(await screen.findByRole("button", { name: "Project: Cedar" }));
+  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
+  expect(register).toHaveBeenCalledTimes(2);
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
 });
 
 it("adds a project from the first run and opens the board on it", async () => {
@@ -1173,6 +1255,113 @@ it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByRole("complementary")).toBeNull();
   expect(document.activeElement).toBe(prRow(4));
+});
+
+it("anchors the selected card's own Kanban column beside the open drawer in every column instead of the wrapped board", async () => {
+  const model = list(6);
+  model.pullRequests[0]!.activity = { checks: "passed" };
+  model.pullRequests[0]!.localState = { threads: [], agentRunning: false, snoozed: false, settled: false, mergeable: "conflicting" };
+  model.pullRequests[1]!.draft = true;
+  model.pullRequests[2]!.activity = { checks: "pending" };
+  model.pullRequests[3]!.activity = { checks: "passed" };
+  model.pullRequests[3]!.localState = {
+    threads: [], agentRunning: false, snoozed: false, settled: false, managedReview: "settled", mergeable: "mergeable",
+  };
+  model.pullRequests[4]!.activity = { checks: "pending" };
+  model.pullRequests[5]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false }],
+    agentRunning: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false,
+  };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    openFactoryThread: vi.fn(async () => {}),
+  });
+  const scrolled: Element[] = [];
+  const scrollIntoView = vi.fn(function scrollIntoView(this: Element, options?: ScrollIntoViewOptions | boolean) {
+    expect(options).toEqual({ block: "nearest" });
+    scrolled.push(this);
+  });
+  Object.defineProperty(Element.prototype, "scrollIntoView", { value: scrollIntoView, configurable: true, writable: true });
+
+  try {
+    render(<FactoryWindow />);
+    await load();
+    const queue = screen.getByRole("region", { name: "Outcomes" });
+    const primary = ["Needs you", "Draft / Building", "Checks & Review", "Ready to land"] as const;
+    const placements: [number, (typeof primary)[number]][] = [[1, "Needs you"], [2, "Draft / Building"], [3, "Checks & Review"], [4, "Ready to land"]];
+
+    for (const [number, column] of placements) {
+      await click(prRow(number));
+      expect(screen.getByRole("complementary")).toBeVisible();
+      // The open drawer never leaves the four columns to wrap: only the selected card's column is the board.
+      for (const other of primary) {
+        if (other === column) expect(within(queue).getByRole("region", { name: other })).toBeVisible();
+        else expect(within(queue).queryByRole("region", { name: other })).toBeNull();
+      }
+      const card = within(within(queue).getByRole("region", { name: column })).getByRole("button", { name: new RegExp(`^Improve cache ${number}\\b`) });
+      expect(card).toHaveAttribute("aria-expanded", "true");
+      expect(scrolled.at(-1)).toBe(card);
+      const switcher = within(queue).getByRole("group", { name: "Board columns" });
+      expect(within(switcher).getByRole("button", { pressed: true })).toHaveAccessibleName(new RegExp(`^${column.replace(" / Building", "")}\\b`));
+
+      // Escape restores the four-column board and focuses the selected card on it.
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("complementary")).toBeNull();
+      for (const other of primary) expect(within(queue).getByRole("region", { name: other })).toBeVisible();
+      expect(document.activeElement).toBe(prRow(number));
+    }
+
+    // ArrowUp/ArrowDown stay in the active column; ArrowLeft/ArrowRight move the rail to a neighbouring column.
+    await click(prRow(3));
+    prRow(3).focus();
+    fireEvent.keyDown(prRow(3), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(prRow(5));
+    fireEvent.keyDown(prRow(5), { key: "ArrowUp" });
+    expect(document.activeElement).toBe(prRow(3));
+    await act(async () => { fireEvent.keyDown(prRow(3), { key: "ArrowRight" }); });
+    expect(within(queue).getByRole("region", { name: "Ready to land" })).toBeVisible();
+    expect(document.activeElement).toBe(prRow(4));
+    await act(async () => { fireEvent.keyDown(prRow(4), { key: "ArrowLeft" }); });
+    expect(document.activeElement).toBe(prRow(3));
+    // Escape from a card in the rail closes the drawer as it does from the drawer.
+    fireEvent.keyDown(prRow(3), { key: "Escape" });
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(document.activeElement).toBe(prRow(3));
+    await click(prRow(3));
+
+    // The switcher shows another column without changing the selection, and a new selection re-anchors the rail.
+    const switcher = within(queue).getByRole("group", { name: "Board columns" });
+    await click(within(switcher).getByRole("button", { name: /^Needs you\b/ }));
+    expect(within(queue).getByRole("region", { name: "Needs you" })).toBeVisible();
+    expect(within(screen.getByRole("complementary")).getByRole("heading", { name: "Improve cache 3" })).toBeVisible();
+    await click(prRow(1));
+    await click(within(switcher).getByRole("button", { name: /^Snoozed\b/ }));
+    await click(within(within(queue).getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 6\b/ }));
+    expect(within(queue).getByRole("region", { name: "Snoozed / Intake" })).toBeVisible();
+    expect(within(switcher).getByRole("button", { pressed: true })).toHaveAccessibleName(/^Snoozed\b/);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Improve cache 6\b/ }));
+  } finally {
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  }
+});
+
+it("keeps the Snoozed / Intake shelf open for a shelf card selected without a click, so the closed drawer can return focus to it", () => {
+  const model = list(2);
+  model.pullRequests[1]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false }],
+    agentRunning: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false,
+  };
+  const rows = factoryRows(model, undefined, new Map());
+  const snoozed = rows.find((row) => row.pr?.number === 2)!;
+  // A voice or UI command selects the snoozed row: no card was clicked.
+  const view = render(<FactoryKanbanView rows={rows} selectedKey={snoozed.key} drawerOpen onSelect={() => {}} />);
+  expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 2\b/ })).toBeVisible();
+
+  view.rerender(<FactoryKanbanView rows={rows} onSelect={() => {}} />);
+  expect(screen.getByRole("button", { name: /Snoozed \/ Intake/ })).toHaveAttribute("aria-expanded", "true");
+  expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 2\b/ })).toBeVisible();
 });
 
 it("persists Kanban / List view selection across remounts", async () => {
@@ -3394,4 +3583,75 @@ it("queues cold-open focus_factory_item commands arriving before listFactoryProj
       }),
     }));
   });
+});
+
+it("resets Delivery loop surface when switching to a non-Linear project and isolates panel state by projectKey", async () => {
+  const birchKey = "directory:/example/birch";
+  const cedarKey = "directory:/example/cedar";
+  const birch = { key: birchKey, label: "Birch", path: "/example/birch", origin: { owner: "northwind-labs", repository: "Birch" } };
+  const cedar = { key: cedarKey, label: "Cedar", path: "/example/cedar", origin: { owner: "northwind-labs", repository: "Cedar" } };
+  const factoryDeliveryLoop = vi.fn(async (req: { action: string; projectKey: string }) => {
+    if (req.projectKey === projectKey) {
+      return {
+        projectKey,
+        linearConnected: true,
+        liveExecutionAvailable: false,
+        config: { ...defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "AST" }), enrolled: true },
+        issues: [],
+      };
+    }
+    if (req.projectKey === cedarKey) {
+      return {
+        projectKey: cedarKey,
+        linearConnected: true,
+        liveExecutionAvailable: false,
+        config: { ...defaultFactoryDeliveryLoopConfig(cedarKey, { linearTeamKey: "CDR" }), enrolled: true },
+        issues: [],
+      };
+    }
+    return {
+      projectKey: birchKey,
+      linearConnected: false,
+      liveExecutionAvailable: false,
+      config: defaultFactoryDeliveryLoopConfig(birchKey),
+      issues: [],
+    };
+  });
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, cedar, birch],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async (req: FactoryProjectReadRequest) => ({
+      ...list(0),
+      projectKey: req.projectKey,
+    })),
+    factoryDeliveryLoop,
+  });
+
+  render(<FactoryWindow />);
+  // Pick Aster from the multi-project picker, then open Delivery loop.
+  fireEvent.click(await screen.findByRole("option", { name: /Aster/ }));
+  const dlBtn = await screen.findByRole("button", { name: "Delivery loop" });
+  fireEvent.click(dlBtn);
+  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team AST/ })).toBeVisible();
+
+  // Start editing caps on Aster.
+  fireEvent.click(screen.getByRole("button", { name: "Edit caps" }));
+  fireEvent.click(screen.getByRole("button", { name: "Raise CI fixes (failed checks, conflicts) cap" }));
+  expect(screen.getByRole("button", { name: "Save caps" })).toBeEnabled();
+
+  // Switch to another Linear-connected project (Cedar): panel remounts by projectKey so dirty Edit caps resets.
+  fireEvent.click(screen.getByRole("button", { name: "Project: Aster" }));
+  fireEvent.click(await screen.findByRole("option", { name: /Cedar/ }));
+  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team CDR/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Save caps" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Edit caps" })).toBeVisible();
+
+  // Switch to non-Linear project (Birch): showDeliveryLoop automatically resets back to the board.
+  fireEvent.click(screen.getByRole("button", { name: "Project: Cedar" }));
+  fireEvent.click(await screen.findByRole("option", { name: /Birch/ }));
+  await waitFor(() => {
+    expect(screen.queryByRole("region", { name: "Delivery loop" })).not.toBeInTheDocument();
+  });
+  expect(screen.queryByRole("button", { name: "Delivery loop" })).not.toBeInTheDocument();
 });

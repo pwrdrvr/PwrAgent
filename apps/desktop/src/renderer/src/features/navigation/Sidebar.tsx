@@ -255,6 +255,7 @@ import {
   isThreadRemoteWorkHere,
 } from "./ThreadRowStatus";
 import { SelectedThreadDock } from "./SelectedThreadDock";
+import { isSettledThread } from "./paged-directory-presentation";
 import { completedStartInAttention } from "./pending-thread-starts";
 import { type BridgedHoverCard, sidebarPrCardBridge } from "../../lib/hover-card-bridge";
 import {
@@ -1466,7 +1467,7 @@ function SidebarContent(props: SidebarProps) {
     // scope passes through unchanged.
     const inScope = (key: string) => {
       const row = rowsByKey.get(key);
-      if (!row) return false;
+      if (!row || isSettledThread(row)) return false;
       if (!attentionScope) return true;
       // Approval and structured-input scopes are only offered when the owner
       // itself counted them, so its page already filtered them.
@@ -1597,7 +1598,7 @@ function SidebarContent(props: SidebarProps) {
         const thread = creation.awaitingCollection && creation.threadKey ? rowsByKey.get(creation.threadKey) : undefined;
         // A missing collection row can also mean the owner has yet to publish
         // it. Only known thread state establishes that the start left Attention.
-        return !thread || completedStartInAttention(thread, attentionScope);
+        return !thread || (!isSettledThread(thread) && completedStartInAttention(thread, attentionScope));
       });
       if (eligible.length !== creations.length) creations = eligible;
     }
@@ -1613,6 +1614,7 @@ function SidebarContent(props: SidebarProps) {
   const canStartFromList = !props.loading
     && props.backends.some((backend) => backend.available)
     && Boolean(onCreateThreadWithoutDirectory || onAddProjectDirectory);
+  const draftCount = Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length;
   const lensEmptyMessage = useMemo(
     () => (
       <p className="sidebar-empty">
@@ -1625,11 +1627,11 @@ function SidebarContent(props: SidebarProps) {
             // claim there is nothing to find.
             ? props.unassignedThreadDraftCount
               ? "Older drafts are available. Use Recover Draft in a composer to choose one."
-              : "No unsent replies."
+              : draftCount ? "No draft threads are visible here. Open a thread under Settled in its project to resume its draft." : "No unsent replies."
             : "No threads yet."}
       </p>
     ),
-    [props.browseMode, attentionScope, props.unassignedThreadDraftCount],
+    [props.browseMode, attentionScope, props.unassignedThreadDraftCount, draftCount],
   );
   // Handed to whichever list renders, which places it after its last row,
   // inside the scrolling lane; an empty lens shows it under its empty line.
@@ -1898,9 +1900,10 @@ function SidebarContent(props: SidebarProps) {
     jumpSelectionRef.current = selectedItemKey;
     if (jumpedThreadKey && selectedItemKey !== jumpedThreadKey) setJumpedThread(undefined);
   }, [jumpedThreadKey, selectedItemKey]);
-  const visitingThread = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
+  const visitingCandidate = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
     ? navigationThreadByKey.get(jumpedThreadKey) ?? jumpedThread
     : undefined;
+  const visitingThread = visitingCandidate && !isSettledThread(visitingCandidate) ? visitingCandidate : undefined;
 
   // The open thread, for the dock that stands in for its row once the row
   // has scrolled out of the list or has no place in it. The row's project
@@ -4542,10 +4545,10 @@ function SidebarContent(props: SidebarProps) {
                     // the rows can't disagree. Only Drafts counts: Updated and
                     // Created hold every thread, and Directories is a different
                     // unit — numbers there would say nothing you'd act on.
-                    count={mode === "drafts" ? Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length : undefined}
+                    count={mode === "drafts" ? draftCount : undefined}
                     countLabel={
                       mode === "drafts"
-                        ? formatDraftThreadCount(Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length)
+                        ? formatDraftThreadCount(draftCount)
                         : undefined
                     }
                     tooltipText={browseModeTooltips[mode]}

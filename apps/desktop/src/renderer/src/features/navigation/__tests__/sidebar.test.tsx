@@ -1726,6 +1726,17 @@ describe("Sidebar", () => {
     expect(onSetThreadParent).toHaveBeenCalledWith(child, "other", "codex", true);
   });
 
+  it("keeps a peer's promoted unread child when a local same-ID parent is settled", () => {
+    const child: NavigationThreadSummary = { ...sharedThread, id: "peer-child", title: "Peer review",
+      parentThreadId: sharedThread.id, federation: { instanceLabel: "Peer", peerStatus: "connected",
+        ref: { backend: "codex", threadId: "peer-child", target: { scope: "remote", instanceId: "peer" } } } };
+    const localParent = { ...sharedThread, settledAt: 10 };
+    render(<Sidebar backends={backends} browseMode="attention" directories={directories}
+      inboxThreads={[child]} threads={[child, localParent]} loading={false} onSelectThread={() => undefined}
+      onBrowseModeChange={() => undefined} onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    expect(screen.getByRole("button", { name: "Peer review" })).toBeInTheDocument();
+  });
+
   it("does not expose sub-thread disclosure controls for an older remote peer", () => {
     const remoteParent: NavigationThreadSummary = {
       ...sharedThread,
@@ -5711,6 +5722,15 @@ describe("Sidebar", () => {
         />,
       );
 
+    it("explains where a filed unsent draft can be resumed", () => {
+      render(<Sidebar backends={backends} browseMode="drafts" directories={directories} draftThreadKeys={draftThreadKeys}
+        inboxThreads={[]} threads={[{ ...draftThread, settledAt: 1 }]} loading={false}
+        onBrowseModeChange={() => undefined} onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined} onSelectThread={() => undefined} />);
+      expect(screen.getByRole("tab", { name: "Drafts, 1 thread with an unsent draft" })).toBeInTheDocument();
+      expect(screen.getByText(/under Settled in its project to resume its draft/)).toBeInTheDocument();
+    });
+
     it("lists only threads holding unsent composer text", () => {
       renderDrafts();
 
@@ -6292,6 +6312,7 @@ describe("Sidebar", () => {
       title: "Settled Parent",
       updatedAt: sharedThread.updatedAt,
       settledAt: 1_000,
+      subthreadsCollapsed: false,
       inbox: { inInbox: false },
     };
     const child: NavigationThreadSummary = {
@@ -6303,6 +6324,8 @@ describe("Sidebar", () => {
       inbox: { inInbox: false },
     };
     const threads = [parent, child];
+    const project: NavigationDirectorySummary = { ...directories[0]!,
+      threadKeys: threads.map((row) => `${row.source}:${row.id}`), settledCollapsed: false };
     const onSetThreadSettled = vi.fn(async (
       thread: NavigationThreadSummary,
       _settled: boolean,
@@ -6310,7 +6333,8 @@ describe("Sidebar", () => {
       backend: thread.source,
       threadId: thread.id,
     }));
-    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+    render(<Sidebar backends={backends} browseMode="directories"
+      directories={[project]}
       inboxThreads={threads} threads={threads} loading={false}
       onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
       onSetThreadParent={async () => undefined}
@@ -6318,6 +6342,7 @@ describe("Sidebar", () => {
       onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
 
     const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.click(screen.getByRole("button", { name: "PwrAgent" }));
     fireEvent.click(row("Settled Parent"), { metaKey: true });
     fireEvent.click(row("Tray Child"), { metaKey: true });
     fireEvent.contextMenu(row("Tray Child"));

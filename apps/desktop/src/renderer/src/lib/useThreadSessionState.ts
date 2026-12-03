@@ -2087,6 +2087,38 @@ const replayActivityMatches = new WeakMap<
   AppServerThreadEntry[],
   WeakMap<AppServerThreadActivityEntry, boolean>
 >();
+const replayActivityExactMatches = new WeakMap<
+  AppServerThreadEntry[],
+  WeakMap<AppServerThreadActivityEntry, boolean>
+>();
+
+/**
+ * The replay holds this live row under its own ids. A command-text or diff
+ * match cannot settle a row the read could not have seen: the same command
+ * run again matches the text of its earlier run.
+ */
+function hasExactReplayActivity(
+  entries: AppServerThreadEntry[],
+  optimistic: AppServerThreadActivityEntry,
+): boolean {
+  let matches = replayActivityExactMatches.get(entries);
+  if (!matches) {
+    matches = new WeakMap();
+    replayActivityExactMatches.set(entries, matches);
+  }
+  const cached = matches.get(optimistic);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const index = getReplayActivityIndex(entries);
+  const matched = index.activityIds.has(optimistic.id)
+    || (
+      optimistic.details.length > 0
+      && optimistic.details.every((detail) => index.byDetailId.has(detail.id))
+    );
+  matches.set(optimistic, matched);
+  return matched;
+}
 
 function hasMatchingReplayActivity(
   entries: AppServerThreadEntry[],
@@ -2248,7 +2280,9 @@ function pruneOptimisticEntries(
         return false;
       }
 
-      return !hasMatchingReplayActivity(response.replay.entries, entry);
+      return seenAfterCapture
+        ? !hasExactReplayActivity(response.replay.entries, entry)
+        : !hasMatchingReplayActivity(response.replay.entries, entry);
     }
 
     return !getReplayActivityIndex(response.replay.entries).entryIds.has(entry.id);
@@ -8892,13 +8926,33 @@ export function useThreadSessionState(params: {
                 || current.pendingAssistantMessage?.turn?.id === mergedUserMessageEntry.turn?.id
               )
             );
-            // A late-arriving non-steered opening prompt may reach the window
-            // after the agent's first reply. Only allocate a new live sequence
-            // for steered messages or turns with no prior live entries so a
-            // late opening prompt can still place itself above that reply by
-            // its earlier send timestamp.
+            // Only a turn's first user message opens it. Once the turn shows
+            // an acknowledged user message that could have opened it, this
+            // one was sent mid-turn, whether or not it carries the steered
+            // marker: Codex and Claude publish a steer as a plain user item.
+            // A pending copy is not evidence, since it may be this very
+            // prompt's own echo, and neither is a marked steer: a snapshot can
+            // hold one before the opening prompt's echo arrives.
+            const followsSameTurnUserMessage = Boolean(
+              mergedUserMessageEntry.turn?.id
+              && current.response?.replay.entries.some(
+                (entry) => entry.type === "message"
+                  && entry.role === "user"
+                  && entry.id !== mergedUserMessageEntry.id
+                  && !isPendingEntryId(entry.id)
+                  && !isSteeredMessage(entry)
+                  && entry.turn?.id === mergedUserMessageEntry.turn?.id,
+              )
+            );
+            // A late-arriving opening prompt may reach the window after the
+            // agent's first reply. Only allocate a new live sequence for
+            // mid-turn messages or turns with no prior live entries so a late
+            // opening prompt can still place itself above that reply by its
+            // earlier send timestamp.
             const shouldAllocateUserSequence =
-              isSteeredMessage(mergedUserMessageEntry) || !hasExistingSameTurnEntries;
+              isSteeredMessage(mergedUserMessageEntry)
+              || followsSameTurnUserMessage
+              || !hasExistingSameTurnEntries;
             const userSequence =
               readRendererSequence(mergedUserMessageEntry)
               ?? readRendererSequence(existingUserEntry)

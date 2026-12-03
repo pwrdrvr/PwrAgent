@@ -1,10 +1,12 @@
 import { useState, type FormEvent } from "react";
 import type { FactoryBranchSelection, FactoryProjectOption, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import { RefreshIcon } from "../../icons";
 import { ProjectPicker } from "../composer/ProjectPicker";
 import { FactoryObservationTime } from "./FactoryObservationTime";
+import type { FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
 
 export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
 
@@ -28,6 +30,10 @@ export function FactoryProjectBar(props: {
   adding?: AddProjectState;
   /** When the pull request inventory on the board was read from GitHub. */
   observedAt?: number;
+  /** When the selected project is Linear-connected, offer Board | Policy | Delivery loop. */
+  showSurfaceSwitch?: boolean;
+  surface?: FactorySurfaceMode;
+  onSelectSurface?: (surface: FactorySurfaceMode) => void;
 }) {
   const directories = props.projects.map((project) => ({
     key: project.key, kind: "directory" as const, label: project.label, path: project.path,
@@ -39,11 +45,12 @@ export function FactoryProjectBar(props: {
     <div className="factory-project-bar">
       {/* The picker's own "Add directory…" row registers a new project. */}
       <ProjectPicker value={value} directories={directories} portal defaultOpen={!props.selected} emptyLabel="Choose a project"
-        disabled={props.busy}
+        disabled={props.busy || props.adding?.busy}
         onPickFromDisk={props.adding?.add} picking={props.adding?.busy} pickError={props.adding?.error}
         onSelect={(directory) => {
           const project = props.projects.find((candidate) => candidate.key === directory.key);
-          if (project) props.onSelect(project);
+          if (project?.requiresRegistration) props.adding?.addPath(project.path);
+          else if (project) props.onSelect(project);
         }} />
       {props.adding?.error ? <span className="factory-warning" role="alert">{props.adding.error}</span> : null}
       {origin ? (
@@ -54,14 +61,50 @@ export function FactoryProjectBar(props: {
         <span className="factory-warning" role="status">No GitHub origin. Factory reads pull requests from origin.</span>
       ) : null}
       <span className="factory-project-bar__spacer" />
+      {props.showSurfaceSwitch && props.onSelectSurface ? (
+        <div className="factory-view-switch" role="group" aria-label="Factory surface">
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={(props.surface ?? "board") === "board"}
+            onClick={() => props.onSelectSurface!("board")}
+          >
+            Board
+          </button>
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={props.surface === "policy"}
+            onClick={() => props.onSelectSurface!("policy")}
+          >
+            Policy
+          </button>
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={props.surface === "delivery_loop"}
+            onClick={() => props.onSelectSurface!("delivery_loop")}
+          >
+            Delivery loop
+          </button>
+        </div>
+      ) : null}
+      {/* A read reports itself inside this row, never as a banner above the
+          board: the slot always holds the label's width, so refreshing or
+          selecting a card cannot reflow or re-wrap the toolbar. It is mounted
+          before any project is chosen, so the first read is announced too. */}
+      <span className="factory-refresh-status" data-testid="factory-refresh-status">
+        <span className="factory-context factory-refresh-status__sizer" aria-hidden="true">Refreshing…</span>
+        <span className="factory-context" aria-live="polite" aria-atomic="true">{props.busy ? "Refreshing…" : ""}</span>
+      </span>
       {props.observedAt !== undefined ? (
         <FactoryObservationTime label="Pull requests observed" value={props.observedAt} />
       ) : null}
       {origin ? (
         <button className="factory-icon-button tooltip-target" type="button" onClick={props.onRefresh}
           aria-label="Refresh pull requests" data-tooltip="Refresh pull requests"
-          disabled={props.busy || !props.online}>
-          <RefreshIcon size={14} />
+          aria-busy={props.busy || undefined} disabled={props.busy || !props.online}>
+          {props.busy ? <PendingSpinner pairing="paired" /> : <RefreshIcon size={14} />}
         </button>
       ) : null}
     </div>
@@ -69,7 +112,7 @@ export function FactoryProjectBar(props: {
 }
 
 /** Registers a folder through the composer's dialog, then names the project it became. */
-export type AddProjectState = { add: () => void; busy: boolean; error?: string };
+export type AddProjectState = { add: () => void; addPath: (path: string) => void; busy: boolean; error?: string };
 
 export function FactoryBranchForm(props: {
   scope?: FactoryScope;

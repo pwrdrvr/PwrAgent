@@ -13,6 +13,8 @@ import {
   FACTORY_PRIMARY_KANBAN_COLUMNS,
   factoryCardStatus,
   factoryKanbanColumn,
+  factoryKanbanRailColumn,
+  factoryKanbanRailColumns,
   factoryRows,
   factoryTrack,
   partitionKanbanRows,
@@ -328,5 +330,47 @@ describe("Factory Kanban column classification", () => {
     expect(factoryKanbanColumn(rows.find((row) => row.pr?.number === 21)!)).toBe("Draft / Building");
     expect(factoryKanbanColumn(rows.find((row) => row.key === localBranch.outcomeId)!)).toBe("Draft / Building");
     expect(FACTORY_PRIMARY_KANBAN_COLUMNS).not.toContain("Snoozed / Intake");
+  });
+});
+
+describe("Factory Kanban rail beside the detail drawer", () => {
+  it("shows the selected card's own column unless the operator picked another for this selection", () => {
+    fc.assert(fc.property(
+      fc.uniqueArray(fc.integer({ min: 1, max: 30 }), { maxLength: 6 }).chain((nums) =>
+        fc.tuple(
+          fc.tuple(...nums.map((n) => prArb(n))),
+          fc.array(intakeRunArb, { maxLength: 2 }),
+          fc.nat(8),
+          fc.option(fc.tuple(fc.constantFrom(...FACTORY_KANBAN_COLUMNS), fc.boolean()), { nil: undefined }),
+        ),
+      ),
+      ([prs, rawRuns, pick, rawChoice]) => {
+        const runs = rawRuns.filter((run, index) => rawRuns.findIndex((other) => other.id === run.id) === index);
+        const rows = factoryRows(makeProjection(prs), undefined, new Map<number, FactoryEvidenceSnapshot>(), runs);
+        const columns = partitionKanbanRows(rows);
+        const selected = rows[pick % Math.max(1, rows.length)];
+        const selectedKey = selected?.key;
+        const choice = rawChoice
+          ? { column: rawChoice[0], selectedKey: rawChoice[1] ? selectedKey : `${selectedKey ?? ""}:earlier` }
+          : undefined;
+        const rail = factoryKanbanRailColumn(columns, selectedKey, choice);
+        const switcher = factoryKanbanRailColumns(columns);
+
+        // The switcher always offers every primary column, and Snoozed / Intake while it holds rows.
+        expect(switcher.slice(0, FACTORY_PRIMARY_KANBAN_COLUMNS.length)).toEqual([...FACTORY_PRIMARY_KANBAN_COLUMNS]);
+        expect(switcher.includes("Snoozed / Intake")).toBe(columns["Snoozed / Intake"].length > 0);
+
+        if (choice && choice.selectedKey === selectedKey && switcher.includes(choice.column)) {
+          expect(rail).toBe(choice.column);
+        } else if (selected) {
+          // The rail holds the selected card, so it and its column header sit beside the drawer.
+          expect(rail).toBe(factoryKanbanColumn(selected));
+          expect(columns[rail].some((row) => row.key === selectedKey)).toBe(true);
+          expect(switcher).toContain(rail);
+        } else {
+          expect(FACTORY_PRIMARY_KANBAN_COLUMNS).toContain(rail);
+        }
+      },
+    ), { numRuns: 100 });
   });
 });

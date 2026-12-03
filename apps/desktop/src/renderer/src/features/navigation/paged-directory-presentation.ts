@@ -40,7 +40,7 @@ export type PagedDirectoryPresentation = {
   nextSnoozeWakeAt?: number;
   /** Settled roots, below Snoozed. Empty while the section is folded. */
   settledThreads: NavigationThreadSummary[];
-  /** The open thread when it is settled and its section is folded, drawn above that section's header. */
+  /** The open thread when it is settled and its section is folded, drawn below that section's header. */
   selectedSettledThreads: NavigationThreadSummary[];
   settledCollapsed: boolean;
   /** Owner count of the Settled section; zero draws no section. */
