@@ -764,6 +764,8 @@ export type ArchiveCleanupDiscoveryRequest = {
   /** Fresh global membership/overlays, with Git probes limited to this scope. */
   ownershipScope?: string;
   removalAdmission?: ArchiveWorkspaceAdmission;
+  /** A serial container repair needs current archived membership for its owner. */
+  verifyArchivedTarget?: boolean;
   /** Collects each identity row before overlay merging, for the fleet index. */
   fleetRows?: Array<{ backend: AppServerBackendKind; base: AppServerThreadSummary; overlay?: ThreadOverlayState; archived: boolean }>;
   onDiscoveryProgress?: (progress: MaintenanceDiscoveryProgress) => void;

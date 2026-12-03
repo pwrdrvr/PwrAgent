@@ -649,7 +649,44 @@ export class ArchiveCleanupInventory {
     }
     if (await this.refreshArchiveFleet(index, params.context) === "rebuilt") return;
     await this.readArchiveFleetCodexDelta(index, params.context, params.removalAdmission?.directoryFilter);
-    await this.refreshArchiveFleet(index, params.context);
+    if (await this.refreshArchiveFleet(index, params.context) === "rebuilt") return;
+    if (params.verifyArchivedTarget) await this.verifyArchiveFleetArchivedTarget(index, params);
+  }
+
+  private async verifyArchiveFleetArchivedTarget(index: ArchiveFleetIndex, params: ArchiveCleanupDiscoveryRequest): Promise<void> {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    const current = index.get(key);
+    if (!current?.archived) return;
+    const checkpoint = async () => { await params.context?.checkpoint(); };
+    let archived: AppServerThreadSummary | undefined;
+    if (params.backend === "codex") {
+      // Active recency does not expose a deletion from the archived set.
+      // Recheck the target's provider cwd without repeating a fleet scan.
+      const cwd = current.base.projectKey;
+      if (cwd) {
+        await checkpoint();
+        const page = await this.context.providers.codex.listArchiveCleanupThreadsPage!({
+          archived: true, cwd, limit: 100, checkpoint, directoryFilter: async () => false,
+        });
+        archived = page.threads.find((row) => row.id === params.threadId);
+        if (!archived && !page.nextCursor?.trim()) {
+          throw new Error("Archived thread metadata was not found at the candidate workspace; the container was kept.");
+        }
+      }
+      if (!archived) {
+        index.requestRebuild("archived target outside the bounded workspace read");
+        await this.refreshArchiveFleet(index, params.context);
+        return;
+      }
+    } else if (params.backend === "claude") {
+      const thread = await this.context.providers.claude.readListedThreadSummary(params.threadId);
+      if (thread?.archivedAt) archived = thread;
+    } else if (isAcpBackendId(params.backend)) {
+      const session = this.context.providers.acp.getSession(params.backend, params.threadId);
+      if (session && session.archivedAt !== undefined) archived = this.context.providers.acp.sessionToThreadSummary(session);
+    }
+    if (!archived) throw new Error("Archived thread metadata was not found; the container was kept.");
+    await index.upsert(this.archiveFleetRow(params.backend, archived, current.overlay, true));
   }
 
   /** Git and cwd enrichment for related rows only, as the complete read did. */

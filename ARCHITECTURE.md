@@ -457,6 +457,10 @@ written near it. Otherwise scoped Git observations stay job-local. Broad repair
 discovers candidates across all archived workspaces with one complete,
 uncached read, then processes that candidate list through queued removals.
 The serial empty-container pass retains its fleet index between candidates.
+When admission reuses the index, it rechecks the candidate's archived
+membership. Codex uses one archived page scoped to the provider cwd. If that
+page has more results and does not contain the owner, admission reads the
+complete fleet again. Claude and ACP recheck the owner by identity.
 Adapters without paged archive discovery keep their aggregate read contract.
 The fleet index is the only inventory shared within a batch.
 
@@ -495,7 +499,8 @@ What the reservation serializes, and what it cannot:
   read, and direct filesystem or Git use of the checkout by something that is not a
   thread. The archive service still rechecks Git's lock immediately before
   removal. An unreported provider removal keeps the checkout protected until
-  the next batch reads the fleet.
+  the next batch reads the fleet. The empty-container pass also detects a
+  missing archived owner during its membership check and keeps the container.
 
 Archive snapshot preparation and the final lock recheck resolve only the
 target's Git admin directory. The checkout's `.git` file, the admin entry's

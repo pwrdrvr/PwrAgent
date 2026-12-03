@@ -480,7 +480,7 @@ export class ThreadArchiveCoordinator {
   private readonly archiveRestoreAdmissions = new PerKeyAsyncLock();
   private readonly threadArchiveOperations = new Map<string, Promise<ArchiveThreadResponse>>();
 
-  private readonly archiveCleanupCompletions = new Map<string, { promise: Promise<ArchiveThreadResponse>; archivedAt: number }>();
+  private readonly archiveRequestCompletions = new Map<string, { promise: Promise<ArchiveThreadResponse>; archivedAt: number }>();
 
   private readonly cancelledArchiveCleanupKeys = new Set<string>();
 
@@ -1770,7 +1770,7 @@ export class ThreadArchiveCoordinator {
       await this.cancelAndWaitArchiveCleanups(key);
       await previous?.catch(() => {});
     }
-    const queued = this.archiveCleanupCompletions.get(key);
+    const queued = this.archiveRequestCompletions.get(key);
     if (queued && request.backgroundCleanup) {
       accepted();
       return { backend: request.backend ?? "codex", threadId: request.threadId, archivedAt: queued.archivedAt, cleanup: [], cleanupPending: true };
@@ -1848,7 +1848,7 @@ export class ThreadArchiveCoordinator {
         preserveWorktrees: request.preserveWorktrees, messagingCleanup });
       finishMutation?.(true);
       return await this.observeArchiveCleanupCompletion(completion, {
-        backend, threadId: request.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup,
+        backend, threadId: request.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup, trackArchiveRequest: true,
       });
     }
     if (isAcpBackendId(backend)) {
@@ -1915,7 +1915,8 @@ export class ThreadArchiveCoordinator {
     finishMutation?.(codexRolloutMissing ? undefined : true);
     await this.observeReleasedArchiveReference(backend, result.threadId, true);
     return await this.observeArchiveCleanupCompletion(completion, {
-      backend, threadId: result.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup, mustComplete: codexRolloutMissing,
+      backend, threadId: result.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup,
+      mustComplete: codexRolloutMissing, trackArchiveRequest: true,
     });
   }
 
@@ -2152,7 +2153,7 @@ export class ThreadArchiveCoordinator {
 
   private async observeArchiveCleanupCompletion(completion: Promise<ArchiveThreadResponse>, params: {
     backend: AppServerBackendKind; threadId: string; archivedAt: number; backgroundCleanup?: boolean; mustComplete?: boolean;
-    reporting?: "background";
+    reporting?: "background"; trackArchiveRequest?: boolean;
   }): Promise<ArchiveThreadResponse> {
     const { backend, threadId, archivedAt } = params;
     // Register the result/error observer before returning a background ack.
@@ -2166,11 +2167,13 @@ export class ThreadArchiveCoordinator {
       }
       throw error;
     });
-    const key = buildThreadIdentityKey(backend, threadId);
-    this.archiveCleanupCompletions.set(key, { promise: observed, archivedAt });
-    void observed.then(() => {}, () => {}).finally(() => {
-      if (this.archiveCleanupCompletions.get(key)?.promise === observed) this.archiveCleanupCompletions.delete(key);
-    });
+    if (params.trackArchiveRequest) {
+      const key = buildThreadIdentityKey(backend, threadId);
+      this.archiveRequestCompletions.set(key, { promise: observed, archivedAt });
+      void observed.then(() => {}, () => {}).finally(() => {
+        if (this.archiveRequestCompletions.get(key)?.promise === observed) this.archiveRequestCompletions.delete(key);
+      });
+    }
     if (!params.backgroundCleanup) return await observed;
     void observed.then(async (response) => {
       if (this.context.lifecycle.closed) return;
@@ -2585,7 +2588,7 @@ export class ThreadArchiveCoordinator {
     const completion = this.enqueueArchiveCleanup({ backend: params.backend, threadId: params.threadId, archivedAt, codexRolloutMissing: false,
       preserveWorktrees: params.preserveWorktrees, messagingCleanup: {} });
     finishMutation?.(true);
-    return await this.observeArchiveCleanupCompletion(completion, { ...params, archivedAt });
+    return await this.observeArchiveCleanupCompletion(completion, { ...params, archivedAt, trackArchiveRequest: true });
   }
 
   private async restoreAcpThread(params: {
@@ -3785,7 +3788,9 @@ export class ThreadArchiveCoordinator {
         this.archiveWorktreeRemovalAdmissions.add(scopedAdmission);
         this.archiveWorkspaceOwnership.beginAdmission(scope);
         try {
-          const current = await this.cleanupInventory.findThreadForArchiveCleanup({ ...candidate, context, ownershipScope: containerPath, removalAdmission: scope });
+          const current = await this.cleanupInventory.findThreadForArchiveCleanup({
+            ...candidate, context, ownershipScope: containerPath, removalAdmission: scope, verifyArchivedTarget: true,
+          });
           await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
           scope.reserve(this.archiveWorkspaceMutations());
           const ownedPaths = [current.thread.projectKey, ...current.thread.linkedDirectories.map(linkedDirectoryWorktreePath)];
@@ -5105,6 +5110,6 @@ export class ThreadArchiveCoordinator {
 
   private isAcknowledgedArchiveCleanupNotification(backend: AppServerBackendKind, notification: AppServerNotification): boolean {
     return notification.method === "thread/archived"
-      && this.archiveCleanupCompletions.has(buildThreadIdentityKey(backend, notification.params.threadId));
+      && this.archiveRequestCompletions.has(buildThreadIdentityKey(backend, notification.params.threadId));
   }
 }
