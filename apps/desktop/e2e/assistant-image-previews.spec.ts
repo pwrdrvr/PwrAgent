@@ -35,6 +35,10 @@ function markdownImagePath(filePath: string): string {
 
 async function expectLoaded(image: Locator): Promise<void> {
   await expect(image).toBeVisible();
+  // Transcript images load lazily near the viewport. A placed image renders
+  // inside its reply, so after a reload scrolls to the bottom it can sit above
+  // the viewport until something brings it into view.
+  await image.scrollIntoViewIfNeeded();
   await expect.poll(() => image.evaluate((element) => {
     const img = element as HTMLImageElement;
     return img.complete && img.naturalWidth > 0;
