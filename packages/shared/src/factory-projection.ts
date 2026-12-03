@@ -5,6 +5,8 @@ import type { FactoryWorkItem } from "./factory-work-item";
 export const FACTORY_PROJECT_PAGE_LIMIT = 25;
 
 export interface FactoryProjectOption {
+  /** Local pin offered for explicit registration by the desktop picker. */
+  requiresRegistration?: true;
   key: string;
   label: string;
   path: string;

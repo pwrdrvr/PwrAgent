@@ -1887,6 +1887,11 @@ function SettingsSectionBody(props: {
           models: { audioTranscriptionEnabled },
         });
       }}
+      onAudioTranscriptionProviderChange={async (audioTranscriptionProvider) => {
+        return await props.settings.writeConfig({
+          models: { audioTranscriptionProvider },
+        });
+      }}
       onAudioTranscriptionApiKeyIdChange={async (audioTranscriptionApiKeyId) => {
         return await props.settings.writeConfig({
           models: { audioTranscriptionApiKeyId },

@@ -114,6 +114,11 @@ for (const theme of themes) {
       await row(2).click();
       await expect(drawer.getByRole("heading", { name: "Update documentation 2", exact: true })).toBeFocused();
       await expect(row(2)).toContainText("Checks failed");
+      if (!baseline) {
+        // Beside the drawer the board shows the selected card's column; row 1 stays in Checks & Review.
+        await queue.getByRole("group", { name: "Board columns", exact: true })
+          .getByRole("button", { name: /^Checks & Review\b/ }).click();
+      }
       await expect(row(1)).toContainText(baseline ? "Checks failed" : "Open to read evidence");
       expect(await calls()).toEqual([null, 1, 2]);
       if (captureDir) {

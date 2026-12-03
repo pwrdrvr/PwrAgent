@@ -4300,8 +4300,10 @@ class DesktopAppServerService {
     return threads;
   }
 
-  async listFactoryProjects(): Promise<FactoryProjectOption[]> {
-    const projects = (await this.getOverlayStore().listDirectoryLaunchpads()).flatMap((project) =>
+  async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    const store = this.getOverlayStore();
+    const launchpads = await store.listDirectoryLaunchpads();
+    const projects = launchpads.flatMap((project) =>
       project.directoryKind === "directory" && project.registeredAt !== undefined
         && project.directoryPath && project.federationTarget?.scope !== "remote"
         ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath }]
@@ -4315,7 +4317,7 @@ class DesktopAppServerService {
     for (const [path, cached] of this.factoryOrigins) {
       if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(path);
     }
-    return await Promise.all(projects.map(async (project) => {
+    const registered = await Promise.all(projects.map(async (project) => {
       let cached = this.factoryOrigins.get(project.path);
       if (!cached) {
         cached = { at: now, origin: readFactoryOrigin(project.path).catch(() => undefined) };
@@ -4341,6 +4343,21 @@ class DesktopAppServerService {
         ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),
       };
     }));
+    if (!includePinned) return registered;
+
+    const byKey = new Map(launchpads.map((row) => [row.directoryKey, row]));
+    const options: FactoryProjectOption[] = [...registered];
+    for (const pin of Object.values(await store.readAllDirectoryOverlays())) {
+      if (!pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
+      const row = byKey.get(pin.directoryKey);
+      if (row && (row.registeredAt != null || row.hiddenFromDirectoryList
+        || row.directoryKind !== "directory" || row.federationTarget?.scope === "remote")) continue;
+      const folder = pin.directoryKey.slice("directory:".length);
+      if (!path.isAbsolute(folder)) continue;
+      options.push({ key: pin.directoryKey, label: row?.directoryLabel ?? path.basename(folder),
+        path: folder, requiresRegistration: true });
+    }
+    return options;
   }
 
   getForgeCiClient(): ForgeCiClient {

@@ -237,8 +237,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     queries, and the row's unpinned counts still include settled threads
     (`settledUnpinnedRootCount` and `settledUnpinnedThreadCount` give their
     share), so an older viewer lists them where they were.
-  - Updated and Created still list every thread. Attention drops a settled
-    thread because Settle marks it read and refuses one that is working.
+  - Only the project’s Settled section lists a filed thread and its tray.
+    Attention, Drafts, Updated, and Created exclude them even when unread.
+    Filing a thread preserves its local draft.
   - **Settle Unpinned…** on a project's menu (also on a right-click of its
     Unpinned divider) lists the idle Unpinned roots by title as the owner
     counts them, says how many busy ones stay, and settles exactly the

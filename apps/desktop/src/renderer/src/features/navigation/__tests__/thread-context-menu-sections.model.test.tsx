@@ -6,6 +6,7 @@ import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import type { NavigationDirectorySummary, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/thread-settle";
+import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
 
 /**
@@ -69,11 +70,6 @@ const backends: BackendSummary[] = [{
 }];
 
 const directory = { id: "dir-a", label: "PwrAgent", path: "/fixture/PwrAgent", kind: "local" as const };
-const directories: NavigationDirectorySummary[] = [{
-  key: "directory:/fixture/PwrAgent", kind: "directory", label: "PwrAgent", path: "/fixture/PwrAgent",
-  threadKeys: ["codex:thread-1", "codex:thread-child"], needsAttentionCount: 0, latestUpdatedAt: 2,
-}];
-
 function threadsFor(input: Scenario): NavigationThreadSummary[] {
   const granted: FederationCapability[] = ["turn_control", "thread_navigation",
     ...(input.owner === "peer-settle" ? [THREAD_SETTLE_FEDERATION_CAPABILITY as FederationCapability] : [])];
@@ -117,14 +113,19 @@ async function replay(input: Scenario) {
   cleanup();
   const done = async () => undefined;
   const threads = threadsFor(input);
+  const target = threads[0]!;
+  const project: NavigationDirectorySummary = {
+    key: "directory:/fixture/PwrAgent", kind: "directory", label: directory.label, path: directory.path,
+    threadKeys: threads.map(threadSummaryIdentityKey), needsAttentionCount: 0, latestUpdatedAt: 2, settledCollapsed: false,
+  };
   render(
     <Sidebar
       backends={backends}
-      browseMode="recents"
-      directories={directories}
+      browseMode={target.settledAt !== undefined ? "directories" : "recents"}
+      directories={[project]}
       inboxThreads={threads}
       loading={false}
-      selectedItemKey={undefined}
+      selectedItemKey={target.settledAt !== undefined ? threadSummaryIdentityKey(target) : undefined}
       threads={threads}
       onBrowseModeChange={() => undefined}
       onCreateThread={done}
@@ -189,5 +190,8 @@ it("sets Settle apart from Remove from My List on a peer's row with no pin item"
 });
 
 it("keeps one separator between every pair of sections, whatever the row offers", async () => {
-  await fc.assert(fc.asyncProperty(scenario, replay), { numRuns: 5 });
+  await fc.assert(fc.asyncProperty(scenario, replay), {
+    numRuns: 5,
+    examples: [[{ owner: "local", pinned: false, settled: true, child: false, inInbox: false, handlers: none }]],
+  });
 }, 30_000);

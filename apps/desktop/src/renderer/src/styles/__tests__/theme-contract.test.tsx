@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appStyleRules, parseStyleRules } from "./css-style-rules";
@@ -150,6 +150,31 @@ let appCssRules: CssRule[] | undefined;
 function collectAppCssRules(): CssRule[] {
   appCssRules ??= collectRules(css);
   return appCssRules;
+}
+
+const APP_CSS_SHEET = "styles/app.css";
+
+/** Every renderer stylesheet, `app.css` and the feature sheets beside their
+ *  components, each tagged with its `/`-separated path from the renderer
+ *  source root on every platform. `app.css` reuses the copy read above. */
+const rendererStylesheets: { sheet: string; source: string }[] = readdirSync(
+  path.resolve(testDir, "../.."),
+  { recursive: true, withFileTypes: true },
+)
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+  .map((entry) => {
+    const file = path.join(entry.parentPath, entry.name);
+    const sheet = path.relative(path.resolve(testDir, "../.."), file).split(path.sep).join("/");
+    return { sheet, source: sheet === APP_CSS_SHEET ? css : readFileSync(file, "utf8") };
+  });
+
+/** `collectRules` over every renderer stylesheet, each rule tagged with its sheet. */
+function collectRendererCssRules(): (CssRule & { sheet: string })[] {
+  return rendererStylesheets.flatMap(({ sheet, source }) =>
+    sheet === APP_CSS_SHEET
+      ? collectAppCssRules().map((rule) => ({ ...rule, sheet }))
+      : collectRules(source).map((rule) => ({ ...rule, sheet })),
+  );
 }
 
 /**
@@ -994,9 +1019,48 @@ describe("Tangerine Terminal theme contract", () => {
       expect(frame).toContain("border: 1px solid var(--border-subtle);");
       expect(frame).not.toContain("--danger");
     }
+
+    // Seven dialogs share these action rules. The (0,1,1) tone rule once
+    // outranked `.button--danger`, so Detach drew neutral; it may size every
+    // button but must exempt the danger action from its tone.
+    const actionButton = extractRuleBody(css, ".pr-detach-warning-dialog__actions button");
+    expect(actionButton).not.toMatch(/(^|\s)(border|border-color|background|background-color|color)\s*:/);
     expect(
-      extractRuleBody(css, ".pr-detach-warning-dialog__actions .button--danger"),
-    ).toContain("border-color: var(--danger-border);");
+      extractRuleBody(css, ".pr-detach-warning-dialog__actions button:where(:not(.button--danger))"),
+    ).toContain("border-color: var(--border-subtle);");
+  });
+
+  it("tones every destructive button through one unscoped .button--danger", () => {
+    // `.button--danger` was once selected only under the detach-PR dialog, so
+    // the Delete profile and Delete key confirms that also carried it drew as
+    // plain buttons. Five other classes each restated the tone their own way.
+    const rules = rendererStylesheets.flatMap(({ sheet, source }) =>
+      parseStyleRules(source).map((rule) => ({ ...rule, sheet })),
+    );
+
+    const base = rules.filter((rule) => rule.selectors.includes(".button--danger"));
+    expect(base.map((rule) => [rule.sheet, rule.atRules])).toEqual([[APP_CSS_SHEET, []]]);
+    expect(base[0]?.body).toContain("border-color: var(--danger-border);");
+    expect(base[0]?.body).toContain("color: var(--danger-text);");
+
+    // Any other rule that selects the modifier may size or place it, never
+    // retone it. A `:not(.button--danger)` exemption does not select it.
+    const retones = rules
+      .filter((rule) => rule.selectors.some((selector) => {
+        const selects = selector.replace(/:not\([^)]*\)/g, "");
+        return /\.button--danger\b/.test(selects) && !selects.startsWith(".button--danger:");
+      }))
+      .filter((rule) => !rule.selectors.includes(".button--danger"))
+      .filter((rule) => /(^|\s|;)(border|border-color|background|background-color|color)\s*:/.test(rule.body))
+      .map((rule) => `${rule.sheet}: ${rule.selectors.join(", ")}`);
+    expect(retones).toEqual([]);
+
+    const retired = /\.(settings-danger-button|resources-button--danger|research-button--danger|env-button--danger|composer__action-button--danger)\b/;
+    expect(
+      rules
+        .filter((rule) => rule.selectors.some((selector) => retired.test(selector)))
+        .map((rule) => `${rule.sheet}: ${rule.selectors.join(", ")}`),
+    ).toEqual([]);
   });
 
   it("keeps the Codex config warning card neutral with a readable amber eyebrow", () => {
@@ -1019,7 +1083,9 @@ describe("Tangerine Terminal theme contract", () => {
     // amber tint turned the Codex config warning into a beige panel in
     // blue-light (#2620). The accent tokens follow each theme's own hue and
     // stay allowed; the update banner frames itself in them on purpose.
-    const rules = collectAppCssRules();
+    // Feature stylesheets count too: the API key banners tinted their frames
+    // in api-keys-settings.css, which an app.css-only sweep never read.
+    const rules = collectRendererCssRules();
     const frames: string[][] = [];
     for (const rule of rules) {
       const fixed = /(?:^|[;{\s])position:\s*fixed\b/.test(rule.body);
@@ -1054,7 +1120,7 @@ describe("Tangerine Terminal theme contract", () => {
       }
       for (const [, property, value] of rule.body.matchAll(frameDeclaration)) {
         if (statusTone.test(value)) {
-          offenders.push(`app.css:${rule.line} ${rule.selector} { ${property}: ${value.trim()} }`);
+          offenders.push(`${rule.sheet}:${rule.line} ${rule.selector} { ${property}: ${value.trim()} }`);
         }
       }
     }

@@ -63,12 +63,16 @@ export function expandNavigationRemoteOwner(page: NavigationQueryPage): Navigati
     ...(page.directories ? { directories: page.directories.map(disclose) } : {}),
     ...(page.selectionDirectory ? { selectionDirectory: disclose(page.selectionDirectory) } : {}),
     entries: page.entries.map((entry) => {
-      const placement = entry.placement.kind === "child"
+      let placement = entry.placement.kind === "child"
         && !entry.placement.parent.ownerInstanceId
         ? { ...entry.placement, parent: {
           ...entry.placement.parent, ownerInstanceId: owner.instanceId,
         } }
         : entry.placement;
+      if (placement.kind === "root" && placement.directoryAncestors?.some((ref) => !ref.ownerInstanceId)) {
+        placement = { ...placement, directoryAncestors: placement.directoryAncestors.map((ref) =>
+          ref.ownerInstanceId ? ref : { ...ref, ownerInstanceId: owner.instanceId }) };
+      }
       if (entry.row.ref.ownerInstanceId && entry.row.ref.ownerInstanceId !== owner.instanceId) {
         return placement === entry.placement ? entry : { ...entry, placement };
       }

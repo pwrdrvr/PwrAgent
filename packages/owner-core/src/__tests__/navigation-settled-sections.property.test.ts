@@ -1,4 +1,5 @@
 import fc from "fast-check";
+import { NavigationQueryStore } from "../navigation-query-store";
 import { describe, expect, it } from "vitest";
 import type {
   NavigationQuery,
@@ -152,6 +153,8 @@ describe("Settled sections in a project", () => {
       const { inSettled, section, displayParent } = model(nodes);
       const hasSettledDemand = navigationSettledThreadResolver(snapshot);
       expect(threads.map(hasSettledDemand)).toEqual(nodes.map((_, i) => inSettled(i)));
+      expect(entries(snapshot, { kind: "lens", lens: "inbox" }).map(({ row }) => row.id).sort())
+        .toEqual(threads.filter((_row, i) => !inSettled(i)).map((row) => row.id).sort());
       const { drawn, trayCounts, projectedRows } = draw(snapshot, { settled: "exclude" });
       expect(drawn.map((row) => row.thread).sort()).toEqual(nodes.map((_, i) => id(i)).sort());
       for (const row of drawn) {
@@ -378,9 +381,26 @@ function drawSpread(snapshot: NavigationSnapshot, dir: 0 | 1) {
 }
 
 describe("Settled sections across projects", () => {
+  it("keeps an unread child visible when a second project lists it outside its settled parent's tray", () => {
+    const root = { dir: 0 as const, root: true, parent: -1, native: false, pinned: false, settled: true };
+    const snapshot = spreadIndex([root, { ...root, dir: 1, root: false, parent: 0, settled: false }]);
+    snapshot.directories[0]!.threadKeys.push("codex:t1");
+    snapshot.threads[1]!.inbox = { inInbox: true };
+    expect(drawSpread(snapshot, 0).drawn.map((row) => row.section)).toEqual(["settled", "settled"]);
+    expect(drawSpread(snapshot, 1).drawn.map((row) => row.section)).toEqual(["unpinned"]);
+    for (const lens of ["inbox", "recents", "attention"] as const) {
+      const page = projectNavigationQuery({ index: snapshot, request: request({ kind: "lens", lens }) });
+      expect(page.entries.map(({ row, placement }) => [row.id, placement.kind])).toEqual([["t1", "root"]]);
+      expect(page.counts.review).toBe(1);
+    }
+  });
+
   it("files each project's threads by that project's trays, and never draws a native sub-agent", () => {
     fc.assert(fc.property(spreadForests, (nodes) => {
       const snapshot = spreadIndex(nodes);
+      const visible = entries(snapshot, { kind: "lens", lens: "inbox" }).map(({ row }) => row.id).sort();
+      expect(visible).toEqual(nodes.flatMap((node, i) =>
+        !node.native && !spreadModel(nodes, node.dir).inSettled(i) ? [id(i)] : []).sort());
       const rows = projectNavigationQuery({ index: snapshot, request: request({ kind: "directory-index" }) }).directories!;
       for (const dir of [0, 1] as const) {
         const m = spreadModel(nodes, dir);
@@ -411,4 +431,40 @@ describe("Settled sections across projects", () => {
       }
     }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
   });
+});
+
+it("keeps a settled, unread tray out of ordinary sidebar pages and their Attention badge", () => {
+  const root = { root: true, parent: -1, pinned: false, settled: true };
+  const nodes = [root, { ...root, root: false, parent: 0, settled: false }, { ...root, settled: false }];
+  const snapshot = index(buildThreads(nodes, true).map((row) => ({ ...row, inbox: { inInbox: true } })));
+  const identities = snapshot.threads.map((thread) => ({ backend: thread.source, threadId: thread.id }));
+  const queries: NavigationQuery[] = [
+    ...(["attention", "inbox", "recents"] as const).map((lens) => ({ kind: "lens" as const, lens })),
+    { kind: "exact", identities, includeAncestry: true, settled: "exclude" },
+  ];
+  for (const query of queries) expect(entries(snapshot, query).map(({ row }) => row.id)).toEqual(["t2"]);
+  expect(entries(snapshot, { kind: "children", parent: identities[0]!, settled: "exclude" })).toEqual([]);
+  expect(projectNavigationQuery({ index: snapshot, request: request({ kind: "directory-index" }) }).counts.review).toBe(1);
+});
+
+function readTrayWithFiledChild() {
+  const root = { root: true, parent: -1, pinned: false, settled: false };
+  const snapshot = index(buildThreads([root, { ...root, root: false, parent: 0, settled: true }], true));
+  const store = new NavigationQueryStore();
+  return (query: NavigationQuery) => store.readPage({ scopeKey: "viewer", request: request(query), loadIndex: async () => snapshot });
+}
+
+it("accepts an unscoped active tray through the store", async () => {
+  const read = readTrayWithFiledChild();
+  const page = await read({ kind: "children", parent: { backend: "codex", threadId: "t0" }, settled: "exclude" });
+  expect(page.entries).toEqual([]);
+});
+
+it("keeps a parent's disclosure count at zero when its only child is filed", async () => {
+  const read = readTrayWithFiledChild();
+  const queries: NavigationQuery[] = [
+    { kind: "lens", lens: "inbox" }, { kind: "lens", lens: "recents" },
+    { kind: "exact", identities: [{ backend: "codex", threadId: "t0" }], includeAncestry: true },
+  ];
+  for (const query of queries) expect((await read(query)).entries[0]?.row.ordinaryChildCount).toBe(0);
 });

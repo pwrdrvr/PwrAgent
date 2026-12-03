@@ -232,3 +232,17 @@ it("gives exact owner rows their position in the native parent's complete child 
     }
   }));
 });
+
+it("reports the in-project ancestors of a selected snoozed root before its tray splits", () => {
+  const index = inventory([1, 0, 0, 0], [-1, 0, 1, 2]);
+  index.threads[3]!.snoozedUntil = 100;
+  const exact = (threadId: string) => project({ ...index, evaluatedAt: 50 }, {
+    kind: "exact", identities: [{ backend: "codex", threadId }], includeAncestry: true, ancestryScope: "directory",
+  }).entries;
+  const detached = exact("thread-3");
+  expect(detached.map(({ row }) => row.id)).toEqual(["thread-3"]);
+  expect(detached[0]!.placement).toEqual({ kind: "root", directoryAncestors: [
+    { backend: "codex", threadId: "thread-2" }, { backend: "codex", threadId: "thread-1" },
+  ] });
+  expect(exact("thread-1")[0]!.placement).toEqual({ kind: "root", directoryAncestors: [] });
+});

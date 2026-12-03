@@ -105,6 +105,23 @@
   white-space: nowrap;
 }
 
+/* The label and an invisible copy share one grid cell, so the slot is as wide
+   idle as busy and the row wraps the same way either way. */
+.factory-refresh-status {
+  display: inline-grid;
+  flex: none;
+  justify-items: end;
+}
+
+.factory-refresh-status > * {
+  grid-area: 1 / 1;
+}
+
+/* Shares .factory-context typography with the live label it sizes. */
+.factory-refresh-status__sizer {
+  visibility: hidden;
+}
+
 /* Flat icon button, the same 28px box as the main window's toolbar. */
 .factory-icon-button {
   display: inline-flex;
@@ -236,6 +253,15 @@
 
 .factory-screen[data-drawer="true"] .factory-workspace {
   grid-template-columns: minmax(0, 1fr) minmax(350px, 44%);
+}
+
+/* The Kanban board shows one column beside the drawer, so the drawer takes
+   the room the other columns gave up. Narrow windows keep the full-width
+   drawer below. */
+@container (width > 760px) {
+  .factory-screen[data-drawer="true"][data-board-layout="rail"] .factory-workspace {
+    grid-template-columns: minmax(340px, 38%) minmax(0, 1fr);
+  }
 }
 
 .factory-queue {
@@ -1192,6 +1218,36 @@
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+}
+
+/* With the drawer open: the selected card's column and a switcher to the
+   others, in place of the four columns that would wrap out of sight. */
+.factory-kanban-grid[data-layout="rail"] {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+
+.factory-kanban-rail__switcher,
+.factory-kanban-grid[data-layout="rail"] .factory-kanban-column__header {
+  position: sticky;
+  z-index: 1;
+  background: var(--bg-app);
+}
+
+.factory-kanban-rail__switcher {
+  top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-block: 6px 10px;
+}
+
+.factory-kanban-grid[data-layout="rail"] .factory-kanban-column__header {
+  top: var(--factory-rail-switcher, 0px);
+}
+
+.factory-kanban-grid[data-layout="rail"] .factory-card {
+  scroll-margin-block: calc(var(--factory-rail-switcher, 0px) + var(--factory-rail-header, 0px) + 8px) 8px;
 }
 
 .factory-kanban-column__header h2 {

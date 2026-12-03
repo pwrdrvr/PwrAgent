@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type NavigationDirectorySummary, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/thread-settle";
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { tabEscapes } from "../../../test/tab-walk";
@@ -312,11 +312,16 @@ describe("Thread hover card Settle split button", () => {
     const onSetThreadSnooze = vi.fn(async () => ({ backend: "codex" as const, threadId: "x" }));
 
     const threads = [idleThread, activeThread, settledThread, snoozedThread, legacyPeerThread, capablePeerThread];
+    const directory: NavigationDirectorySummary = {
+      key: "directory:/fixture/cards", kind: "directory", label: "Cards", path: "/fixture/cards",
+      threadKeys: threads.map(threadSummaryIdentityKey), needsAttentionCount: 0, settledCollapsed: false, snoozedCollapsed: false,
+    };
     render(
       <Sidebar
         backends={[CODEX_BACKEND]}
-        browseMode="inbox"
-        directories={[]}
+        browseMode="directories"
+        directories={[directory]}
+        selectedItemKey={threadSummaryIdentityKey(idleThread)}
         inboxThreads={threads}
         loading={false}
         snoozeClockNow={BASE_NOW}

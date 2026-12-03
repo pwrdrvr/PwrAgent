@@ -92,7 +92,7 @@ import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contr
 import { FEDERATION_SERVICES_CHANNEL } from "../shared/ipc";
 import {
   DICTATION_AUDIO_CHANNEL, DICTATION_CANCEL_CHANNEL, DICTATION_EVENT_CHANNEL,
-  DICTATION_FINISH_CHANNEL, DICTATION_START_CHANNEL,
+  DICTATION_FINISH_CHANNEL, DICTATION_INSTALL_APPLE_ASSETS_CHANNEL, DICTATION_START_CHANNEL,
   type DictationApi, type DictationEvent,
 } from "../shared/audio-transcription";
 import {
@@ -1646,6 +1646,7 @@ const desktopApi = Object.freeze({
     audio: (id, pcm) => ipcRenderer.invoke(DICTATION_AUDIO_CHANNEL, id, pcm),
     finish: (id) => ipcRenderer.invoke(DICTATION_FINISH_CHANNEL, id),
     cancel: (id) => ipcRenderer.invoke(DICTATION_CANCEL_CHANNEL, id),
+    installAppleAssets: () => ipcRenderer.invoke(DICTATION_INSTALL_APPLE_ASSETS_CHANNEL),
     onEvent: (callback) => {
       const listener = (_event: Electron.IpcRendererEvent, value: DictationEvent) => callback(value);
       ipcRenderer.on(DICTATION_EVENT_CHANNEL, listener);

@@ -13,6 +13,7 @@ import type {
   NavigationRelativePinMove,
   PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { isSettledThread } from "./paged-directory-presentation";
 import { comparePinnedThreads, isKeptAtTopThread, isPinnedThread } from "@pwragent/shared/thread-pins";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import { PinIcon } from "../../icons";
@@ -278,7 +279,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     const children = childrenByParentKey.get(parentKey) ?? [];
     const key = entry.key;
     const row = threadByKey.get(key);
-    if (row && !children.some((child) => threadSummaryIdentityKey(child) === key)) children.push(row);
+    if (row && !isSettledThread(row) && !children.some((child) => threadSummaryIdentityKey(child) === key)) children.push(row);
     childrenByParentKey.set(parentKey, children);
   }
   const canSetSubthreadsCollapsed = Boolean(props.onSetSubthreadsCollapsed);

@@ -18,6 +18,7 @@
     "build:headless": "node ./scripts/build-headless.mjs",
     "start:headless": "node out/headless/index.js",
     "build:native:dock": "node ./scripts/build-dock-tile-plugin.mjs",
+    "build:native:speech": "node ./scripts/build-speech-transcriber.mjs",
     "capture:codex-usage": "tsx ./scripts/capture-codex-usage-protocol.ts",
     "postbuild": "node ./scripts/check-main-bundle-boundary.mjs",
     "dev": "node ./scripts/dev.mjs --",

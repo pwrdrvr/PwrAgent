@@ -161,12 +161,15 @@ mac:
   helperRendererBundleId: com.pwrdrvr.pwragent.helper.Renderer
   helperGPUBundleId: com.pwrdrvr.pwragent.helper.GPU
   helperPluginBundleId: com.pwrdrvr.pwragent.helper.Plugin
+  extraResources:
+    - from: build/native/speech-transcriber
+      to: PwrAgentSpeechTranscriber
   extraFiles:
     - from: build/native/PwrAgentDockTilePlugin.plugin
       to: PlugIns/PwrAgentDockTilePlugin.plugin
   extendInfo:
     NSCameraUsageDescription: "PwrAgent uses your camera only when you enable camera cues during live voice. Frames are analyzed on this machine."
-    NSMicrophoneUsageDescription: "PwrAgent uses your microphone only when you start live voice for a coding thread."
+    NSMicrophoneUsageDescription: "PwrAgent uses your microphone only when you start live voice or composer dictation."
     NSHumanReadableCopyright: "Copyright © 2026 PwrDrvr LLC."
     NSLocalNetworkUsageDescription: "PwrAgent connects to Federation gateways and other services you configure on your local network."
     NSDownloadsFolderUsageDescription: "PwrAgent saves incoming Federation files in your Downloads folder when you enable incoming files."
