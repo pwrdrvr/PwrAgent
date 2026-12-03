@@ -225,11 +225,13 @@ it("puts the caret at the end of a draft typed before switching away", async () 
   ]);
 });
 
+// A rendered fixture, so CI keeps five runs (see the property-testing
+// budget). A local search raised this to 300 with no new counterexample.
 it("opens every thread with the caret at the end of its draft", async () => {
   await fc.assert(fc.asyncProperty(scenario, replayThreadEntryCaret), {
-    numRuns: Number(process.env.MBT_RUNS ?? 5),
+    numRuns: 5,
   });
-}, process.env.MBT_RUNS ? 0 : 20_000);
+}, 20_000);
 
 function mountUnfocusedDraft(draft: string) {
   function Harness(props: { focusRequest?: FocusRequest }) {
