@@ -4,8 +4,10 @@ import fc from "fast-check";
  * Layout rules for the capped, scrolling bands above a composer: the thread
  * view's `.composer__band` and the Star Map chat card's
  * `.star-map-chat-card__band`. Both draw overflow fades with sticky
- * `::before` / `::after` boxes, and both can hold a single dictation line,
- * such as "No speech was transcribed." after an empty dictation.
+ * `::before` / `::after` boxes. The composer's band can hold a single
+ * dictation line, such as "No speech was transcribed." after an empty
+ * dictation; the card's band holds sub-agent strips, decision batches and
+ * queued turns, never dictation feedback.
  *
  * - R1: the band scrolls exactly as far as its rows overflow it, and not at
  *   all when they fit.
@@ -61,17 +63,16 @@ export const regressionBands: Array<{ name: string; scenario: BandScenario }> = 
     name: "a lone dictation error",
     scenario: { band: "composer", rows: [{ kind: "dictation", phase: "idle", lines: 0, error: NO_SPEECH }], scroll: 0 },
   },
-  // Any one-line row did the same, including the first line of a transcript
-  // while dictation finishes.
+  // Any one-line row did the same, including the lone "Connecting…" status.
   {
     name: "a lone status line",
     scenario: { band: "composer", rows: [{ kind: "dictation", phase: "connecting", lines: 0 }], scroll: 0 },
   },
-  // The chat card's band shares the fade rules; there the overflow was under
-  // a pixel, enough to turn the bottom fade on.
+  // The chat card's band shares the fade rules, so a row shorter than its
+  // 24px fade scrolled there too.
   {
-    name: "a lone dictation error in the chat card",
-    scenario: { band: "star-map", rows: [{ kind: "dictation", phase: "idle", lines: 0, error: NO_SPEECH }], scroll: 0 },
+    name: "a lone short row in the chat card",
+    scenario: { band: "star-map", rows: [{ kind: "block", height: 17 }], scroll: 0 },
   },
 ];
 
@@ -102,17 +103,24 @@ const dictationRow: fc.Arbitrary<BandRow> = fc.oneof(
   }),
 );
 
-export const bandScenario: fc.Arbitrary<BandScenario> = fc.record({
-  band: fc.constantFrom("composer" as const, "star-map" as const),
-  // The composer renders one dictation row; the others stand in for the
-  // band's other rows, from a hairline to a tall queued turn.
-  rows: fc.tuple(
-    fc.array(fc.record({ kind: fc.constant("block" as const), height: fc.integer({ min: 4, max: 140 }) }), { maxLength: 6 }),
-    fc.option(dictationRow, { nil: undefined }),
-  ).filter(([blocks, dictation]) => blocks.length > 0 || dictation !== undefined)
-    .map(([blocks, dictation]): BandRow[] => (dictation ? [...blocks, dictation] : blocks)),
-  scroll: fc.oneof(fc.constant(0), fc.constant(1), fc.double({ min: 0, max: 1, noNaN: true })),
-});
+// Stand-ins for the bands' other rows, from a hairline to a tall queued turn.
+const blockRows = (minLength: number) => fc.array(
+  fc.record({ kind: fc.constant("block" as const), height: fc.integer({ min: 4, max: 140 }) }),
+  { minLength, maxLength: 6 },
+);
+const scrollFraction = fc.oneof(fc.constant(0), fc.constant(1), fc.double({ min: 0, max: 1, noNaN: true }));
+
+export const bandScenario: fc.Arbitrary<BandScenario> = fc.oneof(
+  // The composer renders its one dictation row last, nearest the input.
+  fc.record({
+    band: fc.constant("composer" as const),
+    rows: fc.tuple(blockRows(0), fc.option(dictationRow, { nil: undefined }))
+      .filter(([blocks, dictation]) => blocks.length > 0 || dictation !== undefined)
+      .map(([blocks, dictation]): BandRow[] => (dictation ? [...blocks, dictation] : blocks)),
+    scroll: scrollFraction,
+  }),
+  fc.record({ band: fc.constant("star-map" as const), rows: blockRows(1), scroll: scrollFraction }),
+);
 
 export function bandLayoutViolations(measured: BandMeasurement): string[] {
   const violations: string[] = [];

@@ -80,14 +80,17 @@ export function useComposerDictation(
   // its own. The other errors stay until the operator acts: they say what to
   // fix, or hold a transcript to copy. Keyed on the view itself, so anything
   // that replaces the notice first (a new dictation, an error, another
-  // thread) cancels the dismissal instead of being erased by it.
+  // thread) cancels the dismissal instead of being erased by it. A render
+  // alone never restarts the timer, whatever `schedule` the caller passes.
+  const latestSchedule = useRef(schedule);
+  latestSchedule.current = schedule;
   useEffect(() => {
     if (view.phase !== "idle" || view.error !== NO_SPEECH_NOTICE || view.text) return;
-    return schedule(
+    return latestSchedule.current(
       () => setView((state) => (state === view ? { phase: "idle" } : state)),
       NO_SPEECH_NOTICE_MS,
     );
-  }, [schedule, view]);
+  }, [view]);
 
   async function toggle(): Promise<void> {
     if (!api) return;

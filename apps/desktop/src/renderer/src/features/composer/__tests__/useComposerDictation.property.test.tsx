@@ -212,8 +212,10 @@ async function replayNoticeCommands(commands: NoticeCommand[]): Promise<void> {
     },
   };
   const clock = manualClock();
+  // A new scheduler on every render, as an inline caller would pass: a
+  // rerender must not restart the notice's time.
   const hook = renderHook(
-    ({ scope }) => useComposerDictation(api, scope, () => true, clock.schedule),
+    ({ scope }) => useComposerDictation(api, scope, () => true, (run, ms) => clock.schedule(run, ms)),
     { initialProps: { scope: "thread-1" } },
   );
   let scope = 1;
@@ -286,6 +288,14 @@ it("keeps an error that replaced the notice past the notice's time", () =>
     { kind: "wait", ms: 1_000 },
     { kind: "failed dictation" },
     { kind: "wait", ms: NO_SPEECH_NOTICE_MS },
+  ]));
+
+it("dismisses the notice on time while the composer rerenders", () =>
+  replayNoticeCommands([
+    { kind: "empty dictation" },
+    { kind: "wait", ms: NO_SPEECH_NOTICE_MS - 1_000 },
+    { kind: "rerender" },
+    { kind: "wait", ms: 1_000 },
   ]));
 
 it("gives a repeated notice its full time", () =>

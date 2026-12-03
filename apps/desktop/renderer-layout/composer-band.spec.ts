@@ -4,8 +4,8 @@ import { expect, test } from "@playwright/test";
 import { bandLayoutViolations, bandScenario, regressionBands, type BandScenario } from "./composer-band-oracles";
 
 /**
- * The bands above a composer, holding the real dictation feedback, in real
- * layout. A band holding only "No speech was transcribed." showed a
+ * The bands above a composer in real layout, the composer's holding the
+ * real dictation feedback. A band holding only "No speech was transcribed." showed a
  * scrollbar, cut the line and faded it: the overflow fades were 24px sticky
  * boxes whose margins cancelled their height in flow, but scrollable
  * overflow counts the box, which reached past a single 17px line. The

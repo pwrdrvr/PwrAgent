@@ -130,7 +130,8 @@ in-memory IPC bridge that records the PTY grid and emits terminal events.
   bounds, checks grip hit targets and resize distances, and compares the
   painted grid with the PTY size after fitting.
 - The composer band model mounts the real dictation feedback in the thread
-  composer's band and the Star Map chat card's band. It runs three fixed
+  composer's band, and short and tall rows in both that band and the Star
+  Map chat card's band, which shares its overflow fades. It runs three fixed
   regressions and five generated cases, and checks that a band scrolls only
   as far as its rows overflow, fades only the edges with rows past them,
   and that a live transcript scrolls only past six lines. Set `MBT_RUNS` to
