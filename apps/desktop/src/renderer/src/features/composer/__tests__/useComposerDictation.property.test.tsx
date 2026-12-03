@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
-import { useComposerDictation } from "../useComposerDictation";
+import { READY_TONE_SETTLE_BATCHES, useComposerDictation } from "../useComposerDictation";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
 
@@ -11,8 +11,10 @@ const HELD_BATCHES = 20;
 
 type Step = "provider opens" | "provider ready" | "microphone opens" | "audio";
 
-// The operator is told "Listening" and hears the ready tone only when the
-// provider accepts audio AND the microphone has delivered some. Audio captured
+// The operator is told "Listening" only when the provider accepts audio AND
+// the microphone has delivered some. The ready tone plays once listening and
+// the microphone has delivered enough audio for a Bluetooth headset's audio
+// route to settle; a fast provider must not play it into that gap. Audio captured
 // while the provider was still connecting is not lost: the newest two seconds
 // reach the provider first, in order, followed by everything captured after.
 it("announces listening exactly when the provider and a delivering microphone are both ready", async () => {
@@ -57,6 +59,7 @@ it("announces listening exactly when the provider and a delivering microphone ar
         const beforeReady: number[] = [];
         const afterReady: number[] = [];
         let batch = 0;
+        let delivered = 0;
         for (const step of steps) {
           await act(async () => {
             if (step === "provider opens") {
@@ -70,6 +73,7 @@ it("announces listening exactly when the provider and a delivering microphone ar
             } else if (step === "audio" && onAudio) {
               // The microphone cannot deliver before capture was requested.
               done.audio = true;
+              delivered++;
               batch = (batch + 1) % 256;
               (done.providerReady ? afterReady : beforeReady).push(batch);
               onAudio(new Uint8Array([batch, 0]));
@@ -78,7 +82,8 @@ it("announces listening exactly when the provider and a delivering microphone ar
           // Capture is requested when the provider opens or becomes ready.
           const listening = done.providerReady && done.microphoneOpen && done.audio;
           expect(hook.result.current.phase).toBe(listening ? "listening" : "connecting");
-          expect(playReadyTone).toHaveBeenCalledTimes(listening ? 1 : 0);
+          const settled = delivered >= READY_TONE_SETTLE_BATCHES;
+          expect(playReadyTone).toHaveBeenCalledTimes(listening && settled ? 1 : 0);
         }
         await act(async () => {});
         expect(sent).toEqual(done.providerReady ? [...beforeReady.slice(-HELD_BATCHES), ...afterReady] : []);
@@ -86,7 +91,12 @@ it("announces listening exactly when the provider and a delivering microphone ar
         hook.unmount();
       }
     },
-  ), { numRuns: 40 });
+  ), {
+    numRuns: 40,
+    // An on-device provider is ready as soon as the microphone delivers its
+    // first batch; the tone used to play then, inside a headset's route switch.
+    examples: [[[], ["provider opens", "audio", "microphone opens", "provider ready"]]],
+  });
 });
 
 it("tracks committed delta and replaceable volatile tail accurately across mixed events", async () => {

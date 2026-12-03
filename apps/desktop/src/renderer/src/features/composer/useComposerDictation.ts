@@ -19,6 +19,9 @@ type Recording = {
   apiReady: boolean;
   // The microphone has delivered audio, not merely been opened.
   microphoneLive: boolean;
+  // Audio batches the microphone has delivered.
+  delivered: number;
+  toned: boolean;
   // Audio captured before the provider session was ready.
   held: Uint8Array[];
   flushingHeld: boolean;
@@ -36,6 +39,12 @@ const MAX_AUDIO_BATCHES = 10;
 // the provider session finishes connecting, small enough to send in one burst.
 const MAX_HELD_BATCHES = 20;
 const MICROPHONE_SILENT_MS = 5_000;
+// Opening a Bluetooth headset's microphone (AirPods) moves the headset from
+// its playback profile to its call profile, and audio played while that
+// switch settles is lost. A provider that is ready the moment the microphone
+// delivers (on-device Apple Speech) would play its tone into that gap, so
+// the tone waits for half a second of delivered audio.
+export const READY_TONE_SETTLE_BATCHES = 5;
 
 export function useComposerDictation(
   api: DictationApi | undefined,
@@ -112,6 +121,8 @@ export function useComposerDictation(
       captureStarted: false,
       apiReady: false,
       microphoneLive: false,
+      delivered: 0,
+      toned: false,
       held: [],
       flushingHeld: false,
       inFlight: Promise.resolve(),
@@ -133,14 +144,19 @@ export function useComposerDictation(
       });
     };
     // Listening is announced only once both halves work: the provider accepts
-    // audio and the microphone is delivering it.
+    // audio and the microphone is delivering it. The tone follows once the
+    // audio route has settled.
     const announceListening = () => {
       if (!isCurrent(current) || current.finishing) return;
       if (!current.capture || !current.apiReady || !current.microphoneLive) return;
-      if (current.announced) return;
-      current.announced = true;
-      current.capture.playReadyTone();
-      setView((state) => ({ ...state, phase: "listening" }));
+      if (!current.announced) {
+        current.announced = true;
+        setView((state) => ({ ...state, phase: "listening" }));
+      }
+      if (!current.toned && current.delivered >= READY_TONE_SETTLE_BATCHES) {
+        current.toned = true;
+        current.capture.playReadyTone();
+      }
     };
     const startCapture = async () => {
       if (current.captureStarted) return;
@@ -150,6 +166,7 @@ export function useComposerDictation(
           if (!isCurrent(current)) return;
           publishLevel(levelListeners.current, pcm);
           current.microphoneLive = true;
+          current.delivered++;
           clearTimeout(current.silence);
           if (!current.apiReady) {
             current.held.push(pcm);
