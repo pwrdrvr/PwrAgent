@@ -43,7 +43,7 @@ export function transcriptMatchRange(container: Element, query: string, occurren
   return undefined;
 }
 
-type Leaf = { node: Text; length: number; version: number; ranges: Range[]; group: Group };
+type Leaf = { node: Text; order: number; length: number; version: number; ranges: Range[]; group: Group };
 type Group = {
   id: string;
   leaves: Set<Leaf>;
@@ -114,8 +114,11 @@ export class MountedTranscriptSearch {
     if (!group || ordinal < 0 || ordinal >= group.count) return undefined;
     if (group.selected?.ordinal === ordinal) return group.selected.range;
     const requested = ordinal;
-    group.ordered ??= Array.from(group.leaves).sort((a, b) =>
-      a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+    if (!group.ordered) {
+      group.ordered = Array.from(group.leaves).sort((a, b) =>
+        a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+      group.ordered.forEach((leaf, index) => { leaf.order = index; });
+    }
     for (const leaf of group.ordered) {
       if (ordinal < leaf.ranges.length) {
         const range = leaf.ranges[ordinal]!;
@@ -140,7 +143,7 @@ export class MountedTranscriptSearch {
     const id = this.rowId(node);
     let group = this.groups.get(id);
     if (!group) this.groups.set(id, group = { id, leaves: new Set(), count: 0 });
-    const leaf: Leaf = { node, version: 0, length: 0, ranges: [], group };
+    const leaf: Leaf = { node, order: Infinity, version: 0, length: 0, ranges: [], group };
     this.leaves.set(node, leaf);
     group.leaves.add(leaf);
     group.ordered = undefined;
@@ -155,7 +158,10 @@ export class MountedTranscriptSearch {
     dirty.add(group.id);
     group.leaves.delete(leaf);
     group.count -= leaf.ranges.length;
-    if (leaf.ranges.length) group.selected = undefined;
+    // Removal records arrive after detachment. Keep the order from the last
+    // navigation. Inserting matches before the selection invalidates it in
+    // scan(), so unranked leaves cannot precede a still-cached occurrence.
+    if (leaf.ranges.length && group.selected && leaf.order <= group.selected.leaf.order) group.selected = undefined;
     group.ordered = undefined;
     for (const range of leaf.ranges) this.highlight?.delete(range);
     if (!group.leaves.size) this.groups.delete(group.id);

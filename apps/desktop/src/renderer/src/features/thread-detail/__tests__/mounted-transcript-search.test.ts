@@ -100,3 +100,30 @@ it("paints a newly mounted text node once when its writer appends during the sam
     search.disconnect();
   }
 });
+
+it("keeps the selected occurrence in order when later matching text is reparented", async () => {
+  const host = document.createElement("p");
+  host.append("match", document.createElement("br"), "selected match");
+  const search = new MountedTranscriptSearch(host, "match", new Set(), () => "", () => {});
+  const selected = search.range("", 1)!;
+  const compare = vi.spyOn(Node.prototype, "compareDocumentPosition");
+  try {
+    for (let i = 1; i <= 8; i++) {
+      const text = host.appendChild(document.createTextNode("match"));
+      await Promise.resolve();
+      expect(search.range("", 1)).toBe(selected);
+      host.appendChild(document.createElement("strong")).append(text);
+      await Promise.resolve();
+      expect(search.count("")).toBe(i + 2);
+      expect(search.range("", 1)).toBe(selected);
+      expect(compare.mock.calls.length).toBeLessThanOrEqual(2 * i);
+    }
+    host.firstChild!.remove();
+    await Promise.resolve();
+    expect(search.range("", 0)).toBe(selected);
+    expect(search.range("", 1)?.startContainer.parentElement?.tagName).toBe("STRONG");
+  } finally {
+    compare.mockRestore();
+    search.disconnect();
+  }
+});

@@ -1,7 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { appendAssistantText, assistantTextStream } from "../../../lib/assistant-text-stream";
 import { StrictMode } from "react";
-import ReactMarkdown from "react-markdown";
+import { MarkdownStreamContext, MarkdownTextBlock } from "../MarkdownTextBlock";
+import { setLiteralTailLength } from "../markdown-text-origin";
+import ReactMarkdown, { type ExtraProps } from "react-markdown";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { ThreadMarkdown as ProductionThreadMarkdown } from "../ThreadMarkdown";
@@ -487,4 +489,24 @@ it.each([false, true])("matches a fresh render when appended prose splits into a
     expect(view.container.querySelector("p")?.innerHTML).toBe(reference.container.querySelector("p")?.innerHTML);
     reference.unmount();
   }
+});
+
+it("replaces a transformed prefix when the same literal source suffix keeps growing", () => {
+  const lineage = {};
+  function block(transformed: string, literal: string) {
+    const offset = 10 + literal.length;
+    const node: NonNullable<ExtraProps["node"]> = {
+      type: "element", tagName: "p", properties: {}, children: [],
+      position: { start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: offset + 1, offset } },
+    };
+    setLiteralTailLength(node, literal.length);
+    return <MarkdownStreamContext.Provider value={lineage}>
+      <MarkdownTextBlock tag="p" node={node}>{transformed + literal}</MarkdownTextBlock>
+    </MarkdownStreamContext.Provider>;
+  }
+  const view = render(block("🔴 ", "word"));
+  const node = view.container.querySelector("p")!.firstChild!;
+  view.rerender(block("🔴 ", "words"));
+  view.rerender(block("🔵 ", "words!"));
+  expect(node.textContent).toBe("🔵 words!");
 });

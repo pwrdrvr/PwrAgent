@@ -870,11 +870,15 @@ it("keeps the selected hit as earlier deferred text changes its ordinal", async 
 });
 
 it.each([
+  ...["before &amp; after", "escape \\* text", "one\ntwo", "> quote", "- bullet", "# heading",
+    "See #42. prose", "A :rocket: launch"].map(initial => ({
+    query: "absent", initial, chunk: "a".repeat(64), hits: 0,
+  })),
   { query: "missing", initial: "start", chunk: "\n\n" + "a".repeat(62), hits: 0 },
   { query: "nomatch", initial: "prose", chunk: " words, (x). #no & more!".repeat(3).slice(0, 64), hits: 0 },
   { query: "absent", initial: "start", chunk: "a".repeat(64), hits: 0 },
   { query: "aaa", initial: "**bold** aaa start", chunk: "a".repeat(64), hits: 1 },
-])("bounds search and highlight work for $query in a growing Markdown text node", async ({ query, initial, chunk, hits }) => {
+])("bounds search and highlight work for $query in a growing Markdown text node starting with $initial", async ({ query, initial, chunk, hits }) => {
   const entries: AppServerThreadEntry[] = Array.from({ length: 50 }, (_, i) => ({
     type: "message", role: "user", id: String(i), text: "history",
   }));
@@ -905,7 +909,7 @@ it.each([
     pending = appendAssistantText(message, pending, "x");
     view.rerender(<HarnessWithPreview />);
     await tick();
-    const node = view.container.querySelector('[data-entry-id="answer"] p')!.lastChild!;
+    const node = view.container.querySelector('[data-entry-id="answer"] :is(p, li, h1)')!.lastChild!;
     const base = node.textContent!;
     let characters = 0;
     const matchAll = String.prototype.matchAll;

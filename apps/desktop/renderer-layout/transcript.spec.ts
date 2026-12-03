@@ -1013,6 +1013,14 @@ test("keeps Find counts and native highlights equal to rendered text through str
     await check("https");
   }
   await expect(preview.getByRole("link")).toHaveText("https://example.com");
+  await page.evaluate(() => window.transcriptLayout.editReply("> First &amp; second\n> match ab", true));
+  await expect(preview).toContainText("First & second");
+  await input.fill("aba");
+  for (const [delta, visible] of [["a", "match aba"], ["\n\n- ab", "ab"], ["a", "aba"]] as const) {
+    await page.evaluate(delta => window.transcriptLayout.editReply(delta), delta);
+    await expect(preview).toHaveText(new RegExp(visible + "\\s*$"));
+    await check("aba");
+  }
   await page.evaluate(() => window.transcriptLayout.editReply("KkKkK", true));
   await expect(preview).toHaveText("KkKkK");
   await input.fill("kk");
