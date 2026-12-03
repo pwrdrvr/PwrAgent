@@ -74,8 +74,6 @@ const step: fc.Arbitrary<Step> = fc.oneof(
   { arbitrary: fc.record({ kind: fc.constant("refresh" as const), row: fc.integer({ min: 0, max: 2 }) }), weight: 2 },
 );
 const scenario = fc.array(step, { minLength: 1, maxLength: 30, size: "max" });
-// A wide local search (MBT_RUNS=500) outlasts the default 5 s test timeout.
-const SEARCH_TIMEOUT_MS = process.env.MBT_RUNS ? 600_000 : undefined;
 
 function timeline(rows: FactoryRow[]) {
   return (
@@ -250,9 +248,12 @@ describe("Timeline row hover card and PR chip", () => {
 
   it("keeps the hover cards and row order consistent across generated pointer paths", () => {
     fc.assert(fc.property(scenario, (steps) => { replayTimeline(steps); }), {
-      numRuns: Number(process.env.MBT_RUNS ?? 5),
+      // These render with Testing Library, so CI keeps 5 runs. For a wide
+      // local search, raise this temporarily (1,000 runs passed) with a longer
+      // test timeout; never commit it raised.
+      numRuns: 5,
     });
-  }, SEARCH_TIMEOUT_MS);
+  });
 });
 
 describe("Kanban card PR chip", () => {
@@ -263,7 +264,10 @@ describe("Kanban card PR chip", () => {
 
   it("selects the card from any part but the chip, which only opens the PR", () => {
     fc.assert(fc.property(fc.array(cardPart, { minLength: 1, maxLength: 12 }), (parts) => { replayKanban(parts); }), {
-      numRuns: Number(process.env.MBT_RUNS ?? 5),
+      // These render with Testing Library, so CI keeps 5 runs. For a wide
+      // local search, raise this temporarily (1,000 runs passed) with a longer
+      // test timeout; never commit it raised.
+      numRuns: 5,
     });
-  }, SEARCH_TIMEOUT_MS);
+  });
 });
