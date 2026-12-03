@@ -1,4 +1,9 @@
-import { BOUNDED_COMMAND_HELPER_MODES, TOKEN_MISER_GATE_PROVIDERS, TOKEN_MISER_SUMMARIZER_MODES } from "@pwragent/shared/contracts/settings";
+import {
+  BOUNDED_COMMAND_HELPER_MODES,
+  TOKEN_MISER_GATE_PROVIDERS,
+  TOKEN_MISER_SUMMARIZER_MODES,
+  type DesktopAudioTranscriptionProvider,
+} from "@pwragent/shared/contracts/settings";
 import {
   codexSkillProfileNameError,
   type CodexSkillProfile,
@@ -446,6 +451,7 @@ export type DesktopSettingsConfig = {
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
+    audioTranscriptionProvider?: DesktopAudioTranscriptionProvider;
     audioTranscriptionApiKeyId?: string;
     /** `[models.claude]`: how PwrAgent launches Claude Code. */
     claude?: {
@@ -2266,6 +2272,17 @@ export function desktopSettingsPatchToEdits(
   if (patch.models?.audioTranscriptionEnabled !== undefined) {
     set(["models", "audio_transcription_enabled"], patch.models.audioTranscriptionEnabled);
   }
+  if (patch.models?.audioTranscriptionProvider !== undefined) {
+    const provider = patch.models.audioTranscriptionProvider;
+    if (provider !== "auto" && provider !== "apple" && provider !== "openai") {
+      throw new Error("Invalid audio transcription provider.");
+    }
+    if (provider === "auto") {
+      edits.push({ op: "delete", path: ["models", "audio_transcription_provider"] });
+    } else {
+      set(["models", "audio_transcription_provider"], provider);
+    }
+  }
   if (patch.models?.claudeContextWindow !== undefined) {
     // `[models.claude] context_window`: a new key with no legacy shape.
     set(["models", "claude", "context_window"], patch.models.claudeContextWindow);
@@ -3178,6 +3195,12 @@ function normalizeDesktopConfig(
         apiKeyId: readString(openaiDecisions?.api_key_id),
       }),
       audioTranscriptionEnabled: readBoolean(models?.audio_transcription_enabled),
+      audioTranscriptionProvider: (() => {
+        const provider = readString(models?.audio_transcription_provider);
+        return provider === "auto" || provider === "apple" || provider === "openai"
+          ? provider
+          : undefined;
+      })(),
       audioTranscriptionApiKeyId: (() => {
         const keyId = readString(models?.audio_transcription_api_key_id);
         return keyId && isValidApiKeyId(keyId) ? keyId : undefined;
@@ -3779,6 +3802,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const decisionModels = config.models?.decisionModels;
   const openaiDecisions = config.models?.openaiDecisions;
   const audioTranscriptionEnabled = config.models?.audioTranscriptionEnabled;
+  const audioTranscriptionProvider = config.models?.audioTranscriptionProvider;
   const audioTranscriptionApiKeyId = config.models?.audioTranscriptionApiKeyId;
   const claudeModelSettings = config.models?.claude;
   const hasHelperModels = Boolean(
@@ -3806,6 +3830,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || decisionModels
     || openaiDecisions
     || audioTranscriptionEnabled !== undefined
+    || audioTranscriptionProvider !== undefined
     || audioTranscriptionApiKeyId !== undefined
     || (claudeModelSettings && hasDefinedValue(claudeModelSettings))
   ) {
@@ -3820,6 +3845,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ...(decisionModels ? { decisionModels } : {}),
       ...(openaiDecisions ? { openaiDecisions } : {}),
       ...(audioTranscriptionEnabled !== undefined ? { audioTranscriptionEnabled } : {}),
+      ...(audioTranscriptionProvider !== undefined ? { audioTranscriptionProvider } : {}),
       ...(audioTranscriptionApiKeyId !== undefined ? { audioTranscriptionApiKeyId } : {}),
       ...(providerDefaults && Object.keys(providerDefaults).length > 0
         ? { providerDefaults }

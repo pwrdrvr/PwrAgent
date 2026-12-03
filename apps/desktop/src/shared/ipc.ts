@@ -1173,3 +1173,4 @@ export const THREAD_PULL_REQUEST_MERGE_CHANNEL = "thread-pull-request:merge";
 export const FACTORY_LANDING_CHANNEL = "factory:landing";
 export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
 export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";
+export const FACTORY_DELIVERY_LOOP_CHANNEL = "factory:delivery-loop";

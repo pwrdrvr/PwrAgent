@@ -9622,6 +9622,16 @@ describe("Composer", () => {
       append();
       expect(preview.scrollTop).toBe(300);
     });
+
+    it("labels on-device Apple dictation without OpenAI billing copy", async () => {
+      const { props, dictation } = fixture();
+      dictation.start.mockImplementation(() => new Promise<void>(() => {}));
+      render(<Composer {...props} dictationProvider="apple" />);
+      const button = screen.getByRole("button", { name: "Dictate on-device" });
+      expect(button).toHaveAttribute("data-tooltip", "Dictate on-device · Free, local");
+      fireEvent.click(button);
+      expect(await screen.findByText("Starting on-device dictation and the microphone…")).toBeInTheDocument();
+    });
   });
 
   it("keeps the draft read-only while preparing remote references and cancels before send", async () => {
@@ -10497,7 +10507,10 @@ describe("Composer", () => {
     await openReviewComposer();
     fireEvent.click(screen.getByRole("button", { name: /Attached PR/ }));
     expect(pullRequestChoices()).toEqual(["#11 Change 11", "#10 Change 10", "#9 Change 9"]);
-    expect(within(pullRequestPicker()).getByText("merged 30m ago")).toBeInTheDocument();
+    // The date phrase sits in its own nowrap span, so match the whole age label.
+    expect(
+      [...pullRequestPicker().querySelectorAll(".review-pr-picker__age")].map((age) => age.textContent),
+    ).toContain("merged 30m ago");
     choosePullRequest(prs[0].url);
     choosePullRequest(prs[2].url);
     expect(checkedPullRequestUrls()).toEqual([prs[2].url, prs[0].url]);

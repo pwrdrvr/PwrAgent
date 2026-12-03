@@ -2,6 +2,7 @@ import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission"
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
+import { createFactoryDeliveryLoopRuntime } from "./factory/factory-delivery-loop-runtime";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import {
   createFactoryAutopilotLanding,
@@ -1864,6 +1865,12 @@ wireOwnerRendererEvents();
 
   if (bootMode === "active-profile") registry.scheduleTokenMiserLegacyCleanup();
 
+  const factoryDeliveryLoop = factoryOperator ? createFactoryDeliveryLoopRuntime({
+    leaseHeld: () => federationLease.snapshot().leaseHeld,
+    readLinearTeamKey: factoryAutopilot
+      ? async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy.intake.linearTeam
+      : undefined,
+  }) : undefined;
   return {
     registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
@@ -1872,6 +1879,7 @@ wireOwnerRendererEvents();
     factoryLanding: factoryCommands?.factoryLanding,
     factoryStanding: factoryCommands?.factoryStanding,
     factoryAutopilot,
+    factoryDeliveryLoop,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
       if (previousProviderDefaults) {

@@ -1,9 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { DictationApi } from "../../../../shared/audio-transcription";
+import type { ActiveDictationProvider, DictationApi } from "../../../../shared/audio-transcription";
 import { startDictationCapture } from "./dictation-capture";
 
 export type ComposerDictationView = {
   phase: "idle" | "connecting" | "listening" | "finishing";
+  provider?: ActiveDictationProvider;
   text?: string;
   error?: string;
 };
@@ -26,6 +27,8 @@ type Recording = {
   queued: number;
   announced: boolean;
   finishing: boolean;
+  committed: string;
+  volatile: string;
 };
 
 const MAX_AUDIO_BATCHES = 10;
@@ -115,6 +118,8 @@ export function useComposerDictation(
       queued: 0,
       announced: false,
       finishing: false,
+      committed: "",
+      volatile: "",
     };
     recording.current = current;
     setView({ phase: "connecting" });
@@ -176,8 +181,21 @@ export function useComposerDictation(
     current.unsubscribe = api.onEvent((event) => {
       if (event.id !== current.id || !isCurrent(current)) return;
       if (event.kind === "error") fail(current, event.message);
-      else if (event.kind === "connecting") void startCapture();
-      else setView((state) => ({ ...state, text: (state.text ?? "") + event.text }));
+      else if (event.kind === "connecting") {
+        if (event.provider) setView((state) => ({ ...state, provider: event.provider }));
+        void startCapture();
+      } else if (event.kind === "volatile") {
+        current.volatile = event.text;
+        setView((state) => ({ ...state, text: `${current.committed}${current.volatile}` }));
+      } else if (event.kind === "preview") {
+        current.committed = event.text;
+        current.volatile = "";
+        setView((state) => ({ ...state, text: event.text }));
+      } else {
+        current.committed += event.text;
+        current.volatile = "";
+        setView((state) => ({ ...state, text: current.committed }));
+      }
     });
 
     try {

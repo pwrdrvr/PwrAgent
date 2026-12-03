@@ -114,7 +114,7 @@ it("passes inherited settled attachment demand to a cold Star Map and a retained
   expect([...seen]).toEqual([["thread-0", false], ["thread-1", true], ["thread-2", true]]);
   seen.clear();
   const page = (cursor?: string) => store.readPage({ scopeKey: "owner", loadIndex, pullRequests, request: {
-    protocol: 2, consumer: "remote-window", pageSize: 2, query: { kind: "lens", lens: "inbox" }, cursor,
+    protocol: 2, consumer: "remote-window", pageSize: 2, query: { kind: "search", text: "Thread" }, cursor,
   } });
   const first = await page();
   loadIndex.mockClear();

@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
+  FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
 import { resetFactoryCommandBus, sendFactoryUiCommand } from "../shell/factory-command-bus";
@@ -164,6 +164,36 @@ it("passes Autopilot commands only from the local operator's top-level windows",
   await expect(invoke(FACTORY_AUTOPILOT_CHANNEL, factory, request)).resolves.toEqual({ runs: [] });
   await expect(invoke(FACTORY_AUTOPILOT_CHANNEL, local, request)).resolves.toEqual({ runs: [] });
   expect(autopilot.mock.calls).toEqual([[request], [request]]);
+});
+
+it("passes delivery loop commands only from the local operator's top-level windows", async () => {
+  const local = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const remote = windowFrame(WINDOW_KIND_MAIN, true);
+  const remoteFactory = windowFrame(WINDOW_KIND_FACTORY, true);
+  const request = { action: "snapshot", projectKey: "directory:/example/aster" };
+  expect(() => invoke(FACTORY_DELIVERY_LOOP_CHANNEL, local, request)).toThrow("active owner");
+  const deliveryLoop = vi.fn(async () => ({ projectKey: request.projectKey, linearConnected: true }));
+  registerFactoryIpcHandlers(
+    { readFactoryProject: read, listFactoryProjects: list },
+    undefined,
+    undefined,
+    undefined,
+    deliveryLoop,
+  );
+  for (const denied of [remote, remoteFactory, { ...factory, senderFrame: {} }]) {
+    expect(() => invoke(FACTORY_DELIVERY_LOOP_CHANNEL, denied, request)).toThrow("local operator");
+  }
+  expect(deliveryLoop).not.toHaveBeenCalled();
+  await expect(invoke(FACTORY_DELIVERY_LOOP_CHANNEL, factory, request)).resolves.toEqual({
+    projectKey: request.projectKey,
+    linearConnected: true,
+  });
+  await expect(invoke(FACTORY_DELIVERY_LOOP_CHANNEL, local, request)).resolves.toEqual({
+    projectKey: request.projectKey,
+    linearConnected: true,
+  });
+  expect(deliveryLoop.mock.calls).toEqual([[request], [request]]);
 });
 
 it("accepts Factory UI command results only from the top-level Factory window with valid payloads", async () => {

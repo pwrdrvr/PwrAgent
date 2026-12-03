@@ -88,3 +88,67 @@ it("announces listening exactly when the provider and a delivering microphone ar
     },
   ), { numRuns: 40 });
 });
+
+it("tracks committed delta and replaceable volatile tail accurately across mixed events", async () => {
+  type StreamEvent =
+    | { kind: "delta"; text: string }
+    | { kind: "volatile"; text: string }
+    | { kind: "preview"; text: string };
+  await fc.assert(fc.asyncProperty(
+    fc.array(
+      fc.oneof(
+        fc.record({ kind: fc.constant("delta" as const), text: fc.string({ minLength: 1, maxLength: 16 }) }),
+        fc.record({ kind: fc.constant("volatile" as const), text: fc.string({ maxLength: 16 }) }),
+        fc.record({ kind: fc.constant("preview" as const), text: fc.string({ minLength: 1, maxLength: 20 }) }),
+      ),
+      { minLength: 1, maxLength: 12 },
+    ),
+    async (events: StreamEvent[]) => {
+      const ready = Promise.withResolvers<void>();
+      let receive: ((event: DictationEvent) => void) | undefined;
+      vi.mocked(startDictationCapture).mockReset().mockImplementation(async (_signal, onAudio) => {
+        onAudio(new Uint8Array([1, 0]));
+        return { finish: async () => {}, playReadyTone: vi.fn() };
+      });
+      const api = {
+        start: vi.fn(async (_id: string) => await ready.promise),
+        audio: vi.fn(async () => {}),
+        finish: vi.fn(async () => ""),
+        cancel: vi.fn(async () => {}),
+        onEvent: (listener: (event: DictationEvent) => void) => {
+          receive = listener;
+          return () => {};
+        },
+      };
+      const hook = renderHook(() => useComposerDictation(api, "scope", () => true));
+      try {
+        await act(async () => { void hook.result.current.toggle(); });
+        const id = api.start.mock.calls[0][0];
+        await act(async () => {
+          receive?.({ id, kind: "connecting", provider: "apple" });
+          ready.resolve();
+        });
+        expect(hook.result.current.provider).toBe("apple");
+        let committed = "";
+        let volatile = "";
+        for (const ev of events) {
+          await act(async () => {
+            receive?.({ id, ...ev });
+          });
+          if (ev.kind === "delta") {
+            committed += ev.text;
+            volatile = "";
+          } else if (ev.kind === "volatile") {
+            volatile = ev.text;
+          } else {
+            committed = ev.text;
+            volatile = "";
+          }
+          expect(hook.result.current.text).toBe(`${committed}${volatile}`);
+        }
+      } finally {
+        hook.unmount();
+      }
+    },
+  ), { numRuns: 5 });
+});

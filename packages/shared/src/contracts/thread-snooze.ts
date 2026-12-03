@@ -94,19 +94,19 @@ export function snoozedThreadBreaksIntoAttention(
 
 /**
  * Whether a thread belongs in the Attention lens at `now`.
- * Ordinary threads enter Attention when live or unread; actively snoozed
+ * Filed threads stay out of Attention. Other ordinary threads enter when live or unread; actively snoozed
  * threads leave Attention except for approvals, questions, and failed turns.
  */
 export function isNavigationThreadInAttention(
   thread: Pick<
     NavigationThreadSummary,
     "codexNativeSubAgent" | "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks"
-    | "inbox" | "snoozedUntil" | "snoozedAt" | "settledAt" | "lastTurnFailedAt" | "turnFailureLog"
+    | "inbox" | "snoozedUntil" | "snoozedAt" | "settledAt" | "pinnedRank" | "lastTurnFailedAt" | "turnFailureLog"
     | "hasOpenQuestion"
   >,
   options: { now: number; needsInput?: boolean; hasOpenQuestion?: boolean },
 ): boolean {
-  if (thread.codexNativeSubAgent !== undefined) return false;
+  if (thread.codexNativeSubAgent !== undefined || (thread.settledAt !== undefined && thread.pinnedRank === undefined)) return false;
   if (isThreadSnoozed(thread, options.now)) {
     return snoozedThreadBreaksIntoAttention(thread, options);
   }
