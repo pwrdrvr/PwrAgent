@@ -88,10 +88,11 @@ export interface PrAutoDispatchStorage {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<ThreadOverlayState | undefined>;
-  hasDispatchedOrCancelledPrAutoFixFingerprint(params: {
+  /** Can the exact claim reject scheduling before the live stack check? */
+  hasPrAutoFixFingerprintBlockingSchedule(params: {
     prKey: string;
     fingerprint: string;
-    includeCancelled: boolean;
+    operatorInitiated?: boolean;
   }): Promise<boolean>;
   scheduleThreadPrAutoDispatch(params: {
     backend: AppServerBackendKind;

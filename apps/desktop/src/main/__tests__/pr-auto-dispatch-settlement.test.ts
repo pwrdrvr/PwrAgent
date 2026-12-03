@@ -1,0 +1,151 @@
+import { buildPullRequestStatusKey, buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import {
+  disposeDesktopBackendRegistry,
+  initializeDesktopBackendRegistry,
+} from "../app-server/backend-registry";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import {
+  disposeDesktopAppServerService,
+  initializeDesktopAppServerService,
+} from "../app-server/desktop-app-server-service";
+import { disposeAppState, initializeAppState } from "../state/app-state";
+import { codexThread } from "./fixtures/thread-read-harness";
+import { createDeferred, MockBackendClient } from "./helpers/backend-registry-fixture";
+
+it.each(["before refresh", "while refresh waits for the forge"])(
+  "keeps persisted Auto-fix dormant when the owner commits Settle %s",
+  async (timing) => {
+    const identity = { backend: "codex", threadId: "repair" } as const;
+    const headSha = "a".repeat(40);
+    const pr: PrSummary = {
+      provider: "github.com", org: "fixture", repo: "project", number: 42,
+      url: "https://github.com/fixture/project/pull/42",
+      lifecycleState: "open", state: "failing", checkState: "failing",
+      headSha,
+    };
+    const prKey = buildPullRequestStatusKey(pr);
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-autofix-settle-"));
+    vi.stubEnv("PWRAGENT_HOME", root);
+    vi.stubEnv("PWRAGENT_PROFILE", "fixture");
+    onTestFinished(async () => {
+      disposeDesktopAppServerService();
+      await disposeDesktopBackendRegistry();
+      disposeAppState();
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    });
+    const { overlayStore: store } = initializeAppState();
+    const rows = [codexThread({ id: identity.threadId })];
+    const client = new MockBackendClient({ threads: rows });
+    const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+      codexClient: client, overlayStore: store, threadTitleGenerationService: null,
+      mcpConnectionService: null, discoverLocalAcpAgents: async () => [],
+    }));
+    vi.spyOn(registry, "listThreads").mockResolvedValue(rows);
+    await store.setThreadPrAutoDispatchEnabled({ ...identity, enabled: true });
+    await store.syncThreadPrAutoDispatchCandidates({ ...identity, prKeys: [prKey], now: Date.now() });
+    const watchNow = Date.now();
+    await store.registerThreadPrStatusWatch({
+      watch: {
+        ...identity, prKey, prNumber: pr.number, prUrl: pr.url, headSha,
+        watchId: "merge-watch", kind: "terminal", notifyOn: ["merged"],
+        createdAt: watchNow, failureHandledByAutoFix: false,
+      },
+      now: watchNow,
+    });
+
+    const service = initializeDesktopAppServerService();
+    service["backgroundPrPollingEnabled"] = true;
+    service["prAutoDispatchAllowed"] = true;
+    service["setThreadPrAttachment"](buildThreadIdentityKey(identity.backend, identity.threadId), {
+      backend: identity.backend, workspace: rows[0]!, primaryRepoKey: "github.com/fixture/project", prs: [pr],
+    });
+    const probes = service as unknown as {
+      prStackHold: typeof service["prStackHold"];
+      isPrimaryPrAttached: typeof service["isPrimaryPrAttached"];
+      fetchForgePullRequests: typeof service["fetchForgePullRequests"];
+    };
+    const stack = vi.spyOn(probes, "prStackHold").mockResolvedValue(undefined);
+    const attachment = vi.spyOn(probes, "isPrimaryPrAttached").mockResolvedValue(true);
+    const coordinator = service["getPrAutoDispatchCoordinator"]();
+    onTestFinished(() => coordinator.close());
+    await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
+    const pending = await store.getThreadPrAutoDispatchPending(identity);
+    expect(pending).toBeDefined();
+    coordinator.pause();
+    stack.mockClear();
+    attachment.mockClear();
+
+    const forgeStarted = createDeferred<void>();
+    const forgeReply = createDeferred<PrSummary[]>();
+    const fetch = vi.spyOn(probes, "fetchForgePullRequests").mockImplementation(() => {
+      forgeStarted.resolve();
+      return forgeReply.promise;
+    });
+    const notificationReady = createDeferred<void>();
+    const deliverNotification = createDeferred<void>();
+    const publish = registry.publishLocalEvent.bind(registry);
+    vi.spyOn(registry, "publishLocalEvent").mockImplementation(async (event) => {
+      if (event.notification.method === "thread/settled/updated") {
+        notificationReady.resolve();
+        await deliverNotification.promise;
+      }
+      return await publish(event);
+    });
+
+    let resume: Promise<void> | undefined;
+    if (timing !== "before refresh") {
+      resume = coordinator.resume();
+      await Promise.race([forgeStarted.promise, resume]);
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+    const settle = service.setThreadSettled({ ...identity, settled: true });
+    try {
+      await Promise.race([notificationReady.promise, settle]);
+      expect((await store.getThreadOverlayState(identity))?.settledAt).toBeDefined();
+      expect(service["canUseAutomaticPrAttachment"](identity)).toBe(true);
+
+      forgeReply.resolve([pr]);
+      await (resume ??= coordinator.resume());
+
+      // A pending record can survive Settle, but the committed placement
+      // invalidates its demand even while the owner notification is blocked.
+      expect(await store.getThreadPrAutoDispatchPending(identity)).toEqual(pending);
+      expect(fetch).toHaveBeenCalledTimes(timing === "before refresh" ? 0 : 1);
+      expect(attachment).not.toHaveBeenCalled();
+      expect(stack).not.toHaveBeenCalled();
+      expect(client.startTurnCallCount).toBe(0);
+      expect(await service["collectPrPollTargetsWithWatches"]())
+        .toEqual([expect.objectContaining({ prKey, durableWatch: true })]);
+    } finally {
+      forgeReply.resolve([pr]);
+      deliverNotification.resolve();
+      await settle;
+      await resume;
+    }
+
+    await service.setThreadSettled({ ...identity, settled: false });
+    fetch.mockClear();
+    await coordinator.resume(true);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(stack).toHaveBeenCalledOnce();
+    expect(await store.getThreadPrAutoDispatchPending(identity)).toEqual(pending);
+
+    // If the oldest candidate settles during its asynchronous attachment
+    // check, let the next active thread in the election cover the PR.
+    const alternate = { ...identity, threadId: "alternate" };
+    await store.setThreadPrAutoDispatchEnabled({ ...alternate, enabled: true });
+    await store.syncThreadPrAutoDispatchCandidates({ ...alternate, prKeys: [prKey], now: Date.now() + 1 });
+    attachment.mockImplementationOnce(async () => {
+      await service.setThreadSettled({ ...identity, settled: true });
+      return true;
+    });
+    expect(await service["getPrAutoDispatchWinner"](pr, prKey))
+      .toMatchObject(alternate);
+  },
+);
