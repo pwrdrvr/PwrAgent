@@ -1,6 +1,6 @@
 import { readNavigationPresentationOrder, readOwnerChildOrder, type NavigationPresentationOrder } from "./navigation-presentation-order";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
-import type { NavigationQueryPage, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationIdentity, NavigationQueryPage, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { earliestNextSnoozeWakeAt, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { comparePinnedThreads, isPinnedThread } from "@pwragent/shared/thread-pins";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
@@ -115,6 +115,46 @@ export function buildPagedDirectoryChildKeys(params: PagedDirectoryChildInputs &
   return { directories, admissionKeys };
 }
 
+/** The exact read knows the project chain even when an ancestor is off-page.
+ * Older owners can establish membership through loaded directory pages. */
+function selectedDirectoryFiling(
+  root: NavigationThreadSummary,
+  ancestors: readonly NavigationIdentity[] | undefined,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+  directoryRows: ReadonlyMap<string, number>,
+  now: number,
+) {
+  let settled = isSettledThread(root);
+  let snoozed = isThreadSnoozed(root, now);
+  let hasParent = false;
+  let child: NavigationThreadSummary | undefined = root;
+  for (let depth = 0; depth < 32; depth++) {
+    let ref = ancestors?.[depth];
+    if (ref) {
+      // Live reparenting supersedes the exact read's old relationship.
+      if (child && (child.parentThreadId !== ref.threadId
+        || (child.parentThreadBackend && child.parentThreadBackend !== ref.backend)
+        || (child.parentThreadInstanceId && child.parentThreadInstanceId !== ref.ownerInstanceId))) break;
+    } else {
+      if (ancestors || !child?.parentThreadId) break;
+      const target = child.federation?.ref.target;
+      ref = {
+        backend: child.parentThreadBackend ?? child.source,
+        threadId: child.parentThreadId,
+        ownerInstanceId: child.parentThreadInstanceId ?? (target?.scope === "remote" ? target.instanceId : undefined),
+      };
+      if (!directoryRows.has(navigationThreadSelectionKey(ref))) break;
+    }
+    hasParent = true;
+    child = threadsByKey.get(navigationThreadSelectionKey(ref));
+    if (child) {
+      settled ||= isSettledThread(child);
+      snoozed ||= isThreadSnoozed(child, now);
+    }
+  }
+  return { hasParent, settled, snoozed: !settled && snoozed };
+}
+
 /** Presentation of admitted entries only. Placement and counts remain owner authority. */
 export function buildPagedDirectoryPresentation(params: {
   directory: NavigationDirectoryView;
@@ -146,23 +186,6 @@ export function buildPagedDirectoryPresentation(params: {
   const directorySettledThreadCount = directorySettledRootCount > 0
     ? params.directory.settledThreadCount ?? directorySettledRootCount : 0;
   const directorySnoozedRootCount = params.directory.snoozedRootCount ?? 0;
-  const liveSnoozedByKey = new Map<string, NavigationThreadSummary>();
-  for (const thread of [...snoozedRoots, ...roots]) {
-    if (!isThreadSnoozed(thread, now)) continue;
-    const key = threadSummaryIdentityKey(thread);
-    if (!liveSnoozedByKey.has(key)) liveSnoozedByKey.set(key, thread);
-  }
-  const liveSnoozedCandidates = [...liveSnoozedByKey.values()];
-  const snoozedPageLoaded = params.resources.has(`directory-snoozed:${params.directory.key}`);
-  const directorySnoozedThreadCount = directorySnoozedRootCount > 0
-    ? (snoozedPageLoaded && liveSnoozedCandidates.length === 0 && snoozedRoots.length > 0
-      ? 0
-      : params.directory.snoozedThreadCount ?? directorySnoozedRootCount)
-    : liveSnoozedCandidates.length;
-  const nextSnoozeWakeAt = earliestNextSnoozeWakeAt([
-    params.directory.nextSnoozeWakeAt,
-    ...liveSnoozedCandidates.map((thread) => thread.snoozedUntil),
-  ], now);
   const children: DirectoryChildren = (params.children ?? buildPagedDirectoryChildren({ ...params, presentationOrder: presentation })).get(params.directory.key)
     ?? { childThreadsByParentKey: new Map(), ownerChildOrder: new Map(), ordinaryChildCounts: new Map() };
   let childThreadsByParentKey = children.childThreadsByParentKey;
@@ -177,6 +200,31 @@ export function buildPagedDirectoryPresentation(params: {
       ordinaryChildCounts.set(navigationThreadSelectionKey(row.ref), trayChildCount(row));
     }
   }
+  const selected = params.selectionAncestry !== undefined ? params.selectionAncestry
+    : params.resources.get("selected-viewer-mount")?.state.page ?? params.resources.get("selected-context")?.state.page;
+  const selectedEntry = selected?.selectionDirectory?.key === params.directory.key
+    ? selected.entries.find((entry) => entry.placement.kind === "root") : undefined;
+  const selectedInDirectory = selectedEntry && params.threadsByKey.get(navigationThreadSelectionKey(selectedEntry.row.ref));
+  const filing = selectedInDirectory && selectedEntry?.placement.kind === "root"
+    ? selectedDirectoryFiling(selectedInDirectory, selectedEntry.placement.directoryAncestors, params.threadsByKey, ordinaryChildCounts, now)
+    : undefined;
+  const liveSnoozedByKey = new Map<string, NavigationThreadSummary>();
+  for (const thread of [...snoozedRoots, ...roots]) {
+    if (!isThreadSnoozed(thread, now) || (thread === selectedInDirectory && filing?.settled)) continue;
+    const key = threadSummaryIdentityKey(thread);
+    if (!liveSnoozedByKey.has(key)) liveSnoozedByKey.set(key, thread);
+  }
+  const liveSnoozedCandidates = [...liveSnoozedByKey.values()];
+  const snoozedPageLoaded = params.resources.has(`directory-snoozed:${params.directory.key}`);
+  const directorySnoozedThreadCount = directorySnoozedRootCount > 0
+    ? (snoozedPageLoaded && liveSnoozedCandidates.length === 0 && snoozedRoots.length > 0
+      ? 0
+      : params.directory.snoozedThreadCount ?? directorySnoozedRootCount)
+    : liveSnoozedCandidates.length;
+  const nextSnoozeWakeAt = earliestNextSnoozeWakeAt([
+    params.directory.nextSnoozeWakeAt,
+    ...liveSnoozedCandidates.map((thread) => thread.snoozedUntil),
+  ], now);
   const directoryPinnedThreads = roots.filter((thread) => isPinnedThread(thread) && !isThreadSnoozed(thread, now));
   // A pinned root that woke since the last read restores its pinned slot immediately.
   // Exclude detached sub-threads (`parentThreadId !== undefined`) so waking
@@ -190,16 +238,11 @@ export function buildPagedDirectoryPresentation(params: {
   // Selection is an independent exact read, not a replacement pin range.
   // Admit only its root in this directory; keep page membership and cursors
   // untouched so revealing a newly appended pin cannot discard earlier pins.
-  const selected = params.selectionAncestry !== undefined ? params.selectionAncestry
-    : params.resources.get("selected-viewer-mount")?.state.page ?? params.resources.get("selected-context")?.state.page;
-  const selectedEntry = selected?.entries.find((entry) => entry.placement.kind === "root");
-  const selectedThread = selectedEntry && params.threadsByKey.get(navigationThreadSelectionKey(selectedEntry.row.ref));
   const pinResource = params.resources.get(`directory-pins:${params.directory.key}`);
-  if (pinResource && selectedThread && isPinnedThread(selectedThread) && !isThreadSnoozed(selectedThread, now)
-    && selected?.selectionDirectory?.key === params.directory.key
-    && !directoryPinnedThreads.some((thread) => threadSummaryIdentityKey(thread) === threadSummaryIdentityKey(selectedThread))) {
-    const before = directoryPinnedThreads.findIndex((thread) => comparePinnedThreads(selectedThread, thread) < 0);
-    directoryPinnedThreads.splice(before < 0 ? directoryPinnedThreads.length : before, 0, selectedThread);
+  if (pinResource && selectedInDirectory && isPinnedThread(selectedInDirectory) && !filing?.hasParent && !filing?.snoozed && !filing?.settled
+    && !directoryPinnedThreads.some((thread) => threadSummaryIdentityKey(thread) === threadSummaryIdentityKey(selectedInDirectory))) {
+    const before = directoryPinnedThreads.findIndex((thread) => comparePinnedThreads(selectedInDirectory, thread) < 0);
+    directoryPinnedThreads.splice(before < 0 ? directoryPinnedThreads.length : before, 0, selectedInDirectory);
   }
   // An all-pinned project has no Unpinned disclosure. Keep a new
   // starting row with the pins, matching the owner's automatic pin decision.
@@ -211,42 +254,34 @@ export function buildPagedDirectoryPresentation(params: {
         - (params.directory.settledUnpinnedRootCount ?? directorySettledRootCount)
         - snoozedUnpinnedRootCount <= 0);
   const unpinnedBase = roots.filter((thread) => !isPinnedThread(thread) && !isSettledThread(thread) && !isThreadSnoozed(thread, now));
-  const unpinnedKeys = new Set(unpinnedBase.map(threadSummaryIdentityKey));
-  const wokenUnpinned = snoozedRoots.filter((thread) =>
-    thread.parentThreadId === undefined
-    && !isPinnedThread(thread)
-    && !isSettledThread(thread)
-    && !isThreadSnoozed(thread, now)
-    && !unpinnedKeys.has(threadSummaryIdentityKey(thread)),
-  );
-  const unpinnedThreads = directoryThreadsCollapsed
-    ? []
-    : [...unpinnedBase, ...wokenUnpinned];
+  const unpinnedThreads = directoryThreadsCollapsed ? [] : unpinnedBase;
+  if (!directoryThreadsCollapsed) {
+    const unpinnedKeys = new Set(unpinnedThreads.map(threadSummaryIdentityKey));
+    const addAwakeRoot = (thread: NavigationThreadSummary) => {
+      if (isPinnedThread(thread) || isSettledThread(thread) || isThreadSnoozed(thread, now)) return;
+      const key = threadSummaryIdentityKey(thread);
+      if (unpinnedKeys.has(key)) return;
+      unpinnedKeys.add(key);
+      unpinnedThreads.push(thread);
+    };
+    for (const thread of snoozedRoots) {
+      if (!thread.parentThreadId || (thread === selectedInDirectory && !filing?.hasParent)) addAwakeRoot(thread);
+    }
+    // A folded Snoozed section has no page. Its exact read can still
+    // supply the waking root until Unpinned's refreshed page admits it.
+    const firstWake = selected?.selectionDirectory?.nextSnoozeWakeAt;
+    const selectedDeadline = selectedEntry?.row.snoozedUntil;
+    if (selectedInDirectory && !filing?.hasParent && firstWake !== undefined
+      && selectedDeadline !== undefined && selectedDeadline >= firstWake) addAwakeRoot(selectedInDirectory);
+  }
   const snoozedCollapsed = directorySnoozedThreadCount === 0 || params.directory.snoozedCollapsed !== false;
   const snoozedThreads = snoozedCollapsed ? [] : liveSnoozedCandidates;
   const settledCollapsed = directorySettledRootCount === 0 || params.directory.settledCollapsed !== false;
   const settledThreads = settledCollapsed ? [] : settledRoots.filter(isSettledThread);
-  const selectedInDirectory = selected?.selectionDirectory?.key === params.directory.key ? selectedThread : undefined;
-  // Exact ancestry already stops at this project's root. Its native parent
-  // can be loaded by a separate owner read without belonging to the project.
-  const selectedInSettled = selectedInDirectory && isSettledThread(selectedInDirectory);
-  const selectedInSnoozed = selectedInDirectory && isThreadSnoozed(selectedInDirectory, now);
-  // Clearing a sub-thread's own filing can reattach it to a tray. Until a
-  // fresh placement arrives, its old detached root cannot prove it belongs
-  // above the folded Unpinned section.
-  // A wake deadline can survive on an ordinary row. The exact page's first
-  // pending wake distinguishes a snooze active at that read from an older one.
-  const firstWake = selected?.selectionDirectory?.nextSnoozeWakeAt;
-  const readClock = firstWake === undefined ? now : Math.min(now, firstWake - 1);
-  const previouslyFiledChild = selectedEntry?.row.parentThreadId !== undefined
-    && (isSettledThread(selectedEntry.row) || isThreadSnoozed(selectedEntry.row, readClock));
-  const selectedUnpinnedThreads = directoryThreadsCollapsed && selectedInDirectory
-    && !isPinnedThread(selectedInDirectory) && !selectedInSettled && !selectedInSnoozed && !previouslyFiledChild
-    ? [selectedInDirectory] : [];
-  const selectedSnoozedThreads = snoozedCollapsed && selectedInDirectory && selectedInSnoozed
-    ? [selectedInDirectory] : [];
-  const selectedSettledThreads = settledCollapsed && selectedInDirectory && selectedInSettled
-    ? [selectedInDirectory] : [];
+  const selectedUnpinnedThreads = directoryThreadsCollapsed && selectedInDirectory && !isPinnedThread(selectedInDirectory)
+    && !filing?.hasParent && !filing?.settled && !filing?.snoozed ? [selectedInDirectory] : [];
+  const selectedSnoozedThreads = snoozedCollapsed && selectedInDirectory && filing?.snoozed ? [selectedInDirectory] : [];
+  const selectedSettledThreads = settledCollapsed && selectedInDirectory && filing?.settled ? [selectedInDirectory] : [];
   // Exact ancestry also admits the selected child while its independently
   // paged siblings are loading (or the child lies beyond their loaded range).
   // Do not change that range's membership or continuation cursor.

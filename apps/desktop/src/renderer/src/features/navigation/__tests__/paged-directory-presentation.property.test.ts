@@ -283,3 +283,53 @@ it("drops a woken child's old detached placement while its parent tray admits it
   expect(model.childThreadsByParentKey.get(`codex:${parent!.id}`)).toEqual([child]);
   expect(model.selectedUnpinnedThreads).toEqual([]);
 });
+
+it.each([true, false])("retains a selected viewer root at its wake deadline (Unpinned folded: %s)", (folded) => {
+  const data = fixture([0], [-1]);
+  const root = data.rows[0]!;
+  root.ref.ownerInstanceId = "studio";
+  root.federation = { ref: buildFederatedThreadRef({ backend: "codex", instanceId: "studio", threadId: root.id }), instanceLabel: "Studio" };
+  root.parentThreadId = "owner-parent";
+  root.snoozedUntil = 100;
+  data.threadsByKey = new Map([[`remote:studio:codex:${root.id}`, root]]);
+  const directory = { ...data.directories[0]!, directoryThreadsCollapsed: folded, snoozedRootCount: 1, nextSnoozeWakeAt: 100 };
+  const page = data.resources.get(`directory:${directory.key}`)!.state.page!;
+  const selected = { ...page, selectionDirectory: directory, entries: [{ row: root, placement: { kind: "root" as const }, orderKey: "0" }] };
+  data.resources.clear();
+  const at = (now: number) => buildPagedDirectoryPresentation({ ...data, directory, selectionAncestry: selected, now });
+  expect(at(99).selectedSnoozedThreads).toEqual([root]);
+  const awake = at(100);
+  expect(awake.selectedUnpinnedThreads).toEqual(folded ? [root] : []);
+  expect(awake.unpinnedThreads).toEqual(folded ? [] : [root]);
+});
+
+it.each([true, false])("moves a selected snoozed child to its parent's live Settled section (Snoozed folded: %s)", (snoozedCollapsed) => {
+  const data = fixture([0, 0], [-1, 0]);
+  const [parent, child] = data.rows;
+  child!.snoozedUntil = 100;
+  const directory = { ...data.directories[0]!, snoozedRootCount: 1, snoozedCollapsed, nextSnoozeWakeAt: 100 };
+  const collection = data.resources.get(`directory:${directory.key}`)!;
+  const entry: NavigationQueryEntry = { row: child!, placement: { kind: "root" }, orderKey: "0" };
+  data.resources.clear();
+  if (snoozedCollapsed) {
+    // All directory pages can be folded. The exact read still knows the
+    // parent belongs here, even while its updated summary is only in a lens.
+    entry.placement = { kind: "root", directoryAncestors: [parent!.ref] };
+  } else {
+    // A viewer of an older owner can establish the parent's membership
+    // from the scoped directory page while the snoozed page still has the child.
+    data.resources.set(collection.id, collection);
+    const id = `directory-snoozed:${directory.key}`;
+    data.resources.set(id, { id, loading: false, state: {
+      ...createNavigationPageState({ protocol: 2, consumer: "main-sidebar",
+        query: { kind: "directory", directoryKey: directory.key, snoozed: "only" } }),
+      page: { ...collection.state.page!, entries: [entry] },
+    } });
+  }
+  const selected = { ...collection.state.page!, selectionDirectory: directory, entries: [entry] };
+  // The live parent changed after both the scoped root page and exact read.
+  data.threadsByKey.set(`codex:${parent!.id}`, { ...parent!, settledAt: 50 });
+  const model = buildPagedDirectoryPresentation({ ...data, directory: { ...directory, settledRootCount: 1 }, selectionAncestry: selected, now: 60 });
+  expect(model.selectedSettledThreads).toEqual([child]);
+  expect([...model.selectedSnoozedThreads, ...model.snoozedThreads]).toEqual([]);
+});
