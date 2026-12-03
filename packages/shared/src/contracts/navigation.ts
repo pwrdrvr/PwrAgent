@@ -2937,7 +2937,8 @@ export type NavigationQuery =
       directoryKey?: string;
       /**
        * With `directoryKey`: leave out each child settled while this parent
-       * is not, since the Settled section draws it. Absent lists every child.
+       * is not, since the Settled section draws it. Without a directory, exclude
+       * every child in a settled tray. Absent lists every child.
        */
       settled?: "exclude";
       /**
@@ -2956,6 +2957,8 @@ export type NavigationQuery =
       kind: "exact";
       identities: NavigationIdentity[];
       includeAncestry?: boolean;
+      /** Exclude filed trays when resolving sidebar drafts. */
+      settled?: "exclude";
       /** Single-thread selection in Directories stops ancestry at that thread's home project. */
       ancestryScope?: "directory";
       /**
