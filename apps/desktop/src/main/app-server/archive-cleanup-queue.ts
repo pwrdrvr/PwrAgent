@@ -16,7 +16,7 @@ export class ArchiveCleanupCancelledError extends Error {
 }
 
 export type ArchiveCleanupContext = {
-  /** Shared until this queue drains; writers keep the fleet index current. */
+  /** Shared through the cleanup batch; writers keep the fleet index current. */
   batch?: object;
   assertCurrent: () => void;
   checkpoint: () => Promise<void>;
@@ -64,7 +64,8 @@ export class ArchiveCleanupQueue<T> {
   private readonly consuming: Promise<void>;
   private feeding?: Promise<void>;
   private closed = false;
-  private batch: object = {};
+  private batch?: object;
+  private batchRetainers = 0;
   private batchNumber = 0;
   private completed = 0;
   private total = 0;
@@ -97,6 +98,19 @@ export class ArchiveCleanupQueue<T> {
     return this.closed ? 0 : ARCHIVE_CLEANUP_QUEUE_LIMIT - this.jobs.size;
   }
 
+  get isIdle(): boolean {
+    return this.jobs.size === 0 && this.batchRetainers === 0;
+  }
+
+  /** A producer with more work may retain inventory across an empty queue. */
+  retainBatch(): () => void {
+    this.batchRetainers += 1;
+    return () => {
+      this.batchRetainers -= 1;
+      if (this.isIdle) this.batch = undefined;
+    };
+  }
+
   progress(reportedOnly = false): ArchiveCleanupQueueProgress {
     const jobs = [...this.jobs.values()].filter((job) => !reportedOnly || job.reportProgress);
     const active = jobs.filter((job) => job.active)
@@ -126,14 +140,13 @@ export class ArchiveCleanupQueue<T> {
     let reject!: Job<T>["reject"];
     const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail; });
     if (this.jobs.size === 0) {
-      this.batch = {};
       this.batchNumber += 1;
       this.completed = 0;
       this.total = 0;
       this.reportedCompleted = 0;
       this.reportedTotal = 0;
     }
-    const job: Job<T> = { key, reportProgress: options.reportProgress === true, batch: this.batch, work, promise, resolve, reject, cancelled: false, started: false, active: false, wakes: new Set() };
+    const job: Job<T> = { key, reportProgress: options.reportProgress === true, batch: this.batch ??= {}, work, promise, resolve, reject, cancelled: false, started: false, active: false, wakes: new Set() };
     this.jobs.set(key, job);
     this.waiting.push(job);
     this.total += 1;
@@ -162,7 +175,7 @@ export class ArchiveCleanupQueue<T> {
       if (job.reportProgress) this.reportedCompleted += 1;
       job.reject(new ArchiveCleanupCancelledError());
       this.publishProgress();
-      if (!this.closed) this.onCapacityAvailable?.();
+      this.notifyCapacityAvailable();
     }
   }
 
@@ -235,9 +248,14 @@ export class ArchiveCleanupQueue<T> {
       // completing job still belongs to this batch, before capacity is freed.
       await Promise.resolve();
       this.jobs.delete(job.key);
-      if (!this.closed) this.onCapacityAvailable?.();
+      this.notifyCapacityAvailable();
       this.publishProgress();
     }
+  }
+
+  private notifyCapacityAvailable(): void {
+    if (!this.closed) this.onCapacityAvailable?.();
+    if (this.isIdle) this.batch = undefined;
   }
 
   private async withWorktree<R>(owner: Job<T>, scope: string, assertCurrent: () => void, work: () => Promise<R>): Promise<R> {

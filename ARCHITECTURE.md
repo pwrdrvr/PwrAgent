@@ -456,6 +456,7 @@ discovery for one checkout is shared until a row it covers changes or a row is
 written near it. Otherwise scoped Git observations stay job-local. Broad repair
 discovers candidates across all archived workspaces with one complete,
 uncached read, then processes that candidate list through queued removals.
+The serial empty-container pass retains its fleet index between candidates.
 Adapters without paged archive discovery keep their aggregate read contract.
 The fleet index is the only inventory shared within a batch.
 
@@ -517,8 +518,9 @@ the original checkout when its directory identity still matches and the
 destination is vacant. Recovery uses each owner's PID and process start
 signature so a reused PID does not keep old entries indefinitely.
 
-A bulk archive beyond the queue's 256 slots waits as an intent and is
-admitted as slots free. Quit checkpoints it.
+A bulk archive or startup checkpoint replay beyond the queue's 256 slots
+waits as intents and refills the queue as slots free. Quit checkpoints waiting
+intents, including recovered claims whose deferred references are still loading.
 Waiting references are indexed by blocker, checkout and supplied path, so a
 release or a freed slot touches only its rows. The checkpoint stores one SQLite
 row per intent and writes only rows that changed. A reference boundary writes

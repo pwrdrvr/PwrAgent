@@ -7,7 +7,7 @@ import path from "node:path";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
-import { ARCHIVE_CLEANUP_PAUSE_MS } from "../app-server/archive-cleanup-queue";
+import { ARCHIVE_CLEANUP_PAUSE_MS, ARCHIVE_CLEANUP_QUEUE_LIMIT } from "../app-server/archive-cleanup-queue";
 import { ArchiveWorktreeReferences } from "../app-server/archive-worktree-references";
 import type { CheckoutIdentity } from "../app-server/worktree-maintenance-registration";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
@@ -869,10 +869,11 @@ describe("archive cleanup pipeline", () => {
     expect(registryLog.info.mock.calls.some(([message]) => message === "archive cleanup completion published")).toBe(false);
   });
 
-  it("resumes a checkpoint in one batch without repeating the provider archive", async () => {
+  it("resumes a checkpoint across queue capacity with one fleet read", async () => {
     vi.useFakeTimers();
     const directory = { id: "directory", kind: "worktree" as const, label: "repo", path: "/contrived/repo", worktreePath: "/contrived/worktree" };
-    const targets = Array.from({ length: 130 }, (_, index) => codexThread({ id: `resumed-${index}`, linkedDirectories: [directory] }));
+    const targets = Array.from({ length: ARCHIVE_CLEANUP_QUEUE_LIMIT + 1 }, (_, index) =>
+      codexThread({ id: `resumed-${index}`, linkedDirectories: [directory] }));
     const intents: ArchiveCleanupIntent[] = targets.map((thread) => ({ backend: "codex", threadId: thread.id, archivedAt: 1,
       codexRolloutMissing: false, messagingCleanup: {} }));
     const checkpoint = { save: vi.fn(), recover: vi.fn(() => intents) };
@@ -893,17 +894,27 @@ describe("archive cleanup pipeline", () => {
       });
     });
     const resumption = fixture.registry.resumeArchiveCleanupsAtStartup();
-    expect(fixture.registry.getArchiveCleanupCountForQuit()).toBe(130);
+    expect(fixture.registry.getArchiveCleanupCountForQuit()).toBe(targets.length);
     await drivePacer(fixture.registry, resumption);
     await published;
     expect(fixture.client.archiveThread).not.toHaveBeenCalled();
     expect(fixture.archiveWorktree).not.toHaveBeenCalled();
-    // One identity read of 100-row pages for the whole resumed batch.
-    expect(fixture.counts.providerPages).toBe(3);
+    // Three 100-row archived pages and one active page for the entire backlog.
+    expect(fixture.counts.providerPages).toBe(4);
+    const logs = registryLog.info.mock.calls;
+    const refill = logs.findIndex(([message, fields]) => message === "archive cleanup queued" && fields.threadId === targets.at(-1)!.id);
+    const firstWindowLast = logs.findIndex(([message, fields]) =>
+      message === "archive cleanup completed" && fields.threadId === targets.at(-2)!.id);
+    expect(refill).toBeGreaterThanOrEqual(0);
+    expect(refill).toBeLessThan(firstWindowLast);
+    expect(Math.max(...logs.filter(([message]) => message === "archive cleanup queued").map(([, fields]) => fields.queueDepth)))
+      .toBe(ARCHIVE_CLEANUP_QUEUE_LIMIT);
     expect(fixture.registry.getArchiveCleanupCountForQuit()).toBe(0);
-    const completions = fixture.events.map((event) => event.notification).filter((notification) => notification.method === "thread/archiveCleanup/completed");
-    expect(completions).toHaveLength(130);
-    for (const notification of completions) expect(notification.params).toHaveProperty("reporting", "background");
+    const completions = fixture.events.flatMap(({ notification }) =>
+      notification.method === "thread/archiveCleanup/completed" ? [notification.params] : []);
+    expect(completions.map(({ threadId }) => threadId).sort())
+      .toEqual(targets.map((target) => target.id).sort());
+    for (const completion of completions) expect(completion).toHaveProperty("reporting", "background");
     expect(fixture.events.filter((event) => event.notification.method === "archiveCleanup/progress")).toEqual([]);
     await fixture.registry.resumeArchiveCleanupsAtStartup();
     expect(checkpoint.recover).toHaveBeenCalledOnce();
@@ -966,7 +977,7 @@ describe("archive cleanup pipeline", () => {
       .toMatchObject({ cleanup: [expect.objectContaining({ removedWorktree: true })] });
   });
 
-  it("retains replay jobs beyond queue capacity when quit interrupts recovery", async () => {
+  it("checkpoints overflow at quit except for replay intents cancelled while waiting", async () => {
     vi.useFakeTimers();
     const intents: ArchiveCleanupIntent[] = Array.from({ length: 300 }, (_, index) => ({ backend: "codex", threadId: `saved-${index}`, archivedAt: 1,
       codexRolloutMissing: false, messagingCleanup: {} }));
@@ -974,10 +985,51 @@ describe("archive cleanup pipeline", () => {
     const fixture = build([], undefined, checkpoint);
     const resumption = fixture.registry.resumeArchiveCleanupsAtStartup();
     expect(fixture.registry.getArchiveCleanupCountForQuit()).toBe(300);
+    await publishNotification(fixture.registry, { method: "thread/unarchived", params: { threadId: "saved-299" } });
     await fixture.registry.close();
     await resumption;
-    expect(checkpoint.save).toHaveBeenCalledWith("cleanup-fixture", intents);
+    expect(checkpoint.save).toHaveBeenLastCalledWith("cleanup-fixture", intents.slice(0, -1));
     expect(fixture.counts.providerPages).toBe(0);
+  });
+
+  it.each(["quit", "restore"] as const)("honors %s while rebuilding recovered deferred references", async (action) => {
+    vi.useFakeTimers();
+    const intent: ArchiveCleanupIntent = { backend: "codex", threadId: "deferred", archivedAt: 1, codexRolloutMissing: false,
+      messagingCleanup: {}, deferredWorktrees: [{ worktreePath: "/contrived/deferred", blockers: [] }] };
+    const plain = { backend: "codex" as const, threadId: "plain", archivedAt: 1, codexRolloutMissing: false, messagingCleanup: {} };
+    const checkpoint = { save: vi.fn(), recover: vi.fn(() => [intent, plain]) };
+    const fixture = build([], undefined, checkpoint);
+    fixture.client.listArchiveCleanupThreadsPage.mockImplementation(async ({ archived }) => ({
+      threads: archived ? [codexThread({ id: plain.threadId })] : [], nextCursor: undefined,
+    }));
+    const retain = ArchiveWorktreeReferences.prototype.retain;
+    let release!: () => void;
+    const restoring = new Promise<void>((resolve) => { release = resolve; });
+    const hold = vi.spyOn(ArchiveWorktreeReferences.prototype, "retain").mockImplementation(async function (this: ArchiveWorktreeReferences, ...args) {
+      await restoring;
+      await retain.apply(this, args);
+    });
+    const replay = fixture.registry.resumeArchiveCleanupsAtStartup();
+    try {
+      expect(hold).toHaveBeenCalledOnce();
+      if (action === "quit") {
+        await fixture.registry.close();
+        expect(checkpoint.save).toHaveBeenLastCalledWith("cleanup-fixture", [intent, plain]);
+      } else {
+        await publishNotification(fixture.registry, { method: "thread/unarchived", params: { threadId: intent.threadId } });
+      }
+      release();
+      await drivePacer(fixture.registry, replay);
+      if (action === "restore") {
+        expect(registryLog.info).not.toHaveBeenCalledWith("archive cleanup queued", expect.objectContaining({ threadId: intent.threadId }));
+        expect(checkpoint.save).toHaveBeenLastCalledWith("cleanup-fixture", []);
+      }
+      expect(fixture.archiveWorktree).not.toHaveBeenCalled();
+    } finally {
+      release();
+      hold.mockRestore();
+      await drivePacer(fixture.registry, replay);
+    }
   });
 
   it("shares ownership discovery across a 130-thread archive burst", async () => {
@@ -1234,9 +1286,14 @@ describe("archive cleanup pipeline", () => {
     },
   );
 
-  it.each(["active", "external", "lifecycle", "unrelated"] as const)("uses fresh bounded admission for empty containers with a new %s owner", async (change) => {
+  it.each(["none", "active", "external", "lifecycle", "unrelated", "stopped"] as const)("uses fresh bounded admission for empty containers with %s changes", async (change) => {
     vi.useFakeTimers();
     const fixture = buildRepair();
+    let overlayVersion = 1;
+    Object.assign(fixture.client, { archiveCleanupRecencyReads: true });
+    Object.assign(fixture.store, { readArchiveCleanupChangeToken: () => String(overlayVersion) });
+    vi.spyOn(fixture.claudeStore, "changeToken").mockResolvedValue("stable");
+    fixture.active.push(codexThread({ id: "watermark", updatedAt: 2_000 }));
     if (change === "unrelated") fixture.active.push(codexThread({ id: "other", projectKey: "/contrived/unrelated" }));
     for (const row of fixture.archived) {
       row.linkedDirectories[0]!.worktreePath += "/repo";
@@ -1253,14 +1310,15 @@ describe("archive cleanup pipeline", () => {
       check();
       // No notification: the next container needs independent authority.
       if (worktreePath.includes("first")) {
-        const owner = codexThread({ id: "container-owner", projectKey: "/contrived/second/elsewhere" });
-        if (change === "active") fixture.active.push(owner);
+        const owner = codexThread({ id: "container-owner", projectKey: "/contrived/second/elsewhere", updatedAt: 2_000 });
+        if (change === "active") fixture.active.unshift(owner);
         if (change === "external") {
           fixture.archived.push(owner);
           fixture.overlays.set(owner.id, { backend: "codex", threadId: owner.id, extraLinkedDirectories: [{
             id: "external", kind: "worktree", label: "external", path: "/contrived/repo",
             worktreePath: "/contrived/second/elsewhere", worktreeOwnership: "external",
           }] });
+          overlayVersion += 1;
         }
       }
       return { worktreePath, containerPath: path.dirname(worktreePath), removed: true };
@@ -1278,14 +1336,25 @@ describe("archive cleanup pipeline", () => {
       limits.push(params.limit);
       return await read(params);
     });
-    const repair = registryModules(fixture.registry).threadArchiveCoordinator.repairArchivedThreadWorktrees();
+    const coordinator = registryModules(fixture.registry).threadArchiveCoordinator;
+    const repair = coordinator.repairArchivedThreadWorktrees({
+      stopped: () => change === "stopped" && prune.mock.calls.length > 0,
+    });
     await vi.advanceTimersByTimeAsync(100_000);
     const result = await drivePacer(fixture.registry, repair);
     expect(result.emptyContainerCandidates).toHaveLength(2);
-    expect(limits).toEqual([25, 25, 100, 100, 100, 100]);
-    if (change === "lifecycle") {
+    expect(limits.slice(0, 2)).toEqual([25, 25]);
+    if (change === "none" || change === "active") expect(limits.slice(2)).toEqual([100, 100, 5]);
+    if (change === "external") expect(limits.slice(2)).toEqual([100, 100, 100, 100]);
+    if (change === "stopped") {
+      expect(prune).toHaveBeenCalledOnce();
+      expect(limits.slice(2)).toEqual([100, 100]);
+      limits.length = 0;
+      await drivePacer(fixture.registry, coordinator.repairArchivedThreadWorktrees());
+      expect(limits).toEqual([25, 25, 100, 100, 5]);
+    } else if (change === "lifecycle") {
       expect(result.containerCleanup.every((item) => item.error?.includes("workspace state changed"))).toBe(true);
-    } else if (change === "unrelated") {
+    } else if (change === "none" || change === "unrelated") {
       expect(prune).toHaveBeenCalledTimes(2);
       expect(result.containerCleanup.every((item) => item.removed)).toBe(true);
     } else {
