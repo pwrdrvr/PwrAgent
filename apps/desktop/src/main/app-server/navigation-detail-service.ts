@@ -249,6 +249,7 @@ export class NavigationDetailService {
       agentPresetId: storedLaunchpad.agentPresetId,
       agentDraftMcpSelection: storedLaunchpad.agentDraftMcpSelection,
       mcpConnectionIds: storedLaunchpad.mcpConnectionIds,
+      draftEditId: options?.includeLocalAgentDraft ? storedLaunchpad.draftEditId : undefined,
       registeredAt: storedLaunchpad.registeredAt,
       settingsTouchedAt: storedLaunchpad.settingsTouchedAt,
       messagingToolUpdateMode: storedLaunchpad.messagingToolUpdateMode,

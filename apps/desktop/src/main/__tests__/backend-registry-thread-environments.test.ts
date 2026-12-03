@@ -331,7 +331,11 @@ describe("DesktopBackendRegistry", () => {
     it.each(["register", "remove"] as const)("resolves an owner save again after a concurrent %s", async (decision) => {
       const { overlayStore, registry } = createRegistry(async () => ({ cwd: "/repo/project", workMode: "local" }));
       onTestFinished(() => registry.close());
+      vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
       const temp = createTempStateDb("pwragent-registration-race-");
+      const changed = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
       const db = StateDb.open(temp.dbPath);
       const peerDb = StateDb.open(temp.dbPath);
       const store = new SqliteOverlayStore(db);
@@ -348,9 +352,21 @@ describe("DesktopBackendRegistry", () => {
         .mockImplementationOnce(async (...args) => {
           if (decision === "remove") await peer.removeDirectoryRegistration({ directoryKey });
           else await peer.upsertDirectoryLaunchpad({ ...submitted, registeredAt: 2, prompt: "next" });
+          changed.resolve();
+          await resume.promise;
           return store.mutateDirectoryLaunchpad(...args);
         });
-      await registry.updateDirectoryLaunchpad({ directoryKey, patch: { branchName: "feature" } });
+      const pending = registry.updateDirectoryLaunchpad({ directoryKey, patch: { branchName: "feature" } });
+      await changed.promise;
+      // All owner writes occur after the peer commits and the original comparison fails.
+      const { writes } = await measureSqliteWrites(async () => {
+        resume.resolve();
+        await pending;
+      });
+      if (decision === "remove") expectSqliteWriteBudget({
+        scenario: "launchpad-update-after-concurrent-removal", writes,
+        note: "Retry the patch after removal, including empty draft creation. Two commits per race, approximately 1.65 MB/day at 100 races/day.",
+      });
       const current = await peer.getDirectoryLaunchpad({ directoryKey });
       expect(current?.registeredAt).toBe(decision === "register" ? 2 : undefined);
       expect(current?.prompt).toBe(decision === "register" ? "next" : "");
@@ -375,20 +391,32 @@ describe("DesktopBackendRegistry", () => {
       await registry.close();
     });
 
-    it("clears the submitted prompt again when a late draft save restores it", async () => {
-      const { overlayStore, registry } = createRegistry(async (store) => {
-        await store.upsertDirectoryLaunchpad(submitted);
+    it.each(["sent-edit", "replacement-edit"])("cleans up only the submitted edit after the owner saves %s late", async (draftEditId) => {
+      const original = { ...submitted, draftEditId: "sent-edit" };
+      const { overlayStore, registry } = createRegistry(async () => {
+        await registry.updateDirectoryLaunchpad({ directoryKey, patch: { prompt: submitted.prompt, draftEditId } });
         return { cwd: "/repo/project", workMode: "local" };
       });
-
+      await overlayStore.upsertDirectoryLaunchpad(original);
       await registry.materializeDirectoryLaunchpad({
-        directoryKey,
-        launchpad: submitted,
-        input: [{ type: "text", text: "Fix bug" }],
-        releaseLaunchpadOnSubmit: true,
+        directoryKey, launchpad: original, releaseLaunchpadOnSubmit: true,
       });
+      expect(await readPrompt(overlayStore)).toBe(draftEditId === "sent-edit" ? "" : submitted.prompt);
+      await registry.close();
+    });
 
-      expect(await readPrompt(overlayStore)).toBe("");
+    it("preserves a replacement whose only edits are MCP settings before registration", async () => {
+      const { overlayStore, registry } = createRegistry(async () => {
+        await registry.updateDirectoryLaunchpad({ directoryKey, patch: { mcpConnectionIds: ["docs"], mcpProviderServersEnabled: false } });
+        await registry.ensureDirectoryLaunchpad({ ...submitted, registeredAt: Date.now() + 1 });
+        throw new Error("setup failed");
+      });
+      await overlayStore.upsertDirectoryLaunchpad(submitted);
+      await expect(registry.materializeDirectoryLaunchpad({ directoryKey, launchpad: submitted, releaseLaunchpadOnSubmit: true }))
+        .rejects.toThrow("setup failed");
+      expect(await overlayStore.getDirectoryLaunchpad(submitted)).toMatchObject({
+        prompt: "", mcpConnectionIds: ["docs"], mcpProviderServersEnabled: false,
+      });
       await registry.close();
     });
 
@@ -4191,10 +4219,11 @@ command = "pnpm dev"
       repositoryPath: repoPath,
       workMode: "worktree" as const,
     }));
+    const overlayStore = createOverlayStoreMock();
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({ initializeResult: { methods: ["thread/start", "turn/start"] } }),
       codexEnvironmentCommandRunner: commandRunner,
-      overlayStore: createOverlayStoreMock(),
+      overlayStore,
       pdfToolMcpServer: null,
       threadTitleGenerationService: null,
       gitDirectoryService: {
@@ -4218,6 +4247,7 @@ command = "pnpm dev"
       updatedAt: 2_000,
     };
     try {
+      await overlayStore.upsertDirectoryLaunchpad(launchpad);
       await expect(registry.materializeDirectoryLaunchpad({
         directoryKey: launchpad.directoryKey,
         launchpad,
@@ -4225,6 +4255,8 @@ command = "pnpm dev"
       })).resolves.toMatchObject({
         codexEnvironmentRuntime: { environmentId: "pwragent", cwd: worktreePath, setupStatus: "completed" },
       });
+
+      expect((await overlayStore.getDirectoryLaunchpad(launchpad))?.codexEnvironmentId).toBe("pwragent");
 
       await expect(registry.materializeDirectoryLaunchpad({
         directoryKey: launchpad.directoryKey,

@@ -14,6 +14,7 @@ import {
   type NavigationLaunchpadDefaults,
 } from "@pwragent/shared/contracts/navigation";
 import { type EnsureDirectoryLaunchpadRequest } from "@pwragent/shared/contracts/agent";
+import { withCodexEnvironmentOptions } from "./codex-environment-config";
 import { type CodexEnvironmentSelection } from "./codex-environment-runtime";
 import { type CodexEnvironmentHydrationStore } from "../storage/codex-environment-hydration-store";
 
@@ -105,7 +106,12 @@ function persistedDraftFields(draft: NavigationLaunchpadDraft) {
     ...fields
   } = projectNavigationLaunchpadProviderSettings(draft);
   // Match the persisted JSON representation (optional fields can be explicitly undefined).
-  return JSON.parse(JSON.stringify({ ...fields, imageAttachments: imageAttachments ?? [], fileAttachments: fileAttachments ?? [] })) as Record<string, unknown>;
+  return JSON.parse(JSON.stringify({
+    ...fields,
+    codexEnvironmentExecutionTarget: fields.codexEnvironmentExecutionTarget ?? "local",
+    imageAttachments: imageAttachments ?? [],
+    fileAttachments: fileAttachments ?? [],
+  })) as Record<string, unknown>;
 }
 
 function sameDraftContents(left: NavigationLaunchpadDraft, right: NavigationLaunchpadDraft): boolean {
@@ -114,7 +120,10 @@ function sameDraftContents(left: NavigationLaunchpadDraft, right: NavigationLaun
 
 function isNewerDraft(current: NavigationLaunchpadDraft, submitted: NavigationLaunchpadDraft): boolean {
   if (current.updatedAt < submitted.updatedAt) return false;
-  if (!sameDraftContents(current, submitted)) return true;
+  const displayed = submitted.codexEnvironmentOptions
+    ? withCodexEnvironmentOptions(current, submitted.codexEnvironmentOptions)
+    : current;
+  if (!sameDraftContents(displayed, submitted)) return true;
   // Registering an existing folder can advance updatedAt to the registration time.
   return current.updatedAt > submitted.updatedAt && current.updatedAt !== current.registeredAt;
 }
@@ -144,21 +153,30 @@ export async function resetLaunchpadAfterMaterialize(params: {
   launchpad: NavigationLaunchpadDraft;
   overlayStore: LaunchpadMutationStore;
   lateSave?: boolean;
+  retainedEnvironment?: NavigationLaunchpadDraft;
 }) {
   const { defaultPrAutoDispatchEnabled, launchpad, overlayStore } = params;
+  const environment = params.retainedEnvironment ?? launchpad;
+  let hiddenAtRelease: true | undefined;
   let consumed = false;
   let needsDefaults = false;
   const reset = (defaults?: NavigationLaunchpadDefaults) => overlayStore.mutateDirectoryLaunchpad(launchpad.directoryKey, (current) => {
     if (params.lateSave && current?.prompt !== launchpad.prompt) return current;
-    if (current && isNewerDraft(current, launchpad)) return current;
-    if (current?.registeredAt === undefined && !defaults && (launchpad.codexEnvironmentId || launchpad.messagingToolUpdateMode)) {
+    const sameEdit = launchpad.draftEditId !== undefined && current?.draftEditId === launchpad.draftEditId
+      && current.prompt === launchpad.prompt;
+    if (params.lateSave && current?.draftEditId !== launchpad.draftEditId) return current;
+    if (!sameEdit && current && isNewerDraft(current, launchpad)) return current;
+    if (current?.registeredAt === undefined && !defaults && (environment.codexEnvironmentId || launchpad.messagingToolUpdateMode)) {
       needsDefaults = true;
       return current;
     }
     consumed = true;
+    hiddenAtRelease = current ? current.hiddenFromDirectoryList
+      : launchpad.hiddenFromDirectoryList || (launchpad.registeredAt !== undefined ? true : undefined);
     if (current?.registeredAt !== undefined) return {
       ...current,
       prompt: "",
+      draftEditId: undefined,
       pendingModelPreference: undefined,
       imageAttachments: [],
       fileAttachments: [],
@@ -192,20 +210,20 @@ export async function resetLaunchpadAfterMaterialize(params: {
       workMode: defaultLaunchpadWorkMode(launchpad, defaults),
       branchName: launchpad.branchName,
       messagingToolUpdateMode: launchpad.messagingToolUpdateMode,
-      codexEnvironmentId: launchpad.codexEnvironmentId,
-      codexEnvironmentExecutionTarget: launchpad.codexEnvironmentId
-        ? launchpad.codexEnvironmentExecutionTarget ?? "local"
+      codexEnvironmentId: environment.codexEnvironmentId,
+      codexEnvironmentExecutionTarget: environment.codexEnvironmentId
+        ? environment.codexEnvironmentExecutionTarget ?? "local"
         : undefined,
-      codexEnvironmentActionId: launchpad.codexEnvironmentActionId,
+      codexEnvironmentActionId: environment.codexEnvironmentActionId,
       createdAt: now,
       updatedAt: now,
-      hiddenFromDirectoryList: current?.hiddenFromDirectoryList,
+      hiddenFromDirectoryList: hiddenAtRelease,
     };
   });
   const initial = await reset();
   // Resolve owner defaults outside the transaction and recheck the draft under the lock.
   const released = needsDefaults ? await reset(await params.resolveDefaults()) : initial;
-  return { consumed, released };
+  return { consumed, released, hiddenAtRelease };
 }
 
 export async function restoreReleasedLaunchpad(
@@ -221,11 +239,14 @@ export async function restoreReleasedLaunchpad(
     } else if (current) {
       // A registration can create an empty row while startup is pending.
       // Any other replacement, including an Agent-only draft, owns the composer.
-      if (current.registeredAt === undefined || current.updatedAt !== current.registeredAt
+      if (current.draftEditId || current.registeredAt === undefined
+        || current.createdAt !== current.registeredAt || current.updatedAt !== current.registeredAt
         || !isEmptyDirectoryLaunchpadDraft(current) || current.fileAttachments?.length
         || current.editorDocument || current.agent || current.agentPresetId) return current;
     }
-    return { ...submitted, registeredAt: current?.registeredAt, hiddenFromDirectoryList: current?.hiddenFromDirectoryList };
+    const hiddenFromDirectoryList = current ? current.hiddenFromDirectoryList
+      : release.hiddenAtRelease || (release.released?.registeredAt !== undefined ? true : undefined);
+    return { ...submitted, registeredAt: current?.registeredAt, hiddenFromDirectoryList };
   });
 }
 

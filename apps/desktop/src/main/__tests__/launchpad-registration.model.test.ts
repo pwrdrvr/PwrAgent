@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { withCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { resetLaunchpadAfterMaterialize, restoreReleasedLaunchpad } from "../app-server/thread-launchpad-helpers";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -22,12 +23,35 @@ it.each(["register", "remove"] as const)("submit observes the last %s and preser
       const registeredAt = decision === "register" ? 2 : undefined;
       if (replace) await overlayStore.upsertDirectoryLaunchpad({ ...submitted, registeredAt, prompt: "next", updatedAt: 3 });
       await resetLaunchpadAfterMaterialize({
-        launchpad: submitted, overlayStore, defaultPrAutoDispatchEnabled: false, resolveDefaults: async () => submitted,
+        launchpad: withCodexEnvironmentOptions(submitted, [{ id: "dev", name: "Dev", actions: [], sourcePath: "/repo/dev" }]),
+        overlayStore, defaultPrAutoDispatchEnabled: false, resolveDefaults: async () => submitted,
       });
       const stored = await overlayStore.getDirectoryLaunchpad(submitted);
       expect(stored?.registeredAt).toBe(registeredAt);
       expect(stored?.prompt).toBe(replace ? "next" : registeredAt ? "" : undefined);
     }
+  } finally {
+    db.close();
+  }
+});
+
+it("recovers a hidden draft after release deletes its row", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const overlayStore = new SqliteOverlayStore(db);
+    const launchpad = {
+      directoryKey: "directory:/hidden", directoryKind: "directory" as const, directoryLabel: "hidden",
+      backend: "codex" as const, executionMode: "default" as const, workMode: "local" as const,
+      hiddenFromDirectoryList: true as const, prompt: "recover", createdAt: 1, updatedAt: 1,
+    };
+    await overlayStore.upsertDirectoryLaunchpad(launchpad);
+    const release = await resetLaunchpadAfterMaterialize({
+      overlayStore, launchpad, defaultPrAutoDispatchEnabled: false, resolveDefaults: async () => launchpad,
+    });
+    expect(await overlayStore.getDirectoryLaunchpad(launchpad)).toBeUndefined();
+    await restoreReleasedLaunchpad(overlayStore, launchpad, release);
+    expect(await overlayStore.getDirectoryLaunchpad(launchpad)).toMatchObject({ prompt: "recover", hiddenFromDirectoryList: true });
+    expect(overlayStore.readNavigationQueryDirectories([]).directories).toEqual([]);
   } finally {
     db.close();
   }
@@ -75,6 +99,9 @@ it.each(["register", "remove"] as const)("release and rollback respect a concurr
         const stored = await peer.getDirectoryLaunchpad(launchpad);
         expect(stored?.registeredAt).toBe(decision === "register" ? 2 : undefined);
         expect(stored?.prompt).toBe("send");
+        if (decision === "remove" && !replace) {
+          expect(peer.readNavigationQueryDirectories([]).directories.map((directory) => directory.key)).not.toContain(launchpad.directoryKey);
+        }
         expect(stored?.agent?.name).toBe(replace ? "Next" : undefined);
       }
     }

@@ -8586,7 +8586,7 @@ export function useThreadNavigation(
   const updateDirectoryLaunchpad = useCallback(
     async (
       directoryKey: string,
-      patch: Parameters<NonNullable<DesktopApi["updateDirectoryLaunchpad"]>>[0]["patch"],
+      changes: Parameters<NonNullable<DesktopApi["updateDirectoryLaunchpad"]>>[0]["patch"],
       options?: {
         stickySettingsChanged?: boolean;
         explicitModelSelection?: boolean;
@@ -8605,6 +8605,8 @@ export function useThreadNavigation(
 
       const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
+      // Carry the same edit identity in optimistic state and the eventual owner write.
+      const patch = { ...changes, draftEditId: crypto.randomUUID() };
       const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
       const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
       // This window's own drafts: local in the main window, the peer's in a

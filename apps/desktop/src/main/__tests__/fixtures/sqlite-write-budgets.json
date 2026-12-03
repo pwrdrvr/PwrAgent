@@ -1,4 +1,5 @@
 {
+  "launchpad-update-after-concurrent-removal": {"commits": 2, "note": "Retry the patch after removal, including empty draft creation. Two commits per race, approximately 1.65 MB/day at 100 races/day.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "launchpad-rollback-replacement": {"commits": 0, "note": "A failed start leaves a replacement draft untouched. Zero commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "launchpad-rollback-restore": {"commits": 1, "note": "Restore the sole draft after a failed start in one commit. About 0.8 MB/day at 100 failed starts/day.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "factory-conditional-merge-gate-lifecycle": {"commits": 3, "note": "Arming conditional merge gate, turn completion, 5 unchanged pending observations (0 commits), and CI-failure abort with Decision card", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},

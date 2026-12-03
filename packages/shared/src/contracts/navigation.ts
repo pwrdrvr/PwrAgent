@@ -1664,6 +1664,8 @@ export function forgetLegacyDefaultLaunchpadExecutionModes<
 }
 
 export type NavigationLaunchpadDraft = NavigationLaunchpadDefaults & {
+  /** Identifies the edit across an optimistic submission and its asynchronous owner save. */
+  draftEditId?: string;
   directoryKey: string;
   directoryKind: DirectorySummaryKind;
   directoryLabel: string;
@@ -3153,6 +3155,7 @@ export type NavigationMetadataDependencies = {
 
 /** Selected launchpad configuration excludes unsent text, attachments and environment output. */
 export type NavigationLaunchpadConfiguration = Pick<NavigationLaunchpadDraft,
+  | "draftEditId"
   | "backend"
   | "codexModelProviderId"
   | "codexSkillProfileId"

@@ -709,6 +709,7 @@ export class ThreadDirectoryService {
 
     const patch = {
       ...request.patch,
+      draftEditId: request.patch.draftEditId ?? randomUUID(),
       ...("fastMode" in request.patch && !("serviceTier" in request.patch)
         ? { serviceTier: undefined } : {}),
       // An edit to the selection makes it the operator's. Re-seeding after
@@ -1585,6 +1586,7 @@ export class ThreadDirectoryService {
   private async resetLaunchpadDraft(
     launchpad: NavigationLaunchpadDraft,
     lateSave = false,
+    retainedEnvironment = launchpad,
   ) {
     return await resetLaunchpadAfterMaterialize({
       defaultPrAutoDispatchEnabled: this.host().resolveDefaultPrAutoDispatchEnabledFn(),
@@ -1595,6 +1597,7 @@ export class ThreadDirectoryService {
       launchpad,
       overlayStore: this.context.stores.launchpads,
       lateSave,
+      retainedEnvironment,
     });
   }
 
@@ -2070,7 +2073,7 @@ export class ThreadDirectoryService {
     // the project's settings. A peer also owns its draft on its own viewer.
     if (!options?.sourceInstanceId && request.directoryKey === launchpad.directoryKey) {
       if (!request.releaseLaunchpadOnSubmit) {
-        await this.resetLaunchpadDraft(request.launchpad ?? launchpad);
+        await this.resetLaunchpadDraft(request.launchpad ?? launchpad, false, launchpad);
       } else if (launchpad.prompt.trim()) {
         // A save sent before release can land late. Clear the sent prompt
         // again only if the operator has not replaced it with a new one.
