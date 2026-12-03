@@ -14,7 +14,7 @@ import { FactoryWindow } from "../FactoryWindow";
  * jsdom does no layout, so the oracle is structural: the `.factory-screen`
  * children above the workspace are what decide the board's top edge, and a
  * transient row there (the old "Reading Factory evidence…" banner) is the
- * shift. `e2e/factory-board-load.spec.ts` measures the pixels.
+ * shift. `e2e/factory-refresh-layout.spec.ts` measures the pixels.
  */
 type Command = { kind: "refresh" } | { kind: "open"; pr: number };
 
@@ -137,6 +137,27 @@ afterEach(() => {
   window.localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("says a project's first read is running where its board will appear", async () => {
+  const reads = heldReads();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: reads.read,
+  });
+  render(<FactoryWindow />);
+  const option = await screen.findByRole("option", { name: /^Aster\b/ });
+  const status = screen.getByTestId("factory-refresh-status").querySelector("[aria-live]");
+  await click(option);
+  await waitFor(() => expect(reads.pending).toBe(1));
+  expect(screen.getByText("Reading pull requests…")).toBeInTheDocument();
+  // The live region existed before the read began, so the read is announced.
+  expect(screen.getByTestId("factory-refresh-status").querySelector("[aria-live]")).toBe(status);
+  expect(status).toHaveTextContent("Refreshing…");
+  await reads.release();
+  expect(screen.queryByText("Reading pull requests…")).toBeNull();
+  await screen.findAllByText("Improve cache 1");
 });
 
 // Shrunk counterexample from the property on pre-fix code: selecting a card

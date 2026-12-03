@@ -117,10 +117,9 @@
   grid-area: 1 / 1;
 }
 
+/* Shares .factory-context typography with the live label it sizes. */
 .factory-refresh-status__sizer {
   visibility: hidden;
-  font-size: 12px;
-  white-space: nowrap;
 }
 
 /* Flat icon button, the same 28px box as the main window's toolbar. */

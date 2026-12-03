@@ -57,13 +57,12 @@ export function FactoryProjectBar(props: {
       <span className="factory-project-bar__spacer" />
       {/* A read reports itself inside this row, never as a banner above the
           board: the slot always holds the label's width, so refreshing or
-          selecting a card cannot reflow or re-wrap the toolbar. */}
-      {origin ? (
-        <span className="factory-refresh-status" data-testid="factory-refresh-status">
-          <span className="factory-refresh-status__sizer" aria-hidden="true">Refreshing…</span>
-          <span className="factory-context" aria-live="polite" aria-atomic="true">{props.busy ? "Refreshing…" : ""}</span>
-        </span>
-      ) : null}
+          selecting a card cannot reflow or re-wrap the toolbar. It is mounted
+          before any project is chosen, so the first read is announced too. */}
+      <span className="factory-refresh-status" data-testid="factory-refresh-status">
+        <span className="factory-context factory-refresh-status__sizer" aria-hidden="true">Refreshing…</span>
+        <span className="factory-context" aria-live="polite" aria-atomic="true">{props.busy ? "Refreshing…" : ""}</span>
+      </span>
       {props.observedAt !== undefined ? (
         <FactoryObservationTime label="Pull requests observed" value={props.observedAt} />
       ) : null}
