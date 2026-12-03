@@ -1,0 +1,826 @@
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
+import {
+  BanIcon,
+  CheckIcon,
+  ChevronRightIcon,
+  ClockIcon,
+  HourglassIcon,
+  MergeIcon,
+  MergeQueueIcon,
+  PackageIcon,
+  PullRequestIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from "../../icons";
+import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import type { FactoryRow } from "./factory-board";
+import {
+  classifyTimelineGroup,
+  createCiDurationTracker,
+  FACTORY_DWELL_BUCKETS,
+  FACTORY_TIMELINE_SPAN_HOURS,
+  FACTORY_TIMELINE_WIDE_PPH,
+  FACTORY_TIMELINE_ZOOMS,
+  formatDwellDurationMs,
+  projectFactoryTimeline,
+  recordObservedCiDurations,
+  recordObservedDwellTransitions,
+  type FactoryDwellTransition,
+  type FactoryTimelineActiveAgent,
+  type FactoryTimelineCallout,
+  type FactoryTimelineCiTracker,
+  type FactoryTimelineEventMark,
+  type FactoryTimelineGroupKey,
+  type FactoryTimelineProjection,
+  type FactoryTimelineRow,
+} from "./factory-dwell";
+import { FactoryObservationTime } from "./FactoryObservationTime";
+import { FactoryChip, FactoryHostBadge, FactoryScanner } from "./FactoryPrimitives";
+
+type AgentFilter = "active" | "pr";
+
+interface TimelineSnapshot {
+  rows: readonly FactoryRow[];
+  anchorNowMs: number;
+}
+
+export interface FactoryTimelineViewProps {
+  rows: readonly FactoryRow[];
+  observedAt?: number;
+  pending?: boolean;
+  selectedKey?: string;
+  localMachineLabel?: string;
+  ciDurationsByJob?: ReadonlyMap<string, readonly number[]> | Readonly<Record<string, readonly number[]>>;
+  onSelect: (row: FactoryRow) => void;
+  onOpenThread: (threadRef: string) => void;
+}
+
+function groupAssignmentChanged(
+  previous: readonly FactoryRow[],
+  next: readonly FactoryRow[],
+): boolean {
+  if (previous.length !== next.length) return true;
+  const prevGroup = new Map<string, FactoryTimelineGroupKey>();
+  for (const row of previous) {
+    prevGroup.set(row.key, classifyTimelineGroup(row));
+  }
+  for (const row of next) {
+    if (prevGroup.get(row.key) !== classifyTimelineGroup(row)) return true;
+  }
+  return false;
+}
+
+export function FactoryTimelineView(props: FactoryTimelineViewProps) {
+  const {
+    rows,
+    observedAt,
+    pending,
+    selectedKey,
+    localMachineLabel,
+    ciDurationsByJob,
+    onSelect,
+    onOpenThread,
+  } = props;
+
+  const mountNowRef = useRef<number>(Date.now());
+  const incomingAnchorMs = observedAt ?? mountNowRef.current;
+
+  const dwellHistoryRef = useRef<Map<string, FactoryDwellTransition[]>>(new Map());
+  const ciTrackerRef = useRef<FactoryTimelineCiTracker>(createCiDurationTracker());
+
+  const [snapshot, setSnapshot] = useState<TimelineSnapshot>(() => {
+    recordObservedDwellTransitions(dwellHistoryRef.current, rows, incomingAnchorMs);
+    recordObservedCiDurations(ciTrackerRef.current, rows, incomingAnchorMs);
+    return { rows, anchorNowMs: incomingAnchorMs };
+  });
+  const snapshotRef = useRef<TimelineSnapshot>(snapshot);
+  snapshotRef.current = snapshot;
+
+  const pointerHoveredKeyRef = useRef<string | null>(null);
+  const pendingSnapshotRef = useRef<TimelineSnapshot | null>(null);
+  const [pointerHoveredKey, setPointerHoveredKey] = useState<string | null>(null);
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
+
+  // Stale-while-revalidate: record observed transitions in memory immediately,
+  // and defer cross-group reorders only during active pointer hover (never
+  // while keyboard focus rests on a row).
+  useEffect(() => {
+    if (snapshotRef.current.rows === rows && snapshotRef.current.anchorNowMs === incomingAnchorMs) {
+      return;
+    }
+    recordObservedDwellTransitions(dwellHistoryRef.current, rows, incomingAnchorMs);
+    recordObservedCiDurations(ciTrackerRef.current, rows, incomingAnchorMs);
+    const nextSnapshot: TimelineSnapshot = { rows, anchorNowMs: incomingAnchorMs };
+    if (pointerHoveredKeyRef.current !== null && groupAssignmentChanged(snapshotRef.current.rows, rows)) {
+      pendingSnapshotRef.current = nextSnapshot;
+      return;
+    }
+    pendingSnapshotRef.current = null;
+    snapshotRef.current = nextSnapshot;
+    setSnapshot(nextSnapshot);
+  }, [incomingAnchorMs, rows]);
+
+  const projection = useMemo(
+    () => projectFactoryTimeline({
+      rows: snapshot.rows,
+      anchorNowMs: snapshot.anchorNowMs,
+      spanHours: FACTORY_TIMELINE_SPAN_HOURS,
+      observedTransitionsByKey: dwellHistoryRef.current,
+      ciDurationsByJob,
+      ciTracker: ciTrackerRef.current,
+      localMachineLabel,
+    }),
+    [ciDurationsByJob, localMachineLabel, snapshot],
+  );
+
+  const [collapsed, setCollapsed] = useState<Partial<Record<FactoryTimelineGroupKey, boolean>>>(() => ({
+    draft: true,
+  }));
+
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const leftRailRef = useRef<HTMLDivElement>(null);
+  const zoomIndexRef = useRef<number>(1);
+  const pphRef = useRef<number>(FACTORY_TIMELINE_ZOOMS[1]);
+
+  // No-re-render zoom: mutates only `--pph`, `data-zoom`, and `scrollLeft`.
+  const applyZoom = useCallback((nextIndex: number, anchorNow = false) => {
+    const clamped = Math.max(0, Math.min(FACTORY_TIMELINE_ZOOMS.length - 1, nextIndex));
+    zoomIndexRef.current = clamped;
+    const canvas = canvasRef.current;
+    const scroller = scrollRef.current;
+    if (!canvas || !scroller) return;
+    const oldPph = pphRef.current;
+    const nextPph = FACTORY_TIMELINE_ZOOMS[clamped]!;
+    pphRef.current = nextPph;
+    const railWidth = leftRailRef.current?.offsetWidth ?? 320;
+    const visibleWidth = Math.max(0, scroller.clientWidth - railWidth);
+    const centreX = scroller.scrollLeft + visibleWidth / 2;
+    const hourAtCentre = oldPph > 0 ? centreX / oldPph : FACTORY_TIMELINE_SPAN_HOURS;
+    canvas.style.setProperty("--pph", `${nextPph}px`);
+    canvas.dataset.zoom = nextPph >= FACTORY_TIMELINE_WIDE_PPH ? "wide" : "narrow";
+    const targetScroll = anchorNow
+      ? FACTORY_TIMELINE_SPAN_HOURS * nextPph - visibleWidth + 160
+      : hourAtCentre * nextPph - visibleWidth / 2;
+    scroller.scrollLeft = Math.max(0, targetScroll);
+  }, []);
+
+  useEffect(() => {
+    applyZoom(1, true);
+  }, [applyZoom]);
+
+  const tooltip = useViewportTooltip({
+    className: "factory-timeline__hovercard",
+    placement: "beside",
+  });
+  const { show: showTooltip, hide: hideTooltip } = tooltip;
+
+  const handleRowPointerEnter = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
+    pointerHoveredKeyRef.current = item.row.key;
+    setPointerHoveredKey(item.row.key);
+    showTooltip(target, <TimelineHoverCard item={item} />);
+  }, [showTooltip]);
+
+  const handleRowPointerLeave = useCallback((rowKey: string) => {
+    if (pointerHoveredKeyRef.current === rowKey) {
+      pointerHoveredKeyRef.current = null;
+      setPointerHoveredKey(null);
+      hideTooltip();
+      if (pendingSnapshotRef.current) {
+        const queued = pendingSnapshotRef.current;
+        pendingSnapshotRef.current = null;
+        snapshotRef.current = queued;
+        setSnapshot(queued);
+      }
+    }
+  }, [hideTooltip]);
+
+  const handleRowFocus = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
+    setFocusedKey(item.row.key);
+    showTooltip(target, <TimelineHoverCard item={item} />);
+  }, [showTooltip]);
+
+  const handleRowBlur = useCallback((rowKey: string) => {
+    setFocusedKey((prev) => (prev === rowKey ? null : prev));
+    if (pointerHoveredKeyRef.current !== rowKey) {
+      hideTooltip();
+    }
+  }, [hideTooltip]);
+
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const onOpenThreadRef = useRef(onOpenThread);
+  onOpenThreadRef.current = onOpenThread;
+  const stableSelectRow = useCallback((row: FactoryRow) => {
+    onSelectRef.current(row);
+  }, []);
+
+  const rowsByKeyRef = useRef(projection.rowsByKey);
+  rowsByKeyRef.current = projection.rowsByKey;
+
+  const handleAgentActivate = useCallback((agent: FactoryTimelineActiveAgent) => {
+    if (agent.rowKey) {
+      const matched = rowsByKeyRef.current.get(agent.rowKey);
+      if (matched && matched.row.pr) {
+        onSelectRef.current(matched.row);
+        return;
+      }
+    }
+    onOpenThreadRef.current(agent.threadRef);
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    applyZoom(zoomIndexRef.current - 1);
+  }, [applyZoom]);
+
+  const handleZoomIn = useCallback(() => {
+    applyZoom(zoomIndexRef.current + 1);
+  }, [applyZoom]);
+
+  const handleJumpNow = useCallback(() => {
+    applyZoom(zoomIndexRef.current, true);
+  }, [applyZoom]);
+
+  const toggleGroup = useCallback((key: FactoryTimelineGroupKey) => {
+    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const initialCanvasStyle = useMemo(
+    () => ({
+      "--span": projection.spanHours,
+      "--pph": `${pphRef.current}px`,
+    } as CSSProperties),
+    [projection.spanHours],
+  );
+
+  return (
+    <div className="factory-timeline" data-testid="factory-timeline-view">
+      <ActiveAgentsStrip
+        agents={projection.agents}
+        peerCount={projection.peerAgentCount}
+        onActivate={handleAgentActivate}
+      />
+      <DwellSummaryBand projection={projection} />
+
+      <div
+        className="factory-timeline__grid"
+        ref={scrollRef}
+        tabIndex={0}
+        role="region"
+        aria-label="Timeline canvas"
+        data-testid="factory-timeline-scroll"
+      >
+        <div className="factory-timeline__left" ref={leftRailRef}>
+          <div className="factory-timeline__axis-left">
+            <span className="factory-timeline__legend-inline">
+              <span><i className="factory-timeline__swatch-bar" data-bucket="agent" aria-hidden="true" />agent</span>
+              <span><i className="factory-timeline__swatch-bar" data-bucket="ci" aria-hidden="true" />CI</span>
+              <span><i className="factory-timeline__swatch-bar" data-bucket="review" aria-hidden="true" />review</span>
+              <span><i className="factory-timeline__swatch-bar" data-bucket="you" aria-hidden="true" />you</span>
+              <span><i className="factory-timeline__swatch-bar" data-bucket="blocked" aria-hidden="true" />blocked</span>
+            </span>
+          </div>
+
+          {projection.groups.map((group) => {
+            const isExpanded = !collapsed[group.key];
+            return (
+              <Fragment key={group.key}>
+                <button
+                  type="button"
+                  className="factory-timeline__group-header"
+                  aria-expanded={isExpanded}
+                  data-group-key={group.key}
+                  onClick={() => toggleGroup(group.key)}
+                >
+                  <ChevronRightIcon size={12} className="factory-timeline__group-chevron" />
+                  <span>{group.label}</span>{" "}
+                  <span className="factory-timeline__group-count">{group.rows.length}</span>
+                  {group.aside ? (
+                    <>{" "}<span className="factory-timeline__group-aside">{group.aside}</span></>
+                  ) : null}
+                </button>
+                {isExpanded ? group.rows.map((item) => {
+                  const isActive = pointerHoveredKey === item.row.key || focusedKey === item.row.key;
+                  return (
+                    <TimelineRowLeft
+                      key={item.row.key}
+                      item={item}
+                      selected={selectedKey === item.row.key}
+                      hovered={isActive}
+                      tooltipId={isActive && tooltip.visible ? tooltip.tooltipId : undefined}
+                      onSelect={stableSelectRow}
+                      onPointerEnter={handleRowPointerEnter}
+                      onPointerLeave={handleRowPointerLeave}
+                      onFocusRow={handleRowFocus}
+                      onBlurRow={handleRowBlur}
+                    />
+                  );
+                }) : null}
+              </Fragment>
+            );
+          })}
+        </div>
+
+        <div className="factory-timeline__right">
+          <div
+            className="factory-timeline__canvas"
+            ref={canvasRef}
+            style={initialCanvasStyle}
+            data-zoom={pphRef.current >= FACTORY_TIMELINE_WIDE_PPH ? "wide" : "narrow"}
+            data-testid="factory-timeline-canvas"
+          >
+            <div className="factory-timeline__axis" aria-hidden="true">
+              {projection.ticks.map((tick) => (
+                <span
+                  key={tick.hourOffset}
+                  className="factory-timeline__tick"
+                  data-minor={tick.minor ? "true" : "false"}
+                  data-day={tick.day ? "true" : "false"}
+                  style={{ "--h": tick.hourOffset } as CSSProperties}
+                >
+                  <span>{tick.label}</span>
+                </span>
+              ))}
+              <span className="factory-timeline__now-pill">{projection.nowLabel}</span>
+            </div>
+
+            {projection.ticks
+              .filter((tick) => !tick.minor)
+              .map((tick) => (
+                <span
+                  key={`g:${tick.hourOffset}`}
+                  className="factory-timeline__gridline"
+                  aria-hidden="true"
+                  style={{ "--h": tick.hourOffset } as CSSProperties}
+                />
+              ))}
+            <span className="factory-timeline__future" aria-hidden="true" />
+            <span className="factory-timeline__nowline" aria-hidden="true" />
+
+            {projection.groups.map((group) => {
+              const isExpanded = !collapsed[group.key];
+              return (
+                <Fragment key={group.key}>
+                  <div className="factory-timeline__group-band" aria-hidden="true" />
+                  {isExpanded ? group.rows.map((item) => (
+                    <TimelineLaneRight
+                      key={item.row.key}
+                      item={item}
+                      selected={selectedKey === item.row.key}
+                      hovered={pointerHoveredKey === item.row.key || focusedKey === item.row.key}
+                      onSelect={stableSelectRow}
+                      onEnter={handleRowPointerEnter}
+                      onLeave={handleRowPointerLeave}
+                    />
+                  )) : null}
+                </Fragment>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      <TimelineFooterBar
+        observedAt={observedAt}
+        pending={pending}
+        onZoomOut={handleZoomOut}
+        onZoomIn={handleZoomIn}
+        onJumpNow={handleJumpNow}
+      />
+
+      {tooltip.tooltipNode}
+    </div>
+  );
+}
+
+const ActiveAgentsStrip = memo(function ActiveAgentsStrip(props: {
+  agents: readonly FactoryTimelineActiveAgent[];
+  peerCount: number;
+  onActivate: (agent: FactoryTimelineActiveAgent) => void;
+}) {
+  const { agents, peerCount, onActivate } = props;
+  const [filter, setFilter] = useState<AgentFilter>("active");
+  const prAgents = useMemo(() => agents.filter((agent) => agent.prNumber !== undefined), [agents]);
+  const visibleAgents = filter === "pr" ? prAgents : agents;
+
+  return (
+    <section className="factory-timeline__agents" aria-label="Active agents">
+      <div className="factory-timeline__agents-head">
+        <h2>Agents</h2>
+        <div className="factory-view-switch" role="group" aria-label="Agent filter">
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={filter === "active"}
+            onClick={() => setFilter("active")}
+          >
+            Active <span className="factory-filter-count">{agents.length}</span>
+          </button>
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={filter === "pr"}
+            onClick={() => setFilter("pr")}
+          >
+            On a PR <span className="factory-filter-count">{prAgents.length}</span>
+          </button>
+        </div>
+        <span className="factory-harness" title="Running on Federation peers">
+          {peerCount} on peers
+        </span>
+      </div>
+
+      {visibleAgents.length > 0 ? (
+        <ul className="factory-timeline__agents-list">
+          {visibleAgents.map((agent) => {
+            const hostName = agent.instanceLabel ?? (agent.remote ? "Peer" : "this machine");
+            const scannerLabel = agent.remote ? `Running on ${hostName}` : "Running on this machine";
+            const tooltipTitle = agent.harnessLabel
+              ? `${agent.role} on ${hostName} · ${agent.harnessLabel}`
+              : `${agent.role} on ${hostName}`;
+            return (
+              <li key={agent.key} className="factory-timeline__agent-item">
+                <button
+                  type="button"
+                  className="factory-timeline__agent-card"
+                  title={tooltipTitle}
+                  onClick={() => onActivate(agent)}
+                >
+                  <FactoryScanner remote={agent.remote} label={scannerLabel} />
+                  <span className="factory-timeline__agent-title">{agent.title}</span>{" "}
+                  <span className="factory-timeline__agent-meta">
+                    <FactoryHostBadge
+                      instanceId={agent.instanceId}
+                      instanceLabel={agent.instanceLabel}
+                      peerStatus={agent.peerStatus}
+                    />{" "}
+                    {agent.prNumber !== undefined ? (
+                      <code className="factory-timeline__pr-code">#{agent.prNumber}</code>
+                    ) : (
+                      <span>{agent.role}</span>
+                    )}{" "}
+                    <span className="factory-timeline__mono">{agent.elapsedLabel}</span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="factory-timeline__agents-empty">
+          {filter === "pr" ? "No active agents on a pull request." : "No active agents running right now."}
+        </p>
+      )}
+    </section>
+  );
+});
+
+function CalloutIcon({ icon }: { icon: FactoryTimelineCallout["icon"] }) {
+  if (icon === "check") return <CheckIcon size={12} />;
+  if (icon === "ban") return <BanIcon size={12} />;
+  return <HourglassIcon size={12} />;
+}
+
+const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: FactoryTimelineProjection }) {
+  const { projection } = props;
+  const { totals, callouts, prCount, spanHours } = projection;
+  const headingId = useId();
+  const barLabel = totals.totalMs > 0
+    ? FACTORY_DWELL_BUCKETS.map((bucket) => {
+        const pct = Math.round((totals.byBucketMs[bucket.key] / totals.totalMs) * 100);
+        return `${bucket.label} ${pct}%`;
+      }).join(", ")
+    : "No observed dwell time";
+
+  return (
+    <section className="factory-timeline__dwell" aria-labelledby={headingId}>
+      <div className="factory-timeline__dwell-top">
+        <h2 id={headingId}>Where the last {spanHours} hours went</h2>
+        <span className="factory-timeline__dwell-aside">
+          {formatDwellDurationMs(totals.totalMs)} across {prCount} {prCount === 1 ? "PR" : "PRs"} ·{" "}
+          {totals.waitingPercent}% waiting · computed from observed transitions
+        </span>
+      </div>
+
+      <div className="factory-timeline__dwell-bar" role="img" aria-label={barLabel}>
+        {totals.totalMs > 0 ? (
+          FACTORY_DWELL_BUCKETS.map((bucket) => {
+            const ms = totals.byBucketMs[bucket.key];
+            if (ms <= 0) return null;
+            return (
+              <span
+                key={bucket.key}
+                className="factory-timeline__dwell-seg"
+                data-bucket={bucket.key}
+                style={{ flex: ms }}
+              />
+            );
+          })
+        ) : (
+          <span className="factory-timeline__dwell-seg factory-timeline__dwell-seg--empty" />
+        )}
+      </div>
+
+      <ul className="factory-timeline__dwell-legend">
+        {FACTORY_DWELL_BUCKETS.map((bucket) => {
+          const ms = totals.byBucketMs[bucket.key];
+          const pct = totals.totalMs > 0 ? Math.round((ms / totals.totalMs) * 100) : 0;
+          return (
+            <li key={bucket.key}>
+              <span className="factory-timeline__swatch" data-bucket={bucket.key} aria-hidden="true" />
+              <span>{bucket.label}</span>
+              <b>{formatDwellDurationMs(ms)}</b>
+              <span className="factory-timeline__dwell-pct">{pct}%</span>
+            </li>
+          );
+        })}
+      </ul>
+
+      {callouts.length > 0 ? (
+        <div className="factory-timeline__dwell-callouts">
+          {callouts.map((callout) => (
+            <FactoryChip key={callout.key} tone={callout.tone} icon={<CalloutIcon icon={callout.icon} />}>
+              {callout.text}
+            </FactoryChip>
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+});
+
+const TimelineRowLeft = memo(function TimelineRowLeft(props: {
+  item: FactoryTimelineRow;
+  selected: boolean;
+  hovered: boolean;
+  tooltipId?: string;
+  onSelect: (row: FactoryRow) => void;
+  onPointerEnter: (item: FactoryTimelineRow, target: HTMLElement) => void;
+  onPointerLeave: (rowKey: string) => void;
+  onFocusRow: (item: FactoryTimelineRow, target: HTMLElement) => void;
+  onBlurRow: (rowKey: string) => void;
+}) {
+  const {
+    item,
+    selected,
+    hovered,
+    tooltipId,
+    onSelect,
+    onPointerEnter,
+    onPointerLeave,
+    onFocusRow,
+    onBlurRow,
+  } = props;
+  const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
+  const trailingMeta = item.runningChecksCount > 0
+    ? `${item.runningChecksCount} running`
+    : (item.issueKey ?? "");
+
+  return (
+    <button
+      type="button"
+      className="factory-timeline__row"
+      data-row-key={item.row.key}
+      data-pr-number={prNumber}
+      data-hover={hovered ? "true" : undefined}
+      aria-expanded={selected}
+      aria-controls={selected ? "factory-drawer" : undefined}
+      aria-current={selected ? "true" : undefined}
+      aria-describedby={tooltipId}
+      onClick={() => onSelect(item.row)}
+      onMouseEnter={(event) => onPointerEnter(item, event.currentTarget)}
+      onMouseLeave={() => onPointerLeave(item.row.key)}
+      onFocus={(event) => onFocusRow(item, event.currentTarget)}
+      onBlur={() => onBlurRow(item.row.key)}
+    >
+      <PullRequestIcon size={14} className="factory-timeline__row-icon" />
+      <span className="factory-timeline__row-title" title={item.row.title}>
+        {item.row.title}
+      </span>{" "}
+      <span className="factory-timeline__row-status" data-tone={item.statusTone}>
+        {item.statusLabel}
+      </span>{" "}
+      <span className="factory-timeline__row-meta">
+        {prNumber !== undefined ? (
+          <code className="factory-timeline__pr-code">#{prNumber}</code>
+        ) : (
+          <span>{item.row.branch ? "Branch" : "Run"}</span>
+        )}{" "}
+        <FactoryHostBadge
+          instanceId={item.ownerHost.instanceId}
+          instanceLabel={item.ownerHost.instanceLabel}
+          peerStatus={item.ownerHost.peerStatus}
+        />{" "}
+        <span>{item.ownerRole}</span>
+        {trailingMeta ? (
+          <>{" "}<span className="factory-timeline__row-meta-end">{trailingMeta}</span></>
+        ) : null}
+      </span>
+    </button>
+  );
+});
+
+function EventMarkIcon({ kind }: { kind: FactoryTimelineEventMark["kind"] }) {
+  if (kind === "queue") return <MergeQueueIcon size={11} />;
+  if (kind === "merge") return <MergeIcon size={11} />;
+  if (kind === "deploy-run") return <ClockIcon size={11} />;
+  return <PackageIcon size={11} />;
+}
+
+const TimelineLaneRight = memo(function TimelineLaneRight(props: {
+  item: FactoryTimelineRow;
+  selected: boolean;
+  hovered: boolean;
+  onSelect: (row: FactoryRow) => void;
+  onEnter: (item: FactoryTimelineRow, target: HTMLElement) => void;
+  onLeave: (rowKey: string) => void;
+}) {
+  const { item, selected, hovered, onSelect, onEnter, onLeave } = props;
+
+  return (
+    <div
+      className="factory-timeline__lane"
+      data-lane-key={item.row.key}
+      aria-current={selected ? "true" : undefined}
+      data-hover={hovered ? "true" : undefined}
+      onClick={() => onSelect(item.row)}
+      onMouseEnter={(event) => onEnter(item, event.currentTarget)}
+      onMouseLeave={() => onLeave(item.row.key)}
+    >
+      {item.segments.map((seg, index) => (
+        <span
+          key={`${seg.bucket}:${index}`}
+          className="factory-timeline__bar"
+          data-bucket={seg.bucket}
+          style={{ "--s": seg.startHours, "--d": seg.durationHours } as CSSProperties}
+        >
+          {seg.label ? <span className="factory-timeline__bar-label">{seg.label}</span> : null}
+        </span>
+      ))}
+
+      {item.ciBars.map((bar) => (
+        <span
+          key={bar.name}
+          className="factory-timeline__ci"
+          data-state={bar.state}
+          style={{
+            "--s": bar.startHours,
+            "--d": bar.durationHours,
+            "--eta": bar.estimate?.etaHours ?? 0,
+          } as CSSProperties}
+          title={bar.estimate ? bar.estimate.tooltip : bar.name}
+        >
+          {bar.state === "run" && bar.estimate ? (
+            <>
+              <span className="factory-timeline__ci-eta" aria-hidden="true" />
+              <span className="factory-timeline__ci-etalabel" title={bar.estimate.tooltip}>
+                {bar.estimate.label}
+              </span>
+            </>
+          ) : null}
+        </span>
+      ))}
+
+      {item.tasks.map((task, index) => (
+        <span
+          key={`${task.role}:${index}`}
+          className="factory-timeline__task"
+          data-role={task.role}
+          data-live={task.live ? "true" : "false"}
+          style={{ "--s": task.startHours, "--d": task.durationHours } as CSSProperties}
+          title={`${task.role} · ${task.hostLabel}`}
+        />
+      ))}
+
+      {item.marks.map((mark) => (
+        <span
+          key={`${mark.kind}:${mark.atHours}`}
+          className="factory-timeline__mark"
+          data-kind={mark.kind}
+          style={{ "--s": mark.atHours } as CSSProperties}
+          title={mark.label}
+          role="img"
+          aria-label={mark.label}
+        >
+          <EventMarkIcon kind={mark.kind} />
+        </span>
+      ))}
+
+      {item.tailLabel ? (
+        <span className="factory-timeline__tail" data-tone={item.tailTone}>
+          {item.tailLabel}
+        </span>
+      ) : null}
+    </div>
+  );
+});
+
+function TimelineHoverCard({ item }: { item: FactoryTimelineRow }) {
+  const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
+  const runningBar = (item.activeEstimate
+    ? item.ciBars.find((bar) => bar.state === "run" && bar.estimate === item.activeEstimate)
+    : undefined) ?? item.ciBars.find((bar) => bar.state === "run");
+  const titlePrefix = prNumber !== undefined ? `#${prNumber} · ` : "";
+
+  return (
+    <div className="factory-timeline__hovercard-body">
+      <h4>{titlePrefix}{item.row.title}</h4>
+      <dl className="factory-timeline__kv">
+        <dt>Owner</dt>
+        <dd>{item.ownerRole} · {item.ownerHost.label}</dd>
+        {item.ownerHarness ? (
+          <>
+            <dt>Harness</dt>
+            <dd>{item.ownerHarness}</dd>
+          </>
+        ) : null}
+        <dt>Now</dt>
+        <dd>{item.statusLabel}</dd>
+        {runningBar ? (
+          <>
+            <dt>Estimate</dt>
+            <dd>
+              {runningBar.estimate
+                ? `${runningBar.estimate.label} · median ${formatDwellDurationMs(runningBar.estimate.medianMs)} of last ${runningBar.estimate.sampleCount} runs. Historical median estimate, not a guarantee.`
+                : `running ${formatDwellDurationMs(runningBar.elapsedMs)} · fewer than 5 past runs, no ETA.`}
+            </dd>
+          </>
+        ) : null}
+        {item.issueKey ? (
+          <>
+            <dt>Issue</dt>
+            <dd>{item.issueKey}</dd>
+          </>
+        ) : null}
+      </dl>
+    </div>
+  );
+}
+
+const TimelineFooterBar = memo(function TimelineFooterBar(props: {
+  observedAt?: number;
+  pending?: boolean;
+  onZoomOut: () => void;
+  onZoomIn: () => void;
+  onJumpNow: () => void;
+}) {
+  return (
+    <div className="factory-timeline__footer">
+      <div className="factory-timeline__zoom" role="group" aria-label="Timeline zoom">
+        <button
+          type="button"
+          className="factory-icon-button"
+          aria-label="Zoom out"
+          onClick={props.onZoomOut}
+        >
+          <ZoomOutIcon size={14} />
+        </button>
+        <button
+          type="button"
+          className="factory-icon-button"
+          aria-label="Zoom in"
+          onClick={props.onZoomIn}
+        >
+          <ZoomInIcon size={14} />
+        </button>
+        <button
+          type="button"
+          className="factory-toolbar-button factory-timeline__now-btn"
+          onClick={props.onJumpNow}
+        >
+          Now
+        </button>
+      </div>
+
+      <span className="factory-timeline__legend-inline">
+        <span><i className="factory-timeline__task-swatch" data-role="impl" aria-hidden="true" />impl</span>
+        <span><i className="factory-timeline__task-swatch" data-role="review" aria-hidden="true" />review</span>
+        <span><i className="factory-timeline__task-swatch" data-role="fix" aria-hidden="true" />fix</span>
+        <span>dashed = estimated remaining (historical median)</span>
+      </span>
+
+      <span className="factory-project-bar__spacer" />
+
+      <span className="factory-timeline__freshness" data-revalidating={props.pending ? "true" : "false"}>
+        {props.observedAt !== undefined ? (
+          <>
+            <FactoryObservationTime label="Painted from cache" value={props.observedAt} />
+            {props.pending ? <span className="factory-harness"> · revalidating</span> : null}
+          </>
+        ) : props.pending ? (
+          <span className="factory-harness">Revalidating…</span>
+        ) : null}
+      </span>
+    </div>
+  );
+});

@@ -257,6 +257,21 @@ The light block is **not** uniformly AA-clean. These predate the accent retune a
 | `--status-suspended` | `#6b6660` | `#6b6660` |
 | `--status-error` | `#c45a3a` | `#a64528` |
 
+#### Factory Timeline dwell buckets
+
+The Factory Timeline view partitions PR dwell time into five buckets aliased to
+semantic status tokens. Accent is reserved strictly for **Needs you** so the
+bucket requiring operator action stands apart; **Blocked** pairs `--text-muted`
+with a 135° hatch and 1px outline so state never depends on color alone.
+
+| Token | Bucket | Value |
+|---|---|---|
+| `--dwell-agent` | Agent active | `var(--status-ok)` |
+| `--dwell-ci` | CI | `var(--info-text)` |
+| `--dwell-review` | Owner review | `var(--text-secondary)` |
+| `--dwell-you` | Needs you | `var(--accent)` |
+| `--dwell-blocked` | Blocked | `var(--text-muted)` |
+
 `--status-warning` is for dots, strokes, and meters. Use `--status-warning-text`
 when the warning is something read: a figure, a sentence, or a chip label. Its
 light value is the `--savings-over` amber, at least 4.5:1 on every light

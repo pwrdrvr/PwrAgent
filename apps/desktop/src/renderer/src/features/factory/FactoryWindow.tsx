@@ -51,6 +51,7 @@ import { FactoryDeliveryLoopPanel, useFactoryDeliveryLoop, type FactorySurfaceMo
 import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
 import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
 import { FactoryKanbanView } from "./FactoryKanbanView";
+import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryTrackView } from "./FactoryTrackView";
 import { readFactoryRecents, recordFactoryRecent } from "./factory-recents";
 import {
@@ -1198,6 +1199,14 @@ function FactoryBoard(props: {
                   >
                     List
                   </button>
+                  <button
+                    type="button"
+                    className="factory-view-switch__button"
+                    aria-pressed={viewMode === "timeline"}
+                    onClick={() => updateViewMode("timeline")}
+                  >
+                    Timeline
+                  </button>
                 </div>
               )}
             </div>
@@ -1315,6 +1324,17 @@ function FactoryBoard(props: {
                     preparedPrUrls={preparedPrUrls}
                     drawerOpen={boardRail}
                     onSelect={select}
+                  />
+                ) : viewMode === "timeline" ? (
+                  <FactoryTimelineView
+                    key={projectKey ?? "none"}
+                    rows={rows}
+                    observedAt={board?.inventory?.authority.observedAt}
+                    pending={pending}
+                    selectedKey={selected?.key}
+                    localMachineLabel={localMachineLabel}
+                    onSelect={select}
+                    onOpenThread={(threadRef) => void props.openThread(threadRef)}
                   />
                 ) : (
                   <>
@@ -1515,7 +1535,7 @@ function moveRowFocus(event: KeyboardEvent<HTMLElement>, viewMode: FactoryViewMo
   const current = targets.findIndex((target) => target === event.target);
   if (current === -1) return;
 
-  if (isEdge || viewMode === "list") {
+  if (isEdge || viewMode === "list" || viewMode === "timeline") {
     const next = event.key === "Home" ? 0 : event.key === "End" ? targets.length - 1
       : Math.max(0, Math.min(targets.length - 1, current + (event.key === "ArrowUp" ? -1 : 1)));
     event.preventDefault();
