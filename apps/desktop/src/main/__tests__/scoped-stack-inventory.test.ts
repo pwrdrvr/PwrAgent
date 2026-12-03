@@ -9,6 +9,7 @@ import { readNavigationStackLayers } from "../app-server/navigation-query-source
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import * as gitRemote from "../pr-status/git-remote";
 import { getDesktopStackReader } from "../stacks/stack-reader";
 import * as appState from "../state/app-state";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
@@ -171,4 +172,43 @@ it("attributes a cold selected stack detail's archive walk to the display", asyn
     event.stage === "provider-rpc" && event.phase === "start" && event.page
     && event.caller === "selected-stack-detail:archived-metadata");
   expect(archived).toHaveLength(48);
+});
+
+it("resolves an active list_stacks caller without an archive display read", async () => {
+  const f = await fixture();
+  vi.spyOn(gitRemote, "readForgeRepositoryRemotes").mockResolvedValue([]);
+  const context = { ...target, transport: "mcp" } as const;
+  await expect(appServerService.runForgePrToolForAgent("list_stacks", {}, context))
+    .resolves.toMatchObject({ ...target, stacks: [] });
+  await flushAsync();
+  expect(f.pages).toEqual({ active: 15, workers: 1, archive: 0 });
+});
+
+it("refreshes expired display metadata when the IPC display opened before stack inventory", async () => {
+  const f = await fixture();
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  await appServerService.listThreads({});
+  await waitForCondition(() => f.pages.archive === 48);
+  now += 60_000;
+  await f.readWatch();
+  await flushAsync();
+  expect(f.pages.archive).toBe(48);
+  await appServerService.listThreads({});
+  await waitForCondition(() => f.pages.archive === 96);
+  expect(f.pages).toEqual({ active: 15, workers: 1, archive: 96 });
+});
+
+it("checks archived membership when the forge caller has no active row", async () => {
+  const f = await fixture();
+  vi.spyOn(gitRemote, "readForgeRepositoryRemotes").mockResolvedValue([]);
+  const observe = vi.spyOn(f.registry, "observeArchivedThreads");
+  const archived = { backend: "codex", threadId: "archived-1" } as const;
+  listingDiagnostics.setEnabled(true, "replay");
+  await expect(appServerService.runForgePrToolForAgent("list_stacks", {}, { ...archived, transport: "mcp" }))
+    .resolves.toMatchObject(archived);
+  await flushAsync();
+  expect(observe).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining([archived]), expect.any(Number));
+  expect(f.pages.archive).toBe(48);
+  expect(listingDiagnostics.snapshot().events.some(event => event.caller?.endsWith(":archived-metadata"))).toBe(false);
 });

@@ -122,7 +122,7 @@ describe("bounded listing diagnostics", () => {
     },
   );
 
-  it.each(["stack-inventory", "selected-stack-detail", "ipc-list-threads"])(
+  it.each(["stack-inventory", "forge-thread-scope", "selected-stack-detail", "ipc-list-threads"])(
     "retains only the fixed archive metadata suffix for %s", (base) => {
       const diagnostics = new ListingDiagnostics();
       diagnostics.setEnabled(true);

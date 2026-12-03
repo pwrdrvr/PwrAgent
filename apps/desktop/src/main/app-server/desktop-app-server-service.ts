@@ -433,6 +433,7 @@ import {
   getExistingDesktopBackendRegistry,
   getDesktopBackendRegistry,
 } from "../app-server/backend-registry";
+import { ArchiveDisplayDemand } from "./archive-display-demand";
 import {
   selectStaleWorktreeWorkingStatePaths,
 } from "../app-server/thread-working-state-refresh-policy";
@@ -1584,10 +1585,13 @@ class DesktopAppServerService {
         });
     }
     const backend = request.backend;
+    const callerReason = "ipc-list-threads";
     const threads = await getDesktopBackendRegistry().listThreads({
       backend,
       archived: request.archived,
-      callerReason: "ipc-list-threads",
+      callerReason,
+      archiveDisplay: !request.archived && !request.filter?.trim() && (!backend || backend === "codex")
+        ? new ArchiveDisplayDemand(callerReason) : undefined,
       forceRefresh: request.archived === true,
       filter: request.filter,
     });
@@ -4372,12 +4376,20 @@ class DesktopAppServerService {
     return this.forgeCiClient;
   }
 
+  private async findForgeToolThread(backend: AppServerBackendKind, threadId: string) {
+    const active = await getDesktopBackendRegistry().listThreads({
+      backend, callerReason: "forge-thread-scope", cacheOnlyArchivedMetadata: true,
+    });
+    const match = active.find(thread => thread.id === threadId);
+    if (match) return (await hydrateRetainedThreadOverlayData(this.getOverlayStore(), [match]))[0];
+    const archived = await this.listThreads({ backend, archived: true });
+    return archived.threads.find(thread => thread.id === threadId);
+  }
+
   /** The repositories, PRs and branch a forge tool may act on for one local thread. */
   private async resolveForgeThreadScope(backend: string, threadId: string) {
     if (!isAppServerBackendKind(backend)) throw new ForgeReadError("invalid_arguments", "Unknown PwrAgent backend.");
-    const active = await this.listThreads({ backend });
-    const thread = active.threads.find((t) => t.id === threadId)
-      ?? (await this.listThreads({ backend, archived: true })).threads.find((t) => t.id === threadId);
+    const thread = await this.findForgeToolThread(backend, threadId);
     if (!thread) throw new ForgeReadError("thread_not_found", "Thread is not owned by this instance.");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     const directories = resolveThreadPullRequestDirectoryPaths({ linkedDirectories: [...(thread.linkedDirectories ?? []), ...(overlay?.extraLinkedDirectories ?? [])] });
@@ -5094,15 +5106,7 @@ class DesktopAppServerService {
       };
     }
 
-    const activeThreads = await this.listThreads({ backend: args.backend });
-    let thread = activeThreads.threads.find((candidate) => candidate.id === threadId);
-    if (!thread) {
-      const archivedThreads = await this.listThreads({
-        backend: args.backend,
-        archived: true,
-      });
-      thread = archivedThreads.threads.find((candidate) => candidate.id === threadId);
-    }
+    const thread = await this.findForgeToolThread(args.backend, threadId);
     if (!thread) {
       return {
         ok: false,
