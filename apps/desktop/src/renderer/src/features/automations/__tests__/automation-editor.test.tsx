@@ -1906,7 +1906,7 @@ describe("AutomationEditor", () => {
   it("agrees with the Agent picker's open/closed model for any sequence of presses", () => {
     const step = fc.constantFrom<AgentPickerStep>("trigger", "inside", "outside", "escape");
     fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 8 }), replayAgentPicker), {
-      numRuns: Number(process.env.MBT_RUNS ?? 5),
+      numRuns: 5,
     });
   });
 

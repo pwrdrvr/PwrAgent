@@ -225,6 +225,19 @@ const DAY_LABELS: Record<AutomationWeekday, string> = {
 const DEFER_AGENT_KEY = "__defer_agent__";
 const DEFER_AGENT_LABEL = "I'll set this up later...";
 
+/**
+ * Closes the Agent picker, which floats over the form, on a press outside
+ * it or on Escape. The trigger sits inside the returned root, so pressing it
+ * still toggles the picker.
+ */
+function useDismissablePicker(open: boolean, setOpen: (open: boolean) => void) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), [setOpen]);
+  useDismissOnOutsidePointer(open, ref, close);
+  useDismissableLayer({ open, onDismiss: close, surfaceRef: ref });
+  return ref;
+}
+
 export function AutomationEditor(props: AutomationEditorProps) {
   const initialAutomation =
     props.mode.kind === "edit" ? props.mode.automation : undefined;
@@ -288,10 +301,7 @@ export function AutomationEditor(props: AutomationEditorProps) {
     [],
   );
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
-  const agentPickerRef = useRef<HTMLDivElement>(null);
-  const closeAgentPicker = useCallback(() => setAgentPickerOpen(false), []);
-  useDismissOnOutsidePointer(agentPickerOpen, agentPickerRef, closeAgentPicker);
-  useDismissableLayer({ open: agentPickerOpen, onDismiss: closeAgentPicker, surfaceRef: agentPickerRef });
+  const agentPickerRef = useDismissablePicker(agentPickerOpen, setAgentPickerOpen);
   const [agentPickerTab, setAgentPickerTab] = useState<AgentPickerTab>("agents");
   const [agentQuery, setAgentQuery] = useState("");
   // Sidebar rows are a retained viewport, not the owner's Agent inventory.

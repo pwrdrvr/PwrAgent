@@ -279,7 +279,7 @@ describe("ComposerRunSplit dismissal", () => {
   it("agrees with the open/closed model for any sequence of presses", () => {
     const step = fc.constantFrom<DismissStep>("trigger", "inside", "run", "outside", "escape");
     fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 12 }), replayDismiss), {
-      numRuns: Number(process.env.MBT_RUNS ?? 5),
+      numRuns: 5,
     });
   });
 });
