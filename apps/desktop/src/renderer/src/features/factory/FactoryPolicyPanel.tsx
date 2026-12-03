@@ -157,6 +157,7 @@ export function FactoryPolicyPanel(props: {
   const [reviewSaving, setReviewSaving] = useState(false);
   const [reviewSavedMessage, setReviewSavedMessage] = useState("");
   const [reviewError, setReviewError] = useState("");
+  const reviewSubmittingRef = useRef(false);
   const reviewCopyTimerRef = useRef<number | undefined>(undefined);
   const tier1SelectId = useId();
   const laterRoundsSelectId = useId();
@@ -187,6 +188,7 @@ export function FactoryPolicyPanel(props: {
     setReviewError("");
     reviewDraft.discard();
     submittingRef.current = false;
+    reviewSubmittingRef.current = false;
     requestSeqRef.current += 1;
     window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = undefined;
@@ -222,7 +224,8 @@ export function FactoryPolicyPanel(props: {
     })}`);
 
   async function saveReviewPolicy(): Promise<boolean> {
-    if (reviewSaving) return false;
+    if (reviewSubmittingRef.current) return false;
+    reviewSubmittingRef.current = true;
     const requestedProjectKey = projectKey;
     setReviewSaving(true);
     setReviewError("");
@@ -232,6 +235,7 @@ export function FactoryPolicyPanel(props: {
       if (props.onSaveReviewPolicy) {
         await props.onSaveReviewPolicy(nextPolicy);
         if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+          reviewDraft.discard();
           setReviewSavedMessage("Saved review policy changes.");
         }
         return true;
@@ -272,6 +276,7 @@ export function FactoryPolicyPanel(props: {
       }
       await copyText(`${formatFactoryReviewPolicyToml(nextPolicy)}\n`);
       if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+        reviewDraft.discard();
         setReviewSavedMessage("Copied [review] TOML block to commit to .pwragent/factory.toml.");
       }
       return true;
@@ -282,6 +287,7 @@ export function FactoryPolicyPanel(props: {
       return false;
     } finally {
       if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+        reviewSubmittingRef.current = false;
         setReviewSaving(false);
       }
     }

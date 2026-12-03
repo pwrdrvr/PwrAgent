@@ -4,12 +4,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { runGitCommand } from "../app-server/git-executable";
+import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { createFactoryAutopilotSteward } from "../factory/factory-autopilot-steward";
 import {
   createGitReviewTriagePort,
   createHeuristicDecisionPort,
+  createOpenAIDecisionsReviewPort,
   createSystemOneReviewDecisionPort,
   resolveTier1DecisionPort,
   runTwoTierReviewTriage,
@@ -363,23 +366,145 @@ describe("factory review triage runtime", () => {
     expect(scored.riskScore).toBeCloseTo(0.79, 2);
     expect(scored.driftScore).toBeCloseTo(0.42, 2);
 
-    // Fallback to heuristic when no System One provider is enabled in settings.
-    const resolved = await resolveTier1DecisionPort({
+    // Default decision settings have model: "off" with enabled.local: true; auto MUST NOT pick local Clef!
+    const defaultDecisionSettings = resolveDecisionModelSettings(undefined);
+    const resolvedOff = await resolveTier1DecisionPort({
       settings: {
-        resolveDecisionModelSettings: () => ({
-          defaultProvider: "local",
-          local: { enabled: false, endpoint: "", model: "" },
-          jev: { enabled: false, endpoint: "", model: "" },
-        }),
-        resolveOpenAIDecisionsSettings: () => ({ enabled: false }),
-        getSecret: async () => undefined,
-      } as unknown as Parameters<typeof resolveTier1DecisionPort>[0]["settings"],
+        resolveDecisionModelSettings: () => ({ ...defaultDecisionSettings }),
+        resolveOpenAIDecisionsSettings: () => ({ enabled: true }),
+        resolveOpenAIDecisionsApiKey: async () => undefined,
+        resolveDecisionApiKey: async () => undefined,
+        hasOpenAIDecisionsApiKey: async () => false,
+        hasDecisionApiKey: async () => false,
+      },
       preference: "auto",
     });
-    expect(resolved.provider).toBe("heuristic");
+    expect(resolvedOff.provider).toBe("heuristic");
+
+    // Explicit openai_decisions preference uses OpenAI Decisions when key is present and NEVER falls through to Jev/Clef when absent.
+    const openAIFetch = vi.fn(async () => new Response(JSON.stringify({
+      model: "gpt-6-luna",
+      answers: [
+        { type: "choice", name: "category", choice: "API" },
+        { type: "predicate", name: "general_concern", probability: 0.72 },
+        { type: "predicate", name: "claim_drift", probability: 0.35 },
+        { type: "predicate", name: "overall_risk", probability: 0.65 },
+        { type: "predicate", name: "category_concern", probability: 0.70 },
+        { type: "predicate", name: "repo_rule_violation", probability: 0.12 },
+      ],
+    }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof globalThis.fetch;
+
+    const resolvedOpenAI = await resolveTier1DecisionPort({
+      settings: {
+        resolveDecisionModelSettings: () => ({
+          ...defaultDecisionSettings,
+          model: "local",
+        }),
+        resolveOpenAIDecisionsSettings: () => ({ enabled: true }),
+        resolveOpenAIDecisionsApiKey: async () => "sk-test-openai",
+        resolveDecisionApiKey: async () => "jev-key",
+        hasOpenAIDecisionsApiKey: async () => true,
+        hasDecisionApiKey: async () => true,
+      },
+      preference: "openai_decisions",
+      fetchImpl: openAIFetch,
+    });
+    expect(resolvedOpenAI.provider).toBe("openai_decisions");
+    const openAITag = await resolvedOpenAI.tagUnit({
+      id: "u2",
+      path: "src/api/handler.ts",
+      header: "@@ -1,1 +1,2 @@",
+      diff: "+export const ok = true;",
+      additions: 1,
+      deletions: 0,
+      kind: "hunk",
+    });
+    expect(openAITag).toBe("API");
+
+    const openAIMissingKey = await resolveTier1DecisionPort({
+      settings: {
+        resolveDecisionModelSettings: () => ({
+          ...defaultDecisionSettings,
+          model: "local",
+        }),
+        resolveOpenAIDecisionsSettings: () => ({ enabled: true }),
+        resolveOpenAIDecisionsApiKey: async () => undefined,
+        resolveDecisionApiKey: async () => "jev-key",
+        hasOpenAIDecisionsApiKey: async () => false,
+        hasDecisionApiKey: async () => true,
+      },
+      preference: "openai_decisions",
+    });
+    expect(openAIMissingKey.provider).toBe("heuristic");
+
+    const openAIDirect = createOpenAIDecisionsReviewPort({
+      apiKey: "sk-test-openai",
+      fetchImpl: openAIFetch,
+    });
+    const openAIScore = await openAIDirect.scoreBatch({
+      category: "API",
+      files: ["src/api/handler.ts"],
+      hunks: 1,
+      diffExcerpt: "+export const ok = true;",
+      claims: { intent: "Add API", statedRisk: "Low", touchedAreas: ["API"] },
+      alwaysHumanMatches: [],
+    });
+    expect(openAIScore.concernScore).toBeCloseTo(0.72, 2);
   });
 
-  it("steward skips full review when Tier-1 triage clears a clean non-protected PR, and falls back to full diff on rebase", async () => {
+  it("fails closed on git diff errors or empty diff instead of marking PR clean", async () => {
+    const repo = await initTempGitRepo();
+    const gitPort = createGitReviewTriagePort();
+    await expect(
+      gitPort.readDiff(repo.dir, repo.baseOid, "0".repeat(40)),
+    ).rejects.toThrow();
+
+    const { engine, policy, nextClock } = await openTestEngine({ alwaysHuman: [] });
+    const projectKey = `directory:${repo.dir}`;
+    const attached = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster-Factory-Fixture",
+      repositoryId: "R_aster",
+      prNumber: 409,
+      title: "Large PR diff overflow",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/409",
+      policy,
+      headOid: repo.firstHead,
+      baseOid: repo.baseOid,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+
+    await expect(
+      runTwoTierReviewTriage({
+        engine,
+        projectKey,
+        runId: attached.run.id,
+        projectDir: repo.dir,
+        headOid: repo.firstHead,
+        baseOid: repo.baseOid,
+        prTitle: "Large PR diff overflow",
+        changedFiles: ["src/massive.ts"],
+        git: {
+          isAncestor: async () => true,
+          countCommits: async () => 1,
+          readCommitSubject: async () => "Large PR",
+          readDiff: async () => "",
+          readRepoRules: async () => undefined,
+        },
+        decision: createHeuristicDecisionPort(),
+        now: nextClock,
+      }),
+    ).rejects.toThrow(/failing closed/i);
+
+    const after = engine.readRun(projectKey, attached.run.id);
+    expect(after?.stage).toBe("review");
+    expect(after?.review.settled).toBe(false);
+  });
+
+  it("steward skips full review via runTwoTierReviewTriage, persists state, forwards onTransition, avoids duplicate Tier-2, and falls back to full diff on rebase", async () => {
     const { engine, policy, nextClock } = await openTestEngine({ alwaysHuman: ["**/auth/**"] });
     const projectKey = "directory:/aster";
     const head1 = "c".repeat(40);
@@ -405,53 +530,118 @@ describe("factory review triage runtime", () => {
     const startPinnedReview = vi.fn(
       async (_input: { run: unknown; scope: { triageScope: string; diffScope: string } }) => ({ reviewId: "rev-1" }),
     );
+    const onTransition = vi.fn();
     const steward = createFactoryAutopilotSteward(engine, {
       checkCommitAncestor: async () => false,
-      runReviewTriage: async ({ headOid }) => ({
-        headOid,
-        baseOid: base,
-        scope: "first_review",
-        commitCount: 1,
-        unitMode: "hunks",
-        totalUnits: 1,
-        threshold: 0.5,
-        protectedPaths: [],
-        tier2SkippedClean: true,
-        claims: { intent: "Fix docs typo", statedRisk: "Low", touchedAreas: ["docs"] },
-        tier1: { provider: "local_clef", modelLabel: "Clef (local)", calls: 1, estimatedUsd: 0, durationMs: 300 },
-        tier2: { batchesDispatched: 0, maxAgentBatches: 2, estimatedUsd: 0, statusLabel: "skipped" },
-        batches: [{
-          category: "docs",
-          hunks: 1,
-          files: ["docs/readme.md"],
-          score: 0.08,
-          note: "Typo only.",
-          route: "clear",
-          alwaysHumanMatches: [],
-        }],
-        findings: [],
-        verdict: "clean",
-        commitsTable: [{
-          oid: headOid,
-          message: "Docs typo fix",
-          scope: "full",
-          tier1Usd: 0,
-          tier2Usd: 0,
-          verdict: "clean",
-          isHead: true,
-          superseded: false,
-          reviewedAt: nextClock(),
-        }],
-        triagedAt: nextClock(),
-      }),
+      runReviewTriage: async ({ run, headOid }) =>
+        await runTwoTierReviewTriage({
+          engine,
+          projectKey: run.projectKey,
+          runId: run.id,
+          projectDir: "/aster",
+          headOid,
+          baseOid: base,
+          prTitle: run.title,
+          git: {
+            isAncestor: async () => true,
+            countCommits: async () => 1,
+            readCommitSubject: async () => "Docs typo fix",
+            readDiff: async () => [
+              "diff --git a/docs/readme.md b/docs/readme.md",
+              "--- a/docs/readme.md",
+              "+++ b/docs/readme.md",
+              "@@ -1,1 +1,2 @@",
+              " Hello",
+              "+World",
+            ].join("\n"),
+            readRepoRules: async () => undefined,
+          },
+          decision: createHeuristicDecisionPort(),
+          now: nextClock,
+        }),
       startPinnedReview,
       dispatchStewardFix: async () => undefined,
+      onTransition,
       now: nextClock,
     });
 
     await steward.handleTransition(attached);
-    // Clean Tier-1 skip short-circuited launching a heavy coding-agent review!
+    // Clean Tier-1 skip short-circuited launching a heavy coding-agent review AND persisted + forwarded transition!
     expect(startPinnedReview).not.toHaveBeenCalled();
+    const persisted = engine.readRun(projectKey, attached.run.id);
+    expect(persisted?.stage).toBe("land");
+    expect(persisted?.review.settled).toBe(true);
+    expect(persisted?.review.triage?.tier2SkippedClean).toBe(true);
+    expect(onTransition).toHaveBeenCalledTimes(1);
+    expect(onTransition.mock.calls[0]?.[0]?.run.stage).toBe("land");
+
+    // Completed selective Tier-2 review inside runReviewTriage MUST NOT fall through to duplicate startPinnedReview!
+    const attachedTier2 = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster-Factory-Fixture",
+      repositoryId: "R_aster",
+      prNumber: 406,
+      title: "Selective Tier-2 review",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/406",
+      policy,
+      headOid: head1,
+      baseOid: base,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+    const dispatchStewardFix = vi.fn(async () => ({ threadRef: "pwragent://thread/fix?backend=codex" }));
+    const stewardSelectiveTier2 = createFactoryAutopilotSteward(engine, {
+      runReviewTriage: async ({ run, headOid }) =>
+        await runTwoTierReviewTriage({
+          engine,
+          projectKey: run.projectKey,
+          runId: run.id,
+          projectDir: "/aster",
+          headOid,
+          baseOid: base,
+          prTitle: run.title,
+          git: {
+            isAncestor: async () => true,
+            countCommits: async () => 1,
+            readCommitSubject: async () => "API change",
+            readDiff: async () => [
+              "diff --git a/src/api/routes.ts b/src/api/routes.ts",
+              "--- a/src/api/routes.ts",
+              "+++ b/src/api/routes.ts",
+              "@@ -1,1 +1,2 @@",
+              " export const a = 1;",
+              "+export const b = 2;",
+            ].join("\n"),
+            readRepoRules: async () => undefined,
+          },
+          decision: createHeuristicDecisionPort(),
+          tier2: {
+            reviewBatch: async ({ batch }) => ({
+              estimatedUsd: 0.08,
+              statusLabel: "done",
+              findings: [{
+                id: "t2-blocker",
+                batchCategory: batch.category,
+                severity: "block",
+                title: "Missing validation",
+                location: "src/api/routes.ts:2",
+                body: "Validate request payload.",
+                status: "final",
+              }],
+            }),
+          },
+          now: nextClock,
+        }),
+      startPinnedReview,
+      dispatchStewardFix,
+      onTransition,
+      now: nextClock,
+    });
+    await stewardSelectiveTier2.handleTransition(attachedTier2);
+    expect(startPinnedReview).not.toHaveBeenCalled();
+    expect(dispatchStewardFix).toHaveBeenCalledTimes(1);
 
     // Now test rebase fallback when Tier-1 does NOT skip:
     const attached2 = engine.attachOrUpdateManualPr({
@@ -504,5 +694,118 @@ describe("factory review triage runtime", () => {
     const callScope = startPinnedReview.mock.calls[0]?.[0]?.scope;
     expect(callScope?.triageScope).toBe("full_fallback");
     expect(callScope?.diffScope).toBe("full_diff");
+  });
+
+  it("preserves optional contract fields in review_triage_completed IPC command parser", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-triage-ipc-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const head = "e".repeat(40);
+    const base = "a".repeat(40);
+    const projectKey = "directory:/aster";
+    const runtime = createOwnerFactoryAutopilot({
+      leaseHeld: () => true,
+      store: new SqliteFactoryAutopilotStore(db),
+      policyReader: {
+        readDefaultBranchPolicy: async () => ({
+          policy: defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: base, found: true }),
+          warnings: [],
+        }),
+      },
+      resolveProjectDir: async () => "/aster",
+    });
+    const attached = runtime.engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster-Factory-Fixture",
+      repositoryId: "R_aster",
+      prNumber: 410,
+      title: "IPC contract test",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/410",
+      policy: defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: base, found: true }),
+      headOid: head,
+      baseOid: base,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+
+    await runtime.command({
+      action: "review_triage_completed",
+      projectKey,
+      runId: attached.run.id,
+      headOid: head,
+      triage: {
+        headOid: head,
+        baseOid: base,
+        scope: "first_review",
+        commitCount: 1,
+        unitMode: "hunks",
+        totalUnits: 2,
+        threshold: 0.5,
+        protectedPaths: [],
+        tier2SkippedClean: false,
+        claims: {
+          intent: "Update API schema",
+          statedRisk: "Medium",
+          touchedAreas: ["API"],
+          breakingChanges: "Renames retry_limit field",
+        },
+        tier1: { provider: "typesafe_jev", modelLabel: "Jev", calls: 2, estimatedUsd: 0.002, durationMs: 600 },
+        tier2: {
+          batchesDispatched: 1,
+          maxAgentBatches: 2,
+          estimatedUsd: 0.09,
+          statusLabel: "running on peer",
+          runningOnPeer: { hostLabel: "Linux Outpost", remote: true },
+        },
+        batches: [{
+          category: "API",
+          hunks: 2,
+          files: ["src/api.ts"],
+          score: 0.82,
+          concernScore: 0.82,
+          driftScore: 0.41,
+          riskScore: 0.77,
+          note: "Breaking rename.",
+          route: "agent",
+          alwaysHumanMatches: [],
+        }],
+        findings: [{
+          id: "f-ipc",
+          batchCategory: "API",
+          severity: "block",
+          title: "Keep legacy alias",
+          location: "src/api.ts:12",
+          body: "Preserve backwards compatibility.",
+          suggestedPatch: "+export const retry_limit = retryLimit;",
+          status: "final",
+        }],
+        verdict: "request_changes",
+        commitsTable: [{
+          oid: head,
+          message: "Update API schema",
+          scope: "full",
+          tier1Usd: 0.002,
+          tier2Usd: 0.09,
+          verdict: "1 blocker",
+          isHead: true,
+          superseded: false,
+          reviewedAt: 1_790_000_000_000,
+        }],
+        triagedAt: 1_790_000_000_000,
+      },
+    });
+
+    const saved = runtime.engine.readRun(projectKey, attached.run.id)?.review.triage;
+    expect(saved?.claims.breakingChanges).toBe("Renames retry_limit field");
+    expect(saved?.tier2.runningOnPeer).toEqual({ hostLabel: "Linux Outpost", remote: true });
+    expect(saved?.findings[0]?.suggestedPatch).toBe("+export const retry_limit = retryLimit;");
+    expect(saved?.batches[0]?.concernScore).toBeCloseTo(0.82, 2);
+    expect(saved?.batches[0]?.driftScore).toBeCloseTo(0.41, 2);
+    expect(saved?.batches[0]?.riskScore).toBeCloseTo(0.77, 2);
   });
 });

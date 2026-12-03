@@ -7,6 +7,7 @@ import type {
   FactoryPolicy,
 } from "@pwragent/shared/factory-autopilot";
 import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
+import { useUnsavedSettingsGuard } from "../../settings/UnsavedSettingsChanges";
 import { FactoryPolicyPanel } from "../FactoryPolicyPanel";
 import { FactoryReviewTriageSection } from "../FactoryReviewTriageSection";
 
@@ -330,7 +331,8 @@ describe("FactoryPolicyPanel Review policy explicit-save form", () => {
     fireEvent.click(screen.getByRole("option", { name: /^Local Clef\b/i }));
     expect(within(card).getByText(/tier1_provider = "local_clef"/)).toBeInTheDocument();
 
-    // Explicit Save invokes callback with updated policy
+    // Explicit Save invokes callback once even on rapid double-click, and discards draft after write
+    fireEvent.click(saveBtn);
     fireEvent.click(saveBtn);
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledTimes(1);
@@ -343,12 +345,42 @@ describe("FactoryPolicyPanel Review policy explicit-save form", () => {
       }),
     );
 
-    // Discard restores saved snapshot values once save finishes
+    // Draft is discarded after a successful write per settings-forms.md
     await waitFor(() => {
-      expect(discardBtn).toBeEnabled();
+      expect(within(card).queryByText("Unsaved edits")).not.toBeInTheDocument();
     });
+    expect(within(card).getByText(/max_agent_batches = 2/)).toBeInTheDocument();
+
+    // Edit again and verify Discard restores saved snapshot values
+    fireEvent.click(within(card).getByRole("button", { name: "Increase max Tier-2 agent batches" }));
+    expect(within(card).getByText("Unsaved edits")).toBeInTheDocument();
     fireEvent.click(discardBtn);
     expect(within(card).queryByText("Unsaved edits")).not.toBeInTheDocument();
     expect(within(card).getByText(/max_agent_batches = 2/)).toBeInTheDocument();
+  });
+
+  it("prompts via useUnsavedSettingsGuard before leaving dirty Review policy edits", () => {
+    const onLeft = vi.fn();
+    function GuardedHost() {
+      const guard = useUnsavedSettingsGuard();
+      return guard.provide(
+        <>
+          <FactoryPolicyPanel
+            snapshot={makeProjectSnapshot(makePolicy())}
+            origin={{ owner: "northwind-labs", repository: "Aster-Factory-Fixture" }}
+            onSaveReviewPolicy={() => {}}
+            onBack={() => guard.confirmLeave(onLeft)}
+          />
+          {guard.dialog}
+        </>,
+      );
+    }
+    render(<GuardedHost />);
+    fireEvent.click(screen.getByRole("button", { name: "Increase max Tier-2 agent batches" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to board" }));
+    expect(onLeft).not.toHaveBeenCalled();
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("Save changes to Review policy?");
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(onLeft).toHaveBeenCalledTimes(1);
   });
 });

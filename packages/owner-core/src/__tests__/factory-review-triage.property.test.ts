@@ -21,6 +21,8 @@ import {
 import { buildManagedReviewScope } from "../factory-autopilot-review";
 import { defaultFactoryPolicy, parseFactoryPolicy } from "../factory-policy";
 import {
+  buildBatchScoringRequest,
+  buildHunkTagDecisionRequest,
   buildReviewTriageSnapshot,
   capBatchFindings,
   parseUnifiedDiffToUnits,
@@ -801,6 +803,173 @@ describe("factory review triage properties & MBT", () => {
       expect(protectedRes.run.review.settled).toBe(false);
       expect(protectedRes.run.review.triage?.tier2SkippedClean).toBe(false);
       expect(protectedRes.run.review.triage?.verdict).toBe("human_required");
+    });
+
+    it("fails closed on empty/0-unit diffs and never clears or advances to land", () => {
+      const policy = makePolicy({ alwaysHuman: [] });
+      const routing = routeReviewBatches({
+        candidates: [],
+        allChangedFiles: ["src/worker.ts"],
+        policy,
+      });
+      expect(routing.tier2SkippedClean).toBe(false);
+
+      const scopeResolution = resolveReviewDiffScope({
+        headOid: HEADS[0],
+        baseOid: BASE_OID,
+        laterRounds: "new_diff",
+        totalPrCommits: 1,
+      });
+      const snapshot = buildReviewTriageSnapshot({
+        scopeResolution,
+        commitMessage: "Empty diff fallback",
+        unitMode: "hunks",
+        totalUnits: 0,
+        claims: { intent: "Test", statedRisk: "Low", touchedAreas: [] },
+        routing,
+        tier1: { provider: "heuristic", modelLabel: "Heuristic (local)", calls: 0, estimatedUsd: 0, durationMs: 10 },
+        tier2: { estimatedUsd: 0, statusLabel: "awaiting agent review" },
+        verdict: "clean",
+        now: 1_790_000_000_000,
+      });
+      expect(snapshot.tier2SkippedClean).toBe(false);
+      expect(snapshot.verdict).toBe("human_required");
+    });
+
+    it("uses System One criteria map (not choices array) in hunk tag and batch scoring requests", () => {
+      const tagReq = buildHunkTagDecisionRequest({
+        id: "u1",
+        path: "src/db/schema.sql",
+        header: "@@ -1,1 +1,2 @@",
+        diff: "+ALTER TABLE t ADD COLUMN c INT;",
+        additions: 1,
+        deletions: 0,
+        kind: "hunk",
+      });
+      const categoryQuestion = tagReq.questions.category as Record<string, unknown>;
+      expect(categoryQuestion.type).toBe("choice");
+      expect(categoryQuestion).not.toHaveProperty("choices");
+      expect(categoryQuestion.criteria).toEqual(
+        Object.fromEntries(FACTORY_REVIEW_HUNK_CATEGORIES.map((c) => [c, null])),
+      );
+
+      const batchReq = buildBatchScoringRequest({
+        category: "database",
+        files: ["src/db/schema.sql"],
+        hunks: 1,
+        diffExcerpt: "+ALTER TABLE t ADD COLUMN c INT;",
+        claims: { intent: "Schema", statedRisk: "Low", touchedAreas: ["database"] },
+        alwaysHumanMatches: [],
+      });
+      for (const question of Object.values(batchReq.questions)) {
+        const q = question as Record<string, unknown>;
+        expect(q.type).toBe("noul");
+        expect(q.criteria).toEqual({ true: "yes", false: "no" });
+      }
+    });
+
+    it("emits start_auto_fix instead of wedging when cleanTier1Skip completes with pending review comments", () => {
+      const store = new InMemoryFactoryAutopilotStore();
+      let clock = 1_790_000_000_000;
+      const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+      const policy = makePolicy({ mode: "enforce", alwaysHuman: [] });
+      const projectKey = "directory:/aster";
+
+      const attached = engine.attachOrUpdateManualPr({
+        projectKey,
+        repository: "northwind-labs/Aster-Factory-Fixture",
+        repositoryId: "R_aster",
+        prNumber: 283,
+        title: "Pending comment handoff",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/283",
+        policy,
+        headOid: HEADS[0],
+        baseOid: BASE_OID,
+        draft: false,
+        firstParty: true,
+        lifecycle: "open",
+        checksState: "passed",
+      });
+
+      engine.applyEvent(projectKey, attached.run.id, {
+        kind: "review_comments_observed",
+        headOid: HEADS[0],
+        comments: [{ id: "c1", author: "alice", authorKind: "human", body: "Rename variable", createdAt: ++clock }],
+        at: clock,
+      });
+
+      const res = engine.applyEvent(projectKey, attached.run.id, {
+        kind: "review_triage_completed",
+        headOid: HEADS[0],
+        triage: makeTriageForHead({ headOid: HEADS[0], protectedPaths: [], triagedAt: ++clock }),
+        at: clock,
+      });
+
+      expect(res.run.stage).toBe("review");
+      expect(res.run.activeRole).toBe("Steward");
+      expect(res.effects.some((effect) => effect.kind === "start_auto_fix")).toBe(true);
+    });
+
+    it("accumulates incremental triage spend onto existing run.spendUsd instead of max-clamping", () => {
+      const store = new InMemoryFactoryAutopilotStore();
+      let clock = 1_790_000_000_000;
+      const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+      const policy = makePolicy({ mode: "enforce", alwaysHuman: [] });
+      const projectKey = "directory:/aster";
+
+      const attached = engine.attachOrUpdateManualPr({
+        projectKey,
+        repository: "northwind-labs/Aster-Factory-Fixture",
+        repositoryId: "R_aster",
+        prNumber: 284,
+        title: "Incremental spend accumulation",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/284",
+        policy,
+        headOid: HEADS[0],
+        baseOid: BASE_OID,
+        draft: false,
+        firstParty: true,
+        lifecycle: "open",
+        checksState: "passed",
+      });
+
+      // Earlier Builder/Verifier spend = $2.00
+      engine.applyEvent(projectKey, attached.run.id, {
+        kind: "spend_recorded",
+        totalSpendUsd: 2.0,
+        at: ++clock,
+      });
+
+      const triage = makeTriageForHead({
+        headOid: HEADS[0],
+        findings: [{
+          id: "f-spend",
+          batchCategory: "logic",
+          severity: "block",
+          title: "Fix",
+          location: "src/retry.ts:10",
+          body: "Fix loop",
+          status: "final",
+        }],
+        triagedAt: ++clock,
+      });
+      const res = engine.applyEvent(projectKey, attached.run.id, {
+        kind: "review_triage_completed",
+        headOid: HEADS[0],
+        triage,
+        at: clock,
+      });
+
+      expect(res.run.spendUsd).toBeCloseTo(2.14, 3);
+      // Duplicate replay must not double-count spend.
+      const dup = engine.applyEvent(projectKey, attached.run.id, {
+        kind: "review_triage_completed",
+        headOid: HEADS[0],
+        triage,
+        at: ++clock,
+      });
+      expect(dup.changed).toBe(false);
+      expect(dup.run.spendUsd).toBeCloseTo(2.14, 3);
     });
   });
 });

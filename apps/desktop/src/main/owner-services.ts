@@ -15,7 +15,11 @@ import {
   writeRevertEvalCaseToCohortFile,
 } from "./factory/factory-autopilot-post-merge";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
-import { createGitReviewTriagePort } from "./factory/factory-review-triage-runtime";
+import {
+  createGitReviewTriagePort,
+  resolveTier1DecisionPort,
+  runTwoTierReviewTriage,
+} from "./factory/factory-review-triage-runtime";
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import {
   closeGithubPullRequest,
@@ -1192,6 +1196,28 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           : "";
         if (!projectDir) return false;
         return await reviewTriageGit.isAncestor(projectDir, ancestorOid, descendantOid);
+      },
+      runReviewTriage: async ({ run, headOid }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const decision = await resolveTier1DecisionPort({
+          settings,
+          preference: run.policy.review.tier1Provider,
+        });
+        return await runTwoTierReviewTriage({
+          engine: factoryAutopilot.engine,
+          projectKey: run.projectKey,
+          runId: run.id,
+          projectDir,
+          headOid,
+          baseOid: run.baseOid,
+          prTitle: run.title,
+          changedFiles: run.changedFiles,
+          git: reviewTriageGit,
+          decision,
+        });
       },
       startPinnedReview: async ({ run, scope }) => {
         if (!scope.baseCommitOid) return undefined;

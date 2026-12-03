@@ -690,11 +690,21 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         const route = b.route === "agent" || b.route === "clear" || b.route === "human" || b.route === "skip"
           ? b.route
           : "clear";
+        const clampOptUnit = (value: unknown): number | undefined =>
+          typeof value === "number" && Number.isFinite(value)
+            ? Math.max(0, Math.min(1, value))
+            : undefined;
+        const concernScore = clampOptUnit(b.concernScore);
+        const driftScore = clampOptUnit(b.driftScore);
+        const riskScore = clampOptUnit(b.riskScore);
         return {
           category,
           hunks: typeof b.hunks === "number" && Number.isFinite(b.hunks) ? Math.max(0, Math.floor(b.hunks)) : 0,
           files: Array.isArray(b.files) ? b.files.filter((f): f is string => typeof f === "string").slice(0, 100) : [],
           score: typeof b.score === "number" && Number.isFinite(b.score) ? Math.max(0, Math.min(1, b.score)) : null,
+          ...(concernScore !== undefined ? { concernScore } : {}),
+          ...(driftScore !== undefined ? { driftScore } : {}),
+          ...(riskScore !== undefined ? { riskScore } : {}),
           note: optionalText(b.note, 512) ?? "",
           route,
           alwaysHumanMatches: Array.isArray(b.alwaysHumanMatches)
@@ -709,6 +719,7 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
           typeof f.batchCategory === "string" && (FACTORY_REVIEW_HUNK_CATEGORIES as readonly string[]).includes(f.batchCategory)
             ? f.batchCategory as FactoryReviewHunkCategory
             : "logic";
+        const suggestedPatch = optionalText(f.suggestedPatch, 4_096);
         return {
           id: optionalText(f.id, 128) ?? `finding-${index + 1}`,
           batchCategory,
@@ -716,6 +727,7 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
           title: requireText(f.title, "finding title", 256),
           location: optionalText(f.location, 256) ?? "",
           body: optionalText(f.body, 2048) ?? "",
+          ...(suggestedPatch ? { suggestedPatch } : {}),
           status: f.status === "running" ? "running" : "final",
           ...(optionalText(f.hostLabel, 128) ? { hostLabel: optionalText(f.hostLabel, 128) } : {}),
           ...(typeof f.remote === "boolean" ? { remote: f.remote } : {}),
@@ -763,6 +775,9 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
           touchedAreas: Array.isArray(rawClaims.touchedAreas)
             ? rawClaims.touchedAreas.filter((a): a is string => typeof a === "string").slice(0, 20)
             : [],
+          ...(optionalText(rawClaims.breakingChanges, 512)
+            ? { breakingChanges: optionalText(rawClaims.breakingChanges, 512) }
+            : {}),
         },
         tier1: {
           provider: rawTier1.provider === "local_clef" || rawTier1.provider === "typesafe_jev" || rawTier1.provider === "openai_decisions"
@@ -773,16 +788,23 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
           estimatedUsd: typeof rawTier1.estimatedUsd === "number" && Number.isFinite(rawTier1.estimatedUsd) ? Math.max(0, rawTier1.estimatedUsd) : 0,
           durationMs: typeof rawTier1.durationMs === "number" && Number.isFinite(rawTier1.durationMs) ? Math.max(0, Math.floor(rawTier1.durationMs)) : 0,
         },
-        tier2: {
-          batchesDispatched: typeof rawTier2.batchesDispatched === "number" && Number.isFinite(rawTier2.batchesDispatched)
-            ? Math.max(0, Math.floor(rawTier2.batchesDispatched))
-            : 0,
-          maxAgentBatches: typeof rawTier2.maxAgentBatches === "number" && Number.isFinite(rawTier2.maxAgentBatches)
-            ? Math.max(1, Math.min(8, Math.floor(rawTier2.maxAgentBatches)))
-            : 2,
-          estimatedUsd: typeof rawTier2.estimatedUsd === "number" && Number.isFinite(rawTier2.estimatedUsd) ? Math.max(0, rawTier2.estimatedUsd) : 0,
-          statusLabel: optionalText(rawTier2.statusLabel, 64) ?? "skipped",
-        },
+        tier2: (() => {
+          const rawPeer = rawTier2.runningOnPeer && typeof rawTier2.runningOnPeer === "object"
+            ? asRecord(rawTier2.runningOnPeer)
+            : undefined;
+          const peerHostLabel = rawPeer ? optionalText(rawPeer.hostLabel, 128) : undefined;
+          return {
+            batchesDispatched: typeof rawTier2.batchesDispatched === "number" && Number.isFinite(rawTier2.batchesDispatched)
+              ? Math.max(0, Math.floor(rawTier2.batchesDispatched))
+              : 0,
+            maxAgentBatches: typeof rawTier2.maxAgentBatches === "number" && Number.isFinite(rawTier2.maxAgentBatches)
+              ? Math.max(1, Math.min(8, Math.floor(rawTier2.maxAgentBatches)))
+              : 2,
+            estimatedUsd: typeof rawTier2.estimatedUsd === "number" && Number.isFinite(rawTier2.estimatedUsd) ? Math.max(0, rawTier2.estimatedUsd) : 0,
+            statusLabel: optionalText(rawTier2.statusLabel, 64) ?? "skipped",
+            ...(peerHostLabel ? { runningOnPeer: { hostLabel: peerHostLabel, remote: Boolean(rawPeer?.remote) } } : {}),
+          };
+        })(),
         batches,
         findings,
         verdict:

@@ -31,7 +31,11 @@ export interface FactoryAutopilotStewardPorts {
     run: FactoryRun;
     headOid: string;
     round: number;
-  }): Promise<FactoryReviewTriageSnapshot | undefined>;
+  }): Promise<
+    | FactoryReviewTriageSnapshot
+    | { snapshot: FactoryReviewTriageSnapshot; transition?: FactoryAutopilotTransitionResult }
+    | undefined
+  >;
 
   /** Starts a pinned managed review for the run's current head commit. */
   startPinnedReview(input: {
@@ -136,13 +140,38 @@ export function createFactoryAutopilotSteward(
 
       if (ports.runReviewTriage && run.policy.review.twoTierEnabled !== false) {
         try {
-          const triage = await ports.runReviewTriage({
+          const triageResult = await ports.runReviewTriage({
             run,
             headOid: effect.headOid,
             round: effect.round,
           });
-          if (triage && triage.tier2SkippedClean && triage.protectedPaths.length === 0) {
-            return;
+          if (triageResult) {
+            const snapshot = "snapshot" in triageResult ? triageResult.snapshot : triageResult;
+            const transition = "snapshot" in triageResult && triageResult.transition
+              ? triageResult.transition
+              : engine.applyEvent(run.projectKey, run.id, {
+                kind: "review_triage_completed",
+                headOid: effect.headOid,
+                triage: snapshot,
+                at: now(),
+              });
+            if (transition.changed) {
+              await handleTransition(transition);
+              await ports.onTransition?.(transition);
+            }
+            const persistedTriage = transition.run.review.triage ?? snapshot;
+            const hasProtected =
+              persistedTriage.protectedPaths.length > 0
+              || persistedTriage.batches.some((batch) => batch.route === "human" || batch.alwaysHumanMatches.length > 0);
+            const tier2AlreadySettled =
+              !hasProtected
+              && (persistedTriage.tier2SkippedClean
+                || persistedTriage.verdict === "flags_cleared_by_agent"
+                || persistedTriage.verdict === "comment"
+                || persistedTriage.verdict === "request_changes");
+            if (tier2AlreadySettled) {
+              return;
+            }
           }
         } catch (error) {
           ports.onError?.("Factory Autopilot Tier-1 review triage failed; falling back to pinned review", {

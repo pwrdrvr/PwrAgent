@@ -432,7 +432,7 @@ export function buildHunkTagDecisionRequest(unit: FactoryDiffUnit): {
       category: {
         type: "choice",
         instructions: "Classify this diff hunk into the single best review category.",
-        choices: [...FACTORY_REVIEW_HUNK_CATEGORIES],
+        criteria: Object.fromEntries(FACTORY_REVIEW_HUNK_CATEGORIES.map((category) => [category, null])),
       },
     },
   };
@@ -470,22 +470,27 @@ export function buildBatchScoringRequest(input: BatchScoringInput): {
       general_concern: {
         type: "noul",
         instructions: "This batch contains a credible correctness, concurrency, edge-case, or regression risk that warrants a deep coding-agent review.",
+        criteria: { true: "yes", false: "no" },
       },
       claim_drift: {
         type: "noul",
         instructions: "This batch changes behavior outside what the PR claims (unstated side effects, hidden refactors, or risk drift).",
+        criteria: { true: "yes", false: "no" },
       },
       overall_risk: {
         type: "noul",
         instructions: "If wrong, this batch could break production users, corrupt data, weaken security, or cause a difficult rollback.",
+        criteria: { true: "yes", false: "no" },
       },
       category_concern: {
         type: "noul",
         instructions: categorySpecificQuestion(input.category),
+        criteria: { true: "yes", false: "no" },
       },
       repo_rule_violation: {
         type: "noul",
         instructions: "This batch may violate repository rules or architectural boundaries (AGENTS.md, layering, write budgets, or safety invariants).",
+        criteria: { true: "yes", false: "no" },
       },
     },
   };
@@ -690,10 +695,13 @@ export function routeReviewBatches(input: {
 
   const agentBatches = batches.filter((batch) => batch.route === "agent");
   const humanBatches = batches.filter((batch) => batch.route === "human");
+  const scoredBatches = batches.filter((batch) => batch.score !== null && batch.hunks > 0);
 
-  // HARD INVARIANT: Protected paths NEVER skip Tier 2 / full independent review.
+  // HARD INVARIANT: Protected paths NEVER skip Tier 2 / full independent review,
+  // and an empty/unscored diff (0 scored batches) MUST fail closed instead of clearing.
   const tier2SkippedClean =
     reviewPolicy.twoTierEnabled
+    && scoredBatches.length > 0
     && protectedPaths.length === 0
     && humanBatches.length === 0
     && agentBatches.length === 0;
@@ -883,12 +891,17 @@ export function buildReviewTriageSnapshot(input: {
   const findings = capBatchFindings(input.findings ?? []);
   const { routing, scopeResolution } = input;
   const hasProtected = routing.protectedPaths.length > 0 || routing.humanBatches.length > 0;
+  const hasScoredEvidence =
+    input.totalUnits > 0
+    && routing.batches.some((batch) => batch.score !== null && batch.hunks > 0);
 
   let verdict: FactoryReviewTriageVerdict;
   if (input.verdict) {
-    // Enforce hard invariant: protected paths can NEVER carry a "clean" verdict.
-    verdict = hasProtected && input.verdict === "clean" ? "human_required" : input.verdict;
-  } else if (hasProtected) {
+    // Enforce hard invariant: protected paths and unscored/empty diffs can NEVER carry a "clean" verdict.
+    verdict = (hasProtected || !hasScoredEvidence) && input.verdict === "clean"
+      ? "human_required"
+      : input.verdict;
+  } else if (hasProtected || !hasScoredEvidence) {
     verdict = findings.some((finding) => finding.severity === "block")
       ? "request_changes"
       : "human_required";
@@ -906,7 +919,11 @@ export function buildReviewTriageSnapshot(input: {
     verdict = "clean";
   }
 
-  const tier2SkippedClean = !hasProtected && routing.tier2SkippedClean && verdict === "clean";
+  const tier2SkippedClean =
+    !hasProtected
+    && hasScoredEvidence
+    && routing.tier2SkippedClean
+    && verdict === "clean";
   const verdictLabel = formatCommitLedgerVerdict(verdict, findings);
 
   const commitsTable = upsertReviewCommitLedger({
