@@ -113,6 +113,8 @@ export function TranscriptImageGrid(props: {
 }
 
 export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
+  /** Overrides the part's alt: one image placed twice keeps each placement's text. */
+  alt?: string;
   ariaLabel?: string;
   buttonClassName?: string;
   desktopApi?: Pick<DesktopApi, "copyText">;
@@ -358,7 +360,7 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
       <TranscriptImage
         className={props.imageClassName ?? "transcript-message__image-preview"}
         src={props.imagePart.url}
-        alt={props.imagePart.alt ?? "Transcript image"}
+        alt={props.alt ?? props.imagePart.alt ?? "Transcript image"}
         loading="lazy"
         onError={handleImageError}
         onImageMetadata={handleImageMetadata}

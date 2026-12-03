@@ -941,6 +941,7 @@ const markdownComponents: Components = {
       return (
         <span className="thread-markdown__inline-image">
           <TranscriptImageTile
+            alt={altText || undefined}
             ariaLabel={`Expand image ${altText || imagePart.alt || "preview"}`}
             desktopApi={desktopApi}
             fluid

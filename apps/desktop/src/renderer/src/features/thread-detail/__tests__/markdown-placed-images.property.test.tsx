@@ -118,6 +118,16 @@ describe("images placed in Markdown", () => {
     expectEachImageOnceInPlace(container, ["link"], false);
   });
 
+  it("renders one image placed twice at both places, each with its own alt", () => {
+    const { container } = renderAssistant(
+      `![First](${imagePath(0)})\n\n![Second look](${imagePath(0)})`,
+      [materializedPart(0)],
+    );
+    const images = [...container.querySelectorAll<HTMLImageElement>(".thread-markdown__inline-image img")];
+    expect(images.map((image) => image.getAttribute("alt"))).toEqual(["First", "Second look"]);
+    expect(container.querySelector(".transcript-message__image-grid")).toBeNull();
+  });
+
   it("shows a placed image once even when the text also links to it", () => {
     const { container } = renderAssistant(
       `![shot-0](${imagePath(0)})\n\nOpen [the file](${imagePath(0)}).`,
