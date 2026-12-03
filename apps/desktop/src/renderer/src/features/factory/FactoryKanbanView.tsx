@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { SignalCount } from "../../components/SignalCount";
 import { ChevronDownIcon } from "../../icons/ChevronDownIcon";
@@ -299,6 +299,9 @@ function FactoryKanbanCard(props: {
   // The select button is described by the card's facts, not by the PR chip
   // (its name is "Open … in browser", which would misdescribe the button).
   const factsId = useId();
+  // One summary per PR revision: a fresh object each render would defeat the
+  // chip's memo and re-render every chip on the board per selection.
+  const prSummary = useMemo(() => (row.pr ? factoryPrSummary(row.pr, row.evidence) : undefined), [row.pr, row.evidence]);
   const showRole = Boolean(row.role && !status.label.startsWith(row.role));
   const showPrepared = Boolean(prepared && !agentActive && row.pr?.lifecycle === "open");
   const describedBy = [
@@ -339,7 +342,7 @@ function FactoryKanbanCard(props: {
       <span className="factory-card-details">
         <span className="factory-card-badges">
           {row.pr ? (
-            <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={factoryPrSummary(row.pr, row.evidence)} />
+            <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
           ) : (
             <span className="factory-card-ref">{cardReferenceBadge(row)}</span>
           )}{" "}

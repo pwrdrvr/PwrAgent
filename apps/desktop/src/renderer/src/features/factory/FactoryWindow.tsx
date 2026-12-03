@@ -1495,6 +1495,8 @@ function FactoryLaneView(props: { lane: FactoryLane; rows: FactoryRow[]; selecte
 function FactoryLaneRow(props: { row: FactoryRow; selected: boolean; onSelect: (row: FactoryRow) => void }) {
   const { row, selected } = props;
   const statusId = useId();
+  // Stable per PR revision, so the chip's memo holds across selections.
+  const prSummary = useMemo(() => (row.pr ? factoryPrSummary(row.pr, row.evidence) : undefined), [row.pr, row.evidence]);
   const [, contextKind] = row.pr ? row.context.split(" · ", 2) : [];
   return (
     <li
@@ -1517,7 +1519,7 @@ function FactoryLaneRow(props: { row: FactoryRow; selected: boolean; onSelect: (
         <span className="factory-context">
           {row.pr ? (
             <>
-              <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={factoryPrSummary(row.pr, row.evidence)} />
+              <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
               {contextKind ? ` · ${contextKind}` : null}
             </>
           ) : row.context}

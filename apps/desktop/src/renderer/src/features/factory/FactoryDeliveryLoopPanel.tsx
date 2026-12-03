@@ -217,6 +217,8 @@ function DeliveryLoopIssueCard(props: {
   const openBlockers = issue.blockedBy.filter((item) => !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(item.state));
   const disarmed = Boolean(issue.autoMergeDisarmed || planned?.disarmAutoMerge);
   const escalated = issue.state === "requires_human";
+  // Stable per loop read, so the chip's memo holds when another card is selected.
+  const prSummary = useMemo(() => (issue.pr ? deliveryLoopPrSummary(issue.pr) : undefined), [issue.pr]);
 
   // The select button covers the title; the PR chip above it is its own
   // control, and other clicks on the card select it.
@@ -235,7 +237,7 @@ function DeliveryLoopIssueCard(props: {
             url={issue.pr.url}
             number={issue.pr.number}
             title={issue.pr.title}
-            summary={deliveryLoopPrSummary(issue.pr)}
+            summary={prSummary}
           />
         ) : null}
       </span>

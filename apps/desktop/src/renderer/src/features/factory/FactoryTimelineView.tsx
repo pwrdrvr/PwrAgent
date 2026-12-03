@@ -601,6 +601,10 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
   const rowRef = useRef<HTMLDivElement>(null);
   const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
   const prUrl = item.row.pr?.url ?? item.row.run?.prUrl;
+  const prSummary = useMemo(
+    () => (item.row.pr ? factoryPrSummary(item.row.pr, item.row.evidence) : undefined),
+    [item.row.pr, item.row.evidence],
+  );
   const trailingMeta = item.runningChecksCount > 0
     ? `${item.runningChecksCount} running`
     : (item.issueKey ?? "");
@@ -648,7 +652,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
           <FactoryPrChip
             url={prUrl}
             number={prNumber}
-            summary={item.row.pr ? factoryPrSummary(item.row.pr, item.row.evidence) : undefined}
+            summary={prSummary}
             onHoverChange={(chipHovered) => {
               if (rowRef.current) onChipHover(item, rowRef.current, chipHovered);
             }}
