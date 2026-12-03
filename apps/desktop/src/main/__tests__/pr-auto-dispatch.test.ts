@@ -258,6 +258,24 @@ it("blocks a repair when committed placement changes before final turn admission
   }
 });
 
+it("skips the scheduling stack check if Settle commits after election", async () => {
+  let active = true;
+  const stackHold = vi.fn<() => string | undefined>();
+  const harness = createHarness({ isThreadEligibleNow: () => active, stackHold });
+  const resolve = store.resolveThreadPrAutoDispatchIncident.bind(store);
+  vi.spyOn(store, "resolveThreadPrAutoDispatchIncident").mockImplementationOnce(async (params) => {
+    await resolve(params);
+    active = false;
+  });
+  try {
+    expect(await observe(harness.coordinator)).toEqual([]);
+    expect(stackHold).not.toHaveBeenCalled();
+    expect(await store.listPendingThreadPrAutoDispatches()).toEqual([]);
+  } finally {
+    harness.coordinator.close();
+  }
+});
+
 it("records duplicate held incidents without SQLite writes, then reads the current head", async () => {
   let held = true;
   const harness = createHarness({ stackHold: () => held ? "Held by #1104: needs restack" : undefined });
@@ -1121,18 +1139,36 @@ describe("PrAutoDispatchCoordinator", () => {
     })).toBe(1);
   });
 
-  it("allows an explicit check to retry a rejected submission on the same PR head", async () => {
-    const harness = createHarness();
+  it("skips stack work for a rejected fingerprint until an explicit retry or a changed head", async () => {
+    const stackHold = vi.fn<() => string | undefined>();
+    const harness = createHarness({ stackHold });
     harness.submitTurnIfIdle.mockRejectedValueOnce(new Error("Backend disconnected before turn start"));
     await observe(harness.coordinator);
     await runCountdown();
-    // Background polls must not loop on a persistent submission error.
+    stackHold.mockClear();
+    const schedule = vi.spyOn(store, "scheduleThreadPrAutoDispatch");
+    // The durable failure already decides the background outcome. The same
+    // PR-wide fingerprint must also be a duplicate after election moves.
+    await store.setThreadPrAutoDispatchEnabled({ backend: "codex", threadId: "alternate", enabled: true });
     expect((await observe(harness.coordinator))[0]?.status).toBe("duplicate");
+    expect(await harness.coordinator.handleStatusSnapshot({
+      pr: pr(), threadKeys: ["codex:alternate"], observedAt: clock,
+      backgroundPollingEnabled: true,
+    })).toMatchObject([{ status: "duplicate" }]);
+    expect(stackHold).not.toHaveBeenCalled();
+    expect(schedule).not.toHaveBeenCalled();
 
-    expect((await harness.coordinator.handleStatusSnapshot({
+    const operatorCheck = () => harness.coordinator.handleStatusSnapshot({
       pr: pr(), threadKeys: ["codex:thread-1"], observedAt: clock,
       backgroundPollingEnabled: true, operatorInitiated: true,
-    }))[0]?.status).toBe("scheduled");
+    });
+    stackHold.mockReturnValue("New stack operation");
+    expect(await operatorCheck()).toMatchObject([{ status: "stack-held" }]);
+    expect(await observe(harness.coordinator, pr({ headSha: "d".repeat(40) })))
+      .toMatchObject([{ status: "stack-held" }]);
+    expect(schedule).not.toHaveBeenCalled();
+    stackHold.mockReturnValue(undefined);
+    expect(await operatorCheck()).toMatchObject([{ status: "scheduled" }]);
     await runCountdown();
     expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(2);
     expect(harness.submitTurnIfIdle).toHaveBeenLastCalledWith(expect.objectContaining({

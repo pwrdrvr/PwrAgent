@@ -335,17 +335,17 @@ export class PrAutoDispatchCoordinator {
         continue;
       }
 
-      // Cancelled fingerprints can re-arm on an operator refresh. Pending
-      // fingerprints still need the fresh stack gate to re-arm parked timers
-      // and report whether Auto-fix covers the failure for PR watches.
-      if (await this.options.store.hasDispatchedOrCancelledPrAutoFixFingerprint({
+      // An explicit refresh can re-arm cancelled or failed claims. Pending
+      // claims still need the live gate to re-arm timers and cover PR watches.
+      if (await this.options.store.hasPrAutoFixFingerprintBlockingSchedule({
         prKey: event.prKey,
         fingerprint: event.fingerprint,
-        includeCancelled: !params.operatorInitiated,
+        operatorInitiated: params.operatorInitiated,
       })) {
         outcomes.push({ threadKey, status: "duplicate", fingerprint: event.fingerprint });
         continue;
       }
+      if (this.options.isThreadEligibleNow?.(identity) === false) continue;
       const stackHold = await this.options.stackHold?.(params.pr);
       if (stackHold) {
         outcomes.push({ threadKey, status: "stack-held", stackHold });
@@ -886,7 +886,9 @@ export class PrAutoDispatchCoordinator {
       scheduledAt: now + PR_AUTO_DISPATCH_DELAY_MS,
     });
     const readEligible = async () => (await this.options.store.listPendingThreadPrAutoDispatches())
-      .filter((record) => this.options.isThreadEligible?.(record) !== false);
+      // Settle commits before navigation publishes the placement change.
+      .filter((record) => this.options.isThreadEligible?.(record) !== false
+        && this.options.isThreadEligibleNow?.(record) !== false);
     let records = await readEligible();
     let refreshedPrKeys: ReadonlySet<string> | undefined;
     if (records.length > 0 && this.options.refreshPendingPrs) {

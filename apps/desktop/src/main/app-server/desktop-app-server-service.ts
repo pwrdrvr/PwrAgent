@@ -7858,7 +7858,8 @@ class DesktopAppServerService {
     const eventKinds = getPrAutoDispatchEventKinds(pr);
     const hasProjectRules = getProjectForgeAutomationIndex().hasAny();
     const validate = this.isPrAutoDispatchAvailable() && Boolean(pr.headSha) && eventKinds.length > 0;
-    const active = this.canUseAutomaticPrAttachment;
+    const active = (candidate: { backend: AppServerBackendKind; threadId: string }) =>
+      this.canUseAutomaticPrAttachment(candidate) && this.isThreadPlacementEligibleForAutoFix(candidate);
     if (eventKinds.length === 0 || (!validate && !hasProjectRules)) {
       return await store.getPrAutoDispatchCandidateWinner({ prKey, accepts: active });
     }
@@ -7871,8 +7872,9 @@ class DesktopAppServerService {
     };
     const winner = await store.getPrAutoDispatchCandidateWinner({
       prKey,
-      accepts: (candidate) => active(candidate) && allowsRepair(candidate)
-        && (!validate || this.isPrimaryPrAttached({ ...candidate, prKey }, false)),
+      // Attachment verification can yield while the owner commits Settle.
+      accepts: async (candidate) => active(candidate) && allowsRepair(candidate)
+        && (!validate || (await this.isPrimaryPrAttached({ ...candidate, prKey }, false) && active(candidate))),
     });
     if (winner) return winner;
     // A project-blocked candidate can still report the gate and cancel a
@@ -10490,6 +10492,11 @@ class DesktopAppServerService {
     return getDesktopOverlayStore();
   }
 
+  private isThreadPlacementEligibleForAutoFix(thread: { backend: AppServerBackendKind; threadId: string }): boolean {
+    const placement = createThreadSettlementReader(this.getOverlayStore())(thread);
+    return placement !== "settled" && placement !== "unknown";
+  }
+
   private getPrAutoDispatchCoordinator(): PrAutoDispatchCoordinator {
     if (!this.prAutoDispatchCoordinator) {
       const registry = getDesktopBackendRegistry();
@@ -10504,10 +10511,7 @@ class DesktopAppServerService {
         isThreadEligible: (thread) =>
           (!this.ownerNavigationActive || this.ownerNavigationDemandReady)
           && this.canUseAutomaticPrAttachment(thread),
-        isThreadEligibleNow: (thread) => {
-          const placement = createThreadSettlementReader(this.getOverlayStore())(thread);
-          return placement !== "settled" && placement !== "unknown";
-        },
+        isThreadEligibleNow: (thread) => this.isThreadPlacementEligibleForAutoFix(thread),
         isCurrentWinner: async (thread, pr) => {
           const winner = await this.getPrAutoDispatchWinner(pr, getPrStatusKey(pr));
           return winner?.backend === thread.backend && winner.threadId === thread.threadId;
