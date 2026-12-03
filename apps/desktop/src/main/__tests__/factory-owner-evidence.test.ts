@@ -97,6 +97,61 @@ afterEach(() => {
   resetDesktopOverlayStoreForTests();
 });
 
+// A local pin survives a launchpad reset. The picker can offer that directory
+// for registration, while unattended Factory callers still require registration.
+it("keeps pinned local folders discoverable across launchpad and pin changes", async () => {
+  const fixture = createTempStateDb("factory-pin-db-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const folder = path.join(tmpdir(), "factory-pin-project");
+  const key = `directory:${folder}`;
+  const launchpad = {
+    directoryKey: key, directoryKind: "directory" as const, directoryLabel: "Fixture", directoryPath: folder,
+    backend: "codex" as const, executionMode: "default" as const, workMode: "local" as const,
+    prompt: "", createdAt: 1, updatedAt: 1,
+  };
+  const replay = async (commands: readonly string[]) => {
+    await store.removeDirectoryRegistration({ directoryKey: key });
+    let pinned = false;
+    let registered = false;
+    let remote = false;
+    let hidden = false;
+    for (const cmd of commands) {
+      if (cmd === "pin" || cmd === "unpin") {
+        pinned = cmd === "pin";
+        await store.setDirectoryPin({ directoryKey: key, pinned });
+      } else if (cmd === "reset") {
+        await store.resetDirectoryLaunchpad({ directoryKey: key });
+        registered = false;
+        remote = false;
+        hidden = false;
+      } else {
+        registered = cmd === "register";
+        remote = cmd === "remote";
+        hidden = cmd === "hide";
+        await store.upsertDirectoryLaunchpad({ ...launchpad, registeredAt: registered ? 1 : undefined,
+          hiddenFromDirectoryList: hidden || undefined,
+          federationTarget: remote ? { scope: "remote", instanceId: "peer" } : undefined });
+      }
+      const options = await appServerService.listFactoryProjects(true);
+      expect(options.map((row) => [row.key, Boolean(row.requiresRegistration)])).toEqual(
+        !remote && !hidden && (registered || pinned) ? [[key, !registered]] : [],
+      );
+      expect((await appServerService.listFactoryProjects()).map((row) => row.key)).toEqual(registered ? [key] : []);
+    }
+  };
+  try {
+    await replay(["draft", "pin", "reset", "remote", "hide", "register", "unpin"]);
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom("pin", "unpin", "draft", "register", "remote", "hide", "reset"),
+      { minLength: 1, maxLength: 12 }), replay), { numRuns: 5 });
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
 it("reads a parked or checked-out issue candidate without a forge call and keeps its identity after publication", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const root = await mkdtemp(path.join(tmpdir(), "factory-branch-"));
