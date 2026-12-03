@@ -49,6 +49,8 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
   const anchor = useRef<{ id?: string; within: number; height: number }>({ within: 0, height: 600 });
   const pinnedIds = useRef<string[]>([]);
   const pins = pinnedIds.current;
+  const selectionSpan = useRef<{ start?: string; end?: string }>({});
+  const selected = selectionSpan.current;
   const [search, setSearch] = useState<TranscriptWindowSearch>();
   const pending = useRef<{ id: string; landed: (row: HTMLElement) => void } | undefined>(undefined);
   const [, invalidateWindow] = useReducer((revision: number) => revision + 1, 0);
@@ -65,12 +67,19 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     const indices = new Set<number>();
     for (let i = first; i <= last && i >= 0; i++) indices.add(i);
     if (searchPin !== undefined && searchPin >= 0) indices.add(searchPin);
+    // Native copy traverses the DOM between the two endpoints. Keep that
+    // interval in document flow until the operator collapses the selection.
+    const start = selected.start === undefined ? undefined : model.positions.get(selected.start);
+    const end = selected.end === undefined ? undefined : model.positions.get(selected.end);
+    if (start !== undefined && end !== undefined) {
+      for (let i = start; i <= end; i++) indices.add(i);
+    }
     for (const id of pins) {
       const index = model.positions.get(id);
       if (index !== undefined) indices.add(index);
     }
     return [...indices].sort((a, b) => a - b);
-  }, [first, last, model, pins, searchPin]);
+  }, [first, last, model, pins, searchPin, selected]);
   const mounted = useMemo(() => visible.map(i => rows[i]!.id), [rows, visible]);
   const renderRememberedRow = useCallback((i: number) => {
     const { id } = rows[i]!;
@@ -95,25 +104,39 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     const doc = scroller.ownerDocument;
     const selection = doc.getSelection();
     const pinned = new Set<string>();
-    const pin = (node: Node | null | undefined) => {
+    const content = contentRef.current!;
+    const rowOf = (node: Node | null) => {
       const element = node instanceof Element ? node : node?.parentElement;
       const row = element?.closest(".transcript-list__item[id]");
-      if (row && contentRef.current?.contains(row)) pinned.add(row.id);
+      return row && content.contains(row) ? row.id : undefined;
     };
-    pin(doc.activeElement);
-    if (selection && !selection.isCollapsed) {
-      pin(selection.anchorNode);
-      pin(selection.focusNode);
-      // Preserve selected rows across streaming updates. Drag-selection can
-      // cross arbitrarily many windows, so keep at most one extra window of
-      // interior nodes in addition to its two native Range endpoints.
-      const limit = pinned.size + end - start + 1;
-      for (const id of mountedIds.current) {
-        if (pinned.size >= limit) break;
-        const row = doc.getElementById(id);
-        if (row && selection.containsNode(row, true)) pinned.add(id);
+    const focused = rowOf(doc.activeElement);
+    if (focused) pinned.add(focused);
+    let selectionStart: string | undefined;
+    let selectionEnd: string | undefined;
+    if (selection && !selection.isCollapsed && selection.rangeCount) {
+      const range = selection.getRangeAt(0);
+      if (range.intersectsNode(content)) {
+        const boundary = (node: Node, offset: number, isStart: boolean) => {
+          const target = node === content ? node.childNodes[offset - (isStart ? 0 : 1)] : node;
+          if (!target) return undefined;
+          const id = rowOf(target);
+          if (id) return id;
+          if (target instanceof HTMLElement && target.dataset.spacerStart !== undefined) {
+            const index = Number(isStart ? target.dataset.spacerStart : target.dataset.spacerEnd);
+            return rows[index]?.id;
+          }
+          // A range can start above the transcript or end below it. Elements
+          // after its final row (such as the composer) contain no row text.
+          if (content.contains(target)) return isStart ? undefined : rows.at(-1)?.id;
+          return isStart ? rows[0]?.id : rows.at(-1)?.id;
+        };
+        selectionStart = boundary(range.startContainer, range.startOffset, true);
+        selectionEnd = boundary(range.endContainer, range.endOffset, false);
       }
     }
+    const spanChanged = selectionSpan.current.start !== selectionStart || selectionSpan.current.end !== selectionEnd;
+    if (spanChanged) selectionSpan.current = { start: selectionStart, end: selectionEnd };
     // A clamped scroll can leave a navigation target outside the estimated
     // range. Mount it for the landing callback even at an unchanged offset.
     const target = pending.current && model.positions.get(pending.current.id);
@@ -121,7 +144,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     const ids = [...pinned];
     const pinsChanged = ids.length !== pinnedIds.current.length || ids.some((id, i) => id !== pinnedIds.current[i]);
     if (pinsChanged) pinnedIds.current = ids;
-    if (pinsChanged || first !== start || last !== end || viewport.height !== height) {
+    if (pinsChanged || spanChanged || first !== start || last !== end || viewport.height !== height) {
       invalidateWindow();
     }
   });
@@ -284,7 +307,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
 
   function spacer(start: number, end: number) {
     if (start >= end) return null;
-    return <div aria-hidden="true" style={{ height: Math.max(0, model.index.offset(end) - model.index.offset(start) - GAP) }} />;
+    return <div aria-hidden="true" data-spacer-start={start} data-spacer-end={end - 1} style={{ height: Math.max(0, model.index.offset(end) - model.index.offset(start) - GAP) }} />;
   }
   return (
     <div ref={contentRef} className="transcript-list__content" data-windowed={enabled || undefined} role="presentation">

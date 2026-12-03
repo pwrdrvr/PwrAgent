@@ -1,4 +1,7 @@
-import { TranscriptDisclosureEntry, useForgetTranscriptDisclosure, useTranscriptDisclosure } from "./transcript-disclosure-state";
+import {
+  detailDisclosureKey, subagentDisclosureKey, TranscriptDisclosureEntry,
+  useForgetTranscriptDisclosure, useTranscriptDisclosure,
+} from "./transcript-disclosure-state";
 import { Fragment, memo, useId } from "react";
 import { useDiffIntent } from "./transcript-diff-reads";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
@@ -155,6 +158,8 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
     const nextExpanded = !isExpanded;
     if (!nextExpanded) {
       for (const detail of entry.details) {
+        forgetDisclosure(detailDisclosureKey(detail.id));
+        forgetDisclosure(subagentDisclosureKey(detail.id));
         if (detail.command) forgetDisclosure(commandOutputDisclosureKey(detail.id));
       }
     }
@@ -424,7 +429,7 @@ function renderActivityDetails(params: {
   }
   if (isExpanded && entry.detailsRef) {
     return (
-      <div id={detailsId} className="transcript-activity__detail-body" role="status">
+      <div id={detailsId} className="transcript-activity__detail-body" data-transcript-search-pending role="status">
         Loading activity details…
       </div>
     );
@@ -527,7 +532,7 @@ function TranscriptActivityDetailRow(props: {
 }) {
   const nestedId = useId();
   const forgetDisclosure = useForgetTranscriptDisclosure();
-  const [isDetailExpanded, setDetailExpanded] = useTranscriptDisclosure(`detail:${props.detail.id}`);
+  const [isDetailExpanded, setDetailExpanded] = useTranscriptDisclosure(detailDisclosureKey(props.detail.id));
   const detail = props.detail;
   const intent = useDiffIntent(detail.fileDiff);
   const hasNestedDetails = Boolean(detail.fileDiff || detail.command);
@@ -588,7 +593,10 @@ function TranscriptActivityDetailRow(props: {
               {...intent}
               aria-expanded={isDetailExpanded}
               onClick={() => {
-                if (isDetailExpanded && detail.command) forgetDisclosure(commandOutputDisclosureKey(detail.id));
+                if (isDetailExpanded) {
+                  forgetDisclosure(subagentDisclosureKey(detail.id));
+                  if (detail.command) forgetDisclosure(commandOutputDisclosureKey(detail.id));
+                }
                 setDetailExpanded(!isDetailExpanded);
               }}
             >

@@ -871,6 +871,33 @@ test("bounds the mounted window across replay sizes and preserves selected text 
   }
 });
 
+test("keeps the middle of a native selection across virtual windows", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 120 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: `Selected message ${i}.`,
+  })), { height: 360 }));
+  const list = page.locator(".transcript-list__items");
+  const end = list.locator('[data-entry-id="119"] p').first();
+  await expect(end).toBeInViewport();
+  await end.evaluate(el => document.getSelection()!.selectAllChildren(el));
+  await list.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    el.scrollTop = 0;
+  });
+  const start = list.locator('[data-entry-id="0"] p').first();
+  await expect(start).toBeInViewport();
+  await start.evaluate(el => {
+    const selection = document.getSelection()!;
+    const last = document.querySelector('[data-entry-id="119"] p')!.firstChild!;
+    selection.setBaseAndExtent(last, last.textContent!.length, el.firstChild!, 0);
+  });
+  await expect.poll(() => page.evaluate(() =>
+    document.getSelection()!.toString().match(/Selected message \d+\./g),
+  )).toEqual(Array.from({ length: 120 }, (_, i) => `Selected message ${i}.`));
+  await page.evaluate(() => document.getSelection()!.removeAllRanges());
+  await expect.poll(() => list.locator("[data-entry-id]").count()).toBeLessThan(40);
+});
+
 test("restores the same reading row after losing measured heights on remount", async ({ page }) => {
   await open(page);
   await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({

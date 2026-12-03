@@ -7,7 +7,9 @@ import type {
 import { getDesktopApi, type DesktopApi } from "../../lib/desktop-api";
 import { createTranscriptReadCache, useTranscriptIntent } from "../../lib/transcript-prefetch";
 
-const diffs = createTranscriptReadCache<GetThreadFileDiffResponse>();
+const diffs = createTranscriptReadCache<GetThreadFileDiffResponse>(response =>
+  typeof response.diff === "string" && !response.omittedReason
+);
 type Reader = NonNullable<DesktopApi["getThreadFileDiff"]>;
 
 // A live turn reuses its ref key when the patch changes, even if the line

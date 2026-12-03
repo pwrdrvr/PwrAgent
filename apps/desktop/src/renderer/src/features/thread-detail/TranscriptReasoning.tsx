@@ -217,7 +217,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
               </button>
             </div>
           ) : reasoningBody.loading || Boolean(entry.bodyDeferred && entry.bodyRef) ? (
-            <p className="transcript-reasoning__status" role="status">
+            <p className="transcript-reasoning__status" data-transcript-search-pending role="status">
               Loading thought…
             </p>
           ) : entry.bodyDeferred ? (

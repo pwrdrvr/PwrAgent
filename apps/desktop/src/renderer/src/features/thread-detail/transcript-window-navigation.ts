@@ -14,6 +14,9 @@ export type TranscriptSearchPresentation = {
   context: object;
   groups: ReadonlySet<string>;
   activities?: ReadonlySet<string>;
+  replies?: ReadonlyMap<string, string>;
+  sentAnswers?: ReadonlyMap<string, string>;
+  dismissed?: ReadonlySet<string>;
   keys: (index: number) => readonly string[];
 };
 

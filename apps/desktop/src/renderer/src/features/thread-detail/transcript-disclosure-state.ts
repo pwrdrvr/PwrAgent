@@ -3,6 +3,9 @@ import { createContext, useCallback, useContext, useState } from "react";
 export const TranscriptDisclosureEntry = createContext("");
 export const TranscriptDisclosures = createContext<Set<string> | undefined>(undefined);
 
+export const detailDisclosureKey = (id: string) => `detail:${id}`;
+export const subagentDisclosureKey = (id: string) => `subagent:${id}`;
+
 // Explicitly closing a parent ends its child's disclosure session. A virtual
 // unmount leaves the remembered control in place for its return to the viewport.
 export function useForgetTranscriptDisclosure() {

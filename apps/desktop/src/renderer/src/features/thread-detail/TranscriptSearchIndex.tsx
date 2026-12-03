@@ -72,17 +72,32 @@ export function TranscriptSearchIndex(props: {
     const previous = previousPresentation.current;
     previousPresentation.current = props.presentation;
     const changed = new Set<number>();
+    const change = (key: string) => {
+      for (const i of affectedRows.get(key) ?? []) changed.add(i);
+    };
     const diff = (before?: ReadonlySet<string>, after?: ReadonlySet<string>) => {
       if (before === after) return;
       for (const key of before ?? []) {
-        if (!after?.has(key)) for (const i of affectedRows.get(key) ?? []) changed.add(i);
+        if (!after?.has(key)) change(key);
       }
       for (const key of after ?? []) {
-        if (!before?.has(key)) for (const i of affectedRows.get(key) ?? []) changed.add(i);
+        if (!before?.has(key)) change(key);
       }
     };
     diff(previous?.groups, props.presentation?.groups);
     diff(previous?.activities, props.presentation?.activities);
+    diff(previous?.dismissed, props.presentation?.dismissed);
+    const diffAnswers = (before?: ReadonlyMap<string, string>, after?: ReadonlyMap<string, string>) => {
+      if (before === after) return;
+      for (const [key, value] of before ?? []) {
+        if (after?.get(key) !== value) change(key);
+      }
+      for (const key of after?.keys() ?? []) {
+        if (!before?.has(key)) change(key);
+      }
+    };
+    diffAnswers(previous?.replies, props.presentation?.replies);
+    diffAnswers(previous?.sentAnswers, props.presentation?.sentAnswers);
     for (const i of changed) cache.current.delete(props.rows[i]!.id);
     if (changed.size) changedRows.current?.(changed);
   }, [affectedRows, props.presentation, props.rows]);
@@ -124,6 +139,7 @@ export function TranscriptSearchIndex(props: {
       const row = rows[i]!;
       let indexed = cache.current.get(row.id);
       if (element) {
+        if (element.querySelector("[data-transcript-search-pending]")) return false;
         const text: string[] = [];
         visitText(element, value => text.push(value));
         indexed = { identity: row.searchIdentity, context, text };
@@ -153,25 +169,6 @@ export function TranscriptSearchIndex(props: {
         if (finished) report();
       });
     };
-    const observer = new MutationObserver(records => {
-      const changed = new Set<Element>();
-      for (const mutation of records) {
-        const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-        const row = target?.closest(".transcript-list__item[id]");
-        if (row) changed.add(row);
-        if (target === content) {
-          for (const node of mutation.addedNodes) {
-            if (node instanceof Element && positions.has(node.id)) changed.add(node);
-          }
-        }
-      }
-      for (const element of changed) {
-        const i = positions.get(element.id);
-        if (i !== undefined) record(i, element);
-      }
-      scheduleReport();
-    });
-    if (content) observer.observe(content, { childList: true, characterData: true, subtree: true });
     let timer: ReturnType<typeof setTimeout>;
     const advance = () => {
       if (next === missing.length) {
@@ -187,11 +184,10 @@ export function TranscriptSearchIndex(props: {
       for (const i of slice) queued.delete(i);
       setBatch(slice);
     };
-    changedRows.current = indices => {
+    const refreshRows = (indices: Set<number>) => {
       for (const i of indices) {
         const live = content?.ownerDocument.getElementById(rows[i]!.id);
-        if (live) record(i, live);
-        else enqueue(i);
+        if (!live || !record(i, live)) enqueue(i);
       }
       if (finished && next < missing.length) {
         finished = false;
@@ -200,16 +196,48 @@ export function TranscriptSearchIndex(props: {
         scheduleReport();
       }
     };
+    changedRows.current = refreshRows;
+    const observer = new MutationObserver(records => {
+      const changed = new Set<number>();
+      const include = (row: Element | null | undefined) => {
+        const i = row && positions.get(row.id);
+        if (typeof i === "number") changed.add(i);
+      };
+      for (const mutation of records) {
+        const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+        include(target?.closest(".transcript-list__item[id]"));
+        if (target === content) {
+          for (const node of mutation.addedNodes) {
+            if (node instanceof Element) include(node);
+          }
+        }
+      }
+      refreshRows(changed);
+    });
+    if (content) observer.observe(content, { childList: true, characterData: true, subtree: true });
+    let hydration: MutationObserver | undefined;
     collect.current = (indices) => {
+      hydration?.disconnect();
+      if (host.querySelector("[data-transcript-search-pending]")) {
+        // The detached portal has its own mutation tree. Hold this batch until
+        // its expanded disclosures render either their payload or an error.
+        hydration = new MutationObserver(() => {
+          if (!host.querySelector("[data-transcript-search-pending]")) collect.current?.(indices);
+        });
+        hydration.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-transcript-search-pending"] });
+        return;
+      }
       for (const [i, element] of Array.from(host.children).entries()) {
         const row = props.rows[indices[i]!];
         if (!row || row.id !== element.id) continue;
-        record(indices[i]!, content?.ownerDocument.getElementById(row.id) ?? element);
+        const live = content?.ownerDocument.getElementById(row.id);
+        if (!live || !record(indices[i]!, live)) record(indices[i]!, element);
       }
       timer = setTimeout(advance, 0);
     };
     advance();
     return () => {
+      hydration?.disconnect();
       observer.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);

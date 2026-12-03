@@ -170,7 +170,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     );
   }
 
-  if (!cached && fetchedDiff.loading && fetchedDiff.refs === diffRefs) {
+  if (shouldFetchDiff && !cached && (fetchedDiff.loading || fetchedDiff.refs !== diffRefs)) {
     return (
       <div className="transcript-diff transcript-diff--omitted">
         {displayPath && !hideHeader ? (
@@ -178,7 +178,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
             {displayPath}
           </p>
         ) : null}
-        <p className="transcript-diff__omitted">Loading diff...</p>
+        <p data-transcript-search-pending className="transcript-diff__omitted">Loading diff...</p>
       </div>
     );
   }

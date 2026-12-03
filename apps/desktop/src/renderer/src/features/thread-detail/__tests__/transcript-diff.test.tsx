@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import type { AppServerThreadFileDiffRef } from "@pwragent/shared/contracts/normalized-app-server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getCachedSyntaxHighlight } from "../syntax-highlight";
+import { readTranscriptDiff } from "../transcript-diff-reads";
 import { TranscriptDiff } from "../TranscriptDiff";
 
 const MULTI_HUNK_DIFF = [
@@ -131,6 +132,14 @@ describe("TranscriptDiff", () => {
       ),
     ).toBeInTheDocument();
     expect(getThreadFileDiff).toHaveBeenCalledWith({ ref: diffRef });
+  });
+
+  it("retries an evicted replay patch and then shares the repopulated payload", async () => {
+    const ref: AppServerThreadFileDiffRef = { source: "thread", backend: "codex", key: "hash", threadId: "t", entryId: "e", detailId: "d" };
+    const reader = vi.fn().mockResolvedValueOnce({ omittedReason: "Evicted" }).mockResolvedValue({ diff: "+restored" });
+    expect(await readTranscriptDiff(reader, ref)).toEqual({ omittedReason: "Evicted" });
+    for (let i = 0; i < 2; i++) expect(await readTranscriptDiff(reader, { ...ref })).toEqual({ diff: "+restored" });
+    expect(reader).toHaveBeenCalledTimes(2);
   });
 
   it("fetches and stacks multiple referenced diff chunks for merged rows", async () => {

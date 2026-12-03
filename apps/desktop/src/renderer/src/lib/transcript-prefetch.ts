@@ -52,7 +52,7 @@ export function useTranscriptIntent(reads: readonly Read[]) {
 
 // Each transport owns its payloads. Only successful reads enter the bounded
 // cache, so eviction never duplicates an in-flight read and failures can retry.
-export function createTranscriptReadCache<T>() {
+export function createTranscriptReadCache<T>(cacheable?: (value: T) => boolean) {
   const scopes = new WeakMap<object, { values: Map<string, T>; pending: Map<string, Promise<T>> }>();
   return {
     peek: (scope: object | undefined, key: string) => scope && scopes.get(scope)?.values.get(key),
@@ -68,6 +68,7 @@ export function createTranscriptReadCache<T>() {
       const existing = pending.get(key);
       if (existing) return existing;
       const promise = Promise.resolve().then(fetch).then((value) => {
+        if (cacheable && !cacheable(value)) return value;
         values.set(key, value);
         if (values.size > 32) values.delete(values.keys().next().value!);
         return value;

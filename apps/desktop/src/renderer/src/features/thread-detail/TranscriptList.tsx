@@ -46,7 +46,7 @@ import {
   buildPendingRequestApprovalContext,
   pendingRequestNeedsTranscriptEntries,
 } from "@pwragent/shared/pending-request-response";
-import { parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
+import { codexAsyncQuestionItemId, parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import { TranscriptPrContextProvider } from "../pr-status/transcript-pr-context";
 import { injectMessagingBindingTransitions } from "./messaging-binding-transition-entries";
 import { injectPermissionTransitions } from "./permission-transition-entries";
@@ -100,6 +100,8 @@ import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
+import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
+import type { AsyncQuestionDraft } from "./async-question-drafts";
 import { TranscriptVirtualRows } from "./TranscriptVirtualRows";
 import { transcriptWindowIn } from "./transcript-window-navigation";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
@@ -112,6 +114,7 @@ import type { PendingQuestionnaireState } from "./questionnaire";
 import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-elicitation";
 import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
+  asyncQuestionsOfEntry,
   buildTranscriptRenderItems,
   resolveActiveTurnStartedAt,
   type TranscriptRenderItem,
@@ -489,6 +492,10 @@ export function TranscriptList(props: TranscriptListProps) {
   const linkedMessageHistoryRequestRef = useRef<string | undefined>(undefined);
   const handledLinkedMessageRequestRef = useRef<string | undefined>(undefined);
   const [olderPageRequestSettledKey, setOlderPageRequestSettledKey] = useState(0);
+  const [revealedMessage, setRevealedMessage] = useState<{ scope: string; id: string }>();
+  const threadScope = JSON.stringify([props.threadLinkSource?.instanceId, props.threadLinkSource?.backend ?? props.parentThreadBackend, props.threadId]);
+  const [draftValues] = useState(() => new Map<string, AsyncQuestionDraft[]>());
+  const questionDrafts = useMemo(() => ({ scope: threadScope, values: draftValues }), [threadScope, draftValues]);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
   const isGluedToBottomRef = useRef(true);
   const [hasContentBelow, setHasContentBelow] = useState(false);
@@ -768,9 +775,9 @@ export function TranscriptList(props: TranscriptListProps) {
     const ids = new Set((props.transientMessages ?? (props.transientMessage ? [props.transientMessage] : []))
       .map(message => message.id));
     if (linkedMessageId) ids.add(linkedMessageId);
-    if (highlightedMessageId) ids.add(highlightedMessageId);
+    if (revealedMessage?.scope === threadScope) ids.add(revealedMessage.id);
     return ids;
-  }, [highlightedMessageId, linkedMessageId, props.transientMessage, props.transientMessages]);
+  }, [threadScope, revealedMessage, linkedMessageId, props.transientMessage, props.transientMessages]);
   // `directoryPaths` is rebuilt by the caller on every render, so passing the
   // array itself would hand every transcript row and the pending approval card
   // a new prop on every streamed item.
@@ -958,13 +965,21 @@ export function TranscriptList(props: TranscriptListProps) {
     [stableDirectoryPaths, skills, activityControlled]);
   const disclosureKeys = useCallback((index: number) => {
     const item = transcriptRenderItems[index]!;
-    if (item.type === "entry") return [item.entry.id];
+    if (item.type === "entry") {
+      const { entry } = item;
+      const questions = asyncQuestionsOfEntry(entry);
+      return questions
+        ? [entry.id, ...questions.map((_, i) => codexAsyncQuestionItemId(entry.id, i))]
+        : [entry.id];
+    }
     const group = workPhaseGroupDescriptors.get(item.id) ?? item;
     return [workPhaseGroupToggleKey(group), workPhaseGroupLegacyToggleKey(group), ...item.entries.map(entry => entry.id)];
   }, [transcriptRenderItems, workPhaseGroupDescriptors]);
   const searchPresentation = useMemo(() => ({
     context: searchContext, keys: disclosureKeys, groups: expandedCommentaryGroupIds, activities: controlledExpandedActivityIds,
-  }), [searchContext, disclosureKeys, expandedCommentaryGroupIds, controlledExpandedActivityIds]);
+    replies: asyncQuestionReplies, sentAnswers: props.sentAsyncQuestionAnswers, dismissed: props.dismissedAsyncQuestionMessageIds,
+  }), [searchContext, disclosureKeys, expandedCommentaryGroupIds, controlledExpandedActivityIds,
+    asyncQuestionReplies, props.sentAsyncQuestionAnswers, props.dismissedAsyncQuestionMessageIds]);
   const rows = useMemo(() => {
     const occurrences = new Map<string | number, number>();
     const groupOccurrences = new Map<string, number>();
@@ -1334,7 +1349,7 @@ export function TranscriptList(props: TranscriptListProps) {
     if (!messageId) {
       return;
     }
-    const requestKey = `${linkedMessageRequestKey ?? 0}:${messageId}`;
+    const requestKey = JSON.stringify([threadScope, linkedMessageRequestKey ?? 0, messageId]);
     if (handledLinkedMessageRequestRef.current === requestKey) {
       return;
     }
@@ -1344,6 +1359,7 @@ export function TranscriptList(props: TranscriptListProps) {
       disableBottomGlue();
       readingAnchor.clear();
       transcriptItemBox(target).scrollIntoView({ behavior: "smooth", block: "center" });
+      setRevealedMessage({ scope: threadScope, id: messageId });
       setHighlightedMessageId(messageId);
       onLinkedMessageHandled?.();
     };
@@ -1378,6 +1394,7 @@ export function TranscriptList(props: TranscriptListProps) {
   }, [
     disableBottomGlue,
     props.entries,
+    threadScope,
     linkedMessageId,
     linkedMessageRequestKey,
     loading,
@@ -1888,7 +1905,9 @@ export function TranscriptList(props: TranscriptListProps) {
   );
   return (
     <TranscriptPrContextProvider thread={props.prContextThread}>
-      <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+      <ViewerQuestionDrafts.Provider value={questionDrafts}>
+        <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+      </ViewerQuestionDrafts.Provider>
     </TranscriptPrContextProvider>
   );
 }
