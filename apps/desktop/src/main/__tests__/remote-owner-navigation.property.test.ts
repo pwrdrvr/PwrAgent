@@ -470,6 +470,24 @@ it.each([256, 512, 1024])("routes one owner-flushed file frame for %i records an
   }
 });
 
+it("delivers each federated file record to later listeners when an earlier listener throws synchronously", () => {
+  const wire = connect(() => {});
+  wire.select("selected");
+  const offBad = wire.listen(() => { throw new Error("file observer failed"); });
+  const records: string[] = [];
+  const offGood = wire.listen((event) => records.push((event.notification.params as { delta: string }).delta));
+  try {
+    for (const delta of ["first", "second"]) wire.emit({ backend: "codex", notification: {
+      method: "item/fileChange/outputDelta", params: { threadId: "selected", itemId: "file", delta },
+    } });
+    wire.flush();
+    expect(records).toEqual(["first", "second"]);
+  } finally {
+    offGood();
+    offBad();
+  }
+});
+
 it("delivers transcript acknowledgements without reopening a continuous navigation subscription", () => {
   fc.assert(fc.property(fc.array(fc.boolean(), { minLength: 1, maxLength: 15 }), (dropBeforeSelection) => {
     const events: AgentEvent[] = [];

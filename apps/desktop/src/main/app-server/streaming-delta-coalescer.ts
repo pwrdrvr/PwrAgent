@@ -119,6 +119,12 @@ export class StreamingDeltaCoalescer {
     if (previous) this.emitRun(previous);
   }
 
+  flushLocalThread(backend: AgentEvent["backend"], threadId: string): void {
+    const key = JSON.stringify([backend, threadId]);
+    const run = this.owners.get(undefined)?.get(key);
+    if (run) this.finish(undefined, key, run);
+  }
+
   flush(): void {
     for (const [owner, pending] of this.owners) this.flushOwner(owner, pending);
   }

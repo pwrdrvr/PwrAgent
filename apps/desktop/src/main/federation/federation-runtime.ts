@@ -1,4 +1,5 @@
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
+import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
 import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
@@ -1885,7 +1886,8 @@ export class DesktopFederationRuntime {
     string,
     RelayedEventSubscription
   >();
-  private incomingTranscriptDemand?: FederationThreadSelection;
+  private readonly subscribersViaRelay = new Map<FederationInstanceId, Set<FederationInstanceId>>();
+  private readonly transcriptSubscribers = new TranscriptSubscribers();
   private readonly localEventStream = new StreamingDeltaCoalescer((event) => this.broadcastLocalBackendEvent(event));
   private unsubscribeLocalBackendEvents?: () => void;
   private restartPromise: Promise<void> | undefined;
@@ -2360,7 +2362,8 @@ export class DesktopFederationRuntime {
     invalidatePeerActiveDependencies(this);
     this.publishedPeerStatuses.clear();
     this.incomingEventSubscriptions.clear();
-    this.incomingTranscriptDemand = undefined;
+    this.subscribersViaRelay.clear();
+    this.transcriptSubscribers.clear();
     this.syncDirectorySetWatchers();
     this.sentNavigationSubscriptions.clear();
     // Desired subscriptions outlive a restart and are re-sent; so do watches.
@@ -5541,7 +5544,7 @@ export class DesktopFederationRuntime {
     this.installEgressPolicy(client);
     this.client = client;
     this.checkoutRoster = undefined;
-    this.localEventStream.flush();
+    this.flushSubscriptionsForRoute(gatewayInstanceId);
     this.router?.registerConnection({
       peerId: gatewayInstanceId,
       capabilities: client.capabilities,
@@ -5864,7 +5867,7 @@ export class DesktopFederationRuntime {
     this.rpcByPeer.get(connection.peerId)?.rejectAll(new FederationPeerUnavailableError(connection.peerId));
     this.rpcByPeer.delete(connection.peerId);
     this.checkoutRoster = undefined;
-    this.localEventStream.flush();
+    this.flushSubscriptionsForRoute(connection.peerId);
     this.router?.registerConnection({
       peerId: connection.peerId,
       capabilities: connection.capabilities,
@@ -7550,8 +7553,6 @@ export class DesktopFederationRuntime {
       return true;
     }
 
-    // Pending frames belong to the old selection and sequence epoch.
-    this.localEventStream.flush();
     const previous = this.incomingEventSubscriptions.get(subscriberInstanceId);
     const allowedClasses = subscriberInstanceId === sourcePeerId
       ? requestedClasses.filter((eventClass) =>
@@ -7576,6 +7577,19 @@ export class DesktopFederationRuntime {
         selectionForEventClass(previous, eventClass), selectionForEventClass(nextSelection, eventClass))));
     const retainedStream = previous?.viaPeerId === sourcePeerId && sameDetailInterests && sidebarInterestsChanged
       ? previous.stream : undefined;
+    const oldTranscript = previous?.eventClasses.has("transcript") ? selectionForEventClass(previous, "transcript") : undefined;
+    const nextTranscript = nextSelection.eventClasses.has("transcript") ? selectionForEventClass(nextSelection, "transcript") : undefined;
+    // Finish affected frames under their original recipients and epoch, including
+    // pre-subscription bytes buffered for a different viewer of a newly selected thread.
+    if (oldTranscript?.kind === "all" || nextTranscript?.kind === "all") {
+      this.localEventStream.flush();
+    } else {
+      this.flushTranscriptSelection(oldTranscript);
+      this.flushTranscriptSelection(nextTranscript);
+    }
+    if (oldTranscript) this.transcriptSubscribers.update(subscriberInstanceId, oldTranscript, false);
+    if (nextTranscript) this.transcriptSubscribers.update(subscriberInstanceId, nextTranscript, true);
+    this.updateSubscriberRoute(subscriberInstanceId, previous?.viaPeerId, allowedClasses.length ? sourcePeerId : undefined);
     if (allowedClasses.length > 0) {
       this.incomingEventSubscriptions.set(subscriberInstanceId, {
         fileChangeDeltaParts: eventStream?.fileChangeDeltaParts === true,
@@ -7593,7 +7607,6 @@ export class DesktopFederationRuntime {
     } else {
       this.incomingEventSubscriptions.delete(subscriberInstanceId);
     }
-    this.updateIncomingTranscriptDemand();
     const stream = this.incomingEventSubscriptions.get(subscriberInstanceId)?.stream;
     if (stream && eventStream) {
       // A different transcript interest starts a fresh epoch. Name the last
@@ -7621,7 +7634,9 @@ export class DesktopFederationRuntime {
     ) {
       this.sendStarMapArrangementSnapshot(subscriberInstanceId, starMapBootstrap);
     }
-    this.syncDirectorySetWatchers();
+    if (!!previous?.eventClasses.has("directory_set") !== nextSelection.eventClasses.has("directory_set")) {
+      this.syncDirectorySetWatchers();
+    }
     const subscription = this.incomingEventSubscriptions.get(subscriberInstanceId);
     if (subscription?.eventClasses.has("directory_set")) {
       // Every subscription that carries the class, a replay included, is
@@ -7690,19 +7705,54 @@ export class DesktopFederationRuntime {
     }) ?? false;
   }
 
-  private removeEventSubscriptionsForPeer(peerId: FederationInstanceId): void {
-    this.localEventStream.flush();
-    for (const [subscriberInstanceId, subscription] of
-      this.incomingEventSubscriptions) {
-      if (
-        subscriberInstanceId === peerId
-        || subscription.viaPeerId === peerId
-      ) {
-        this.incomingEventSubscriptions.delete(subscriberInstanceId);
-      }
+  private flushTranscriptSelection(selection?: FederationThreadSelection): void {
+    if (selection?.kind === "all") this.localEventStream.flush();
+    else if (selection) {
+      for (const { backend, threadId } of selection.threads) this.localEventStream.flushLocalThread(backend, threadId);
     }
-    this.updateIncomingTranscriptDemand();
-    this.syncDirectorySetWatchers();
+  }
+
+  private updateSubscriberRoute(id: FederationInstanceId, previous?: FederationInstanceId, next?: FederationInstanceId): void {
+    if (previous === next) return;
+    if (previous && previous !== id) {
+      const group = this.subscribersViaRelay.get(previous);
+      group?.delete(id);
+      if (!group?.size) this.subscribersViaRelay.delete(previous);
+    }
+    if (next && next !== id) {
+      const group = this.subscribersViaRelay.get(next);
+      if (group) group.add(id);
+      else this.subscribersViaRelay.set(next, new Set([id]));
+    }
+  }
+
+  private *subscribersForRoute(peerId: FederationInstanceId): IterableIterator<FederationInstanceId> {
+    if (this.incomingEventSubscriptions.has(peerId)) yield peerId;
+    const relayed = this.subscribersViaRelay.get(peerId);
+    if (relayed) yield* relayed;
+  }
+
+  private flushSubscriptionsForRoute(peerId: FederationInstanceId): void {
+    for (const id of this.subscribersForRoute(peerId)) {
+      const sub = this.incomingEventSubscriptions.get(id)!;
+      if (sub.eventClasses.has("transcript")) this.flushTranscriptSelection(selectionForEventClass(sub, "transcript"));
+    }
+  }
+
+  private removeEventSubscriptionsForPeer(peerId: FederationInstanceId): void {
+    let removedDirectoryWatcher = false;
+    for (const id of this.subscribersForRoute(peerId)) {
+      const subscription = this.incomingEventSubscriptions.get(id)!;
+      if (subscription.eventClasses.has("transcript")) {
+        const selection = selectionForEventClass(subscription, "transcript");
+        this.flushTranscriptSelection(selection);
+        this.transcriptSubscribers.update(id, selection, false);
+      }
+      this.updateSubscriberRoute(id, subscription.viaPeerId);
+      removedDirectoryWatcher ||= subscription.eventClasses.has("directory_set");
+      this.incomingEventSubscriptions.delete(id);
+    }
+    if (removedDirectoryWatcher) this.syncDirectorySetWatchers();
     for (const [key, subscription] of this.relayedEventSubscriptions) {
       if (subscription.subscriberInstanceId === peerId) {
         this.sendRelayedEventSubscription(subscription, {
@@ -7850,8 +7900,7 @@ export class DesktopFederationRuntime {
 
   private forwardLocalBackendEvent(event: AgentEvent): void {
     if (!this.router || !this.incomingEventSubscriptions.size) return;
-    if (isStreamingDeltaMethod(event.notification.method) && (!this.incomingTranscriptDemand
-      || !eventMatchesThreadSelection(event, "transcript", this.incomingTranscriptDemand))) return;
+    if (isStreamingDeltaMethod(event.notification.method) && !this.transcriptSubscribers.wantsDelta(event)) return;
     this.localEventStream.push(event);
   }
 
@@ -7872,8 +7921,11 @@ export class DesktopFederationRuntime {
     const eventClass = federationEventClassForMethod(event.notification.method);
     let federatedEvent: AgentEvent | undefined;
 
-    for (const [subscriberInstanceId, subscription] of
-      this.incomingEventSubscriptions) {
+    const streaming = isStreamingDeltaMethod(event.notification.method);
+    const recipients = streaming ? this.transcriptSubscribers.forDelta(event) : this.incomingEventSubscriptions.keys();
+    for (const subscriberInstanceId of recipients) {
+      const subscription = this.incomingEventSubscriptions.get(subscriberInstanceId);
+      if (!subscription) continue;
       if (!subscription.eventClasses.has(eventClass)) continue;
       // Deltas go only to a viewer that follows them: a capable one on a
       // direct connection, or one whose `todo_feed` subscription reached us.
@@ -7883,7 +7935,7 @@ export class DesktopFederationRuntime {
         && !subscription.eventClasses.has("todo_feed")
         && !this.directPeerAdvertises(subscriberInstanceId, subscription.viaPeerId, "thread_todo_feed")) continue;
       if (
-        eventClass !== "star_map"
+        !streaming && eventClass !== "star_map"
         && !eventMatchesThreadSelection(
           event,
           eventClass,
@@ -7930,22 +7982,6 @@ export class DesktopFederationRuntime {
       // Connection teardown clears the subscription. A route that vanished
       // between iteration and send simply misses this live notification.
     }
-  }
-
-  // Build the union on subscription changes. The streaming path looks up one
-  // thread in the same indexed selection used by the per-peer delivery filter.
-  private updateIncomingTranscriptDemand(): void {
-    const threads: Extract<FederationThreadSelection, { kind: "threads" }>["threads"] = [];
-    for (const subscription of this.incomingEventSubscriptions.values()) {
-      if (!subscription.eventClasses.has("transcript")) continue;
-      const selection = selectionForEventClass(subscription, "transcript");
-      if (selection.kind === "all") {
-        this.incomingTranscriptDemand = selection;
-        return;
-      }
-      for (const thread of selection.threads) threads.push(thread);
-    }
-    this.incomingTranscriptDemand = threads.length ? { kind: "threads", threads } : undefined;
   }
 
   /** Viewers watching this owner's directory set keep its announcer running. */
@@ -8114,13 +8150,17 @@ export class DesktopFederationRuntime {
   }
 
   private notifyRemoteBackendEventListeners(event: AgentEvent): void {
+    const reportFailure = (error: unknown) => log.warn("federation remote backend event listener failed", {
+      error: error instanceof Error ? error.message : String(error),
+      method: event.notification.method,
+    });
     for (const listener of this.remoteBackendEventListeners) {
-      void Promise.resolve(listener(event)).catch((error) => {
-        log.warn("federation remote backend event listener failed", {
-          error: error instanceof Error ? error.message : String(error),
-          method: event.notification.method,
-        });
-      });
+      try {
+        const pending = listener(event);
+        if (pending) void Promise.resolve(pending).catch(reportFailure);
+      } catch (error) {
+        reportFailure(error);
+      }
     }
   }
 }
