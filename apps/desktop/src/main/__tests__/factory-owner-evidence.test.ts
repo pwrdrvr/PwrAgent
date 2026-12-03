@@ -145,7 +145,7 @@ it("keeps pinned local folders discoverable across launchpad and pin changes", a
   try {
     await replay(["draft", "pin", "reset", "remote", "hide", "register", "unpin"]);
     await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom("pin", "unpin", "draft", "register", "remote", "hide", "reset"),
-      { minLength: 1, maxLength: 12 }), replay), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+      { minLength: 1, maxLength: 12 }), replay), { numRuns: 5 });
   } finally {
     db.close();
     removeTempStateDbDir(fixture.tempDir);
