@@ -579,6 +579,77 @@ describe("FactoryTimelineView", () => {
     expect(hoverCard).toHaveTextContent("median 22m of last 5 runs");
   });
 
+  it("keeps hover, focus, and row-selection render work O(1) instead of O(P) across 25 vs 100 rows", () => {
+    const measureInteractionRowReads = (rowCount: number): number => {
+      let titleReads = 0;
+      const rows = Array.from({ length: rowCount }, (_, i) => {
+        const base = makeRow(i, {
+          pr: {
+            number: 1000 + i,
+            title: `Scale PR ${i}`,
+            url: `https://github.com/northwind-labs/Aster-Factory-Fixture/pull/${1000 + i}`,
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+            activity: { author: "mira", updatedAt: ANCHOR_MS - 2 * HOUR_MS, checks: "passed", review: "approved" },
+            localState: {
+              threads: [],
+              agentRunning: false,
+              snoozed: false,
+              settled: false,
+              managedReview: "settled",
+              mergeable: "mergeable",
+            },
+          },
+        });
+        return new Proxy(base, {
+          get(target, prop, receiver) {
+            if (prop === "title") titleReads += 1;
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      });
+
+      const { rerender, unmount } = render(
+        <FactoryTimelineView
+          rows={rows}
+          observedAt={ANCHOR_MS}
+          onSelect={() => {}}
+          onOpenThread={() => {}}
+        />,
+      );
+
+      // Reset counter after initial mount so we measure strictly interaction fanout.
+      titleReads = 0;
+      const buttons = screen.getAllByRole("button").filter((btn) => btn.classList.contains("factory-timeline__row"));
+      for (let i = 0; i < 6; i += 1) {
+        fireEvent.mouseEnter(buttons[i]!);
+        fireEvent.mouseLeave(buttons[i]!);
+      }
+      for (let i = 0; i < 4; i += 1) {
+        rerender(
+          <FactoryTimelineView
+            rows={rows}
+            observedAt={ANCHOR_MS}
+            selectedKey={rows[i]!.key}
+            // Fresh inline callbacks like FactoryWindow must not trigger O(P) row re-renders.
+            onSelect={() => {}}
+            onOpenThread={() => {}}
+          />,
+        );
+      }
+      unmount();
+      return titleReads;
+    };
+
+    const reads25 = measureInteractionRowReads(25);
+    const reads100 = measureInteractionRowReads(100);
+
+    // Interaction work must be O(1) per hover/selection, completely independent of total row count P.
+    expect(reads100).toBe(reads25);
+  });
+
   it("integrates Timeline into FactoryWindow view switch and opens the Decision Drawer on row activation", async () => {
     const projectKey = "directory:/example/aster";
     const repo = { host: "github.com", owner: "northwind-labs", name: "Aster-Factory-Fixture", id: "repo-T" } as const;

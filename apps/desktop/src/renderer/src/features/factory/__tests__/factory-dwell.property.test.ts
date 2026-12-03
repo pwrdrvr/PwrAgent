@@ -617,4 +617,267 @@ describe("factory-dwell property invariants", () => {
     recordObservedCiDurations(tracker, [makeReceiptRow("current", head3, t4 + 6 * MINUTE_MS)], t4 + 6 * MINUTE_MS);
     expect(tracker.durationsByJob.get("unit-tests")).toEqual([5 * MINUTE_MS, 6 * MINUTE_MS]);
   });
+
+  it("keeps dwell history and CI tracker memory bounded across sustained PR churn cycles", () => {
+    const history = new Map<string, FactoryDwellTransition[]>();
+    const tracker = createCiDurationTracker();
+
+    for (let cycle = 0; cycle < 60; cycle += 1) {
+      const cycleNow = ANCHOR_MS + cycle * 5 * MINUTE_MS;
+      const rows = Array.from({ length: 10 }, (_, slot) => {
+        const id = cycle * 10 + slot;
+        const headOid = String(id).padStart(40, "a");
+        return syntheticRow(id, {
+          key: `pr:${id}`,
+          pr: {
+            number: 1000 + id,
+            title: `Churn PR ${id}`,
+            url: `https://github.com/northwind-labs/Aster-Factory-Fixture/pull/${1000 + id}`,
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            revision: { headOid, baseOid: "b".repeat(40) },
+            activity: { author: "mira", updatedAt: cycleNow - 2 * MINUTE_MS, checks: "pending" },
+          },
+          run: {
+            id: `run-${id}`,
+            projectKey: "directory:/example",
+            repository: "northwind-labs/Aster-Factory-Fixture",
+            sourceKey: `linear:AST-${id}`,
+            source: { kind: "issue", workItem: { provider: "linear", id: `AST-${id}` }, referenceLabel: `AST-${id}` },
+            title: `Churn PR ${id}`,
+            referenceLabel: `AST-${id}`,
+            policy: {} as NonNullable<FactoryRow["run"]>["policy"],
+            stage: "verify",
+            status: "active",
+            activeRole: "Verifier",
+            prNumber: 1000 + id,
+            headOid,
+            baseOid: "b".repeat(40),
+            changedFiles: [],
+            spec: { required: false, approved: true },
+            review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+            threads: {},
+            steps: [{
+              id: `step-${id}`,
+              stage: "verify",
+              kind: "verifier_started",
+              status: "done",
+              title: `dynamic-job-${id}`,
+              detail: "verify",
+              startedAt: cycleNow - 10 * MINUTE_MS,
+              completedAt: cycleNow - 4 * MINUTE_MS,
+            }],
+            spendUsd: 0.2,
+            revision: 1,
+            createdAt: cycleNow - 10 * MINUTE_MS,
+            updatedAt: cycleNow - 4 * MINUTE_MS,
+          },
+        });
+      });
+      recordObservedDwellTransitions(history, rows, cycleNow);
+      recordObservedCiDurations(tracker, rows, cycleNow);
+    }
+
+    // Departed PRs must be evicted so memory stays bounded by active rows, not cumulative churn.
+    expect(history.size).toBeLessThanOrEqual(10);
+    expect(tracker.startedAtByKey.size).toBeLessThanOrEqual(20);
+    expect(tracker.durationsByJob.size).toBeLessThanOrEqual(200);
+  });
+
+  it("computes each unique CI job median at most once per projection regardless of PR count", () => {
+    const baseSamples = Array.from({ length: 25 }, (_, i) => (10 + (i % 7)) * MINUTE_MS);
+    const sampleReadsByCount: number[] = [];
+
+    for (const count of [25, 100]) {
+      let sampleReads = 0;
+      const proxiedSamples = new Proxy(baseSamples, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && /^\d+$/.test(prop)) {
+            sampleReads += 1;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const rows = Array.from({ length: count }, (_, i) =>
+        syntheticRow(i, {
+          key: `pr:ci-${i}`,
+          evidence: {
+            pullRequest: {
+              number: 2000 + i,
+              title: `CI PR ${i}`,
+              url: `https://github.com/northwind-labs/Aster-Factory-Fixture/pull/${2000 + i}`,
+              lifecycle: "open",
+              draft: false,
+              firstParty: true,
+            },
+            revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+            revisionState: "current",
+            ci: "pending",
+            review: "inconclusive",
+            reviewCoverage: "complete",
+            candidate: { kind: "none" },
+            digest: `d-${i}`,
+            receipts: [
+              { kind: "test", name: "shared-unit-suite", source: "github", status: "pending" },
+              { kind: "integration", name: "shared-unit-suite", source: "github", status: "pending" },
+            ],
+          },
+        }),
+      );
+
+      projectFactoryTimeline({
+        rows,
+        anchorNowMs: ANCHOR_MS,
+        ciDurationsByJob: new Map([["shared-unit-suite", proxiedSamples]]),
+      });
+      sampleReadsByCount.push(sampleReads);
+    }
+
+    // Sorting once per unique job means sample reads are invariant to P (25 vs 100 PRs).
+    expect(sampleReadsByCount[1]).toBe(sampleReadsByCount[0]);
+  });
+
+  it("scales linearly across independent and combined PR × (receipts + steps + threads) dimensions", () => {
+    const measure = (prCount: number, perPrItems: number): number => {
+      let reads = 0;
+      const rows = Array.from({ length: prCount }, (_, i) => {
+        const headOid = String(i).padStart(40, "c");
+        const receipts = Array.from({ length: perPrItems }, (_, r) =>
+          new Proxy(
+            {
+              kind: "test" as const,
+              name: `job-${r % 4}`,
+              source: "github" as const,
+              status: "pending" as const,
+              headOid,
+            },
+            {
+              get(target, prop, receiver) {
+                reads += 1;
+                return Reflect.get(target, prop, receiver);
+              },
+            },
+          ),
+        );
+        const steps = Array.from({ length: perPrItems }, (_, s) =>
+          new Proxy(
+            {
+              id: `st-${i}-${s}`,
+              stage: "build" as const,
+              kind: "builder_started" as const,
+              status: "done" as const,
+              title: "build",
+              detail: "build",
+              startedAt: ANCHOR_MS - (perPrItems - s + 1) * 5 * MINUTE_MS,
+              completedAt: ANCHOR_MS - (perPrItems - s) * 5 * MINUTE_MS,
+            },
+            {
+              get(target, prop, receiver) {
+                reads += 1;
+                return Reflect.get(target, prop, receiver);
+              },
+            },
+          ),
+        );
+        const threads = Array.from({ length: perPrItems }, (_, t) =>
+          new Proxy(
+            {
+              threadRef: `pwragent://thread/t-${i}-${t}?backend=codex`,
+              running: t === 0,
+              snoozed: false,
+              settled: false,
+              title: `Worker ${t}`,
+            },
+            {
+              get(target, prop, receiver) {
+                reads += 1;
+                return Reflect.get(target, prop, receiver);
+              },
+            },
+          ),
+        );
+
+        return syntheticRow(i, {
+          key: `pr:dim-${i}`,
+          pr: {
+            number: 3000 + i,
+            title: `Dim PR ${i}`,
+            url: `https://github.com/northwind-labs/Aster-Factory-Fixture/pull/${3000 + i}`,
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            revision: { headOid, baseOid: "b".repeat(40) },
+            activity: { author: "mira", updatedAt: ANCHOR_MS - 10 * MINUTE_MS, checks: "pending" },
+            localState: { threads, agentRunning: true, snoozed: false, settled: false },
+          },
+          evidence: {
+            pullRequest: {
+              number: 3000 + i,
+              title: `Dim PR ${i}`,
+              url: `https://github.com/northwind-labs/Aster-Factory-Fixture/pull/${3000 + i}`,
+              lifecycle: "open",
+              draft: false,
+              firstParty: true,
+            },
+            revision: { headOid, baseOid: "b".repeat(40) },
+            revisionState: "current",
+            ci: "pending",
+            review: "inconclusive",
+            reviewCoverage: "complete",
+            candidate: { kind: "none" },
+            digest: `dim-${i}`,
+            receipts,
+          },
+          run: {
+            id: `run-dim-${i}`,
+            projectKey: "directory:/example",
+            repository: "northwind-labs/Aster-Factory-Fixture",
+            sourceKey: `linear:AST-${i}`,
+            source: { kind: "issue", workItem: { provider: "linear", id: `AST-${i}` }, referenceLabel: `AST-${i}` },
+            title: `Dim PR ${i}`,
+            referenceLabel: `AST-${i}`,
+            policy: {} as NonNullable<FactoryRow["run"]>["policy"],
+            stage: "verify",
+            status: "active",
+            activeRole: "Builder",
+            prNumber: 3000 + i,
+            headOid,
+            baseOid: "b".repeat(40),
+            changedFiles: [],
+            spec: { required: false, approved: true },
+            review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+            threads: {},
+            steps,
+            spendUsd: 0.4,
+            revision: 1,
+            createdAt: ANCHOR_MS - 2 * HOUR_MS,
+            updatedAt: ANCHOR_MS - 5 * MINUTE_MS,
+          },
+        });
+      });
+
+      const history = new Map<string, FactoryDwellTransition[]>();
+      const tracker = createCiDurationTracker();
+      recordObservedDwellTransitions(history, rows, ANCHOR_MS);
+      recordObservedCiDurations(tracker, rows, ANCHOR_MS);
+      projectFactoryTimeline({
+        rows,
+        anchorNowMs: ANCHOR_MS,
+        observedTransitionsByKey: history,
+        ciTracker: tracker,
+      });
+      return reads / (prCount * perPrItems);
+    };
+
+    const base = measure(10, 4);
+    const scaledP = measure(40, 4);
+    const scaledM = measure(10, 16);
+    const scaledBoth = measure(40, 16);
+
+    // Reads per (PR × item) stay constant across 4× P, 4× items, and 16× combined product.
+    expect(scaledP).toBeLessThanOrEqual(base * 1.15);
+    expect(scaledM).toBeLessThanOrEqual(base * 1.15);
+    expect(scaledBoth).toBeLessThanOrEqual(base * 1.15);
+  });
 });

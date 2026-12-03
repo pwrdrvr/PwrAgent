@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -216,25 +217,51 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
     }
   }, [hideTooltip]);
 
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const onOpenThreadRef = useRef(onOpenThread);
+  onOpenThreadRef.current = onOpenThread;
+  const stableSelectRow = useCallback((row: FactoryRow) => {
+    onSelectRef.current(row);
+  }, []);
+
+  const rowsByKeyRef = useRef(projection.rowsByKey);
+  rowsByKeyRef.current = projection.rowsByKey;
+
   const handleAgentActivate = useCallback((agent: FactoryTimelineActiveAgent) => {
     if (agent.rowKey) {
-      const matched = projection.rowsByKey.get(agent.rowKey);
+      const matched = rowsByKeyRef.current.get(agent.rowKey);
       if (matched && matched.row.pr) {
-        onSelect(matched.row);
+        onSelectRef.current(matched.row);
         return;
       }
     }
-    onOpenThread(agent.threadRef);
-  }, [onOpenThread, onSelect, projection.rowsByKey]);
+    onOpenThreadRef.current(agent.threadRef);
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    applyZoom(zoomIndexRef.current - 1);
+  }, [applyZoom]);
+
+  const handleZoomIn = useCallback(() => {
+    applyZoom(zoomIndexRef.current + 1);
+  }, [applyZoom]);
+
+  const handleJumpNow = useCallback(() => {
+    applyZoom(zoomIndexRef.current, true);
+  }, [applyZoom]);
 
   const toggleGroup = useCallback((key: FactoryTimelineGroupKey) => {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
-  const initialCanvasStyle = {
-    "--span": projection.spanHours,
-    "--pph": `${pphRef.current}px`,
-  } as CSSProperties;
+  const initialCanvasStyle = useMemo(
+    () => ({
+      "--span": projection.spanHours,
+      "--pph": `${pphRef.current}px`,
+    } as CSSProperties),
+    [projection.spanHours],
+  );
 
   return (
     <div className="factory-timeline" data-testid="factory-timeline-view">
@@ -291,7 +318,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                       selected={selectedKey === item.row.key}
                       hovered={isActive}
                       tooltipId={isActive && tooltip.visible ? tooltip.tooltipId : undefined}
-                      onSelect={onSelect}
+                      onSelect={stableSelectRow}
                       onPointerEnter={handleRowPointerEnter}
                       onPointerLeave={handleRowPointerLeave}
                       onFocusRow={handleRowFocus}
@@ -351,7 +378,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                       item={item}
                       selected={selectedKey === item.row.key}
                       hovered={pointerHoveredKey === item.row.key || focusedKey === item.row.key}
-                      onSelect={onSelect}
+                      onSelect={stableSelectRow}
                       onEnter={handleRowPointerEnter}
                       onLeave={handleRowPointerLeave}
                     />
@@ -366,9 +393,9 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
       <TimelineFooterBar
         observedAt={observedAt}
         pending={pending}
-        onZoomOut={() => applyZoom(zoomIndexRef.current - 1)}
-        onZoomIn={() => applyZoom(zoomIndexRef.current + 1)}
-        onJumpNow={() => applyZoom(zoomIndexRef.current, true)}
+        onZoomOut={handleZoomOut}
+        onZoomIn={handleZoomIn}
+        onJumpNow={handleJumpNow}
       />
 
       {tooltip.tooltipNode}
@@ -376,7 +403,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
   );
 }
 
-function ActiveAgentsStrip(props: {
+const ActiveAgentsStrip = memo(function ActiveAgentsStrip(props: {
   agents: readonly FactoryTimelineActiveAgent[];
   peerCount: number;
   onActivate: (agent: FactoryTimelineActiveAgent) => void;
@@ -456,7 +483,7 @@ function ActiveAgentsStrip(props: {
       )}
     </section>
   );
-}
+});
 
 function CalloutIcon({ icon }: { icon: FactoryTimelineCallout["icon"] }) {
   if (icon === "check") return <CheckIcon size={12} />;
@@ -464,7 +491,7 @@ function CalloutIcon({ icon }: { icon: FactoryTimelineCallout["icon"] }) {
   return <HourglassIcon size={12} />;
 }
 
-function DwellSummaryBand(props: { projection: FactoryTimelineProjection }) {
+const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: FactoryTimelineProjection }) {
   const { projection } = props;
   const { totals, callouts, prCount, spanHours } = projection;
   const headingId = useId();
@@ -530,9 +557,9 @@ function DwellSummaryBand(props: { projection: FactoryTimelineProjection }) {
       ) : null}
     </section>
   );
-}
+});
 
-function TimelineRowLeft(props: {
+const TimelineRowLeft = memo(function TimelineRowLeft(props: {
   item: FactoryTimelineRow;
   selected: boolean;
   hovered: boolean;
@@ -601,7 +628,7 @@ function TimelineRowLeft(props: {
       </span>
     </button>
   );
-}
+});
 
 function EventMarkIcon({ kind }: { kind: FactoryTimelineEventMark["kind"] }) {
   if (kind === "queue") return <MergeQueueIcon size={11} />;
@@ -610,7 +637,7 @@ function EventMarkIcon({ kind }: { kind: FactoryTimelineEventMark["kind"] }) {
   return <PackageIcon size={11} />;
 }
 
-function TimelineLaneRight(props: {
+const TimelineLaneRight = memo(function TimelineLaneRight(props: {
   item: FactoryTimelineRow;
   selected: boolean;
   hovered: boolean;
@@ -696,7 +723,7 @@ function TimelineLaneRight(props: {
       ) : null}
     </div>
   );
-}
+});
 
 function TimelineHoverCard({ item }: { item: FactoryTimelineRow }) {
   const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
@@ -740,7 +767,7 @@ function TimelineHoverCard({ item }: { item: FactoryTimelineRow }) {
   );
 }
 
-function TimelineFooterBar(props: {
+const TimelineFooterBar = memo(function TimelineFooterBar(props: {
   observedAt?: number;
   pending?: boolean;
   onZoomOut: () => void;
@@ -796,4 +823,4 @@ function TimelineFooterBar(props: {
       </span>
     </div>
   );
-}
+});

@@ -24,6 +24,7 @@ const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
 const MAX_TRANSITIONS_PER_ROW = 64;
 const MAX_CI_SAMPLES_PER_JOB = 25;
+const MAX_TRACKED_CI_JOBS = 200;
 
 export const FACTORY_TIMELINE_SPAN_HOURS = 30;
 export const FACTORY_TIMELINE_ZOOMS = [24, 40, 64, 110] as const;
@@ -377,6 +378,51 @@ export function sumDwellTotals(segmentLists: readonly (readonly FactoryDwellSegm
   };
 }
 
+interface CiMedianStats {
+  medianMs: number;
+  sampleCount: number;
+  medianLabel: string;
+}
+
+function resolveCiMedianStats(pastDurationsMs: readonly number[] | undefined): CiMedianStats | null {
+  if (!pastDurationsMs || pastDurationsMs.length < MIN_CI_ESTIMATE_RUNS) return null;
+  const valid = pastDurationsMs.filter((value) => Number.isFinite(value) && value > 0);
+  if (valid.length < MIN_CI_ESTIMATE_RUNS) return null;
+  valid.sort((a, b) => a - b);
+  const mid = Math.floor(valid.length / 2);
+  const medianMs = valid.length % 2 === 1
+    ? valid[mid]!
+    : (valid[mid - 1]! + valid[mid]!) / 2;
+  return {
+    medianMs,
+    sampleCount: valid.length,
+    medianLabel: formatDwellDurationMs(medianMs),
+  };
+}
+
+function buildCiEstimateFromStats(
+  jobName: string,
+  elapsedMs: number,
+  stats: CiMedianStats | null,
+): FactoryCiJobEstimate | undefined {
+  if (!stats) return undefined;
+  const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
+  const etaMs = Math.max(0, stats.medianMs - safeElapsed);
+  const etaMinutes = Math.max(1, Math.round(etaMs / MINUTE_MS));
+  const label = etaMs > 0
+    ? `~${etaMinutes >= 60 ? formatDwellDurationMs(etaMs) : `${etaMinutes}m`} left · est.`
+    : "past median · est.";
+  const tooltip = `${jobName}: median ${stats.medianLabel} of the last ${stats.sampleCount} runs (historical median estimate, not a guarantee)`;
+  return {
+    medianMs: stats.medianMs,
+    etaMs,
+    etaHours: etaMs / HOUR_MS,
+    sampleCount: stats.sampleCount,
+    label,
+    tooltip,
+  };
+}
+
 /**
  * Computes a historical-median remaining-time estimate for a running CI job.
  * Returns `undefined` when fewer than 5 past runs exist (`MIN_CI_ESTIMATE_RUNS`).
@@ -387,30 +433,7 @@ export function computeCiJobEstimate(
   elapsedMs: number,
   pastDurationsMs: readonly number[] | undefined,
 ): FactoryCiJobEstimate | undefined {
-  if (!pastDurationsMs || pastDurationsMs.length < MIN_CI_ESTIMATE_RUNS) return undefined;
-  const valid = pastDurationsMs.filter((value) => Number.isFinite(value) && value > 0);
-  if (valid.length < MIN_CI_ESTIMATE_RUNS) return undefined;
-  valid.sort((a, b) => a - b);
-  const mid = Math.floor(valid.length / 2);
-  const medianMs = valid.length % 2 === 1
-    ? valid[mid]!
-    : (valid[mid - 1]! + valid[mid]!) / 2;
-  const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
-  const etaMs = Math.max(0, medianMs - safeElapsed);
-  const medianLabel = formatDwellDurationMs(medianMs);
-  const etaMinutes = Math.max(1, Math.round(etaMs / MINUTE_MS));
-  const label = etaMs > 0
-    ? `~${etaMinutes >= 60 ? formatDwellDurationMs(etaMs) : `${etaMinutes}m`} left · est.`
-    : "past median · est.";
-  const tooltip = `${jobName}: median ${medianLabel} of the last ${valid.length} runs (historical median estimate, not a guarantee)`;
-  return {
-    medianMs,
-    etaMs,
-    etaHours: etaMs / HOUR_MS,
-    sampleCount: valid.length,
-    label,
-    tooltip,
-  };
+  return buildCiEstimateFromStats(jobName, elapsedMs, resolveCiMedianStats(pastDurationsMs));
 }
 
 function isFailingOrConflicting(row: FactoryRow): boolean {
@@ -590,7 +613,9 @@ export function recordObservedDwellTransitions(
   observedAtMs: number,
 ): void {
   if (!Number.isFinite(observedAtMs)) return;
+  const activeKeys = new Set<string>();
   for (const row of rows) {
+    activeKeys.add(row.key);
     const group = classifyTimelineGroup(row);
     const bucket = currentRowDwellBucket(row, group);
     const existing = history.get(row.key);
@@ -617,6 +642,12 @@ export function recordObservedDwellTransitions(
       existing.splice(0, existing.length - MAX_TRANSITIONS_PER_ROW);
     }
   }
+  // Evict departed rows so in-memory dwell history stays bounded by active board rows.
+  for (const key of history.keys()) {
+    if (!activeKeys.has(key)) {
+      history.delete(key);
+    }
+  }
 }
 
 export function createCiDurationTracker(): FactoryTimelineCiTracker {
@@ -641,6 +672,7 @@ export function recordObservedCiDurations(
     tracker.headOidByKey = new Map();
   }
   const activePendingKeys = new Set<string>();
+  const activeStepKeys = new Set<string>();
   for (const row of rows) {
     const receipts = row.evidence?.receipts;
     if (receipts && receipts.length > 0) {
@@ -689,6 +721,7 @@ export function recordObservedCiDurations(
         if (step.kind === "verifier_started" && step.completedAt !== undefined && step.completedAt > step.startedAt) {
           const jobName = step.title || "CI verification";
           const stepKey = `step:${row.key}\0${step.id}`;
+          activeStepKeys.add(stepKey);
           if (!tracker.startedAtByKey.has(stepKey)) {
             tracker.startedAtByKey.set(stepKey, step.startedAt);
             pushCiSample(tracker.durationsByJob, jobName, step.completedAt - step.startedAt);
@@ -697,9 +730,12 @@ export function recordObservedCiDurations(
       }
     }
   }
-  // Drop tracked pending keys whose receipt disappeared from the current snapshot.
+  // Drop tracked pending and completed-step keys that are no longer on the active board.
   for (const key of tracker.startedAtByKey.keys()) {
-    if (!key.startsWith("step:") && !activePendingKeys.has(key)) {
+    const stillActive = key.startsWith("step:")
+      ? activeStepKeys.has(key)
+      : activePendingKeys.has(key);
+    if (!stillActive) {
       tracker.startedAtByKey.delete(key);
       tracker.headOidByKey.delete(key);
     }
@@ -707,7 +743,14 @@ export function recordObservedCiDurations(
 }
 
 function pushCiSample(map: Map<string, number[]>, jobName: string, durationMs: number): void {
-  const list = map.get(jobName) ?? [];
+  const existing = map.get(jobName);
+  if (!existing && map.size >= MAX_TRACKED_CI_JOBS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  const list = existing ?? [];
   list.push(durationMs);
   if (list.length > MAX_CI_SAMPLES_PER_JOB) {
     list.splice(0, list.length - MAX_CI_SAMPLES_PER_JOB);
@@ -809,14 +852,23 @@ function buildRowCiBars(
   windowStartMs: number,
   ciDurationsByJob: ReadonlyMap<string, readonly number[]> | Readonly<Record<string, readonly number[]>> | undefined,
   ciTracker: FactoryTimelineCiTracker | undefined,
+  medianCache: Map<string, CiMedianStats | null>,
 ): { ciBars: FactoryTimelineCiBar[]; runningCount: number; activeEstimate?: FactoryCiJobEstimate } {
-  const lookupSamples = (name: string): readonly number[] | undefined => {
-    if (!ciDurationsByJob) return ciTracker?.durationsByJob.get(name);
-    if (ciDurationsByJob instanceof Map) {
-      return ciDurationsByJob.get(name) ?? ciTracker?.durationsByJob.get(name);
+  const lookupMedianStats = (name: string): CiMedianStats | null => {
+    const cached = medianCache.get(name);
+    if (cached !== undefined) return cached;
+    let samples: readonly number[] | undefined;
+    if (!ciDurationsByJob) {
+      samples = ciTracker?.durationsByJob.get(name);
+    } else if (ciDurationsByJob instanceof Map) {
+      samples = ciDurationsByJob.get(name) ?? ciTracker?.durationsByJob.get(name);
+    } else {
+      samples = (ciDurationsByJob as Readonly<Record<string, readonly number[]>>)[name]
+        ?? ciTracker?.durationsByJob.get(name);
     }
-    return (ciDurationsByJob as Readonly<Record<string, readonly number[]>>)[name]
-      ?? ciTracker?.durationsByJob.get(name);
+    const stats = resolveCiMedianStats(samples);
+    medianCache.set(name, stats);
+    return stats;
   };
 
   const bars: FactoryTimelineCiBar[] = [];
@@ -854,7 +906,7 @@ function buildRowCiBars(
       const endMs = state === "run" ? anchorNowMs : Math.min(anchorNowMs, startedAtMs + 8 * MINUTE_MS);
       const elapsedMs = Math.max(MINUTE_MS, endMs - startedAtMs);
       const estimate = state === "run"
-        ? computeCiJobEstimate(receipt.name, elapsedMs, lookupSamples(receipt.name))
+        ? buildCiEstimateFromStats(receipt.name, elapsedMs, lookupMedianStats(receipt.name))
         : undefined;
       if (estimate && (!activeEstimate || estimate.etaMs > activeEstimate.etaMs)) {
         activeEstimate = estimate;
@@ -880,7 +932,7 @@ function buildRowCiBars(
       );
       const elapsedMs = Math.max(MINUTE_MS, anchorNowMs - startedAtMs);
       const estimate = state === "run"
-        ? computeCiJobEstimate(jobName, elapsedMs, lookupSamples(jobName))
+        ? buildCiEstimateFromStats(jobName, elapsedMs, lookupMedianStats(jobName))
         : undefined;
       if (estimate) activeEstimate = estimate;
       bars.push({
@@ -1404,6 +1456,7 @@ export function projectFactoryTimeline(input: ProjectFactoryTimelineInput): Fact
   const rowsByKey = new Map<string, FactoryTimelineRow>();
   const allSegmentLists: FactoryDwellSegment[][] = [];
   const resolvedThreadsByKey = new Map<string, ReturnType<typeof resolveDrawerThreads>["threads"]>();
+  const ciMedianCache = new Map<string, CiMedianStats | null>();
 
   for (const row of input.rows) {
     const group = classifyTimelineGroup(row);
@@ -1460,6 +1513,7 @@ export function projectFactoryTimeline(input: ProjectFactoryTimelineInput): Fact
       windowStartMs,
       input.ciDurationsByJob,
       input.ciTracker,
+      ciMedianCache,
     );
     const tasks = buildRowTasks(row, anchorNowMs, windowStartMs, ownerHostLabel, threadsByRef);
     const marks = buildRowEventMarks(row, anchorNowMs, windowStartMs);
