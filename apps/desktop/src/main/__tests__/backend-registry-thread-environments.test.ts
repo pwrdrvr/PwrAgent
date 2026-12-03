@@ -276,6 +276,17 @@ describe("DesktopBackendRegistry", () => {
       });
     });
 
+    it("performs one conditional write per overlapping patch of the same draft", async () => {
+      const { overlayStore, registry } = createRegistry(async () => ({ cwd: "/repo/project", workMode: "local" }));
+      onTestFinished(() => registry.close());
+      await overlayStore.upsertDirectoryLaunchpad(submitted);
+      const writes = vi.spyOn(overlayStore, "mutateDirectoryLaunchpad");
+      await Promise.all(["first", "second", "third", "fourth"].map((prompt) =>
+        registry.updateDirectoryLaunchpad({ directoryKey, patch: { prompt } })));
+      expect(await readPrompt(overlayStore)).toBe("fourth");
+      expect(writes).toHaveBeenCalledTimes(4);
+    });
+
     it("clears the draft before the workspace is prepared", async () => {
       let promptDuringSetup: string | undefined;
       const { overlayStore, registry } = createRegistry(async (store) => {

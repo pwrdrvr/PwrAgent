@@ -196,6 +196,40 @@ import type { RegistryHostPorts } from "./registry-host-ports";
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 
+type EnsureLaunchpadOptions = {
+  /**
+   * A remote viewer may persist the draft here, but its matching local path
+   * is never a valid source of environment/filesystem metadata.
+   */
+  skipFilesystemInspection?: boolean;
+  /**
+   * The same viewer's draft must not take this machine's MCP defaults
+   * either. Connection ids are per machine and the two built-ins share
+   * theirs everywhere, so a local "PwrSnap for new threads" would select
+   * the *remote* machine's PwrSnap on a thread the operator never chose
+   * it for there.
+   */
+  skipMcpConnectionDefaults?: boolean;
+  /**
+   * The instance that owns `directoryKey`. A peer's draft is stored under
+   * a key that names the peer (`launchpadStorageKey`), so it never shares
+   * a row with this machine's draft for the same key. The response keeps
+   * the owner's key.
+   */
+  owner?: FederationTarget;
+};
+
+type UpdateLaunchpadOptions = {
+  /** A remote viewer's draft takes no environment metadata from here. */
+  skipFilesystemInspection?: boolean;
+  /** Owner-provided provider defaults for an untouched peer draft. */
+  ownerProviderSettings?: NavigationLaunchpadDefaults["providerSettings"];
+  /** Leave the stored draft as it is unless this holds for it. */
+  onlyIf?: (current: NavigationLaunchpadDraft) => boolean;
+  /** The instance that owns `directoryKey`, as on an ensure. */
+  owner?: FederationTarget;
+};
+
 type LaunchpadMaterializationOptions = MaterializeDirectoryLaunchpadOptions & {
   sourceInstanceId?: FederationInstanceId;
   turnInputSource?: TurnInputSource;
@@ -325,6 +359,7 @@ export class ThreadDirectoryService {
     this.launchpadCreationOperations.cancelAll();
   }
 
+  private readonly launchpadSaveLocks = new PerKeyAsyncLock();
   private readonly launchpadCreationOperations = new LaunchpadCreationOperations();
 
   private readonly environmentLaunchContinuations = new Map<string, Promise<ContinueThreadEnvironmentStartupResponse>>();
@@ -418,34 +453,21 @@ export class ThreadDirectoryService {
 
   async ensureDirectoryLaunchpad(
     request: EnsureDirectoryLaunchpadRequest,
-    options?: {
-      /**
-       * A remote viewer may persist the draft here, but its matching local path
-       * is never a valid source of environment/filesystem metadata.
-       */
-      skipFilesystemInspection?: boolean;
-      /**
-       * The same viewer's draft must not take this machine's MCP defaults
-       * either. Connection ids are per machine and the two built-ins share
-       * theirs everywhere, so a local "PwrSnap for new threads" would select
-       * the *remote* machine's PwrSnap on a thread the operator never chose
-       * it for there.
-       */
-      skipMcpConnectionDefaults?: boolean;
-      /**
-       * The instance that owns `directoryKey`. A peer's draft is stored under
-       * a key that names the peer (`launchpadStorageKey`), so it never shares
-       * a row with this machine's draft for the same key. The response keeps
-       * the owner's key.
-       */
-      owner?: FederationTarget;
-    },
+    options?: EnsureLaunchpadOptions,
+  ): Promise<EnsureDirectoryLaunchpadResponse> {
+    const key = launchpadStorageKey(request.directoryKey, options?.owner);
+    return this.launchpadSaveLocks.run(key, () => this.ensureDirectoryLaunchpadForKey(request, options));
+  }
+
+  private async ensureDirectoryLaunchpadForKey(
+    request: EnsureDirectoryLaunchpadRequest,
+    options?: EnsureLaunchpadOptions,
   ): Promise<EnsureDirectoryLaunchpadResponse> {
     const { owner, ...storageOptions } = options ?? {};
     const storageKey = launchpadStorageKey(request.directoryKey, owner);
     if (storageKey !== request.directoryKey) {
       await this.adoptLegacyRemoteDirectoryLaunchpad(owner, request.directoryKey, storageKey);
-      const response = await this.ensureDirectoryLaunchpad(
+      const response = await this.ensureDirectoryLaunchpadForKey(
         { ...request, directoryKey: storageKey },
         storageOptions,
       );
@@ -473,7 +495,7 @@ export class ThreadDirectoryService {
       : await this.threadMcpConnections.resolveLaunchpadMcpSeed(existing);
     const persist = async (next: NavigationLaunchpadDraft): Promise<EnsureDirectoryLaunchpadResponse> => {
       const saved = await saveResolvedLaunchpad(this.context.stores.launchpads, existing, next);
-      if (!saved) return this.ensureDirectoryLaunchpad(request, options);
+      if (!saved) return this.ensureDirectoryLaunchpadForKey(request, options);
       return { launchpad: withEnvironmentOptions(saved), defaults };
     };
     if (existing) {
@@ -660,7 +682,7 @@ export class ThreadDirectoryService {
         storageKey,
       );
     }
-    return await this.ensureDirectoryLaunchpad(
+    return await this.ensureDirectoryLaunchpadForKey(
       { directoryKey: storageKey, ...fallbackLaunchpadIdentity(storageKey) },
       // A peer's draft takes nothing from this machine's copy of its path.
       peer ? { skipFilesystemInspection: true, skipMcpConnectionDefaults: true } : undefined,
@@ -669,22 +691,21 @@ export class ThreadDirectoryService {
 
   async updateDirectoryLaunchpad(
     request: UpdateDirectoryLaunchpadRequest,
-    options?: {
-      /** A remote viewer's draft takes no environment metadata from here. */
-      skipFilesystemInspection?: boolean;
-      /** Owner-provided provider defaults for an untouched peer draft. */
-      ownerProviderSettings?: NavigationLaunchpadDefaults["providerSettings"];
-      /** Leave the stored draft as it is unless this holds for it. */
-      onlyIf?: (current: NavigationLaunchpadDraft) => boolean;
-      /** The instance that owns `directoryKey`, as on an ensure. */
-      owner?: FederationTarget;
-    },
+    options?: UpdateLaunchpadOptions,
+  ): Promise<UpdateDirectoryLaunchpadResponse> {
+    const key = launchpadStorageKey(request.directoryKey, options?.owner);
+    return this.launchpadSaveLocks.run(key, () => this.updateDirectoryLaunchpadForKey(request, options));
+  }
+
+  private async updateDirectoryLaunchpadForKey(
+    request: UpdateDirectoryLaunchpadRequest,
+    options?: UpdateLaunchpadOptions,
   ): Promise<UpdateDirectoryLaunchpadResponse> {
     const { owner, ...storageOptions } = options ?? {};
     const storageKey = launchpadStorageKey(request.directoryKey, owner);
     if (storageKey !== request.directoryKey) {
       const { federationTarget: _federationTarget, ...storageRequest } = request;
-      const response = await this.updateDirectoryLaunchpad(
+      const response = await this.updateDirectoryLaunchpadForKey(
         { ...storageRequest, directoryKey: storageKey },
         // The peer's path names a folder on the peer. This machine's folder
         // at the same path holds none of the peer's environments.
@@ -786,7 +807,7 @@ export class ThreadDirectoryService {
       };
     }
     const persisted = await saveResolvedLaunchpad(this.context.stores.launchpads, current, nextLaunchpad);
-    if (!persisted) return this.updateDirectoryLaunchpad(request, options);
+    if (!persisted) return this.updateDirectoryLaunchpadForKey(request, options);
 
     // A peer's draft keeps the operator's pick (`settingsTouchedAt`) but
     // changes no default here. It is seeded from the owner's defaults, and
