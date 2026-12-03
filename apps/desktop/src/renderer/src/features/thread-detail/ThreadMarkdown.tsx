@@ -35,6 +35,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import ReactMarkdown, {
   type Components,
   type ExtraProps,
@@ -75,6 +76,7 @@ import {
   PullRequestNumberLinkChip,
 } from "../pr-status/PullRequestLinkChip";
 import { ThreadChip } from "./ThreadChip";
+import { TranscriptImageTile } from "./TranscriptImageTile";
 import {
   parsePullRequestNumberHref,
   remarkPullRequestReferences,
@@ -926,15 +928,28 @@ const markdownComponents: Components = {
     return <hr className="transcript-message__rule" />;
   },
   img: function MarkdownImage(imageProps) {
-    const { readSource, imagePartsByPath } = useContext(MarkdownRenderContext)!;
+    const { desktopApi, readSource, imagePartsByPath, openImage } = useContext(MarkdownRenderContext)!;
     const altText = typeof imageProps.alt === "string" ? imageProps.alt : "";
     const href = windowsMarkdownDestinationFromSource(sourceForNode(readSource().markdownText, imageProps.node))
       ?? (typeof imageProps.src === "string" ? imageProps.src : "");
 
-    // The message's image strip owns previews and gallery navigation. Hide
-    // markup only for a reference that main successfully materialized.
-    if (findMarkdownLinkedImagePart(imagePartsByPath, href)) {
-      return null;
+    // An image the author placed renders where they placed it, a table cell
+    // included. The message's strip leaves it out (findPlacedMarkdownImageParts),
+    // so only a reference main successfully materialized becomes a preview.
+    const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
+    if (imagePart) {
+      return (
+        <span className="thread-markdown__inline-image">
+          <TranscriptImageTile
+            ariaLabel={`Expand image ${altText || imagePart.alt || "preview"}`}
+            desktopApi={desktopApi}
+            fluid
+            imageNumber={1}
+            imagePart={imagePart}
+            onOpenImage={openImage}
+          />
+        </span>
+      );
     }
 
     const src = denormalizeMarkdownUrl(href);
@@ -1071,6 +1086,7 @@ const markdownComponents: Components = {
       >
         <table
           className="thread-markdown__table"
+          data-images={hastContainsImage(tableProps.node) ? "true" : undefined}
           data-pin-first-col={pinRecommendation !== "none" ? pinRecommendation : undefined}
         >
           {tableProps.children}
@@ -1833,7 +1849,9 @@ function normalizeWindowsUncPath(filePath: string): string {
     : `//${host}/${share}`;
 }
 
-const normalizeMarkdownUrl: UrlTransform = (url) => {
+const normalizeMarkdownUrl: UrlTransform = (url) => normalizeMarkdownUrlValue(url);
+
+function normalizeMarkdownUrlValue(url: string): string {
   const trimmed = url.trim();
   if (isSafeMarkdownFragmentUrl(trimmed)) {
     return trimmed;
@@ -1857,7 +1875,7 @@ const normalizeMarkdownUrl: UrlTransform = (url) => {
   }
 
   return isSafeMarkdownUrl(trimmed) ? trimmed : "";
-};
+}
 
 function isImplicitBareAutolink(params: {
   href: string;
@@ -2244,6 +2262,86 @@ function indexMarkdownImagePartsByPath(
     }
   }
   return byPath.size > 0 ? byPath : undefined;
+}
+
+function hastContainsImage(node: unknown): boolean {
+  const element = node as { tagName?: string; children?: unknown[] } | undefined;
+  if (!element) return false;
+  if (element.tagName === "img") return true;
+  return element.children?.some(hastContainsImage) ?? false;
+}
+
+type MarkdownImageNode = {
+  type: string;
+  url?: string;
+  identifier?: string;
+  children?: MarkdownImageNode[];
+  position?: { start?: { offset?: number }; end?: { offset?: number } };
+};
+
+const NO_PLACED_IMAGE_PARTS: ReadonlySet<AppServerThreadImagePart> = new Set();
+
+/**
+ * The image parts a message's Markdown places with image syntax
+ * (`![alt](path)` or `![alt][ref]`). ThreadMarkdown renders each one where it
+ * sits, so the message's image strip shows only the rest: tool and attachment
+ * images, and images the text merely links to.
+ *
+ * Destinations resolve exactly as the `img` renderer resolves them, so a part
+ * is left out of the strip only when that renderer will find it.
+ */
+export function findPlacedMarkdownImageParts(
+  texts: readonly string[],
+  imageParts: AppServerThreadImagePart[] | undefined,
+): ReadonlySet<AppServerThreadImagePart> {
+  // Cheap gate first: most messages have no image syntax or no linked image.
+  if (!texts.some((text) => text.includes("!["))) {
+    return NO_PLACED_IMAGE_PARTS;
+  }
+  const imagePartsByPath = indexMarkdownImagePartsByPath(imageParts);
+  if (!imagePartsByPath) {
+    return NO_PLACED_IMAGE_PARTS;
+  }
+
+  const placed = new Set<AppServerThreadImagePart>();
+  for (const text of texts) {
+    if (!text.includes("![")) {
+      continue;
+    }
+    const tree = fromMarkdown(text) as unknown as MarkdownImageNode;
+    const definitions = new Map<string, string>();
+    const images: MarkdownImageNode[] = [];
+    const walk = (node: MarkdownImageNode): void => {
+      if (node.type === "definition" && node.identifier && typeof node.url === "string") {
+        const key = node.identifier.toLowerCase();
+        if (!definitions.has(key)) definitions.set(key, node.url);
+      } else if (node.type === "image" || node.type === "imageReference") {
+        images.push(node);
+      }
+      node.children?.forEach(walk);
+    };
+    walk(tree);
+
+    for (const image of images) {
+      const url = image.type === "image"
+        ? image.url
+        : image.identifier
+          ? definitions.get(image.identifier.toLowerCase())
+          : undefined;
+      if (url === undefined) {
+        continue;
+      }
+      const href = (image.type === "image"
+        ? windowsMarkdownDestinationFromSource(sourceForNode(text, image))
+        : undefined)
+        ?? normalizeMarkdownUrlValue(url);
+      const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
+      if (imagePart) {
+        placed.add(imagePart);
+      }
+    }
+  }
+  return placed.size > 0 ? placed : NO_PLACED_IMAGE_PARTS;
 }
 
 function findMarkdownLinkedImagePart(

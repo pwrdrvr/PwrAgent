@@ -117,6 +117,12 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
   buttonClassName?: string;
   desktopApi?: Pick<DesktopApi, "copyText">;
   forceTransparentBackground?: boolean;
+  /**
+   * Shrink a single frame to its container (a Markdown table cell or a narrow
+   * column) instead of holding its computed width. The frame keeps its aspect
+   * ratio and never grows past that width.
+   */
+  fluid?: boolean;
   /** Mosaic grid tracks this tile spans; a short last row's tiles span more. */
   gridSpan?: number;
   imageClassName?: string;
@@ -200,30 +206,30 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
   const unavailableReason = transcriptImageUnavailableReason(props.imagePart);
   if (unavailableReason) {
     return (
-      <div
+      <span
         id={tileId}
         className="transcript-message__image-fallback"
         data-tile-layout={layoutMode}
         style={gridColumnStyle}
       >
-        <div className="transcript-message__image-fallback-main">
+        <span className="transcript-message__image-fallback-main">
           <span className="transcript-message__image-fallback-title">
             {unavailableReason}
           </span>
-        </div>
-      </div>
+        </span>
+      </span>
     );
   }
 
   if (failed) {
     return (
-      <div
+      <span
         id={tileId}
         className="transcript-message__image-fallback"
         data-tile-layout={layoutMode}
         style={gridColumnStyle}
       >
-        <div className="transcript-message__image-fallback-main">
+        <span className="transcript-message__image-fallback-main">
           <span className="transcript-message__image-fallback-title">
             Image failed to load
           </span>
@@ -233,7 +239,7 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
           >
             {sourceLabel}
           </code>
-        </div>
+        </span>
         <TranscriptCopyButton
           className="transcript-copy-button--image-path"
           copiedLabel="Copied image path"
@@ -241,7 +247,7 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
           label="Copy image path"
           text={sourceLabel}
         />
-      </div>
+      </span>
     );
   }
 
@@ -275,9 +281,12 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
         && metadata.naturalHeight > metadata.naturalWidth * MOSAIC_TOP_CROP_MIN_HEIGHT_RATIO
       ? "top"
       : "center";
+  // A percentage width does not count toward a table cell's minimum, so a
+  // fluid frame lets the table share its width between columns.
   const frameStyle: CSSProperties | undefined = singleFrame
     ? {
-        width: `${singleFrame.width}px`,
+        width: props.fluid ? "100%" : `${singleFrame.width}px`,
+        maxWidth: props.fluid ? `min(100%, ${singleFrame.width}px)` : undefined,
         aspectRatio: `${singleFrame.width} / ${singleFrame.height}`,
       }
     : gridColumnStyle;

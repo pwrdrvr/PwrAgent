@@ -60,7 +60,7 @@ import { LinearPasteMessage } from "./LinearPasteMessage";
 import { ThreadChip } from "./ThreadChip";
 import { TranscriptImageGrid, TranscriptImageTile } from "./TranscriptImageTile";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
-import { ThreadMarkdown } from "./ThreadMarkdown";
+import { findPlacedMarkdownImageParts, ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { codexBrowserCompletionActivity } from "./codex-browser-completion";
@@ -223,18 +223,37 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     );
     return parts.length > 0 ? parts : EMPTY_IMAGE_PARTS;
   }, [contentParts]);
+  // An image the Markdown places renders where it sits (ThreadMarkdown), so the
+  // gallery and strip hold only the rest. `imageParts` stays whole: the
+  // Markdown resolves placed and linked images against it.
+  const stripParts = useMemo(() => {
+    const placed = findPlacedMarkdownImageParts(
+      contentParts.flatMap((part) => part.type === "text" ? [part.text] : []),
+      imageParts,
+    );
+    return placed.size > 0
+      ? contentParts.filter((part) => !(part.type === "image" && placed.has(part)))
+      : contentParts;
+  }, [contentParts, imageParts]);
+  const stripImageParts = useMemo(() => {
+    if (stripParts === contentParts) return imageParts;
+    const parts = stripParts.filter(
+      (part): part is AppServerThreadImagePart => part.type === "image",
+    );
+    return parts.length > 0 ? parts : EMPTY_IMAGE_PARTS;
+  }, [contentParts, imageParts, stripParts]);
   // Text pasted from Linear is the operator's own, so only user messages
   // are laid out as an issue.
   const linearPaste = props.message.role === "user";
   const messageSegments = useMemo(
-    () => groupMessageParts(contentParts).flatMap((segment): MessagePartSegment[] => {
+    () => groupMessageParts(stripParts).flatMap((segment): MessagePartSegment[] => {
       // An issue renders as one piece; a table split would cut its wrapper.
       const layout = linearPaste && segment.type === "text"
         ? parseLinearPaste(segment.part.text)
         : undefined;
       return layout ? [{ type: "linear", layout }] : splitMarkdownTableSegment(segment);
     }),
-    [contentParts, linearPaste],
+    [linearPaste, stripParts],
   );
   const [monitorExpanded, setMonitorExpanded] = useTranscriptDisclosure(`monitor:${props.message.id}`);
   const [voiceContextExpanded, setVoiceContextExpanded] = useTranscriptDisclosure(`voice:${props.message.id}`);
@@ -299,7 +318,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   }
 
   if (voiceRequest) {
-    const parts = contentParts.map((part) => part.type === "text"
+    const parts = stripParts.map((part) => part.type === "text"
       ? { ...part, text: voiceRequest.request }
       : part);
     return (
@@ -799,7 +818,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   const detachUserMedia =
     props.message.role === "user"
     && !props.insideCombinedDelivery
-    && imageParts.length > 0;
+    && stripImageParts.length > 0;
 
   if (detachUserMedia) {
     const injected = Boolean(props.message.origin);
@@ -835,7 +854,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           <TranscriptImageGrid
             align="end"
             desktopApi={props.desktopApi}
-            images={imageParts}
+            images={stripImageParts}
             onOpenImage={props.onOpenImage}
           />
         </article>
@@ -855,7 +874,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           <TranscriptImageGrid
             align="end"
             desktopApi={props.desktopApi}
-            images={imageParts}
+            images={stripImageParts}
             onOpenImage={props.onOpenImage}
           />
         </div>
