@@ -133,6 +133,11 @@ export function installDisclosureAnchor(
   scroller: HTMLElement,
   onLayoutChange: () => void,
 ): () => void {
+  let frame: number | undefined;
+  const cancel = () => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+  };
   const onClick = (event: MouseEvent) => {
     const control = event.target instanceof Element
       ? event.target.closest<HTMLElement>("[aria-expanded]")
@@ -145,7 +150,9 @@ export function installDisclosureAnchor(
     }
     const before = control.getBoundingClientRect().top;
     const heightBefore = scroller.scrollHeight;
-    requestAnimationFrame(() => {
+    cancel();
+    frame = requestAnimationFrame(() => {
+      frame = undefined;
       if (!control.isConnected || scroller.scrollHeight === heightBefore) {
         return;
       }
@@ -159,8 +166,12 @@ export function installDisclosureAnchor(
       }
     });
   };
+  const takeover = ["keydown", "wheel", "pointerdown", "touchstart"] as const;
+  for (const event of takeover) scroller.addEventListener(event, cancel, { passive: true });
   scroller.addEventListener("click", onClick);
   return () => {
+    cancel();
+    for (const event of takeover) scroller.removeEventListener(event, cancel);
     scroller.removeEventListener("click", onClick);
   };
 }

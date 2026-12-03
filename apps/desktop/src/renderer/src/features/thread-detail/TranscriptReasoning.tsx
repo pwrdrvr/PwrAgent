@@ -1,4 +1,5 @@
-import { memo, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import {
   hasReasoningEntryText,
@@ -7,6 +8,7 @@ import {
 import type { AppServerThreadReasoningEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { formatElapsedMs } from "../../lib/format-duration";
+import { useTranscriptIntent } from "../../lib/transcript-prefetch";
 import { useTranscriptReasoningBody } from "../../lib/useTranscriptReasoningBody";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import {
@@ -97,7 +99,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
   threadLinkSource,
 }: TranscriptReasoningProps) {
   const bodyId = useId();
-  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useTranscriptDisclosure(`reasoning:${rawEntry.id}`);
   const expanded = controlledExpanded ?? uncontrolledExpanded;
   const reasoningBody = useTranscriptReasoningBody({
     entry: rawEntry,
@@ -105,6 +107,8 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
     desktopApi,
     instanceId,
   });
+  const reads = useMemo(() => reasoningBody.prefetch ? [reasoningBody.prefetch] : [], [reasoningBody.prefetch]);
+  const intent = useTranscriptIntent(reads);
   const entry = reasoningBody.entry;
   const hasText = hasReasoningEntryText(entry);
   const isInProgress = entry.status === "in_progress";
@@ -162,6 +166,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
             type="button"
             className="transcript-reasoning__toggle"
             aria-controls={bodyId}
+            {...intent}
             aria-expanded={expanded}
             onClick={toggle}
           >
@@ -212,7 +217,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
               </button>
             </div>
           ) : reasoningBody.loading || Boolean(entry.bodyDeferred && entry.bodyRef) ? (
-            <p className="transcript-reasoning__status" role="status">
+            <p className="transcript-reasoning__status" data-transcript-search-pending role="status">
               Loading thought…
             </p>
           ) : entry.bodyDeferred ? (

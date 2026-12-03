@@ -3435,6 +3435,7 @@ describe("useThreadSessionState", () => {
       result.current.setExpandedTranscriptWorkPhaseGroupIds(["work-group-1"]);
       result.current.setRenderedTranscriptEntryLimit(90);
       result.current.setViewport({
+        row: { key: "prompt", within: 24 },
         distanceFromBottom: 480,
         isGluedToBottom: false,
         scrollTop: 720,
@@ -3455,6 +3456,7 @@ describe("useThreadSessionState", () => {
       ]);
       expect(result.current.renderedTranscriptEntryLimit).toBe(90);
       expect(result.current.viewport).toEqual({
+        row: { key: "prompt", within: 24 },
         distanceFromBottom: 480,
         isGluedToBottom: false,
         scrollTop: 720,

@@ -136,7 +136,13 @@ const SUPPORTED_APPROVAL_REQUEST_METHODS = new Set([
   "item/fileChange/requestApproval",
 ]);
 
+export type TranscriptRowPosition = {
+  key: string;
+  within: number;
+};
+
 export type ThreadViewportState = {
+  row?: TranscriptRowPosition;
   distanceFromBottom: number;
   isGluedToBottom?: boolean;
   scrollTop: number;
@@ -11095,6 +11101,7 @@ export function useThreadSessionState(params: {
           Number.isFinite(viewport.scrollTop) &&
           Number.isFinite(viewport.distanceFromBottom)
             ? {
+                ...(viewport.row ? { row: viewport.row } : {}),
                 distanceFromBottom: Math.max(0, viewport.distanceFromBottom),
                 isGluedToBottom: viewport.isGluedToBottom,
                 scrollTop: Math.max(0, viewport.scrollTop),
@@ -11102,6 +11109,8 @@ export function useThreadSessionState(params: {
             : undefined;
 
         if (
+          current.viewport?.row?.key === nextViewport?.row?.key &&
+          current.viewport?.row?.within === nextViewport?.row?.within &&
           current.viewport?.scrollTop === nextViewport?.scrollTop &&
           current.viewport?.distanceFromBottom === nextViewport?.distanceFromBottom &&
           current.viewport?.isGluedToBottom === nextViewport?.isGluedToBottom

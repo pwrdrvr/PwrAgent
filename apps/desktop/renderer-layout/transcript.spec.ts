@@ -563,7 +563,12 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
       pendingStatusText: "Thinking",
       theme: "dark",
     });
-  }, { entries, started: startedAt });
+  }, { entries: [
+    ...Array.from({ length: 50 }, (_, i) => ({
+      type: "message" as const, role: "user" as const, id: `prior-${i}`, text: "Earlier turn",
+    })),
+    ...entries,
+  ], started: startedAt });
 
   // Single top-anchored Working-for group immediately beneath the user prompt.
   const activeButtons = page.getByRole("button", { name: /^Working for 20m \d\ds · 6 tool updates$/ });
@@ -573,7 +578,9 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
   // Scroll partway down into the active turn so the header pins at top: 0.
   const pinnedMetrics = await page.evaluate(() => {
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
-    scroller.scrollTop = 220;
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    const group = scroller.querySelector<HTMLElement>(".transcript-work-phase-group[data-active]")!;
+    scroller.scrollTop += group.getBoundingClientRect().top - scroller.getBoundingClientRect().top + 100;
     const port = scroller.getBoundingClientRect();
     const header = document.querySelector<HTMLElement>(".transcript-work-phase-group__header")!;
     const headerBox = header.getBoundingClientRect();
@@ -663,7 +670,9 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
 
   const scrollBeforeShiftTab = await page.evaluate(() => {
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
-    scroller.scrollTop = 220;
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    const group = scroller.querySelector<HTMLElement>(".transcript-work-phase-group[data-active]")!;
+    scroller.scrollTop += group.getBoundingClientRect().top - scroller.getBoundingClientRect().top + 100;
     return scroller.scrollTop;
   });
   await page.keyboard.press("Shift+Tab");
@@ -779,3 +788,140 @@ if (modelRuns > 0) {
     });
   });
 }
+
+test("a measured transcript keeps the reading line and bottom-follow through disclosure and history changes", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 100 }, (_, i) =>
+    i === 40 ? {
+      type: "activity", id: "expandable", summary: "Ran verification", status: "completed",
+      details: [{ kind: "command", id: "command", label: "Ran verification",
+        command: { displayCommand: "verify", output: "result\n".repeat(35) } }],
+    } : { type: "message", role: "user", id: String(i), text: `Message ${i}` },
+  ), { height: 360 }));
+  const list = page.locator(".transcript-list__items");
+  const distance = () => list.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+  await page.evaluate(() => window.transcriptLayout.appendReply());
+  await expect(list.locator('[data-entry-id="new-reply"]')).toBeInViewport();
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+
+  await list.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    el.scrollTop = el.scrollHeight * 0.39;
+  });
+  const toggle = list.getByRole("button", { name: "Ran verification" });
+  await toggle.scrollIntoViewIfNeeded();
+  const top = () => toggle.evaluate(el => el.getBoundingClientRect().top);
+  const before = await top();
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(2);
+  const showMore = list.getByRole("button", { name: /Show \d+ more lines/ });
+  await showMore.click();
+  await expect(list.getByRole("button", { name: "Show less" })).toBeVisible();
+  await toggle.click();
+  await toggle.click();
+  await expect(showMore).toBeVisible();
+  await toggle.click();
+  await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(2);
+  await page.evaluate(() => window.transcriptLayout.update("prepend"));
+  await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(2);
+  await list.press("End");
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+});
+
+test("bounds the mounted window across replay sizes and preserves selected text on append", async ({ page }) => {
+  await open(page);
+  for (const length of [50, 500, 2000]) {
+    await page.evaluate(length => window.transcriptLayout.renderEntries(Array.from({ length }, (_, i) => ({
+      type: "message", role: "user", id: String(i), text: `Message ${i}`,
+    })), { height: 360 }), length);
+    const list = page.locator(".transcript-list__items");
+    await expect(list.locator(`[data-entry-id="${length - 1}"]`)).toBeInViewport();
+    for (const fraction of [1, 0.5, 0]) {
+      await list.evaluate((el, fraction) => {
+        el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+        el.scrollTop = fraction * (el.scrollHeight - el.clientHeight);
+      }, fraction);
+      // Wait for a painted row at the reading line, including after a jump
+      // that initially landed inside an estimated spacer.
+      const atReadingLine = () => list.evaluate(el => {
+        const bounds = el.getBoundingClientRect();
+        return Array.from(el.querySelectorAll("[data-entry-id]")).some(row => {
+          const box = row.getBoundingClientRect();
+          return box.top < bounds.bottom && box.bottom > bounds.top;
+        });
+      });
+      await expect.poll(atReadingLine).toBeTruthy();
+      const count = await list.locator("[data-entry-id]").count();
+      expect(count, JSON.stringify({ length, fraction })).toBeLessThan(40);
+      expect(count).toBeGreaterThan(0);
+    }
+    const first = list.locator('[data-entry-id="0"] p').first();
+    await expect(first).toBeInViewport();
+    await first.evaluate(el => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      document.getSelection()!.removeAllRanges();
+      document.getSelection()!.addRange(range);
+    });
+    await page.evaluate(() => window.transcriptLayout.appendReply());
+    await expect.poll(() => page.evaluate(() => document.getSelection()?.toString())).toBe("Message 0");
+    await expect(first).toBeInViewport();
+  }
+});
+
+test("keeps the middle of a native selection across virtual windows", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 120 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: `Selected message ${i}.`,
+  })), { height: 360 }));
+  const list = page.locator(".transcript-list__items");
+  const end = list.locator('[data-entry-id="119"] p').first();
+  await expect(end).toBeInViewport();
+  await end.evaluate(el => document.getSelection()!.selectAllChildren(el));
+  await list.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    el.scrollTop = 0;
+  });
+  const start = list.locator('[data-entry-id="0"] p').first();
+  await expect(start).toBeInViewport();
+  await start.evaluate(el => {
+    const selection = document.getSelection()!;
+    const last = document.querySelector('[data-entry-id="119"] p')!.firstChild!;
+    selection.setBaseAndExtent(last, last.textContent!.length, el.firstChild!, 0);
+  });
+  await expect.poll(() => page.evaluate(() =>
+    document.getSelection()!.toString().match(/Selected message \d+\./g),
+  )).toEqual(Array.from({ length: 120 }, (_, i) => `Selected message ${i}.`));
+  await page.evaluate(() => document.getSelection()!.removeAllRanges());
+  await expect.poll(() => list.locator("[data-entry-id]").count()).toBeLessThan(40);
+});
+
+test("restores the same reading row after losing measured heights on remount", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat(i % 7 * 20)}`,
+  })), { height: 360 }));
+  const list = page.locator(".transcript-list__items");
+  await list.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    el.scrollTop = el.scrollHeight / 2;
+  });
+  function readingPosition() {
+    return list.evaluate(el => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.bottom >= top;
+      });
+      return { id: row?.dataset.entryId, offset: row && Math.round(row.getBoundingClientRect().top - top) };
+    });
+  }
+  await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
+  // Settle initial measurements before leaving the thread.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const before = await readingPosition();
+  await page.evaluate(() => window.transcriptLayout.reopen());
+  await expect.poll(readingPosition).toEqual(before);
+});

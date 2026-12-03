@@ -1,5 +1,32 @@
-import type { AppServerThreadMessageEntry } from "@pwragent/shared/contracts/normalized-app-server";
-import { useLayoutEffect, useRef, useState } from "react";
+import type { AppServerBackendKind, AppServerThreadMessageEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import { createContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { parseCodexBrowserCompletionTitle } from "./codex-browser-completion";
+import { readRendererSequence } from "./live-transcript-activity";
+
+export const pendingMessagePosition = Symbol("pending transcript message position");
+export const PendingMessageBody = createContext<AppServerThreadMessageEntry | undefined>(undefined);
+
+// Plain assistant deltas change the body, while ordering and folding depend on
+// message/turn metadata. Keep a stable entry for the projection and deliver the
+// admitted body directly to its leaf, including inside an expanded work group.
+export function usePendingMessagePosition(
+  message: AppServerThreadMessageEntry | undefined,
+  backend: AppServerBackendKind | undefined,
+  threadId: string | undefined,
+) {
+  const previous = useRef<{ key: string; entry: AppServerThreadMessageEntry } | undefined>(undefined);
+  const position = useMemo(() => {
+    if (message?.role !== "assistant" || message.delivery || message.questions || message.origin
+      || message.parts?.some(part => part.type !== "text") || parseCodexBrowserCompletionTitle(message, backend)) {
+      return undefined;
+    }
+    const key = JSON.stringify([threadId, message.id, message.phase, message.turn, message.createdAt, readRendererSequence(message)]);
+    if (previous.current?.key === key) return previous.current;
+    return { key, entry: { ...message, [pendingMessagePosition]: true } };
+  }, [backend, message, threadId]);
+  useLayoutEffect(() => { previous.current = position; }, [position]);
+  return position?.entry ?? message;
+}
 
 // Bound preview admission, not Markdown syntax. Every admitted snapshot still
 // goes through the full existing parser. Final history is never delayed.

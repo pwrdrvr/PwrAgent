@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
+import { TranscriptDisclosures } from "../transcript-disclosure-state";
 import { TranscriptActivity } from "../TranscriptActivity";
 import { buildLiveActivityEntry, buildLiveToolDetails } from "../live-transcript-activity";
 
@@ -779,6 +780,7 @@ describe("TranscriptActivity", () => {
           ],
         }}
       />,
+      { wrapper: ({ children }) => <TranscriptDisclosures.Provider value={new Set()}>{children}</TranscriptDisclosures.Provider> },
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Edited 2 files" }));
@@ -790,6 +792,10 @@ describe("TranscriptActivity", () => {
     expect(container.querySelector(".transcript-diff")).not.toHaveClass("transcript-diff--compact");
     expect(container.querySelector(".transcript-diff__path")).toBeNull();
     expect(container.querySelector(".transcript-diff__toolbar")).toBeNull();
+    const parent = screen.getByRole("button", { name: "Edited 2 files" });
+    fireEvent.click(parent);
+    fireEvent.click(parent);
+    expect(screen.queryByRole("table")).toBeNull();
   });
 
   it("keeps trailing slashes outside <bdi> on RTL directory labels without extensions", () => {

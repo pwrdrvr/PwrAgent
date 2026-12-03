@@ -25,6 +25,7 @@ type TranscriptBrowserUseActivityProps = {
   imagesContent?: ReactNode;
   isExpanded: boolean;
   onOpenImage?: (image: AppServerThreadImagePart) => void;
+  intent?: ReturnType<typeof import("./transcript-diff-reads").useDiffIntent>;
   onToggleExpanded: () => void;
 };
 
@@ -108,6 +109,7 @@ export function TranscriptBrowserUseActivity(props: TranscriptBrowserUseActivity
             type="button"
             className="transcript-activity__toggle"
             aria-controls={detailsId}
+            {...props.intent}
             aria-expanded={props.isExpanded}
             onClick={props.onToggleExpanded}
           >

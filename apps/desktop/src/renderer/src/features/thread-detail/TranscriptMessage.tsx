@@ -1,5 +1,8 @@
+import { PendingMessageBody, pendingMessagePosition } from "./usePendingMarkdownPreview";
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
 import {
   memo,
+  use,
   useMemo,
   useRef,
   useEffect,
@@ -128,10 +131,12 @@ const MESSAGE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
 });
 
 export const TranscriptMessage = memo(function TranscriptMessage(props: TranscriptMessageProps) {
-  const browserCompletion = codexBrowserCompletionActivity(props.message, props.parentThreadBackend);
+  // Only the live leaf subscribes. Its DOM survives promotion to replay.
+  const message = pendingMessagePosition in props.message ? use(PendingMessageBody) ?? props.message : props.message;
+  const browserCompletion = codexBrowserCompletionActivity(message, props.parentThreadBackend);
   return browserCompletion
     ? <TranscriptActivity entry={browserCompletion} desktopApi={props.desktopApi} />
-    : <TranscriptMessageContent {...props} />;
+    : <TranscriptMessageContent {...props} message={message} />;
 });
 
 function TranscriptMessageContent(props: TranscriptMessageProps) {
@@ -230,8 +235,8 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     }),
     [contentParts, linearPaste],
   );
-  const [monitorExpanded, setMonitorExpanded] = useState(false);
-  const [voiceContextExpanded, setVoiceContextExpanded] = useState(false);
+  const [monitorExpanded, setMonitorExpanded] = useTranscriptDisclosure(`monitor:${props.message.id}`);
+  const [voiceContextExpanded, setVoiceContextExpanded] = useTranscriptDisclosure(`voice:${props.message.id}`);
   const [monitorDetailsOpen, setMonitorDetailsOpen] = useState(false);
   const monitorOrigin = props.message.origin?.subAgent;
   const prAutomationOrigin = props.message.origin?.prAutomation;

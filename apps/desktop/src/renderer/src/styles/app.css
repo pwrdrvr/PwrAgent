@@ -34200,6 +34200,13 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   display: contents;
 }
 
+.transcript-list__content[data-windowed] > .transcript-list__item[id] {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+
 .transcript-list__item[data-linked-message="true"] > * {
   animation: linked-transcript-message 2400ms ease-out;
 }

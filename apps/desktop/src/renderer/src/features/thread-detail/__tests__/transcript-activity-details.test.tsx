@@ -101,3 +101,32 @@ it("offers an explicit retry on failure and ignores a late response from another
   await waitFor(() => expect(screen.getByText("Complete build output")).toBeVisible());
   expect(readThread).toHaveBeenCalledTimes(3);
 });
+
+it("waits for sustained pointer or focus intent and reuses a prefetched activity across remounts", async () => {
+  vi.useFakeTimers();
+  try {
+    const readThread = vi.fn(async () => full());
+    const card = <TranscriptActivity entry={activity()} desktopApi={{ readThread }} />;
+    const first = render(card);
+    const toggle = screen.getByRole("button", { name: "Ran build" });
+    fireEvent.pointerEnter(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(79));
+    fireEvent.pointerLeave(toggle);
+    fireEvent.focus(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(79));
+    fireEvent.blur(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(80));
+    expect(readThread).not.toHaveBeenCalled();
+    fireEvent.focus(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(80));
+    expect(readThread).toHaveBeenCalledTimes(1);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    first.unmount();
+    render(card);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Ran build" })));
+    expect(screen.getByText("Complete build output")).toBeVisible();
+    expect(readThread).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -1,9 +1,10 @@
 import { act, fireEvent, render } from "@testing-library/react";
 import fc from "fast-check";
-import { useRef } from "react";
+import { createRef, Profiler, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { TranscriptList } from "../TranscriptList";
+import { TranscriptVirtualRows } from "../TranscriptVirtualRows";
 import * as WorkPhaseGroupModule from "../TranscriptWorkPhaseGroup";
 import { setSidebarResizing } from "../../../lib/sidebar-resize-signal";
 import {
@@ -77,6 +78,58 @@ function FittedBody({ id }: { id: string }) {
 }
 
 describe("transcript render and scrollport bounds", () => {
+  it("commits only window changes and observes only entering rows during smooth scrolling", () => {
+    SharedTestResizeObserver.instances = [];
+    vi.stubGlobal("ResizeObserver", SharedTestResizeObserver);
+    const observe = vi.spyOn(SharedTestResizeObserver.prototype, "observe");
+    const unobserve = vi.spyOn(SharedTestResizeObserver.prototype, "unobserve");
+    const commits = vi.fn();
+    const contentRef = createRef<HTMLDivElement>();
+    const rows = Array.from({ length: 100 }, (_, i) => ({
+      id: `row-${i}`, key: String(i), presentation: {}, searchIdentity: i,
+    }));
+    const view = render(
+      <div>
+        <Profiler id="window" onRender={commits}>
+          <TranscriptVirtualRows contentRef={contentRef} rows={rows} mountedIds={{ current: [] }}
+            glued={{ current: false }} onWindowCommit={() => {}} renderRow={i => <div id={rows[i]!.id} />}>
+            {null}
+          </TranscriptVirtualRows>
+        </Profiler>
+      </div>,
+    );
+    const scroller = contentRef.current!.parentElement!;
+    const scroll = (top: number) => {
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+    };
+    try {
+      // With an 88px stride, both overscan edges stay in the same rows
+      // throughout these 32 separately dispatched one-pixel scrolls.
+      const start = 20 * 88;
+      scroll(start);
+      const before = [...scroller.querySelectorAll("[id]")];
+      commits.mockClear();
+      observe.mockClear();
+      unobserve.mockClear();
+      for (let pixel = 1; pixel <= 32; pixel++) scroll(start + pixel);
+      expect(commits).toHaveBeenCalledTimes(0);
+      expect(observe).not.toHaveBeenCalled();
+      expect(unobserve).not.toHaveBeenCalled();
+
+      scroll(start + 88);
+      const after = [...scroller.querySelectorAll("[id]")];
+      expect(after.slice(0, -1)).toEqual(before.slice(1));
+      expect(SharedTestResizeObserver.instances).toHaveLength(1);
+      expect(commits).toHaveBeenCalledTimes(1);
+      expect(observe.mock.calls).toEqual([[after.at(-1)]]);
+      expect(unobserve.mock.calls).toEqual([[before[0]]]);
+    } finally {
+      view.unmount();
+    }
+    expect(SharedTestResizeObserver.instances[0]!.disconnected).toBe(true);
+  });
+
   it("shares one ResizeObserver per scroller across K open bodies and skips unchanged-height writes", () => {
     fc.assert(
       fc.property(

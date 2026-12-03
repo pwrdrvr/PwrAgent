@@ -15,6 +15,7 @@ import type { EditGroupCommitState } from "@pwragent/shared/contracts/navigation
 import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
 import { EditorIcon } from "../../icons";
 import { AppIcon } from "../../components/AppIcon";
+import { useDiffIntent } from "./transcript-diff-reads";
 import { TranscriptDiff } from "./TranscriptDiff";
 import { DiffStat } from "../../lib/DiffStat";
 import { EditGroupCommitBadge } from "./EditGroupCommitBadge";
@@ -438,6 +439,7 @@ export function EditedFileRow(props: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const diffId = useId();
+  const intent = useDiffIntent(props.detail.fileDiff);
   const additions = props.detail.fileDiff?.additions ?? 0;
   const removals = props.detail.fileDiff?.removals ?? 0;
   const { worktreeRoot, ignoredPaths, onOpenFile, preferredEditor } = useContext(
@@ -457,6 +459,7 @@ export function EditedFileRow(props: {
       <button
         type="button"
         className="live-work-rail__file-toggle"
+        {...intent}
         aria-controls={diffId}
         aria-expanded={expanded}
         onClick={() => setExpanded((current) => !current)}

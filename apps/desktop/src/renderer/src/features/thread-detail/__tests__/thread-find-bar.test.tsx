@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import fc from "fast-check";
 import { useRef, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import { transcriptWindowIn } from "../transcript-window-navigation";
 import { ThreadFindBar } from "../ThreadFindBar";
 import { TranscriptList } from "../TranscriptList";
 
@@ -596,4 +598,167 @@ describe("ThreadFindBar dismissal", () => {
 
     expect(onClose).not.toHaveBeenCalled();
   });
+});
+
+it("cycles through rendered markdown matches in unmounted rows, keeping CSS ranges on live nodes", async () => {
+  const entries: AppServerThreadEntry[] = Array.from({ length: 100 }, (_, i) => ({
+    type: "message", role: "user", id: String(i),
+    text: [2, 50, 98].includes(i) ? `**Needle** ${i}` : `Other message ${i}`,
+  }));
+  const loadOlder = vi.fn();
+  function VirtualFind() {
+    const ref = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={ref} onClose={() => {}} hasMoreHistory onLoadOlder={loadOlder} />
+      <div ref={ref}><TranscriptList entries={entries} loading={false} loadingMore={false} onLoadOlder={loadOlder} /></div>
+    </>;
+  }
+  vi.useFakeTimers();
+  const view = render(<VirtualFind />);
+  try {
+    typeQuery("needle");
+    // Each committed detached batch schedules the next browser task.
+    for (let i = 0; !screen.queryByText("1 of 3") && i < entries.length; i++) {
+      await act(() => vi.advanceTimersByTimeAsync(1));
+    }
+    const path = [[1, "2"], [2, "50"], [3, "98"], [1, "2"]] as const;
+    for (const [step, [count, id]] of path.entries()) {
+      if (step) await act(async () => fireEvent.click(screen.getByLabelText("Next match")));
+      expect(screen.getByText(`${count} of 3`)).toBeInTheDocument();
+      const highlights = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] } | undefined;
+      const node = highlights?.ranges[0]?.startContainer;
+      expect(node?.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id")).toBe(id);
+      expect(node?.isConnected).toBe(true);
+      expect(view.container.querySelectorAll("[data-entry-id]").length).toBeLessThan(40);
+    }
+    expect(loadOlder).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps transcript-wide match counts without revisiting history on window slides", async () => {
+  const length = 100;
+  const slides = 4;
+  const entries: AppServerThreadEntry[] = Array.from({ length }, (_, i) => ({
+    id: String(i), type: "message", role: "user", text: `needle ${i}`,
+  }));
+  function VirtualFind() {
+    const ref = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={ref} onClose={() => {}} />
+      <div ref={ref}><TranscriptList entries={entries} loading={false} loadingMore={false} onLoadOlder={async () => undefined} /></div>
+    </>;
+  }
+  vi.useFakeTimers();
+  const view = render(<VirtualFind />);
+  try {
+    typeQuery("needle");
+    for (let i = 0; !screen.queryByText(`1 of ${length}`) && i < length; i++) {
+      await act(() => vi.advanceTimersByTimeAsync(1));
+    }
+    expect(screen.getByText(`1 of ${length}`)).toBeInTheDocument();
+    const nav = transcriptWindowIn(view.container)!;
+    let visits = 0;
+    // These rows are already indexed and outside every subsequent window.
+    for (const row of nav.rows.slice(40, 70)) {
+      const id = row.id;
+      Object.defineProperty(row, "id", { configurable: true, get: () => { visits++; return id; } });
+    }
+    const list = view.container.querySelector<HTMLElement>(".transcript-list__items")!;
+    Object.defineProperties(list, { clientHeight: { value: 600 }, scrollHeight: { value: length * 88 } });
+    for (let i = 1; i <= slides; i++) {
+      list.scrollTop = i * 88;
+      fireEvent.scroll(list);
+      await act(() => vi.advanceTimersByTimeAsync(20));
+    }
+    expect(visits).toBe(0);
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
+
+type FindOperation = "next" | "previous" | "stream" | "expand" | "collapse" | "prepend" | "commit";
+
+async function replayVirtualFind(operations: FindOperation[]) {
+  const activity: AppServerThreadEntry = {
+    id: "work", type: "activity", summary: "Inspected fixtures",
+    details: [{ id: "detail", kind: "read", label: "needle details" }],
+  };
+  let entries: AppServerThreadEntry[] = Array.from({ length: 40 }, (_, i) => i === 20 ? activity : ({
+    id: String(i), type: "message", role: "user", text: i % 13 === 0 ? "needle" : "other",
+  }));
+  let expanded = false;
+  let streamed = 0;
+  let pendingId = "answer";
+  let active = 0;
+  const onLoadOlder = async () => {};
+  function Harness() {
+    const ref = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={ref} refreshKey={entries} onClose={() => {}} />
+      <div ref={ref}><TranscriptList entries={entries} expandedActivityIds={expanded ? ["work"] : []}
+        pendingAssistantMessage={{ id: pendingId, type: "message", role: "assistant", text: "live " + "needle ".repeat(streamed) }}
+        loading={false} loadingMore={false} onLoadOlder={onLoadOlder} /></div>
+    </>;
+  }
+  const oracle = () => [
+    ...entries.flatMap(entry => entry.type === "message"
+      ? Array<string>(entry.text.split("needle").length - 1).fill(entry.id)
+      : entry === activity && expanded ? [entry.id] : []),
+    ...Array<string>(streamed).fill(pendingId),
+  ];
+  const view = render(<Harness />);
+  // The detached search renderer works in batches of 16, then publishes live
+  // DOM mutations on the next frame. Drive both clocks to a settled result.
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await act(() => vi.advanceTimersByTimeAsync(32));
+  };
+  try {
+    typeQuery("needle");
+    await settle();
+    for (const [step, op] of operations.entries()) {
+      const navigation = op === "next" || op === "previous";
+      if (navigation) {
+        const count = oracle().length;
+        active = (active + (op === "next" ? 1 : -1) + count) % count;
+        fireEvent.click(screen.getByLabelText(op === "next" ? "Next match" : "Previous match"));
+      } else {
+        if (op === "stream") streamed = (streamed + 1) % 3;
+        if (op === "commit") {
+          entries = [...entries, { id: pendingId, type: "message", role: "assistant", text: "live " + "needle ".repeat(streamed) }];
+          pendingId = `answer-${step}`;
+          streamed = 0;
+        }
+        if (op === "expand" || op === "collapse") expanded = op === "expand";
+        if (op === "prepend") entries = [{ id: `older-${step}`, type: "message", role: "user", text: "needle" }, ...entries];
+        if (active >= oracle().length) active = 0;
+        view.rerender(<Harness />);
+      }
+      await settle();
+      const ids = oracle();
+      expect(screen.getByText(`${active + 1} of ${ids.length}`)).toBeInTheDocument();
+      if (navigation) {
+        const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] };
+        const range = highlight?.ranges[0];
+        expect(range?.toString()).toBe("needle");
+        expect(range?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id")).toBe(ids[active]);
+      }
+    }
+  } finally {
+    view.unmount();
+  }
+}
+
+it("matches a linear find oracle through offscreen disclosures, live previews, prepends and navigation", async () => {
+  vi.useFakeTimers();
+  try {
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom<FindOperation>(
+      "next", "previous", "stream", "expand", "collapse", "prepend", "commit",
+    ), { minLength: 4, maxLength: 12 }), replayVirtualFind), { numRuns: 3 });
+  } finally {
+    vi.useRealTimers();
+  }
 });

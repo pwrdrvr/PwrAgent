@@ -145,7 +145,7 @@ import type {
   IntegratedTerminalPaneRemote,
   IntegratedTerminalsController,
 } from "../../lib/useIntegratedTerminals";
-import type { ThreadContextWindowState } from "../../lib/useThreadSessionState";
+import type { ThreadContextWindowState, ThreadViewportState } from "../../lib/useThreadSessionState";
 import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
 import { useTranscriptWindow } from "./useTranscriptWindow";
 import { formatBackendLabel } from "../../lib/backend-label";
@@ -187,6 +187,7 @@ import {
 import { useEditCommitStates } from "./useEditCommitStates";
 import type { HistoryNavControls } from "../chrome/HistoryNavButtons";
 import type { MastheadActionsProps } from "../chrome/MastheadActions";
+import { transcriptWindowIn } from "./transcript-window-navigation";
 import { ThreadFindBar } from "./ThreadFindBar";
 import { TranscriptReviewActionContext } from "./TranscriptReviewActionContext";
 import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
@@ -1137,11 +1138,7 @@ export type ThreadViewProps = {
     snapshotRef: string,
     worktreePath: string
   ) => Promise<void>;
-  onTranscriptViewportChange?: (viewport?: {
-    distanceFromBottom: number;
-    isGluedToBottom?: boolean;
-    scrollTop: number;
-  }) => void;
+  onTranscriptViewportChange?: (viewport?: ThreadViewportState) => void;
   onExpandedTranscriptActivityIdsChange?: (activityIds: string[]) => void;
   onExpandedTranscriptWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
   onRenderedTranscriptEntryLimitChange?: (limit: number) => void;
@@ -1172,11 +1169,7 @@ export type ThreadViewProps = {
     options?: { stickySettingsChanged?: boolean; explicitModelSelection?: boolean; owner?: FederationTarget }
   ) => Promise<void>;
   removeOptimisticMessage: (id: string) => void;
-  transcriptViewport?: {
-    distanceFromBottom: number;
-    isGluedToBottom?: boolean;
-    scrollTop: number;
-  };
+  transcriptViewport?: ThreadViewportState;
 };
 
 type BranchDriftDialogState = {
@@ -1214,6 +1207,24 @@ function scrollRenderedTranscriptToTurn(
   // timestamp is the turn-END time, and the edited-file activity sits near
   // the turn's tail. Scrolling to the first entry drops the user at the
   // turn's start (an earlier time than the label, which reads as wrong).
+  const navigation = transcriptWindowIn(container);
+  if (navigation) {
+    let row = navigation.rows.findLast(item => turnId && item.turnId === turnId);
+    if (!row && typeof turnTimeMs === "number") {
+      let nearest = Infinity;
+      for (const candidate of navigation.rows) {
+        if (candidate.turnTime === undefined) continue;
+        const delta = Math.abs(candidate.turnTime - turnTimeMs);
+        if (delta <= nearest) {
+          nearest = delta;
+          row = candidate;
+        }
+      }
+    }
+    if (!row) return false;
+    navigation.reveal(row.id, element => transcriptItemBox(element).scrollIntoView({ block: "center", behavior: "smooth" }));
+    return true;
+  }
   let target: Element | null = null;
   if (turnId) {
     const matches = container.querySelectorAll(

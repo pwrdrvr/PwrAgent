@@ -1,4 +1,5 @@
-import { Fragment, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { Fragment, useMemo, useRef, type CSSProperties } from "react";
 import { classifyExplorationLabel } from "@pwragent/shared/command-action-labels";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
@@ -53,6 +54,10 @@ const PREVIEW_LINE_LIMIT = 16;
 const MIN_OMITTED_LINES = 4;
 const PREVIEW_CHARACTER_LIMIT = 3_000;
 const PANE_MIN_LINES = 6;
+
+export function commandOutputDisclosureKey(detailId: string) {
+  return `command:${detailId}`;
+}
 
 export function TranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   if (props.detail.command?.subAgent) {
@@ -520,7 +525,7 @@ function formatThreadToolMessageRole(role: string | undefined): string {
 }
 
 function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [isExpanded, setIsExpanded] = useTranscriptDisclosure(commandOutputDisclosureKey(props.detail.id));
   const runInTerminal = useTranscriptRunInTerminal();
   const cardRef = useRef<HTMLDivElement>(null);
   useTranscriptScrollportHeight(cardRef);

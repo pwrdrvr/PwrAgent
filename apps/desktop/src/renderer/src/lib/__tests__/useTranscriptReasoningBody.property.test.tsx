@@ -364,3 +364,28 @@ describe("useTranscriptReasoningBody concurrent model", () => {
     );
   });
 });
+
+it("a focused reasoning disclosure joins the same body read on expansion", async () => {
+  const { TranscriptReasoning } = await import("../../features/thread-detail/TranscriptReasoning");
+  const { fireEvent } = await import("@testing-library/react");
+  const entry = makeDeferredEntry("a", 1000);
+  const body = makeInlineEntry("a", 1000);
+  const readThread = vi.fn(async () => ({
+    backend: "codex" as const, threadId: "thread-1", fetchedAt: 1,
+    replay: { entries: [body], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+  }));
+  vi.useFakeTimers();
+  const view = render(<TranscriptReasoning entry={entry} desktopApi={{ readThread }} />);
+  try {
+    const toggle = view.container.querySelector("button[aria-expanded]")!;
+    fireEvent.focus(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(80));
+    expect(readThread).toHaveBeenCalledTimes(1);
+    await act(async () => fireEvent.click(toggle));
+    expect(view.container.textContent).toContain("Inline content reason-a");
+    expect(readThread).toHaveBeenCalledTimes(1);
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
