@@ -1,15 +1,95 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { MaterializeDirectoryLaunchpadResponse } from "@pwragent/shared/contracts/agent";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import {
+  FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT,
+  formatFactoryReviewPolicyToml,
+  resolveEffectiveReviewPolicy,
+  type FactoryReviewPolicyConfig,
+  type FactoryReviewTier1ProviderPreference,
+} from "@pwragent/shared/factory-review-triage";
+import { Select, type SelectOption } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { formatRelativeTime } from "../navigation/thread-time";
+import { useUnsavedSettingsChanges } from "../settings/UnsavedSettingsChanges";
+import { useSettingsDraft } from "../settings/useSettingsDraft";
 import { rememberFactoryPolicyHandoff } from "./factory-handoffs";
 import { factoryTaskStarter } from "./factory-start-task";
 import { formatFactoryError } from "./prepare-for-merge";
+
+const TIER1_PROVIDER_OPTIONS: readonly SelectOption<FactoryReviewTier1ProviderPreference>[] = [
+  {
+    value: "auto",
+    label: "Auto (Local Clef -> TypeSafe Jev -> OpenAI)",
+    description: "Uses the fastest available decision provider with automatic fallback.",
+  },
+  {
+    value: "local_clef",
+    label: "Local Clef",
+    description: "On-device small model for low-latency hunk tagging and batch scoring.",
+  },
+  {
+    value: "typesafe_jev",
+    label: "TypeSafe Jev",
+    description: "Hosted small-model decision endpoint for fast batch scoring.",
+  },
+  {
+    value: "openai_decisions",
+    label: "OpenAI Decisions",
+    description: "Fast hosted OpenAI decision model for Tier-1 triage.",
+  },
+];
+
+const LATER_ROUNDS_OPTIONS: readonly SelectOption<"new_diff" | "full_diff">[] = [
+  {
+    value: "new_diff",
+    label: "Delta since last reviewed head (new_diff)",
+    description: "Scopes re-reviews to lastReviewedHead..head when ancestor; falls back to full diff on rebase.",
+  },
+  {
+    value: "full_diff",
+    label: "Full PR diff every round (full_diff)",
+    description: "Always runs Tier-1 triage against the complete pull request diff.",
+  },
+];
+
+export function reviewPolicyPrPrompt(options: {
+  projectLabel: string;
+  defaultBranch: string;
+  policyFound: boolean;
+  reviewToml: string;
+}): string {
+  const snippet = options.reviewToml.trim();
+  const editInstruction = options.policyFound
+    ? [
+      "Update the `[review]` section of `.pwragent/factory.toml` to match this configuration, preserving all other sections and comments:",
+      "```toml",
+      snippet,
+      "```",
+    ].join("\n")
+    : [
+      "Create `.pwragent/factory.toml` with this `[review]` configuration:",
+      "```toml",
+      snippet,
+      "```",
+    ].join("\n");
+  return [
+    `Open a small pull request targeting \`${options.defaultBranch}\` in ${options.projectLabel} to update Factory two-tier review triage policy. Leave the final merge to me.`,
+    `Verify this isolated worktree is based on the latest \`${options.defaultBranch}\`. Create a dedicated branch (for example \`chore/factory-review-policy\`).`,
+    editInstruction,
+    "Keep the diff limited to `.pwragent/factory.toml`. Commit the change, push the branch, open a pull request targeting the default branch, and attach the PR to this thread with `attach_thread_pull_request`.",
+    "Protected `always_human` paths continue to enforce full independent review regardless of Tier-1 thresholds.",
+  ].join("\n\n");
+}
+
+function stepUnit(value: number, delta: number, min = 0.1, max = 0.95): number {
+  const next = Math.round((value + delta) * 100) / 100;
+  return Math.max(min, Math.min(max, next));
+}
 
 const SEMI_AUTO_SNIPPET = `[autopilot]
 mode = "semi_auto"
@@ -46,6 +126,7 @@ export function FactoryPolicyPanel(props: {
   origin?: { owner: string; repository: string };
   project?: FactoryProjectOption;
   api?: DesktopApi;
+  onSaveReviewPolicy?: (next: FactoryReviewPolicyConfig) => Promise<void> | void;
   onOpenDecisions?: () => void;
   onBack: () => void;
 }) {
@@ -58,6 +139,30 @@ export function FactoryPolicyPanel(props: {
   const [createdThread, setCreatedThread] = useState<MaterializeDirectoryLaunchpadResponse>();
   const [sent, setSent] = useState(false);
 
+  const savedReviewPolicy = useMemo<FactoryReviewPolicyConfig>(
+    () => resolveEffectiveReviewPolicy(policy.review),
+    [
+      policy.review.maxRounds,
+      policy.review.laterRounds,
+      policy.review.twoTierEnabled,
+      policy.review.maxAgentBatches,
+      policy.review.threshold,
+      policy.review.concernThreshold,
+      policy.review.driftThreshold,
+      policy.review.tier1Provider,
+    ],
+  );
+  const reviewDraft = useSettingsDraft(savedReviewPolicy);
+  const [reviewCopied, setReviewCopied] = useState(false);
+  const [reviewSaving, setReviewSaving] = useState(false);
+  const [reviewSavedMessage, setReviewSavedMessage] = useState("");
+  const [reviewError, setReviewError] = useState("");
+  const reviewSubmittingRef = useRef(false);
+  const reviewCopyTimerRef = useRef<number | undefined>(undefined);
+  const tier1SelectId = useId();
+  const laterRoundsSelectId = useId();
+  const twoTierSwitchId = useId();
+
   const submittingRef = useRef(false);
   const requestSeqRef = useRef(0);
   const copyTimerRef = useRef<number | undefined>(undefined);
@@ -67,6 +172,7 @@ export function FactoryPolicyPanel(props: {
   useEffect(() => () => {
     mountedRef.current = false;
     window.clearTimeout(copyTimerRef.current);
+    window.clearTimeout(reviewCopyTimerRef.current);
   }, []);
 
   if (prevProjectKey !== projectKey) {
@@ -76,10 +182,18 @@ export function FactoryPolicyPanel(props: {
     setError("");
     setCreatedThread(undefined);
     setSent(false);
+    setReviewCopied(false);
+    setReviewSaving(false);
+    setReviewSavedMessage("");
+    setReviewError("");
+    reviewDraft.discard();
     submittingRef.current = false;
+    reviewSubmittingRef.current = false;
     requestSeqRef.current += 1;
     window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = undefined;
+    window.clearTimeout(reviewCopyTimerRef.current);
+    reviewCopyTimerRef.current = undefined;
   }
 
   const shortOid = policy.source.commitOid.slice(0, 7);
@@ -97,6 +211,100 @@ export function FactoryPolicyPanel(props: {
     props.project
     && props.api?.materializeDirectoryLaunchpad
     && props.api.getNavigationLaunchpadConfig,
+  );
+  const reviewTomlSnippet = useMemo(
+    () => formatFactoryReviewPolicyToml(reviewDraft.values),
+    [reviewDraft.values],
+  );
+  const reviewGithubUrl = path && (policy.source.found
+    ? `${path}/edit/${encodedBranch}/.pwragent/factory.toml`
+    : `${path}/new/${encodedBranch}?${new URLSearchParams({
+      filename: ".pwragent/factory.toml",
+      value: `${reviewTomlSnippet}\n`,
+    })}`);
+
+  async function saveReviewPolicy(): Promise<boolean> {
+    if (reviewSubmittingRef.current) return false;
+    reviewSubmittingRef.current = true;
+    const requestedProjectKey = projectKey;
+    setReviewSaving(true);
+    setReviewError("");
+    setReviewSavedMessage("");
+    try {
+      const nextPolicy = resolveEffectiveReviewPolicy(reviewDraft.values);
+      if (props.onSaveReviewPolicy) {
+        await props.onSaveReviewPolicy(nextPolicy);
+        if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+          reviewDraft.discard();
+          setReviewSavedMessage("Saved review policy changes.");
+        }
+        return true;
+      }
+      if (canStartInApp && props.project && props.api) {
+        const text = reviewPolicyPrPrompt({
+          projectLabel: props.project.label,
+          defaultBranch: branch,
+          policyFound: policy.source.found,
+          reviewToml: formatFactoryReviewPolicyToml(nextPolicy),
+        });
+        const start = await factoryTaskStarter(props.api, props.project);
+        if (!mountedRef.current || activeProjectKeyRef.current !== requestedProjectKey) return false;
+        const result = await start(text, true);
+        const failure = result.turnStartFailure
+          ?? result.codexEnvironmentStartupFailure
+          ?? result.codexSkillProfilePersistenceFailure;
+        if (failure) {
+          void rememberFactoryPolicyHandoff(
+            props.project.key,
+            "Update .pwragent/factory.toml [review]",
+            buildThreadUrl(result),
+            "attention",
+          );
+          throw new Error(failure.message);
+        }
+        void rememberFactoryPolicyHandoff(
+          props.project.key,
+          "Update .pwragent/factory.toml [review]",
+          buildThreadUrl(result),
+          "new_worktree",
+        );
+        if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+          reviewDraft.discard();
+          setReviewSavedMessage("Started review policy PR thread in an isolated worktree.");
+        }
+        return true;
+      }
+      await copyText(`${formatFactoryReviewPolicyToml(nextPolicy)}\n`);
+      if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+        reviewDraft.discard();
+        setReviewSavedMessage("Copied [review] TOML block to commit to .pwragent/factory.toml.");
+      }
+      return true;
+    } catch (cause) {
+      if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+        setReviewError(formatFactoryError(cause, "Could not save review policy."));
+      }
+      return false;
+    } finally {
+      if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+        reviewSubmittingRef.current = false;
+        setReviewSaving(false);
+      }
+    }
+  }
+
+  useUnsavedSettingsChanges(
+    reviewDraft.dirty
+      ? {
+        label: "Review policy",
+        save: saveReviewPolicy,
+        discard: () => {
+          reviewDraft.discard();
+          setReviewError("");
+          setReviewSavedMessage("");
+        },
+      }
+      : undefined,
   );
   const showSemiAutoSetup = (policy.autopilot.mode === "off" || policy.autopilot.mode === "observe")
     && (canStartInApp || Boolean(setupUrl));
@@ -194,6 +402,16 @@ export function FactoryPolicyPanel(props: {
             <div><dt>Daily spend cap</dt><dd><code>${policy.autopilot.dailySpendUsd.toFixed(2)}</code></dd></div>
             <div><dt>Max concurrent</dt><dd><code>{policy.autopilot.maxConcurrentRuns}</code></dd></div>
             <div><dt>Review cap</dt><dd><code>{policy.review.maxRounds} rounds · {policy.review.laterRounds}</code></dd></div>
+            <div>
+              <dt>Two-tier triage</dt>
+              <dd>
+                <code>
+                  {savedReviewPolicy.twoTierEnabled
+                    ? `enabled · max ${savedReviewPolicy.maxAgentBatches} batches · ≥ ${savedReviewPolicy.threshold.toFixed(2)}`
+                    : "disabled (full agent review)"}
+                </code>
+              </dd>
+            </div>
             <div>
               <dt>Seats by risk</dt>
               <dd>
@@ -305,6 +523,335 @@ export function FactoryPolicyPanel(props: {
               <summary>Raw TOML</summary>
               <pre className="factory-toml-pre">{policy.source.rawToml}</pre>
             </details>
+          ) : null}
+        </article>
+
+        <article className="factory-policy-card factory-review-policy-card" aria-label="Review policy">
+          <div className="factory-review-policy-head">
+            <div>
+              <h3>Review policy</h3>
+              <p className="factory-context">
+                Configure <code>.pwragent/factory.toml [review]</code> two-tier cheap-first triage and commit-delta re-reviews.
+              </p>
+            </div>
+            {reviewDraft.dirty ? (
+              <span className="factory-review-policy-dirty" role="status">
+                Unsaved edits
+              </span>
+            ) : null}
+          </div>
+
+          <div className="factory-review-policy-form">
+            <div className="factory-review-policy-row">
+              <div className="factory-review-policy-row__label">
+                <label htmlFor={twoTierSwitchId}>Two-tier hunk triage</label>
+                <span className="factory-review-policy-row__help">
+                  Run fast Tier-1 hunk gating before dispatching Tier-2 coding-agent reviews.
+                </span>
+              </div>
+              <div className="factory-review-policy-row__control">
+                <button
+                  id={twoTierSwitchId}
+                  type="button"
+                  role="switch"
+                  aria-checked={reviewDraft.values.twoTierEnabled}
+                  className="factory-review-policy-switch"
+                  onClick={() => {
+                    setReviewSavedMessage("");
+                    reviewDraft.set("twoTierEnabled", !reviewDraft.values.twoTierEnabled);
+                  }}
+                >
+                  <span className="factory-review-policy-switch__thumb" aria-hidden="true" />
+                  <span>{reviewDraft.values.twoTierEnabled ? "Enabled" : "Disabled"}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="factory-review-policy-row">
+              <div className="factory-review-policy-row__label">
+                <label htmlFor={tier1SelectId}>Tier-1 provider</label>
+                <span className="factory-review-policy-row__help">
+                  Small model used for claim extraction, hunk tagging, and batch scoring.
+                </span>
+              </div>
+              <div className="factory-review-policy-row__control factory-review-policy-select">
+                <Select
+                  id={tier1SelectId}
+                  value={reviewDraft.values.tier1Provider}
+                  options={TIER1_PROVIDER_OPTIONS}
+                  onChange={(value) => {
+                    setReviewSavedMessage("");
+                    reviewDraft.set("tier1Provider", value);
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="factory-review-policy-row">
+              <div className="factory-review-policy-row__label">
+                <label htmlFor={laterRoundsSelectId}>Re-review scope</label>
+                <span className="factory-review-policy-row__help">
+                  Force-pushes and rebases where the last reviewed head is not an ancestor always fall back to full diff.
+                </span>
+              </div>
+              <div className="factory-review-policy-row__control factory-review-policy-select">
+                <Select
+                  id={laterRoundsSelectId}
+                  value={reviewDraft.values.laterRounds}
+                  options={LATER_ROUNDS_OPTIONS}
+                  onChange={(value) => {
+                    setReviewSavedMessage("");
+                    reviewDraft.set("laterRounds", value);
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="factory-review-policy-row">
+              <div className="factory-review-policy-row__label">
+                <span>Max Tier-2 agent batches</span>
+                <span className="factory-review-policy-row__help">
+                  Caps parallel deep-review turns per commit (1–{FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT}, max 3 findings per batch).
+                </span>
+              </div>
+              <div className="factory-review-policy-row__control">
+                <span className="factory-review-policy-stepper" role="group" aria-label="Max Tier-2 agent batches">
+                  <button
+                    type="button"
+                    aria-label="Decrease max Tier-2 agent batches"
+                    disabled={reviewDraft.values.maxAgentBatches <= 1}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("maxAgentBatches", Math.max(1, reviewDraft.values.maxAgentBatches - 1));
+                    }}
+                  >
+                    −
+                  </button>
+                  <span className="factory-num">{reviewDraft.values.maxAgentBatches}</span>
+                  <button
+                    type="button"
+                    aria-label="Increase max Tier-2 agent batches"
+                    disabled={reviewDraft.values.maxAgentBatches >= FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set(
+                        "maxAgentBatches",
+                        Math.min(FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT, reviewDraft.values.maxAgentBatches + 1),
+                      );
+                    }}
+                  >
+                    +
+                  </button>
+                </span>
+              </div>
+            </div>
+
+            <div className="factory-review-policy-row">
+              <div className="factory-review-policy-row__label">
+                <span>Flag threshold</span>
+                <span className="factory-review-policy-row__help">
+                  Minimum Tier-1 batch score (0.10–0.95) required to route a batch to Tier-2 agent review.
+                </span>
+              </div>
+              <div className="factory-review-policy-row__control">
+                <span className="factory-review-policy-stepper" role="group" aria-label="Flag threshold">
+                  <button
+                    type="button"
+                    aria-label="Decrease flag threshold"
+                    disabled={reviewDraft.values.threshold <= 0.1}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("threshold", stepUnit(reviewDraft.values.threshold, -0.05));
+                    }}
+                  >
+                    −
+                  </button>
+                  <span className="factory-num">{reviewDraft.values.threshold.toFixed(2)}</span>
+                  <button
+                    type="button"
+                    aria-label="Increase flag threshold"
+                    disabled={reviewDraft.values.threshold >= 0.95}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("threshold", stepUnit(reviewDraft.values.threshold, 0.05));
+                    }}
+                  >
+                    +
+                  </button>
+                </span>
+              </div>
+            </div>
+
+            <div className="factory-review-policy-row">
+              <div className="factory-review-policy-row__label">
+                <span>Concern / drift thresholds</span>
+                <span className="factory-review-policy-row__help">
+                  Sub-score thresholds for technical concern and claim-to-diff drift.
+                </span>
+              </div>
+              <div className="factory-review-policy-row__control factory-review-policy-pair">
+                <span className="factory-review-policy-stepper" role="group" aria-label="Concern threshold">
+                  <button
+                    type="button"
+                    aria-label="Decrease concern threshold"
+                    disabled={reviewDraft.values.concernThreshold <= 0.1}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("concernThreshold", stepUnit(reviewDraft.values.concernThreshold, -0.05));
+                    }}
+                  >
+                    −
+                  </button>
+                  <span className="factory-num" title="Concern threshold">
+                    {reviewDraft.values.concernThreshold.toFixed(2)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Increase concern threshold"
+                    disabled={reviewDraft.values.concernThreshold >= 0.95}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("concernThreshold", stepUnit(reviewDraft.values.concernThreshold, 0.05));
+                    }}
+                  >
+                    +
+                  </button>
+                </span>
+                <span className="factory-review-policy-stepper" role="group" aria-label="Drift threshold">
+                  <button
+                    type="button"
+                    aria-label="Decrease drift threshold"
+                    disabled={reviewDraft.values.driftThreshold <= 0.1}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("driftThreshold", stepUnit(reviewDraft.values.driftThreshold, -0.05));
+                    }}
+                  >
+                    −
+                  </button>
+                  <span className="factory-num" title="Drift threshold">
+                    {reviewDraft.values.driftThreshold.toFixed(2)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Increase drift threshold"
+                    disabled={reviewDraft.values.driftThreshold >= 0.95}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("driftThreshold", stepUnit(reviewDraft.values.driftThreshold, 0.05));
+                    }}
+                  >
+                    +
+                  </button>
+                </span>
+              </div>
+            </div>
+
+            <div className="factory-review-policy-row">
+              <div className="factory-review-policy-row__label">
+                <span>Max review rounds</span>
+                <span className="factory-review-policy-row__help">
+                  Maximum automated review rounds per pull request (1–3).
+                </span>
+              </div>
+              <div className="factory-review-policy-row__control">
+                <span className="factory-review-policy-stepper" role="group" aria-label="Max review rounds">
+                  <button
+                    type="button"
+                    aria-label="Decrease max review rounds"
+                    disabled={reviewDraft.values.maxRounds <= 1}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("maxRounds", Math.max(1, reviewDraft.values.maxRounds - 1));
+                    }}
+                  >
+                    −
+                  </button>
+                  <span className="factory-num">{reviewDraft.values.maxRounds}</span>
+                  <button
+                    type="button"
+                    aria-label="Increase max review rounds"
+                    disabled={reviewDraft.values.maxRounds >= 3}
+                    onClick={() => {
+                      setReviewSavedMessage("");
+                      reviewDraft.set("maxRounds", Math.min(3, reviewDraft.values.maxRounds + 1));
+                    }}
+                  >
+                    +
+                  </button>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <p className="factory-context">
+            Protected <code>always_human</code> paths always enforce full independent review and are never skipped at Tier 1.
+          </p>
+
+          <pre className="factory-toml-pre">{reviewTomlSnippet}</pre>
+
+          <div className="factory-actions factory-review-policy-actions">
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={!reviewDraft.dirty || reviewSaving}
+              onClick={() => void saveReviewPolicy()}
+            >
+              {reviewSaving
+                ? "Saving…"
+                : props.onSaveReviewPolicy
+                  ? "Save review policy"
+                  : canStartInApp
+                    ? "Save via worktree PR"
+                    : "Save review TOML"}
+            </button>
+            <button
+              type="button"
+              className="button button--secondary"
+              disabled={!reviewDraft.dirty || reviewSaving}
+              onClick={() => {
+                reviewDraft.discard();
+                setReviewError("");
+                setReviewSavedMessage("");
+              }}
+            >
+              Discard
+            </button>
+            {reviewGithubUrl ? (
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => openExternalUrl(reviewGithubUrl)}
+              >
+                Edit on GitHub
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="button button--secondary"
+              onClick={() => {
+                const requestedProjectKey = projectKey;
+                void copyText(`${reviewTomlSnippet}\n`).then(() => {
+                  if (!mountedRef.current || activeProjectKeyRef.current !== requestedProjectKey) return;
+                  window.clearTimeout(reviewCopyTimerRef.current);
+                  setReviewCopied(true);
+                  reviewCopyTimerRef.current = window.setTimeout(() => {
+                    reviewCopyTimerRef.current = undefined;
+                    if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+                      setReviewCopied(false);
+                    }
+                  }, 1_500);
+                }).catch(() => {});
+              }}
+            >
+              {reviewCopied ? "Copied [review] TOML" : "Copy [review] TOML"}
+            </button>
+          </div>
+          {reviewSavedMessage ? (
+            <p className="factory-context" role="status">{reviewSavedMessage}</p>
+          ) : null}
+          {reviewError ? (
+            <p role="alert" className="factory-warning">{reviewError}</p>
           ) : null}
         </article>
 

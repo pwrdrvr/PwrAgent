@@ -43,6 +43,10 @@ import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryPreparation, boardPreparationItems } from "./FactoryPreparation";
 import type { SubmitPreparation } from "./prepare-for-merge";
 import { FactoryPolicyPanel } from "./FactoryPolicyPanel";
+import {
+  useUnsavedSettingsGuard,
+  type ConfirmSettingsLeave,
+} from "../settings/UnsavedSettingsChanges";
 import { FactoryDeliveryLoopPanel, useFactoryDeliveryLoop, type FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
 import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
 import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
@@ -231,8 +235,9 @@ export function FactoryWindow() {
   });
 
   const mode = titlebarSnapshot?.policy.autopilot.mode;
+  const unsaved = useUnsavedSettingsGuard();
 
-  return (
+  return unsaved.provide(
     <main className="document-window factory-window" aria-label="Factory">
       <header className="activity-titlebar">
         <BrandLockup variant="activity-titlebar" />
@@ -262,8 +267,15 @@ export function FactoryWindow() {
               data-mode={mode}
               aria-pressed={showPolicy}
               onClick={() => {
-                setShowDeliveryLoop(false);
-                setShowPolicy((value) => !value);
+                if (showPolicy) {
+                  unsaved.confirmLeave(() => {
+                    setShowDeliveryLoop(false);
+                    setShowPolicy(false);
+                  });
+                } else {
+                  setShowDeliveryLoop(false);
+                  setShowPolicy(true);
+                }
               }}
             >
               <span className="factory-mode-dot" aria-hidden="true" />
@@ -289,13 +301,24 @@ export function FactoryWindow() {
           added={added}
           showPolicy={showPolicy}
           showDeliveryLoop={showDeliveryLoop}
+          confirmLeave={unsaved.confirmLeave}
           onTogglePolicy={(show) => {
-            if (show) setShowDeliveryLoop(false);
-            setShowPolicy(show);
+            if (show) {
+              setShowDeliveryLoop(false);
+              setShowPolicy(true);
+            } else {
+              unsaved.confirmLeave(() => setShowPolicy(false));
+            }
           }}
           onToggleDeliveryLoop={(show) => {
-            if (show) setShowPolicy(false);
-            setShowDeliveryLoop(show);
+            if (show) {
+              unsaved.confirmLeave(() => {
+                setShowPolicy(false);
+                setShowDeliveryLoop(true);
+              });
+            } else {
+              setShowDeliveryLoop(false);
+            }
           }}
           onAutopilotSnapshot={setTitlebarSnapshot}
           onFactoryFocusChange={setFactoryFocus}
@@ -306,6 +329,7 @@ export function FactoryWindow() {
       ) : (
         <p className="factory-initial" role="status">Loading registered projects…</p>
       )}
+      {unsaved.dialog}
       {directorVoiceApi ? (
         <DirectorVoicePanel
           api={directorVoiceApi}
@@ -316,7 +340,7 @@ export function FactoryWindow() {
           }}
         />
       ) : null}
-    </main>
+    </main>,
   );
 }
 
@@ -400,6 +424,7 @@ function FactoryBoard(props: {
   added?: { key: string };
   showPolicy: boolean;
   showDeliveryLoop: boolean;
+  confirmLeave?: ConfirmSettingsLeave;
   onTogglePolicy: (show: boolean) => void;
   onToggleDeliveryLoop: (show: boolean) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined) => void;
@@ -937,10 +962,14 @@ function FactoryBoard(props: {
             snapshot={matchedAutopilotSnapshot}
             onOpenDecisions={api?.listThreadTodos
               ? () => {
-                  setWalkthroughQueue(undefined);
-                  setSelection(undefined);
-                  props.onTogglePolicy(false);
-                  setTask("decisions");
+                  const leave = () => {
+                    setWalkthroughQueue(undefined);
+                    setSelection(undefined);
+                    props.onTogglePolicy(false);
+                    setTask("decisions");
+                  };
+                  if (props.confirmLeave) props.confirmLeave(leave);
+                  else leave();
                 }
               : undefined}
             onBack={() => props.onTogglePolicy(false)}
@@ -1394,22 +1423,29 @@ function FactoryBoard(props: {
   }
 
   function selectProject(next: FactoryProjectOption) {
-    setSelectedKey(next.key);
-    setTask(undefined);
-    setBriefDraft(undefined);
-    setAutopilotSnapshot(undefined);
-    setAutopilotError(undefined);
-    setAutopilotNotice(undefined);
-    setWalkthroughQueue(undefined);
-    setPassedKeys(new Set());
-    syncedInventoryAt.current = undefined;
-    setRecents(recordFactoryRecent(next.key));
-    setSelection(undefined);
-    setFilter("All");
-    props.onTogglePolicy(false);
-    if (next.origin && navigator.onLine) {
-      opened.current = true;
-      void readScope({ projectKey: next.key, repository: next.origin.repository }, undefined, shouldRefreshOnReturn(recents.get(next.key)));
+    const apply = () => {
+      setSelectedKey(next.key);
+      setTask(undefined);
+      setBriefDraft(undefined);
+      setAutopilotSnapshot(undefined);
+      setAutopilotError(undefined);
+      setAutopilotNotice(undefined);
+      setWalkthroughQueue(undefined);
+      setPassedKeys(new Set());
+      syncedInventoryAt.current = undefined;
+      setRecents(recordFactoryRecent(next.key));
+      setSelection(undefined);
+      setFilter("All");
+      props.onTogglePolicy(false);
+      if (next.origin && navigator.onLine) {
+        opened.current = true;
+        void readScope({ projectKey: next.key, repository: next.origin.repository }, undefined, shouldRefreshOnReturn(recents.get(next.key)));
+      }
+    };
+    if (props.showPolicy && props.confirmLeave && next.key !== selectedKey) {
+      props.confirmLeave(apply);
+    } else {
+      apply();
     }
   }
 

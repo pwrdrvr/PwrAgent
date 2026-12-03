@@ -1,3 +1,7 @@
+import type {
+  FactoryReviewTier1ProviderPreference,
+  FactoryReviewTriageSnapshot,
+} from "./factory-review-triage";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 export const FACTORY_AUTOPILOT_LANES = ["Needs you", "Agents working", "Waiting", "Intake"] as const;
@@ -102,6 +106,12 @@ export interface FactoryPolicy {
   review: {
     maxRounds: number;
     laterRounds: "new_diff" | "full_diff";
+    twoTierEnabled?: boolean;
+    maxAgentBatches?: number;
+    threshold?: number;
+    concernThreshold?: number;
+    driftThreshold?: number;
+    tier1Provider?: FactoryReviewTier1ProviderPreference;
   };
   seats: {
     byBand: Record<FactoryRiskBand, FactorySeatCount>;
@@ -277,6 +287,8 @@ export interface FactoryReviewState {
   openBlockers: number;
   roundCapHit: boolean;
   stewardPushes: number;
+  /** Latest two-tier review triage snapshot, strictly bound to its exact headOid. */
+  triage?: FactoryReviewTriageSnapshot;
 }
 
 export interface FactoryVerificationEvidence {
@@ -708,6 +720,13 @@ export type FactoryAutopilotCommand =
     runId: string;
   }
   | {
+    action: "review_triage_completed";
+    projectKey: string;
+    runId: string;
+    headOid: string;
+    triage: FactoryReviewTriageSnapshot;
+  }
+  | {
     action: "refresh_pr_details";
     projectKey: string;
     runId?: string;
@@ -717,44 +736,90 @@ export type FactoryAutopilotCommand =
 
 /**
  * Matches a repository-relative POSIX path against a simple glob pattern
- * supporting `*`, `?`, and `**` segments without backtracking regexes.
+ * supporting `*`, `?`, and `**` segments in guaranteed polynomial time
+ * without recursive backtracking.
  */
 export function matchesFactoryGlob(rawPath: string, rawPattern: string): boolean {
-  const pathSegments = normalizeRepoPath(rawPath).split("/").filter(Boolean);
-  const patternSegments = normalizeRepoPath(rawPattern).split("/").filter(Boolean);
+  const pathSegments = splitRepoPathSegments(rawPath);
+  const patternSegments = compileGlobPatternSegments(rawPattern);
   if (pathSegments.length === 0 || patternSegments.length === 0) return false;
-  return matchSegments(pathSegments, 0, patternSegments, 0);
+  return matchSegments(pathSegments, patternSegments);
+}
+
+/**
+ * Pre-splits a set of glob patterns once so matching `F` files against `P`
+ * patterns normalizes and splits each pattern once (`O(P)`) and each path once
+ * (`O(F)`) instead of `O(F × P)` times.
+ */
+export function createFactoryGlobMatcher(rawPatterns: readonly string[]): (rawPath: string) => boolean {
+  const compiledPatterns: string[][] = [];
+  const seen = new Set<string>();
+  for (const rawPattern of rawPatterns) {
+    const normalized = normalizeRepoPath(rawPattern);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    const segments = compileGlobPatternSegments(normalized);
+    if (segments.length > 0) compiledPatterns.push(segments);
+  }
+  if (compiledPatterns.length === 0) {
+    return () => false;
+  }
+  return (rawPath: string): boolean => {
+    const pathSegments = splitRepoPathSegments(rawPath);
+    if (pathSegments.length === 0) return false;
+    for (const patternSegments of compiledPatterns) {
+      if (matchSegments(pathSegments, patternSegments)) return true;
+    }
+    return false;
+  };
 }
 
 function normalizeRepoPath(input: string): string {
   return input.replaceAll("\\", "/").replace(/^\.\//, "").replace(/^\/+/, "");
 }
 
+function splitRepoPathSegments(rawPath: string): string[] {
+  return normalizeRepoPath(rawPath).split("/").filter(Boolean);
+}
+
+function compileGlobPatternSegments(rawPattern: string): string[] {
+  const rawSegments = splitRepoPathSegments(rawPattern);
+  const collapsed: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === "**" && collapsed[collapsed.length - 1] === "**") continue;
+    collapsed.push(seg);
+  }
+  return collapsed;
+}
+
 function matchSegments(
   path: readonly string[],
-  pi: number,
   pattern: readonly string[],
-  qi: number,
 ): boolean {
-  let pIndex = pi;
-  let qIndex = qi;
-  while (pIndex < path.length && qIndex < pattern.length) {
-    const seg = pattern[qIndex]!;
-    if (seg === "**") {
-      // Collapse consecutive ** segments.
-      while (qIndex + 1 < pattern.length && pattern[qIndex + 1] === "**") qIndex += 1;
+  let pIndex = 0;
+  let qIndex = 0;
+  let starPatternIndex = -1;
+  let starPathIndex = 0;
+
+  while (pIndex < path.length) {
+    if (qIndex < pattern.length && pattern[qIndex] === "**") {
       if (qIndex === pattern.length - 1) return true;
-      for (let skip = pIndex; skip <= path.length; skip += 1) {
-        if (matchSegments(path, skip, pattern, qIndex + 1)) return true;
-      }
+      starPatternIndex = qIndex;
+      starPathIndex = pIndex;
+      qIndex += 1;
+    } else if (qIndex < pattern.length && matchSegment(path[pIndex]!, pattern[qIndex]!)) {
+      pIndex += 1;
+      qIndex += 1;
+    } else if (starPatternIndex !== -1) {
+      starPathIndex += 1;
+      pIndex = starPathIndex;
+      qIndex = starPatternIndex + 1;
+    } else {
       return false;
     }
-    if (!matchSegment(path[pIndex]!, seg)) return false;
-    pIndex += 1;
-    qIndex += 1;
   }
   while (qIndex < pattern.length && pattern[qIndex] === "**") qIndex += 1;
-  return pIndex === path.length && qIndex === pattern.length;
+  return qIndex === pattern.length;
 }
 
 function matchSegment(value: string, pattern: string): boolean {

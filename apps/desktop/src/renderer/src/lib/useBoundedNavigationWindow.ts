@@ -13,7 +13,7 @@ import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "./desktop-api";
 import { federationTargetsEqual } from "./federated-thread-events";
 import { addVisibleMountedOwnerDemand, buildNavigationWindowDemand, visibleDisclosedNavigationParents } from "./navigation-window-demand";
-import { navigationIdentitiesEqual, navigationIdentityKey } from "./navigation-query-state";
+import { navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity } from "./navigation-query-state";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { prepareNavigationDemand, NavigationWindowQueries, type NavigationWindowQueriesState } from "./navigation-window-queries";
 
@@ -259,7 +259,7 @@ export function useBoundedNavigationWindow(params: Demand & {
       selectedRangeCheckedRef.current.set(id, checked);
       // Seek only within the selected section; the other sections retain their pages.
       // Seek only when an exact restored/selected ancestor is outside it.
-      if (!page.entries.some((entry) => navigationIdentityKey(entry.row.ref) === rootKey)) {
+      if (!navigationPageContainsIdentity(page, rootKey)) {
         void controller.rebaseline(id, { kind: "thread", ref: selectedRoot.row.ref });
       }
     }

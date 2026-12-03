@@ -3199,6 +3199,8 @@ export type AppServerNotification =
         turnId?: string;
         itemId: string;
         delta: string;
+        /** UTF-16 lengths of the original records in a batched delivery. */
+        deltaLengths?: number[];
       };
     }
   | {

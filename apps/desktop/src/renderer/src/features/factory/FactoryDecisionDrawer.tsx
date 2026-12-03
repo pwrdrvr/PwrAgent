@@ -26,6 +26,7 @@ import {
 } from "../../icons";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
+import { FactoryReviewTriageSection } from "./FactoryReviewTriageSection";
 import {
   FactoryChip,
   FactoryHarnessLabel,
@@ -1126,6 +1127,12 @@ function EvidenceTabPanel(props: {
           </p>
         ) : null}
       </section>
+
+      <FactoryReviewTriageSection
+        triage={run?.review.triage}
+        currentHeadOid={revision?.headOid ?? row.pr?.revision?.headOid}
+        hasPr={Boolean(row.pr)}
+      />
 
       {run?.spec.required ? (
         <SpecGateFold

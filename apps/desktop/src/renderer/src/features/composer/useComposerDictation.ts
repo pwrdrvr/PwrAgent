@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ActiveDictationProvider, DictationApi } from "../../../../shared/audio-transcription";
 import { startDictationCapture } from "./dictation-capture";
 
@@ -36,11 +36,22 @@ const MAX_AUDIO_BATCHES = 10;
 // the provider session finishes connecting, small enough to send in one burst.
 const MAX_HELD_BATCHES = 20;
 const MICROPHONE_SILENT_MS = 5_000;
+export const NO_SPEECH_NOTICE = "No speech was transcribed.";
+export const NO_SPEECH_NOTICE_MS = 4_000;
+
+/** Runs `run` after `ms` unless the returned function cancels it first. */
+export type ScheduleDictationTimer = (run: () => void, ms: number) => () => void;
+
+const scheduleTimer: ScheduleDictationTimer = (run, ms) => {
+  const timer = setTimeout(run, ms);
+  return () => clearTimeout(timer);
+};
 
 export function useComposerDictation(
   api: DictationApi | undefined,
   scope: string,
   insert: (text: string) => boolean,
+  schedule: ScheduleDictationTimer = scheduleTimer,
 ) {
   const [view, setView] = useState<ComposerDictationView>({ phase: "idle" });
   const recording = useRef<Recording>(undefined);
@@ -64,6 +75,22 @@ export function useComposerDictation(
       stopRecording(api, active);
     };
   }, [api, scope]);
+
+  // An empty dictation is information, not a fault, so its notice leaves on
+  // its own. The other errors stay until the operator acts: they say what to
+  // fix, or hold a transcript to copy. Keyed on the view itself, so anything
+  // that replaces the notice first (a new dictation, an error, another
+  // thread) cancels the dismissal instead of being erased by it. A render
+  // alone never restarts the timer, whatever `schedule` the caller passes.
+  const latestSchedule = useRef(schedule);
+  latestSchedule.current = schedule;
+  useEffect(() => {
+    if (view.phase !== "idle" || view.error !== NO_SPEECH_NOTICE || view.text) return;
+    return latestSchedule.current(
+      () => setView((state) => (state === view ? { phase: "idle" } : state)),
+      NO_SPEECH_NOTICE_MS,
+    );
+  }, [view]);
 
   async function toggle(): Promise<void> {
     if (!api) return;
@@ -98,7 +125,7 @@ export function useComposerDictation(
         if (text && !latest.current.insert(text)) {
           setView({ phase: "idle", text, error: "The draft is unavailable. You can copy your transcript." });
         } else {
-          setView(text ? { phase: "idle" } : { phase: "idle", error: "No speech was transcribed." });
+          setView(text ? { phase: "idle" } : { phase: "idle", error: NO_SPEECH_NOTICE });
         }
       } catch (error) {
         fail(previous, dictationError(error));

@@ -72,6 +72,18 @@ export function navigationIdentityKey(ref: NavigationIdentity): string {
   return JSON.stringify([ref.ownerInstanceId ?? null, ref.backend, ref.threadId]);
 }
 
+const identityKeysByEntries = new WeakMap<NavigationQueryPage["entries"], ReadonlySet<string>>();
+
+/** Metadata acknowledgements can reuse the same immutable entries across pages. */
+export function navigationPageContainsIdentity(page: NavigationQueryPage, key: string): boolean {
+  let identities = identityKeysByEntries.get(page.entries);
+  if (!identities) {
+    identities = new Set(page.entries.map(({ row }) => navigationIdentityKey(row.ref)));
+    identityKeysByEntries.set(page.entries, identities);
+  }
+  return identities.has(key);
+}
+
 export function navigationIdentitiesEqual(left: NavigationIdentity, right: NavigationIdentity): boolean {
   return left.backend === right.backend && left.threadId === right.threadId
     && (left.ownerInstanceId ?? null) === (right.ownerInstanceId ?? null);

@@ -469,7 +469,7 @@ vi.mock("electron", () => ({
 vi.mock("../shell/window-channels", () => ({
   federationTargetForChannelSubscriber: (webContents: { id: number }) =>
     channelSubscriberTargets.get(webContents.id),
-  subscribersForChannel: () => channelSubscribers,
+  subscribersForChannel: () => channelSubscribers.map((contents) => Object.assign(contents, { isDestroyed: () => false })),
   WINDOW_KIND_MAIN: "main",
   WINDOW_KIND_MESSAGING_ACTIVITY: "messaging-activity",
   registerWindowChannels: () => undefined,
@@ -1590,6 +1590,23 @@ describe("agent ipc", () => {
     expect(registry.submitThreadReply).not.toHaveBeenCalled();
   });
 
+  it.each([256, 512, 1024])("sends one IPC output frame for a %i-chunk burst before its barrier", (chunks) => {
+    const { broadcastAgentEvent } = createAgentIpcHarness();
+    for (let i = 0; i < chunks; i++) {
+      broadcastAgentEvent({ backend: "codex", notification: {
+        method: "item/commandExecution/outputDelta", params: { threadId: "thread", itemId: "cmd", delta: "x" },
+      } });
+    }
+    const barrier: AgentEvent = { backend: "codex", notification: {
+      method: "item/completed", params: { threadId: "thread", turnId: "turn", item: { type: "commandExecution", id: "cmd" } },
+    } };
+    broadcastAgentEvent(barrier);
+    expect(send.mock.calls.length).toBe(2);
+    expect(send.mock.calls[0]?.[1].notification.params.delta).toBe("x".repeat(chunks));
+    expect(send.mock.calls[1]?.[1]).toEqual(barrier);
+    expect(federationWindowSend).not.toHaveBeenCalled();
+  });
+
   it("routes remote events only to subscribed windows for the owning instance", async () => {
     const { broadcastAgentEvent } = createAgentIpcHarness();
     const localSend = vi.fn();
@@ -1627,6 +1644,7 @@ describe("agent ipc", () => {
       },
     } as AgentEvent);
 
+    agentIpcTransport.disposeAgentIpcHandlers();
     expect(ownerSend).toHaveBeenCalledTimes(1);
     expect(federationMock.runtime.rendererWantsRemoteEvent).toHaveBeenCalledWith(
       2, "owner_one", "transcript", expect.objectContaining({
@@ -1635,6 +1653,32 @@ describe("agent ipc", () => {
     );
     expect(localSend).not.toHaveBeenCalled();
     expect(unrelatedSend).not.toHaveBeenCalled();
+  });
+
+  it("flushes a remote window before a filtered approval and keeps newly subscribed windows out of earlier bursts", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    channelSubscribers = [{ id: 1, send: first }, { id: 2, send: second }];
+    let subscriber = 1;
+    federationMock.runtime.rendererWantsRemoteEvent.mockImplementation(
+      (id?: number, _instance?: string, _eventClass?: string, event?: AgentEvent) =>
+        id === subscriber && event?.notification.method === "item/agentMessage/delta",
+    );
+    const target = { scope: "remote", instanceId: "owner" } as const;
+    const emit = (text: string) => agentIpcTransport.broadcastAgentEvent({ backend: "codex", federationTarget: target,
+      notification: { method: "item/agentMessage/delta", params: { threadId: "t", itemId: "i", delta: text } } });
+    emit("a");
+    emit("b");
+    expect(first).not.toHaveBeenCalled();
+    agentIpcTransport.broadcastAgentEvent({ backend: "codex", federationTarget: target, notification: {
+      method: "item/tool/requestUserInput", params: { threadId: "t", requestId: "r", questions: [] },
+    } });
+    expect(first.mock.calls.map((call) => call[1].notification.params.delta)).toEqual(["ab"]);
+    subscriber = 2;
+    emit("c");
+    agentIpcTransport.disposeAgentIpcHandlers();
+    expect(second.mock.calls.map((call) => call[1].notification.params.delta)).toEqual(["c"]);
+    expect(first).toHaveBeenCalledTimes(1);
   });
 
   it("delivers process-owned shutdown notices to remote windows without thread demand", async () => {
@@ -1785,9 +1829,9 @@ describe("agent ipc", () => {
       };
       registerAgentIpcHandlers();
       await registryListener?.({ backend: "codex", notification } as AgentEvent);
+      disposeAgentIpcHandlers();
       const sent = send.mock.calls[0]?.[1] as AgentEvent;
       expect(JSON.stringify(sent.notification) === JSON.stringify(notification)).toBe(true);
-      disposeAgentIpcHandlers();
     },
   );
 

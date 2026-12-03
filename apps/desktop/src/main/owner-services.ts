@@ -15,6 +15,11 @@ import {
   writeRevertEvalCaseToCohortFile,
 } from "./factory/factory-autopilot-post-merge";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
+import {
+  createGitReviewTriagePort,
+  resolveTier1DecisionPort,
+  runTwoTierReviewTriage,
+} from "./factory/factory-review-triage-runtime";
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import {
   closeGithubPullRequest,
@@ -1183,7 +1188,37 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         }),
       onError: (message, details) => mainLog.warn(message, details),
     });
+    const reviewTriageGit = createGitReviewTriagePort();
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
+      checkCommitAncestor: async ({ run, ancestorOid, descendantOid }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return false;
+        return await reviewTriageGit.isAncestor(projectDir, ancestorOid, descendantOid);
+      },
+      runReviewTriage: async ({ run, headOid }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const decision = await resolveTier1DecisionPort({
+          settings,
+          preference: run.policy.review.tier1Provider,
+        });
+        return await runTwoTierReviewTriage({
+          engine: factoryAutopilot.engine,
+          projectKey: run.projectKey,
+          runId: run.id,
+          projectDir,
+          headOid,
+          baseOid: run.baseOid,
+          prTitle: run.title,
+          changedFiles: run.changedFiles,
+          git: reviewTriageGit,
+          decision,
+        });
+      },
       startPinnedReview: async ({ run, scope }) => {
         if (!scope.baseCommitOid) return undefined;
         assertDesktopProviderAutomationAllowed({
@@ -2330,7 +2365,7 @@ export function wireOwnerRendererEvents(): void {
   const registry = getDesktopBackendRegistry();
   const host = getOwnerHostServices();
   unsubscribeRegistryEvents?.();
-  getDesktopFederationRuntime().setAgentEventPublisher((event) => host.renderer.agentEvent(event));
+  getDesktopFederationRuntime().setAgentEventPublisher((...args) => host.renderer.agentEvent(...args));
   getDesktopFederationRuntime().setEnvironmentSetupProgressPublisher(
     (event) => host.renderer.environmentSetupProgress(event),
   );
