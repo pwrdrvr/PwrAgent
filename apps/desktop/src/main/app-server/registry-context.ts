@@ -61,7 +61,7 @@ export type RegistryArchiveStore = Pick<BackendRegistryOverlayStoreLike,
 export type RegistryMessagingStore = Pick<BackendRegistryOverlayStoreLike, "appendMessagingBindingTransition">;
 
 export type RegistryLaunchpadStore = Pick<BackendRegistryOverlayStoreLike,
-  "getDirectoryLaunchpad" | "getLaunchpadDefaults" | "upsertDirectoryLaunchpad" | "resetDirectoryLaunchpad"
+  "getDirectoryLaunchpad" | "getLaunchpadDefaults" | "mutateDirectoryLaunchpad" | "resetDirectoryLaunchpad"
   | "setLaunchpadDefaults"
 > & Partial<Pick<BackendRegistryOverlayStoreLike, "adoptLegacyRemoteDirectoryLaunchpad">>;
 

@@ -11879,9 +11879,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   async getDirectoryLaunchpad(params: {
     directoryKey: string;
   }): Promise<DirectoryLaunchpadOverlayState | undefined> {
+    return this.readDirectoryLaunchpad(params.directoryKey);
+  }
+
+  private readDirectoryLaunchpad(directoryKey: string): DirectoryLaunchpadOverlayState | undefined {
     const row = this.stateDb.raw
       .prepare("SELECT payload FROM directory_launchpads WHERE directory_path = ?")
-      .get(params.directoryKey) as { payload: string } | undefined;
+      .get(directoryKey) as { payload: string } | undefined;
     return row
       ? projectNavigationLaunchpadProviderSettings(
           JSON.parse(row.payload) as DirectoryLaunchpadOverlayState,
@@ -11921,15 +11925,33 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   async upsertDirectoryLaunchpad(
     launchpad: DirectoryLaunchpadOverlayState,
   ): Promise<DirectoryLaunchpadOverlayState> {
-    const current = await this.getDirectoryLaunchpad({
-      directoryKey: launchpad.directoryKey,
-    });
-    const next: DirectoryLaunchpadOverlayState = {
-      ...current,
-      ...launchpad,
-      createdAt: current?.createdAt ?? launchpad.createdAt,
-    };
-    if (next.registeredAt != null) delete next.hiddenFromDirectoryList;
+    return (await this.mutateDirectoryLaunchpad(launchpad.directoryKey, (current) => {
+      const next = { ...current, ...launchpad, createdAt: current?.createdAt ?? launchpad.createdAt };
+      if (next.registeredAt != null) delete next.hiddenFromDirectoryList;
+      return next;
+    }))!;
+  }
+
+  /** Returning the current object leaves the row untouched. */
+  async mutateDirectoryLaunchpad(
+    directoryKey: string,
+    change: (current: DirectoryLaunchpadOverlayState | undefined) => DirectoryLaunchpadOverlayState | undefined,
+  ): Promise<DirectoryLaunchpadOverlayState | undefined> {
+    let notify = false;
+    const result = this.stateDb.raw.transaction(() => {
+      const current = this.readDirectoryLaunchpad(directoryKey);
+      const next = change(current);
+      if (next === current) return current;
+      if (next) this.writeDirectoryLaunchpad(next);
+      else this.stateDb.raw.prepare("DELETE FROM directory_launchpads WHERE directory_path = ?").run(directoryKey);
+      notify = !next || launchpadDirectoryIdentity(current) !== launchpadDirectoryIdentity(next);
+      return next;
+    }).immediate();
+    if (notify) this.notifyDirectoryLaunchpadsChanged();
+    return result;
+  }
+
+  private writeDirectoryLaunchpad(next: DirectoryLaunchpadOverlayState): void {
     const now = Date.now();
     this.stateDb.raw
       .prepare(
@@ -11943,10 +11965,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         next.updatedAt ?? now,
         next.settingsTouchedAt ?? null,
       );
-    if (launchpadDirectoryIdentity(current) !== launchpadDirectoryIdentity(next)) {
-      this.notifyDirectoryLaunchpadsChanged();
-    }
-    return next;
   }
 
   async removeDirectoryRegistration(params: {
@@ -14992,6 +15010,7 @@ export type OverlayStoreLike = Pick<
   | "setNavigationBrowseMode"
   | "getDirectoryLaunchpad"
   | "listDirectoryLaunchpads"
+  | "mutateDirectoryLaunchpad"
   | "upsertDirectoryLaunchpad"
   | "resetDirectoryLaunchpad"
 > & {

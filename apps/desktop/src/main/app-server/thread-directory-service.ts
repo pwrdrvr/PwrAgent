@@ -162,6 +162,8 @@ import {
   isEmptyDirectoryLaunchpadDraft,
   readSelectedActionIdByEnvironmentIdForFork,
   resetLaunchpadAfterMaterialize,
+  restoreReleasedLaunchpad,
+  saveResolvedLaunchpad,
   resolveCodexEnvironmentSelection,
   sameMcpConnectionIds,
 } from "./thread-launchpad-helpers";
@@ -469,6 +471,11 @@ export class ThreadDirectoryService {
     const mcpSeed = options?.skipMcpConnectionDefaults
       ? undefined
       : await this.threadMcpConnections.resolveLaunchpadMcpSeed(existing);
+    const persist = async (next: NavigationLaunchpadDraft): Promise<EnsureDirectoryLaunchpadResponse> => {
+      const saved = await saveResolvedLaunchpad(this.context.stores.launchpads, existing, next);
+      if (!saved) return this.ensureDirectoryLaunchpad(request, options);
+      return { launchpad: withEnvironmentOptions(saved), defaults };
+    };
     if (existing) {
       const registeredAt = existing.registeredAt ?? request.registeredAt;
       const existingLaunchpad = projectNavigationLaunchpadProviderSettings(existing);
@@ -542,12 +549,7 @@ export class ThreadDirectoryService {
               ? Math.max(existing.updatedAt ?? 0, request.registeredAt)
               : Date.now(),
         };
-        return {
-          launchpad: withEnvironmentOptions(
-            await this.context.stores.launchpads.upsertDirectoryLaunchpad(refreshed),
-          ),
-          defaults,
-        };
+        return persist(refreshed);
       }
 
       if (
@@ -562,27 +564,22 @@ export class ThreadDirectoryService {
         parentChanged ||
         mcpSeed !== undefined
       ) {
-        return {
-          launchpad: withEnvironmentOptions(
-            await this.context.stores.launchpads.upsertDirectoryLaunchpad({
-              ...normalizedExisting,
-              directoryKind: request.directoryKind,
-              directoryLabel: request.directoryLabel,
-              directoryPath: request.directoryPath,
-              parentThreadId: requestParentThreadId,
-              parentThreadBackend: requestParentThreadBackend,
-              parentThreadInstanceId: requestParentThreadInstanceId,
-              parentThreadTitle: requestParentThreadTitle,
-              registeredAt,
-              ...mcpSeed,
-              updatedAt:
-                request.registeredAt !== undefined
-                  ? Math.max(existing.updatedAt ?? 0, request.registeredAt)
-                  : Date.now(),
-            }),
-          ),
-          defaults,
-        };
+        return persist({
+          ...normalizedExisting,
+          directoryKind: request.directoryKind,
+          directoryLabel: request.directoryLabel,
+          directoryPath: request.directoryPath,
+          parentThreadId: requestParentThreadId,
+          parentThreadBackend: requestParentThreadBackend,
+          parentThreadInstanceId: requestParentThreadInstanceId,
+          parentThreadTitle: requestParentThreadTitle,
+          registeredAt,
+          ...mcpSeed,
+          updatedAt:
+            request.registeredAt !== undefined
+              ? Math.max(existing.updatedAt ?? 0, request.registeredAt)
+              : Date.now(),
+        });
       }
 
       return {
@@ -618,12 +615,7 @@ export class ThreadDirectoryService {
       createdAt: request.registeredAt ?? Date.now(),
       updatedAt: request.registeredAt ?? Date.now(),
     };
-    return {
-      launchpad: withEnvironmentOptions(
-        await this.context.stores.launchpads.upsertDirectoryLaunchpad(launchpad),
-      ),
-      defaults,
-    };
+    return persist(launchpad);
   }
 
   /**
@@ -792,7 +784,8 @@ export class ThreadDirectoryService {
         updatedAt: Date.now(),
       };
     }
-    const persisted = await this.context.stores.launchpads.upsertDirectoryLaunchpad(nextLaunchpad);
+    const persisted = await saveResolvedLaunchpad(this.context.stores.launchpads, current, nextLaunchpad);
+    if (!persisted) return this.updateDirectoryLaunchpad(request, options);
 
     // A peer's draft keeps the operator's pick (`settingsTouchedAt`) but
     // changes no default here. It is seeded from the owner's defaults, and
@@ -875,7 +868,7 @@ export class ThreadDirectoryService {
       : undefined;
     if (launchpad) {
       await this.resetLaunchpadDraft(launchpad);
-    } else {
+    } else if (!request.preserveEnvironment) {
       await this.context.stores.launchpads.resetDirectoryLaunchpad({ directoryKey: storageKey });
     }
     return {
@@ -1561,7 +1554,7 @@ export class ThreadDirectoryService {
     operation?.check();
     const materialize = (request: MaterializeDirectoryLaunchpadRequest) =>
       this.materializeLaunchpadDraftPrepared(request, options, operation, proxyLaunchpad);
-    if (!request.releaseLaunchpadOnSubmit || options?.sourceInstanceId) {
+    if (options?.sourceInstanceId) {
       return await materialize(request);
     }
     const launchpad =
@@ -1572,7 +1565,9 @@ export class ThreadDirectoryService {
     if (!launchpad) {
       throw new Error(`No launchpad found for ${request.directoryKey}`);
     }
-    if (request.directoryKey !== launchpad.directoryKey) return await materialize(request);
+    if (!request.releaseLaunchpadOnSubmit || request.directoryKey !== launchpad.directoryKey) {
+      return await materialize({ ...request, launchpad });
+    }
     // Release the draft before the slow part (worktree, environment setup,
     // thread start) so the operator can compose the next thread in this
     // directory while this one starts.
@@ -1582,20 +1577,15 @@ export class ThreadDirectoryService {
     } catch (error) {
       // No thread exists, so the draft is still the operator's only copy of
       // the message. Put it back, unless they have already started another.
-      const current = await this.context.stores.launchpads.getDirectoryLaunchpad({
-        directoryKey: launchpad.directoryKey,
-      });
-      if (JSON.stringify(current && projectNavigationLaunchpadProviderSettings(current))
-        === JSON.stringify(released && projectNavigationLaunchpadProviderSettings(released))) {
-        await this.context.stores.launchpads.upsertDirectoryLaunchpad(launchpad);
-      }
+      await restoreReleasedLaunchpad(this.context.stores.launchpads, launchpad, released);
       throw error;
     }
   }
 
   private async resetLaunchpadDraft(
     launchpad: NavigationLaunchpadDraft,
-  ): Promise<NavigationLaunchpadDraft | undefined> {
+    lateSave = false,
+  ) {
     return await resetLaunchpadAfterMaterialize({
       defaultPrAutoDispatchEnabled: this.host().resolveDefaultPrAutoDispatchEnabledFn(),
       resolveDefaults: async () => this.resolveLaunchpadDefaults(
@@ -1604,6 +1594,7 @@ export class ThreadDirectoryService {
       ),
       launchpad,
       overlayStore: this.context.stores.launchpads,
+      lateSave,
     });
   }
 
@@ -2079,12 +2070,11 @@ export class ThreadDirectoryService {
     // the project's settings. A peer also owns its draft on its own viewer.
     if (!options?.sourceInstanceId && request.directoryKey === launchpad.directoryKey) {
       if (!request.releaseLaunchpadOnSubmit) {
-        await this.resetLaunchpadDraft(launchpad);
+        await this.resetLaunchpadDraft(request.launchpad ?? launchpad);
       } else if (launchpad.prompt.trim()) {
         // A save sent before release can land late. Clear the sent prompt
         // again only if the operator has not replaced it with a new one.
-        const current = await this.context.stores.launchpads.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey });
-        if (current?.prompt === launchpad.prompt) await this.resetLaunchpadDraft(launchpad);
+        await this.resetLaunchpadDraft(request.launchpad ?? launchpad, true);
       }
     }
 

@@ -1468,6 +1468,12 @@ export function createOverlayStoreMock(params?: {
     getDirectoryLaunchpad: async ({ directoryKey }: { directoryKey: string }) =>
       launchpads.get(directoryKey),
     listDirectoryLaunchpads: async () => Array.from(launchpads.values()),
+    mutateDirectoryLaunchpad: async (directoryKey: string, change: (current: NavigationLaunchpadDraft | undefined) => NavigationLaunchpadDraft | undefined) => {
+      const next = change(launchpads.get(directoryKey));
+      if (next) launchpads.set(directoryKey, next);
+      else launchpads.delete(directoryKey);
+      return next;
+    },
     upsertDirectoryLaunchpad: async (launchpad: NavigationLaunchpadDraft) => {
       const nextLaunchpad = {
         ...launchpads.get(launchpad.directoryKey),
