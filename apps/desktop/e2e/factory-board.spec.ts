@@ -123,7 +123,9 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       await row.press("Enter");
       const drawer = factory.getByRole("complementary");
       await expect(drawer.getByRole("heading", { name: branch, exact: true })).toBeFocused();
+      await expect(drawer.getByText(issue, { exact: true })).toBeVisible();
       if (!before) {
+        await drawer.getByRole("tab", { name: /^Evidence & CI/ }).click();
         // Nothing moved, so the object IDs start folded under Revisions.
         await expect(drawer.getByText(head, { exact: true })).toBeHidden();
         await drawer.locator("summary", { hasText: "Revisions" }).click();
@@ -131,7 +133,6 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       await expect(drawer.getByText(head, { exact: true })).toBeVisible();
       await expect(drawer.getByText(base, { exact: true })).toBeVisible();
       await expect(drawer.getByText(reviewId, { exact: true })).toBeVisible();
-      await expect(drawer.getByText(issue, { exact: true })).toBeVisible();
       if (!before) {
         await expect(drawer.getByText("Reviewed merge base", { exact: true })).toHaveCount(0);
         await expect(drawer.getByRole("listitem").filter({ hasText: reviewId })).toContainText("Inconclusive");
@@ -147,6 +148,9 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       await factory.keyboard.press("Escape");
       await expect(row).toBeFocused();
       await row.press("Enter");
+      if (!before) {
+        await drawer.getByRole("tab", { name: /^Evidence & CI/ }).click();
+      }
       await drawer.getByRole("button", { name: "Open review thread", exact: true }).click();
       await expect(app.window.getByRole("heading", { name: "Replay smoke thread", exact: true })).toBeVisible();
       await expect(app.window.getByText("The replay harness is live.", { exact: true }).last()).toBeVisible();
@@ -177,10 +181,13 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
         await expect(row).toHaveAttribute("data-row-key", factoryWorkItemKey(item));
         await row.click();
         await expect(drawer.getByText(/Operator selected/)).toContainText(label);
-        await expect(drawer.getByText("Owner review", { exact: false })).toBeVisible();
         if (!before && item.provider === "github" && item.kind === "pull_request") {
           await expect(drawer.getByRole("button", { name: "Compare tracked PR #42", exact: true })).toBeVisible();
         }
+        if (!before) {
+          await drawer.getByRole("tab", { name: /^Evidence & CI/ }).click();
+        }
+        await expect(drawer.getByText("Owner review", { exact: false })).toBeVisible();
         if (captureDir) await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `drawer-${filename}-${theme}.png`) });
         await factory.keyboard.press("Escape");
       }

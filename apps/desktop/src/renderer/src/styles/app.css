@@ -263,6 +263,7 @@
   /* Warning surface variants (lower-alpha than --info-soft etc.). */
   --warning-surface-faint: color-mix(in srgb, var(--status-warning) 4.5%, transparent);
   --warning-surface: color-mix(in srgb, var(--status-warning) 8%, transparent);
+  --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
 
   /* Danger base — distinct hue from --status-error. Foundation for
      --danger-soft (24%) and per-usage variants. */
@@ -569,6 +570,7 @@
   /* The same amber for any warning read as text: 4.7:1 on the warning chip,
      where --status-warning is 3.8:1. */
   --status-warning-text: #925a00;
+  --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
 
   /* Button text on accent flips: white reads better on the darker
      light-theme accent (vs. near-black on the brighter dark-theme one). */

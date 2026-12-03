@@ -81,6 +81,7 @@ async function measurePageLoad(params: {
   let cachedStatusBatchCalls = 0;
   let overlayBatchCalls = 0;
   let overlayIdsQueried = 0;
+  let cachedThreadMetaCalls = 0;
   let reviewIteratorsOpened = 0;
   let reviewsYielded = 0;
 
@@ -161,6 +162,10 @@ async function measurePageLoad(params: {
           }
           return out;
         },
+        cachedThreadMeta: () => {
+          cachedThreadMetaCalls += 1;
+          return { title: "Cached thread title", model: "gpt-5.5-codex" };
+        },
         isArchived: () => false,
         hasActiveTurn: () => false,
         liveReviews: () => [],
@@ -183,6 +188,7 @@ async function measurePageLoad(params: {
     cachedStatusBatchCalls,
     overlayBatchCalls,
     overlayIdsQueried,
+    cachedThreadMetaCalls,
     reviewIteratorsOpened,
     reviewsYielded,
   };
@@ -225,21 +231,25 @@ describe("Factory Kanban scaling audit", () => {
       expect(run.githubCalls).toBe(1);
       expect(run.overlayBatchCalls).toBe(1);
       expect(run.overlayIdsQueried).toBe(1);
+      expect(run.cachedThreadMetaCalls).toBe(1);
       expect(run.reviewIteratorsOpened).toBe(1);
       expect(run.reviewsYielded).toBe(20);
     }
   });
 
-  it("bounds review iteration even when a PR has many linked threads (8 -> 16 -> 64)", async () => {
+  it("bounds review iteration and cachedThreadMeta lookups even when a PR has many linked threads (8 -> 16 -> 64)", async () => {
     const r8 = await measurePageLoad({ prCount: 5, threadsPerPr: 8, reviewsPerThread: 50 });
     const r16 = await measurePageLoad({ prCount: 5, threadsPerPr: 16, reviewsPerThread: 50 });
     const r64 = await measurePageLoad({ prCount: 5, threadsPerPr: 64, reviewsPerThread: 50 });
 
-    // Review iteration must stay bounded at <= 8 threads per PR * 20 reviews per thread.
+    // Review iteration and cached metadata lookups must stay bounded at <= 8 threads per PR.
     expect(r8.reviewIteratorsOpened).toBeLessThanOrEqual(5 * 8);
     expect(r16.reviewIteratorsOpened).toBeLessThanOrEqual(5 * 8);
     expect(r64.reviewIteratorsOpened).toBeLessThanOrEqual(5 * 8);
     expect(r64.reviewsYielded).toBeLessThanOrEqual(5 * 8 * 20);
+    expect(r8.cachedThreadMetaCalls).toBeLessThanOrEqual(5 * 8);
+    expect(r16.cachedThreadMetaCalls).toBeLessThanOrEqual(5 * 8);
+    expect(r64.cachedThreadMetaCalls).toBeLessThanOrEqual(5 * 8);
   });
 
   it("keeps renderer board projection and Kanban partitioning O(P) across 25 -> 50 -> 100 PRs", () => {

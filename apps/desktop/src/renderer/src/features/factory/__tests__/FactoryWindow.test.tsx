@@ -104,6 +104,7 @@ it("retains the original revision on refresh and shows missing proof without an 
   expect(within(drawer).getByText("Landing unavailable.", { exact: false })).toBeVisible();
   expect(within(drawer).queryByRole("button", { name: /land|approve|arm/i })).toBeNull();
   await click(within(drawer).getByRole("button", { name: "Refresh evidence" }));
+  await click(within(drawer).getByRole("tab", { name: /^Evidence & CI/ }));
   await within(drawer).findByText("Earlier base");
   expect(read).toHaveBeenLastCalledWith(expect.objectContaining({
     selection: expect.objectContaining({ expected: { headOid, baseOid } }),
@@ -201,6 +202,7 @@ it.each<[string, FactoryWorkItem, string]>([
   const drawer = within(screen.getByRole("complementary"));
   expect(drawer.getByText(reference)).toBeVisible();
   expect(drawer.getByText(/Operator selected/)).toBeVisible();
+  await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
   expect(drawer.getByText(/Owner review/)).toBeVisible();
 });
 
@@ -242,6 +244,7 @@ it("uses the owner’s repository identity and purges a same-name repository whe
   await click(screen.getByRole("button", { name: /^fix\/focus/ }));
   const drawer = within(screen.getByRole("complementary"));
   expect(drawer.queryByRole("link", { name: "Open on GitHub" })).toBeNull();
+  await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
   expect(drawer.getByText("Reviewed merge base")).toBeVisible();
 });
 
@@ -295,6 +298,7 @@ it("separates a target-only publication change from head drift while retaining a
   expect(prRow(1)).toHaveTextContent("Checks failed");
   await click(local);
   const drawer = within(screen.getByRole("complementary"));
+  await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
   expect(drawer.getByText("Published target at comparison")).toBeVisible();
   expect(drawer.getByText(nextBase)).toBeVisible();
   expect(drawer.queryByRole("link", { name: "Open on GitHub" })).toBeNull();
@@ -339,8 +343,10 @@ it("loads the latest selection after the pending read without retrying the first
     } },
   });
   await act(async () => { first.resolve({ ...selectionResponse(1), pullRequests: list(3).pullRequests }); });
-  expect(within(screen.getByRole("complementary")).getByText("Check for PR 3")).toBeVisible();
-  expect(within(screen.getByRole("complementary")).queryByText("Check for PR 1")).toBeNull();
+  const drawer = within(screen.getByRole("complementary"));
+  await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
+  expect(drawer.getByText("Check for PR 3")).toBeVisible();
+  expect(drawer.queryByText("Check for PR 1")).toBeNull();
   expect(read.mock.calls.map(([request]) => request.selection?.number)).toEqual([undefined, 1, 3]);
 });
 
@@ -416,12 +422,15 @@ it("retains an applied check policy and the prior PR baseline after a failed sel
   const { read } = depot(2);
   await load();
   await click(prRow(1));
-  fireEvent.click(screen.getByText("Required CI checks"));
-  fireEvent.change(screen.getByLabelText("Check names, one per line"), { target: { value: "build\nverify" } });
+  const drawer = within(screen.getByRole("complementary"));
+  await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
+  fireEvent.click(drawer.getByText("Required CI checks"));
+  fireEvent.change(drawer.getByLabelText("Check names, one per line"), { target: { value: "build\nverify" } });
   read.mockRejectedValueOnce(new Error("Forge unavailable"));
-  await click(screen.getByRole("button", { name: "Read with these checks" }));
+  await click(drawer.getByRole("button", { name: "Read with these checks" }));
   expect(screen.queryByText("Merge candidate")).not.toBeInTheDocument();
-  await click(screen.getByRole("button", { name: "Read evidence" }));
+  await click(drawer.getByRole("tab", { name: "Overview" }));
+  await click(drawer.getByRole("button", { name: "Read evidence" }));
   expect(read.mock.lastCall?.[0].selection).toMatchObject({
     repositoryId: repo.id, requiredChecks: ["build", "verify"], expected: { headOid, baseOid },
   });
@@ -497,6 +506,7 @@ it("displays inventory, PR evidence and local branch times from their own observ
   });
   await click(prRow(2));
   await click(prRow(1));
+  await click(within(screen.getByRole("complementary")).getByRole("tab", { name: /^Evidence & CI/ }));
   for (const [label, offset] of [
     [/Pull requests observed/, 2], [/GitHub evidence observed/, 0], [/Local branch observed/, 1],
   ] as const) {
@@ -944,6 +954,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   // Open row to see Run timeline, undo note, observe note, and Pause/Take over controls.
   await click(prRow(1));
   const drawer = within(screen.getByRole("complementary"));
+  await click(drawer.getByRole("tab", { name: /^Timeline & Threads/ }));
   expect(drawer.getByRole("heading", { name: "Run timeline" })).toBeVisible();
   expect(drawer.getByText(/git revert aaaaaaa/)).toBeVisible();
   expect(drawer.getByText(/Start managed review round 1/)).toBeVisible();
@@ -1247,10 +1258,11 @@ it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread
   // Clicking a Kanban card opens Decision Drawer with linked thread action, and Escape restores focus.
   await click(prRow(4));
   const drawer = within(screen.getByRole("complementary"));
-  expect(drawer.getByRole("region", { name: "Linked PwrAgent threads" })).toBeVisible();
-  expect(drawer.getByText("Managed review settled at current head")).toBeVisible();
   await click(drawer.getByRole("button", { name: "Open thread" }));
   expect(openThread).toHaveBeenCalledWith("pwragent://thread/t-ready?backend=codex");
+  await click(drawer.getByRole("tab", { name: /^Timeline & Threads/ }));
+  expect(drawer.getByRole("region", { name: "Linked PwrAgent threads" })).toBeVisible();
+  expect(drawer.getByText("Managed review settled at current head")).toBeVisible();
 
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByRole("complementary")).toBeNull();
@@ -1891,7 +1903,7 @@ it("demotes Squash merge PR on failed checks in Walkthrough and omits contradict
   expect(await drawer.findByText(/Ready for your final merge decision/)).toBeVisible();
   expect(drawer.queryByText(/Landing unavailable/)).toBeNull();
   expect(drawer.getByRole("button", { name: "Prepare #2 for final merge" })).toBeVisible();
-  await click(drawer.getByRole("button", { name: "Back to board" }));
+  await click(drawer.getByRole("button", { name: "Close and return to the board" }));
 
   // Open Walkthrough on Needs you (PR #1 with failed checks): Squash merge PR must NOT be primary.
   await click(await screen.findByRole("button", { name: /Review needs you/i }));

@@ -668,9 +668,14 @@ registerSharedAudit({
     await row.click();
     const drawer = factory.getByRole("complementary");
     await expect(drawer.getByRole("heading", { name: factoryBranch, exact: true })).toBeFocused();
-    await expect(drawer.getByText(factoryReviewId, { exact: true })).toBeVisible();
     await expect(drawer.getByRole("button", { name: "Compare tracked PR #42", exact: true })).toBeVisible();
-    await scan(factory, "Factory evidence drawer");
+    await scan(factory, "Factory evidence drawer — Overview");
+    await drawer.getByRole("tab", { name: /^Evidence & CI/ }).click();
+    await expect(drawer.getByText(factoryReviewId, { exact: true })).toBeVisible();
+    await scan(factory, "Factory evidence drawer — Evidence & CI");
+    await drawer.getByRole("tab", { name: /^Timeline & Threads/ }).click();
+    await expect(drawer.getByRole("heading", { name: "Run timeline", exact: true })).toBeVisible();
+    await scan(factory, "Factory evidence drawer — Timeline & Threads");
   },
 });
 

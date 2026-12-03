@@ -486,4 +486,152 @@ describe("collectFactoryProject cached mergeability and local state enrichment",
       peerStatus: "connected",
     });
   });
+
+  it("populates harnessLabel and human title from cached navigation metadata and overlays without extra reads", async () => {
+    const keyFor = (number: number) => buildPullRequestStatusKey({
+      provider: "github.com",
+      org: "northwind-labs",
+      repo: "Aster",
+      number,
+    });
+    const rawUuid = "123e4567-e89b-12d3-a456-426614174000";
+    const linked = new Map<string, Set<string>>([
+      [keyFor(30), new Set([`codex:${rawUuid}`])],
+      [keyFor(31), new Set(["claude:t-overlay"])],
+    ]);
+    const readOverlays = vi.fn(async (backend: string) => {
+      if (backend === "codex") {
+        return { [rawUuid]: { title: rawUuid, titleSource: "fallback" as const } };
+      }
+      return {
+        "t-overlay": {
+          title: "Overlay cached title",
+          titleSource: "explicit" as const,
+          model: "sonnet-4.6",
+        },
+      };
+    });
+
+    const states = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 30, headOid: HEAD }, { number: 31, headOid: HEAD }, { number: 32, headOid: HEAD }],
+      10_000,
+      {
+        linkedThreadKeys: (prKey) => linked.get(prKey),
+        readOverlays,
+        cachedThreadMeta: ({ threadId }) => (
+          threadId === rawUuid
+            ? { title: "Fix streaming queue backpressure", model: "gpt-5.5-codex" }
+            : undefined
+        ),
+        isArchived: () => false,
+        hasActiveTurn: () => false,
+        liveReviews: () => [],
+        iterateThreadReviews: () => [],
+        federatedThreads: () => [{
+          id: "t-fed-model",
+          source: "claude" as const,
+          model: "sonnet-4.6",
+          title: "Remote review pass",
+          titleSource: "explicit" as const,
+          linkedDirectories: [],
+          federation: {
+            ref: { target: { scope: "remote" as const, instanceId: "peer-linux" }, backend: "claude" as const, threadId: "t-fed-model" },
+            instanceLabel: "Linux Outpost",
+            peerStatus: "connected" as const,
+          },
+          prs: [{
+            provider: "github.com",
+            org: "northwind-labs",
+            repo: "Aster",
+            number: 32,
+            url: "https://github.com/northwind-labs/Aster/pull/32",
+            state: "passing" as const,
+            lifecycleState: "open" as const,
+          }],
+        } as unknown as NavigationThreadSummary],
+      },
+    );
+
+    expect(readOverlays).toHaveBeenCalledTimes(2);
+    expect(states.get(30)?.threads[0]).toMatchObject({
+      title: "Fix streaming queue backpressure",
+      harnessLabel: "Codex · gpt-5.5-codex",
+    });
+    expect(states.get(31)?.threads[0]).toMatchObject({
+      title: "Overlay cached title",
+      harnessLabel: "Claude · sonnet-4.6",
+    });
+    expect(states.get(32)?.threads[0]).toMatchObject({
+      title: "Remote review pass",
+      harnessLabel: "Claude · sonnet-4.6",
+    });
+  });
+
+  it("prefers explicit overlay renames over stale cached titles and filters raw-UUID models and peer labels", async () => {
+    const keyFor = (number: number) => buildPullRequestStatusKey({
+      provider: "github.com",
+      org: "northwind-labs",
+      repo: "Aster",
+      number,
+    });
+    const threadUuid = "123e4567-e89b-12d3-a456-426614174000";
+    const rawPeerUuid = "550e8400-e29b-41d4-a716-446655440000";
+    const linked = new Map<string, Set<string>>([
+      [keyFor(35), new Set([`codex:${threadUuid}`])],
+    ]);
+    const states = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 35, headOid: HEAD }, { number: 36, headOid: HEAD }],
+      10_000,
+      {
+        linkedThreadKeys: (prKey) => linked.get(prKey),
+        readOverlays: async () => ({
+          [threadUuid]: {
+            title: "Operator explicit rename",
+            titleSource: "explicit" as const,
+            model: "gpt-5.5-codex",
+          },
+        }),
+        cachedThreadMeta: () => ({
+          title: "Stale derived cached title",
+          model: rawPeerUuid,
+        }),
+        isArchived: () => false,
+        hasActiveTurn: () => false,
+        liveReviews: () => [],
+        iterateThreadReviews: () => [],
+        federatedThreads: () => [{
+          id: "t-fed-raw-peer",
+          source: "claude" as const,
+          model: rawPeerUuid,
+          title: "Remote peer thread",
+          titleSource: "explicit" as const,
+          linkedDirectories: [],
+          federation: {
+            ref: { target: { scope: "remote" as const, instanceId: rawPeerUuid }, backend: "claude" as const, threadId: "t-fed-raw-peer" },
+            peerStatus: "disconnected" as const,
+          },
+          prs: [{
+            provider: "github.com",
+            org: "northwind-labs",
+            repo: "Aster",
+            number: 36,
+            url: "https://github.com/northwind-labs/Aster/pull/36",
+            state: "passing" as const,
+            lifecycleState: "open" as const,
+          }],
+        } as unknown as NavigationThreadSummary],
+      },
+    );
+
+    expect(states.get(35)?.threads[0]).toMatchObject({
+      title: "Operator explicit rename",
+      harnessLabel: "Codex · gpt-5.5-codex",
+    });
+    const fedSummary = states.get(36)?.threads[0];
+    expect(fedSummary?.instanceId).toBe(rawPeerUuid);
+    expect(fedSummary?.instanceLabel).toBeUndefined();
+    expect(fedSummary?.harnessLabel).toBe("Claude");
+  });
 });
