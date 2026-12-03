@@ -830,6 +830,28 @@ test("a measured transcript keeps the reading line and bottom-follow through dis
   await expect.poll(distance).toBeLessThanOrEqual(1);
 });
 
+test("live appends keep an open table viewer's source row mounted", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries([
+    ...Array.from({ length: 40 }, (_, i) => ({
+      type: "message" as const, role: "user" as const, id: String(i), text: `Message ${i}`,
+    })),
+    { type: "message", role: "assistant", id: "table", text: "| Name | Value |\n| --- | --- |\n| One | Two |" },
+  ], { height: 360 }));
+  const owner = page.locator('[data-entry-id="table"]');
+  await owner.getByRole("button", { name: "Open table viewer" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => {
+    for (let i = 0; i < 40; i++) window.transcriptLayout.appendReply(`reply-${i}`);
+  });
+  await expect(owner).not.toBeInViewport();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("cell", { name: "Two" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});
+
 test("bounds the mounted window across replay sizes and preserves selected text on append", async ({ page }) => {
   await open(page);
   for (const length of [50, 500, 2000]) {

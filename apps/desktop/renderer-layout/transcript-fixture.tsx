@@ -164,10 +164,10 @@ const transcriptLayout = {
     transcript = { ...transcript, restoredViewport: savedViewport };
     draw();
   },
-  appendReply() {
+  appendReply(id = reply.id) {
     transcript = {
       ...transcript,
-      entries: recordTranscriptAppend(transcript.entries, [...transcript.entries, reply]),
+      entries: recordTranscriptAppend(transcript.entries, [...transcript.entries, { ...reply, id }]),
     };
     draw();
   },

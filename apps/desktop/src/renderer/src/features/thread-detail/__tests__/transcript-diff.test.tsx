@@ -4,6 +4,7 @@ import type { AppServerThreadFileDiffRef } from "@pwragent/shared/contracts/norm
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getCachedSyntaxHighlight } from "../syntax-highlight";
 import { readTranscriptDiff } from "../transcript-diff-reads";
+import { TranscriptDisclosures } from "../transcript-disclosure-state";
 import { TranscriptDiff } from "../TranscriptDiff";
 
 const MULTI_HUNK_DIFF = [
@@ -71,6 +72,26 @@ describe("TranscriptDiff", () => {
     expect(within(table).getAllByRole("row").map((row) =>
       row.querySelector("code")?.textContent ?? row.textContent
     )).toEqual(patchRows.map((line) => line.startsWith("@@") ? line : line.slice(1) || " "));
+  });
+
+  it("restores the chosen mode per detail when a row remounts", () => {
+    const remembered = new Set<string>();
+    const row = (id: string) => (
+      <TranscriptDisclosures.Provider value={remembered}>
+        <TranscriptDiff key={id} detail={{ ...DETAIL, id, path: "example.txt" }} />
+      </TranscriptDisclosures.Provider>
+    );
+    const view = render(row("first"));
+    const split = () => screen.getByRole("button", { name: "Split" });
+    fireEvent.click(split());
+    view.rerender(row("second"));
+    expect(split()).toHaveAttribute("aria-pressed", "false");
+    view.rerender(row("first"));
+    expect(split()).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Unified" }));
+    view.rerender(row("second"));
+    view.rerender(row("first"));
+    expect(split()).toHaveAttribute("aria-pressed", "false");
   });
 
   it("renders omitted large diffs", () => {

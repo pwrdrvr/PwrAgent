@@ -23,6 +23,8 @@ export type TranscriptSearchPresentation = {
 export type TranscriptIndexedMatch = { rowId: string; occurrence: number };
 
 export type TranscriptSearchResults = {
+  complete: boolean;
+  ordinalOf: (hit: TranscriptIndexedMatch) => number | undefined;
   length: number;
   at: (ordinal: number) => TranscriptIndexedMatch | undefined;
   hasTurn: (turnId: string) => boolean;
@@ -44,9 +46,24 @@ export type TranscriptWindowNavigation = {
 };
 const windows = new WeakMap<Element, TranscriptWindowNavigation>();
 
+const registrationEvent = "pwragent-transcript-window-change";
+
+export function subscribeTranscriptWindow(container: Element | null, listener: () => void) {
+  container?.addEventListener(registrationEvent, listener);
+  return () => container?.removeEventListener(registrationEvent, listener);
+}
+
 export function registerTranscriptWindow(content: Element, navigation: TranscriptWindowNavigation) {
   windows.set(content, navigation);
-  return () => { windows.delete(content); };
+  // The row model can be replaced in one commit. Notify after cleanup and
+  // registration so subscribers observe the final search owner for that commit.
+  const parent = content.parentElement;
+  const notify = () => parent?.dispatchEvent(new Event(registrationEvent, { bubbles: true }));
+  notify();
+  return () => {
+    windows.delete(content);
+    queueMicrotask(notify);
+  };
 }
 
 export function transcriptWindowIn(container: Element | null) {

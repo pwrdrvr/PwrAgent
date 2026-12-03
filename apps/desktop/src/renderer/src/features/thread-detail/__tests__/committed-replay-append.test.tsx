@@ -4,6 +4,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   appendTranscriptHistoryPage, combineTranscriptEntries, createTranscriptHistoryIndex, type LoadedTranscriptHistory,
 } from "../../../lib/segmented-transcript";
+import { recordTranscriptAppend } from "../../../lib/transcript-append";
+import { anchorTurnUsageEntries } from "@pwragent/shared/thread-usage-display";
 import { TranscriptHeightIndex } from "../transcript-height-index";
 import { transcriptWindowIn } from "../transcript-window-navigation";
 import { TranscriptList } from "../TranscriptList";
@@ -13,6 +15,11 @@ import { useTranscriptWindow } from "../useTranscriptWindow";
 vi.mock("../transcript-render-items", async (original) => {
   const actual = await original<typeof import("../transcript-render-items")>();
   return { ...actual, buildTranscriptRenderItems: vi.fn(actual.buildTranscriptRenderItems) };
+});
+
+vi.mock("@pwragent/shared/thread-usage-display", async (original) => {
+  const actual = await original<typeof import("@pwragent/shared/thread-usage-display")>();
+  return { ...actual, anchorTurnUsageEntries: vi.fn(actual.anchorTurnUsageEntries) };
 });
 
 afterEach(() => {
@@ -63,4 +70,22 @@ it("extends the projected rows and measured height index within a one-entry-per-
   expect(oldRowReads).toBe(0);
   expect(grow).toHaveBeenCalledTimes(size);
   expect(transcriptWindowIn(view.container)!.rows[0]).toBe(firstRow);
+});
+
+it("anchors a usage-bearing replay once with its overlay and restores replay order when the overlay leaves", () => {
+  const turn = { id: "one" };
+  const total: AppServerThreadEntry = { type: "activity", id: "usage", summary: "Turn usage:", details: [], turn };
+  const entries: AppServerThreadEntry[] = [total, { type: "message", role: "user", text: "Prompt", id: "prompt", turn }];
+  const overlay: AppServerThreadEntry = { type: "activity", id: "overlay", summary: "Pending", details: [], turn };
+  const base = { entries, loading: false, loadingMore: false, onLoadOlder };
+  const view = render(<TranscriptList {...base} pendingActivityEntry={overlay} />);
+  const calls = vi.mocked(anchorTurnUsageEntries).mock.calls;
+  expect(calls.map(([input]) => input.length)).toEqual([3]);
+  const appended = recordTranscriptAppend(entries, [...entries,
+    { type: "message" as const, role: "assistant" as const, text: "Result", id: "answer", turn },
+  ]);
+  view.rerender(<TranscriptList {...base} entries={appended} pendingActivityEntry={overlay} />);
+  expect(calls.map(([input]) => input.length)).toEqual([3, 4]);
+  view.rerender(<TranscriptList {...base} entries={appended} />);
+  expect([...view.container.querySelectorAll("[data-entry-id]")].map(node => node.getAttribute("data-entry-id"))).toEqual(["prompt", "answer", "usage"]);
 });

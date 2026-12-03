@@ -3,13 +3,14 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type ReactElement,
   type RefObject,
 } from "react";
 import { CloseIcon, SearchIcon } from "../../icons";
 import { transcriptMatchRanges as collectMatchRanges } from "./TranscriptSearchIndex";
-import { transcriptWindowIn, type TranscriptSearchResults } from "./transcript-window-navigation";
+import { subscribeTranscriptWindow, transcriptWindowIn, type TranscriptSearchResults } from "./transcript-window-navigation";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 const HIGHLIGHT_ALL = "thread-find";
@@ -85,6 +86,7 @@ function clearHighlights(): void {
 type FindMatch = { range?: Range; rowId?: string; occurrence?: number };
 
 type FindResults = {
+  pending?: boolean;
   length: number;
   ranges: Range[];
   at: (ordinal: number) => FindMatch | undefined;
@@ -125,6 +127,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   // The query the current `matches` were collected for, so the recompute below
   // can tell "the operator retyped" from "the transcript moved under us".
   const collectedQueryRef = useRef(query);
+  const partialSelection = useRef<{ query: string; rowId: string; occurrence: number }>(undefined);
   // Updated synchronously by the matching effect before the paging effect
   // runs. Reading this ref avoids requesting an older page for a query that
   // already matched the visible DOM but whose `targetFound` state update has
@@ -177,6 +180,11 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
     }
   }, [props.initialQuery]);
 
+  const subscribeWindow = useCallback((listener: () => void) =>
+    subscribeTranscriptWindow(props.containerRef.current, listener), [props.containerRef]);
+  const readWindow = useCallback(() => transcriptWindowIn(props.containerRef.current)?.search, [props.containerRef]);
+  const windowSearch = useSyncExternalStore(subscribeWindow, readWindow);
+
   // Recompute matches when the query or the underlying transcript changes.
   useEffect(() => {
     const container = props.containerRef.current;
@@ -186,7 +194,6 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       targetFoundRef.current = false;
       return;
     }
-    const navigation = transcriptWindowIn(container);
     let indexed: TranscriptSearchResults | undefined;
     let live = true;
     const refresh = () => {
@@ -208,6 +215,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
           }
         }
         result = {
+          pending: !index.complete,
           length: index.length + tail.length,
           ranges,
           firstInTurn: index.firstInTurn,
@@ -224,36 +232,40 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
         collectedQueryRef.current = query;
         setActiveIndex(0);
       } else {
-        setActiveIndex(current => current < result.length ? current : 0);
+        const selected = partialSelection.current;
+        const ordinal = selected?.query === query ? indexed?.ordinalOf(selected) : undefined;
+        setActiveIndex(current => ordinal ?? (current < result.length ? current : 0));
       }
       const anchorPresent = props.turnId && query === seededRef.current && (
         indexed?.hasTurn(props.turnId)
         || container.querySelector(`[data-turn-id="${CSS.escape(props.turnId)}"]`)
       );
       const found = Boolean(anchorPresent || result.length);
-      targetFoundRef.current = found;
+      targetFoundRef.current = found || Boolean(result.pending);
       setTargetFound(found);
     };
-    if (!navigation || !query) {
+    if (!windowSearch || !query) {
       refresh();
       return;
     }
-    // Wait for all loaded rows before picking the first match or requesting
-    // older history. An unmounted match precedes the visible tail.
+    // Start paging only after the index has exhausted the loaded history.
     targetFoundRef.current = true;
-    navigation.search({ query, report: counts => {
-      const firstIndex = indexed === undefined;
+    setMatches(current => current.matchedQuery === query ? current : {
+      matches: { ...visibleResults([]), pending: true }, matchedQuery: query,
+    });
+    windowSearch({ query, report: counts => {
+      const becameComplete = counts.complete && !indexed?.complete;
       indexed = counts;
       refresh();
       // A completed empty index must re-arm pagination even when the
       // preceding query also had zero hits.
-      if (firstIndex && !targetFoundRef.current) setSearchRevision(n => n + 1);
+      if (becameComplete && !targetFoundRef.current) setSearchRevision(n => n + 1);
     } });
     return () => {
       live = false;
-      navigation.search();
+      windowSearch();
     };
-  }, [query, props.refreshKey, props.containerRef, props.turnId]);
+  }, [query, props.refreshKey, props.containerRef, props.turnId, windowSearch]);
 
   // Paint the highlights, and scroll the active match into view only when the
   // operator asked for it. This effect re-runs on every transcript change —
@@ -269,6 +281,8 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       && scrollIntent.query === matchedQuery && scrollIntent.index === activeIndex;
     CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...matches.ranges));
     const active = matches.at(activeIndex);
+    partialSelection.current = matches.pending && active?.rowId
+      ? { query: matchedQuery, rowId: active.rowId, occurrence: active.occurrence ?? 0 } : undefined;
     if (!active) {
       CSS.highlights.delete(HIGHLIGHT_ACTIVE);
       return;
@@ -475,10 +489,13 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
         return;
       }
       const index = (activeIndex + delta + matches.length) % matches.length;
+      const hit = matches.at(index);
+      partialSelection.current = matches.pending && hit?.rowId
+        ? { query, rowId: hit.rowId, occurrence: hit.occurrence ?? 0 } : undefined;
       setScrollIntent({ query, index });
       setActiveIndex(index);
     },
-    [activeIndex, matches.length, query],
+    [activeIndex, matches, query],
   );
 
   // Typing is the operator asking to be taken to a match, so it arms the scroll.
@@ -511,9 +528,11 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       ? ""
       : count > 0
         ? `${activeIndex + 1} of ${count}`
-        : searchingOlder
-          ? "Searching older messages…"
-          : "No matches";
+        : matches.pending
+          ? "Searching…"
+          : searchingOlder
+            ? "Searching older messages…"
+            : "No matches";
 
   return (
     <div className="thread-find" role="search" aria-label="Find in thread">

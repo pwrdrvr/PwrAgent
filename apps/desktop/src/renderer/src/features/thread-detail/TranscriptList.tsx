@@ -689,14 +689,23 @@ export function TranscriptList(props: TranscriptListProps) {
   );
   const launchedRecordById = preparedLaunched.byId;
 
+  const replayOnly = !props.pendingPlanEntry && !props.pendingActivityEntry
+    && !props.pendingProtocolActivityEntries?.length && !props.pendingUsageActivityEntry && !pendingPosition
+    && !props.transientMessages?.length && !props.transientMessage && !props.permissionTransitions?.length
+    && !props.messagingBindingTransitions?.length && !props.questionnaireActivities?.length
+    && !props.turnFailures?.length && !props.rewinds?.length && !preparedLaunched.syntheticEntries.length;
   const replayRef = useRef<{
     entries: AppServerThreadEntry[];
-    anchored: AppServerThreadEntry[];
+    anchored?: AppServerThreadEntry[];
     totalTurns: Set<string>;
     replyPairs: Array<[string, string]>;
   }>(undefined);
   const replay = useMemo(() => {
     const previous = replayRef.current;
+    if (previous?.entries === props.entries) {
+      if (!replayOnly || previous.anchored) return previous;
+      return { ...previous, anchored: previous.totalTurns.size ? anchorTurnUsageEntries(props.entries) : props.entries };
+    }
     const append = previous && isTranscriptAppend(previous.entries, props.entries);
     const changed = append ? props.entries.slice(previous.entries.length) : props.entries;
     let totalTurns = append ? previous.totalTurns : new Set<string>();
@@ -717,19 +726,22 @@ export function TranscriptList(props: TranscriptListProps) {
       }
     }
     const replyPairs = append ? (replies.length ? previous.replyPairs.concat(replies) : previous.replyPairs) : replies;
-    let anchored = props.entries;
-    if (needsAnchor) anchored = anchorTurnUsageEntries(anchored);
-    else if (append && previous.anchored !== previous.entries) anchored = appendTranscriptSnapshot(previous.anchored, changed);
+    let anchored: AppServerThreadEntry[] | undefined;
+    if (replayOnly) {
+      if (needsAnchor || (totalTurns.size && !previous?.anchored)) {
+        anchored = anchorTurnUsageEntries(props.entries);
+      } else if (append && previous.anchored && previous.anchored !== previous.entries) {
+        anchored = appendTranscriptSnapshot(previous.anchored, changed);
+      } else {
+        anchored = props.entries;
+      }
+    }
     return { entries: props.entries, anchored, totalTurns, replyPairs };
-  }, [props.entries]);
+  }, [props.entries, replayOnly]);
   useLayoutEffect(() => { replayRef.current = replay; }, [replay]);
 
   const transcriptEntries = useMemo(() => {
-    if (!props.pendingPlanEntry && !props.pendingActivityEntry
-      && !props.pendingProtocolActivityEntries?.length && !props.pendingUsageActivityEntry && !pendingPosition
-      && !props.transientMessages?.length && !props.transientMessage && !props.permissionTransitions?.length
-      && !props.messagingBindingTransitions?.length && !props.questionnaireActivities?.length
-      && !props.turnFailures?.length && !props.rewinds?.length && !preparedLaunched.syntheticEntries.length) {
+    if (replayOnly && replay.anchored) {
       return replay.anchored;
     }
     const entries = [...props.entries];
@@ -780,6 +792,7 @@ export function TranscriptList(props: TranscriptListProps) {
   }, [
     canLoadOlder,
     preparedLaunched.syntheticEntries,
+    replayOnly,
     replay.anchored,
     props.entries,
     props.pendingActivityEntry,
@@ -1080,7 +1093,7 @@ export function TranscriptList(props: TranscriptListProps) {
         id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
         key: item.type === "entry" ? JSON.stringify(["entry", item.entry.id, occurrence])
           : JSON.stringify(["group", item.id, groupOccurrence]),
-        searchIdentity: item.type === "entry" ? item.entry : item.entries,
+        searchIdentity: item.type === "entry" ? item.entry : item,
         entryId: item.type === "entry" ? item.entry.id : undefined,
         turnId: turn?.id,
         turnTime: turn?.completedAt ?? turn?.startedAt,

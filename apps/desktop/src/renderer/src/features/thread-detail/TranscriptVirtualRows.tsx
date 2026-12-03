@@ -2,6 +2,7 @@ import {
   Fragment, useCallback, useLayoutEffect, useMemo, useReducer, useRef, useState,
   type ReactElement, type ReactNode, type RefObject,
 } from "react";
+import { ModalOwner } from "../../lib/useModalDialog";
 import { isRecordedTranscriptAppend } from "../../lib/transcript-append";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { isSidebarResizing, subscribeSidebarResizing } from "../../lib/sidebar-resize-signal";
@@ -27,6 +28,13 @@ type Props = {
   onWindowCommit: () => void;
   children: ReactNode;
 };
+
+function TranscriptRowOwner({ id, retain, children }: {
+  id: string; retain: (id: string) => () => void; children: ReactNode;
+}) {
+  const retainOwner = useCallback(() => retain(id), [id, retain]);
+  return <ModalOwner.Provider value={retainOwner}>{children}</ModalOwner.Provider>;
+}
 
 export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searchPresentation, renderRow, mountedIds, glued, onWindowCommit, children }: Props) {
   const enabled = rows.length > TRANSCRIPT_WINDOW_THRESHOLD;
@@ -75,6 +83,18 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
   const [search, setSearch] = useState<TranscriptWindowSearch>();
   const pending = useRef<{ id: string; landed: (row: HTMLElement) => void } | undefined>(undefined);
   const [, invalidateWindow] = useReducer((revision: number) => revision + 1, 0);
+  const [modalOwners, setModalOwners] = useState(() => new Map<string, number>());
+  const retainModalOwner = useCallback((id: string) => {
+    const update = (delta: number) => setModalOwners(current => {
+      const next = new Map(current);
+      const count = (next.get(id) ?? 0) + delta;
+      if (count) next.set(id, count);
+      else next.delete(id);
+      return next;
+    });
+    update(1);
+    return () => update(-1);
+  }, []);
   const viewport = anchor.current;
   const position = viewport.id ? model.positionOf(viewport.id) : undefined;
   const top = position === undefined || glued.current
@@ -95,12 +115,12 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     if (start !== undefined && end !== undefined) {
       for (let i = start; i <= end; i++) indices.add(i);
     }
-    for (const id of pins) {
+    for (const id of [...pins, ...modalOwners.keys()]) {
       const index = model.positionOf(id);
       if (index !== undefined) indices.add(index);
     }
     return [...indices].sort((a, b) => a - b);
-  }, [first, last, model, pins, searchPin, selected]);
+  }, [first, last, model, modalOwners, pins, searchPin, selected]);
   const mounted = useMemo(() => visible.map(i => rows[i]!.id), [rows, visible]);
   const renderRememberedRow = useCallback((i: number) => {
     const { id } = rows[i]!;
@@ -109,8 +129,12 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
       state = new Set();
       disclosures.current.set(id, state);
     }
-    return <TranscriptDisclosures.Provider key={id} value={state}>{renderRow(i)}</TranscriptDisclosures.Provider>;
-  }, [renderRow, rows]);
+    return (
+      <TranscriptRowOwner key={id} id={id} retain={retainModalOwner}>
+        <TranscriptDisclosures.Provider value={state}>{renderRow(i)}</TranscriptDisclosures.Provider>
+      </TranscriptRowOwner>
+    );
+  }, [renderRow, retainModalOwner, rows]);
   const rendered = useMemo(() => visible.map(renderRememberedRow), [visible, renderRememberedRow]);
 
   const sync = useEventCallback(() => {
