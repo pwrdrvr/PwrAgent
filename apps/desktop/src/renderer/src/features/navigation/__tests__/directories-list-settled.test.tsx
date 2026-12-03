@@ -206,3 +206,19 @@ it("prefers selected-viewer-mount over selected-context so revealing a locally p
   expect(onSetDirectoryThreadsCollapsed).not.toHaveBeenCalled();
   expect(rebaseline).not.toHaveBeenCalled();
 });
+
+it.each(["settled", "snoozed"])("keeps the selected project root visible when its parent is %s in another project", (section) => {
+  const { threads, directories } = buildLargeDirectoryFixture({
+    directoryCount: 2, pinnedThreadsPerDirectory: 0, unpinnedThreadsPerDirectory: 1, directoryThreadsCollapsed: true,
+  });
+  const [parent, child] = threads;
+  if (section === "settled") parent!.settledAt = 1_000;
+  else parent!.snoozedUntil = Date.now() + 60_000;
+  child!.parentThreadId = parent!.id;
+  render(<DirectoriesList directories={directories} threads={threads}
+    selectedItemKey={buildThreadIdentityKey(child!.source, child!.id)}
+    onOpenLaunchpad={async () => undefined} onOpenThreadContextMenu={() => undefined}
+    onSelectThread={() => undefined} onSetDirectoryThreadsCollapsed={async () => undefined} />);
+  const list = screen.getByRole("list", { name: "Threads in Project 2" });
+  expect(within(list).getByText(child!.title)).toBeVisible();
+});

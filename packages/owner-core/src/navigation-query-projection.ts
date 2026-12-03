@@ -532,7 +532,12 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
       }
     }
   }
+  // Count an addition after filing it and a removal before dropping its filing.
+  if (added && isolatedMemberIsFiled(row, directory?.row, next, projection)) {
+    bytes += adjustFiledMember(projection, row, 1);
+  }
   bytes += adjustThreadCounts(counts, projection, row, sign, added ? next : index);
+  if (!added && projection.filedThreads.has(identity)) bytes += adjustFiledMember(projection, row, -1);
   const changedSignalKeys = new Set<string>();
   collectChangedKeys(index.inputRequestThreadKeys, nextIndexKeys, changedSignalKeys);
   collectChangedKeys(index.approvalRequestThreadKeys, nextApprovalKeys, changedSignalKeys);
@@ -546,11 +551,9 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
     bytes += adjustThreadCounts(counts, projection, other, -1, index);
     bytes += adjustThreadCounts(counts, projection, other, 1, next);
   }
-  const filingChanged = isSettledDirectoryRoot(row) || (row.parentThreadId && projection.filedThreads.size > 0);
-  if (filingChanged) bytes += refreshSidebarFiling(next, projection);
   const token = Symbol("navigation-index");
   snapshots.set(next, { ...previous, token, lensOrder: token, sharedThreads: threads, trays: undefined, acceleration: { projection },
-    bytes: previous.bytes + bytes, counts: filingChanged ? undefined : compactThreadCounts(counts), attentionDelta: undefined,
+    bytes: previous.bytes + bytes, counts: compactThreadCounts(counts), attentionDelta: undefined,
     rowOwners: row.parentThreadInstanceId ? snapshotRowOwners(next) : previous.rowOwners });
   return next;
 }
@@ -597,17 +600,9 @@ function adjustThreadCounts(
   const parent = parentIdentity(member, projection.parentCandidates);
   if (parent) {
     const id = identityKey(parent);
-    const before = projection.childCountByParent.get(id) ?? 0;
-    const count = before + sign;
-    bytes += 2 * id.length * (Number(Boolean(count)) - Number(Boolean(before)));
-    if (count) projection.childCountByParent.set(id, count);
-    else projection.childCountByParent.delete(id);
-    if (parent.ownerInstanceId) {
-      const before = projection.viewerChildCountByParent.get(id) ?? 0;
-      const viewerCount = before + sign;
-      bytes += 2 * id.length * (Number(Boolean(viewerCount)) - Number(Boolean(before)));
-      if (viewerCount) projection.viewerChildCountByParent.set(id, viewerCount);
-      else projection.viewerChildCountByParent.delete(id);
+    bytes += adjustChildCount(projection.childCountByParent, id, sign);
+    if (parent.ownerInstanceId && navigationIdentity(member).ownerInstanceId !== parent.ownerInstanceId) {
+      bytes += adjustChildCount(projection.viewerChildCountByParent, id, sign);
     }
   }
   const now = indexNow(index);
@@ -1066,12 +1061,57 @@ function settledThreadResolver(parentThreadOf: (thread: NavigationThreadSummary)
   };
 }
 
+/** The caller certified a single leaf and at most one project for this edit.
+ * Only a chain that reaches a settle needs its project boundary checked. */
+function isolatedMemberIsFiled(row: NavigationThreadSummary, directory: NavigationDirectorySummary | undefined,
+  index: NavigationQueryIndex, projection: ProjectionIndex): boolean {
+  if (isSettledDirectoryRoot(row)) return true;
+  if (!row.parentThreadId || !projection.filedThreads.size) return false;
+  const ancestors: string[] = [];
+  const reachesSettle = settledThreadResolver((thread) => {
+    const parent = parentIdentity(thread, projection.parentCandidates);
+    const ancestor = parent && projection.threadsByIdentity.get(identityKey(parent));
+    if (ancestor) ancestors.push(directoryThreadKey(ancestor));
+    return ancestor;
+  })(row);
+  if (!reachesSettle) return false;
+  return directory
+    ? ancestors.every((key) => directory.threadKeys.includes(key))
+    : !index.directories.some((project) => ancestors.some((key) => project.threadKeys.includes(key)));
+}
+
+function adjustChildCount(map: Map<string, number>, key: string, sign: number): number {
+  const before = map.get(key) ?? 0;
+  const after = before + sign;
+  if (after) map.set(key, after);
+  else map.delete(key);
+  return 2 * key.length * (Number(Boolean(after)) - Number(Boolean(before)));
+}
+
+function adjustFiledMember(projection: Pick<ProjectionIndex, "filedThreads" | "filedChildren" | "filedViewerChildren" | "parentCandidates">,
+  row: NavigationThreadSummary, sign: 1 | -1): number {
+  const key = threadKey(row);
+  if (sign === 1) projection.filedThreads.add(key);
+  else projection.filedThreads.delete(key);
+  let bytes = 2 * key.length * sign;
+  const parent = parentIdentity(row, projection.parentCandidates);
+  if (parent && isOrdinaryThread(row)) {
+    const parentKey = identityKey(parent);
+    bytes += adjustChildCount(projection.filedChildren, parentKey, sign);
+    if (parent.ownerInstanceId && navigationIdentity(row).ownerInstanceId !== parent.ownerInstanceId) {
+      bytes += adjustChildCount(projection.filedViewerChildren, parentKey, sign);
+    }
+  }
+  return bytes;
+}
+
 /** A thread stays eligible when any project presents it outside Settled. */
 function buildSidebarFiling(index: NavigationQueryIndex, projection: Pick<ProjectionIndex,
   "threadsByIdentity" | "threadsByLegacyKey" | "parentCandidates">) {
   const filedThreads = new Set<string>();
   const filedChildren = new Map<string, number>();
   const filedViewerChildren = new Map<string, number>();
+  const filing = { filedThreads, filedChildren, filedViewerChildren, parentCandidates: projection.parentCandidates };
   if (index.threads.some(isSettledDirectoryRoot)) {
     const placement = new Map<NavigationThreadSummary, boolean>();
     for (const directory of index.directories) {
@@ -1086,14 +1126,7 @@ function buildSidebarFiling(index: NavigationQueryIndex, projection: Pick<Projec
     });
     for (const row of index.threads) {
       if (!(placement.get(row) ?? unassigned(row))) continue;
-      filedThreads.add(threadKey(row));
-      const parent = parentIdentity(row, projection.parentCandidates);
-      if (!parent || !isOrdinaryThread(row)) continue;
-      const key = identityKey(parent);
-      filedChildren.set(key, (filedChildren.get(key) ?? 0) + 1);
-      if (parent.ownerInstanceId && navigationIdentity(row).ownerInstanceId !== parent.ownerInstanceId) {
-        filedViewerChildren.set(key, (filedViewerChildren.get(key) ?? 0) + 1);
-      }
+      adjustFiledMember(filing, row, 1);
     }
   }
   return { filedThreads, filedChildren, filedViewerChildren };
@@ -2431,13 +2464,13 @@ function buildHomeProjects(
   return homes;
 }
 
+function directoryThreadKey(thread: NavigationThreadSummary): string {
+  return thread.federation?.ref.target.scope === "remote"
+    ? federatedThreadIdentityKey(thread.federation.ref) : buildThreadIdentityKey(thread.source, thread.id);
+}
+
 function buildThreadsByLegacyKey(index: NavigationQueryIndex): Map<string, NavigationThreadSummary> {
-  return new Map(
-    index.threads.map((thread) => [
-      thread.federation?.ref.target.scope === "remote" ? federatedThreadIdentityKey(thread.federation.ref) : buildThreadIdentityKey(thread.source, thread.id),
-      thread,
-    ]),
-  );
+  return new Map(index.threads.map((thread) => [directoryThreadKey(thread), thread]));
 }
 
 function buildParentCandidates(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }): Map<string, NavigationThreadSummary[]> {

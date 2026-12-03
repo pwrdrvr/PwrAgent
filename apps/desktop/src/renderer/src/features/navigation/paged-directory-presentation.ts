@@ -14,43 +14,28 @@ export function isSettledThread(thread: Pick<NavigationThreadSummary, "pinnedRan
   return thread.settledAt !== undefined && !thread.pinnedRank;
 }
 
-/**
- * Whether live summaries file a thread in Settled: its own settle, or a
- * loaded ancestor's. Pages can lag a Settle or Unsettle; this does not.
- */
-function inSettledLive(thread: NavigationThreadSummary, threadsByKey: ReadonlyMap<string, NavigationThreadSummary>): boolean {
+/** A selected root can be detached by an older page. Follow live parents only
+ * within the project's admitted rows, using the same boundary as its owner. */
+function selectedProjectSection(
+  thread: NavigationThreadSummary,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+  projectRows: ReadonlyMap<string, number>,
+  now: number,
+): "active" | "snoozed" | "settled" {
   const seen = new Set<NavigationThreadSummary>();
-  for (let current: NavigationThreadSummary | undefined = thread; current && seen.size < 32 && !seen.has(current);) {
-    if (isSettledThread(current)) return true;
+  let snoozed = false;
+  for (let current: NavigationThreadSummary | undefined = thread; current && seen.size <= 32 && !seen.has(current);) {
+    if (isSettledThread(current)) return "settled";
+    if (isThreadSnoozed(current, now)) snoozed = true;
     seen.add(current);
     if (!current.parentThreadId) break;
     const owner: string | undefined = current.parentThreadInstanceId
       ?? (current.federation?.ref.target.scope === "remote" ? current.federation.ref.target.instanceId : undefined);
     const parentKey: string | undefined = owner ? federatedThreadIdentityKey({ target: { scope: "remote", instanceId: owner },
       backend: current.parentThreadBackend ?? current.source, threadId: current.parentThreadId }) : resolveThreadParentKey(current, threadsByKey);
-    current = parentKey ? threadsByKey.get(parentKey) : undefined;
+    current = parentKey && projectRows.has(parentKey) ? threadsByKey.get(parentKey) : undefined;
   }
-  return false;
-}
-
-/**
- * Whether live summaries file a thread in Snoozed: its own active snooze,
- * or a loaded ancestor's (when not settled).
- */
-function inSnoozedLive(
-  thread: NavigationThreadSummary,
-  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
-  now: number,
-): boolean {
-  const seen = new Set<NavigationThreadSummary>();
-  for (let current: NavigationThreadSummary | undefined = thread; current && seen.size < 32 && !seen.has(current);) {
-    if (isSettledThread(current)) return false;
-    if (isThreadSnoozed(current, now)) return true;
-    seen.add(current);
-    const parentKey: string | undefined = resolveThreadParentKey(current, threadsByKey);
-    current = parentKey ? threadsByKey.get(parentKey) : undefined;
-  }
-  return false;
+  return snoozed ? "snoozed" : "active";
 }
 
 /** A row's children still in its tray: the owner counts those settled or snoozed apart from it separately. */
@@ -272,10 +257,10 @@ export function buildPagedDirectoryPresentation(params: {
   // disclosure without claiming that it has a saved pin. Its section follows
   // live summaries: the selection's read can predate a Settle, Unsettle,
   // Snooze, or wake of the thread or a thread above it.
-  const selectedInSettled = selectedInDirectory !== undefined && !isPinnedThread(selectedInDirectory)
-    && inSettledLive(selectedInDirectory, params.threadsByKey);
-  const selectedInSnoozed = selectedInDirectory !== undefined && !selectedInSettled
-    && inSnoozedLive(selectedInDirectory, params.threadsByKey, now);
+  const selectedSection = selectedInDirectory
+    && selectedProjectSection(selectedInDirectory, params.threadsByKey, ordinaryChildCounts, now);
+  const selectedInSettled = selectedSection === "settled" && selectedInDirectory && !isPinnedThread(selectedInDirectory);
+  const selectedInSnoozed = selectedSection === "snoozed";
   const selectedUnpinnedThreads = directoryThreadsCollapsed && selectedInDirectory
     && !isPinnedThread(selectedInDirectory) && !selectedInSettled && !selectedInSnoozed
     ? [selectedInDirectory] : [];
