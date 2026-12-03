@@ -184,13 +184,14 @@ describe("NavigationDetailService", () => {
     vi.restoreAllMocks();
   });
 
-  async function selectedWithSubAgents({ gitStatus, backend = "codex", linkedDirectories, checkoutHibernation }: {
+  async function selectedWithSubAgents({ gitStatus, backend = "codex", linkedDirectories, checkoutHibernation, codexEnvironmentRuntime }: {
+    codexEnvironmentRuntime?: NavigationThreadSummary["codexEnvironmentRuntime"];
     gitStatus?: NavigationDirectoryGitStatus;
     backend?: AppServerBackendKind;
     linkedDirectories?: NavigationThreadSummary["linkedDirectories"];
     checkoutHibernation?: ReturnType<DesktopBackendRegistry["readCheckoutHibernation"]>;
   } = {}) {
-    const selected = { ...thread("selected"), source: backend, executionMode: "full-access" as const };
+    const selected = { ...thread("selected"), source: backend, codexEnvironmentRuntime, executionMode: "full-access" as const };
     if (gitStatus) selected.linkedDirectories = ["primary", "secondary", "tools"].map((name) => ({
       id: name, kind: "local", label: name, path: `/repo/${name}`,
     }));
@@ -214,6 +215,32 @@ describe("NavigationDetailService", () => {
     expect(Buffer.byteLength(JSON.stringify(detail))).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
     return { service, detail, request };
   }
+
+  it("keeps selection ready and returns every environment action run in bounded pages", async () => {
+    const actionRuns = Array.from({ length: 7 }, (_, index) => ({
+      runId: String(index), actionId: "dev", actionName: "Dev", command: "pnpm dev",
+      startedAt: index, status: "exited" as const, output: "\n".repeat(32_000),
+    }));
+    const runtime = { executionTarget: "local" as const, actionRuns };
+    const { detail, request, service } = await selectedWithSubAgents({ backend: "claude", codexEnvironmentRuntime: runtime });
+    expect(detail.thread?.codexEnvironmentRuntime?.actionRuns).toEqual(actionRuns.map(({ output: _output, ...run }) => run));
+    for (const bytes of [8_000, 16_000]) {
+      const smaller = { ...runtime, actionRuns: actionRuns.map((run) => ({ ...run, output: run.output.slice(0, bytes) })) };
+      const result = await selectedWithSubAgents({ backend: "claude", codexEnvironmentRuntime: smaller });
+      expect(Buffer.byteLength(JSON.stringify(result.detail))).toBe(Buffer.byteLength(JSON.stringify(detail)));
+    }
+    mocks.getThreadOverlayState.mockResolvedValue({ codexEnvironmentRuntime: runtime });
+    const received = [];
+    let cursor: string | undefined;
+    do {
+      const page = await service.readSelectedDetail({ ...request, collection: { name: "environmentActionRuns", cursor } });
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+      expect(page.collectionPage?.revision).toBe(detail.collections?.find(({ name }) => name === "environmentActionRuns")?.revision);
+      received.push(...page.collectionPage!.values.environmentActionRuns!);
+      cursor = page.collectionPage!.nextCursor;
+    } while (cursor);
+    expect(received).toEqual(actionRuns);
+  });
 
   it("reports an in-flight checkout retry during an exact detail refresh", async () => {
     const repositoryPath = mkdtempSync(path.join(os.tmpdir(), "pwragent-restore-detail-"));

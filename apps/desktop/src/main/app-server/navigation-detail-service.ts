@@ -1,3 +1,4 @@
+import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { createHash } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadPendingWakesList } from "@pwragent/shared/contracts/thread-pending-wakes";
@@ -343,7 +344,7 @@ export class NavigationDetailService {
     const prDemand: PrMetadataDemand = { priority: () => PR_METADATA_PRIORITY.selected, signal: options.signal };
     if (request.collection) {
       const name = request.collection.name;
-      if (name !== "prs" && name !== "stackLayers" && !NAVIGATION_DETAIL_COLLECTION_NAMES.includes(name)) {
+      if (name !== "prs" && name !== "stackLayers" && name !== "environmentActionRuns" && !NAVIGATION_DETAIL_COLLECTION_NAMES.includes(name)) {
         throw new NavigationQueryError("navigation_invalid_request", "Unknown selected-detail collection.");
       }
       const store = getDesktopOverlayStore();
@@ -364,7 +365,9 @@ export class NavigationDetailService {
         manifestRevision = stackCollection.revision;
       } else {
         const overlay = await store.getThreadOverlayState({ backend: summary.source, threadId: summary.id });
-        if (name === "prs") {
+        if (name === "environmentActionRuns") {
+          all = readCodexEnvironmentActionRuns(overlay?.codexEnvironmentRuntime ?? summary.codexEnvironmentRuntime);
+        } else if (name === "prs") {
           // Membership comes from the owner's overlay. Resolve status from
           // the registry just as for a compact row or exact configuration.
           const [thread] = await this.registry.canonicalizeNavigationThreadPullRequests([
@@ -490,7 +493,7 @@ export class NavigationDetailService {
       thread.primaryGitRepository ?? resolvePrimaryThreadRepoKey(thread, undefined, { demand: prDemand }),
       environmentCwd ? listCodexEnvironmentOptions(environmentCwd).catch(() => undefined) : undefined,
     ]);
-    const collections = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => name === "subAgents"
+    const collections: NonNullable<NavigationSelectedDetailResponse["collections"]> = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => name === "subAgents"
       ? { name, ...subAgentCollection }
       : {
           name, count: thread[name]?.length ?? 0,
@@ -508,6 +511,20 @@ export class NavigationDetailService {
       ...(workspaceHibernated ? { workspaceHibernated } : {}),
     };
     for (const name of NAVIGATION_DETAIL_COLLECTION_NAMES) delete configuration[name];
+    const runtime = configuration.codexEnvironmentRuntime;
+    if (runtime) {
+      const runs = readCodexEnvironmentActionRuns(runtime);
+      if (runs.some((run) => run.output !== undefined) || runtime.actionOutput !== undefined) {
+        const name = "environmentActionRuns";
+        collections.push({ name, count: runs.length, revision: revision({ ref: request.ref, name, values: runs }) });
+        // Stop controls and failure notices need lifecycle metadata immediately.
+        // Retained output uses the separately paged history, including for local IPC.
+        const { actionOutput: _legacyOutput, ...metadata } = runtime;
+        configuration.codexEnvironmentRuntime = {
+          ...metadata, actionRuns: runs.map(({ output: _output, ...run }) => run),
+        };
+      }
+    }
     // Live gate events and selected-detail refreshes must expose the same
     // helpers before persistence at turn end; active cards come from the
     // partial index, never from the thread's whole card history.

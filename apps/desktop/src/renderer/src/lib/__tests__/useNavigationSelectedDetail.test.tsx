@@ -65,6 +65,31 @@ it("keeps composer configuration ready while independent history pages load", as
   unmount();
 });
 
+it("keeps current action controls while logs load and drops the previous history on refresh", async () => {
+  const run = { runId: "dev-1", actionId: "dev", actionName: "Dev", command: "pnpm dev", status: "started" as const, startedAt: 1 };
+  const configured = detail("running");
+  configured.thread!.codexEnvironmentRuntime = { executionTarget: "local", actionRuns: [run] };
+  configured.collections = [{ name: "environmentActionRuns", count: 1, revision: "logs" }];
+  const cleared = detail("cleared");
+  cleared.thread!.codexEnvironmentRuntime = { executionTarget: "local", actionRuns: [] };
+  const logs = deferred<NavigationSelectedDetailResponse>();
+  const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>()
+    .mockResolvedValueOnce(configured).mockReturnValueOnce(logs.promise).mockResolvedValueOnce(cleared);
+  const api: DesktopApi = { getNavigationSelectedDetail: read };
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref }));
+  const runtime = () => result.current.state?.detail?.thread?.codexEnvironmentRuntime;
+  await waitFor(() => expect(result.current.state?.collectionReadiness).toBe("loading"));
+  expect(result.current.state?.readiness).toBe("ready");
+  expect(runtime()?.actionRuns).toEqual([run]);
+  const withOutput = { ...run, output: "ready" };
+  await act(async () => logs.resolve({ ...detail("logs"), collectionPage: { name: "environmentActionRuns",
+    revision: "logs", complete: true, values: { environmentActionRuns: [withOutput] } } }));
+  await waitFor(() => expect(runtime()?.actionRuns).toEqual([withOutput]));
+  await act(() => result.current.refresh());
+  expect(runtime()?.actionRuns).toEqual([]);
+  unmount();
+});
+
 it.each([false, true])("keeps selected configuration ready through unrelated sidebar enrichment (peer: %s)", async (remote) => {
   let listener: ((event: AgentEvent) => void) | undefined;
   const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>().mockResolvedValue(detail("initial"));

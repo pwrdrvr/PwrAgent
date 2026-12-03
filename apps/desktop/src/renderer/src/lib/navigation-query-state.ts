@@ -3,12 +3,27 @@ import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federatio
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationIdentity,
+  NavigationDetailCollections,
+  NavigationThreadSummary,
   NavigationQueryAnchor,
   NavigationQueryEntry,
   NavigationQueryPage,
   NavigationQueryRequest,
   NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
+
+export function hydrateSelectedCollections(
+  thread: NavigationThreadSummary,
+  values: NavigationDetailCollections,
+): NavigationThreadSummary {
+  const { environmentActionRuns, ...collections } = values;
+  return {
+    ...thread, ...collections,
+    ...(environmentActionRuns && thread.codexEnvironmentRuntime ? {
+      codexEnvironmentRuntime: { ...thread.codexEnvironmentRuntime, actionRuns: environmentActionRuns },
+    } : {}),
+  };
+}
 
 /** One resource's loaded range; it never represents the owner's population. */
 export type NavigationPageState = {

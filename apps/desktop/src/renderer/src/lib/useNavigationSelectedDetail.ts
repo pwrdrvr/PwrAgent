@@ -17,6 +17,7 @@ import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, readNavigationSidebarEnri
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import {
   applyNavigationSelectedDetail,
+  hydrateSelectedCollections,
   navigationIdentitiesEqual,
   navigationIdentityKey,
   selectNavigationIdentity,
@@ -112,7 +113,13 @@ export function useNavigationSelectedDetail(params: {
         collectionsRef.current = { identity: collectionIdentity, values: {}, revisions: new Map() };
         collectionPagesRef.current.clear();
       }
-      if (next.detail?.thread) next.detail = { ...next.detail, thread: { ...next.detail.thread, ...collectionsRef.current.values } };
+      // Never restore stale run status or output over fresh composer controls.
+      const runsRevision = detail.collections?.find(({ name }) => name === "environmentActionRuns")?.revision;
+      if (!runsRevision || collectionsRef.current.revisions.get("environmentActionRuns") !== runsRevision) {
+        delete collectionsRef.current.values.environmentActionRuns;
+        collectionsRef.current.revisions.delete("environmentActionRuns");
+      }
+      if (next.detail?.thread) next.detail = { ...next.detail, thread: hydrateSelectedCollections(next.detail.thread, collectionsRef.current.values) };
       pullRequestKeysRef.current = new Set(next.detail?.thread?.prs?.map(buildPullRequestStatusKey));
       currentRef.current = next;
       setState(next);
@@ -181,7 +188,7 @@ export function useNavigationSelectedDetail(params: {
             collectionsRef.current.revisions.set(manifest.name, manifest.revision);
             collectionPagesRef.current.delete(manifest.name);
             const current = currentRef.current!;
-            publish({ detail: { ...current.detail!, thread: { ...current.detail!.thread!, ...collectionsRef.current.values } } });
+            publish({ detail: { ...current.detail!, thread: hydrateSelectedCollections(current.detail!.thread!, collectionsRef.current.values) } });
           }
           publish({ collectionReadiness: "ready" });
         } catch (error) {
