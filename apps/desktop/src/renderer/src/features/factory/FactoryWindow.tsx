@@ -807,12 +807,14 @@ function FactoryBoard(props: {
             if (scope) void readScope(scope, undefined, true);
           }} />
       </header>
+      {/* Banners are for conditions the operator must act on or know about.
+          Routine reads report in the toolbar's refresh slot, so they never
+          push the board down and snap it back. */}
       {props.listError ? <p className="factory-banner" role="alert">Could not load registered projects.</p> : null}
       {!online ? <p className="factory-banner">Network offline. Local branch evidence is still available.</p> : null}
       {error ? <p className="factory-banner" role="alert">{error}{board ? " Showing last confirmed evidence." : ""}</p> : null}
       {autopilotError ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
       {autopilotNotice ? <p className="factory-banner" role="status">{autopilotNotice}</p> : null}
-      {pending ? <p className="factory-banner" role="status">Reading Factory evidence…</p> : null}
 
       {props.showPolicy ? (
         matchedAutopilotSnapshot ? (
