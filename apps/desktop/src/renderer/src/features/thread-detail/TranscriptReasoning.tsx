@@ -33,7 +33,7 @@ type TranscriptReasoningProps = {
   threadLinkSource?: ThreadMarkdownProps["threadLinkSource"];
 };
 
-type ReasoningMarkdownContext = Omit<ThreadMarkdownProps, "text" | "variant" | "className">;
+type ReasoningMarkdownContext = Omit<ThreadMarkdownProps, "text" | "className">;
 
 /** Within this many pixels of the bottom counts as following the live edge. */
 const LIVE_EDGE_PX = 8;
