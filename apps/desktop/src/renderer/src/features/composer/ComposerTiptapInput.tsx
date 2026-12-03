@@ -18,7 +18,7 @@ import { recordRendererUpdate, RendererUpdateEvent } from "../../lib/renderer-up
 import Mention from "@tiptap/extension-mention";
 import StarterKit from "@tiptap/starter-kit";
 import { closeHistory } from "prosemirror-history";
-import { Plugin, PluginKey, TextSelection, type Transaction } from "prosemirror-state";
+import { Plugin, PluginKey, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
 import {
   EditorContent,
@@ -3928,6 +3928,46 @@ export const ComposerTiptapInput = forwardRef<
 
   editorRef.current = editor;
 
+  // A new editor opens on a draft the operator is coming back to, and the
+  // next keystroke continues it. ProseMirror starts a document's selection at
+  // its start, so handing focus to a fresh editor (a row click, a ⌘K jump)
+  // put the caret before the draft's first word. The caret moves to the end
+  // when such a handoff first focuses an editor, not when it mounts: the
+  // autocomplete triggers read the caret, so a draft ending in `$skill` or
+  // with a `#` on its last line would otherwise open its menu, and start a
+  // thread search, on an editor nobody is typing in. Only an untouched
+  // selection moves: a click or Tab places the caret itself, a selection set
+  // before the first focus stands, and a kept editor keeps its caret.
+  const settledCaretEditorsRef = useRef(new WeakSet<TiptapEditor>());
+  // A layout effect declared ahead of the controlled sync and selection
+  // requests below, so a selection they set on mount is already recorded.
+  useLayoutEffect(() => {
+    if (!editor) return;
+    const settled = settledCaretEditorsRef.current;
+    if (editor.isFocused) settled.add(editor);
+    const settle = (): void => {
+      settled.add(editor);
+    };
+    const settleOnSelection = ({ transaction }: { transaction: Transaction }): void => {
+      if (transaction.selectionSet) settled.add(editor);
+    };
+    editor.on("focus", settle);
+    editor.on("transaction", settleOnSelection);
+    return () => {
+      editor.off("focus", settle);
+      editor.off("transaction", settleOnSelection);
+    };
+  }, [editor]);
+  const placeCaretForFirstFocus = (target: TiptapEditor): void => {
+    const settled = settledCaretEditorsRef.current;
+    if (settled.has(target) || target.isDestroyed) return;
+    settled.add(target);
+    const { state } = target;
+    const end = Selection.atEnd(state.doc);
+    if (state.selection.eq(end)) return;
+    target.view.dispatch(state.tr.setSelection(end).setMeta("addToHistory", false));
+  };
+
   useEffect(() => {
     if (!editor) return;
     return getDesktopApi()?.onPasteWithoutFormattingRequested?.((text) => {
@@ -4361,6 +4401,7 @@ export const ComposerTiptapInput = forwardRef<
       ) {
         pendingExternalSignatureRef.current = propsSignature;
       }
+      if (editor) placeCaretForFirstFocus(editor);
       if (options?.synchronous) {
         // A committed-editor handoff must check ownership and apply focus in
         // one turn. Tiptap's command queues focus for the next animation frame.

@@ -14806,6 +14806,12 @@ button.stack-display__thread,
   outline: none;
 }
 
+/* Focus rests here only between a ⌘K jump and the composer taking it
+   (tabindex -1); a ring would trace the whole pane. */
+.app-main:focus {
+  outline: none;
+}
+
 /* Search reuses the shared thread title bar (ThreadPlaceholderHeader) for its
    chrome — MSG status, sidebar toggle, disabled rail toggle — via the
    `.thread-view` column layout. The section only owns the scrolling body

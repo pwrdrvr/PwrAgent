@@ -7671,6 +7671,121 @@ describe("App", () => {
     expect(row).toHaveFocus();
   });
 
+  // ⌘K, a query, Enter: the operator picked a thread to work in, so the
+  // keyboard lands in its composer. The palette used to hand focus back to
+  // whatever opened it, which is the previous thread's composer (replaced by
+  // the switch) or nothing, leaving the next keystroke nowhere.
+  it.each([
+    { opener: "previous composer", deferDetail: false },
+    { opener: "previous composer", deferDetail: true },
+    { opener: "nothing", deferDetail: false },
+  ])("focuses the jumped-to thread's composer after ⌘K from $opener, deferred detail=$deferDetail", async ({ opener, deferDetail }) => {
+    const detailReady = createDeferred<void>();
+    const threads = ["First thread", "Jump target"].map((title, index) => ({
+      id: `thread-${index + 1}`,
+      title,
+      titleSource: "explicit" as const,
+      source: "codex" as const,
+      threadStatus: "active" as const,
+      linkedDirectories: [],
+      inbox: { inInbox: true, reason: "new-thread" as const },
+      updatedAt: 3_000 - index,
+    }));
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        ping: () => "pong",
+        listSkills: async () => ({ backend: "codex", fetchedAt: Date.now(), data: [] }),
+        listBackends: async () => ({
+          fetchedAt: Date.now(),
+          backends: [{
+            kind: "codex",
+            label: "Codex app server",
+            available: true,
+            methods: ["thread/list", "thread/read", "turn/start"],
+            capabilities: {
+              listThreads: true,
+              createThread: false,
+              resumeThread: true,
+              renameThread: true,
+              readThread: true,
+              startTurn: true,
+              interruptTurn: true,
+              steerTurn: false,
+              transcriptPagination: true,
+              toolUse: false,
+              approvalRequests: false,
+              multiDirectoryThreads: true,
+            },
+            executionModes: [{ mode: "default", label: "Default Access", available: true, isDefault: true }],
+          }],
+        }),
+        getNavigationSnapshot: async () => ({
+          backend: "all",
+          fetchedAt: Date.now(),
+          unchanged: false,
+          inboxThreadKeys: threads.map((thread) => `codex:${thread.id}`),
+          directories: [],
+          threads,
+        }),
+        markThreadSeen: async ({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }) => ({
+          backend, threadId, seenAt: Date.now(),
+        }),
+        onAgentEvent: () => () => undefined,
+        onWindowFocus: () => () => undefined,
+        platform: "darwin",
+        readThread: async ({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }) => ({
+          backend,
+          fetchedAt: Date.now(),
+          threadId,
+          replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+        }),
+      }),
+    });
+    const api = (window as Window & { pwragent?: DesktopApi }).pwragent!;
+    const readSelectedDetail = api.getNavigationSelectedDetail!;
+    api.getNavigationSelectedDetail = async (...args) => {
+      if (args[0].ref.threadId === "thread-2" && deferDetail) {
+        await detailReady.promise;
+      }
+      return readSelectedDetail(...args);
+    };
+    // jsdom has no scrollIntoView, and the jump reveals the row with it.
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    onTestFinished(() => {
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", descriptor);
+      else delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    });
+    await renderThreadApp();
+    await screen.findByRole("heading", { level: 2, name: "First thread" });
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Reply" })).toBeEnabled());
+    if (opener === "previous composer") {
+      act(() => screen.getByRole("textbox", { name: "Reply" }).focus());
+    } else {
+      act(() => (document.activeElement as HTMLElement | null)?.blur());
+    }
+
+    fireEvent.keyDown(window, { metaKey: true, code: "KeyK", key: "k" });
+    const dialog = await screen.findByRole("dialog", { name: "Jump to thread or project" });
+    const field = within(dialog).getByRole("textbox", { name: "Jump to thread or project" });
+    await waitFor(() => expect(field).toHaveFocus());
+    fireEvent.change(field, { target: { value: "Jump target" } });
+    await within(dialog).findByRole("option", { name: /Jump target/ });
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(screen.queryByRole("dialog", { name: "Jump to thread or project" })).toBeNull();
+    await screen.findByRole("heading", { level: 2, name: "Jump target" });
+    if (deferDetail) {
+      act(() => detailReady.resolve());
+    }
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Reply" })).toHaveFocus());
+  });
+
   it.each(["ready", "pending"])("skips the archived thread after automatic fallback with %s selected detail", async (detailState) => {
     const bDetail = createDeferred<void>();
     const listeners = new Set<(event: AgentEvent) => void>();
