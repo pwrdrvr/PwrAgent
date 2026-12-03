@@ -263,6 +263,15 @@
   /* Warning surface variants (lower-alpha than --info-soft etc.). */
   --warning-surface-faint: color-mix(in srgb, var(--status-warning) 4.5%, transparent);
   --warning-surface: color-mix(in srgb, var(--status-warning) 8%, transparent);
+  --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
+
+  /* Factory Timeline dwell buckets (PWR-280). Status hues only; the accent is
+     reserved for "Needs you", the one bucket requiring operator action. */
+  --dwell-agent: var(--status-ok);
+  --dwell-ci: var(--info-text);
+  --dwell-review: var(--text-secondary);
+  --dwell-you: var(--accent);
+  --dwell-blocked: var(--text-muted);
 
   /* Danger base — distinct hue from --status-error. Foundation for
      --danger-soft (24%) and per-usage variants. */
@@ -569,6 +578,7 @@
   /* The same amber for any warning read as text: 4.7:1 on the warning chip,
      where --status-warning is 3.8:1. */
   --status-warning-text: #925a00;
+  --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
 
   /* Button text on accent flips: white reads better on the darker
      light-theme accent (vs. near-black on the brighter dark-theme one). */
@@ -50717,9 +50727,15 @@ button.details-row {
    lies past it.
 
    The band is a scroll-state container and its own ::before / ::after are
-   the fades: sticky to the scrollport edges, zero net height (each pulls
-   back its own height plus the band's gap), and shown by a scroll-state
-   query. The query is re-evaluated on every layout, so a band that drains
+   the fades: sticky to the scrollport edges, shown by a scroll-state query,
+   and boxes of zero height (each margin pulls back only the band's gap).
+   Each paints its 24px gradient outside that box with `border-image-outset`,
+   which is ink overflow and never scrollable. A fade that was a 24px box
+   reached past a band holding one 17px line, such as a dictation message,
+   so the band scrolled by 4px, its bottom fade came on, and the line was
+   cut. `renderer-layout/composer-band.spec.ts` checks this in real layout.
+
+   The query is re-evaluated on every layout, so a band that drains
    below its cap while scrolled to the end drops the fade with it. A
    scroll-driven `animation-timeline: scroll(self)` mask was tried first and
    does not: Chromium holds the last value of a timeline that goes inactive,
@@ -50744,7 +50760,9 @@ button.details-row {
   position: sticky;
   z-index: 2;
   flex-shrink: 0;
-  height: 24px;
+  height: 0;
+  border-image-slice: 0 fill;
+  border-image-width: 0;
   pointer-events: none;
   opacity: 0;
   transition: opacity 140ms ease;
@@ -50753,23 +50771,25 @@ button.details-row {
 .composer__band::before,
 .star-map-chat-card__band::before {
   top: 0;
-  margin-bottom: calc(-24px - var(--rail-band-gap));
-  background: linear-gradient(
+  margin-bottom: calc(-1 * var(--rail-band-gap));
+  border-image-source: linear-gradient(
     to bottom,
     var(--rail-band-fade-color) 0%,
     transparent 100%
   );
+  border-image-outset: 0 0 24px;
 }
 
 .composer__band::after,
 .star-map-chat-card__band::after {
   bottom: 0;
-  margin-top: calc(-24px - var(--rail-band-gap));
-  background: linear-gradient(
+  margin-top: calc(-1 * var(--rail-band-gap));
+  border-image-source: linear-gradient(
     to top,
     var(--rail-band-fade-color) 0%,
     transparent 100%
   );
+  border-image-outset: 24px 0 0;
 }
 
 @container scroll-state(scrollable: top) {
@@ -59484,6 +59504,15 @@ select.composer__review-input {
   margin: 0;
 }
 
+/* The `org/repo` prefix sits in a track that collapses under a min-content
+   constraint, so the chip's min-content is its dot, number and badges. The
+   row's chip track can then hold the number whole while the prefix still
+   fills whatever room is left. */
+.review-pr-picker__row .pr-chip__label:has(> .pr-chip__repo) {
+  display: inline-grid;
+  grid-template-columns: minmax(0, max-content) max-content;
+}
+
 .review-pr-picker__text {
   display: flex;
   min-width: 0;
@@ -59520,6 +59549,10 @@ select.composer__review-input {
   cursor: pointer;
   font-size: 11px;
   line-height: 18px;
+  white-space: nowrap;
+}
+
+.review-pr-picker__age-when {
   white-space: nowrap;
 }
 
@@ -59969,8 +60002,11 @@ select.composer__review-input {
     max-height: min(192px, 24dvh);
   }
 
+  /* The chip track never drops below the chip's number and badges; at the
+     narrow floor the age wraps (`opened` / `Nov 26`) before a 7-digit
+     number clips. */
   .review-pr-picker__row {
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(min-content, 1fr) auto;
     row-gap: 2px;
     padding: 5px 6px;
   }
@@ -59991,11 +60027,16 @@ select.composer__review-input {
     grid-column: 3;
     grid-row: 1;
     justify-self: end;
+    text-align: end;
+    white-space: normal;
   }
 
+  /* Inline-size containment keeps the nowrap title and branch out of the
+     chip track's min-content; the text still stretches across the row. */
   .review-pr-picker__text {
     grid-column: 2 / -1;
     grid-row: 2;
+    contain: inline-size;
   }
 }
 

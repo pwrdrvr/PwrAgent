@@ -1,7 +1,9 @@
+import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { createHash } from "node:crypto";
-import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadPendingWakesList } from "@pwragent/shared/contracts/thread-pending-wakes";
 import type {
+  NavigationIdentity,
   NavigationQueueProjection,
   NavigationQueueProjectionRequest,
   NavigationLaunchpadConfiguration,
@@ -199,11 +201,56 @@ export type NavigationDetailRegistry = Pick<
   | "resolveThread"
 >;
 
+type ActionHistorySnapshot = {
+  version: string;
+  values: ReturnType<typeof readCodexEnvironmentActionRuns>;
+  revision: string;
+  bytes: number;
+};
+
+const ACTION_HISTORY_CACHE_BYTES = 8 * 1024 * 1024;
+const ACTION_HISTORY_CACHE_THREADS = 32;
+
 export class NavigationDetailService {
+  private readonly actionHistories = new WeakMap<ReturnType<typeof getDesktopOverlayStore>, Map<string, ActionHistorySnapshot>>();
+
   constructor(
     private readonly registry: NavigationDetailRegistry = getDesktopBackendRegistry(),
     private readonly readStackLayers = readNavigationStackLayers,
   ) {}
+
+  private async readActionHistory(ref: NavigationIdentity, summary: Pick<AppServerThreadSummary, "source" | "id" | "codexEnvironmentRuntime">) {
+    const store = getDesktopOverlayStore();
+    const version = store.readEnvironmentActionRunsVersion(ref);
+    const key = JSON.stringify(ref);
+    const histories = this.actionHistories.get(store) ?? new Map<string, ActionHistorySnapshot>();
+    this.actionHistories.set(store, histories);
+    const cached = histories.get(key);
+    if (cached && cached.version === version) {
+      histories.delete(key);
+      histories.set(key, cached);
+      return cached;
+    }
+    const overlay = await store.getThreadOverlayState({ backend: summary.source, threadId: summary.id });
+    const runtime = overlay?.codexEnvironmentRuntime;
+    const values = readCodexEnvironmentActionRuns(runtime ?? summary.codexEnvironmentRuntime);
+    const serialized = JSON.stringify({ ref, name: "environmentActionRuns", values });
+    const result = { values, revision: createHash("sha256").update(serialized).digest("base64url") };
+    // Provider fallback has independent freshness. Transactions have no reusable stamp.
+    const bytes = Buffer.byteLength(serialized);
+    if (runtime && version !== undefined && bytes <= ACTION_HISTORY_CACHE_BYTES) {
+      histories.delete(key);
+      let total = bytes;
+      for (const entry of histories.values()) total += entry.bytes;
+      for (const [oldKey, entry] of histories) {
+        if (total <= ACTION_HISTORY_CACHE_BYTES && histories.size < ACTION_HISTORY_CACHE_THREADS) break;
+        histories.delete(oldKey);
+        total -= entry.bytes;
+      }
+      histories.set(key, { version, bytes, ...result });
+    }
+    return result;
+  }
 
   async readLaunchpadConfig(
     request: NavigationLaunchpadConfigRequest,
@@ -249,6 +296,7 @@ export class NavigationDetailService {
       agentPresetId: storedLaunchpad.agentPresetId,
       agentDraftMcpSelection: storedLaunchpad.agentDraftMcpSelection,
       mcpConnectionIds: storedLaunchpad.mcpConnectionIds,
+      draftEditId: options?.includeLocalAgentDraft ? storedLaunchpad.draftEditId : undefined,
       registeredAt: storedLaunchpad.registeredAt,
       settingsTouchedAt: storedLaunchpad.settingsTouchedAt,
       messagingToolUpdateMode: storedLaunchpad.messagingToolUpdateMode,
@@ -283,7 +331,7 @@ export class NavigationDetailService {
 
   async readSelectedDetail(
     request: NavigationSelectedDetailRequest,
-    options: { includePendingWakes?: boolean; signal?: AbortSignal } = {},
+    options: { includePendingWakes?: boolean; inlineEnvironmentActionRuns?: boolean; signal?: AbortSignal } = {},
   ): Promise<NavigationSelectedDetailResponse> {
     return await listingDiagnostics.trace("workflow", { query: "selected-detail" }, () => this.readSelectedDetailData(request, options));
   }
@@ -307,7 +355,7 @@ export class NavigationDetailService {
 
   private async readSelectedDetailData(
     request: NavigationSelectedDetailRequest,
-    options: { includePendingWakes?: boolean; signal?: AbortSignal },
+    options: { includePendingWakes?: boolean; inlineEnvironmentActionRuns?: boolean; signal?: AbortSignal },
   ): Promise<NavigationSelectedDetailResponse> {
     if (request.protocol !== NAVIGATION_QUERY_PROTOCOL_VERSION) {
       throw new NavigationQueryError(
@@ -342,7 +390,7 @@ export class NavigationDetailService {
     const prDemand: PrMetadataDemand = { priority: () => PR_METADATA_PRIORITY.selected, signal: options.signal };
     if (request.collection) {
       const name = request.collection.name;
-      if (name !== "prs" && name !== "stackLayers" && !NAVIGATION_DETAIL_COLLECTION_NAMES.includes(name)) {
+      if (name !== "prs" && name !== "stackLayers" && name !== "environmentActionRuns" && !NAVIGATION_DETAIL_COLLECTION_NAMES.includes(name)) {
         throw new NavigationQueryError("navigation_invalid_request", "Unknown selected-detail collection.");
       }
       const store = getDesktopOverlayStore();
@@ -361,6 +409,11 @@ export class NavigationDetailService {
         stackCollection = await this.readStackLayers(request.ref, options.signal);
         count = stackCollection.count;
         manifestRevision = stackCollection.revision;
+      } else if (name === "environmentActionRuns") {
+        const history = await this.readActionHistory(request.ref, summary);
+        all = history.values;
+        count = all.length;
+        manifestRevision = history.revision;
       } else {
         const overlay = await store.getThreadOverlayState({ backend: summary.source, threadId: summary.id });
         if (name === "prs") {
@@ -489,7 +542,7 @@ export class NavigationDetailService {
       thread.primaryGitRepository ?? resolvePrimaryThreadRepoKey(thread, undefined, { demand: prDemand }),
       environmentCwd ? listCodexEnvironmentOptions(environmentCwd).catch(() => undefined) : undefined,
     ]);
-    const collections = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => name === "subAgents"
+    const collections: NonNullable<NavigationSelectedDetailResponse["collections"]> = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => name === "subAgents"
       ? { name, ...subAgentCollection }
       : {
           name, count: thread[name]?.length ?? 0,
@@ -507,6 +560,20 @@ export class NavigationDetailService {
       ...(workspaceHibernated ? { workspaceHibernated } : {}),
     };
     for (const name of NAVIGATION_DETAIL_COLLECTION_NAMES) delete configuration[name];
+    const runtime = configuration.codexEnvironmentRuntime;
+    if (runtime && !options.inlineEnvironmentActionRuns) {
+      const runs = readCodexEnvironmentActionRuns(runtime);
+      if (runs.some((run) => run.output !== undefined) || runtime.actionOutput !== undefined) {
+        const name = "environmentActionRuns";
+        collections.push({ name, count: runs.length, revision: revision({ ref: request.ref, name, values: runs }) });
+        // Stop controls and failure notices need lifecycle metadata immediately.
+        // Retained output uses the separately paged history, including for local IPC.
+        const { actionOutput: _legacyOutput, ...metadata } = runtime;
+        configuration.codexEnvironmentRuntime = {
+          ...metadata, actionRuns: runs.map(({ output: _output, ...run }) => run),
+        };
+      }
+    }
     // Live gate events and selected-detail refreshes must expose the same
     // helpers before persistence at turn end; active cards come from the
     // partial index, never from the thread's whole card history.
@@ -567,7 +634,9 @@ export class NavigationDetailService {
     if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       throw new NavigationQueryError(
         "navigation_item_too_large",
-        `Selected thread detail exceeds the result budget (${bytes} bytes, limit ${NAVIGATION_QUERY_MAX_RESULT_BYTES} bytes).`,
+        options.inlineEnvironmentActionRuns && (runtime?.actionOutput || runtime?.actionRuns?.some((run) => run.output))
+          ? "Upgrade the viewer to load environment action output in pages. Inline thread detail exceeds the result budget."
+          : `Selected thread detail exceeds the result budget (${bytes} bytes, limit ${NAVIGATION_QUERY_MAX_RESULT_BYTES} bytes).`,
       );
     }
     return response;

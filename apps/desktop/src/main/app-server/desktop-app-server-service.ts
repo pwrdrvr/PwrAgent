@@ -4214,6 +4214,16 @@ class DesktopAppServerService {
             this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)),
           readOverlays: (backend, threadIds) =>
             this.getOverlayStore().getThreadOverlayStates({ backend, threadIds }),
+          cachedThreadMeta: (identity) => {
+            const cached = registry?.getCachedThreadSummary(identity);
+            const info = registry?.getThreadInfo(identity);
+            const rawTitle = (cached?.titleSource !== "fallback" ? cached?.title : undefined)
+              ?? (info?.titleSource !== "fallback" ? info?.title : undefined);
+            const title = rawTitle?.trim() || undefined;
+            const model = cached?.model?.trim() || undefined;
+            if (!title && !model) return undefined;
+            return { ...(title ? { title } : {}), ...(model ? { model } : {}) };
+          },
           isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
           hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
           liveReviews: () => {

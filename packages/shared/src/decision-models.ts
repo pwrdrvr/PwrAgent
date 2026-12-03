@@ -106,7 +106,8 @@ export const DECISION_KNOWN_MODELS: Record<DecisionProviderId, readonly Decision
 /** What a provider's `GET /v1/models` answered, for the Model picker. */
 export type DecisionModelListing =
   | { ok: true; models: DecisionModelInfo[] }
-  | { ok: false; detail: string };
+  /** `unreachable`: nothing answered at all, as when no server is running. */
+  | { ok: false; detail: string; unreachable?: true };
 
 export type DecisionModelOption = DecisionModelInfo & {
   /** listed: the provider offers it now; known: PwrAgent's catalog; saved: only in Settings. */

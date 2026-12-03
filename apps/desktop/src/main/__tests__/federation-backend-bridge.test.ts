@@ -138,6 +138,9 @@ describe("federation backend bridge", () => {
     registerNavigationBackendHandlers({ router, backend: { getNavigationSelectedDetail } });
     await expect(client.getNavigationSelectedDetail(request)).resolves.toMatchObject({ lookup: "thread-link", readiness: "failed" });
     expect(getNavigationSelectedDetail).toHaveBeenCalledExactlyOnceWith(request, expect.any(Object));
+    const selected = { protocol: 2 as const, ref: request.ref };
+    await client.getNavigationSelectedDetail(selected);
+    expect(getNavigationSelectedDetail).toHaveBeenLastCalledWith({ ...selected, supportsPagedEnvironmentActionRuns: true }, expect.any(Object));
   });
 
   it("assigns a Federation viewer send at the authenticated owner boundary", async () => {

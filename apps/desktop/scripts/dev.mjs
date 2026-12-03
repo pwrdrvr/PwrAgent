@@ -19,6 +19,7 @@ const TERMINAL_SHUTDOWN_SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"];
 export const DEV_SETUP_SCRIPTS = [
   ["./scripts/build-mcp-ipc-relay.mjs", "--optional"],
   ["./scripts/build-mcp-stdio-relay.mjs", "--optional"],
+  ["./scripts/build-speech-transcriber.mjs", "--optional"],
   ["./scripts/stage-ripgrep-bundle.mjs", "--platform", "current"],
   "./scripts/ensure-electron-runtime.mjs",
   ["../../scripts/linux-sandbox.mjs", "--warn"],

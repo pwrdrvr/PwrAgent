@@ -1,10 +1,10 @@
 /**
  * Window-local viewing preferences for the Factory board.
  * Viewing state, not profile configuration — stored in localStorage rather
- * than config.toml or SQLite so two Factory windows can inspect Kanban and
- * List independently.
+ * than config.toml or SQLite so two Factory windows can inspect Kanban,
+ * List, and Timeline independently.
  */
-export type FactoryViewMode = "kanban" | "list";
+export type FactoryViewMode = "kanban" | "list" | "timeline";
 
 export interface FactoryViewPreferences {
   viewMode: FactoryViewMode;
@@ -29,7 +29,7 @@ export function readFactoryViewPreferences(): FactoryViewPreferences {
       return DEFAULT_FACTORY_VIEW_PREFERENCES;
     }
     return {
-      viewMode: parsed.viewMode === "kanban" || parsed.viewMode === "list"
+      viewMode: parsed.viewMode === "kanban" || parsed.viewMode === "list" || parsed.viewMode === "timeline"
         ? parsed.viewMode
         : DEFAULT_FACTORY_VIEW_PREFERENCES.viewMode,
     };

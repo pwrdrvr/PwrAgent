@@ -1346,6 +1346,9 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
     ownerServices.factoryAutopilot
       ? (request) => ownerServices.factoryAutopilot!.command(request)
       : false,
+    ownerServices.factoryDeliveryLoop
+      ? (request) => ownerServices.factoryDeliveryLoop!.command(request)
+      : false,
   );
   registerAgentIpcHandlers();
   registerThreadTodoIpcHandlers(ownerServices.queues.events);

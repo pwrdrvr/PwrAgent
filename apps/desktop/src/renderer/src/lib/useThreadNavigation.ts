@@ -4310,7 +4310,7 @@ export function useThreadNavigation(
     : undefined, [selectedItemKey, rendererFederationTarget]);
   const composerPreviews = useMemo(() => desktopApi ? new Map<string, ComposerConfigurationPreview>() : undefined, [desktopApi]);
   const selectedDetail = useNavigationSelectedDetail({
-    collections: ["codexNativeSubAgents", "permissionTransitionLog", "messagingBindingTransitionLog", "turnFailureLog", "questionnaireActivityLog", "rewindLog", "launchedThreadLog", "worktreeSnapshots", "retainedBranchDriftPairs", "subthreadOrder"],
+    collections: ["environmentActionRuns", "codexNativeSubAgents", "permissionTransitionLog", "messagingBindingTransitionLog", "turnFailureLog", "questionnaireActivityLog", "rewindLog", "launchedThreadLog", "worktreeSnapshots", "retainedBranchDriftPairs", "subthreadOrder"],
     desktopApi, enabled: enabled && viewVisible,
     ref: selectedIdentity,
     federationTarget: selectedIdentity?.ownerInstanceId
@@ -8586,7 +8586,7 @@ export function useThreadNavigation(
   const updateDirectoryLaunchpad = useCallback(
     async (
       directoryKey: string,
-      patch: Parameters<NonNullable<DesktopApi["updateDirectoryLaunchpad"]>>[0]["patch"],
+      changes: Parameters<NonNullable<DesktopApi["updateDirectoryLaunchpad"]>>[0]["patch"],
       options?: {
         stickySettingsChanged?: boolean;
         explicitModelSelection?: boolean;
@@ -8605,6 +8605,8 @@ export function useThreadNavigation(
 
       const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
+      // Carry the same edit identity in optimistic state and the eventual owner write.
+      const patch = { ...changes, draftEditId: crypto.randomUUID() };
       const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
       const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
       // This window's own drafts: local in the main window, the peer's in a

@@ -1,3 +1,4 @@
+import { flushRendererAgentEvents } from "../renderer-agent-event-delivery";
 import { disposeFederationServicesIpc, registerFederationServicesIpc } from "./federation-services";
 import { BrowserWindow, ipcMain } from "electron";
 import { disposeCloudflareSetupIpc, registerCloudflareSetupIpc } from "./federation-cloudflare";
@@ -233,6 +234,7 @@ export function registerFederationIpcHandlers(): void {
               : [];
           })
         : [];
+      flushRendererAgentEvents(event.sender);
       return {
         subscriptions: runtime.setRendererEventSubscriptions(
           event.sender.id,

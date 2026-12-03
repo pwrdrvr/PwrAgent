@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ActiveDictationProvider, DictationApi } from "../../../../shared/audio-transcription";
 import { startDictationCapture } from "./dictation-capture";
 
@@ -19,6 +19,11 @@ type Recording = {
   apiReady: boolean;
   // The microphone has delivered audio, not merely been opened.
   microphoneLive: boolean;
+  // Audio batches the microphone has delivered, and those since it first
+  // carried signal.
+  delivered: number;
+  live: number;
+  toned: boolean;
   // Audio captured before the provider session was ready.
   held: Uint8Array[];
   flushingHeld: boolean;
@@ -36,11 +41,32 @@ const MAX_AUDIO_BATCHES = 10;
 // the provider session finishes connecting, small enough to send in one burst.
 const MAX_HELD_BATCHES = 20;
 const MICROPHONE_SILENT_MS = 5_000;
+// Opening a Bluetooth headset's microphone (AirPods) moves the headset from
+// its playback profile to its call profile. Measured on AirPods, the
+// microphone delivers digital silence (peaks of 0-10) for about 1.5 s until
+// the call link is up, then a burst that decays to a noise floor of 30-70;
+// a tone played before then is lost, and speech is not captured. The ready
+// tone means "speak now", so it waits for signal, then for the burst to pass.
+export const LIVE_MICROPHONE_PEAK = 20;
+export const READY_TONE_LIVE_BATCHES = 4;
+// A microphone whose noise floor sits under the threshold still gets a tone.
+export const READY_TONE_FALLBACK_BATCHES = 30;
+export const NO_SPEECH_NOTICE = "No speech was transcribed.";
+export const NO_SPEECH_NOTICE_MS = 4_000;
+
+/** Runs `run` after `ms` unless the returned function cancels it first. */
+export type ScheduleDictationTimer = (run: () => void, ms: number) => () => void;
+
+const scheduleTimer: ScheduleDictationTimer = (run, ms) => {
+  const timer = setTimeout(run, ms);
+  return () => clearTimeout(timer);
+};
 
 export function useComposerDictation(
   api: DictationApi | undefined,
   scope: string,
   insert: (text: string) => boolean,
+  schedule: ScheduleDictationTimer = scheduleTimer,
 ) {
   const [view, setView] = useState<ComposerDictationView>({ phase: "idle" });
   const recording = useRef<Recording>(undefined);
@@ -64,6 +90,22 @@ export function useComposerDictation(
       stopRecording(api, active);
     };
   }, [api, scope]);
+
+  // An empty dictation is information, not a fault, so its notice leaves on
+  // its own. The other errors stay until the operator acts: they say what to
+  // fix, or hold a transcript to copy. Keyed on the view itself, so anything
+  // that replaces the notice first (a new dictation, an error, another
+  // thread) cancels the dismissal instead of being erased by it. A render
+  // alone never restarts the timer, whatever `schedule` the caller passes.
+  const latestSchedule = useRef(schedule);
+  latestSchedule.current = schedule;
+  useEffect(() => {
+    if (view.phase !== "idle" || view.error !== NO_SPEECH_NOTICE || view.text) return;
+    return latestSchedule.current(
+      () => setView((state) => (state === view ? { phase: "idle" } : state)),
+      NO_SPEECH_NOTICE_MS,
+    );
+  }, [view]);
 
   async function toggle(): Promise<void> {
     if (!api) return;
@@ -98,7 +140,7 @@ export function useComposerDictation(
         if (text && !latest.current.insert(text)) {
           setView({ phase: "idle", text, error: "The draft is unavailable. You can copy your transcript." });
         } else {
-          setView(text ? { phase: "idle" } : { phase: "idle", error: "No speech was transcribed." });
+          setView(text ? { phase: "idle" } : { phase: "idle", error: NO_SPEECH_NOTICE });
         }
       } catch (error) {
         fail(previous, dictationError(error));
@@ -112,6 +154,9 @@ export function useComposerDictation(
       captureStarted: false,
       apiReady: false,
       microphoneLive: false,
+      delivered: 0,
+      live: 0,
+      toned: false,
       held: [],
       flushingHeld: false,
       inFlight: Promise.resolve(),
@@ -133,14 +178,21 @@ export function useComposerDictation(
       });
     };
     // Listening is announced only once both halves work: the provider accepts
-    // audio and the microphone is delivering it.
+    // audio and the microphone is delivering it. The tone follows once the
+    // microphone carries signal.
     const announceListening = () => {
       if (!isCurrent(current) || current.finishing) return;
       if (!current.capture || !current.apiReady || !current.microphoneLive) return;
-      if (current.announced) return;
-      current.announced = true;
-      current.capture.playReadyTone();
-      setView((state) => ({ ...state, phase: "listening" }));
+      if (!current.announced) {
+        current.announced = true;
+        setView((state) => ({ ...state, phase: "listening" }));
+      }
+      const settled = current.live >= READY_TONE_LIVE_BATCHES
+        || current.delivered >= READY_TONE_FALLBACK_BATCHES;
+      if (!current.toned && settled) {
+        current.toned = true;
+        current.capture.playReadyTone();
+      }
     };
     const startCapture = async () => {
       if (current.captureStarted) return;
@@ -148,8 +200,11 @@ export function useComposerDictation(
       try {
         const capture = await startDictationCapture(current.abort.signal, (pcm) => {
           if (!isCurrent(current)) return;
-          publishLevel(levelListeners.current, pcm);
+          const peak = peakOf(pcm);
+          publishLevel(levelListeners.current, peak);
           current.microphoneLive = true;
+          current.delivered++;
+          if (current.live || peak >= LIVE_MICROPHONE_PEAK) current.live++;
           clearTimeout(current.silence);
           if (!current.apiReady) {
             current.held.push(pcm);
@@ -242,13 +297,17 @@ function stopRecording(api: DictationApi | undefined, active: Recording): void {
   void api?.cancel(active.id).catch(() => undefined);
 }
 
-function publishLevel(listeners: Set<DictationLevelListener>, pcm: Uint8Array): void {
-  if (!listeners.size) return;
+function peakOf(pcm: Uint8Array): number {
   const samples = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength - pcm.byteLength % 2);
   let peak = 0;
   for (let offset = 0; offset < samples.byteLength; offset += 2) {
     peak = Math.max(peak, Math.abs(samples.getInt16(offset, true)));
   }
+  return peak;
+}
+
+function publishLevel(listeners: Set<DictationLevelListener>, peak: number): void {
+  if (!listeners.size) return;
   // Speech peaks sit well below full scale; the square root keeps quiet
   // speech visible.
   const level = Math.min(1, Math.sqrt(peak / 32768));

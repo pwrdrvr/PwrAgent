@@ -1,9 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { globSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { checkImportBoundaries, importBoundaryViolations } from "./lint-module-barrels.mjs";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal();
+  return { ...fs, globSync: vi.fn(fs.globSync) };
+});
 
 const file = "packages/example/src/index.ts";
 
@@ -71,6 +76,34 @@ it("checks source files while skipping both generated desktop release stages", (
     expect(violations).toHaveLength(1);
     expect(violations[0]).toContain(paths[0]);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps source diagnostics when a bundled config disappears after enumeration", async () => {
+  const { globSync: listFiles } = await vi.importActual("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "pwragent-barrel-lint-"));
+  const source = join(root, "apps/desktop/electron.vite.config.ts");
+  const electronBundle = `${source}.1796307890915-b8ae38af0eaec.mjs`;
+  const viteBundle = join(root, "vite.config.ts.timestamp-1796307890915-b8ae38af0eaec.mjs");
+  const contents = 'export * from "@pwragent/shared";';
+  try {
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, contents);
+    const expected = checkImportBoundaries(root);
+    expect(expected).toHaveLength(1);
+
+    writeFileSync(electronBundle, contents);
+    writeFileSync(viteBundle, contents);
+    vi.mocked(globSync).mockImplementationOnce((...args) => {
+      const files = listFiles(...args);
+      rmSync(electronBundle);
+      return files;
+    });
+
+    expect(checkImportBoundaries(root)).toEqual(expected);
+  } finally {
+    vi.mocked(globSync).mockReset();
     rmSync(root, { recursive: true, force: true });
   }
 });

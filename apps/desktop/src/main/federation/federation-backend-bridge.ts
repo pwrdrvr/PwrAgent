@@ -2702,7 +2702,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       method: request.lookup === "thread-link"
         ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
         : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail,
-      params: request,
+      params: request.lookup || request.collection ? request : { ...request, supportsPagedEnvironmentActionRuns: true },
       ...rpcOptions,
     });
   }

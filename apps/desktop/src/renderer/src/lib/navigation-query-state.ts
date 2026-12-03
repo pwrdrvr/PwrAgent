@@ -3,12 +3,27 @@ import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federatio
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationIdentity,
+  NavigationDetailCollections,
+  NavigationThreadSummary,
   NavigationQueryAnchor,
   NavigationQueryEntry,
   NavigationQueryPage,
   NavigationQueryRequest,
   NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
+
+export function hydrateSelectedCollections(
+  thread: NavigationThreadSummary,
+  values: NavigationDetailCollections,
+): NavigationThreadSummary {
+  const { environmentActionRuns, ...collections } = values;
+  return {
+    ...thread, ...collections,
+    ...(environmentActionRuns && thread.codexEnvironmentRuntime ? {
+      codexEnvironmentRuntime: { ...thread.codexEnvironmentRuntime, actionRuns: environmentActionRuns },
+    } : {}),
+  };
+}
 
 /** One resource's loaded range; it never represents the owner's population. */
 export type NavigationPageState = {
@@ -70,6 +85,18 @@ export function navigationSelectionAuthorizesComposer(
 
 export function navigationIdentityKey(ref: NavigationIdentity): string {
   return JSON.stringify([ref.ownerInstanceId ?? null, ref.backend, ref.threadId]);
+}
+
+const identityKeysByEntries = new WeakMap<NavigationQueryPage["entries"], ReadonlySet<string>>();
+
+/** Metadata acknowledgements can reuse the same immutable entries across pages. */
+export function navigationPageContainsIdentity(page: NavigationQueryPage, key: string): boolean {
+  let identities = identityKeysByEntries.get(page.entries);
+  if (!identities) {
+    identities = new Set(page.entries.map(({ row }) => navigationIdentityKey(row.ref)));
+    identityKeysByEntries.set(page.entries, identities);
+  }
+  return identities.has(key);
 }
 
 export function navigationIdentitiesEqual(left: NavigationIdentity, right: NavigationIdentity): boolean {

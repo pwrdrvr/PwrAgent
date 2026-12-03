@@ -43,6 +43,7 @@ import type {
   MutateMcpConnectionResponse,
   SetMcpConnectionEnabledRequest,
 } from "@pwragent/shared/contracts/mcp-connections";
+import type { DecisionModelListing } from "@pwragent/shared/decision-models";
 import { buildProviderPickerEntries } from "@pwragent/shared/provider-picker";
 import { GIT_LFS_UNAVAILABLE_REASON } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -11274,6 +11275,37 @@ describe("SettingsScreen", () => {
     ).not.toBeNull();
   });
 
+  it("asks the local decision server before showing its nav row green", async () => {
+    let answer: DecisionModelListing = { ok: false, detail: "Nothing answered.", unreachable: true };
+    const listDecisionModels = vi.fn(async () => answer);
+    const view = (settings: ReturnType<typeof createSettingsState>) => (
+      <SettingsScreen
+        initialSection="models"
+        desktopApi={{ listDecisionModels }}
+        settings={settings}
+        onClose={() => undefined}
+      />
+    );
+    const result = render(view(createSettingsState()));
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    const localRow = () => within(nav).getByRole("button", { name: /Local decision model/ });
+    await waitFor(() => {
+      expect(localRow().querySelector(".settings-nav__subchip")?.textContent).toBe("offline");
+    });
+    expect(localRow().querySelector(".settings-nav__subdot--ok")).toBeNull();
+    expect(listDecisionModels).toHaveBeenCalledWith({ provider: "local" });
+
+    // A server started at a new address answers, and the row turns green.
+    answer = { ok: true, models: [{ id: "clef-flash" }] };
+    const moved = createSnapshot();
+    moved.models.decisionModels = { local: { endpoint: "http://127.0.0.1:9000" } };
+    result.rerender(view(createSettingsState(moved)));
+    await waitFor(() => {
+      expect(localRow().querySelector(".settings-nav__subdot--ok")).not.toBeNull();
+    });
+    expect(localRow().querySelector(".settings-nav__subchip")).toBeNull();
+  });
+
   it("lists every AI provider in the nav under the same kind headings as the AI Providers page", () => {
     render(
       <SettingsScreen
@@ -11337,7 +11369,9 @@ describe("SettingsScreen", () => {
     const local = within(nav).getByRole("button", {
       name: /Local decision model/,
     });
-    expect(local.querySelector(".settings-nav__subdot--ok")).not.toBeNull();
+    // Valid settings alone do not make it green: no server has answered,
+    // and this build cannot ask, so the row claims nothing.
+    expect(local.querySelector(".settings-nav__subdot--ok")).toBeNull();
     expect(local.querySelector(".settings-nav__subchip")).toBeNull();
 
     // A kind row opens that provider's screen, as its Configure row does.

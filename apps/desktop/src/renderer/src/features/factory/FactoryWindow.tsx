@@ -1,12 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type {
-  FactoryAutopilotCommand,
-  FactoryAutopilotMode,
-  FactoryAutopilotProjectSnapshot,
-  FactoryAutopilotSyncPrInput,
-  FactoryWalkthroughQueueId,
-  FactoryWalkthroughReviewTiming,
-} from "@pwragent/shared/factory-autopilot";
+import type { FactoryAutopilotCommand, FactoryAutopilotMode, FactoryAutopilotProjectSnapshot, FactoryAutopilotSyncPrInput, FactoryWalkthroughQueueId, FactoryWalkthroughReviewTiming } from "@pwragent/shared/factory-autopilot";
+import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
   FACTORY_WALKTHROUGH_QUEUES,
   FACTORY_WALKTHROUGH_QUEUE_META,
@@ -49,9 +43,15 @@ import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryPreparation, boardPreparationItems } from "./FactoryPreparation";
 import type { SubmitPreparation } from "./prepare-for-merge";
 import { FactoryPolicyPanel } from "./FactoryPolicyPanel";
+import {
+  useUnsavedSettingsGuard,
+  type ConfirmSettingsLeave,
+} from "../settings/UnsavedSettingsChanges";
+import { FactoryDeliveryLoopPanel, useFactoryDeliveryLoop, type FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
 import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
 import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
 import { FactoryKanbanView } from "./FactoryKanbanView";
+import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryTrackView } from "./FactoryTrackView";
 import { readFactoryRecents, recordFactoryRecent } from "./factory-recents";
 import {
@@ -88,6 +88,7 @@ export function FactoryWindow() {
   const [listing, setListing] = useState(true);
   const [titlebarSnapshot, setTitlebarSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
   const [showPolicy, setShowPolicy] = useState(false);
+  const [showDeliveryLoop, setShowDeliveryLoop] = useState(false);
   const [factoryFocus, setFactoryFocus] = useState<OperatorFocusSnapshot>(() => ({
     view: "factory",
     factory: { mode: "board" },
@@ -234,8 +235,9 @@ export function FactoryWindow() {
   });
 
   const mode = titlebarSnapshot?.policy.autopilot.mode;
+  const unsaved = useUnsavedSettingsGuard();
 
-  return (
+  return unsaved.provide(
     <main className="document-window factory-window" aria-label="Factory">
       <header className="activity-titlebar">
         <BrandLockup variant="activity-titlebar" />
@@ -245,6 +247,11 @@ export function FactoryWindow() {
             <>
               <span aria-hidden="true" className="activity-titlebar__separator">›</span>
               <span className="activity-titlebar__current">Policy &amp; observe</span>
+            </>
+          ) : showDeliveryLoop ? (
+            <>
+              <span aria-hidden="true" className="activity-titlebar__separator">›</span>
+              <span className="activity-titlebar__current">Delivery loop</span>
             </>
           ) : null}
         </div>
@@ -259,7 +266,17 @@ export function FactoryWindow() {
               className="factory-mode-pill"
               data-mode={mode}
               aria-pressed={showPolicy}
-              onClick={() => setShowPolicy((value) => !value)}
+              onClick={() => {
+                if (showPolicy) {
+                  unsaved.confirmLeave(() => {
+                    setShowDeliveryLoop(false);
+                    setShowPolicy(false);
+                  });
+                } else {
+                  setShowDeliveryLoop(false);
+                  setShowPolicy(true);
+                }
+              }}
             >
               <span className="factory-mode-dot" aria-hidden="true" />
               Autopilot · {MODE_LABELS[mode]}
@@ -277,12 +294,32 @@ export function FactoryWindow() {
           read={api.readFactoryProject}
           submit={api.submitThreadReply}
           autopilot={api.factoryAutopilot}
+          deliveryLoop={api.factoryDeliveryLoop}
           openThread={api.openFactoryThread}
           listError={listError}
           adding={adding}
           added={added}
           showPolicy={showPolicy}
-          onTogglePolicy={setShowPolicy}
+          showDeliveryLoop={showDeliveryLoop}
+          confirmLeave={unsaved.confirmLeave}
+          onTogglePolicy={(show) => {
+            if (show) {
+              setShowDeliveryLoop(false);
+              setShowPolicy(true);
+            } else {
+              unsaved.confirmLeave(() => setShowPolicy(false));
+            }
+          }}
+          onToggleDeliveryLoop={(show) => {
+            if (show) {
+              unsaved.confirmLeave(() => {
+                setShowPolicy(false);
+                setShowDeliveryLoop(true);
+              });
+            } else {
+              setShowDeliveryLoop(false);
+            }
+          }}
           onAutopilotSnapshot={setTitlebarSnapshot}
           onFactoryFocusChange={setFactoryFocus}
           onRegisterCommandRunner={registerBoardCommandRunner}
@@ -292,6 +329,7 @@ export function FactoryWindow() {
       ) : (
         <p className="factory-initial" role="status">Loading registered projects…</p>
       )}
+      {unsaved.dialog}
       {directorVoiceApi ? (
         <DirectorVoicePanel
           api={directorVoiceApi}
@@ -302,7 +340,7 @@ export function FactoryWindow() {
           }}
         />
       ) : null}
-    </main>
+    </main>,
   );
 }
 
@@ -378,13 +416,17 @@ function FactoryBoard(props: {
   read: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   submit?: SubmitPreparation;
   autopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
+  deliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   openThread: (reference: string) => Promise<void>;
   listError: boolean;
   adding?: AddProjectState;
   /** Each successful pick has its own identity, even when two pins resolve to the same checkout. */
   added?: { key: string };
   showPolicy: boolean;
+  showDeliveryLoop: boolean;
+  confirmLeave?: ConfirmSettingsLeave;
   onTogglePolicy: (show: boolean) => void;
+  onToggleDeliveryLoop: (show: boolean) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined) => void;
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
@@ -436,6 +478,55 @@ function FactoryBoard(props: {
   const matchedAutopilotSnapshot = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
     ? autopilotSnapshot
     : undefined;
+  const deliveryLoopState = useFactoryDeliveryLoop({
+    command: props.deliveryLoop,
+    projectKey,
+    linearTeamKey: matchedAutopilotSnapshot?.policy.intake.linearTeam,
+    refreshNonce: autopilotRefreshNonce,
+  });
+  const linearConnected = Boolean(
+    matchedAutopilotSnapshot?.policy.intake.linearTeam
+    || deliveryLoopState.snapshot?.linearConnected
+    || deliveryLoopState.snapshot?.config.linearTeamKey,
+  );
+  const activeSurface: FactorySurfaceMode = props.showDeliveryLoop
+    ? "delivery_loop"
+    : props.showPolicy
+      ? "policy"
+      : "board";
+  const [autopilotSettledKey, setAutopilotSettledKey] = useState<string>();
+  const { onTogglePolicy: togglePolicy, onToggleDeliveryLoop: toggleDeliveryLoop } = props;
+  const selectSurface = useCallback((next: FactorySurfaceMode) => {
+    if (next === "policy") {
+      togglePolicy(true);
+    } else if (next === "delivery_loop") {
+      toggleDeliveryLoop(true);
+    } else {
+      togglePolicy(false);
+      toggleDeliveryLoop(false);
+    }
+  }, [toggleDeliveryLoop, togglePolicy]);
+
+  useEffect(() => {
+    if (!props.showDeliveryLoop) return;
+    if (!projectKey) {
+      toggleDeliveryLoop(false);
+      return;
+    }
+    const deliverySettled = deliveryLoopState.snapshot?.projectKey === projectKey;
+    const autopilotSettled = !autopilot || autopilotSettledKey === projectKey;
+    if (deliverySettled && autopilotSettled && !linearConnected) {
+      toggleDeliveryLoop(false);
+    }
+  }, [
+    autopilot,
+    autopilotSettledKey,
+    deliveryLoopState.snapshot?.projectKey,
+    linearConnected,
+    projectKey,
+    props.showDeliveryLoop,
+    toggleDeliveryLoop,
+  ]);
 
   useEffect(() => {
     onAutopilotSnapshot(matchedAutopilotSnapshot);
@@ -445,6 +536,7 @@ function FactoryBoard(props: {
   useEffect(() => {
     if (!autopilot || !projectKey) {
       setAutopilotSnapshot(undefined);
+      setAutopilotSettledKey(undefined);
       return;
     }
     let active = true;
@@ -457,11 +549,13 @@ function FactoryBoard(props: {
       (result) => {
         if (!active || activeProjectKeyRef.current !== requestedKey) return;
         setAutopilotSnapshot(result as FactoryAutopilotProjectSnapshot);
+        setAutopilotSettledKey(requestedKey);
         setAutopilotError(undefined);
       },
       () => {
         if (!active || activeProjectKeyRef.current !== requestedKey) return;
         setAutopilotSnapshot(undefined);
+        setAutopilotSettledKey(requestedKey);
       },
     );
     return () => { active = false; };
@@ -650,7 +744,7 @@ function FactoryBoard(props: {
     ? workItem : undefined;
   const trackedDetail = trackedPr && trackedPr.repositoryId === repositoryId
     ? board?.details.get(trackedPr.number) : undefined;
-  const open = Boolean(selected) && !props.showPolicy;
+  const open = Boolean(selected) && !props.showPolicy && !props.showDeliveryLoop;
   const activeWalkthroughRow = walkthroughQueue ? walkthroughPartition.queues[walkthroughQueue][0]?.row : undefined;
   const currentMode = resolveFactoryMode({
     showPolicy: props.showPolicy,
@@ -732,7 +826,10 @@ function FactoryBoard(props: {
   }
   if (api?.listThreadTodos) taskTabs.push({ id: "decisions", label: "To-dos", tooltip: "Project to-dos" });
   if (canStart && props.submit) taskTabs.push({ id: "brief", label: "Brief", tooltip: "Start a project brief" });
-  useDismissableLayer({ open, onDismiss: close, surfaceRef: drawerRef });
+  // Beside the drawer, the Kanban board is one column of the drawer's own
+  // master-detail pair, so Escape from a card there closes the drawer too.
+  const boardRail = open && currentMode === "board" && viewMode === "kanban";
+  useDismissableLayer({ open, onDismiss: close, surfaceRef: drawerRef, triggerRef: boardRail ? queueRef : undefined });
   useLayoutEffect(() => {
     if (open) {
       titleRef.current?.focus({ preventScroll: true });
@@ -794,18 +891,29 @@ function FactoryBoard(props: {
   }, [autopilot, projectKey, projectOriginRepo]);
 
   return (
-    <div className="factory-screen" data-drawer={open}>
+    <div
+      className="factory-screen"
+      data-drawer={open}
+      data-board-layout={boardRail ? "rail" : undefined}
+    >
       {/* One toolbar row: the titlebar already names Factory, so the page
           title is for assistive technology only. */}
       <header className="factory-heading">
         <h1 className="factory-sr">
-          {!props.showPolicy && task ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task] : "Factory board"}
+          {props.showDeliveryLoop
+            ? "Delivery loop"
+            : !props.showPolicy && task
+              ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task]
+              : "Factory board"}
         </h1>
         <FactoryProjectBar projects={props.pickerProjects} selected={project} recents={recents} busy={pending}
           confirmed={board?.scope.projectKey === projectKey ? board?.repository : undefined}
           online={online}
           adding={props.adding}
           observedAt={board?.inventory?.authority.observedAt}
+          showSurfaceSwitch={linearConnected}
+          surface={activeSurface}
+          onSelectSurface={selectSurface}
           onSelect={selectProject}
           onRefresh={() => {
             syncedInventoryAt.current = undefined;
@@ -813,14 +921,39 @@ function FactoryBoard(props: {
             if (scope) void readScope(scope, undefined, true);
           }} />
       </header>
+      {/* Banners are for conditions the operator must act on or know about.
+          Routine reads report in the toolbar's refresh slot, so they never
+          push the board down and snap it back. */}
       {props.listError ? <p className="factory-banner" role="alert">Could not load registered projects.</p> : null}
       {!online ? <p className="factory-banner">Network offline. Local branch evidence is still available.</p> : null}
       {error ? <p className="factory-banner" role="alert">{error}{board ? " Showing last confirmed evidence." : ""}</p> : null}
       {autopilotError ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
       {autopilotNotice ? <p className="factory-banner" role="status">{autopilotNotice}</p> : null}
-      {pending ? <p className="factory-banner" role="status">Reading Factory evidence…</p> : null}
 
-      {props.showPolicy ? (
+      {props.showDeliveryLoop ? (
+        deliveryLoopState.snapshot ? (
+          <FactoryDeliveryLoopPanel
+            key={deliveryLoopState.snapshot.projectKey}
+            projectLabel={project?.label ?? "this project"}
+            snapshot={deliveryLoopState.snapshot}
+            busy={deliveryLoopState.busy}
+            error={deliveryLoopState.error}
+            onCommand={deliveryLoopState.runCommand}
+          />
+        ) : (
+          <section className="factory-policy-panel" aria-label="Delivery loop">
+            <div className="factory-policy-header">
+              <div>
+                <h2>Delivery loop</h2>
+                <p className="factory-context">Loading delivery loop…</p>
+              </div>
+              <button className="button button--secondary" type="button" onClick={() => props.onToggleDeliveryLoop(false)}>
+                Back to board
+              </button>
+            </div>
+          </section>
+        )
+      ) : props.showPolicy ? (
         matchedAutopilotSnapshot ? (
           <FactoryPolicyPanel
             origin={project?.origin}
@@ -829,10 +962,14 @@ function FactoryBoard(props: {
             snapshot={matchedAutopilotSnapshot}
             onOpenDecisions={api?.listThreadTodos
               ? () => {
-                  setWalkthroughQueue(undefined);
-                  setSelection(undefined);
-                  props.onTogglePolicy(false);
-                  setTask("decisions");
+                  const leave = () => {
+                    setWalkthroughQueue(undefined);
+                    setSelection(undefined);
+                    props.onTogglePolicy(false);
+                    setTask("decisions");
+                  };
+                  if (props.confirmLeave) props.confirmLeave(leave);
+                  else leave();
                 }
               : undefined}
             onBack={() => props.onTogglePolicy(false)}
@@ -1062,6 +1199,14 @@ function FactoryBoard(props: {
                   >
                     List
                   </button>
+                  <button
+                    type="button"
+                    className="factory-view-switch__button"
+                    aria-pressed={viewMode === "timeline"}
+                    onClick={() => updateViewMode("timeline")}
+                  >
+                    Timeline
+                  </button>
                 </div>
               )}
             </div>
@@ -1116,7 +1261,11 @@ function FactoryBoard(props: {
 
             {board?.inventory?.truncated && (!task || task === "prepare") ? <p className="factory-queue-note">Showing the newest {board.inventory.pullRequests.length} open pull requests.</p> : null}
             {board?.branch && !board.inventory && !task ? <p className="factory-queue-note">Local evidence · pull requests have yet to be read.</p> : null}
-            {task ? null : board && !rows.length ? (
+            {/* The first read of a project has no board to keep painted, so it
+                says so where the board will appear; nothing sits below it to shift. */}
+            {task ? null : !board && pending ? (
+              <p className="factory-queue-note">Reading pull requests…</p>
+            ) : board && !rows.length ? (
               <div className="factory-empty">
                 <h2>No open pull requests</h2>
                 <p>Open a pull request on {board.repository.owner}/{board.repository.name} and refresh, or read a local branch.</p>
@@ -1173,7 +1322,19 @@ function FactoryBoard(props: {
                     rows={rows}
                     selectedKey={selected?.key}
                     preparedPrUrls={preparedPrUrls}
+                    drawerOpen={boardRail}
                     onSelect={select}
+                  />
+                ) : viewMode === "timeline" ? (
+                  <FactoryTimelineView
+                    key={projectKey ?? "none"}
+                    rows={rows}
+                    observedAt={board?.inventory?.authority.observedAt}
+                    pending={pending}
+                    selectedKey={selected?.key}
+                    localMachineLabel={localMachineLabel}
+                    onSelect={select}
+                    onOpenThread={(threadRef) => void props.openThread(threadRef)}
                   />
                 ) : (
                   <>
@@ -1262,22 +1423,29 @@ function FactoryBoard(props: {
   }
 
   function selectProject(next: FactoryProjectOption) {
-    setSelectedKey(next.key);
-    setTask(undefined);
-    setBriefDraft(undefined);
-    setAutopilotSnapshot(undefined);
-    setAutopilotError(undefined);
-    setAutopilotNotice(undefined);
-    setWalkthroughQueue(undefined);
-    setPassedKeys(new Set());
-    syncedInventoryAt.current = undefined;
-    setRecents(recordFactoryRecent(next.key));
-    setSelection(undefined);
-    setFilter("All");
-    props.onTogglePolicy(false);
-    if (next.origin && navigator.onLine) {
-      opened.current = true;
-      void readScope({ projectKey: next.key, repository: next.origin.repository }, undefined, shouldRefreshOnReturn(recents.get(next.key)));
+    const apply = () => {
+      setSelectedKey(next.key);
+      setTask(undefined);
+      setBriefDraft(undefined);
+      setAutopilotSnapshot(undefined);
+      setAutopilotError(undefined);
+      setAutopilotNotice(undefined);
+      setWalkthroughQueue(undefined);
+      setPassedKeys(new Set());
+      syncedInventoryAt.current = undefined;
+      setRecents(recordFactoryRecent(next.key));
+      setSelection(undefined);
+      setFilter("All");
+      props.onTogglePolicy(false);
+      if (next.origin && navigator.onLine) {
+        opened.current = true;
+        void readScope({ projectKey: next.key, repository: next.origin.repository }, undefined, shouldRefreshOnReturn(recents.get(next.key)));
+      }
+    };
+    if (props.showPolicy && props.confirmLeave && next.key !== selectedKey) {
+      props.confirmLeave(apply);
+    } else {
+      apply();
     }
   }
 
@@ -1367,7 +1535,7 @@ function moveRowFocus(event: KeyboardEvent<HTMLElement>, viewMode: FactoryViewMo
   const current = targets.findIndex((target) => target === event.target);
   if (current === -1) return;
 
-  if (isEdge || viewMode === "list") {
+  if (isEdge || viewMode === "list" || viewMode === "timeline") {
     const next = event.key === "Home" ? 0 : event.key === "End" ? targets.length - 1
       : Math.max(0, Math.min(targets.length - 1, current + (event.key === "ArrowUp" ? -1 : 1)));
     event.preventDefault();

@@ -1664,6 +1664,8 @@ export function forgetLegacyDefaultLaunchpadExecutionModes<
 }
 
 export type NavigationLaunchpadDraft = NavigationLaunchpadDefaults & {
+  /** Identifies the edit across an optimistic submission and its asynchronous owner save. */
+  draftEditId?: string;
   directoryKey: string;
   directoryKind: DirectorySummaryKind;
   directoryLabel: string;
@@ -3156,6 +3158,7 @@ export type NavigationMetadataDependencies = {
 
 /** Selected launchpad configuration excludes unsent text, attachments and environment output. */
 export type NavigationLaunchpadConfiguration = Pick<NavigationLaunchpadDraft,
+  | "draftEditId"
   | "backend"
   | "codexModelProviderId"
   | "codexSkillProfileId"
@@ -3235,6 +3238,8 @@ export type NavigationLaunchpadConfigResponse = {
 };
 
 export type NavigationSelectedDetailRequest = {
+  /** Federation viewers advertise that they can load retained action logs separately. */
+  supportsPagedEnvironmentActionRuns?: boolean;
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   /** Explicit hover-card demand. Reads only bounded, read-only display facts. */
   lookup?: "thread-link";
@@ -3254,8 +3259,11 @@ export const NAVIGATION_DETAIL_COLLECTION_NAMES = [
   "messagingBindingTransitionLog", "turnFailureLog", "questionnaireActivityLog", "rewindLog",
   "launchedThreadLog", "worktreeSnapshots", "retainedBranchDriftPairs", "subthreadOrder",
 ] as const;
-export type NavigationDetailCollectionName = typeof NAVIGATION_DETAIL_COLLECTION_NAMES[number];
-export type NavigationDetailCollections = Pick<NavigationThreadSummary, NavigationDetailCollectionName>;
+type ThreadCollectionName = typeof NAVIGATION_DETAIL_COLLECTION_NAMES[number];
+export type NavigationDetailCollectionName = ThreadCollectionName | "environmentActionRuns";
+export type NavigationDetailCollections = Pick<NavigationThreadSummary, ThreadCollectionName> & {
+  environmentActionRuns?: CodexThreadEnvironmentRuntime["actionRuns"];
+};
 
 export type NavigationSelectedDetailResponse = {
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
