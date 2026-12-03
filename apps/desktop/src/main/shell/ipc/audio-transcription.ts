@@ -1,5 +1,11 @@
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from "electron";
-import { AudioDictationSession } from "../../audio-transcription";
+import {
+  AppleSpeechDictationSession,
+  getAppleSpeechStatusCache,
+  mapAppleSpeechErrorCode,
+  resolveSpeechTranscriberBinary,
+} from "../../apple-speech-transcription";
+import { AudioDictationSession, type DictationSession } from "../../audio-transcription";
 import { getDesktopConfigStore, getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import {
   DICTATION_AUDIO_CHANNEL,
@@ -7,12 +13,14 @@ import {
   DICTATION_CANCEL_CHANNEL,
   DICTATION_EVENT_CHANNEL,
   DICTATION_FINISH_CHANNEL,
+  DICTATION_INSTALL_APPLE_ASSETS_CHANNEL,
   DICTATION_START_CHANNEL,
+  resolveActiveDictationProvider,
   type DictationEvent,
 } from "../../../shared/audio-transcription";
 import { isMainWindowWebContents } from "../window-channels";
 
-type Owner = { sender: WebContents; id: string; connection?: AudioDictationSession; detach: () => void };
+type Owner = { sender: WebContents; id: string; connection?: DictationSession; detach: () => void };
 const DICTATION_DISABLED = "Audio transcription is turned off in Settings → AI Providers.";
 let active: Owner | undefined;
 
@@ -46,19 +54,29 @@ function publish(owner: Owner, event: DictationEvent): void {
 }
 
 export function registerAudioTranscriptionIpc(voiceBusy: () => boolean): void {
+  ipcMain.handle(DICTATION_INSTALL_APPLE_ASSETS_CHANNEL, async (event) => {
+    const sender = event.sender;
+    if (!event.senderFrame || event.senderFrame.parent || !isMainWindowWebContents(sender)) {
+      throw new Error("Apple speech asset installation is available only in a PwrAgent window.");
+    }
+    return await getAppleSpeechStatusCache().installAssets();
+  });
+
   ipcMain.handle(DICTATION_START_CHANNEL, async (event, id: string) => {
     const sender = event.sender;
     if (!event.senderFrame || event.senderFrame.parent || !isMainWindowWebContents(sender)
       || typeof id !== "string" || !/^[a-z0-9-]{1,80}$/.test(id)) {
-      // Dictation belongs to the viewer: this machine's microphone and key
+      // Dictation belongs to the viewer: this machine's microphone and provider
       // fill a local draft, whichever instance owns the thread.
       throw new Error("Dictation is available in a PwrAgent composer.");
     }
     if (active || voiceBusy()) throw new Error("End the current microphone session before dictating.");
     const configStore = getDesktopConfigStore();
-    if (configStore.read("models").audioTranscriptionEnabled === false) {
+    const modelsConfig = configStore.read("models");
+    if (modelsConfig.audioTranscriptionEnabled === false) {
       throw new Error(DICTATION_DISABLED);
     }
+    const configuredProvider = modelsConfig.audioTranscriptionProvider ?? "auto";
 
     let unsubscribeConfig: (() => void) | undefined;
     const stop = () => release(owner);
@@ -79,27 +97,75 @@ export function registerAudioTranscriptionIpc(voiceBusy: () => boolean): void {
       unsubscribeConfig = configStore.subscribe(["models"], ({ values }) => {
         if (values.models.audioTranscriptionEnabled === false) release(owner, DICTATION_DISABLED);
       });
+      const appleStatus = configuredProvider === "openai"
+        ? undefined
+        : await getAppleSpeechStatusCache().ensureStatus();
+      if (active !== owner) throw new Error("Dictation ended.");
+
+      const needsOpenAiKey = configuredProvider === "openai"
+        || (configuredProvider === "auto" && appleStatus?.availability !== "ready");
       const settingsService = getDesktopSettingsService();
-      const resolvedKey = await settingsService.resolveOpenAITranscriptionApiKeyWithSource().catch(() => undefined);
+      const resolvedKey = needsOpenAiKey
+        ? await settingsService.resolveOpenAITranscriptionApiKeyWithSource().catch(() => undefined)
+        : undefined;
       const key = resolvedKey?.value;
       const usedVaultKeyId = resolvedKey?.source === "vault" ? resolvedKey.apiKeyId : undefined;
-      if (active !== owner) return;
-      if (!key) throw new Error("Add an OpenAI project API key in Settings → AI Providers → Audio transcription.");
-      owner.connection = new AudioDictationSession(key, {
-        delta: (text) => publish(owner, { id, kind: "delta", text }),
-        close: (error) => {
-          if (error && usedVaultKeyId && /\b(401|403|unauthorized|invalid_api_key|incorrect api key)\b/i.test(error)) {
-            settingsService.recordApiKeyAuthError(usedVaultKeyId, {
-              message: error,
-              feature: "audio_transcription",
-              statusCode: 401,
-            });
-          }
-          release(owner, error);
-        },
+      if (active !== owner) throw new Error("Dictation ended.");
+
+      const resolvedProvider = resolveActiveDictationProvider({
+        enabled: true,
+        provider: configuredProvider,
+        appleAvailability: appleStatus?.availability,
+        hasOpenAiKey: Boolean(key),
       });
-      publish(owner, { id, kind: "connecting" });
-      await owner.connection.waitUntilReady();
+
+      if (resolvedProvider === "apple") {
+        const binary = resolveSpeechTranscriberBinary();
+        if (!binary) {
+          throw new Error("The Apple speech helper is not installed in this build.");
+        }
+        owner.connection = new AppleSpeechDictationSession(binary, {
+          delta: (text) => publish(owner, { id, kind: "delta", text }),
+          volatile: (text) => publish(owner, { id, kind: "volatile", text }),
+          preview: (text) => publish(owner, { id, kind: "preview", text }),
+          close: (error) => release(owner, error),
+        });
+        publish(owner, { id, kind: "connecting", provider: "apple" });
+        await owner.connection.waitUntilReady();
+        return;
+      }
+
+      if (resolvedProvider === "openai" && key) {
+        owner.connection = new AudioDictationSession(key, {
+          delta: (text) => publish(owner, { id, kind: "delta", text }),
+          close: (error) => {
+            if (error && usedVaultKeyId && /\b(401|403|unauthorized|invalid_api_key|incorrect api key)\b/i.test(error)) {
+              settingsService.recordApiKeyAuthError(usedVaultKeyId, {
+                message: error,
+                feature: "audio_transcription",
+                statusCode: 401,
+              });
+            }
+            release(owner, error);
+          },
+        });
+        publish(owner, { id, kind: "connecting", provider: "openai" });
+        await owner.connection.waitUntilReady();
+        return;
+      }
+
+      if (configuredProvider === "apple") {
+        throw new Error(mapAppleSpeechErrorCode(
+          appleStatus?.availability === "unavailable" ? "failed" : appleStatus?.availability,
+          true,
+        ));
+      }
+      if (configuredProvider === "auto" && appleStatus?.availability === "assets-missing") {
+        throw new Error(
+          "Download the Apple on-device speech model or add an OpenAI API key in Settings → AI Providers → Audio transcription.",
+        );
+      }
+      throw new Error("Add an OpenAI project API key in Settings → AI Providers → Audio transcription.");
     } catch (error) {
       release(owner);
       throw error;

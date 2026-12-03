@@ -1,4 +1,5 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
+import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
 import { TurnRecoveryBanner } from "./TurnRecoveryBanner";
 import type {
@@ -871,6 +872,7 @@ export type ThreadViewProps = {
   pendingForkEnvironmentSetup?: PendingForkEnvironmentSetup;
   composerCovered?: boolean;
   dictationAvailable?: boolean;
+  dictationProvider?: ActiveDictationProvider;
   suppressBranchDriftDialog?: boolean;
   fullAccessRiskWarningDismissed?: boolean;
   backgroundPrPollingEnabled?: boolean;
@@ -3345,6 +3347,7 @@ export function ThreadView(props: ThreadViewProps) {
         composerImplementation={props.composerImplementation}
         composerCovered={props.composerCovered}
         dictationAvailable={props.dictationAvailable}
+        dictationProvider={props.dictationProvider}
         draftStore={props.composerDraftStore}
         directory={props.selectedDirectory}
         directories={props.directories}

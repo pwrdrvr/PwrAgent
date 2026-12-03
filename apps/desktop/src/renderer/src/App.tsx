@@ -1,4 +1,5 @@
 import { ARCHIVE_UNDO_SUPERSEDED_MESSAGE } from "@pwragent/shared/contracts/normalized-app-server";
+import { resolveActiveDictationProvider } from "../../shared/audio-transcription";
 import { useThreadActionUndo } from "./lib/useThreadActionUndo";
 import { useThreadPlacementActions } from "./lib/useThreadPlacementActions";
 import { ownerTakesSettle } from "@pwragent/shared/contracts/thread-settle";
@@ -4191,8 +4192,18 @@ function DesktopAppShell(props: {
           ),
         composerImplementation: settings.composerImplementation,
         composerCovered: layerView !== undefined,
-        dictationAvailable: Boolean(settings.snapshot?.models?.audioTranscriptionApiKey?.configured)
-          && settings.snapshot?.models?.audioTranscriptionEnabled?.value !== false,
+        ...(() => {
+          const dictationProvider = resolveActiveDictationProvider({
+            enabled: settings.snapshot?.models?.audioTranscriptionEnabled?.value,
+            provider: settings.snapshot?.models?.audioTranscriptionProvider?.value,
+            appleAvailability: settings.snapshot?.models?.audioTranscriptionAppleStatus?.availability,
+            hasOpenAiKey: Boolean(settings.snapshot?.models?.audioTranscriptionApiKey?.configured),
+          });
+          return {
+            dictationAvailable: dictationProvider !== undefined,
+            dictationProvider,
+          };
+        })(),
         composerDraftStore,
         desktopApi: remoteReadsSuspended ? undefined : threadDesktopApi,
         launchpadError: navigation.launchpadError,

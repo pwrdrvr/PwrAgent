@@ -1,5 +1,50 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
+import { MicIcon } from "../../icons";
+import {
+  DICTATION_PRICE,
+  type ActiveDictationProvider,
+} from "../../../../shared/audio-transcription";
 import type { ComposerDictationView, DictationLevelListener } from "./useComposerDictation";
+
+export function describeComposerDictationControl(
+  phase: ComposerDictationView["phase"],
+  provider: ActiveDictationProvider | undefined,
+): { label: string; tooltip: string } {
+  const idleLabel = provider === "apple"
+    ? "Dictate on-device"
+    : "Dictate with OpenAI";
+  const label = phase === "idle" ? idleLabel
+    : phase === "connecting" ? "Cancel dictation"
+      : phase === "listening" ? "Stop dictation"
+        : "Finishing dictation";
+  const tooltip = phase === "idle"
+    ? (provider === "apple"
+      ? "Dictate on-device · Free, local"
+      : `Dictate with OpenAI · ${DICTATION_PRICE}`)
+    : label;
+  return { label, tooltip };
+}
+
+export function ComposerDictationButton(props: {
+  phase: ComposerDictationView["phase"];
+  label: string;
+  tooltip: string;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`composer__toggle tooltip-target${props.phase === "idle" ? "" : " is-active"}`}
+      aria-label={props.label}
+      data-tooltip={props.tooltip}
+      disabled={props.disabled}
+      onClick={props.onClick}
+    >
+      <MicIcon size={15} aria-hidden="true" />
+    </button>
+  );
+}
 
 type LevelSource = (listener: DictationLevelListener) => () => void;
 
@@ -46,17 +91,20 @@ function TranscriptPreview({ text }: { text: string }) {
   );
 }
 
-export function ComposerDictationFeedback({ phase, text, error, onLevel }: ComposerDictationView & {
+export function ComposerDictationFeedback({ phase, provider, text, error, onLevel }: ComposerDictationView & {
   onLevel: LevelSource;
 }) {
   if (phase === "idle" && !text && !error) return null;
+  const connectingLabel = provider === "apple"
+    ? "Starting on-device dictation and the microphone…"
+    : "Connecting to OpenAI and the microphone…";
   return (
     <div className="composer__dictation-feedback">
       {error ? <p className="composer__meta composer__meta--error" role="alert">{error}</p> : null}
       {phase !== "idle" ? (
         <p className="composer__meta composer__dictation-status" aria-live="polite">
           {phase === "listening" ? <InputLevel onLevel={onLevel} /> : null}
-          {phase === "connecting" ? "Connecting to OpenAI and the microphone…"
+          {phase === "connecting" ? connectingLabel
             : phase === "listening" ? "Listening… Enter adds this to the draft. Esc cancels."
               : "Finalizing transcript…"}
         </p>

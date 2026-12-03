@@ -215,6 +215,7 @@ jobs:
               || path.startsWith("apps/desktop/e2e/visual-regression.spec.ts")
               || path.startsWith("apps/desktop/e2e/macos-")
               || path.startsWith("apps/desktop/native/dock-tile-plugin/")
+              || path.startsWith("apps/desktop/native/speech-transcriber/")
               || path.startsWith("apps/desktop/native/mcp-ipc-relay/")
               || path.startsWith("apps/desktop/build/")
               || path.startsWith("apps/desktop/scripts/macos-")
@@ -222,6 +223,7 @@ jobs:
               || path.startsWith("apps/desktop/scripts/app-icon")
               || (path.startsWith("apps/desktop/scripts/") && path.endsWith(".swift"))
               || (path.startsWith("apps/desktop/scripts/") && path.includes("dock-tile"))
+              || (path.startsWith("apps/desktop/scripts/") && path.includes("speech-transcriber"))
               || path.startsWith("scripts/ci/macos-");
             const isWindowsPlatformPath = (path) =>
               path === "pnpm-lock.yaml"
