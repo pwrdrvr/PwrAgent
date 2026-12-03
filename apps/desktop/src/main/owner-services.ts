@@ -1965,9 +1965,11 @@ wireOwnerRendererEvents();
           messageOrigin: { kind: "automation" },
         });
         const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+        const hostLabel = (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
+          || owner?.machineId;
         return {
           threadId: started.threadId,
-          ...(owner?.machineId ? { hostLabel: owner.machineId } : {}),
+          ...(hostLabel ? { hostLabel } : {}),
         };
       },
       readTaskStatus: async (taskId) => {
