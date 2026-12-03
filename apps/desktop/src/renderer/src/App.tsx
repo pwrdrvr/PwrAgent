@@ -3980,6 +3980,24 @@ function DesktopAppShell(props: {
   const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
     setComposerFocusRequest((current) => current?.id === id ? undefined : current);
   });
+  // A ⌘K jump picks a thread to work in, so the keyboard goes to its
+  // composer. Focus waits on the main pane: left alone, the closing palette
+  // hands it back to its opener, usually the outgoing thread's composer, and
+  // a palette opened from nothing leaves it on <body>. The composer takes it
+  // from there once it shows the thread, unless the operator moves on first.
+  const mainRef = useRef<HTMLElement>(null);
+  const parkJumpFocus = (): void => {
+    mainRef.current?.focus({ preventScroll: true });
+  };
+  const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
+    const origin = mainRef.current;
+    if (!origin || document.activeElement !== origin) return;
+    setComposerFocusRequest({
+      threadKey: threadSummaryIdentityKey(thread),
+      id: ++composerFocusRequestIdRef.current,
+      origin,
+    });
+  };
   useEffect(() => {
     if (!composerFocusRequest) {
       return;
@@ -4800,6 +4818,8 @@ function DesktopAppShell(props: {
             }}
             onJumpToThread={(thread) => {
               setMainView("thread");
+              parkJumpFocus();
+              requestJumpComposerFocus(thread);
               navigation.selectThread(thread);
               // Reveal on the next frame, once the new selection has rendered.
               // Do it even when the sidebar is hidden (⌘B): peek it open for the
@@ -4821,6 +4841,7 @@ function DesktopAppShell(props: {
               // selection scopes ThreadView's IPC to the owning instance via
               // selectedThreadFederationTarget.
               const instant = threadJump.beginRevealPeek();
+              parkJumpFocus();
               void (async () => {
                 let pinResponse: AddRemoteThreadPinResponse | undefined;
                 try {
@@ -4834,6 +4855,7 @@ function DesktopAppShell(props: {
                 }
                 await navigation.refresh("action/remote-pin-add", pinResponse?.publication);
                 setMainView("thread");
+                requestJumpComposerFocus(thread);
                 navigation.selectThread(thread);
                 requestAnimationFrame(() =>
                   revealSelectedThreadInList({ instant }),
@@ -4934,6 +4956,10 @@ function DesktopAppShell(props: {
           )}
 
           <main
+            ref={mainRef}
+            // Only a resting place for focus between a ⌘K jump and the
+            // composer taking it; never a Tab stop.
+            tabIndex={-1}
             inert={layerView ? true : undefined}
             className={`app-main${
               threadDetailPending ? " app-main--thread-detail-pending" : ""

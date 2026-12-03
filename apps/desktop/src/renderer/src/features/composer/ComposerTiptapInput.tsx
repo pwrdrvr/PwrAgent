@@ -18,7 +18,7 @@ import { recordRendererUpdate, RendererUpdateEvent } from "../../lib/renderer-up
 import Mention from "@tiptap/extension-mention";
 import StarterKit from "@tiptap/starter-kit";
 import { closeHistory } from "prosemirror-history";
-import { Plugin, PluginKey, TextSelection, type Transaction } from "prosemirror-state";
+import { Plugin, PluginKey, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
 import {
   EditorContent,
@@ -3927,6 +3927,20 @@ export const ComposerTiptapInput = forwardRef<
   const pullRequestTooltip = useComposerPullRequestHover(editor?.view.dom);
 
   editorRef.current = editor;
+
+  // A new editor opens on a draft the operator is coming back to, and the
+  // next keystroke continues it. ProseMirror starts a document's selection at
+  // its start, so every focus path (a row click, a ⌘K jump, Tab) put the caret
+  // before the draft's first word. Runs once per editor, before the selection
+  // requests below and before the parent's focus effects; a kept editor keeps
+  // the caret its operator left.
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    const { state } = editor;
+    const end = Selection.atEnd(state.doc);
+    if (state.selection.eq(end)) return;
+    editor.view.dispatch(state.tr.setSelection(end).setMeta("addToHistory", false));
+  }, [editor]);
 
   useEffect(() => {
     if (!editor) return;
