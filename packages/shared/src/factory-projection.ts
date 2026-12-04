@@ -33,6 +33,12 @@ export interface FactoryProjectReadRequest {
   limit?: number;
   /** Explicitly refresh the inventory and any selected PR from GitHub. */
   refresh?: boolean;
+  /**
+   * When false, return immediately with cached/settled review-coverage verdicts
+   * instead of waiting up to the page Decision Model budget for other PRs that
+   * are still in flight. Defaults to true.
+   */
+  waitForReviewCoverage?: boolean;
   candidate?: FactoryBranchSelection;
   selection?: {
     /** Immutable ID returned by an earlier project read. */

@@ -3728,6 +3728,7 @@ it("updates a pending review-coverage row to covered when the verdict notificati
       projectKey,
       repository: repo.name,
       candidate: undefined,
+      waitForReviewCoverage: false,
     });
     expect(screen.getByText(`Checks passed · ${coveredReason}`)).toBeVisible();
   } finally {
@@ -4010,6 +4011,7 @@ it("does not drop a waiting PR detail fetch when a queued review-coverage refres
       projectKey,
       repository: repo.name,
       candidate: undefined,
+      waitForReviewCoverage: false,
     });
 
     // Finish the queued review-coverage refresh: PR #10's detail fetch must now run instead of being dropped.

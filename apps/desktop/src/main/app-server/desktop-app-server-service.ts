@@ -4228,8 +4228,9 @@ class DesktopAppServerService {
       },
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readLocalPrStates: (repository, pullRequests, now, project) => {
-        // One wait budget for Decision Model answers across the whole page.
-        const coverageWaitUntil = Date.now() + 6_000;
+        // One wait budget for Decision Model answers across the whole page;
+        // coverage-update re-reads return immediately without stalling on other pending PRs.
+        const coverageWaitUntil = project.waitForReviewCoverage ? Date.now() + 6_000 : 0;
         let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
         try {
           registry = getDesktopBackendRegistry();
@@ -4286,6 +4287,7 @@ class DesktopAppServerService {
             anchor: request.anchor,
             agentRunning: request.agentRunning,
             waitUntil: coverageWaitUntil,
+            onSettledKey: `factory:${project.projectKey}`,
             onSettled: () => this.notifyFactoryReviewCoverageUpdated({
               projectKey: project.projectKey,
               prKey: request.prKey,
@@ -10882,6 +10884,7 @@ class DesktopAppServerService {
           // which leaves the PR's cards alone, and lands as a re-evaluation.
           agentRunning: false,
           waitUntil: Date.now(),
+          onSettledKey: "pr-review-offer",
           onSettled: () => this.prReviewOfferCoordinator?.reevaluate([prKey]),
           ...this.reviewCoverageThreads(prKey, [thread]),
         });

@@ -84,7 +84,7 @@ interface FactoryEvidencePorts {
     repository: { host: "github.com"; owner: string; name: string },
     pullRequests: readonly { number: number; headOid?: string; baseOid?: string }[],
     now: number,
-    project: { projectKey: string; path: string },
+    project: { projectKey: string; path: string; waitForReviewCoverage: boolean },
   ) => ReadonlyMap<number, FactoryLocalPullRequestState> | Promise<ReadonlyMap<number, FactoryLocalPullRequestState>>;
   readReview: (id: string) => ThreadReview | undefined;
   now?: () => number;
@@ -144,10 +144,12 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const limit = input.limit ?? FACTORY_PROJECT_PAGE_LIMIT;
   if (!projectKey?.startsWith("directory:") || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
     || !positiveInt(limit, FACTORY_PROJECT_PAGE_LIMIT)
-    || (input.refresh !== undefined && typeof input.refresh !== "boolean")) requestError();
+    || (input.refresh !== undefined && typeof input.refresh !== "boolean")
+    || (input.waitForReviewCoverage !== undefined && typeof input.waitForReviewCoverage !== "boolean")) requestError();
   const refresh = input.refresh === true;
+  const waitForReviewCoverage = input.waitForReviewCoverage !== false;
   const candidate = readFactoryBranchSelection(input.candidate);
-  if (input.selection === undefined) return { projectKey, repository, limit, refresh, candidate };
+  if (input.selection === undefined) return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate };
   const selection = record(input.selection);
   const repositoryId = text(selection.repositoryId, 256);
   const number = selection.number;
@@ -160,7 +162,7 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const baseOid = oid(pair.baseOid);
   if (selection.expected !== undefined && (!headOid || !baseOid || headOid.length !== baseOid.length)) requestError();
   const expected = headOid && baseOid ? { headOid, baseOid } : undefined;
-  return { projectKey, repository, limit, refresh, candidate, selection: {
+  return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate, selection: {
     repositoryId, number, expected, requiredChecks: [...new Set(requiredChecks)], assessment: assessment(selection.assessment),
   } };
 }
@@ -600,7 +602,10 @@ function registryStatus(
 }
 
 export async function collectFactoryProject(value: unknown, ports: FactoryEvidencePorts): Promise<FactoryProjectProjection> {
-  const { projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh, selection, candidate: requestedBranch } = readRequest(value);
+  const {
+    projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh,
+    waitForReviewCoverage = true, selection, candidate: requestedBranch,
+  } = readRequest(value);
   const project = await ports.resolveProject(projectKey);
   const remote = project?.origin;
   if (!project || !remote || remote.host !== HOST || remote.owner.includes("/") || remote.repo.toLowerCase() !== name.toLowerCase()) requestError();
@@ -686,7 +691,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
         ...(pr.revision?.baseOid ? { baseOid: pr.revision.baseOid } : {}),
       })),
       now(),
-      { projectKey, path: project.path },
+      { projectKey, path: project.path, waitForReviewCoverage },
     )
     : undefined;
   const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment }) => {

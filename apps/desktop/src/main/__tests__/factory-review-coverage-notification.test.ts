@@ -268,10 +268,11 @@ describe("Factory review-coverage pending verdict notifications", () => {
         },
       }]);
 
-      // Cached re-read picks up the resolved verdict with zero extra GitHub or model calls.
+      // Cached non-blocking re-read picks up the resolved verdict with zero extra GitHub or model calls.
       const secondRead = await appServerService.readFactoryProject({
         projectKey: PROJECT_KEY,
         repository: "Aster",
+        waitForReviewCoverage: false,
       });
 
       expect(secondRead.pullRequests[0]?.localState).toMatchObject({
@@ -289,6 +290,170 @@ describe("Factory review-coverage pending verdict notifications", () => {
       db.close();
       removeTempStateDbDir(fixture.tempDir);
     }
+  });
+
+  // Scaling regression (pre-fix): staggered settlements across N pending PRs
+  // attached N(N+1)/2 duplicate onSettled callbacks and stalled each follow-up
+  // re-read for 6s waiting on other still-pending PRs.
+  it("keeps onSettled attachments O(N) and follow-up re-reads timer-free across staggered pending PRs", async () => {
+    vi.useFakeTimers();
+    const headForPr = (n: number) => `1${n.toString(16).padStart(39, "0")}`;
+    const deltaForPr = (n: number): ReviewCoverageGitDelta => {
+      const filePath = `apps/desktop/src/main/factory/pr-${n}.ts`;
+      return {
+        files: [{ path: filePath, added: 8, deleted: 2 }],
+        reviewedFootprint: [filePath],
+        mergeBase: BASE_HEAD,
+        interdiff: [{ path: filePath, introduced: ["+  return true;"], dropped: [] }],
+      };
+    };
+
+    for (const n of [5, 10, 20]) {
+      const deferred = new Map<number, ReturnType<typeof Promise.withResolvers<ReviewCoverageModelAnswer>>>();
+      for (let i = 1; i <= n; i += 1) deferred.set(i, Promise.withResolvers());
+
+      let timersCreated = 0;
+      const origSetTimeout = globalThis.setTimeout;
+      const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+        timersCreated += 1;
+        return origSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout);
+
+      const runtime = new FactoryReviewCoverageRuntime({
+        operatorRequiresExactHead: () => false,
+        readDelta: async ({ currentHeadSha }) => deltaForPr(parseInt(currentHeadSha.slice(-4), 16)),
+        resolveDecisionPort: async () => ({
+          label: "scaling-model",
+          async ask(input) {
+            const path = (input as { postReviewChange: { files: Array<{ path: string }> } }).postReviewChange.files[0]!.path;
+            const prNum = Number(/pr-(\d+)\.ts$/.exec(path)![1]);
+            return await deferred.get(prNum)!.promise;
+          },
+        }),
+        modelWaitMs: 6_000,
+      });
+
+      let onSettledFired = 0;
+      const readPage = async (waitForReviewCoverage: boolean) => {
+        const waitUntil = waitForReviewCoverage ? Date.now() + 6_000 : 0;
+        const promises = Array.from({ length: n }, (_, idx) => {
+          const prNum = idx + 1;
+          return runtime.evaluate({
+            prKey: `github.com/northwind-labs/aster#${prNum}`,
+            projectDir: PROJECT_PATH,
+            currentHead: headForPr(prNum),
+            baseSha: BASE_HEAD,
+            anchor: {
+              reviewId: `rev-${prNum}`,
+              reviewedHead: REVIEWED_HEAD,
+              settled: true,
+              openFindings: 0,
+              createdAt: 1_000,
+              findings: [],
+            },
+            threads: [],
+            waitUntil,
+            onSettledKey: `factory:${PROJECT_KEY}`,
+            onSettled: () => { onSettledFired += 1; },
+          });
+        });
+        if (waitForReviewCoverage) await vi.advanceTimersByTimeAsync(6_000);
+        return await Promise.all(promises);
+      };
+
+      const initial = await readPage(true);
+      expect(initial.every((entry) => entry.reasonCode === "decision_model_pending")).toBe(true);
+      const timersAfterInitial = timersCreated;
+      expect(timersAfterInitial).toBe(n);
+
+      for (let i = 1; i <= n; i += 1) {
+        deferred.get(i)!.resolve({
+          coverage: "covered",
+          dominant_change: "review_finding_fix",
+          narrative_matches_diff: true,
+          residual_risk: "low",
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        // Non-blocking coverage re-read returns immediately without advancing fake timers.
+        const reread = await readPage(false);
+        expect(reread[i - 1]?.verdict).toBe("covered");
+      }
+
+      timeoutSpy.mockRestore();
+      expect({ n, onSettledFired, timersCreated }).toEqual({ n, onSettledFired: n, timersCreated: n });
+    }
+  });
+
+  // Broken rule (pre-fix): stale-while-revalidate fired onSettled even when
+  // the background re-ask failed or repeated the exact served verdict.
+  it("suppresses spurious onSettled notifications when a stale-while-revalidate re-ask fails or repeats the same verdict", async () => {
+    const answers = [
+      Promise.withResolvers<ReviewCoverageModelAnswer>(),
+      Promise.withResolvers<ReviewCoverageModelAnswer>(),
+      Promise.withResolvers<ReviewCoverageModelAnswer>(),
+      Promise.withResolvers<ReviewCoverageModelAnswer>(),
+    ];
+    let call = 0;
+    const runtime = new FactoryReviewCoverageRuntime({
+      operatorRequiresExactHead: () => false,
+      readDelta: async () => IN_SCOPE_DELTA,
+      resolveDecisionPort: async () => ({
+        label: "test-model",
+        ask: async () => await answers[call++]!.promise,
+      }),
+      modelWaitMs: 0,
+    });
+    const baseReq = (turnCursor: string, onSettled: () => void) => ({
+      prKey: PR_KEY,
+      projectDir: PROJECT_PATH,
+      currentHead: MOVED_HEAD,
+      baseSha: BASE_HEAD,
+      anchor: {
+        reviewId: "rev-1",
+        reviewedHead: REVIEWED_HEAD,
+        settled: true,
+        openFindings: 0,
+        createdAt: 1_000,
+        findings: [],
+      },
+      turnCursor,
+      threads: [],
+      onSettledKey: `factory:${PROJECT_KEY}`,
+      onSettled,
+    });
+
+    const coveredAnswer: ReviewCoverageModelAnswer = {
+      coverage: "covered",
+      dominant_change: "review_finding_fix",
+      narrative_matches_diff: true,
+      residual_risk: "low",
+    };
+    answers[0]!.resolve(coveredAnswer);
+    expect((await runtime.evaluate({ ...baseReq("1", () => {}), waitForModel: true })).verdict).toBe("covered");
+
+    // Failed re-ask leaves previous covered verdict intact -> 0 notifications.
+    let notified = 0;
+    expect((await runtime.evaluate(baseReq("2", () => { notified += 1; }))).verdict).toBe("covered");
+    answers[1]!.reject(new Error("HTTP 503"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(notified).toBe(0);
+
+    // Identical re-ask verdict -> 0 notifications.
+    expect((await runtime.evaluate(baseReq("3", () => { notified += 1; }))).verdict).toBe("covered");
+    answers[2]!.resolve(coveredAnswer);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(notified).toBe(0);
+
+    // Changed verdict (covered -> needs_review) -> 1 notification.
+    expect((await runtime.evaluate(baseReq("4", () => { notified += 1; }))).verdict).toBe("covered");
+    answers[3]!.resolve({
+      coverage: "needs_review",
+      dominant_change: "new_behavior_or_feature",
+      narrative_matches_diff: true,
+      residual_risk: "high",
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(notified).toBe(1);
   });
 
   it("isolates errors thrown by an onSettled callback in FactoryReviewCoverageRuntime", async () => {

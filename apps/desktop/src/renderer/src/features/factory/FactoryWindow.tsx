@@ -418,9 +418,17 @@ function useFactoryReviewCoverageRefresh(params: {
   online: boolean;
   pending: boolean;
   isBusy: () => boolean;
-  readScope: (scope: FactoryScope, candidate?: FactoryBranchSelection, refresh?: boolean) => Promise<void>;
+  currentInventoryReadSeq: () => number;
+  lastSucceededInventorySeq: () => number;
+  readScope: (
+    scope: FactoryScope,
+    candidate?: FactoryBranchSelection,
+    options?: boolean | { refresh?: boolean; waitForReviewCoverage?: boolean },
+  ) => Promise<void>;
 }) {
-  const { onAgentEvent, scope, online, pending, isBusy, readScope } = params;
+  const {
+    onAgentEvent, scope, online, pending, isBusy, currentInventoryReadSeq, lastSucceededInventorySeq, readScope,
+  } = params;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const readScopeRef = useRef(readScope);
@@ -429,48 +437,68 @@ function useFactoryReviewCoverageRefresh(params: {
   pendingRef.current = pending;
   const isBusyRef = useRef(isBusy);
   isBusyRef.current = isBusy;
+  const currentSeqRef = useRef(currentInventoryReadSeq);
+  currentSeqRef.current = currentInventoryReadSeq;
+  const succeededSeqRef = useRef(lastSucceededInventorySeq);
+  succeededSeqRef.current = lastSucceededInventorySeq;
   const onlineRef = useRef(online);
   onlineRef.current = online;
-  const queuedProjectKeyRef = useRef<string | undefined>(undefined);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const queuedRefreshRef = useRef<{ projectKey: string; noticeSeq: number } | undefined>(undefined);
   const scopeProjectKey = scope?.projectKey;
   const scopeRepository = scope?.repository;
 
   useEffect(() => {
     if (!onAgentEvent || !scopeProjectKey || !scopeRepository) {
-      queuedProjectKeyRef.current = undefined;
+      queuedRefreshRef.current = undefined;
       return undefined;
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const unsubscribe = onAgentEvent((event) => {
       if (event.federationTarget?.scope === "remote") return;
       if (event.notification.method !== "factory/reviewCoverage/updated") return;
       const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
       if (notification.params.projectKey !== scopeProjectKey) return;
-      if (timer !== undefined) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timer = undefined;
+      const noticeSeq = currentSeqRef.current();
+      if (queuedRefreshRef.current?.projectKey === scopeProjectKey) {
+        queuedRefreshRef.current = { projectKey: scopeProjectKey, noticeSeq };
+      }
+      if (timerRef.current !== undefined) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = undefined;
         const currentScope = scopeRef.current;
         if (!currentScope || currentScope.projectKey !== scopeProjectKey) return;
+        // Skip if a newer inventory read started after this notification already succeeded.
+        if (succeededSeqRef.current() > noticeSeq) return;
         if (!onlineRef.current || pendingRef.current || isBusyRef.current()) {
-          queuedProjectKeyRef.current = scopeProjectKey;
+          queuedRefreshRef.current = { projectKey: scopeProjectKey, noticeSeq };
           return;
         }
-        void readScopeRef.current(currentScope, undefined, false);
+        queuedRefreshRef.current = undefined;
+        void readScopeRef.current(currentScope, undefined, { waitForReviewCoverage: false });
       }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
     });
     return () => {
-      if (timer !== undefined) clearTimeout(timer);
-      queuedProjectKeyRef.current = undefined;
+      if (timerRef.current !== undefined) {
+        clearTimeout(timerRef.current);
+        timerRef.current = undefined;
+      }
+      queuedRefreshRef.current = undefined;
       unsubscribe();
     };
   }, [onAgentEvent, scopeProjectKey, scopeRepository]);
 
   useEffect(() => {
     if (pending || isBusy() || !online || !scope) return;
-    if (queuedProjectKeyRef.current !== scope.projectKey) return;
-    queuedProjectKeyRef.current = undefined;
-    void readScope(scope, undefined, false);
-  }, [isBusy, online, pending, readScope, scope]);
+    const queued = queuedRefreshRef.current;
+    if (!queued || queued.projectKey !== scope.projectKey) return;
+    queuedRefreshRef.current = undefined;
+    if (lastSucceededInventorySeq() > queued.noticeSeq) return;
+    if (timerRef.current !== undefined) {
+      clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+    void readScope(scope, undefined, { waitForReviewCoverage: false });
+  }, [isBusy, lastSucceededInventorySeq, online, pending, readScope, scope]);
 }
 type Filter = (typeof FILTERS)[number];
 
@@ -499,7 +527,7 @@ function FactoryBoard(props: {
 }) {
   const api = useDesktopApi();
   const reads = useFactoryReads(props.read);
-  const { error, isBusy, pending, readPr, readScope } = reads;
+  const { currentInventoryReadSeq, error, isBusy, lastSucceededInventorySeq, pending, readPr, readScope } = reads;
   const [recents, setRecents] = useState(readFactoryRecents);
   // Opens on the project last read here, so the board is never a blank form.
   const [selectedKey, setSelectedKey] = useState(() => props.projects.find((project) => project.key === props.added?.key)?.key
@@ -719,6 +747,8 @@ function FactoryBoard(props: {
     online,
     pending,
     isBusy,
+    currentInventoryReadSeq,
+    lastSucceededInventorySeq,
     readScope,
   });
 

@@ -119,6 +119,8 @@ export function useFactoryReads(read: ReadProject) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const busy = useRef(false);
+  const inventoryReadSeq = useRef(0);
+  const succeededInventorySeq = useRef(0);
   // Operator inputs are independent of the disposable evidence page. Only explicit
   // PR reads create entries, and a newly verified repository starts with no inputs.
   const verifiedInputs = useRef<VerifiedInputs>(undefined);
@@ -129,6 +131,8 @@ export function useFactoryReads(read: ReadProject) {
   ): Promise<void> {
     if (busy.current) return;
     busy.current = true;
+    const updatesInventory = !args.candidate || !!args.selection;
+    const readSeq = updatesInventory ? ++inventoryReadSeq.current : 0;
     setPending(true);
     setError("");
     const scope = { projectKey: args.projectKey, repository: args.repository };
@@ -143,6 +147,9 @@ export function useFactoryReads(read: ReadProject) {
         || !sameScope(verifiedInputs.current.scope, scope))) {
         verifiedInputs.current = { scope, repositoryId, prs: new Map() };
       }
+      if (updatesInventory && result.inventory === "observed") {
+        succeededInventorySeq.current = readSeq;
+      }
       setBoard(decorate(forRepository(board, scope, result.repository), result));
     } catch (error) {
       // A failed GitHub read cannot revalidate receipts or a publication link.
@@ -156,8 +163,19 @@ export function useFactoryReads(read: ReadProject) {
     }
   }
 
-  function readScope(scope: FactoryScope, candidate?: FactoryBranchSelection, refresh = false) {
-    return request({ ...scope, candidate, ...(refresh ? { refresh } : {}) }, (before, result) => {
+  function readScope(
+    scope: FactoryScope,
+    candidate?: FactoryBranchSelection,
+    refreshOrOptions: boolean | { refresh?: boolean; waitForReviewCoverage?: boolean } = false,
+  ) {
+    const refresh = typeof refreshOrOptions === "boolean" ? refreshOrOptions : refreshOrOptions.refresh === true;
+    const waitForReviewCoverage = typeof refreshOrOptions === "boolean" ? undefined : refreshOrOptions.waitForReviewCoverage;
+    return request({
+      ...scope,
+      candidate,
+      ...(refresh ? { refresh } : {}),
+      ...(waitForReviewCoverage === false ? { waitForReviewCoverage: false } : {}),
+    }, (before, result) => {
       const branch = result.candidate;
       const previous = before.branch;
       if (candidate && branch) {
@@ -223,6 +241,8 @@ export function useFactoryReads(read: ReadProject) {
   }
 
   const isBusy = useCallback(() => busy.current, []);
+  const currentInventoryReadSeq = useCallback(() => inventoryReadSeq.current, []);
+  const lastSucceededInventorySeq = useCallback(() => succeededInventorySeq.current, []);
 
-  return { board, pending, error, isBusy, readScope, readPr };
+  return { board, pending, error, isBusy, currentInventoryReadSeq, lastSucceededInventorySeq, readScope, readPr };
 }

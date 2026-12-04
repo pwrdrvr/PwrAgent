@@ -142,6 +142,11 @@ export interface ReviewCoverageRequest {
    * lands, so a caller can re-evaluate instead of blocking on the model.
    */
   onSettled?: () => void;
+  /**
+   * Optional deduplication key for `onSettled` on an in-flight model job.
+   * Repeated reads with the same key attach at most one listener per job.
+   */
+  onSettledKey?: string;
 }
 
 /**
@@ -208,6 +213,7 @@ export class FactoryReviewCoverageRuntime {
    */
   private readonly latestInScope = new Map<string, ModelVerdict>();
   private readonly inFlight = new Map<string, Promise<ModelVerdict>>();
+  private readonly inFlightNotifiers = new Map<string, Set<string>>();
   private readonly policies = new Map<string, {
     at: number;
     value: Promise<{ coverage?: FactoryReviewCoverageMode; alwaysHuman: readonly string[] }>;
@@ -327,13 +333,36 @@ export class FactoryReviewCoverageRuntime {
     let job = this.inFlight.get(cacheKey);
     if (!job) {
       job = this.judge(request, anchor, result.files, result.logicLines, delta, policy.alwaysHuman, cacheKey, scopeKey)
-        .finally(() => this.inFlight.delete(cacheKey));
+        .finally(() => {
+          this.inFlight.delete(cacheKey);
+          this.inFlightNotifiers.delete(cacheKey);
+        });
       this.inFlight.set(cacheKey, job);
     }
-    const notifyWhenSettled = () => {
+    const notifyWhenSettled = (servedPrevious?: ModelVerdict) => {
       const onSettled = request.onSettled;
       if (!onSettled) return;
-      const fire = () => {
+      const listenerKey = request.onSettledKey;
+      if (listenerKey !== undefined) {
+        let keys = this.inFlightNotifiers.get(cacheKey);
+        if (keys?.has(listenerKey)) return;
+        if (!keys) {
+          keys = new Set();
+          this.inFlightNotifiers.set(cacheKey, keys);
+        }
+        keys.add(listenerKey);
+      }
+      const fire = (settled?: ModelVerdict) => {
+        if (
+          servedPrevious
+          && settled
+          && (settled.retryAt !== undefined
+            || (settled.verdict === servedPrevious.verdict
+              && settled.reasonCode === servedPrevious.reasonCode
+              && settled.reason === servedPrevious.reason))
+        ) {
+          return;
+        }
         try {
           onSettled();
         } catch (error) {
@@ -342,11 +371,11 @@ export class FactoryReviewCoverageRuntime {
           });
         }
       };
-      void job.then(fire, fire);
+      void job.then((settled) => fire(settled), () => fire());
     };
     // Same code, newer turns: keep serving the last answer while re-asking.
     if (previous && !request.waitForModel) {
-      notifyWhenSettled();
+      notifyWhenSettled(previous);
       return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
     }
     const waitMs = request.waitForModel
@@ -357,12 +386,14 @@ export class FactoryReviewCoverageRuntime {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const answered = waitMs === undefined
       ? await job
-      : await Promise.race([
-        job,
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), waitMs);
-        }),
-      ]).finally(() => clearTimeout(timer));
+      : waitMs === 0
+        ? await Promise.race([job, Promise.resolve(undefined)])
+        : await Promise.race([
+          job,
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => resolve(undefined), waitMs);
+          }),
+        ]).finally(() => clearTimeout(timer));
     if (!answered) {
       notifyWhenSettled();
       return summary("needs_review", "decision_model_pending", "Checking whether the review covers the new head", "pending");
