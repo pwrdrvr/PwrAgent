@@ -29,7 +29,7 @@ import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeTo
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
-import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import type { NavigationAttentionScope, NavigationReactionFilter, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
 import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
   formatDirectoryDisplayLabel,
@@ -45,7 +45,7 @@ import { useBoundedNavigationWindow } from "./useBoundedNavigationWindow";
 import { readNavigationArchiveGroup, type NavigationArchiveMember } from "./navigation-archive-group";
 import { useNavigationLaunchpadConfiguration } from "./useNavigationLaunchpadConfiguration";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
-import { isLensCollectionId, projectDisclosedNavigationParents } from "./navigation-window-demand";
+import { isLensCollectionId, lensFiltersByReaction, projectDisclosedNavigationParents } from "./navigation-window-demand";
 import { buildThreadComposerScopeKey, type ComposerDraftStore } from "../features/composer/useComposerDraftStore";
 import { useRecoverableRef, useRecoverableState } from "./RendererRecoveryState";
 import {
@@ -3627,6 +3627,10 @@ export function useThreadNavigation(
   attentionScope?: NavigationAttentionScope;
   /** Opens Attention narrowed to `scope`, or the whole queue when undefined. */
   setAttentionScope: (scope: NavigationAttentionScope | undefined) => void;
+  /** Attention's emoji selection, from the Attention card; undefined on other lenses. */
+  reactionFilter?: NavigationReactionFilter;
+  /** Opens Attention narrowed by `filter`, or clears the selection when undefined. */
+  setReactionFilter: (filter: NavigationReactionFilter | undefined) => void;
   selectThread: (thread: NavigationThreadSummary) => void;
   markThreadsSeen: (threads: NavigationThreadSummary[]) => Promise<void>;
   markThreadUnread: (thread: NavigationThreadSummary) => Promise<void>;
@@ -3855,6 +3859,11 @@ export function useThreadNavigation(
   // operator did not ask to hide.
   const [attentionScope, setAttentionScopeState] = useRecoverableState<NavigationAttentionScope | undefined>(
     "navigation.attentionScope", undefined);
+  // Attention's emoji selection, from the Attention card's chips. Window-local
+  // and never persisted for the same reason, and like the scope it is cleared
+  // by choosing a lens.
+  const [reactionFilter, setReactionFilterState] = useRecoverableState<NavigationReactionFilter | undefined>(
+    "navigation.reactionFilter", undefined);
   const [pinnedGroupCollapsed, setPinnedGroupCollapsedState] = useRecoverableState<boolean>(
     "navigation.pinnedGroupCollapsed", readBridgedPinnedGroupCollapsed);
   const [bridgedPinnedThreadsOnTop] = useState(readBridgedPinnedThreadsOnTop);
@@ -4257,10 +4266,11 @@ export function useThreadNavigation(
     const normalized = normalizeBrowseMode(nextBrowseMode);
     setBrowseMode(normalized);
     setAttentionScopeState(undefined);
+    setReactionFilterState(undefined);
     void setNavigationBrowseModeRequestRef.current?.({
       browseMode: normalized,
     }).catch(() => undefined);
-  }, [setAttentionScopeState, setBrowseMode]);
+  }, [setAttentionScopeState, setBrowseMode, setReactionFilterState]);
 
   // Already on Attention, only the scope moves: the lens is persisted
   // (a state.db meta write), and re-sending the same lens on every pick
@@ -4269,6 +4279,14 @@ export function useThreadNavigation(
     if (browseMode !== "attention") updateBrowseMode("attention");
     setAttentionScopeState(scope);
   }, [browseMode, setAttentionScopeState, updateBrowseMode]);
+
+  // A chip on the card works from any lens, like the card's scope rows: it
+  // opens Attention with the selection. The lens switch clears any previous
+  // selection first, so the new one lands on a clean lens.
+  const selectReactionFilter = useCallback((filter: NavigationReactionFilter | undefined): void => {
+    if (browseMode !== "attention") updateBrowseMode("attention");
+    setReactionFilterState(filter);
+  }, [browseMode, setReactionFilterState, updateBrowseMode]);
 
   // One write per change: a reveal that finds the group already open, or a
   // repeated toggle to the same value, must not commit.
@@ -4372,6 +4390,7 @@ export function useThreadNavigation(
     loadedRowsByQuery, onLoadMore: rememberLoadedRows, onRangeReset: forgetLoadedRows,
     browseMode, target: rendererFederationTarget, attentionView,
     attentionScope: browseMode === "attention" ? attentionScope : undefined,
+    reactionFilter: lensFiltersByReaction(browseMode) ? reactionFilter : undefined,
     pinnedThreadsOnTop,
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
     settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
@@ -11604,6 +11623,8 @@ export function useThreadNavigation(
     browseMode: shownBrowseMode,
     attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
     setAttentionScope: selectAttentionScope,
+    reactionFilter: lensFiltersByReaction(shownBrowseMode) ? reactionFilter : undefined,
+    setReactionFilter: selectReactionFilter,
     pinnedThreadsOnTop,
     pinnedGroupCollapsed,
     setPinnedGroupCollapsed,

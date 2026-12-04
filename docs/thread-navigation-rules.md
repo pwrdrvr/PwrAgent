@@ -36,6 +36,17 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - A narrowed lens lists exactly the threads its card row counted. The owner filters with the count's own predicate (`navigationThreadInAttentionScope` in the shared navigation contract), so paging is unchanged. The viewer applies the same predicate to a page from an older owner that ignores the scope. Ranks still come from the whole queue, so narrowing never moves a thread.
 - A narrowed lens is window-local and never persisted. Choosing any lens tab, or pressing its hotkey, shows the whole lens again, as does the strip's Show All.
 
+### Emoji filter
+
+- The Attention tab's hover card offers the emoji Attention's members carry, as chips under its scope rows. They narrow Attention alone; no other lens has an emoji filter.
+- Each chip cycles neutral → include → exclude → neutral, like the Star Map chips. Includes OR together; an exclude always hides; nothing selected shows the whole queue. The card's Clear drops the selection, and Show All Attention drops it along with any scope. The rules live in `navigation-reaction-filter.ts` in the shared package; the owner, the viewer, and the chips all use them.
+- A chip works from any lens, like a scope row: it opens Attention with the selection. Unlike a scope row, it leaves the card open, so a selection can take several clicks. The card shows the four most-used emoji, then `+N`; a selected emoji always keeps a chip, at 0 if no thread carries it.
+- The counts ride the main sidebar's `directory-index` page (`attentionReactionFacets`), which every lens reads: each emoji's number of Attention members, counted before any scope or emoji filter, so a click never changes a count.
+- The filter is part of the Attention query (`reactions`), so the owner filters before paging. The viewer applies the same rule to a page from an older owner that ignores the field, except to a row whose reaction list was truncated. A thread whose parent the filter leaves out is drawn as its own row.
+- While a selection is active, a line over the list shows the selected chips and Clear. It is the keyboard's way to the filter, since the card's controls stay out of the Tab order.
+- The selection is window-local and never persisted or federated. Choosing any lens tab, or pressing its hotkey, clears it, as it clears a scope. A start the filter excludes is hidden until the filter changes.
+- An emoji with and without the variation selector (U+FE0F) is one emoji.
+
 ### Attention order
 
 - Order Attention by turn, not by activity.

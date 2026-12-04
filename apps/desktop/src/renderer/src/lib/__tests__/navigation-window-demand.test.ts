@@ -259,3 +259,20 @@ it("asks the owner for a narrowed Attention queue, and only on Attention", () =>
   expect(lens({ browseMode: "recents", pinnedThreadsOnTop: false, attentionScope: "review" }))
     .toEqual({ kind: "lens", lens: "recents" });
 });
+
+it("narrows Attention by emoji, and nothing else", () => {
+  const demand = (params: Partial<Parameters<typeof buildNavigationWindowDemand>[0]>) =>
+    buildNavigationWindowDemand({ ...base, ...params });
+  const reactionFilter = { include: ["🔥", "👀"], exclude: [] };
+  expect(demand({ browseMode: "attention", attentionScope: "review", reactionFilter }).get("lens")?.query)
+    .toEqual({ kind: "lens", lens: "attention", attention: "review", reactions: { include: ["👀", "🔥"] } });
+  // An empty selection is no filter, and shares the unfiltered query.
+  expect(demand({ browseMode: "attention", reactionFilter: { include: [] } }).get("lens")?.query)
+    .toEqual({ kind: "lens", lens: "attention" });
+  // A stale selection never narrows another lens.
+  for (const browseMode of ["inbox", "recents", "directories"] as const) {
+    for (const [id, request] of demand({ browseMode, reactionFilter })) {
+      expect(JSON.stringify(request.query), `${browseMode} ${id}`).not.toContain("reactions");
+    }
+  }
+});

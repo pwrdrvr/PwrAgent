@@ -1,7 +1,10 @@
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import type {
+  NavigationAttentionScope,
   NavigationQueryRequest,
+  NavigationReactionFacet,
+  NavigationReactionFilter,
   NavigationSelectedDetailRequest,
   NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
@@ -5677,6 +5680,211 @@ describe("Sidebar", () => {
       expect(card).toHaveTextContent(
         /In progress elsewhere.*Quitting leaves these running/,
       );
+    });
+  });
+
+  describe("Emoji filter", () => {
+    const eyes = { ...updatedSinceSeenThread, id: "thread-eyes", title: "Eyes thread", reactions: ["👀"] };
+    const fire = { ...sharedThread, id: "thread-fire", title: "Fire thread", threadStatus: "active" as const,
+      inbox: { inInbox: false }, reactions: ["🔥"] };
+    const plain = { ...updatedSinceSeenThread, id: "thread-plain", title: "Plain thread" };
+    const tagged = [eyes, fire, plain];
+    // An owner that predates the filter ignores `reactions` and answers with
+    // the whole queue and no counts, which is what the fixture does.
+    const lensRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
+      query: { kind: "lens", lens: "attention" } };
+    const indexRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
+      query: { kind: "directory-index" } };
+    const renderFiltered = (props: {
+      browseMode?: "attention" | "inbox";
+      threads?: NavigationThreadSummary[];
+      filter?: NavigationReactionFilter;
+      onChange?: (filter: NavigationReactionFilter | undefined) => void;
+      onAttentionScopeChange?: (scope: NavigationAttentionScope | undefined) => void;
+      attentionReactionFacets?: NavigationReactionFacet[];
+      truncatedIds?: string[];
+    }) => {
+      const threads = props.threads ?? tagged;
+      const population = { directories, threads };
+      const page = (query: NavigationQueryRequest) => navigationQueryFixture(query, population);
+      return render(
+        <Sidebar
+          backends={backends}
+          browseMode={props.browseMode ?? "attention"}
+          directories={directories}
+          inboxThreads={threads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={threads}
+          reactionFilter={props.filter}
+          onReactionFilterChange={props.onChange ?? (() => undefined)}
+          onAttentionScopeChange={props.onAttentionScopeChange ?? (() => undefined)}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={{ presentationReady: true, resources: new Map([
+            ["directory-index", { id: "directory-index", loading: false,
+              state: { ...createNavigationPageState(indexRequest), page: { ...page(indexRequest),
+                ...(props.attentionReactionFacets ? { attentionReactionFacets: props.attentionReactionFacets } : {}) },
+              stale: false } }],
+            ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest),
+              page: (() => {
+                const lensPage = page(lensRequest);
+                return { ...lensPage, entries: lensPage.entries.map((entry) => props.truncatedIds?.includes(entry.row.ref.threadId)
+                  ? { ...entry, row: { ...entry.row, reactionsTruncated: true } } : entry) };
+              })(),
+              stale: false } }],
+          ]), directories: [], selectedDirectoryKeys: undefined, connected: true,
+            invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
+            rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }}
+        />,
+      );
+    };
+    const openCard = () => {
+      fireEvent.mouseEnter(screen.getByRole("tab", { name: /^Attention,/ }));
+      return screen.getByRole("tooltip");
+    };
+    const chipIn = (container: HTMLElement, emoji: string) => within(container)
+      .getByRole("button", { name: new RegExp(`^${emoji}:`) });
+
+    it("offers the emoji on the Attention card and nowhere else while nothing is selected", () => {
+      renderFiltered({});
+      // No strip in the list: the filter lives on the card.
+      expect(screen.queryByTestId("emoji-filter")).toBeNull();
+      const card = within(openCard()).getByRole("group", { name: "Filter by emoji" });
+      expect(chipIn(card, "👀")).toHaveAccessibleName("👀: 1 thread, not filtered. Click to show only these.");
+      expect(chipIn(card, "🔥")).toHaveAttribute("tabindex", "-1");
+    });
+
+    it("cycles a chip on the card, adds includes with OR, keeps the card open, and clears", () => {
+      const onChange = vi.fn();
+      renderFiltered({ filter: { include: ["👀"] }, onChange });
+      const card = openCard();
+      fireEvent.click(chipIn(card, "🔥"));
+      expect(onChange).toHaveBeenLastCalledWith({ include: ["👀", "🔥"] });
+      // A chip press keeps focus on the tab, and the card stays up.
+      expect(fireEvent.mouseDown(chipIn(card, "👀"))).toBe(false);
+      fireEvent.click(chipIn(card, "👀"));
+      expect(onChange).toHaveBeenLastCalledWith({ exclude: ["👀"] });
+      expect(screen.getByRole("tooltip")).toBe(card);
+      fireEvent.click(within(card).getByRole("button", { name: "Clear" }));
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("lists only the selection, re-applied to an older owner's page, with the line over the list", () => {
+      const onChange = vi.fn();
+      renderFiltered({ filter: { include: ["👀"] }, onChange });
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
+      expect(within(browseSection).queryByText(fire.title)).toBeNull();
+      expect(within(browseSection).queryByText(plain.title)).toBeNull();
+      expect(screen.getByRole("tab", { name: /^Attention,/ })).toHaveAccessibleName(/filtered by emoji$/);
+      // The line over the list is the keyboard's way to the filter.
+      const line = screen.getByRole("group", { name: "Emoji filter" });
+      expect(chipIn(line, "👀")).toHaveAccessibleName("👀: 1 thread, showing only these. Click to hide these instead.");
+      expect(chipIn(line, "👀")).not.toHaveAttribute("tabindex");
+      expect(within(line).queryByRole("button", { name: /^🔥:/ })).toBeNull();
+      fireEvent.click(within(line).getByRole("button", { name: "Clear" }));
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("shows the owner's counts on the card from any lens, and Show All Attention drops the selection", () => {
+      const onChange = vi.fn();
+      const onAttentionScopeChange = vi.fn();
+      renderFiltered({ browseMode: "inbox", attentionReactionFacets: [{ emoji: "🔥", count: 9 }, { emoji: "👀", count: 4 }],
+        onChange, onAttentionScopeChange });
+      const card = openCard();
+      const chips = within(within(card).getByRole("group", { name: "Filter by emoji" })).getAllByRole("button");
+      expect(chips.map((button) => button.textContent)).toEqual(["🔥9", "👀4"]);
+      fireEvent.click(chipIn(card, "🔥"));
+      expect(onChange).toHaveBeenLastCalledWith({ include: ["🔥"] });
+      cleanup();
+      renderFiltered({ filter: { include: ["🔥"] }, onChange, onAttentionScopeChange });
+      fireEvent.click(within(openCard()).getByRole("button", { name: /Show All Attention/ }));
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onAttentionScopeChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("keeps a chip for a selected emoji no thread carries, and offers Clear when nothing matches", () => {
+      const onChange = vi.fn();
+      renderFiltered({ filter: { include: ["🧊"] }, onChange });
+      expect(chipIn(screen.getByRole("group", { name: "Emoji filter" }), "🧊")).toHaveTextContent("🧊0");
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      const clears = within(browseSection).getAllByRole("button", { name: "Clear" });
+      fireEvent.click(clears.at(-1)!);
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("keeps a row the owner matched when its reaction list was cut short", () => {
+      // The owner saw all of this thread's emoji; the row carries only the
+      // first ones, so the viewer cannot overrule the owner on it.
+      renderFiltered({ filter: { include: ["🧊"] }, truncatedIds: [eyes.id] });
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
+      expect(within(browseSection).queryByText(fire.title)).toBeNull();
+    });
+
+    // The promise, whatever the older owner's page holds: every Attention
+    // thread the chips admit is drawn, and nothing else is drawn except the
+    // subtree of an admitted thread, which its tray carries as context (as the
+    // tray's own unfiltered children read does on a current owner). A
+    // sub-thread whose parent the viewer filters away must still be drawn:
+    // filed under that parent's tray it would never render. Rendered, so few
+    // runs; widen locally.
+    it("draws every admitted thread, and others only inside an admitted thread's tray", () => {
+      const EMOJI = ["👀", "🔥"] as const;
+      const node = fc.record({
+        reactions: fc.uniqueArray(fc.constantFrom(...EMOJI), { maxLength: 2 }),
+        parent: fc.option(fc.nat({ max: 3 }), { nil: undefined }),
+      });
+      const selection = fc.constantFrom<NavigationReactionFilter>({ include: ["👀"] }, { exclude: ["👀"] }, { include: ["👀", "🔥"] });
+      fc.assert(fc.property(fc.array(node, { minLength: 1, maxLength: 5 }), selection, (nodes, filter) => {
+        cleanup();
+        const threads = nodes.map((spec, index) => ({
+          ...updatedSinceSeenThread, id: `thread-m${index}`, title: `Model thread ${index}`,
+          ...(spec.reactions.length ? { reactions: spec.reactions } : {}),
+          ...(spec.parent !== undefined && spec.parent < index
+            ? { parentThreadId: `thread-m${spec.parent}`, parentThreadBackend: "codex" as const } : {}),
+        }));
+        renderFiltered({ threads, filter });
+        const browseSection = screen.getByRole("region", { name: "Thread browser" });
+        const admits = (carried: readonly string[]) => !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
+          && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
+        const shown = new Set(threads.filter((thread) => within(browseSection).queryByText(thread.title) !== null)
+          .map((thread) => thread.id));
+        const byId = new Map(threads.map((thread) => [thread.id, thread]));
+        const admittedAncestor = (thread: (typeof threads)[number]): boolean => {
+          const parent = "parentThreadId" in thread ? byId.get(thread.parentThreadId as string) : undefined;
+          return Boolean(parent && (admits(parent.reactions ?? []) || admittedAncestor(parent)));
+        };
+        expect({
+          hidden: threads.filter((thread) => admits(thread.reactions ?? []) && !shown.has(thread.id)).map((thread) => thread.id),
+          stray: threads.filter((thread) => shown.has(thread.id) && !admits(thread.reactions ?? []) && !admittedAncestor(thread))
+            .map((thread) => thread.id),
+        }).toEqual({ hidden: [], stray: [] });
+      }), { numRuns: 5 });
+    });
+
+    it("draws a sub-thread whose parent the viewer's filter hides", () => {
+      // Shrunk counterexample: with "hide 👀", an older owner's page files the
+      // emoji-less child under its 👀 parent; once the viewer dropped the
+      // parent, the child had no tray to render in and vanished.
+      const parent = { ...updatedSinceSeenThread, id: "thread-p", title: "Tagged parent", reactions: ["👀"] };
+      const child = { ...updatedSinceSeenThread, id: "thread-c", title: "Untagged child",
+        parentThreadId: parent.id, parentThreadBackend: "codex" as const };
+      renderFiltered({ threads: [parent, child, plain], filter: { exclude: ["👀"] } });
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).queryByText(parent.title)).toBeNull();
+      expect(within(browseSection).getByText(child.title)).toBeInTheDocument();
+      expect(within(browseSection).getByText(plain.title)).toBeInTheDocument();
+    });
+
+    it("adds no emoji section to the card while no Attention thread has an emoji", () => {
+      renderFiltered({ threads: [plain] });
+      expect(within(openCard()).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
     });
   });
 

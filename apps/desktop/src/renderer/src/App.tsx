@@ -4684,6 +4684,8 @@ function DesktopAppShell(props: {
             browseMode={navigation.browseMode}
             attentionScope={navigation.attentionScope}
             onAttentionScopeChange={navigation.setAttentionScope}
+            reactionFilter={navigation.reactionFilter}
+            onReactionFilterChange={navigation.setReactionFilter}
             pinnedThreadsOnTop={navigation.pinnedThreadsOnTop}
             pinnedGroupCollapsed={navigation.pinnedGroupCollapsed}
             onSetPinnedGroupCollapsed={navigation.setPinnedGroupCollapsed}
