@@ -2567,6 +2567,99 @@ describe("bootstrapApp", async () => {
     }
   });
 
+  it("focuses the primary local main window before checking for updates when an auxiliary window is focused or no window is focused", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const electron = await import("electron");
+    const {
+      _resetWindowChannelsForTests,
+      registerWindowChannels,
+      WINDOW_KIND_FACTORY,
+      WINDOW_KIND_MAIN,
+    } = await import("../shell/window-channels");
+    const { WINDOW_SHOW_THREAD_CHANNEL } = await import("../../shared/ipc");
+
+    type TemplateItem = {
+      label?: string;
+      click?: () => void | Promise<void>;
+      submenu?: TemplateItem[];
+    };
+    const template = buildFromTemplateMock.mock.calls[0]?.[0] as
+      | TemplateItem[]
+      | undefined;
+    const flat = (items: TemplateItem[]): TemplateItem[] =>
+      items.flatMap((entry) => [entry, ...flat(entry.submenu ?? [])]);
+    const checkForUpdatesItem = flat(template ?? []).find(
+      (menuItem) => menuItem.label === "Check for Updates…",
+    );
+    if (!checkForUpdatesItem) {
+      throw new Error("Menu item not found: Check for Updates…");
+    }
+
+    const events: string[] = [];
+    const localWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => true,
+      restore: vi.fn(() => events.push("restore")),
+      show: vi.fn(() => events.push("show")),
+      focus: vi.fn(() => events.push("focus")),
+      webContents: { id: 411, isDestroyed: () => false },
+    });
+    const factoryWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      webContents: { id: 412, isDestroyed: () => false },
+    });
+
+    const previousWindows = getAllWindowsMock.getMockImplementation();
+    const focusedMock = vi.mocked(electron.BrowserWindow.getFocusedWindow);
+    const previousFocused = focusedMock.getMockImplementation();
+
+    try {
+      registerWindowChannels(
+        localWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_MAIN,
+        [WINDOW_SHOW_THREAD_CHANNEL],
+      );
+      registerWindowChannels(
+        factoryWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_FACTORY,
+        [],
+      );
+      getAllWindowsMock.mockReturnValue([localWindow, factoryWindow]);
+      checkForAppUpdatesNowMock.mockImplementation((trigger: string) => {
+        events.push(`check:${trigger}`);
+      });
+
+      focusedMock.mockReturnValue(factoryWindow as unknown as Electron.BrowserWindow);
+      checkForUpdatesItem.click?.();
+      expect(events).toEqual(["restore", "show", "focus", "check:menu"]);
+
+      events.length = 0;
+      focusedMock.mockReturnValue(null);
+      checkForUpdatesItem.click?.();
+      expect(events).toEqual(["restore", "show", "focus", "check:menu"]);
+    } finally {
+      _resetWindowChannelsForTests();
+      if (previousWindows) {
+        getAllWindowsMock.mockImplementation(previousWindows);
+      } else {
+        getAllWindowsMock.mockReset();
+      }
+      if (previousFocused) {
+        focusedMock.mockImplementation(previousFocused);
+      } else {
+        focusedMock.mockReset();
+      }
+    }
+  });
+
   it("wires the Profiles menu to profile opening and profile settings", async () => {
     startupProfilerInstance.start.mockResolvedValue();
     listDesktopPwrAgentProfilesMock.mockReturnValue({

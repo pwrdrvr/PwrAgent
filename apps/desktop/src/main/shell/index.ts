@@ -217,7 +217,7 @@ import {
   stopWindowDiagnostics,
 } from "./window";
 import { primaryMainWindowWebContents } from "./primary-main-window";
-import { subscribersForChannel } from "./window-channels";
+import { isLocalMainWindowWebContents, subscribersForChannel } from "./window-channels";
 import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
@@ -1027,11 +1027,12 @@ function installApplicationMenu(): void {
     actions: {
       checkForUpdates: () => {
         const focused = BrowserWindow.getFocusedWindow();
-        if (
+        const focusedIsLocalMain = Boolean(
           focused
           && !focused.isDestroyed()
-          && isFederationWindowWebContents(focused.webContents)
-        ) {
+          && isLocalMainWindowWebContents(focused.webContents),
+        );
+        if (!focusedIsLocalMain) {
           const localWebContents = primaryMainWindowWebContents();
           const localWindow = localWebContents
             ? BrowserWindow.fromWebContents(localWebContents)

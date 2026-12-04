@@ -38,6 +38,7 @@ import {
   prepareForUpdateInstall,
 } from "./update-install-state";
 import { isFederationWindowWebContents } from "./federation-window-registry";
+import { hasRegisteredWindows, subscribersForChannel } from "./window-channels";
 
 import { fetchGitHubReleaseMetadata, reserveAppReleaseCheck, ReleaseCheckDeferredError } from "../github-release-cache";
 
@@ -220,16 +221,28 @@ export function readAppUpdateStateToken(): string {
   return JSON.stringify([updateStateGeneration, currentUpdateSelectionKey()]);
 }
 
-function setUpdateStatus(nextStatus: AppUpdateStatus): void {
-  updateStateGeneration += 1;
-  nextStatus = withLinuxUpdateHelp(nextStatus, activeDownload?.releaseTag ?? lastDownloadReleaseTag);
-  updateStatus = nextStatus;
+function broadcastUpdateEvent(channel: string, payload: unknown): void {
+  if (hasRegisteredWindows()) {
+    for (const webContents of subscribersForChannel(channel)) {
+      if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
+        webContents.send(channel, payload);
+      }
+    }
+    return;
+  }
   for (const window of BrowserWindow.getAllWindows()) {
     if (window.isDestroyed() || isFederationWindowWebContents(window.webContents)) {
       continue;
     }
-    window.webContents.send(APP_UPDATE_STATUS_EVENT_CHANNEL, nextStatus);
+    window.webContents.send(channel, payload);
   }
+}
+
+function setUpdateStatus(nextStatus: AppUpdateStatus): void {
+  updateStateGeneration += 1;
+  nextStatus = withLinuxUpdateHelp(nextStatus, activeDownload?.releaseTag ?? lastDownloadReleaseTag);
+  updateStatus = nextStatus;
+  broadcastUpdateEvent(APP_UPDATE_STATUS_EVENT_CHANNEL, nextStatus);
   publishAppUpdateNotice(nextStatus);
 }
 
@@ -295,12 +308,7 @@ export function readMessagingInstallTarget(): { version: string; selection: stri
  * a background download raises nothing.
  */
 function emitUpdateCheckResult(result: AppUpdateCheckResult): void {
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (window.isDestroyed() || isFederationWindowWebContents(window.webContents)) {
-      continue;
-    }
-    window.webContents.send(APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL, result);
-  }
+  broadcastUpdateEvent(APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL, result);
 }
 
 export function readAppUpdateStatus(): AppUpdateStatus {
