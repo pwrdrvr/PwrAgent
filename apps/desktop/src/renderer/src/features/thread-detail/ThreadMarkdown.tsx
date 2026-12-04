@@ -76,6 +76,7 @@ import {
   PullRequestNumberLinkChip,
 } from "../pr-status/PullRequestLinkChip";
 import { ThreadChip } from "./ThreadChip";
+import { useRegisterPlacedImage } from "./placed-image-store";
 import { TranscriptImage } from "./TranscriptImage";
 import { TranscriptImageTile } from "./TranscriptImageTile";
 import {
@@ -936,9 +937,10 @@ const markdownComponents: Components = {
       ?? (typeof imageProps.src === "string" ? imageProps.src : "");
 
     // An image the author placed renders where they placed it, a table cell
-    // included. The message's strip leaves it out (findPlacedMarkdownImageParts),
-    // so only a reference main successfully materialized becomes a preview.
+    // included, when main materialized it. It registers while rendered, so
+    // the message's strip leaves it out.
     const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
+    useRegisterPlacedImage(imagePart ? markdownImagePathFromHref(href) : undefined);
     if (imagePart && insideLink) {
       // The link owns the click: a lightbox button inside it would open the
       // lightbox and follow the link at once.
@@ -2310,26 +2312,34 @@ type MarkdownImageNode = {
   position?: { start?: { offset?: number }; end?: { offset?: number } };
 };
 
-const NO_PLACED_IMAGE_PARTS: ReadonlySet<AppServerThreadImagePart> = new Set();
+const NO_PLACED_IMAGE_KEYS: ReadonlySet<string> = new Set();
 
 /**
- * The image parts a message's Markdown places with image syntax
- * (`![alt](path)` or `![alt][ref]`). ThreadMarkdown renders each one where it
- * sits, so the message's image strip shows only the rest: tool and attachment
- * images, and images the text merely links to.
- *
- * Destinations resolve exactly as the `img` renderer resolves them, so a part
- * is left out of the strip only when that renderer will find it.
+ * The key a placed image registers under (see placed-image-store), for an
+ * image part: its normalized source path. Parts without one are never placed.
  */
-export function findPlacedMarkdownImageParts(
+export function imagePartPlacementKey(imagePart: AppServerThreadImagePart): string | undefined {
+  return imagePart.sourceUrl ? markdownImagePathFromHref(imagePart.sourceUrl) : undefined;
+}
+
+/**
+ * Estimates which images a message's Markdown places with image syntax
+ * (`![alt](path)` or `![alt][ref]`), as placement keys, for the strip's first
+ * render. ThreadMarkdown renders each where it sits and registers it, and the
+ * strip then follows what rendered: this plain CommonMark parse does not know
+ * the renderer's math, GFM footnotes or other plugins.
+ *
+ * Destinations resolve exactly as the `img` renderer resolves them.
+ */
+export function findPlacedMarkdownImageKeys(
   texts: readonly string[],
   imageParts: AppServerThreadImagePart[] | undefined,
-): ReadonlySet<AppServerThreadImagePart> {
+): ReadonlySet<string> {
   // Cheap gates first: a streaming reply has no linked image parts yet, so it
   // returns here without scanning its text on every chunk.
   const imagePartsByPath = indexMarkdownImagePartsByPath(imageParts);
   if (!imagePartsByPath || !texts.some((text) => text.includes("!["))) {
-    return NO_PLACED_IMAGE_PARTS;
+    return NO_PLACED_IMAGE_KEYS;
   }
 
   const placedPaths = new Set<string>();
@@ -2370,19 +2380,7 @@ export function findPlacedMarkdownImageParts(
       }
     }
   }
-  if (placedPaths.size === 0) {
-    return NO_PLACED_IMAGE_PARTS;
-  }
-  // Every part naming a placed file leaves the strip, not only the one the
-  // index kept: `file:///D:/a.png` and `file:///d:/a.png` are the same image.
-  const placed = new Set<AppServerThreadImagePart>();
-  for (const imagePart of imageParts ?? []) {
-    const partPath = imagePart.sourceUrl ? markdownImagePathFromHref(imagePart.sourceUrl) : undefined;
-    if (partPath && placedPaths.has(partPath)) {
-      placed.add(imagePart);
-    }
-  }
-  return placed;
+  return placedPaths.size > 0 ? placedPaths : NO_PLACED_IMAGE_KEYS;
 }
 
 function findMarkdownLinkedImagePart(

@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { findPlacedMarkdownImageParts } from "../ThreadMarkdown";
+import { findPlacedMarkdownImageKeys, imagePartPlacementKey } from "../ThreadMarkdown";
 import {
   markdownFor,
   materializedPart,
@@ -9,10 +9,10 @@ import {
   type Placement,
 } from "./markdown-placed-images-fixtures";
 
-// The image strip leaves out exactly these parts, and ThreadMarkdown renders
-// them where they are written; markdown-placed-images.property.test.tsx checks
-// the rendered result.
-describe("findPlacedMarkdownImageParts", () => {
+// The strip's first-render estimate of what the Markdown places. After the
+// first render the strip follows what ThreadMarkdown registered;
+// markdown-placed-images.property.test.tsx checks the rendered result.
+describe("findPlacedMarkdownImageKeys", () => {
   it("finds exactly the parts written with image syntax outside code", () => {
     fc.assert(fc.property(
       fc.array(
@@ -23,20 +23,25 @@ describe("findPlacedMarkdownImageParts", () => {
       (placements, withToolImage) => {
         const parts = placements.map((_, index) => materializedPart(index));
         if (withToolImage) parts.push(TOOL_IMAGE);
-        const placed = findPlacedMarkdownImageParts([markdownFor(placements)], parts);
-        const expected = new Set(parts.filter((_, index) => PLACED.has(placements[index])));
+        const placed = findPlacedMarkdownImageKeys([markdownFor(placements)], parts);
+        const expected = new Set(parts
+          .filter((_, index) => PLACED.has(placements[index]))
+          .map((part) => imagePartPlacementKey(part)));
         expect(placed).toEqual(expected);
       },
     ));
   });
 
-  it("places every part naming the same file, however its URL is spelled", () => {
+  it("gives every part naming the same file one key, however its URL is spelled", () => {
     const upper = { type: "image" as const, url: "pwragent-image://file/a", sourceUrl: "file:///D:/work/a.png" };
     const lower = { type: "image" as const, url: "pwragent-image://file/b", sourceUrl: "file:///d:/work/a.png" };
-    expect(findPlacedMarkdownImageParts(["![a](D:/work/a.png)"], [upper, lower])).toEqual(new Set([upper, lower]));
+    const placed = findPlacedMarkdownImageKeys(["![a](D:/work/a.png)"], [upper, lower]);
+    expect(placed.size).toBe(1);
+    expect(placed.has(imagePartPlacementKey(upper)!)).toBe(true);
+    expect(placed.has(imagePartPlacementKey(lower)!)).toBe(true);
   });
 
   it("finds nothing when no part has a source path", () => {
-    expect(findPlacedMarkdownImageParts(["![x](/work/x.png)"], [TOOL_IMAGE]).size).toBe(0);
+    expect(findPlacedMarkdownImageKeys(["![x](/work/x.png)"], [TOOL_IMAGE]).size).toBe(0);
   });
 });

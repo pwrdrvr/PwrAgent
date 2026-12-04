@@ -166,6 +166,116 @@ describe("createCachedImageDimensionReader", () => {
     expect(readDimensions).toHaveBeenCalledTimes(2);
   });
 
+  it("bounds open reads, settles every call and retries only failures under any interleaving", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.scheduler(),
+      fc.integer({ min: 1, max: 4 }),
+      // A late call starts while earlier reads complete, so it can race a
+      // finishing read for the slot a waiting call is owed.
+      fc.array(fc.record({ file: fc.integer({ min: 0, max: 5 }), fails: fc.boolean(), late: fc.boolean() }), { minLength: 1, maxLength: 16 }),
+      async (scheduler, cap, calls) => {
+        let open = 0;
+        let peak = 0;
+        const reads: number[] = [];
+        // Whether the next read of a file fails, set by the call that starts it.
+        const failNext = new Map<number, boolean>();
+        const finishRead = scheduler.scheduleFunction(async (file: number) => file);
+        const reader = createCachedImageDimensionReader({
+          maxConcurrentReads: cap,
+          statFile: async () => ({ size: 1, mtimeMs: 1 }),
+          readDimensions: async (filePath) => {
+            const file = Number(filePath.slice(1));
+            const fails = failNext.get(file) ?? false;
+            reads.push(file);
+            open += 1;
+            peak = Math.max(peak, open);
+            try {
+              await finishRead(file);
+              if (fails) throw new Error("EIO");
+              return { width: file + 1, height: 1 };
+            } finally {
+              open -= 1;
+            }
+          },
+        });
+        const results = calls.map(({ file, fails, late }) => {
+          const start = () => {
+            failNext.set(file, fails);
+            return reader(`/${file}`);
+          };
+          return late ? scheduler.schedule(Promise.resolve(), `start /${file}`).then(start) : start();
+        });
+        const settled = await scheduler.waitFor(Promise.all(results));
+        expect(peak).toBeLessThanOrEqual(cap);
+        settled.forEach((result) => {
+          if (result) expect(result.height).toBe(1);
+        });
+        // A file whose read succeeded is never read again; a failure is.
+        const succeeded = new Set(calls.map(({ file }) => file).filter((file) => settled.some((result) => result?.width === file + 1)));
+        failNext.clear();
+        reads.length = 0;
+        await scheduler.waitFor(Promise.all([...new Set(calls.map(({ file }) => file))].map((file) => reader(`/${file}`))));
+        expect(new Set(reads)).toEqual(new Set(calls.map(({ file }) => file).filter((file) => !succeeded.has(file))));
+      },
+    ));
+  });
+
+  // A finishing read hands its slot to the call already waiting. Releasing the
+  // slot instead lets a call whose stat lands in the same microtask drain take
+  // it first, and the waiting call then starts too: two reads open with a cap
+  // of one. Which hop offset races depends on the await depth, so every small
+  // offset is tried.
+  it.each(Array.from({ length: 9 }, (_, offset) => offset))(
+    "hands a freed slot to the waiting read before a newly arrived one (offset %i)",
+    async (offset) => {
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((done) => { resolve = done; });
+        return { promise, resolve };
+      };
+      const reads = new Map<string, ReturnType<typeof deferred<void>>>();
+      const stats = new Map<string, ReturnType<typeof deferred<{ size: number; mtimeMs: number }>>>();
+      let open = 0;
+      let peak = 0;
+      const reader = createCachedImageDimensionReader({
+        maxConcurrentReads: 1,
+        statFile: (filePath) => {
+          const pending = deferred<{ size: number; mtimeMs: number }>();
+          stats.set(filePath, pending);
+          return pending.promise;
+        },
+        readDimensions: async (filePath) => {
+          open += 1;
+          peak = Math.max(peak, open);
+          const pending = deferred<void>();
+          reads.set(filePath, pending);
+          await pending.promise;
+          open -= 1;
+          return { width: 1, height: 1 };
+        },
+      });
+      const flush = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
+      const a = reader("/a");
+      stats.get("/a")!.resolve({ size: 1, mtimeMs: 1 });
+      await flush();
+      const b = reader("/b");
+      stats.get("/b")!.resolve({ size: 1, mtimeMs: 1 });
+      await flush();
+      const c = reader("/c");
+      reads.get("/a")!.resolve();
+      for (let hop = 0; hop < offset; hop += 1) await Promise.resolve();
+      stats.get("/c")!.resolve({ size: 1, mtimeMs: 1 });
+      await flush();
+      for (let round = 0; round < 3; round += 1) {
+        reads.get("/b")?.resolve();
+        reads.get("/c")?.resolve();
+        await flush();
+      }
+      await Promise.all([a, b, c]);
+      expect(peak).toBe(1);
+    },
+  );
+
   it("returns nothing for a file it cannot stat", async () => {
     const readDimensions = vi.fn();
     const reader = createCachedImageDimensionReader({

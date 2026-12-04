@@ -4,6 +4,7 @@ import { useTranscriptDisclosure } from "./transcript-disclosure-state";
 import {
   memo,
   use,
+  useContext,
   useMemo,
   useRef,
   useEffect,
@@ -60,7 +61,12 @@ import { LinearPasteMessage } from "./LinearPasteMessage";
 import { ThreadChip } from "./ThreadChip";
 import { TranscriptImageGrid, TranscriptImageTile } from "./TranscriptImageTile";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
-import { findPlacedMarkdownImageParts, ThreadMarkdown } from "./ThreadMarkdown";
+import { findPlacedMarkdownImageKeys, imagePartPlacementKey, ThreadMarkdown } from "./ThreadMarkdown";
+import {
+  createPlacedImageStore,
+  PlacedImageStoreContext,
+  usePlacedImageKeys,
+} from "./placed-image-store";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { codexBrowserCompletionActivity } from "./codex-browser-completion";
@@ -135,9 +141,15 @@ export const TranscriptMessage = memo(function TranscriptMessage(props: Transcri
   // Only the live leaf subscribes. Its DOM survives promotion to replay.
   const message = pendingMessagePosition in props.message ? use(PendingMessageBody) ?? props.message : props.message;
   const browserCompletion = codexBrowserCompletionActivity(message, props.parentThreadBackend);
+  // One store per message: its Markdown reports the images it placed.
+  const [placedImageStore] = useState(createPlacedImageStore);
   return browserCompletion
     ? <TranscriptActivity entry={browserCompletion} desktopApi={props.desktopApi} />
-    : <TranscriptMessageContent {...props} message={message} />;
+    : (
+      <PlacedImageStoreContext.Provider value={placedImageStore}>
+        <TranscriptMessageContent {...props} message={message} />
+      </PlacedImageStoreContext.Provider>
+    );
 });
 
 function TranscriptMessageContent(props: TranscriptMessageProps) {
@@ -226,17 +238,26 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   // An image the Markdown places renders where it sits (ThreadMarkdown), so the
   // gallery and strip hold only the rest. `imageParts` stays whole: the
   // Markdown resolves placed and linked images against it.
+  // The first render estimates placement from the text that renders (a voice
+  // request shows only the request); after that the strip follows what the
+  // Markdown registered, which knows math, footnotes and the other plugins.
+  const estimatedPlacedKeys = useMemo(
+    () => findPlacedMarkdownImageKeys(
+      voiceRequest
+        ? [voiceRequest.request]
+        : contentParts.flatMap((part) => part.type === "text" ? [part.text] : []),
+      imageParts,
+    ),
+    [contentParts, imageParts, voiceRequest],
+  );
+  const placedImageKeys = usePlacedImageKeys(useContext(PlacedImageStoreContext)!, estimatedPlacedKeys);
   const stripParts = useMemo(() => {
-    // Placement comes from the text that renders: a voice request shows only
-    // the request, so an image elsewhere in its wrapper stays in the strip.
-    const renderedTexts = voiceRequest
-      ? [voiceRequest.request]
-      : contentParts.flatMap((part) => part.type === "text" ? [part.text] : []);
-    const placed = findPlacedMarkdownImageParts(renderedTexts, imageParts);
-    return placed.size > 0
-      ? contentParts.filter((part) => !(part.type === "image" && placed.has(part)))
-      : contentParts;
-  }, [contentParts, imageParts, voiceRequest]);
+    if (placedImageKeys.size === 0) return contentParts;
+    return contentParts.filter((part) => {
+      const key = part.type === "image" ? imagePartPlacementKey(part) : undefined;
+      return !(key && placedImageKeys.has(key));
+    });
+  }, [contentParts, placedImageKeys]);
   const stripImageParts = useMemo(() => {
     if (stripParts === contentParts) return imageParts;
     const parts = stripParts.filter(

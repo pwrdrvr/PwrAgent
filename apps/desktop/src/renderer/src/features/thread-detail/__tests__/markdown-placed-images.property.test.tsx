@@ -1,11 +1,12 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, waitFor } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   AppServerThreadImagePart,
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-rendering-options";
 import { TranscriptMessage } from "../TranscriptMessage";
 import {
   imagePath,
@@ -21,7 +22,7 @@ import {
 // attachment images, images the text only links to, and image syntax inside
 // code, which is an example rather than a placement.
 
-function renderAssistant(text: string, parts: AppServerThreadImagePart[]) {
+function assistantMessage(text: string, parts: AppServerThreadImagePart[], math = false) {
   const message: AppServerThreadMessageEntry = {
     type: "message",
     id: "placed-images",
@@ -29,14 +30,22 @@ function renderAssistant(text: string, parts: AppServerThreadImagePart[]) {
     text,
     parts: [{ type: "text", text }, ...parts],
   };
-  return render(<TranscriptMessage
-    parentThreadId="placed-images-thread"
-    parentThreadBackend="claude"
-    skills={[]}
-    desktopApi={{ copyText: async () => undefined }}
-    message={message}
-    onOpenImage={() => undefined}
-  />);
+  return (
+    <MarkdownRenderingOptionsProvider mathEnabled={math} incrementalEnabled={false}>
+      <TranscriptMessage
+        parentThreadId="placed-images-thread"
+        parentThreadBackend="claude"
+        skills={[]}
+        desktopApi={{ copyText: async () => undefined }}
+        message={message}
+        onOpenImage={() => undefined}
+      />
+    </MarkdownRenderingOptionsProvider>
+  );
+}
+
+function renderAssistant(text: string, parts: AppServerThreadImagePart[], math = false) {
+  return render(assistantMessage(text, parts, math));
 }
 
 function where(image: HTMLImageElement): "strip" | "td" | "li" | "paragraph" | "other" {
@@ -145,6 +154,36 @@ describe("images placed in Markdown", () => {
       [],
     );
     expect(container.querySelector("table")).not.toHaveAttribute("data-images");
+  });
+
+  // The counterexamples below came from a model over math, GFM and the
+  // incremental renderer. A parse outside the renderer misjudged both, so the
+  // strip now follows what the Markdown actually rendered.
+  it("keeps an image inside rendered math in the strip instead of losing it", async () => {
+    const { container } = renderAssistant(`Math $![shot-0](${imagePath(0)})$ end`, [materializedPart(0)], true);
+    await waitFor(() => expect(container.querySelector(".katex")).not.toBeNull(), { timeout: 4000 });
+    await waitFor(() => expectEachImageOnceInPlace(container, ["link"], false));
+  });
+
+  it("shows an image in a GFM footnote once, in the footnote", () => {
+    const { container } = renderAssistant(
+      `Note[^n0]\n\n[^n0]: ![shot-0](${imagePath(0)})`,
+      [materializedPart(0)],
+    );
+    const images = [...container.querySelectorAll<HTMLImageElement>('img[alt="shot-0"]')];
+    // GFM renders footnotes as a list, so the image sits in its item.
+    expect(images.map(where)).toEqual(["li"]);
+    expect(images[0].closest("[data-footnotes]")).not.toBeNull();
+    expect(container.querySelector(".transcript-message__image-grid")).toBeNull();
+  });
+
+  it("moves an image to the strip when math rendering turns on after mount", async () => {
+    const text = `Math $![shot-0](${imagePath(0)})$ end`;
+    const view = render(assistantMessage(text, [materializedPart(0)], false));
+    expectEachImageOnceInPlace(view.container, ["paragraph"], false);
+    view.rerender(assistantMessage(text, [materializedPart(0)], true));
+    await waitFor(() => expect(view.container.querySelector(".katex")).not.toBeNull(), { timeout: 4000 });
+    await waitFor(() => expectEachImageOnceInPlace(view.container, ["link"], false));
   });
 
   it("shows a placed image once even when the text also links to it", () => {
