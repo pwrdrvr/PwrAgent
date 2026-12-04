@@ -128,6 +128,25 @@ describe("images placed in Markdown", () => {
     expect(container.querySelector(".transcript-message__image-grid")).toBeNull();
   });
 
+  it("leaves a linked image's click to its link instead of nesting a lightbox button", () => {
+    const { container } = renderAssistant(
+      `[![shot-0](${imagePath(0)})](https://example.com/pull/1)`,
+      [materializedPart(0)],
+    );
+    const link = container.querySelector("a")!;
+    expect(link.querySelector("img")).toHaveAttribute("alt", "shot-0");
+    expect(link.querySelector("button")).toBeNull();
+    expect(container.querySelector(".transcript-message__image-grid")).toBeNull();
+  });
+
+  it("keeps a table compact when its images render as text", () => {
+    const { container } = renderAssistant(
+      "| Badge |\n|---|\n| ![ci](https://example.com/badge.svg) |",
+      [],
+    );
+    expect(container.querySelector("table")).not.toHaveAttribute("data-images");
+  });
+
   it("shows a placed image once even when the text also links to it", () => {
     const { container } = renderAssistant(
       `![shot-0](${imagePath(0)})\n\nOpen [the file](${imagePath(0)}).`,

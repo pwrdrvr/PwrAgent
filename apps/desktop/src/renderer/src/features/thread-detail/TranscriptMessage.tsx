@@ -227,14 +227,16 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   // gallery and strip hold only the rest. `imageParts` stays whole: the
   // Markdown resolves placed and linked images against it.
   const stripParts = useMemo(() => {
-    const placed = findPlacedMarkdownImageParts(
-      contentParts.flatMap((part) => part.type === "text" ? [part.text] : []),
-      imageParts,
-    );
+    // Placement comes from the text that renders: a voice request shows only
+    // the request, so an image elsewhere in its wrapper stays in the strip.
+    const renderedTexts = voiceRequest
+      ? [voiceRequest.request]
+      : contentParts.flatMap((part) => part.type === "text" ? [part.text] : []);
+    const placed = findPlacedMarkdownImageParts(renderedTexts, imageParts);
     return placed.size > 0
       ? contentParts.filter((part) => !(part.type === "image" && placed.has(part)))
       : contentParts;
-  }, [contentParts, imageParts]);
+  }, [contentParts, imageParts, voiceRequest]);
   const stripImageParts = useMemo(() => {
     if (stripParts === contentParts) return imageParts;
     const parts = stripParts.filter(

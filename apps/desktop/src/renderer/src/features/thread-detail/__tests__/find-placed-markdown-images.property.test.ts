@@ -30,6 +30,12 @@ describe("findPlacedMarkdownImageParts", () => {
     ));
   });
 
+  it("places every part naming the same file, however its URL is spelled", () => {
+    const upper = { type: "image" as const, url: "pwragent-image://file/a", sourceUrl: "file:///D:/work/a.png" };
+    const lower = { type: "image" as const, url: "pwragent-image://file/b", sourceUrl: "file:///d:/work/a.png" };
+    expect(findPlacedMarkdownImageParts(["![a](D:/work/a.png)"], [upper, lower])).toEqual(new Set([upper, lower]));
+  });
+
   it("finds nothing when no part has a source path", () => {
     expect(findPlacedMarkdownImageParts(["![x](/work/x.png)"], [TOOL_IMAGE]).size).toBe(0);
   });

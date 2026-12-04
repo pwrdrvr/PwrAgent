@@ -134,6 +134,38 @@ describe("createCachedImageDimensionReader", () => {
     expect(readDimensions).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps at most the configured number of header reads open", async () => {
+    let open = 0;
+    let peak = 0;
+    const reader = createCachedImageDimensionReader({
+      maxConcurrentReads: 3,
+      statFile: async () => ({ size: 10, mtimeMs: 1 }),
+      readDimensions: async () => {
+        open += 1;
+        peak = Math.max(peak, open);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        open -= 1;
+        return { width: 1, height: 1 };
+      },
+    });
+    const results = await Promise.all(Array.from({ length: 20 }, (_, index) => reader(`/cache/${index}.png`)));
+    expect(results.every((result) => result?.width === 1)).toBe(true);
+    expect(peak).toBe(3);
+  });
+
+  it("does not remember a read that failed", async () => {
+    let fail = true;
+    const readDimensions = vi.fn(async () => {
+      if (fail) throw new Error("EIO");
+      return { width: 4, height: 3 };
+    });
+    const reader = createCachedImageDimensionReader({ readDimensions, statFile: async () => ({ size: 10, mtimeMs: 1 }) });
+    await expect(reader("/cache/flaky.png")).resolves.toBeUndefined();
+    fail = false;
+    await expect(reader("/cache/flaky.png")).resolves.toEqual({ width: 4, height: 3 });
+    expect(readDimensions).toHaveBeenCalledTimes(2);
+  });
+
   it("returns nothing for a file it cannot stat", async () => {
     const readDimensions = vi.fn();
     const reader = createCachedImageDimensionReader({

@@ -35004,6 +35004,16 @@ a.transcript-message__messaging-origin:focus-visible {
   margin-block-end: 0;
 }
 
+/* Inside a link the image is the link's content, not a lightbox button. */
+.thread-markdown__linked-image {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(100%, 520px);
+  max-height: 280px;
+  border-radius: 8px;
+}
+
 /* A table that holds images fills the column, so a before/after pair shares
    its width instead of scrolling sideways at full image size. */
 .thread-markdown__table[data-images="true"] {

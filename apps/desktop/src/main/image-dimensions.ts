@@ -182,21 +182,21 @@ function i32le(bytes: Uint8Array, at: number): number {
   return bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24);
 }
 
-/** Reads a file's dimensions through a bounded number of small reads. */
+/**
+ * Reads a file's dimensions through a bounded number of small reads. Returns
+ * undefined for a format it does not read; rejects when the file cannot be
+ * opened or read, so a cache does not keep a transient failure.
+ */
 export async function readImageFileDimensions(filePath: string): Promise<ImageDimensions | undefined> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  const handle = await open(filePath, "r");
   try {
-    handle = await open(filePath, "r");
-    const file = handle;
     return await readImageDimensions(async (offset, length) => {
       const buffer = Buffer.alloc(length);
-      const { bytesRead } = await file.read(buffer, 0, length, offset);
+      const { bytesRead } = await handle.read(buffer, 0, length, offset);
       return buffer.subarray(0, bytesRead);
     });
-  } catch {
-    return undefined;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -205,16 +205,37 @@ export type ImageDimensionReader = (filePath: string) => Promise<ImageDimensions
 /**
  * Remembers each file's dimensions by path, size and modification time, so a
  * thread read costs one `stat` per image and a file's header is read once.
+ * At most `maxConcurrentReads` files are open at a time, however many images
+ * a thread holds, and a read that fails is not remembered.
  */
 export function createCachedImageDimensionReader(options: {
   capacity?: number;
+  maxConcurrentReads?: number;
   readDimensions?: ImageDimensionReader;
   statFile?: (filePath: string) => Promise<{ size: number; mtimeMs: number }>;
 } = {}): ImageDimensionReader {
   const capacity = options.capacity ?? 1024;
+  const maxConcurrentReads = options.maxConcurrentReads ?? 8;
   const readDimensions = options.readDimensions ?? readImageFileDimensions;
   const statFile = options.statFile ?? stat;
   const cache = new Map<string, Promise<ImageDimensions | undefined>>();
+  let activeReads = 0;
+  const waiting: Array<() => void> = [];
+  const limitedRead = async (filePath: string): Promise<ImageDimensions | undefined> => {
+    if (activeReads >= maxConcurrentReads) {
+      // A finishing read hands its slot straight to the next waiter.
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    } else {
+      activeReads += 1;
+    }
+    try {
+      return await readDimensions(filePath);
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else activeReads -= 1;
+    }
+  };
   return async (filePath) => {
     let key: string;
     try {
@@ -228,12 +249,20 @@ export function createCachedImageDimensionReader(options: {
       // Most recently used moves to the end.
       cache.delete(key);
     } else {
-      pending = readDimensions(filePath).catch(() => undefined);
+      const read = limitedRead(filePath);
+      pending = read;
+      read.catch(() => {
+        if (cache.get(key) === read) cache.delete(key);
+      });
     }
     cache.set(key, pending);
     if (cache.size > capacity) {
       cache.delete(cache.keys().next().value!);
     }
-    return await pending;
+    try {
+      return await pending;
+    } catch {
+      return undefined;
+    }
   };
 }

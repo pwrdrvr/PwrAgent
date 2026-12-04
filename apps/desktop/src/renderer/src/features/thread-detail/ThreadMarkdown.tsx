@@ -76,6 +76,7 @@ import {
   PullRequestNumberLinkChip,
 } from "../pr-status/PullRequestLinkChip";
 import { ThreadChip } from "./ThreadChip";
+import { TranscriptImage } from "./TranscriptImage";
 import { TranscriptImageTile } from "./TranscriptImageTile";
 import {
   parsePullRequestNumberHref,
@@ -929,6 +930,7 @@ const markdownComponents: Components = {
   },
   img: function MarkdownImage(imageProps) {
     const { desktopApi, readSource, imagePartsByPath, openImage } = useContext(MarkdownRenderContext)!;
+    const insideLink = useContext(MarkdownLinkContext);
     const altText = typeof imageProps.alt === "string" ? imageProps.alt : "";
     const href = windowsMarkdownDestinationFromSource(sourceForNode(readSource().markdownText, imageProps.node))
       ?? (typeof imageProps.src === "string" ? imageProps.src : "");
@@ -937,6 +939,24 @@ const markdownComponents: Components = {
     // included. The message's strip leaves it out (findPlacedMarkdownImageParts),
     // so only a reference main successfully materialized becomes a preview.
     const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
+    if (imagePart && insideLink) {
+      // The link owns the click: a lightbox button inside it would open the
+      // lightbox and follow the link at once.
+      return (
+        <span className="thread-markdown__inline-image">
+          {imagePart.unavailableReason ? altText || imagePart.alt : (
+            <TranscriptImage
+              className="thread-markdown__linked-image"
+              src={imagePart.url}
+              alt={altText || imagePart.alt || "Linked image"}
+              width={imagePart.width}
+              height={imagePart.height}
+              loading="lazy"
+            />
+          )}
+        </span>
+      );
+    }
     if (imagePart) {
       return (
         <span className="thread-markdown__inline-image">
@@ -1087,7 +1107,10 @@ const markdownComponents: Components = {
       >
         <table
           className="thread-markdown__table"
-          data-images={hastContainsImage(tableProps.node) ? "true" : undefined}
+          data-images={hastContainsImage(
+            tableProps.node,
+            (src) => Boolean(findMarkdownLinkedImagePart(renderState.imagePartsByPath, src)),
+          ) ? "true" : undefined}
           data-pin-first-col={pinRecommendation !== "none" ? pinRecommendation : undefined}
         >
           {tableProps.children}
@@ -2265,11 +2288,18 @@ function indexMarkdownImagePartsByPath(
   return byPath.size > 0 ? byPath : undefined;
 }
 
-function hastContainsImage(node: unknown): boolean {
-  const element = node as { tagName?: string; children?: unknown[] } | undefined;
+/** Whether a rendered table holds an image that renders as a preview. */
+function hastContainsImage(node: unknown, rendersPreview: (src: string) => boolean): boolean {
+  const element = node as {
+    tagName?: string;
+    properties?: { src?: unknown };
+    children?: unknown[];
+  } | undefined;
   if (!element) return false;
-  if (element.tagName === "img") return true;
-  return element.children?.some(hastContainsImage) ?? false;
+  if (element.tagName === "img") {
+    return typeof element.properties?.src === "string" && rendersPreview(element.properties.src);
+  }
+  return element.children?.some((child) => hastContainsImage(child, rendersPreview)) ?? false;
 }
 
 type MarkdownImageNode = {
@@ -2295,16 +2325,14 @@ export function findPlacedMarkdownImageParts(
   texts: readonly string[],
   imageParts: AppServerThreadImagePart[] | undefined,
 ): ReadonlySet<AppServerThreadImagePart> {
-  // Cheap gate first: most messages have no image syntax or no linked image.
-  if (!texts.some((text) => text.includes("!["))) {
-    return NO_PLACED_IMAGE_PARTS;
-  }
+  // Cheap gates first: a streaming reply has no linked image parts yet, so it
+  // returns here without scanning its text on every chunk.
   const imagePartsByPath = indexMarkdownImagePartsByPath(imageParts);
-  if (!imagePartsByPath) {
+  if (!imagePartsByPath || !texts.some((text) => text.includes("!["))) {
     return NO_PLACED_IMAGE_PARTS;
   }
 
-  const placed = new Set<AppServerThreadImagePart>();
+  const placedPaths = new Set<string>();
   for (const text of texts) {
     if (!text.includes("![")) {
       continue;
@@ -2336,13 +2364,25 @@ export function findPlacedMarkdownImageParts(
         ? windowsMarkdownDestinationFromSource(sourceForNode(text, image))
         : undefined)
         ?? normalizeMarkdownUrlValue(url);
-      const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
-      if (imagePart) {
-        placed.add(imagePart);
+      const placedPath = markdownImagePathFromHref(href);
+      if (placedPath && imagePartsByPath.has(placedPath)) {
+        placedPaths.add(placedPath);
       }
     }
   }
-  return placed.size > 0 ? placed : NO_PLACED_IMAGE_PARTS;
+  if (placedPaths.size === 0) {
+    return NO_PLACED_IMAGE_PARTS;
+  }
+  // Every part naming a placed file leaves the strip, not only the one the
+  // index kept: `file:///D:/a.png` and `file:///d:/a.png` are the same image.
+  const placed = new Set<AppServerThreadImagePart>();
+  for (const imagePart of imageParts ?? []) {
+    const partPath = imagePart.sourceUrl ? markdownImagePathFromHref(imagePart.sourceUrl) : undefined;
+    if (partPath && placedPaths.has(partPath)) {
+      placed.add(imagePart);
+    }
+  }
+  return placed;
 }
 
 function findMarkdownLinkedImagePart(
