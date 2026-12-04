@@ -35,6 +35,24 @@ export interface FactoryBackendReviewTarget {
   federationTarget?: FederationTarget;
 }
 
+const REVIEW_CAPABLE_BACKENDS = new WeakMap<
+  readonly BackendSummary[],
+  ReadonlySet<AppServerBackendKind>
+>();
+
+function reviewCapableBackendsFor(
+  summaries: readonly BackendSummary[],
+): ReadonlySet<AppServerBackendKind> {
+  const cached = REVIEW_CAPABLE_BACKENDS.get(summaries);
+  if (cached) return cached;
+  const capable = new Set<AppServerBackendKind>();
+  for (const entry of summaries) {
+    if (entry.capabilities.startReview === true) capable.add(entry.kind);
+  }
+  REVIEW_CAPABLE_BACKENDS.set(summaries, capable);
+  return capable;
+}
+
 /**
  * True when the owning thread's backend can start PwrAgent's native managed
  * review on its owning instance. Codex always can; every other backend needs
@@ -53,7 +71,7 @@ export function backendCanStartReview(
   const summaries = remoteId && remoteId !== catalogs.localInstanceId
     ? catalogs.remote?.get(remoteId)
     : catalogs.local;
-  return summaries?.find((entry) => entry.kind === target.backend)?.capabilities.startReview === true;
+  return summaries ? reviewCapableBackendsFor(summaries).has(target.backend) : false;
 }
 
 export type FactoryPrCiState = "passed" | "failed" | "pending" | "unknown";

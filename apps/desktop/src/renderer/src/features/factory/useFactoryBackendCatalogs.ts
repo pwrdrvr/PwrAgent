@@ -82,9 +82,13 @@ export function useFactoryBackendCatalogs(params: {
   );
   const activeOwnersRef = useRef<Set<string>>(new Set());
   const fetchedOwnersRef = useRef<Set<string>>(new Set());
+  const epochSeqRef = useRef(0);
+  const ownerEpochRef = useRef<Map<string, number>>(new Map());
   const requestSeqRef = useRef(0);
-  const latestSeqRef = useRef<Map<string, number>>(new Map());
-  const appliedFetchedAtRef = useRef<Map<string, number>>(new Map());
+  const acceptOrderRef = useRef(0);
+  const appliedRef = useRef<Map<string, { fetchedAt?: number; seq: number; acceptedOrder: number }>>(
+    new Map(),
+  );
   const remoteBackendsJsonRef = useRef<Map<string, string>>(new Map());
   const mountedRef = useRef(true);
 
@@ -98,8 +102,10 @@ export function useFactoryBackendCatalogs(params: {
   const listBackends = api?.listBackends;
   const refreshRemoteOwner = useCallback(async (instanceId: string): Promise<void> => {
     if (!enabled || !listBackends || !activeOwnersRef.current.has(instanceId)) return;
+    const epoch = ownerEpochRef.current.get(instanceId);
+    if (epoch === undefined) return;
     const seq = ++requestSeqRef.current;
-    latestSeqRef.current.set(instanceId, seq);
+    const acceptedAtStart = appliedRef.current.get(instanceId)?.acceptedOrder ?? 0;
     try {
       const response = await listBackends({
         includeUnavailable: true,
@@ -108,21 +114,24 @@ export function useFactoryBackendCatalogs(params: {
       if (
         !mountedRef.current
         || !activeOwnersRef.current.has(instanceId)
-        || latestSeqRef.current.get(instanceId) !== seq
+        || ownerEpochRef.current.get(instanceId) !== epoch
       ) {
         return;
       }
-      const previousFetchedAt = appliedFetchedAtRef.current.get(instanceId);
+      const previous = appliedRef.current.get(instanceId);
       if (
         typeof response.fetchedAt === "number"
-        && previousFetchedAt !== undefined
-        && response.fetchedAt < previousFetchedAt
+        && typeof previous?.fetchedAt === "number"
       ) {
+        if (response.fetchedAt < previous.fetchedAt) return;
+      } else if (previous && seq < previous.seq) {
         return;
       }
-      if (typeof response.fetchedAt === "number") {
-        appliedFetchedAtRef.current.set(instanceId, response.fetchedAt);
-      }
+      appliedRef.current.set(instanceId, {
+        ...(typeof response.fetchedAt === "number" ? { fetchedAt: response.fetchedAt } : {}),
+        seq,
+        acceptedOrder: ++acceptOrderRef.current,
+      });
       const backendsJson = JSON.stringify(response.backends);
       if (remoteBackendsJsonRef.current.get(instanceId) === backendsJson) {
         return;
@@ -137,11 +146,18 @@ export function useFactoryBackendCatalogs(params: {
       if (
         !mountedRef.current
         || !activeOwnersRef.current.has(instanceId)
-        || latestSeqRef.current.get(instanceId) !== seq
+        || ownerEpochRef.current.get(instanceId) !== epoch
       ) {
         return;
       }
-      // A failed owner read must never fall back to the viewer's catalog.
+      // Keep a newer snapshot that landed while this read was in flight.
+      const currentAccepted = appliedRef.current.get(instanceId)?.acceptedOrder ?? 0;
+      if (currentAccepted !== acceptedAtStart) {
+        return;
+      }
+      // A failed owner read must never fall back to the viewer's catalog, and
+      // clears fetchedAt so a subsequent recovery read is always accepted.
+      appliedRef.current.delete(instanceId);
       remoteBackendsJsonRef.current.delete(instanceId);
       setRemoteCatalogs((current) => {
         if (!current.has(instanceId)) return current;
@@ -154,8 +170,8 @@ export function useFactoryBackendCatalogs(params: {
 
   useEffect(() => {
     fetchedOwnersRef.current.clear();
-    latestSeqRef.current.clear();
-    appliedFetchedAtRef.current.clear();
+    ownerEpochRef.current.clear();
+    appliedRef.current.clear();
     remoteBackendsJsonRef.current.clear();
     setRemoteCatalogs(EMPTY_REMOTE_CATALOGS);
   }, [enabled, listBackends]);
@@ -168,8 +184,8 @@ export function useFactoryBackendCatalogs(params: {
     for (const previous of [...fetchedOwnersRef.current]) {
       if (!nextActive.has(previous)) {
         fetchedOwnersRef.current.delete(previous);
-        latestSeqRef.current.delete(previous);
-        appliedFetchedAtRef.current.delete(previous);
+        ownerEpochRef.current.delete(previous);
+        appliedRef.current.delete(previous);
         remoteBackendsJsonRef.current.delete(previous);
       }
     }
@@ -193,13 +209,15 @@ export function useFactoryBackendCatalogs(params: {
     for (const instanceId of owners) {
       if (!fetchedOwnersRef.current.has(instanceId)) {
         fetchedOwnersRef.current.add(instanceId);
+        ownerEpochRef.current.set(instanceId, ++epochSeqRef.current);
         void refreshRemoteOwner(instanceId);
       }
     }
   }, [enabled, listBackends, refreshRemoteOwner, remoteOwnersKey]);
 
+  const hasRemoteOwners = remoteOwnersKey !== "[]";
   useEffect(() => {
-    if (!enabled || !listBackends || remoteOwnersKey === "[]") return;
+    if (!enabled || !listBackends || !hasRemoteOwners) return;
     const refreshAll = (): void => {
       for (const instanceId of activeOwnersRef.current) {
         void refreshRemoteOwner(instanceId);
@@ -227,7 +245,7 @@ export function useFactoryBackendCatalogs(params: {
       unsubscribeFocus?.();
       unsubscribeEvents?.();
     };
-  }, [api, enabled, listBackends, refreshRemoteOwner, remoteOwnersKey]);
+  }, [api, enabled, hasRemoteOwners, listBackends, refreshRemoteOwner]);
 
   return useMemo<FactoryBackendReviewCatalogs>(() => ({
     ...(localSummaries.loaded ? { local: localSummaries.backends } : {}),

@@ -550,7 +550,7 @@ export function FactoryPreparation(props: {
             key, blockedReason: reason, pr, prSummary, entry, createThread, accepted, status, statusLabel, statusTone,
             threadOptions, resolvedThreadRef, resolvedHostLabel, targetLabel, next,
           }) => {
-            const checked = Boolean(entry?.selected && !accepted);
+            const checked = Boolean(entry?.selected && !reason && !accepted);
             const hasError = Boolean(entry?.error || accepted?.error);
             return (
               <div
