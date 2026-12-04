@@ -308,6 +308,10 @@ export type DesktopSettingsConfig = {
   integratedTerminal?: {
     windowsShell?: DesktopIntegratedTerminalWindowsShell;
   };
+  factory?: {
+    /** `require_exact_head_review`: only an exact-head review covers a PR. */
+    requireExactHeadReview?: boolean;
+  };
   ui?: {
     sidebarHidden?: boolean;
     contextRailPinned?: boolean;
@@ -2557,6 +2561,13 @@ export function desktopSettingsPatchToEdits(
     set(["worktrees", "storage"], patch.worktrees.storage);
   }
   if (patch.worktrees) edits.push(...worktreeFolderEdits(patch.worktrees, currentTables));
+  if (patch.factory?.requireExactHeadReview !== undefined) {
+    edits.push({
+      op: "set",
+      path: ["factory", "require_exact_head_review"],
+      value: patch.factory.requireExactHeadReview,
+    });
+  }
 
   return edits;
 }
@@ -2617,6 +2628,7 @@ function normalizeDesktopConfig(
   const imageUploads = tables["image_uploads"];
   const updates = tables["updates"];
   const integratedTerminal = tables["integrated_terminal"];
+  const factory = tables["factory"];
   const ui = tables["ui"];
   const uiLogs = tables["ui.logs"];
   const federation = tables["federation"];
@@ -2954,6 +2966,9 @@ function normalizeDesktopConfig(
       windowsShell: readIntegratedTerminalWindowsShell(
         integratedTerminal?.windows_shell,
       ),
+    },
+    factory: {
+      requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
     },
     ui: {
       sidebarHidden: readBoolean(ui?.sidebar_hidden),
@@ -3692,6 +3707,10 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     hasDefinedValue(config.integratedTerminal)
   ) {
     pruned.integratedTerminal = config.integratedTerminal;
+  }
+
+  if (config.factory && hasDefinedValue(config.factory)) {
+    pruned.factory = config.factory;
   }
 
   if (config.ui && hasDefinedValue(config.ui)) {

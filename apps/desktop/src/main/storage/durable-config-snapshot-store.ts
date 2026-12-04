@@ -163,6 +163,7 @@ function parseConfigDomains(payload: string): ConfigDomainMap | undefined {
     || !isRecord(parsed.integratedTerminal)
     || !isRecord(parsed.imageUploads)
     || (parsed.research !== undefined && !isRecord(parsed.research))
+    || (parsed.factory !== undefined && !isRecord(parsed.factory))
     || !isRecord(parsed.general.appearance)
     || !isRecord(parsed.general.settings)
     || typeof parsed.onboarding.completed !== "boolean"
@@ -180,8 +181,14 @@ function parseConfigDomains(payload: string): ConfigDomainMap | undefined {
       return undefined;
     }
   }
-  // Schema-v1 snapshots written before Harness settings have no research domain.
-  return deepFreeze({ ...parsed, providers, research: parsed.research ?? {} } as ConfigDomainMap);
+  // Schema-v1 snapshots written before Harness settings have no research
+  // domain, and those written before Settings → Factory no factory domain.
+  return deepFreeze({
+    ...parsed,
+    providers,
+    research: parsed.research ?? {},
+    factory: parsed.factory ?? {},
+  } as ConfigDomainMap);
 }
 
 function parseProviderProjection(payload: string): ProviderProjection | undefined {

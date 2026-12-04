@@ -49,6 +49,14 @@ import {
   projectPersistedRemotePinForFactory,
   type FactoryLiveReviewRef,
 } from "../factory/factory-local-pr-state";
+import { createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
+import {
+  FactoryReviewCoverageRuntime,
+  resolveReviewCoverageDecisionPort,
+  selectReviewCoverageAnchor,
+  summarizePostReviewTurns,
+} from "../factory/factory-review-coverage-runtime";
+import { createFactoryReviewCoverageStorage } from "../storage/factory-admission-storage";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
@@ -1321,6 +1329,7 @@ class DesktopAppServerService {
   /** Origins by project path. Factory re-lists projects on every focus of its window. */
   private readonly factoryOrigins = new Map<string, { at: number; origin: Promise<FactoryOrigin | undefined> }>();
   private readonly factoryForgeCache = new FactoryForgeCache();
+  private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
   private readonly pendingWakesCache = new ThreadPendingWakesCache(async (thread, options) =>
     await buildThreadPendingWakes(this.pendingWakeReaders(), thread, {
       ...options,
@@ -4212,7 +4221,7 @@ class DesktopAppServerService {
         return { path: project.directoryPath, origin: await readFactoryOrigin(project.directoryPath) };
       },
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
-      readLocalPrStates: (repository, pullRequests, now) => {
+      readLocalPrStates: (repository, pullRequests, now, project) => {
         let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
         try {
           registry = getDesktopBackendRegistry();
@@ -4261,11 +4270,90 @@ class DesktopAppServerService {
             }
           },
           federatedThreads: () => this.readFactoryFederatedThreads(),
+          evaluateReviewCoverage: (request) => this.factoryReviewCoverage().evaluate({
+            prKey: request.prKey,
+            projectDir: project.path,
+            currentHead: request.headOid,
+            ...(request.baseOid ? { baseSha: request.baseOid } : {}),
+            anchor: request.anchor,
+            agentRunning: request.agentRunning,
+            ...this.reviewCoverageThreads(request.prKey, request.threads),
+          }),
         });
       },
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => this.getForgeCiClient().requestGithub(...args),
     });
+  }
+
+  /**
+   * The PR's attached threads, so Factory and the PR offer coordinator ask
+   * about the same turns under the same cache key. The cursor changes when
+   * one of them finishes a turn, so a model verdict is re-asked only after
+   * new post-review turns.
+   */
+  private reviewCoverageThreads(
+    prKey: string,
+    fallback: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+  ): { threads: Array<{ backend: AppServerBackendKind; threadId: string }>; turnCursor?: string } {
+    const keys = [...(this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)) ?? [])].sort();
+    const linked = keys.slice(0, 8).flatMap((key) => {
+      const identity = parseThreadIdentityKey(key);
+      return identity ? [{ backend: identity.backend, threadId: identity.threadId }] : [];
+    });
+    const threads = linked.length ? linked : [...fallback];
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    let cursor = 0;
+    for (const thread of threads) cursor = Math.max(cursor, registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
+    return { threads, ...(cursor > 0 ? { turnCursor: String(cursor) } : {}) };
+  }
+
+  /**
+   * One review-coverage runtime per owner: in-memory delta and verdict caches,
+   * Decision Model verdicts persisted per PR. Turn text comes only from the
+   * owning backend's protocol read and is never stored.
+   */
+  private factoryReviewCoverage(): FactoryReviewCoverageRuntime {
+    if (this.factoryReviewCoverageRuntime) return this.factoryReviewCoverageRuntime;
+    const policyReader = createGitDefaultBranchPolicyReader();
+    let verdicts: ReturnType<typeof createFactoryReviewCoverageStorage> | undefined;
+    this.factoryReviewCoverageRuntime = new FactoryReviewCoverageRuntime({
+      operatorRequiresExactHead: () => getDesktopSettingsService().resolveFactoryRequireExactHeadReview(),
+      readRepositoryPolicy: async (projectDir) => {
+        const { policy } = await policyReader.readDefaultBranchPolicy(projectDir);
+        return {
+          ...(policy.review.coverage ? { coverage: policy.review.coverage } : {}),
+          alwaysHuman: policy.seats.alwaysHuman,
+        };
+      },
+      resolveDecisionPort: () => resolveReviewCoverageDecisionPort({ settings: getDesktopSettingsService() }),
+      readPostReviewTurns: async ({ threads, since, limit }) => {
+        const registry = getDesktopBackendRegistry();
+        const turns = await Promise.all(threads.slice(0, 4).map(async (thread) => {
+          const response = await registry.readThread({
+            backend: thread.backend,
+            threadId: thread.threadId,
+            includeTurns: true,
+            limit,
+            viewOnly: true,
+            countsAsActivity: false,
+          }).catch(() => undefined);
+          return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
+        }));
+        return turns.flat().slice(-limit);
+      },
+      verdicts: {
+        read: (prKey, cacheKey) => (verdicts ??= createFactoryReviewCoverageStorage()).read(prKey, cacheKey),
+        record: (row) => (verdicts ??= createFactoryReviewCoverageStorage()).record(row),
+      },
+      log: (message, fields) => appServerLog.debug(message, fields),
+    });
+    return this.factoryReviewCoverageRuntime;
   }
 
   private async readFactoryFederatedThreads(): Promise<NavigationThreadSummary[]> {
@@ -10722,6 +10810,22 @@ class DesktopAppServerService {
       },
       recordFixedThrough: (reviewId, commit, settledAt) => {
         reviews.recordFixedThrough(reviewId, commit, settledAt);
+      },
+      substantialCoverage: async (thread, pr, review) => {
+        const anchor = selectReviewCoverageAnchor([review]);
+        if (!anchor || !pr.headSha) return false;
+        const prKey = getPrStatusKey(pr);
+        const projectDir = this.prReviewOfferDirectories(thread, pr)[0];
+        const coverage = await this.factoryReviewCoverage().evaluate({
+          prKey,
+          ...(projectDir ? { projectDir } : {}),
+          currentHead: pr.headSha,
+          ...(pr.baseSha ? { baseSha: pr.baseSha } : {}),
+          anchor,
+          agentRunning: registry.getActiveTurnForThread(thread) !== undefined,
+          ...this.reviewCoverageThreads(prKey, [thread]),
+        });
+        return coverage.verdict === "covered";
       },
       cards: todos,
       identity: new PrChangeIdentityReader(),

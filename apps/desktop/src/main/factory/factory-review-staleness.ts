@@ -1,3 +1,10 @@
+import {
+  classifyReviewCoveragePath,
+  createReviewCoveragePolicyMatcher,
+  reviewCoverageSensitiveKind,
+  type ReviewCoverageDelta,
+  type ReviewCoveragePathClass,
+} from "@pwragent/owner-core/factory-review-coverage";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 
@@ -39,24 +46,13 @@ export interface FactoryReviewStalenessReport {
 const MAX_REPORTED_FILES = 50;
 
 /**
- * Policy/instruction/workflow files that look like docs or config but directly
- * govern agent behavior, security, or CI. Never downgrade these to doc-only.
+ * Logic, test, or doc, shared with the review-coverage evaluator so agent
+ * tools and Factory readiness classify a path the same way. Policy and
+ * instruction files are logic; test setup (`test-setup/`, `vitest*.ts`,
+ * `playwright*.config.*`) counts as tests.
  */
-const BEHAVIORAL_OR_POLICY_PATH =
-  /(^|\/)(AGENTS|CLAUDE|GEMINI|QWEN)\.md$|(^|\/)\.(agents|claude)\/skills\/|(^|\/)\.pwragent\/factory\.toml$|(^|\/)\.github\/(workflows|actions)\//i;
-
-const TEST_ONLY_PATH =
-  /(^|\/)(__tests__|__mocks__|__fixtures__|tests?|e2e|fixtures)\/|\.(test|spec|stories)\.[a-z0-9]+$/i;
-
-const DOC_ONLY_PATH =
-  /\.(md|mdx|txt|rst|adoc)$|(^|\/)(README|CHANGELOG|LICENSE|CONTRIBUTING|SECURITY|NOTICE)(\.(md|mdx|txt|rst|adoc))?$/i;
-
 export function classifyReviewChangedPath(filePath: string): "logic" | "test" | "doc" {
-  const normalized = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
-  if (!normalized || BEHAVIORAL_OR_POLICY_PATH.test(normalized)) return "logic";
-  if (TEST_ONLY_PATH.test(normalized)) return "test";
-  if (DOC_ONLY_PATH.test(normalized)) return "doc";
-  return "logic";
+  return classifyReviewCoveragePath(filePath);
 }
 
 export function classifyFactoryReviewDiff(input: {
@@ -451,4 +447,213 @@ export async function analyzeFactoryReviewStaleness(
     currentHeadSha: current,
     diffUnavailable: true,
   });
+}
+
+/** Patch content lines (`+`/`-`) of one file, without file headers. */
+function patchContentLines(normalized: string | undefined): string[] {
+  if (!normalized) return [];
+  return normalized.split("\n").filter((line) =>
+    (line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))
+  );
+}
+
+/** Lines in `left` that `right` does not have, as a multiset difference. */
+function multisetMinus(left: readonly string[], right: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const line of right) counts.set(line, (counts.get(line) ?? 0) + 1);
+  const remaining: string[] = [];
+  for (const line of left) {
+    const count = counts.get(line) ?? 0;
+    if (count > 0) counts.set(line, count - 1);
+    else remaining.push(line);
+  }
+  return remaining;
+}
+
+export interface ReviewCoverageInterdiffFile {
+  path: string;
+  /** Lines the current PR patch has that the reviewed PR patch did not. */
+  introduced: string[];
+  /** Lines the reviewed PR patch had that the current PR patch no longer has. */
+  dropped: string[];
+}
+
+/**
+ * Per-file interdiff between two PR patches (each against its own merge
+ * base), with line counts. A file whose patch differs only in headers (mode,
+ * rename) counts as one changed line so it is never silently skipped.
+ */
+export function interdiffNormalizedPatchMaps(
+  reviewed: ReadonlyMap<string, string>,
+  current: ReadonlyMap<string, string>,
+): ReviewCoverageInterdiffFile[] {
+  const union = [...new Set<string>([...reviewed.keys(), ...current.keys()])].sort();
+  const files: ReviewCoverageInterdiffFile[] = [];
+  for (const file of union) {
+    const before = reviewed.get(file);
+    const after = current.get(file);
+    if (before === after) continue;
+    const beforeLines = patchContentLines(before);
+    const afterLines = patchContentLines(after);
+    const introduced = multisetMinus(afterLines, beforeLines);
+    const dropped = multisetMinus(beforeLines, afterLines);
+    if (introduced.length === 0 && dropped.length === 0) {
+      introduced.push("(file header or mode changed)");
+    }
+    files.push({ path: file, introduced, dropped });
+  }
+  return files;
+}
+
+export interface ReviewCoverageGitDelta extends ReviewCoverageDelta {
+  /** Merge base of the current head with the PR base, when known. */
+  mergeBase?: string;
+  interdiff: ReviewCoverageInterdiffFile[];
+}
+
+const REVIEW_COVERAGE_MAX_PATCH_BYTES = 2_097_152;
+
+/**
+ * The change from a review anchor (fixed-through commit, else reviewed head)
+ * to the current head, with per-file line counts, the reviewed footprint
+ * (files the anchor's PR patch touched), and the interdiff lines. Each head's
+ * patch is read against its own merge base with `baseSha`, so a rebase onto a
+ * newer base contributes nothing. At most six Git processes and zero network
+ * calls. Fails closed: any unreadable piece marks the delta unavailable or
+ * truncated, or leaves the footprint unknown.
+ */
+export async function readReviewCoverageDelta(params: {
+  projectDir: string;
+  anchorSha: string;
+  currentHeadSha: string;
+  baseSha?: string;
+}): Promise<ReviewCoverageGitDelta> {
+  const { projectDir, anchorSha, currentHeadSha, baseSha } = params;
+  const unavailable: ReviewCoverageGitDelta = { unavailable: true, files: [], interdiff: [] };
+  if (!isGitObjectId(anchorSha) || !isGitObjectId(currentHeadSha)) return unavailable;
+
+  const [anchorTree, currentTree] = await Promise.all([
+    gitSafe(projectDir, ["rev-parse", "--verify", "--quiet", `${anchorSha}^{tree}`]),
+    gitSafe(projectDir, ["rev-parse", "--verify", "--quiet", `${currentHeadSha}^{tree}`]),
+  ]);
+  if (!anchorTree?.trim() || !currentTree?.trim()) return unavailable;
+
+  let anchorBase: string | undefined;
+  let currentBase: string | undefined;
+  if (baseSha && isGitObjectId(baseSha)) {
+    const [left, right] = await Promise.all([
+      gitSafe(projectDir, ["merge-base", anchorSha, baseSha]),
+      gitSafe(projectDir, ["merge-base", currentHeadSha, baseSha]),
+    ]);
+    anchorBase = left?.trim() && isGitObjectId(left.trim()) ? left.trim().toLowerCase() : undefined;
+    currentBase = right?.trim() && isGitObjectId(right.trim()) ? right.trim().toLowerCase() : undefined;
+  }
+  if (anchorTree.trim() === currentTree.trim()) {
+    return { treeEqual: true, files: [], interdiff: [], ...(currentBase ? { mergeBase: currentBase } : {}) };
+  }
+  if (!anchorBase || !currentBase) {
+    // Without both merge bases a direct diff would include unrelated base
+    // commits as if they were PR changes. Report what changed but leave the
+    // reviewed footprint unknown so any logic change fails closed.
+    const direct = await gitSafe(
+      projectDir,
+      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", anchorSha, currentHeadSha],
+      REVIEW_COVERAGE_MAX_PATCH_BYTES,
+    );
+    if (direct === undefined) return { truncated: true, files: [], interdiff: [] };
+    const interdiff = interdiffNormalizedPatchMaps(new Map(), normalizeUnifiedDiffByFile(direct));
+    return { files: toDeltaFiles(interdiff), interdiff };
+  }
+
+  const [anchorPatch, currentPatch] = await Promise.all([
+    gitSafe(
+      projectDir,
+      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", anchorBase, anchorSha],
+      REVIEW_COVERAGE_MAX_PATCH_BYTES,
+    ),
+    gitSafe(
+      projectDir,
+      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", currentBase, currentHeadSha],
+      REVIEW_COVERAGE_MAX_PATCH_BYTES,
+    ),
+  ]);
+  if (anchorPatch === undefined || currentPatch === undefined) {
+    return { truncated: true, files: [], interdiff: [], mergeBase: currentBase };
+  }
+  const anchorMap = normalizeUnifiedDiffByFile(anchorPatch);
+  const interdiff = interdiffNormalizedPatchMaps(anchorMap, normalizeUnifiedDiffByFile(currentPatch));
+  return {
+    files: toDeltaFiles(interdiff),
+    interdiff,
+    ...(interdiff.length === 0 ? { patchEqual: true } : {}),
+    reviewedFootprint: [...anchorMap.keys()].sort(),
+    mergeBase: currentBase,
+  };
+}
+
+function toDeltaFiles(interdiff: readonly ReviewCoverageInterdiffFile[]): ReviewCoverageDelta["files"] {
+  return interdiff.map((file) => ({ path: file.path, added: file.introduced.length, deleted: file.dropped.length }));
+}
+
+export const REVIEW_COVERAGE_INTERDIFF_MAX_CHARS = 12_000;
+const REVIEW_COVERAGE_INTERDIFF_FILE_MAX_CHARS = 2_500;
+
+function interdiffPriority(
+  file: ReviewCoverageInterdiffFile,
+  pathClass: ReviewCoveragePathClass,
+  isPolicyPath: (path: string) => boolean,
+): number {
+  if (isPolicyPath(file.path) || reviewCoverageSensitiveKind(file.path)) return 0;
+  if (pathClass === "logic") return 1;
+  if (pathClass === "test") return 2;
+  return 3;
+}
+
+/**
+ * A bounded interdiff excerpt for the Decision Model: policy and sensitive
+ * files first, then product logic, tests, and docs; larger changes first
+ * within a class; each file capped, the whole excerpt at most `maxChars`.
+ * Files that do not fit are listed by name so the model knows they exist.
+ */
+export function buildReviewCoverageInterdiffExcerpt(
+  files: readonly ReviewCoverageInterdiffFile[],
+  options: { maxChars?: number; perFileChars?: number; alwaysHumanPatterns?: readonly string[] } = {},
+): string {
+  const maxChars = options.maxChars ?? REVIEW_COVERAGE_INTERDIFF_MAX_CHARS;
+  const perFile = options.perFileChars ?? REVIEW_COVERAGE_INTERDIFF_FILE_MAX_CHARS;
+  const isPolicyPath = createReviewCoveragePolicyMatcher(options.alwaysHumanPatterns);
+  const ranked = files
+    .map((file) => {
+      const pathClass = classifyReviewCoveragePath(file.path);
+      return { file, pathClass, priority: interdiffPriority(file, pathClass, isPolicyPath) };
+    })
+    .sort((left, right) =>
+      left.priority - right.priority
+      || (right.file.introduced.length + right.file.dropped.length)
+        - (left.file.introduced.length + left.file.dropped.length)
+      || (left.file.path < right.file.path ? -1 : left.file.path > right.file.path ? 1 : 0)
+    );
+  const sections: string[] = [];
+  const omitted: string[] = [];
+  let used = 0;
+  for (const { file, pathClass } of ranked) {
+    const header = `### ${file.path} (${pathClass}, +${file.introduced.length}/-${file.dropped.length})`;
+    const body: string[] = [];
+    if (file.introduced.length) body.push("now in PR patch:", ...file.introduced);
+    if (file.dropped.length) body.push("no longer in PR patch:", ...file.dropped);
+    let section = [header, ...body].join("\n");
+    if (section.length > perFile) section = `${section.slice(0, perFile)}\n… (file excerpt truncated)`;
+    if (used + section.length + 1 > maxChars) {
+      omitted.push(file.path);
+      continue;
+    }
+    sections.push(section);
+    used += section.length + 1;
+  }
+  if (omitted.length) {
+    const note = `… ${omitted.length} more changed ${omitted.length === 1 ? "file" : "files"} not shown: ${omitted.join(", ")}`;
+    const room = Math.max(0, maxChars - used - 1);
+    if (room > 0) sections.push(note.slice(0, room));
+  }
+  return sections.join("\n");
 }

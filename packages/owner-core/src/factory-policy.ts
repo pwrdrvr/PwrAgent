@@ -9,6 +9,7 @@ import {
   type FactorySeatCount,
   type FactorySeatEvaluation,
 } from "@pwragent/shared/factory-autopilot";
+import { isFactoryReviewCoverageMode } from "@pwragent/shared/factory-review-coverage";
 import {
   FACTORY_REVIEW_DEFAULT_CONCERN_THRESHOLD,
   FACTORY_REVIEW_DEFAULT_DRIFT_THRESHOLD,
@@ -165,6 +166,11 @@ export function parseFactoryPolicy(
       base.review.laterRounds = review.later_rounds;
     } else if (review.later_rounds !== undefined) {
       warnings.push('review.later_rounds must be "new_diff" or "full_diff"; using "new_diff".');
+    }
+    if (isFactoryReviewCoverageMode(review.coverage)) {
+      base.review.coverage = review.coverage;
+    } else if (review.coverage !== undefined) {
+      warnings.push('review.coverage must be "substantial" or "exact_head"; using "substantial".');
     }
     if (typeof review.two_tier_enabled === "boolean") {
       base.review.twoTierEnabled = review.two_tier_enabled;

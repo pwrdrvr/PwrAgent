@@ -1524,6 +1524,9 @@ export class DesktopSettingsService {
           config.integratedTerminal?.windowsShell,
         ),
       },
+      factory: {
+        requireExactHeadReview: this.resolveConfigBoolean(config.factory?.requireExactHeadReview, false),
+      },
       ui: {
         sidebarHidden: this.resolveConfigBoolean(
           config.ui?.sidebarHidden,
@@ -2536,6 +2539,11 @@ export class DesktopSettingsService {
     return this.resolveHotCpuHeapSnapshotLimit(
       this.readGeneralConfig().hotCpuProfilingHeapSnapshotLimit,
     ).value;
+  }
+
+  /** Settings → Factory "Require review strictly on the exact final commit". */
+  resolveFactoryRequireExactHeadReview(): boolean {
+    return this.configStore.read("factory").requireExactHeadReview === true;
   }
 
   resolveIntegratedTerminalWindowsShell(): DesktopIntegratedTerminalWindowsShell {
@@ -5222,6 +5230,7 @@ export class DesktopSettingsService {
         integratedTerminal: this.configStore.read("integratedTerminal"),
         imageUploads: this.configStore.read("imageUploads"),
         research: this.configStore.read("research"),
+        factory: this.configStore.read("factory"),
       } satisfies DesktopSettingsConfig),
       ...(fileStatus.kind === "invalid" ? { error: fileStatus.error } : {}),
     };

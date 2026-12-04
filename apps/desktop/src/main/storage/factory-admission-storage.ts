@@ -5,6 +5,7 @@ import { SqliteFactoryLandingStore } from "@pwragent/sqlite-storage/factory-land
 import { SqliteFactoryBranchReviewStore } from "@pwragent/sqlite-storage/factory-branch-review-store";
 import { SqliteFactoryAdmissionStore } from "@pwragent/sqlite-storage/factory-admission-store";
 import { SqliteFactoryPublicationStore } from "@pwragent/sqlite-storage/factory-publication-store";
+import { SqliteFactoryReviewCoverageStore } from "@pwragent/sqlite-storage/factory-review-coverage-store";
 import { getAppStateDb } from "../state/app-state";
 export type { FactoryPublicationRow } from "@pwragent/sqlite-storage/factory-publication-store";
 
@@ -36,3 +37,8 @@ export function createFactoryDeliveryLoopStorage(): SqliteFactoryDeliveryLoopSto
   return new SqliteFactoryDeliveryLoopStore(getAppStateDb());
 }
 export type { FactoryStandingGrant, FactoryStandingJob } from "@pwragent/sqlite-storage/factory-standing-store";
+
+export function createFactoryReviewCoverageStorage(): SqliteFactoryReviewCoverageStore {
+  return new SqliteFactoryReviewCoverageStore(getAppStateDb());
+}
+export type { FactoryReviewCoverageVerdictRow } from "@pwragent/sqlite-storage/factory-review-coverage-store";

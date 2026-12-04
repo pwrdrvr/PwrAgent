@@ -1587,6 +1587,19 @@ export type DesktopAppleSpeechStatus = {
   supportedLocales: string[];
 };
 
+/**
+ * `[factory]` in the profile's config.toml. `requireExactHeadReview`
+ * (`require_exact_head_review`, default false) makes Factory and PR review
+ * readiness accept only a review of the exact head commit. Off, a settled
+ * review still covers a head whose change since the review keeps coverage
+ * (rebase, tests, docs, or follow-up fixes inside the reviewed files). A
+ * repository's `.pwragent/factory.toml` `[review] coverage = "exact_head"`
+ * is strict whatever this says.
+ */
+export type DesktopFactorySettingsSnapshot = {
+  requireExactHeadReview: DesktopSettingsValue<boolean>;
+};
+
 export type DesktopSettingsSnapshot = {
   fetchedAt: number;
   configPath: string;
@@ -1723,6 +1736,8 @@ export type DesktopSettingsSnapshot = {
   imageUploads: DesktopImageUploadSettingsSnapshot;
   updates: DesktopUpdateSettingsSnapshot;
   integratedTerminal: DesktopIntegratedTerminalSettingsSnapshot;
+  /** Settings → Factory. Absent from snapshots built before the section existed. */
+  factory?: DesktopFactorySettingsSnapshot;
   /**
    * Window-layout preferences remembered across launches: whether the
    * left sidebar is hidden, whether the right context rail is pinned
@@ -2179,6 +2194,10 @@ export type DesktopSettingsConfigPatch = {
   };
   integratedTerminal?: {
     windowsShell?: DesktopIntegratedTerminalWindowsShell;
+  };
+  /** `[factory]`; see `DesktopFactorySettingsSnapshot`. */
+  factory?: {
+    requireExactHeadReview?: boolean;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -2818,6 +2837,7 @@ export type DesktopConfigDomainKey =
   | "worktrees"
   | "ui"
   | "integratedTerminal"
+  | "factory"
   | "imageUploads"
   | "apiKeys";
 

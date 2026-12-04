@@ -138,6 +138,7 @@ export type ConfigDomainMap = Readonly<{
   ui: ConfigSection<"ui">;
   integratedTerminal: ConfigSection<"integratedTerminal">;
   imageUploads: ConfigSection<"imageUploads">;
+  factory: ConfigSection<"factory">;
 }>;
 
 export const CONFIG_DOMAIN_KEYS = [
@@ -157,6 +158,7 @@ export const CONFIG_DOMAIN_KEYS = [
   "ui",
   "integratedTerminal",
   "imageUploads",
+  "factory",
 ] as const satisfies readonly (keyof ConfigDomainMap)[];
 
 export type ConfigFileStatus =
@@ -333,6 +335,7 @@ export function normalizeConfigDomains(params: {
     ui: config.ui ?? {},
     integratedTerminal: config.integratedTerminal ?? {},
     imageUploads: config.imageUploads ?? {},
+    factory: config.factory ?? {},
   });
 }
 

@@ -16,11 +16,20 @@ import {
   type FactoryLinkedThreadSummary,
   type FactoryLocalPullRequestState,
 } from "@pwragent/shared/factory-projection";
+import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
+import { evaluateReviewCoverageDeterministic, toReviewCoverageSummary } from "@pwragent/owner-core/factory-review-coverage";
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
+import {
+  selectReviewCoverageAnchor,
+  type ReviewCoverageAnchorDetail,
+  type ReviewCoverageThreadRef,
+} from "./factory-review-coverage-runtime";
 
 const MAX_THREADS_PER_PR = 8;
 const MAX_SCANNED_THREADS_PER_PR = 64;
 const MAX_REVIEWS_PER_THREAD = 20;
+/** PRs whose review coverage is evaluated at once; each may run a few Git reads. */
+const COVERAGE_CONCURRENCY = 6;
 
 export interface FactoryLiveReviewRef {
   parentBackend: AppServerBackendKind;
@@ -52,11 +61,28 @@ export interface FactoryLocalPrStatePorts {
   iterateThreadReviews: (identity: { backend: AppServerBackendKind; threadId: string }) => Iterable<ThreadReview>;
   /** Synchronized federated navigation threads from connected/pinned peers (zero extra RPCs). */
   federatedThreads?: () => Iterable<NavigationThreadSummary> | Promise<Iterable<NavigationThreadSummary>>;
+  /**
+   * Whether the review anchor still covers a moved head (see
+   * `FactoryReviewCoverageRuntime`). Without it only the exact reviewed or
+   * fixed-through commit is covered.
+   */
+  evaluateReviewCoverage?: (request: FactoryLocalReviewCoverageRequest) => Promise<FactoryReviewCoverageSummary>;
+}
+
+export interface FactoryLocalReviewCoverageRequest {
+  prKey: string;
+  prNumber: number;
+  headOid: string;
+  baseOid?: string;
+  anchor: ReviewCoverageAnchorDetail;
+  agentRunning: boolean;
+  threads: ReviewCoverageThreadRef[];
 }
 
 export interface FactoryLocalPrSubject {
   number: number;
   headOid?: string;
+  baseOid?: string;
 }
 
 export interface FactoryLocalRepository {
@@ -200,6 +226,41 @@ function reviewCoversHead(review: Pick<ThreadReview, "context" | "fixedThroughCo
 }
 
 /**
+ * Without a coverage runtime only the exact reviewed or fixed-through commit
+ * is covered, and a moved head reports no verdict, as before coverage existed.
+ */
+function exactOnlyCoverage(
+  anchor: ReviewCoverageAnchorDetail,
+  headOid: string,
+): FactoryReviewCoverageSummary | undefined {
+  const result = evaluateReviewCoverageDeterministic({ mode: "exact_head", currentHead: headOid, anchor });
+  if (result.outcome === "ask_model" || result.reasonCode === "strict_head_moved") return undefined;
+  return toReviewCoverageSummary({
+    mode: "exact_head",
+    verdict: result.outcome,
+    reasonCode: result.reasonCode,
+    reason: result.reason,
+    judgedBy: result.judgedBy,
+    reviewedHead: anchor.fixedThrough ?? anchor.reviewedHead,
+    currentHead: headOid,
+  });
+}
+
+async function mapBounded<T, R>(items: readonly T[], limit: number, map: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await map(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/**
  * Pure aggregation of a PR's linked local threads and managed-review state.
  * Keeps `snoozed` and `settled` mutually exclusive with `agentRunning`.
  */
@@ -208,6 +269,7 @@ export function summarizeFactoryLocalPrState(input: {
   liveReviewRunning: boolean;
   managedReview?: "running" | "settled" | "open_findings";
   openReviewFindings?: number;
+  reviewCoverage?: FactoryReviewCoverageSummary;
 }): FactoryLocalPullRequestState | undefined {
   const sortedAll = [...input.threads].sort(compareThreadSummaries);
   const managedReview = input.liveReviewRunning ? "running" : input.managedReview;
@@ -238,6 +300,7 @@ export function summarizeFactoryLocalPrState(input: {
     ...(managedReview === "open_findings" && input.openReviewFindings !== undefined
       ? { openReviewFindings: input.openReviewFindings }
       : {}),
+    ...(managedReview !== "running" && input.reviewCoverage ? { reviewCoverage: input.reviewCoverage } : {}),
   };
 }
 
@@ -396,6 +459,17 @@ export async function collectFactoryLocalPrStates(
     }
   }
 
+  type LocalReviewState = {
+    managedReview?: "settled" | "open_findings";
+    openReviewFindings?: number;
+    reviewCoverage?: FactoryReviewCoverageSummary;
+  };
+  const pending: Array<{
+    pr: FactoryLocalPrSubject;
+    summaries: FactoryLinkedThreadSummary[];
+    liveReviewRunning: boolean;
+    reviewState: () => Promise<LocalReviewState>;
+  }> = [];
   for (const pr of pullRequests) {
     const identities = threadsByPr.get(pr.number) ?? [];
     const federatedSummaries = federatedByPr.get(pr.number) ?? [];
@@ -447,38 +521,76 @@ export async function collectFactoryLocalPrStates(
       ...federatedSummaries.filter((entry) => !seenRefs.has(entry.threadRef)),
     ];
 
-    let managedReview: "running" | "settled" | "open_findings" | undefined;
-    let openReviewFindings: number | undefined;
-    if (!liveReviewRunning && pr.headOid && pairedSummaries.length > 0) {
+    const reviewState = async (): Promise<LocalReviewState> => {
+      if (liveReviewRunning || !pr.headOid || pairedSummaries.length === 0) return {};
+      const head = pr.headOid.toLowerCase();
       const seenReviewIds = new Set<string>();
-      const covering: ThreadReview[] = [];
+      const matching: ThreadReview[] = [];
       for (const { identity } of pairedSummaries.slice(0, MAX_THREADS_PER_PR)) {
         for (const review of getThreadReviews(identity)) {
           if (seenReviewIds.has(review.id)) continue;
           if (!reviewMatchesRepoPr(review, repository, pr.number)) continue;
-          if (!reviewCoversHead(review, pr.headOid)) continue;
           seenReviewIds.add(review.id);
-          covering.push(review);
+          matching.push(review);
         }
       }
-      if (covering.length > 0) {
-        const openCount = covering.reduce((total, review) => total + openFindingCount(review), 0);
-        if (openCount > 0) {
-          managedReview = "open_findings";
-          openReviewFindings = openCount;
-        } else if (covering.some((review) => review.status === "handled")) {
-          managedReview = "settled";
-        }
+      const covering = matching.filter((review) => reviewCoversHead(review, head));
+      const openCount = covering.reduce((total, review) => total + openFindingCount(review), 0);
+      if (openCount > 0) return { managedReview: "open_findings", openReviewFindings: openCount };
+      // A handled review of this exact head decides, as it always has.
+      // Otherwise the newest review of the PR is the anchor.
+      const exactHandled = covering.find((review) => review.status === "handled" && !review.couldNotRun);
+      const anchor = (exactHandled ? selectReviewCoverageAnchor([exactHandled]) : undefined)
+        ?? selectReviewCoverageAnchor(matching);
+      if (!anchor) return {};
+      const coverage = ports.evaluateReviewCoverage
+        ? await ports.evaluateReviewCoverage({
+          prKey: buildPullRequestStatusKey({
+            provider: repository.host,
+            org: repository.owner,
+            repo: repository.name,
+            number: pr.number,
+          }),
+          prNumber: pr.number,
+          headOid: head,
+          ...(pr.baseOid ? { baseOid: pr.baseOid.toLowerCase() } : {}),
+          anchor,
+          agentRunning: summaries.some((thread) => thread.running),
+          threads: pairedSummaries.slice(0, MAX_THREADS_PER_PR)
+            .map(({ identity }) => ({ backend: identity.backend, threadId: identity.threadId })),
+        }).catch(() => exactOnlyCoverage(anchor, head))
+        : exactOnlyCoverage(anchor, head);
+      if (anchor.openFindings > 0) {
+        // Commits pushed while the latest review's findings are open are its
+        // fixes: wait for them to settle, as thread PR readiness does.
+        return {
+          managedReview: "open_findings",
+          openReviewFindings: anchor.openFindings,
+          ...(coverage ? { reviewCoverage: coverage } : {}),
+        };
       }
-    }
+      if (!coverage) return {};
+      return coverage.verdict === "covered"
+        ? { managedReview: "settled", reviewCoverage: coverage }
+        : { reviewCoverage: coverage };
+    };
 
+    pending.push({ pr, summaries, liveReviewRunning, reviewState });
+  }
+
+  // Coverage may read Git or wait briefly on a Decision Model, so PRs are
+  // evaluated concurrently with a small bound.
+  const settled = await mapBounded(pending, COVERAGE_CONCURRENCY, async (entry) => ({
+    ...entry,
+    reviewState: await entry.reviewState(),
+  }));
+  for (const entry of settled) {
     const summary = summarizeFactoryLocalPrState({
-      threads: summaries,
-      liveReviewRunning,
-      managedReview,
-      openReviewFindings,
+      threads: entry.summaries,
+      liveReviewRunning: entry.liveReviewRunning,
+      ...entry.reviewState,
     });
-    if (summary) result.set(pr.number, summary);
+    if (summary) result.set(entry.pr.number, summary);
   }
 
   return result;

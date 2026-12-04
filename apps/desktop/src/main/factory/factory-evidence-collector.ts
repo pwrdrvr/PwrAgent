@@ -82,8 +82,9 @@ interface FactoryEvidencePorts {
     | Promise<ReadonlyMap<string, CachedStatus | undefined>>;
   readLocalPrStates?: (
     repository: { host: "github.com"; owner: string; name: string },
-    pullRequests: readonly { number: number; headOid?: string }[],
+    pullRequests: readonly { number: number; headOid?: string; baseOid?: string }[],
     now: number,
+    project: { path: string },
   ) => ReadonlyMap<number, FactoryLocalPullRequestState> | Promise<ReadonlyMap<number, FactoryLocalPullRequestState>>;
   readReview: (id: string) => ThreadReview | undefined;
   now?: () => number;
@@ -679,8 +680,13 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const localStates = ports.readLocalPrStates
     ? await ports.readLocalPrStates(
       repository,
-      openEntries.map(({ pr, effectiveHead }) => ({ number: pr.number, headOid: effectiveHead })),
+      openEntries.map(({ pr, effectiveHead }) => ({
+        number: pr.number,
+        headOid: effectiveHead,
+        ...(pr.revision?.baseOid ? { baseOid: pr.revision.baseOid } : {}),
+      })),
       now(),
+      { path: project.path },
     )
     : undefined;
   const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment }) => {

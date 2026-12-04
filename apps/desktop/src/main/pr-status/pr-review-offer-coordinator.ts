@@ -84,6 +84,12 @@ export type PrReviewOfferPorts = {
   listReviews(thread: PrReviewOfferThread, pr: PrSummary): ThreadReview[];
   liveReviews?(): Iterable<{ context?: AppServerReviewContext }>;
   recordFixedThrough(reviewId: string, commit: string, settledAt: number): void;
+  /**
+   * Whether a settled review still substantially covers the moved head, by
+   * the same evaluator Factory merge readiness uses, so thread PR chips and
+   * the Factory board agree. Absent, only the reviewed change counts.
+   */
+  substantialCoverage?(thread: PrReviewOfferThread, pr: PrSummary, review: ThreadReview): Promise<boolean>;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
   log?: (message: string, fields: Record<string, unknown>) => void;
@@ -619,6 +625,7 @@ export class PrReviewOfferCoordinator {
       return headContentId;
     };
     const coverage: PrReviewCoverage[] = [];
+    let substantialChecked = false;
     for (const review of reviews) {
       const reviewed = review.context!.headCommit!;
       const covered = [reviewed, review.fixedThroughCommit]
@@ -640,6 +647,17 @@ export class PrReviewOfferCoordinator {
             }
           }
         }
+      }
+      // Only the newest settled review is asked about substantial coverage.
+      if (
+        !coversHead
+        && !substantialChecked
+        && review.status === "handled"
+        && openFindingCount(review) === 0
+        && this.ports.substantialCoverage
+      ) {
+        substantialChecked = true;
+        coversHead = await this.ports.substantialCoverage(thread, pr, review).catch(() => false);
       }
       coverage.push({
         reviewId: review.id,

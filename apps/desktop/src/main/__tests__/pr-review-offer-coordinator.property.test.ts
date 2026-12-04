@@ -185,6 +185,7 @@ function createHarness(
   ownerThread: (world: World) => Promise<PrReviewOfferThread | undefined> = async () => THREAD,
   neverMerge: () => boolean = () => false,
   ineligibleThreads?: () => PrReviewOfferThread[],
+  substantialCoverage?: (review: ThreadReview) => Promise<boolean>,
 ): Harness {
   const world = new World();
   let ids = 0;
@@ -221,6 +222,12 @@ function createHarness(
     },
     cards: todos,
     identity: identity(world),
+    ...(substantialCoverage
+      ? {
+        substantialCoverage: async (_thread: PrReviewOfferThread, _pr: PrSummary, review: ThreadReview) =>
+          await substantialCoverage(review),
+      }
+      : {}),
   });
   const harness = { world, todos, coordinator: buildCoordinator(), restart() {
     this.coordinator.close();
@@ -965,6 +972,33 @@ describe("PR review and merge offers", () => {
       await push(harness, harness.world.newChange());
       harness.world.ci = "passing";
       await transition(harness, { checkState: { from: "pending", to: "passing" } });
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("asks the shared coverage evaluator about the newest settled review only, so thread chips match Factory", async () => {
+    const asked: string[] = [];
+    let covers = true;
+    const harness = createHarness(undefined, undefined, undefined, undefined, async (review) => {
+      asked.push(review.id);
+      return covers;
+    });
+    try {
+      const review = recordReview(harness.world, 0);
+      await reviewChanged(harness, review);
+      // A follow-up fix inside the reviewed files: a new change, not a rebase.
+      await push(harness, harness.world.newChange());
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+      expect(new Set(asked)).toEqual(new Set([review.id]));
+
+      covers = false;
+      await push(harness, harness.world.newChange());
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
       expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
     } finally {
       harness.close();
