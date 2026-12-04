@@ -1725,6 +1725,8 @@ describe("ThreadMarkdown", () => {
     const footnoteRef = container.querySelector("a[data-footnote-ref]");
     expect(footnoteRef?.getAttribute("id")).toBe("user-content-fnref-1");
     expect(footnoteRef?.getAttribute("href")).toBe("#user-content-fn-1");
+    expect(footnoteRef).toHaveAttribute("aria-describedby", "user-content-footnote-label");
+    expect(container.querySelector("section[data-footnotes] h2#user-content-footnote-label")).toBeInTheDocument();
   });
 
   it("preserves Windows drive-letter links and materialized images alongside embedded HTML", () => {
@@ -2644,13 +2646,13 @@ describe("ThreadMarkdown", () => {
       expect(refLink).not.toBeNull();
       expect(refLink).toHaveAttribute("href", "#user-content-fn-1");
       expect(refLink).toHaveAttribute("id", "user-content-fnref-1");
-      expect(refLink).toHaveAttribute("aria-describedby", "footnote-label");
+      expect(refLink).toHaveAttribute("aria-describedby", "user-content-footnote-label");
       expect(refLink).not.toHaveAttribute("target");
       expect(refLink).not.toHaveAttribute("rel");
 
       const footnotesSection = messageTwo.querySelector("section[data-footnotes]");
       expect(footnotesSection).not.toBeNull();
-      const footnotesHeading = footnotesSection?.querySelector("h2#footnote-label.sr-only");
+      const footnotesHeading = footnotesSection?.querySelector("h2#user-content-footnote-label.sr-only");
       expect(footnotesHeading).not.toBeNull();
 
       const targetItem = messageTwo.querySelector<HTMLLIElement>("li#user-content-fn-1");

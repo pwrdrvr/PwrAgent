@@ -51,6 +51,8 @@ const CLOBBERED_ID_PROPERTIES = [
 ] as const;
 const DOUBLE_CLOBBER_PREFIX = "user-content-user-content-";
 const SINGLE_CLOBBER_PREFIX = "user-content-";
+const FOOTNOTE_LABEL_ID = "footnote-label";
+const PREFIXED_FOOTNOTE_LABEL_ID = SINGLE_CLOBBER_PREFIX + FOOTNOTE_LABEL_ID;
 const HTML_TAG_NAME_PATTERN = /<\/?([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/g;
 const HTML_COMMENT_PATTERN = /<!--/;
 
@@ -175,23 +177,32 @@ function rawNodeNeedsHtmlParsing(value: string): boolean {
 }
 
 /**
- * Convert `raw` nodes containing only unknown/XML-like tags (e.g. `<issues>`,
- * `<MyComponent>`, `<realtime_delegation>`) into literal `text` nodes before
- * `rehype-raw` runs so prose angle-bracket markup is preserved verbatim rather
- * than silently dropped by `rehype-sanitize`.
+ * Preserve unknown/XML-like tags as literal text and normalize generated
+ * footnotes before any raw HTML is parsed.
  */
-function preserveUnknownRawTagsAsText(node: HastNode): void {
+function prepareMarkdownForHtmlSanitization(node: HastNode): void {
   if (node.type === "raw" && typeof node.value === "string") {
     if (!rawNodeNeedsHtmlParsing(node.value)) {
       node.type = "text";
     }
     return;
   }
+  if (node.type === "element" && node.properties) {
+    // A frozen block and the current suffix can take different HTML paths.
+    // Use the sanitized label and section marker on both paths.
+    if (node.tagName === "a" && node.properties.dataFootnoteRef === true) {
+      node.properties.ariaDescribedBy = [PREFIXED_FOOTNOTE_LABEL_ID];
+    } else if (node.tagName === "h2" && node.properties.id === FOOTNOTE_LABEL_ID) {
+      node.properties.id = PREFIXED_FOOTNOTE_LABEL_ID;
+    } else if (node.tagName === "section" && node.properties.dataFootnotes === true) {
+      node.properties.dataFootnotes = "";
+    }
+  }
   if (!node.children) {
     return;
   }
   for (const child of node.children) {
-    preserveUnknownRawTagsAsText(child);
+    prepareMarkdownForHtmlSanitization(child);
   }
 }
 
@@ -309,9 +320,8 @@ function collapseDoubleClobberValue(value: unknown): unknown {
 }
 
 /**
- * `remark-rehype` already prefixes GFM footnote ids with `user-content-`, and
- * `rehype-sanitize` prefixes `id`/`name`/`aria-*` with `user-content-` again.
- * Collapse the duplicate prefix so footnote anchors still match.
+ * Markdown's footnote ids and label references already have the clobber prefix.
+ * Collapse the duplicate prefix added by `rehype-sanitize` so they still match.
  */
 function collapseDoubleClobberPrefixes(node: HastNode): void {
   if (node.type === "element" && node.properties) {
@@ -338,7 +348,7 @@ function rehypeSanitizedRawHtml() {
   const rawTransform = rehypeRaw();
   const sanitizeTransform = rehypeSanitize(markdownSanitizeSchema);
   return (tree: HastNode, file: unknown) => {
-    preserveUnknownRawTagsAsText(tree);
+    prepareMarkdownForHtmlSanitization(tree);
     if (!enforcePerBlockRawHtmlBudget(tree)) {
       return tree;
     }
