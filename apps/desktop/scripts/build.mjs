@@ -42,5 +42,5 @@ export function buildDesktop(args = [], options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   process.exitCode = buildDesktop(process.argv.slice(2));
   if (process.exitCode === 0) buildWindowsJobLauncher();
-  if (process.exitCode === 0) buildSpeechTranscriber();
+  if (process.exitCode === 0) buildSpeechTranscriber({ allowOldSdk: true });
 }
