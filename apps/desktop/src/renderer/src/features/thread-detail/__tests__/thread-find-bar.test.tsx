@@ -33,7 +33,7 @@ beforeEach(() => {
     escape: (value: string) => value,
   };
   Element.prototype.scrollIntoView = scrollIntoView;
-  scrollIntoView.mockClear();
+  scrollIntoView.mockReset();
 });
 
 afterEach(() => {
@@ -849,25 +849,32 @@ it("keeps the selected hit as earlier deferred text changes its ordinal", async 
     </>;
   }
   render(<VirtualFind />);
+  // Start away from the hits so Find's reveal sets the virtual scroll offset.
+  // jsdom's scrollIntoView stub cannot move the viewport for a mounted hit.
+  const list = screen.getByRole("list");
+  fireEvent.keyDown(list, { key: "Home" });
+  list.scrollTop = 0;
+  fireEvent.scroll(list);
+  expect(list.querySelector('[data-entry-id="98"]')).toBeNull();
   typeQuery("needle");
   await screen.findByText("1 of 2");
-  fireEvent.click(screen.getByLabelText("Next match"));
-  expect(screen.getByText("2 of 2")).toBeInTheDocument();
-  // The active highlight paints after the selection settles. Run alone,
-  // nothing earlier in the file has warmed the list, so wait for the paint.
-  const activeRow = () => {
-    const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] } | undefined;
-    return highlight?.ranges[0]?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id");
+  const expectSelectedHit = (count: string) => {
+    expect(screen.getByText(count)).toBeInTheDocument();
+    const range = Array.from(CSS.highlights.get("thread-find-active") ?? [])[0];
+    const row = range?.startContainer.parentElement?.closest("[data-entry-id]");
+    expect(list.contains(row ?? null)).toBe(true);
+    expect(row?.getAttribute("data-entry-id")).toBe("98");
+    expect(range?.toString()).toBe("needle");
   };
-  await waitFor(() => expect(activeRow()).toBe("98"));
+  await act(async () => fireEvent.click(screen.getByLabelText("Next match")));
+  await waitFor(() => expectSelectedHit("2 of 2"));
   await act(async () => resolve({
     backend: "codex", threadId: "thread", fetchedAt: 1, replay: {
       entries: [{ ...deferred, bodyDeferred: false, bodyRef: undefined, content: ["needle"] }],
       messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
     },
   }));
-  await waitFor(() => expect(screen.getByText("3 of 3")).toBeInTheDocument());
-  await waitFor(() => expect(activeRow()).toBe("98"));
+  await waitFor(() => expectSelectedHit("3 of 3"));
   expect(onLoadOlder).not.toHaveBeenCalled();
 });
 
@@ -878,8 +885,8 @@ type PendingCountNavigation = { needles: number[]; frames: number; clicks: numbe
 // count report committed in the same flush (here a collection batch that is
 // still waiting on a deferred body) must not clear the active highlight the
 // landing just painted. Rule: once every hit is counted, if the active hit's
-// row is mounted after the click's flush, the active highlight covers its
-// match, before any later task delivers observer records.
+// row is mounted after the click and count report commit, the active
+// highlight covers its match without advancing another animation frame.
 async function replayNavigationWithPendingCounts({ needles, frames, clicks }: PendingCountNavigation) {
   const deferred: AppServerThreadEntry = {
     type: "reasoning", id: "remote", summary: [], content: [], preview: "Preview", bodyDeferred: true,
@@ -907,7 +914,9 @@ async function replayNavigationWithPendingCounts({ needles, frames, clicks }: Pe
     for (let i = 0; i < frames; i++) await act(() => vi.advanceTimersByTimeAsync(8));
     for (const advance of clicks) {
       if (!screen.queryByText(/^\d+ of \d+$/)) continue;
-      act(() => {
+      // A window slide can mount a deferred reasoning row and start its read
+      // in a passive effect. Await that commit with the navigation.
+      await act(async () => {
         fireEvent.click(screen.getByLabelText("Next match"));
         vi.advanceTimersByTime(advance);
       });
