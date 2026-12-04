@@ -138,3 +138,29 @@ export function countNavigationReactionFacets(
     .slice(0, Math.max(0, limit))
     .map(([, facet]) => facet);
 }
+
+/**
+ * Sum reaction facets across owners (local + connected peers), combining
+ * variation-selector variants under one key and ordering most-used first
+ * with the same deterministic tie-breaker as `countNavigationReactionFacets`.
+ */
+export function mergeNavigationReactionFacets(
+  facetLists: Iterable<readonly NavigationReactionFacet[] | undefined>,
+  limit = NAVIGATION_REACTION_FACET_LIMIT,
+): NavigationReactionFacet[] {
+  const counts = new Map<string, NavigationReactionFacet>();
+  for (const facets of facetLists) {
+    if (!facets?.length) continue;
+    for (const entry of facets) {
+      if (!usable(entry.emoji) || !Number.isFinite(entry.count) || entry.count <= 0) continue;
+      const key = navigationReactionKey(entry.emoji);
+      const existing = counts.get(key);
+      if (existing) existing.count += entry.count;
+      else counts.set(key, { emoji: entry.emoji, count: entry.count });
+    }
+  }
+  return [...counts].sort(([leftKey, left], [rightKey, right]) =>
+    right.count - left.count || (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0))
+    .slice(0, Math.max(0, limit))
+    .map(([, facet]) => facet);
+}

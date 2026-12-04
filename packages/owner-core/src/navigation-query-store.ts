@@ -338,15 +338,18 @@ function validateRequest(request: NavigationQueryRequest): void {
     && !["pinned", "unpinned"].includes(request.query.roots)) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid lens root split.");
   }
-  if (request.query.kind === "lens" && request.query.reactions !== undefined) {
+  if ((request.query.kind === "lens" || request.query.kind === "star-map") && request.query.reactions !== undefined) {
     const { reactions } = request.query;
     const lists = [reactions?.include, reactions?.exclude];
-    if (typeof reactions !== "object" || reactions === null
+    if (typeof reactions !== "object" || reactions === null || Array.isArray(reactions)
       || lists.some((list) => list !== undefined && !Array.isArray(list))
       || lists.reduce((total, list) => total + (list?.length ?? 0), 0) > NAVIGATION_REACTION_FILTER_MAX_EMOJI
       || lists.some((list) => list?.some((emoji) => typeof emoji !== "string" || !emoji
         || emoji.length > NAVIGATION_REACTION_MAX_LENGTH))) {
-      throw new NavigationQueryError("navigation_invalid_request", "Invalid lens emoji filter.");
+      throw new NavigationQueryError(
+        "navigation_invalid_request",
+        request.query.kind === "star-map" ? "Invalid Star Map emoji filter." : "Invalid lens emoji filter.",
+      );
     }
   }
   if (request.query.kind === "lens" && request.query.attention !== undefined

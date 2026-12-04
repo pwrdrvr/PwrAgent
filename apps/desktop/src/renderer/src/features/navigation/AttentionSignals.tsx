@@ -327,8 +327,9 @@ export type AttentionCardOptions = {
   };
   /**
    * The emoji Attention's members carry, as tri-state chips that narrow the
-   * lens. The sidebar's tab passes it with `scopes`; the section is drawn
-   * only when some member carries an emoji or a selection is active.
+   * surface. The sidebar's tab and the Star Map's Attention chip both pass it;
+   * the section is drawn only when some member carries an emoji or a selection
+   * is active.
    */
   reactions?: {
     facets: readonly NavigationReactionFacet[];

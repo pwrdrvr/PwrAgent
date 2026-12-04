@@ -1,4 +1,12 @@
+import { useEffect, useRef } from "react";
+import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
 import {
+  type BridgedHoverCard,
+  elementRect,
+  sidebarPrCardBridge,
+} from "../../lib/hover-card-bridge";
+import {
+  type AttentionCardOptions,
   AttentionReviewReadout,
   AttentionTurnReadouts,
   describeAttentionCounts,
@@ -29,6 +37,8 @@ type StarMapFilterChipProps = {
   attention?: StarMapAttentionCounts;
   /** Whether this map fronts any peer at all; see the indicators below. */
   showRemoteTurns?: boolean;
+  /** Emoji chips rendered on the Attention chip's hover card. */
+  reactions?: AttentionCardOptions["reactions"];
   onCycle: () => void;
   /**
    * Dropped from the strip because the band ran out of room for it. The
@@ -103,16 +113,40 @@ function StarMapAttentionFilterChip(
     unknownRemote: props.attentionKnown?.remote === false,
     unknownReview: props.attentionKnown?.unread === false,
   };
+  const enterable = props.reactions !== undefined;
+  const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
   const { card, tooltip } = useAttentionHoverCard({
     ...counts,
     title: props.definition.label,
     caption: "Threads in progress or unread",
     reviewLabel: "Unread",
     footer: `Click to ${chrome.next}`,
+    reactions: props.reactions,
+    interactive: enterable ? {
+      onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
+      onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
+      // Fill the gap between the chip and its card so moving the pointer
+      // down into the emoji chips crosses straight in.
+      bridge: true,
+    } : undefined,
     // Inside `.star-map-window`: the same explicit layer the map's other
     // body-portaled tooltips carry (see `.star-map-card__tooltip`).
     className: "attention-card star-map-card__tooltip",
   });
+  bridgeCardRef.current.hide = tooltip.hide;
+  bridgeCardRef.current.getRect = () => elementRect(tooltip.getElement());
+  const tooltipVisible = tooltip.visible;
+  useEffect(() => {
+    if (!enterable) return;
+    const bridged = bridgeCardRef.current;
+    if (tooltipVisible) sidebarPrCardBridge.shown(bridged);
+    else sidebarPrCardBridge.hidden(bridged);
+  }, [enterable, tooltipVisible]);
+  useEffect(() => {
+    const bridged = bridgeCardRef.current;
+    return () => sidebarPrCardBridge.hidden(bridged);
+  }, []);
+  const reactionFilterActive = isNavigationReactionFilterActive(props.reactions?.filter);
 
   return (
     <>
@@ -132,8 +166,17 @@ function StarMapAttentionFilterChip(
           props.onCycle();
         }}
         onFocus={(event) => tooltip.show(event.currentTarget, card)}
-        onMouseEnter={(event) => tooltip.show(event.currentTarget, card)}
-        onMouseLeave={tooltip.hide}
+        onMouseEnter={(event) => {
+          if (enterable) sidebarPrCardBridge.enterTrigger(bridgeCardRef.current, event.currentTarget, 0);
+          tooltip.show(event.currentTarget, card);
+        }}
+        onMouseLeave={() => {
+          if (enterable && tooltip.visible) {
+            sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current);
+            return;
+          }
+          tooltip.hide();
+        }}
       >
         <ExcludeMark state={chrome.state} />
         {/* The tab's own layout: turns stacked in one column, the cookie
@@ -145,7 +188,7 @@ function StarMapAttentionFilterChip(
             counts,
             formatUnreadThreadCount,
             "Unread count unavailable",
-          )}`}
+          )}${reactionFilterActive ? ", filtered by emoji" : ""}`}
           className="star-map__filter-signals"
         >
           <AttentionTurnReadouts

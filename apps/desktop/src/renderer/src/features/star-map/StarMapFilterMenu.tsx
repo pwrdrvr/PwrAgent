@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { navigationReactionFilterEmoji } from "@pwragent/shared/navigation-reaction-filter";
+import type { AttentionCardOptions } from "../navigation/AttentionSignals";
 import { StarMapFilterChip } from "./StarMapFilterChip";
 import {
   STAR_MAP_FILTERS,
@@ -30,12 +32,15 @@ export function StarMapFilterMenu(props: {
   /** The Attention chip's readouts; see `StarMapFilterChip`. */
   attention: StarMapAttentionCounts;
   showRemoteTurns: boolean;
+  /** Emoji chips rendered on the Attention chip's hover card. */
+  reactions?: AttentionCardOptions["reactions"];
   onCycle: (key: StarMapFilterKey) => void;
   onClear: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const activeCount = Object.keys(props.selection).length;
+  const activeCount = Object.keys(props.selection).length
+    + navigationReactionFilterEmoji(props.reactions?.filter).length;
 
   // Same dismissal model as the View popover beside it.
   useEffect(() => {
@@ -44,6 +49,7 @@ export function StarMapFilterMenu(props: {
       if (
         event.target instanceof Node
         && !containerRef.current?.contains(event.target)
+        && !(event.target instanceof Element && event.target.closest(".attention-card"))
       ) {
         setOpen(false);
       }
@@ -98,6 +104,7 @@ export function StarMapFilterMenu(props: {
                 definition.key === "attention" ? props.attention : undefined
               }
               showRemoteTurns={props.showRemoteTurns}
+              reactions={definition.key === "attention" ? props.reactions : undefined}
               onCycle={() => props.onCycle(definition.key)}
             />
           ))}
