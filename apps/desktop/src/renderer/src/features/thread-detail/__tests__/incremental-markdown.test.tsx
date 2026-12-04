@@ -18,10 +18,11 @@ import remarkGfm from "remark-gfm";
 import { remarkPullRequestReferences } from "../remark-pull-request-references";
 import { remarkTableProfile } from "../remark-table-profile";
 import {
-  markdownHtmlRehypePlugins,
   markdownRemarkRehypeOptions,
+  rehypeMarkdownHtml,
   remarkDetailsBlocks,
 } from "../markdown-html-sanitize";
+import { cloneMarkdownForComparison } from "./markdown-markup";
 import { ensureSyntaxLanguage } from "../syntax-highlight";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import remarkMath from "remark-math";
@@ -113,7 +114,8 @@ function streamAgainstOriginalRenderer() {
     previous = content;
     baseline.enabled = true;
     expected.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
-    expect(actual.container.innerHTML, label).toBe(expected.container.innerHTML);
+    expect(cloneMarkdownForComparison(actual.container).innerHTML, label)
+      .toBe(cloneMarkdownForComparison(expected.container).innerHTML);
   };
   return { actual, stream };
 }
@@ -399,11 +401,14 @@ it("keeps incremental parsing linear and skips re-rendering frozen details block
     remarkDetailsBlocks,
     observe,
   ];
+  const rehypePlugins: AdvanceOptions["rehypePlugins"] = [
+    [rehypeMarkdownHtml, { allowHtml: true, documentId: "fixture" }],
+  ];
   const options: AdvanceOptions = {
     remarkPlugins: plugins,
-    rehypePlugins: markdownHtmlRehypePlugins,
+    rehypePlugins,
     remarkRehypeOptions: markdownRemarkRehypeOptions,
-    depsKey: [plugins, markdownHtmlRehypePlugins, markdownRemarkRehypeOptions],
+    depsKey: [plugins, rehypePlugins, markdownRemarkRehypeOptions],
     defListEnabled: false,
     gfmTaskListItems: true,
     mathFlow: false,

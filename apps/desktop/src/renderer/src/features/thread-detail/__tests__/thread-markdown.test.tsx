@@ -1725,6 +1725,9 @@ describe("ThreadMarkdown", () => {
     const footnoteRef = container.querySelector("a[data-footnote-ref]");
     expect(footnoteRef?.getAttribute("id")).toBe("user-content-fnref-1");
     expect(footnoteRef?.getAttribute("href")).toBe("#user-content-fn-1");
+    const label = container.querySelector("section[data-footnotes] h2[id]");
+    expect(label).toBeInTheDocument();
+    expect(footnoteRef).toHaveAttribute("aria-describedby", label?.id);
   });
 
   it("preserves Windows drive-letter links and materialized images alongside embedded HTML", () => {
@@ -2609,6 +2612,22 @@ describe("ThreadMarkdown", () => {
     },
   );
 
+  it("keeps an earlier HTML heading out of a later message's footnote description", () => {
+    const { container } = render(
+      <>
+        <ThreadMarkdown text={'<h2 id="footnote-label">Unrelated heading</h2>'} />
+        <ThreadMarkdown text={"A claim[^1].\n\n[^1]: Footnote body."} />
+      </>,
+    );
+    expect(screen.getByRole("heading", { name: "Unrelated heading" }))
+      .toHaveAttribute("id", "user-content-footnote-label");
+
+    const reference = container.querySelector("a[data-footnote-ref]");
+    const label = container.querySelector("section[data-footnotes] h2[id]");
+    expect(reference).toHaveAccessibleDescription("Footnotes");
+    expect(document.getElementById(reference?.getAttribute("aria-describedby") ?? "")).toBe(label);
+  });
+
   it("renders GFM footnotes with working same-document links and scrolls inside the current root", () => {
     const scrollIntoView = vi.fn();
     const originalScrollIntoView = Object.getOwnPropertyDescriptor(
@@ -2631,7 +2650,7 @@ describe("ThreadMarkdown", () => {
       const { container } = render(
         <div>
           <div data-testid="message-one">
-            <ThreadMarkdown text={markdown} />
+            <ThreadMarkdown allowHtml={false} text={markdown} />
           </div>
           <div data-testid="message-two">
             <ThreadMarkdown text={markdown} />
@@ -2644,14 +2663,22 @@ describe("ThreadMarkdown", () => {
       expect(refLink).not.toBeNull();
       expect(refLink).toHaveAttribute("href", "#user-content-fn-1");
       expect(refLink).toHaveAttribute("id", "user-content-fnref-1");
-      expect(refLink).toHaveAttribute("aria-describedby", "footnote-label");
       expect(refLink).not.toHaveAttribute("target");
       expect(refLink).not.toHaveAttribute("rel");
 
       const footnotesSection = messageTwo.querySelector("section[data-footnotes]");
       expect(footnotesSection).not.toBeNull();
-      const footnotesHeading = footnotesSection?.querySelector("h2#footnote-label.sr-only");
+      const footnotesHeading = footnotesSection?.querySelector("h2[id].sr-only");
       expect(footnotesHeading).not.toBeNull();
+      expect(refLink).toHaveAttribute("aria-describedby", footnotesHeading?.id);
+      expect(refLink).toHaveAccessibleDescription("Footnotes");
+      expect(document.getElementById(footnotesHeading!.id)).toBe(footnotesHeading);
+
+      const messageOne = screen.getByTestId("message-one");
+      const firstRef = messageOne.querySelector("a[data-footnote-ref]");
+      const firstLabel = messageOne.querySelector("section[data-footnotes] h2[id]");
+      expect(firstRef).toHaveAccessibleDescription("Footnotes");
+      expect(document.getElementById(firstRef?.getAttribute("aria-describedby") ?? "")).toBe(firstLabel);
 
       const targetItem = messageTwo.querySelector<HTMLLIElement>("li#user-content-fn-1");
       expect(targetItem).not.toBeNull();

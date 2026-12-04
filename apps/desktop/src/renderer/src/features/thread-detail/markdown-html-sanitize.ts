@@ -51,6 +51,7 @@ const CLOBBERED_ID_PROPERTIES = [
 ] as const;
 const DOUBLE_CLOBBER_PREFIX = "user-content-user-content-";
 const SINGLE_CLOBBER_PREFIX = "user-content-";
+const FOOTNOTE_LABEL_ID = "footnote-label";
 const HTML_TAG_NAME_PATTERN = /<\/?([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/g;
 const HTML_COMMENT_PATTERN = /<!--/;
 
@@ -175,23 +176,32 @@ function rawNodeNeedsHtmlParsing(value: string): boolean {
 }
 
 /**
- * Convert `raw` nodes containing only unknown/XML-like tags (e.g. `<issues>`,
- * `<MyComponent>`, `<realtime_delegation>`) into literal `text` nodes before
- * `rehype-raw` runs so prose angle-bracket markup is preserved verbatim rather
- * than silently dropped by `rehype-sanitize`.
+ * Preserve unknown/XML-like tags as literal text and normalize generated
+ * footnotes before any raw HTML is parsed.
  */
-function preserveUnknownRawTagsAsText(node: HastNode): void {
-  if (node.type === "raw" && typeof node.value === "string") {
-    if (!rawNodeNeedsHtmlParsing(node.value)) {
+function prepareMarkdownHtml(node: HastNode, allowHtml: boolean, footnoteLabelId: string): void {
+  if (node.type === "raw") {
+    if (allowHtml && typeof node.value === "string" && !rawNodeNeedsHtmlParsing(node.value)) {
       node.type = "text";
     }
     return;
+  }
+  if (node.type === "element" && node.properties) {
+    // A frozen block and the current suffix can take different HTML paths.
+    // Use the sanitized label and section marker on both paths.
+    if (node.tagName === "a" && node.properties.dataFootnoteRef === true) {
+      node.properties.ariaDescribedBy = [footnoteLabelId];
+    } else if (node.tagName === "h2" && node.properties.id === FOOTNOTE_LABEL_ID) {
+      node.properties.id = footnoteLabelId;
+    } else if (node.tagName === "section" && node.properties.dataFootnotes === true) {
+      node.properties.dataFootnotes = "";
+    }
   }
   if (!node.children) {
     return;
   }
   for (const child of node.children) {
-    preserveUnknownRawTagsAsText(child);
+    prepareMarkdownHtml(child, allowHtml, footnoteLabelId);
   }
 }
 
@@ -309,9 +319,8 @@ function collapseDoubleClobberValue(value: unknown): unknown {
 }
 
 /**
- * `remark-rehype` already prefixes GFM footnote ids with `user-content-`, and
- * `rehype-sanitize` prefixes `id`/`name`/`aria-*` with `user-content-` again.
- * Collapse the duplicate prefix so footnote anchors still match.
+ * Markdown's footnote ids and label references already have the clobber prefix.
+ * Collapse the duplicate prefix added by `rehype-sanitize` so they still match.
  */
 function collapseDoubleClobberPrefixes(node: HastNode): void {
   if (node.type === "element" && node.properties) {
@@ -329,17 +338,17 @@ function collapseDoubleClobberPrefixes(node: HastNode): void {
 }
 
 /**
- * Parse embedded raw HTML with `rehype-raw` and sanitize the resulting tree
- * with GitHub's allowlist schema. Unknown/custom XML tags stay literal text,
- * and messages without recognized HTML (or exceeding the raw HTML budget) skip
- * both passes so `node.position` metadata and parse performance stay untouched.
+ * Scope the generated footnote label to its Markdown document. When HTML is
+ * enabled, parse recognized raw tags and sanitize the tree with GitHub's
+ * allowlist. Unknown tags and blocks over the raw HTML budget stay literal.
  */
-function rehypeSanitizedRawHtml() {
-  const rawTransform = rehypeRaw();
-  const sanitizeTransform = rehypeSanitize(markdownSanitizeSchema);
+export function rehypeMarkdownHtml(options: { allowHtml: boolean; documentId: string }) {
+  const footnoteLabelId = `${SINGLE_CLOBBER_PREFIX}${FOOTNOTE_LABEL_ID}-${options.documentId}`;
+  const rawTransform = options.allowHtml ? rehypeRaw() : undefined;
+  const sanitizeTransform = options.allowHtml ? rehypeSanitize(markdownSanitizeSchema) : undefined;
   return (tree: HastNode, file: unknown) => {
-    preserveUnknownRawTagsAsText(tree);
-    if (!enforcePerBlockRawHtmlBudget(tree)) {
+    prepareMarkdownHtml(tree, options.allowHtml, footnoteLabelId);
+    if (!rawTransform || !sanitizeTransform || !enforcePerBlockRawHtmlBudget(tree)) {
       return tree;
     }
     const parsed = rawTransform(tree as never, file as never) as HastNode;
@@ -439,11 +448,3 @@ export function remarkDetailsBlocks() {
     }
   };
 }
-
-/**
- * Base rehype chain that parses embedded raw HTML and sanitizes the tree
- * before `rehype-katex` or JSX rendering runs.
- */
-export const markdownHtmlRehypePlugins: NonNullable<Options["rehypePlugins"]> = [
-  rehypeSanitizedRawHtml,
-];
