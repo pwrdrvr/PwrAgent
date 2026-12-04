@@ -4,6 +4,7 @@ import {
   buildPendingRequestApprovalContext,
   extractPendingRequestApprovalWarnings,
   SANDBOX_BYPASS_APPROVAL_WARNING,
+  splitPendingRequestWarnings,
   type PendingRequestAction,
 } from "@pwragent/shared/pending-request-response";
 import { isSecretFieldLabel, isSecretFieldName } from "@pwragent/shared/secret-field-names";
@@ -48,9 +49,11 @@ export function buildApprovalIntent(params: {
     ?? rawJustification
     ?? rawMessage
     ?? "Approve this action?";
+  const primaryBody = splitPendingRequestWarnings(primaryPrompt).body;
   const secondaryReason = [rawReason, rawJustification]
+    .map((value) => splitPendingRequestWarnings(value).body)
     .filter((value): value is string => Boolean(value))
-    .find((value) => !textContainsNormalized(primaryPrompt, value));
+    .find((value) => !textContainsNormalized(primaryBody || primaryPrompt, value));
   const prompt = secondaryReason ? `${primaryPrompt}\n\n${secondaryReason}` : primaryPrompt;
   const extraWarnings = extractPendingRequestApprovalWarnings(params.request.params)
     .filter((warning) => !textContainsNormalized(prompt, warning))

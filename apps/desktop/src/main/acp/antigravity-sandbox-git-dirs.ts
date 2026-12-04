@@ -7,10 +7,28 @@ const MAX_GIT_POINTER_BYTES = 4096;
 const MAX_HEAD_BYTES = 512;
 const GIT_HEAD_CONTENT = /^(?:ref:\s+\S+|[0-9a-f]{40}|[0-9a-f]{64})\r?$/u;
 
-async function readBoundedTextFile(filePath: string, maxBytes: number): Promise<string | undefined> {
-  const info = await stat(filePath).catch(() => undefined);
+export type AntigravityGitDirFsOps = {
+  lstat: typeof lstat;
+  readFile: typeof readFile;
+  realpath: typeof realpath;
+  stat: typeof stat;
+};
+
+const DEFAULT_FS_OPS: AntigravityGitDirFsOps = {
+  lstat,
+  readFile,
+  realpath,
+  stat,
+};
+
+async function readBoundedTextFile(
+  filePath: string,
+  maxBytes: number,
+  fsOps: AntigravityGitDirFsOps,
+): Promise<string | undefined> {
+  const info = await fsOps.stat(filePath).catch(() => undefined);
   if (!info?.isFile() || info.size === 0 || info.size > maxBytes) return undefined;
-  return await readFile(filePath, "utf8").catch(() => undefined);
+  return await fsOps.readFile(filePath, "utf8").catch(() => undefined);
 }
 
 function parseGitDirPointer(contents: string): string | undefined {
@@ -27,73 +45,97 @@ function parseCommonDirPointer(contents: string): string | undefined {
   return firstLine;
 }
 
-async function hasValidGitHead(directory: string): Promise<boolean> {
-  const content = await readBoundedTextFile(path.join(directory, "HEAD"), MAX_HEAD_BYTES);
+async function hasValidGitHead(
+  directory: string,
+  fsOps: AntigravityGitDirFsOps,
+): Promise<boolean> {
+  const content = await readBoundedTextFile(path.join(directory, "HEAD"), MAX_HEAD_BYTES, fsOps);
   if (!content) return false;
   const firstLine = content.split(/\r?\n/u, 1)[0] ?? "";
   return GIT_HEAD_CONTENT.test(firstLine);
 }
 
-async function isValidGitCommonDirectory(directory: string): Promise<boolean> {
-  const objects = await stat(path.join(directory, "objects")).catch(() => undefined);
+async function isValidGitCommonDirectory(
+  directory: string,
+  fsOps: AntigravityGitDirFsOps,
+): Promise<boolean> {
+  const objects = await fsOps.stat(path.join(directory, "objects")).catch(() => undefined);
   if (!objects?.isDirectory()) return false;
-  return await hasValidGitHead(directory);
+  return await hasValidGitHead(directory, fsOps);
 }
 
-async function resolveGitDirectoriesForRoot(root: string): Promise<string[]> {
-  const resolvedRoot = path.resolve(root);
-  const start = await realpath(resolvedRoot).catch(() => resolvedRoot);
+async function resolveGitDirectoriesForCanonicalRoot(
+  start: string,
+  dirCache: Map<string, string[]>,
+  fsOps: AntigravityGitDirFsOps,
+): Promise<string[]> {
+  const visited: string[] = [];
+  const cacheAll = (result: string[]): string[] => {
+    for (const dir of visited) {
+      dirCache.set(dir, result);
+    }
+    return result;
+  };
 
   for (let current = start; ; current = path.dirname(current)) {
+    const cached = dirCache.get(current);
+    if (cached !== undefined) {
+      return cacheAll(cached);
+    }
+    visited.push(current);
+
     const marker = path.join(current, ".git");
-    const linkInfo = await lstat(marker).catch(() => undefined);
+    const linkInfo = await fsOps.lstat(marker).catch(() => undefined);
     if (linkInfo) {
       const targetInfo = linkInfo.isSymbolicLink()
-        ? await stat(marker).catch(() => undefined)
+        ? await fsOps.stat(marker).catch(() => undefined)
         : linkInfo;
-      if (!targetInfo) return [];
+      if (!targetInfo) return cacheAll([]);
 
       if (targetInfo.isDirectory()) {
-        const realGitDir = await realpath(marker).catch(() => marker);
-        return (await isValidGitCommonDirectory(realGitDir)) ? [realGitDir] : [];
+        const realGitDir = await fsOps.realpath(marker).catch(() => marker);
+        return cacheAll((await isValidGitCommonDirectory(realGitDir, fsOps)) ? [realGitDir] : []);
       }
 
       if (targetInfo.isFile()) {
-        const pointerText = await readBoundedTextFile(marker, MAX_GIT_POINTER_BYTES);
-        if (!pointerText) return [];
+        const pointerText = await readBoundedTextFile(marker, MAX_GIT_POINTER_BYTES, fsOps);
+        if (!pointerText) return cacheAll([]);
         const gitDirTarget = parseGitDirPointer(pointerText);
-        if (!gitDirTarget) return [];
+        if (!gitDirTarget) return cacheAll([]);
         const adminPath = path.resolve(current, gitDirTarget);
-        const adminStat = await stat(adminPath).catch(() => undefined);
-        if (!adminStat?.isDirectory()) return [];
-        const realAdmin = await realpath(adminPath).catch(() => adminPath);
-        if (!await hasValidGitHead(realAdmin)) return [];
+        const adminStat = await fsOps.stat(adminPath).catch(() => undefined);
+        if (!adminStat?.isDirectory()) return cacheAll([]);
+        const realAdmin = await fsOps.realpath(adminPath).catch(() => adminPath);
+        if (!await hasValidGitHead(realAdmin, fsOps)) return cacheAll([]);
 
         const commonText = await readBoundedTextFile(
           path.join(realAdmin, "commondir"),
           MAX_GIT_POINTER_BYTES,
+          fsOps,
         );
         if (commonText) {
           const commonTarget = parseCommonDirPointer(commonText);
-          if (!commonTarget) return [];
+          if (!commonTarget) return cacheAll([]);
           const commonPath = path.resolve(realAdmin, commonTarget);
-          const commonStat = await stat(commonPath).catch(() => undefined);
-          if (!commonStat?.isDirectory()) return [];
-          const realCommon = await realpath(commonPath).catch(() => commonPath);
-          if (!await isValidGitCommonDirectory(realCommon)) return [];
-          return isInsideDirectory(realCommon, realAdmin)
-            ? [realCommon]
-            : [realCommon, realAdmin];
+          const commonStat = await fsOps.stat(commonPath).catch(() => undefined);
+          if (!commonStat?.isDirectory()) return cacheAll([]);
+          const realCommon = await fsOps.realpath(commonPath).catch(() => commonPath);
+          if (!await isValidGitCommonDirectory(realCommon, fsOps)) return cacheAll([]);
+          return cacheAll(
+            isInsideDirectory(realCommon, realAdmin)
+              ? [realCommon]
+              : [realCommon, realAdmin],
+          );
         }
 
-        return (await isValidGitCommonDirectory(realAdmin)) ? [realAdmin] : [];
+        return cacheAll((await isValidGitCommonDirectory(realAdmin, fsOps)) ? [realAdmin] : []);
       }
 
-      return [];
+      return cacheAll([]);
     }
 
     const parent = path.dirname(current);
-    if (parent === current) return [];
+    if (parent === current) return cacheAll([]);
   }
 }
 
@@ -111,27 +153,45 @@ async function resolveGitDirectoriesForRoot(root: string): Promise<string[]> {
  */
 export async function resolveAntigravitySandboxGitDirectories(
   workspaceRoots: readonly string[],
+  options: { fsOps?: AntigravityGitDirFsOps } = {},
 ): Promise<string[]> {
+  const fsOps = options.fsOps ?? DEFAULT_FS_OPS;
   const coveredRoots: string[] = [];
+  const coveredExact = new Set<string>();
+  const canonicalRoots: string[] = [];
+  const seenCanonical = new Set<string>();
+
   for (const root of workspaceRoots) {
     if (!root.trim()) continue;
     const resolved = path.resolve(root);
-    coveredRoots.push(resolved);
-    const canonical = await realpath(resolved).catch(() => resolved);
-    if (canonical !== resolved) coveredRoots.push(canonical);
+    if (!coveredExact.has(resolved)) {
+      coveredExact.add(resolved);
+      coveredRoots.push(resolved);
+    }
+    const canonical = await fsOps.realpath(resolved).catch(() => resolved);
+    if (!coveredExact.has(canonical)) {
+      coveredExact.add(canonical);
+      coveredRoots.push(canonical);
+    }
+    if (!seenCanonical.has(canonical)) {
+      seenCanonical.add(canonical);
+      canonicalRoots.push(canonical);
+    }
   }
   if (coveredRoots.length === 0) return [];
 
   const isCovered = (candidate: string): boolean =>
-    coveredRoots.some((root) => isInsideDirectory(root, candidate));
+    coveredExact.has(candidate)
+    || coveredRoots.some((root) => isInsideDirectory(root, candidate));
 
+  const dirCache = new Map<string, string[]>();
   const extraDirs: string[] = [];
-  for (const root of workspaceRoots) {
-    if (!root.trim()) continue;
-    const gitDirs = await resolveGitDirectoriesForRoot(root);
+  for (const canonicalRoot of canonicalRoots) {
+    const gitDirs = await resolveGitDirectoriesForCanonicalRoot(canonicalRoot, dirCache, fsOps);
     for (const dir of gitDirs) {
       if (isCovered(dir)) continue;
       extraDirs.push(dir);
+      coveredExact.add(dir);
       coveredRoots.push(dir);
     }
   }

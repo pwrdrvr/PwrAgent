@@ -2,12 +2,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -192,6 +194,36 @@ describe.skipIf(process.platform === "win32")("Antigravity sandbox global Git co
       { numRuns: 10 },
     );
   });
+
+  // Pinned MBT counterexample: cyclic include graphs (A -> B -> A) must keep
+  // every rewritten include inside staged.directory rather than falling back
+  // to raw ~/.gitconfig-* paths that trigger Seatbelt EPERM.
+  it("keeps cyclic include graphs self-contained inside the staged directory", async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-cycle-")));
+    const home = path.join(root, "home");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(path.join(home, ".gitconfig"), "[include]\n\tpath = ~/.gitconfig-a\n");
+    writeFileSync(path.join(home, ".gitconfig-a"), "[user]\n\tname = A\n[include]\n\tpath = ~/.gitconfig-b\n");
+    writeFileSync(path.join(home, ".gitconfig-b"), "[user]\n\temail = b@example.com\n[include]\n\tpath = ~/.gitconfig-a\n");
+
+    let stagedDir: string | undefined;
+    try {
+      const staged = await stageAntigravitySandboxGitConfig({
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(root, "empty-xdg"),
+      });
+      expect(staged).toBeDefined();
+      stagedDir = staged!.directory;
+      for (const file of readdirSync(staged!.directory)) {
+        const content = readFileSync(path.join(staged!.directory, file), "utf8");
+        expect(content).not.toContain("~/.gitconfig");
+        expect(content).not.toContain(home);
+      }
+    } finally {
+      if (stagedDir) rmSync(stagedDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Antigravity sandbox external Git directory resolution", () => {
@@ -277,6 +309,56 @@ describe("Antigravity sandbox external Git directory resolution", () => {
         ),
         { numRuns: 30 },
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // Scaling work-budget assertion: resolving n sibling subdirectories inside
+  // one enclosing repository memoizes ancestor walks so shared `.git`
+  // validation runs once instead of O(n) times and realpath runs once per root.
+  it("memoizes ancestor walks across sibling workspace roots sharing one repository", async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-gitdirs-scale-")));
+    const repo = path.join(root, "monorepo");
+    mkdirSync(path.join(repo, ".git", "objects"), { recursive: true });
+    writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const subdirs: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const subdir = path.join(repo, "packages", `pkg-${i}`);
+      mkdirSync(subdir, { recursive: true });
+      subdirs.push(subdir);
+    }
+
+    let realpathCalls = 0;
+    let objectsStatCalls = 0;
+    let packagesLstatCalls = 0;
+    const packagesGitMarker = path.join(repo, "packages", ".git");
+    const objectsPath = path.join(repo, ".git", "objects");
+
+    try {
+      const resolved = await resolveAntigravitySandboxGitDirectories(subdirs, {
+        fsOps: {
+          lstat: ((target, ...rest) => {
+            if (String(target) === packagesGitMarker) packagesLstatCalls += 1;
+            return (lstat as (...args: unknown[]) => ReturnType<typeof lstat>)(target, ...rest);
+          }) as typeof lstat,
+          readFile,
+          realpath: ((target, ...rest) => {
+            realpathCalls += 1;
+            return (realpath as (...args: unknown[]) => ReturnType<typeof realpath>)(target, ...rest);
+          }) as typeof realpath,
+          stat: ((target, ...rest) => {
+            if (String(target) === objectsPath) objectsStatCalls += 1;
+            return (stat as (...args: unknown[]) => ReturnType<typeof stat>)(target, ...rest);
+          }) as typeof stat,
+        },
+      });
+      expect(resolved).toEqual([path.join(repo, ".git")]);
+      // 20 unique roots + 1 realpath on the single discovered .git directory.
+      expect(realpathCalls).toBe(21);
+      // Shared ancestor `packages/` and `.git/objects` are probed once, not 20 times.
+      expect(packagesLstatCalls).toBe(1);
+      expect(objectsStatCalls).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

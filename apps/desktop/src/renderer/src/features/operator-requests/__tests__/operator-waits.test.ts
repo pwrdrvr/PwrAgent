@@ -149,5 +149,16 @@ describe("buildOperatorWaits", () => {
       title: "Run npm view pwragent version",
       detail: "Needs network access to query the npm registry.",
     });
+
+    const [mcpWarningWait] = waitsFor([
+      serverRequest("item/commandExecution/requestApproval", {
+        acpMcpToolName: "slack / post_message",
+        securityWarning: "Posts to a public channel.",
+      }, 3_000),
+    ]);
+    expect(mcpWarningWait).toMatchObject({
+      title: "Use slack / post_message",
+      detail: "MCP tool · Posts to a public channel.",
+    });
   });
 });

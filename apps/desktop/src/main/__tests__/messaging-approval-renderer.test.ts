@@ -699,4 +699,24 @@ describe("buildApprovalIntent", () => {
     expect(intent.body).toContain("Touches paths outside the workspace.");
     expect(intent.body).not.toContain("Approve this action?");
   });
+
+  it("does not duplicate the lead-in prompt when reason repeats prompt with a security warning", () => {
+    const intent = buildApprovalIntent({
+      id: "approval-dedup-warning",
+      createdAt: 1000,
+      request: {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "request-dedup-warning",
+          prompt: "Antigravity wants to run a command",
+          reason: "Antigravity wants to run a command\n\nSecurity warning: Destructive delete.",
+          command: "rm -rf dist",
+        },
+      },
+    });
+
+    expect(intent.body.split("Antigravity wants to run a command")).toHaveLength(2);
+    expect(intent.body).toContain("Security warning: Destructive delete.");
+  });
 });

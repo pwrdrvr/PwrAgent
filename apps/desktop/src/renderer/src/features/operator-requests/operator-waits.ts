@@ -196,7 +196,12 @@ function approvalText(
   const warnings = extractPendingRequestApprovalWarnings(request.params);
   const networkTarget = readPendingRequestNetworkTarget(request.params);
   if (request.params.acpMcpToolName) {
-    return { title: truncate(`Use ${request.params.acpMcpToolName}`), detail: "MCP tool" };
+    const detail = bypassSandbox
+      ? "MCP tool · outside sandbox"
+      : warnings[0]
+        ? `MCP tool · ${firstLine(warnings[0])}`
+        : "MCP tool";
+    return { title: truncate(`Use ${request.params.acpMcpToolName}`), detail };
   }
   const command = approvalDisplayCommand(request.params);
   if (command) {

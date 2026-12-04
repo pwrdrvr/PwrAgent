@@ -5,6 +5,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -206,4 +207,72 @@ describe("Antigravity sandbox Git real-Git oracles", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // Oracle: when ~/.gitconfig is a symlink to ~/dotfiles/gitconfig, real Git
+  // resolves relative `[include] path = ./…` against the symlink directory (~)
+  // but resolves `[includeIf "gitdir:./…"]` against the realpath directory
+  // (~/dotfiles). Staged configs must match both behaviors.
+  it.skipIf(process.platform === "win32")(
+    "matches real Git for symlinked ~/.gitconfig relative includes and relative gitdir:./ conditions",
+    async () => {
+      const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-symlink-oracle-")));
+      const home = path.join(root, "home");
+      const dotfiles = path.join(root, "dotfiles");
+      const emptyHome = path.join(root, "empty-home");
+      const repoInHome = path.join(home, "work", "app");
+      const repoInDotfiles = path.join(dotfiles, "work", "app");
+      mkdirSync(repoInHome, { recursive: true });
+      mkdirSync(repoInDotfiles, { recursive: true });
+      mkdirSync(emptyHome, { recursive: true });
+
+      writeFileSync(path.join(home, "rel.gitconfig"), "[custom]\n\tsource = from-home\n");
+      writeFileSync(path.join(dotfiles, "rel.gitconfig"), "[custom]\n\tsource = from-dotfiles\n");
+      writeFileSync(path.join(home, "work.gitconfig"), "[work]\n\tmatched = yes\n");
+      writeFileSync(
+        path.join(dotfiles, "gitconfig"),
+        [
+          "[include]",
+          "\tpath = ./rel.gitconfig",
+          '[includeIf "gitdir:./work/"]',
+          "\tpath = ./work.gitconfig",
+          "",
+        ].join("\n"),
+      );
+      symlinkSync(path.join(dotfiles, "gitconfig"), path.join(home, ".gitconfig"));
+
+      const initEnv = { HOME: emptyHome, XDG_CONFIG_HOME: path.join(root, "empty-xdg") };
+      runTempGit(repoInHome, ["init", "-b", "main"], initEnv);
+      runTempGit(repoInDotfiles, ["init", "-b", "main"], initEnv);
+
+      const getKey = (cwd: string, key: string, env: NodeJS.ProcessEnv): string => {
+        try {
+          return runTempGit(cwd, ["config", "--get", key], env).trim();
+        } catch {
+          return "<unset>";
+        }
+      };
+
+      try {
+        const oracleEnv = { HOME: home, XDG_CONFIG_HOME: path.join(root, "empty-xdg") };
+        const staged = await stageAntigravitySandboxGitConfig(oracleEnv);
+        expect(staged).toBeDefined();
+        try {
+          const stagedEnv = {
+            HOME: emptyHome,
+            XDG_CONFIG_HOME: path.join(root, "empty-xdg"),
+            GIT_CONFIG_GLOBAL: staged!.configPath,
+          };
+          for (const repo of [repoInHome, repoInDotfiles]) {
+            for (const key of ["custom.source", "work.matched"]) {
+              expect(getKey(repo, key, stagedEnv)).toBe(getKey(repo, key, oracleEnv));
+            }
+          }
+        } finally {
+          if (staged) rmSync(staged.directory, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

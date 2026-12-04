@@ -177,7 +177,8 @@ function approvalNoticeText(
   const acpMcpToolName = params?.acpMcpToolName;
   if (acpMcpToolName) {
     const promptBody = splitPendingRequestWarnings(params?.prompt).body;
-    const message = promptBody || "The agent wants to use an MCP tool.";
+    const distinctReason = params ? readPendingRequestDistinctReason(params) : undefined;
+    const message = promptBody || distinctReason || "The agent wants to use an MCP tool.";
     return {
       message,
       facts: [

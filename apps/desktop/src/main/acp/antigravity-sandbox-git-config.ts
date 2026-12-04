@@ -311,7 +311,7 @@ type StagingContext = {
   home: string;
   stagedConfigs: Map<string, string>;
   stagedAssets: Map<string, string>;
-  activeStack: Set<string>;
+  activeDestinations: Map<string, string>;
   nextConfigIndex: number;
   nextAssetIndex: number;
 };
@@ -363,8 +363,14 @@ async function rewriteAndStageConfigFile(
   if (!info.isFile() || info.size > MAX_STAGED_FILE_BYTES) return undefined;
 
   const canonical = await realpath(resolvedSource).catch(() => resolvedSource);
-  if (depth >= MAX_INCLUDE_DEPTH || context.activeStack.has(canonical)) {
-    return undefined;
+  const activeDestination = context.activeDestinations.get(canonical);
+  if (activeDestination) {
+    // Point cyclic includes at the already-allocated staged file so staged
+    // configs stay self-contained inside stageDir instead of leaking $HOME.
+    return activeDestination;
+  }
+  if (depth >= MAX_INCLUDE_DEPTH) {
+    return path.join(context.stageDir, "missing.gitconfig");
   }
 
   const text = await readFile(resolvedSource, "utf8").catch(() => undefined);
@@ -374,13 +380,17 @@ async function rewriteAndStageConfigFile(
   if (!explicitDestination) {
     context.nextConfigIndex += 1;
   }
+  // Real Git resolves relative `[include] path = ./…` against the symlink path
+  // (`resolvedSource`), while `includeIf "gitdir:./…"` resolves against the
+  // realpath (`canonical`) via `strbuf_realpath_forgiving` in config.c.
   const sourceDir = path.dirname(resolvedSource);
+  const canonicalDir = path.dirname(canonical);
   const lines = text.split(/\r?\n/u);
   const outputLines: string[] = [];
   let currentSection: ParsedSection | undefined;
   let lineIndex = 0;
 
-  context.activeStack.add(canonical);
+  context.activeDestinations.set(canonical, destination);
   try {
     while (lineIndex < lines.length) {
       const physicalLine = lines[lineIndex]!;
@@ -397,7 +407,7 @@ async function rewriteAndStageConfigFile(
         if (!header) break;
         currentSection = { section: header.section, subsection: header.subsection };
         if (header.section === "includeif" && header.subsection !== undefined) {
-          const rewritten = rewriteRelativeGitDirCondition(header.subsection, sourceDir);
+          const rewritten = rewriteRelativeGitDirCondition(header.subsection, canonicalDir);
           const escaped = rewritten ? escapeGitConfigQuoted(rewritten) : undefined;
           prefixOut += escaped
             ? `[${header.rawSection} "${escaped}"]`
@@ -461,7 +471,7 @@ async function rewriteAndStageConfigFile(
       lineIndex = parsed.nextLineIndex;
     }
   } finally {
-    context.activeStack.delete(canonical);
+    context.activeDestinations.delete(canonical);
   }
 
   await writeFile(destination, `${outputLines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
@@ -545,7 +555,7 @@ export async function stageAntigravitySandboxGitConfig(
     home,
     stagedConfigs: new Map(),
     stagedAssets: new Map(),
-    activeStack: new Set(),
+    activeDestinations: new Map(),
     nextConfigIndex: 0,
     nextAssetIndex: 0,
   };
