@@ -63,6 +63,7 @@ afterEach(() => {
     value: originalPlatform,
   });
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   vi.resetModules();
 });
 
@@ -80,6 +81,26 @@ describe("auxiliary window chrome", () => {
     expect(options.fullscreenable).toBe(false);
     expect(options.maximizable).toBe(true);
     expect(options.titleBarStyle).toBe("hiddenInset");
+  });
+
+  it("lets only an unpackaged E2E launch that asks for it size a window past the screen", async () => {
+    const { e2eLargerThanScreenOption } = await import(
+      "../shell/auxiliary-window-chrome"
+    );
+    const unpackaged = () => false;
+    const packaged = () => true;
+
+    expect(e2eLargerThanScreenOption(unpackaged)).toEqual({ enableLargerThanScreen: false });
+
+    vi.stubEnv("PWRAGENT_E2E", "1");
+    expect(e2eLargerThanScreenOption(unpackaged)).toEqual({ enableLargerThanScreen: false });
+
+    vi.stubEnv("PWRAGENT_E2E_LARGER_THAN_SCREEN", "1");
+    expect(e2eLargerThanScreenOption(unpackaged)).toEqual({ enableLargerThanScreen: true });
+    expect(e2eLargerThanScreenOption(packaged)).toEqual({ enableLargerThanScreen: false });
+
+    vi.stubEnv("PWRAGENT_E2E", undefined);
+    expect(e2eLargerThanScreenOption(unpackaged)).toEqual({ enableLargerThanScreen: false });
   });
 
   it("does not constrain fullscreen/maximize on Linux secondary windows", async () => {

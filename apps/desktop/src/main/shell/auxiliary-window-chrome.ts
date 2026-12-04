@@ -21,6 +21,24 @@ const auxiliaryWindowRaiseRetryTimers = new Map<
   Array<ReturnType<typeof setTimeout>>
 >();
 
+/**
+ * Replay E2E sizes a window past a small display, as `createMainWindow`
+ * allows for the main window. macOS otherwise caps a resize at the screen's
+ * visible height. Portfolio captures need it for the Star Map and Factory
+ * windows: the lab guest's display is 1920x1080 at 1x, and a 2x capture is
+ * a 3200x2000 window at zoom 200%.
+ */
+export function e2eLargerThanScreenOption(
+  isPackaged: () => boolean,
+): Pick<BrowserWindowConstructorOptions, "enableLargerThanScreen"> {
+  return {
+    enableLargerThanScreen:
+      process.env.PWRAGENT_E2E === "1"
+      && process.env.PWRAGENT_E2E_LARGER_THAN_SCREEN === "1"
+      && !isPackaged(),
+  };
+}
+
 export function auxiliaryWindowChromeOptions(): Pick<
   BrowserWindowConstructorOptions,
   | "autoHideMenuBar"
