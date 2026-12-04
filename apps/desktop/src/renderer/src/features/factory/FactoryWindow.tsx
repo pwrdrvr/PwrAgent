@@ -466,11 +466,11 @@ function useFactoryReviewCoverageRefresh(params: {
   }, [onAgentEvent, scopeProjectKey, scopeRepository]);
 
   useEffect(() => {
-    if (pending || !online || !scope) return;
+    if (pending || isBusy() || !online || !scope) return;
     if (queuedProjectKeyRef.current !== scope.projectKey) return;
     queuedProjectKeyRef.current = undefined;
     void readScope(scope, undefined, false);
-  }, [online, pending, readScope, scope]);
+  }, [isBusy, online, pending, readScope, scope]);
 }
 type Filter = (typeof FILTERS)[number];
 
@@ -807,13 +807,13 @@ function FactoryBoard(props: {
   const selected = selection && rows.find((row) => row.key === selection.key
     || (requestedNumber !== undefined && row.pr?.number === requestedNumber));
   useEffect(() => {
-    if (!selection || requestedNumber === undefined || !online || pending
+    if (!selection || requestedNumber === undefined || !online || pending || isBusy()
       || attempted.current === selection || board?.details.has(requestedNumber)) return;
     // One read at a time. If the operator changed rows during an earlier read,
     // start only the current selection when the owner becomes available.
     attempted.current = selection;
     void readPr(requestedNumber, false);
-  }, [board?.details, online, pending, readPr, requestedNumber, selection]);
+  }, [board?.details, isBusy, online, pending, readPr, requestedNumber, selection]);
   const prNumber = selected?.pr?.number;
   const detail = prNumber === undefined ? undefined : board?.details.get(prNumber);
   const workItem = selected?.branch?.workItem;

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type {
   FactoryBranchSelection, FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryProjectProjection, FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
@@ -222,5 +222,7 @@ export function useFactoryReads(read: ReadProject) {
     });
   }
 
-  return { board, pending, error, isBusy: () => busy.current, readScope, readPr };
+  const isBusy = useCallback(() => busy.current, []);
+
+  return { board, pending, error, isBusy, readScope, readPr };
 }

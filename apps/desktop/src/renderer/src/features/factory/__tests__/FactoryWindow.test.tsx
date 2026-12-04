@@ -3844,3 +3844,186 @@ it("queues a review-coverage re-read when a notification lands while another rea
     vi.useRealTimers();
   }
 });
+
+// Broken rule (pre-fix): when an in-flight read finished while both a queued
+// review-coverage refresh and a newly selected PR detail fetch were waiting,
+// the refresh effect started readScope() and set busy.current = true, and in
+// the same commit the detail effect saw stale pending === false, recorded
+// attempted.current = selection, and had readPr() silently dropped.
+it("does not drop a waiting PR detail fetch when a queued review-coverage refresh flushes on the same commit", async () => {
+  vi.useFakeTimers();
+  try {
+    const reviewedHead = "1".repeat(40);
+    const pr10Pending = {
+      number: 10,
+      title: "Factory review coverage",
+      url: "https://github.com/northwind-labs/Aster/pull/10",
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid, baseOid },
+      activity: { checks: "passed" as const },
+      localState: {
+        threads: [],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        reviewCoverage: {
+          mode: "substantial" as const,
+          verdict: "needs_review" as const,
+          reasonCode: "decision_model_pending" as const,
+          reason: "Checking whether the review covers the new head",
+          reviewedHead,
+          currentHead: headOid,
+          judgedBy: "pending" as const,
+        },
+      },
+    };
+    const pr11 = {
+      number: 11,
+      title: "Neighbor PR",
+      url: "https://github.com/northwind-labs/Aster/pull/11",
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid, baseOid },
+      activity: { checks: "passed" as const },
+    };
+    const coveredReason = "Review covers head — follow-up fix inside reviewed files (decision model, low risk)";
+    const pr10Covered = {
+      ...pr10Pending,
+      localState: {
+        ...pr10Pending.localState,
+        managedReview: "settled" as const,
+        reviewCoverage: {
+          ...pr10Pending.localState.reviewCoverage,
+          verdict: "covered" as const,
+          reasonCode: "decision_model_covered" as const,
+          reason: coveredReason,
+          judgedBy: "decision_model" as const,
+        },
+      },
+    };
+    const pendingProjection: FactoryProjectProjection = {
+      projectKey,
+      repository: repo,
+      authority: { source: "local_owner_github", observedAt },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: [pr10Pending, pr11],
+    };
+    const coveredProjection: FactoryProjectProjection = {
+      ...pendingProjection,
+      pullRequests: [pr10Covered, pr11],
+    };
+
+    const pr11Read = Promise.withResolvers<FactoryProjectProjection>();
+    const coverageRefreshRead = Promise.withResolvers<FactoryProjectProjection>();
+    let covered = false;
+    const readFactoryProject = vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => {
+      if (request.selection?.number === 11) return await pr11Read.promise;
+      if (request.selection?.number === 10) {
+        return {
+          ...(covered ? coveredProjection : pendingProjection),
+          selected: {
+            kind: "observed",
+            evidence: {
+              pullRequest: covered ? pr10Covered : pr10Pending,
+              revision: { headOid, baseOid },
+              revisionState: "current",
+              ci: "passed",
+              review: "absent",
+              reviewCoverage: "complete",
+              candidate: { kind: "none" },
+              digest: "pr10-evidence",
+              receipts: [{ kind: "test", name: "pr10-ci-receipt", source: "github", status: "current", headOid }],
+            },
+          },
+        };
+      }
+      if (covered) return await coverageRefreshRead.promise;
+      return pendingProjection;
+    });
+
+    const agentListeners = new Set<(event: AgentEvent) => void>();
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [aster],
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject,
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        agentListeners.add(listener);
+        return () => { agentListeners.delete(listener); };
+      },
+    });
+
+    render(<FactoryWindow />);
+    await act(async () => { await Promise.resolve(); });
+    await click(screen.getByRole("option", { name: /^Aster\b/ }));
+    await act(async () => { await Promise.resolve(); });
+
+    // Start an in-flight detail read for PR #11.
+    await click(screen.getByRole("button", { name: /^Neighbor PR\s+#11\b/ }));
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+
+    // While PR #11's read is in flight, queue a review-coverage refresh AND switch selection to PR #10.
+    covered = true;
+    act(() => {
+      for (const listener of agentListeners) {
+        listener({
+          backend: "codex",
+          notification: {
+            method: "factory/reviewCoverage/updated",
+            params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+          },
+        });
+      }
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS); });
+    await click(screen.getByRole("button", { name: /^Factory review coverage\s+#10\b/ }));
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+
+    // Finish PR #11's read: the queued review-coverage refresh starts first.
+    await act(async () => {
+      pr11Read.resolve({
+        ...pendingProjection,
+        selected: {
+          kind: "observed",
+          evidence: {
+            pullRequest: pr11,
+            revision: { headOid, baseOid },
+            revisionState: "current",
+            ci: "passed",
+            review: "absent",
+            reviewCoverage: "complete",
+            candidate: { kind: "none" },
+            digest: "pr11-evidence",
+            receipts: [],
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(3);
+    expect(readFactoryProject).toHaveBeenLastCalledWith({
+      projectKey,
+      repository: repo.name,
+      candidate: undefined,
+    });
+
+    // Finish the queued review-coverage refresh: PR #10's detail fetch must now run instead of being dropped.
+    await act(async () => {
+      coverageRefreshRead.resolve(coveredProjection);
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(4);
+    expect(readFactoryProject).toHaveBeenLastCalledWith(expect.objectContaining({
+      selection: expect.objectContaining({ repositoryId: repo.id, number: 10 }),
+    }));
+  } finally {
+    vi.useRealTimers();
+  }
+});
