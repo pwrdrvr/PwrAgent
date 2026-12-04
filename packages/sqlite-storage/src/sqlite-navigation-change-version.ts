@@ -77,6 +77,29 @@ function ensureNavigationVersion(db: Database.Database): { owner: number; viewer
           GROUP BY owner, thread, used, capacity HAVING count(*) = 1 LIMIT 1;
         END;
     `);
+    // Harness-native sub-agent rows feed sidebar disclosure counts directly
+    // from `thread_sub_agents`. Fence only harness prefixes so Token Miser and
+    // PwrAgent monitor cards never trigger sidebar re-projection.
+    db.exec(`
+      CREATE TEMP TRIGGER pwragent_harness_subagents_insert AFTER INSERT ON main.thread_sub_agents
+        WHEN substr(NEW.monitor_id, 1, 13) = 'codex-native:'
+          OR substr(NEW.monitor_id, 1, 14) = 'claude-native:'
+          OR substr(NEW.monitor_id, 1, 11) = 'acp-native:'
+        BEGIN SELECT pwragent_threads_changed(NEW.thread_id); END;
+      CREATE TEMP TRIGGER pwragent_harness_subagents_update AFTER UPDATE ON main.thread_sub_agents
+        WHEN substr(NEW.monitor_id, 1, 13) = 'codex-native:'
+          OR substr(NEW.monitor_id, 1, 14) = 'claude-native:'
+          OR substr(NEW.monitor_id, 1, 11) = 'acp-native:'
+          OR substr(OLD.monitor_id, 1, 13) = 'codex-native:'
+          OR substr(OLD.monitor_id, 1, 14) = 'claude-native:'
+          OR substr(OLD.monitor_id, 1, 11) = 'acp-native:'
+        BEGIN SELECT pwragent_threads_changed(OLD.thread_id, NEW.thread_id); END;
+      CREATE TEMP TRIGGER pwragent_harness_subagents_delete AFTER DELETE ON main.thread_sub_agents
+        WHEN substr(OLD.monitor_id, 1, 13) = 'codex-native:'
+          OR substr(OLD.monitor_id, 1, 14) = 'claude-native:'
+          OR substr(OLD.monitor_id, 1, 11) = 'acp-native:'
+        BEGIN SELECT pwragent_threads_changed(OLD.thread_id); END;
+    `);
     // Only metadata that enters the owner navigation index.
     for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
       const references = operation === "INSERT" ? ["NEW"] : operation === "DELETE" ? ["OLD"] : ["OLD", "NEW"];

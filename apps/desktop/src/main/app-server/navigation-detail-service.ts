@@ -199,7 +199,7 @@ export type NavigationDetailRegistry = Pick<
   | "readNavigationThreadLink"
   | "readSelectedWorkspaceGitStatus"
   | "resolveThread"
->;
+> & Partial<Pick<DesktopBackendRegistry, "resolveNativeSubAgentsForThread">>;
 
 type ActionHistorySnapshot = {
   version: string;
@@ -423,9 +423,12 @@ export class NavigationDetailService {
             { ...summary, inbox: { inInbox: false }, prs: overlay?.prs },
           ], prDemand);
           all = thread?.prs ?? [];
+        } else if (name === "codexNativeSubAgents") {
+          all = this.registry.resolveNativeSubAgentsForThread
+            ? await this.registry.resolveNativeSubAgentsForThread(summary)
+            : summary.codexNativeSubAgents ?? [];
         } else {
-          all = name === "codexNativeSubAgents" ? summary.codexNativeSubAgents ?? []
-            : overlay?.[name] ?? (name === "worktreeSnapshots" ? summary.worktreeSnapshots : undefined) ?? [];
+          all = overlay?.[name] ?? (name === "worktreeSnapshots" ? summary.worktreeSnapshots : undefined) ?? [];
         }
         count = all.length;
         manifestRevision = revision({ ref: request.ref, name, values: all });
@@ -520,8 +523,11 @@ export class NavigationDetailService {
     const environmentCwd = thread.codexEnvironmentOptions === undefined
       ? resolveThreadWorkspaceCwd(thread)
       : undefined;
-    const [subAgentCollection, workspaceMissing, activeCards, activePrWatches, pendingWakes, workspaceDirectories, primaryGitRepository, environmentOptions] = await Promise.all([
+    const [subAgentCollection, codexNativeSubAgents, workspaceMissing, activeCards, activePrWatches, pendingWakes, workspaceDirectories, primaryGitRepository, environmentOptions] = await Promise.all([
       this.subAgentCollectionManifest(request.ref, summary),
+      this.registry.resolveNativeSubAgentsForThread
+        ? this.registry.resolveNativeSubAgentsForThread(summary)
+        : Promise.resolve(thread.codexNativeSubAgents ?? []),
       restoringWorktree ? undefined : detectMissingThreadWorkspace(thread, {
         readBranch: async (repositoryPath) =>
           (await this.registry.readSelectedWorkspaceGitStatus(repositoryPath))?.currentBranch,
@@ -542,12 +548,15 @@ export class NavigationDetailService {
       thread.primaryGitRepository ?? resolvePrimaryThreadRepoKey(thread, undefined, { demand: prDemand }),
       environmentCwd ? listCodexEnvironmentOptions(environmentCwd).catch(() => undefined) : undefined,
     ]);
-    const collections: NonNullable<NavigationSelectedDetailResponse["collections"]> = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => name === "subAgents"
-      ? { name, ...subAgentCollection }
-      : {
-          name, count: thread[name]?.length ?? 0,
-          revision: revision({ ref: request.ref, name, values: thread[name] ?? [] }),
-        });
+    const collections: NonNullable<NavigationSelectedDetailResponse["collections"]> = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => {
+      if (name === "subAgents") return { name, ...subAgentCollection };
+      const values = name === "codexNativeSubAgents" ? codexNativeSubAgents : thread[name] ?? [];
+      return {
+        name,
+        count: values.length,
+        revision: revision({ ref: request.ref, name, values }),
+      };
+    });
     // Checked on every detail read, never stored: one stat while the folder
     // exists. Viewers on other instances get the owner's answer.
     const workspaceHibernated = workspaceMissing ? undefined

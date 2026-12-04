@@ -1,7 +1,7 @@
 import { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
-import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
@@ -11,9 +11,14 @@ import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNav
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
 import { NavigationDirectoryMembership, type DirectoryLifecycleEdit } from "./navigation-directory-membership";
+import { isPersistedNativeSubAgentRow } from "./codex-native-subagents";
 import { isDeepStrictEqual } from "node:util";
 
-type ProviderRow = AppServerThreadSummary & { nativeSubAgentCount?: number };
+type CompactLiveNativeSubAgent = Pick<CodexNativeSubAgentSummary, "threadId" | "threadStatus" | "createdAt" | "updatedAt">;
+type ProviderRow = AppServerThreadSummary & {
+  nativeSubAgentCount?: number;
+  liveNativeSubAgents?: CompactLiveNativeSubAgent[];
+};
 type ApplyViewer = (index: NavigationQueryIndex) => NavigationQueryIndex;
 export type NavigationViewerProjection = {
   source: object;
@@ -114,8 +119,41 @@ function directoryActivityBytes({ latestUpdatedAt, needsAttentionCount }: Naviga
   return jsonBytes({ latestUpdatedAt, needsAttentionCount });
 }
 
+function compactLiveNativeSubAgents(row: ProviderRow): CompactLiveNativeSubAgent[] | undefined {
+  // Claude and ACP native sub-agents come exclusively from SQLite `thread_sub_agents`;
+  // never cache persisted SQLite card IDs on the provider row, or deleted/expired cards
+  // would stay pinned across SQLite-only re-projections.
+  if (row.source !== "codex") return undefined;
+  if (row.codexNativeSubAgents !== undefined) {
+    const live = row.codexNativeSubAgents
+      .filter((agent) => !isPersistedNativeSubAgentRow(agent))
+      .map((agent): CompactLiveNativeSubAgent => ({
+        threadId: agent.threadId,
+        ...(agent.threadStatus ? { threadStatus: agent.threadStatus } : {}),
+        ...(agent.createdAt !== undefined ? { createdAt: agent.createdAt } : {}),
+        ...(agent.updatedAt !== undefined ? { updatedAt: agent.updatedAt } : {}),
+      }));
+    return live.length > 0 ? live : undefined;
+  }
+  return row.liveNativeSubAgents?.length
+    ? row.liveNativeSubAgents.map((agent) => ({ ...agent }))
+    : undefined;
+}
+
 function compact(row: ProviderRow): ProviderRow {
-  return structuredClone({ ...compactNavigationProviderRow(row), nativeSubAgentCount: row.codexNativeSubAgents?.length ?? row.nativeSubAgentCount ?? 0 });
+  const liveNativeSubAgents = compactLiveNativeSubAgents(row);
+  const explicitCount = row.source === "codex"
+    && row.codexNativeSubAgents === undefined
+    && row.liveNativeSubAgents === undefined
+    && row.nativeSubAgentCount !== undefined
+    && row.nativeSubAgentCount > 0
+    ? row.nativeSubAgentCount
+    : undefined;
+  return structuredClone({
+    ...compactNavigationProviderRow(row),
+    ...(liveNativeSubAgents ? { liveNativeSubAgents } : {}),
+    ...(explicitCount !== undefined ? { nativeSubAgentCount: explicitCount } : {}),
+  });
 }
 
 function key(row: AppServerThreadSummary): string {
@@ -900,7 +938,12 @@ export class LiveNavigationIndex {
         provider.title = fresh.title;
         provider.titleSource = fresh.titleSource;
       }
-      if (fresh && change.workers) provider.nativeSubAgentCount = fresh.codexNativeSubAgents?.length ?? 0;
+      if (fresh && change.workers) {
+        const live = compactLiveNativeSubAgents(fresh);
+        if (live) provider.liveNativeSubAgents = live;
+        else delete provider.liveNativeSubAgents;
+        delete provider.nativeSubAgentCount;
+      }
       if (change.directoriesChanged && cached) {
         provider.projectKey = cached.projectKey;
         provider.linkedDirectories = structuredClone(cached.linkedDirectories);

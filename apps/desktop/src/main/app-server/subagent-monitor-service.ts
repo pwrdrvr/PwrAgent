@@ -27,6 +27,7 @@ import {
   type AppServerThreadSummary,
   type AppServerTurnInputItem,
   type AppServerBackendKind,
+  type CodexNativeSubAgentSummary,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -186,6 +187,7 @@ import {
   groupCodexNativeSubAgents,
   isCodexNativeSubAgentPlaceholderTask,
   isCodexNativeSubAgentTool,
+  isPersistedNativeSubAgentRow,
   mapCodexNativeSubAgentStatus,
   nativeSubAgentRowFromCard,
   readCodexNativeAgentState,
@@ -1171,8 +1173,11 @@ export class SubAgentMonitorService {
     thread: AppServerThreadSummary,
     nativeCards: readonly ThreadSubAgentSummary[] | undefined,
   ): Pick<AppServerThreadSummary, "codexNativeSubAgents"> {
+    const now = Date.now();
     const agents = new Map(
-      (thread.codexNativeSubAgents ?? []).map((agent) => [agent.threadId, agent]),
+      (thread.codexNativeSubAgents ?? [])
+        .filter((agent) => !isPersistedNativeSubAgentRow(agent) && isCodexNativeSubAgentVisibleInNavigation(agent, now))
+        .map((agent) => [agent.threadId, agent]),
     );
     for (const card of nativeCards ?? []) {
       if (
@@ -1183,7 +1188,7 @@ export class SubAgentMonitorService {
         continue;
       }
       const agent = nativeSubAgentRowFromCard(card, card.monitorThreadId);
-      if (isCodexNativeSubAgentVisibleInNavigation(agent, Date.now())) {
+      if (isCodexNativeSubAgentVisibleInNavigation(agent, now)) {
         agents.set(agent.threadId, agent);
       }
     }
@@ -2453,12 +2458,13 @@ export class SubAgentMonitorService {
     threads: AppServerThreadSummary[],
   ): Promise<AppServerThreadSummary[]> {
     if (threads.length === 0) return threads;
+    const now = Date.now();
     const cardsByThreadId = await this.context.stores.subAgents.listThreadSubAgentsByMonitorIdPrefix({
       backend: "claude",
       threadIds: threads.map((thread) => thread.id),
       monitorIdPrefix: CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+      visibleSince: now - CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS,
     });
-    const now = Date.now();
     return threads.map((thread) => {
       // A Claude sub-agent has no thread; its row is keyed by its card.
       const agents = (cardsByThreadId[thread.id] ?? [])
@@ -2473,6 +2479,76 @@ export class SubAgentMonitorService {
       }
       return { ...thread, codexNativeSubAgents: agents };
     });
+  }
+
+  /**
+   * Single hydration entry point for persisted native sub-agent disclosures
+   * across every backend (`codex`, `claude`, and `acp:*`). Every listing,
+   * saved-seed, SQLite reconciliation, point refresh, search, and selected
+   * detail read should route through here rather than hand-hydrating one
+   * backend at a time.
+   */
+  async withPersistedNativeSubAgents(
+    threads: AppServerThreadSummary[],
+  ): Promise<AppServerThreadSummary[]> {
+    if (threads.length === 0) return threads;
+    const codexThreads: AppServerThreadSummary[] = [];
+    const claudeThreads: AppServerThreadSummary[] = [];
+    const acpThreadsByBackend = new Map<AcpBackendId, AppServerThreadSummary[]>();
+    for (const thread of threads) {
+      if (thread.source === "codex") codexThreads.push(thread);
+      else if (thread.source === "claude") claudeThreads.push(thread);
+      else if (isAcpBackendId(thread.source)) {
+        const list = acpThreadsByBackend.get(thread.source);
+        if (list) list.push(thread);
+        else acpThreadsByBackend.set(thread.source, [thread]);
+      }
+    }
+    const now = Date.now();
+    const visibleSince = now - CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS;
+    const [codexCardsByThreadId, hydratedClaude, hydratedAcpLists] = await Promise.all([
+      codexThreads.length > 0
+        ? this.context.stores.subAgents.listThreadSubAgentsByMonitorIdPrefix({
+            backend: "codex",
+            threadIds: codexThreads.map((thread) => thread.id),
+            monitorIdPrefix: CODEX_NATIVE_MONITOR_ID_PREFIX,
+            visibleSince,
+          })
+        : Promise.resolve({} as Record<string, ThreadSubAgentSummary[]>),
+      claudeThreads.length > 0
+        ? this.withClaudeNativeSubAgents(claudeThreads)
+        : Promise.resolve([] as AppServerThreadSummary[]),
+      acpThreadsByBackend.size > 0
+        ? Promise.all([...acpThreadsByBackend.entries()].map(async ([backend, list]) =>
+            await this.withAcpNativeSubAgents(backend, list)))
+        : Promise.resolve([] as AppServerThreadSummary[][]),
+    ]);
+    const hydratedByKey = new Map<string, AppServerThreadSummary>();
+    for (const thread of codexThreads) {
+      const disclosure = this.persistedCodexNativeSubAgentDisclosure(thread, codexCardsByThreadId[thread.id]);
+      if (disclosure.codexNativeSubAgents) {
+        hydratedByKey.set(buildThreadIdentityKey(thread.source, thread.id), { ...thread, ...disclosure });
+      } else if (thread.codexNativeSubAgents) {
+        const { codexNativeSubAgents: _stale, ...rest } = thread;
+        hydratedByKey.set(buildThreadIdentityKey(thread.source, thread.id), rest);
+      }
+    }
+    for (const thread of hydratedClaude) {
+      hydratedByKey.set(buildThreadIdentityKey(thread.source, thread.id), thread);
+    }
+    for (const list of hydratedAcpLists) {
+      for (const thread of list) {
+        hydratedByKey.set(buildThreadIdentityKey(thread.source, thread.id), thread);
+      }
+    }
+    return threads.map((thread) => hydratedByKey.get(buildThreadIdentityKey(thread.source, thread.id)) ?? thread);
+  }
+
+  async resolveNativeSubAgentsForThread(
+    thread: AppServerThreadSummary,
+  ): Promise<CodexNativeSubAgentSummary[]> {
+    const [hydrated] = await this.withPersistedNativeSubAgents([thread]);
+    return hydrated?.codexNativeSubAgents ?? [];
   }
 
   /**

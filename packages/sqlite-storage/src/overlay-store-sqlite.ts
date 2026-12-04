@@ -116,6 +116,7 @@ import type {
   AppServerThreadMessageOrigin,
   AppServerThreadSummary,
   AppServerThreadTurnMetadata,
+  CodexNativeSubAgentSummary,
   LinkedDirectorySummary,
   ThreadExecutionMode,
   ThreadGitWorkingState,
@@ -152,8 +153,14 @@ import type {
 } from "@pwragent/shared/contracts/star-map";
 import {
   ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+  CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+  CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
   type SubAgentLens,
 } from "@pwragent/shared/subagent-kind";
+import {
+  CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS,
+  isCodexNativeSubAgentVisibleInNavigation,
+} from "@pwragent/shared/subagent-visibility";
 import type { FailedSubAgentAttempt } from "@pwragent/shared/contracts/agent";
 import type { TokenMiserGateAccountingTotals } from "@pwragent/shared/token-miser-savings-summary";
 import {
@@ -975,11 +982,15 @@ function stripFederationStamp(
 }
 
 const NAVIGATION_UNREAD_BASELINE_KEY = "navigation-unread-baseline-v2";
+type NavigationLiveNativeSubAgent = Pick<CodexNativeSubAgentSummary, "threadId" | "threadStatus" | "createdAt" | "updatedAt">;
 type NavigationThreadInputs = {
   measureRow?: (key: string, bytes: number) => void;
   measureDirectories?: (bytes: number) => void;
   backend: AppServerBackendScope;
-  threads: (AppServerThreadSummary & { nativeSubAgentCount?: number })[];
+  threads: (AppServerThreadSummary & {
+    nativeSubAgentCount?: number;
+    liveNativeSubAgents?: readonly NavigationLiveNativeSubAgent[];
+  })[];
   workspaceRoots?: string[];
   /** Physical checkout identity to verified primary for separate Git dirs. */
   worktreeRepositoryAliases?: ReadonlyMap<string, { adminPath: string; path: string; label: string }>;
@@ -1347,13 +1358,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     // Explicit projection before materialization prevents provider additions
     // from silently expanding retained navigation metadata.
     let inputBytes = 0;
-    const nativeCounts = new Map<string, number>();
+    const now = params.inboxClock?.now ?? Date.now();
+    const visibleNativeSubAgentSince = now - CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS;
+    const rawThreadsByKey = new Map<string, AppServerThreadSummary & {
+      nativeSubAgentCount?: number;
+      liveNativeSubAgents?: readonly NavigationLiveNativeSubAgent[];
+    }>();
     const providerRows: AppServerThreadSummary[] = [];
     const keys: string[] = [];
     for (const thread of params.threads) {
       const key = buildThreadIdentityKey(thread.source, thread.id);
       if (managed.has(key)) { measured?.set(key, 0); continue; }
-      nativeCounts.set(key, thread.codexNativeSubAgents?.length ?? thread.nativeSubAgentCount ?? 0);
+      rawThreadsByKey.set(key, thread);
       const row = compactNavigationProviderRow(thread);
       const bytes = Buffer.byteLength(JSON.stringify(row), "utf8");
       measured?.set(key, bytes);
@@ -1361,6 +1377,58 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       if (inputBytes > NAVIGATION_INDEX_MAX_INPUT_BYTES) throw new Error("Owner navigation metadata exceeds its 32 MiB admission budget.");
       providerRows.push(row);
       keys.push(encodeThreadIdentityKeyForStorage(key));
+    }
+    const persistedNativeSubAgentIds = new Map<string, Set<string>>();
+    for (const worker of this.subAgentTable.listVisibleHarnessNavigationWorkers(keys, visibleNativeSubAgentSince)) {
+      const key = normalizeThreadIdentityKey(worker.threadId) ?? worker.threadId;
+      const source = rawThreadsByKey.get(key)?.source;
+      let workerId: string | undefined;
+      if (source === "codex" && worker.monitorId.startsWith(CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX) && worker.monitorThreadId) {
+        workerId = worker.monitorThreadId;
+      } else if (source === "claude" && worker.monitorId.startsWith(CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+        workerId = worker.monitorId;
+      } else if (source && isAcpBackendId(source) && worker.monitorId.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+        workerId = worker.monitorId;
+      }
+      if (!workerId) continue;
+      if (worker.terminal && worker.activityAt !== null) {
+        params.inboxClock?.observeSnooze(worker.activityAt + CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS);
+      }
+      const existing = persistedNativeSubAgentIds.get(key);
+      if (existing) existing.add(workerId);
+      else persistedNativeSubAgentIds.set(key, new Set([workerId]));
+    }
+    const nativeCounts = new Map<string, number>();
+    const addVisibleLiveAgents = (
+      union: Set<string>,
+      agents: readonly NavigationLiveNativeSubAgent[],
+    ) => {
+      for (const agent of agents) {
+        if (!isCodexNativeSubAgentVisibleInNavigation(agent, now)) continue;
+        union.add(agent.threadId);
+        if (agent.threadStatus !== "active") {
+          const activityAt = agent.updatedAt ?? agent.createdAt;
+          if (activityAt !== undefined) {
+            params.inboxClock?.observeSnooze(activityAt + CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS);
+          }
+        }
+      }
+    };
+    for (const [key, thread] of rawThreadsByKey) {
+      const persisted = persistedNativeSubAgentIds.get(key);
+      if (thread.codexNativeSubAgents !== undefined) {
+        const union = new Set<string>(persisted);
+        addVisibleLiveAgents(union, thread.codexNativeSubAgents);
+        nativeCounts.set(key, union.size);
+      } else if (thread.liveNativeSubAgents !== undefined) {
+        const union = new Set<string>(persisted);
+        addVisibleLiveAgents(union, thread.liveNativeSubAgents);
+        nativeCounts.set(key, union.size);
+      } else if (thread.source === "codex" && thread.nativeSubAgentCount !== undefined) {
+        nativeCounts.set(key, Math.max(persisted?.size ?? 0, thread.nativeSubAgentCount));
+      } else {
+        nativeCounts.set(key, persisted?.size ?? 0);
+      }
     }
     const overlays: Record<string, ThreadOverlayState | undefined> = {};
     const handoffSources = new Map<string, { sourceBackend: AppServerBackendKind; sourceThreadId: string }>();
