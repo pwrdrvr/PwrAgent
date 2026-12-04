@@ -868,15 +868,20 @@ function FactoryBoard(props: {
   const currentRepositorySlug = board?.scope.projectKey === projectKey && board?.repository
     ? `${board.repository.owner}/${board.repository.name}`
     : projectOriginRepo;
-  const focusedRow = (currentMode === "board" || currentMode === "walkthrough")
-    ? (selected ?? activeWalkthroughRow)
-    : undefined;
   const queueRowsForFocus = useMemo(
     () => (walkthroughQueue
       ? walkthroughPartition.queues[walkthroughQueue].map((item) => item.row)
       : activeProjectRows),
     [activeProjectRows, walkthroughPartition, walkthroughQueue],
   );
+  const selectedWalkthroughRow = selected && queueRowsForFocus.some((row) => row.key === selected.key)
+    ? selected
+    : undefined;
+  const focusedRow = currentMode === "walkthrough"
+    ? (selectedWalkthroughRow ?? activeWalkthroughRow)
+    : currentMode === "board"
+      ? selected
+      : undefined;
   const currentFocusSnapshot = useMemo(
     () => buildFactoryFocusSnapshot({
       projectKey,
@@ -892,6 +897,15 @@ function FactoryBoard(props: {
   useEffect(() => {
     onFactoryFocusChange(currentFocusSnapshot);
   }, [currentFocusSnapshot, onFactoryFocusChange]);
+
+  const markPassed = useCallback((rowKey: string) => {
+    setPassedKeys((prev) => {
+      const next = new Set(prev);
+      next.add(rowKey);
+      return next;
+    });
+    setSelection((prev) => (prev?.key === rowKey ? undefined : prev));
+  }, []);
 
   const uiCommandContextRef = useRef<FactoryUiCommandContext>({} as FactoryUiCommandContext);
   uiCommandContextRef.current = {
@@ -912,13 +926,7 @@ function FactoryBoard(props: {
     setTask,
     setWalkthroughQueue,
     setSelectedTodoId,
-    markPassed: (rowKey: string) => {
-      setPassedKeys((prev) => {
-        const next = new Set(prev);
-        next.add(rowKey);
-        return next;
-      });
-    },
+    markPassed,
     readPr,
     onTogglePolicy,
     onFactoryFocusChange,
@@ -1110,18 +1118,15 @@ function FactoryBoard(props: {
             onSetupSemiAuto={setupSemiAuto}
             actionMessage={autopilotNotice}
             actionError={autopilotError}
-            onSelectQueue={setWalkthroughQueue}
+            onSelectQueue={(next) => {
+              setSelection(undefined);
+              setWalkthroughQueue(next);
+            }}
             onBack={() => {
               setWalkthroughQueue(undefined);
               setAutopilotNotice(undefined);
             }}
-            onPass={(key) => {
-              setPassedKeys((prev) => {
-                const next = new Set(prev);
-                next.add(key);
-                return next;
-              });
-            }}
+            onPass={markPassed}
             onResetPassed={() => setPassedKeys(new Set())}
             onOpenThread={(threadRef) => void props.openThread(threadRef)}
             onOpenDrawer={(row) => select(row)}

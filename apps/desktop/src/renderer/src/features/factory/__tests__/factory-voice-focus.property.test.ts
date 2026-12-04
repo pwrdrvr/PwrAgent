@@ -181,9 +181,14 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
     if (factory.mode !== "todos") {
       expect(factory.focusedTodoId).toBeUndefined();
     }
-    // Invariant 4: In walkthrough mode, a passed row must NEVER be reported as focusedPr!
-    if (factory.mode === "walkthrough" && factory.focusedPr) {
-      expect(passedKeys.has(`pr:${factory.focusedPr.number}`)).toBe(false);
+    // Invariant 4: In walkthrough mode, a passed row must NEVER be reported as focusedPr or remain selected!
+    if (factory.mode === "walkthrough") {
+      if (factory.focusedPr) {
+        expect(passedKeys.has(`pr:${factory.focusedPr.number}`)).toBe(false);
+      }
+      if (selectedKey) {
+        expect(passedKeys.has(selectedKey)).toBe(false);
+      }
     }
     // Invariant 5: Switching project + focusing PR must never attach the previous project's repositoryId!
     if (step.kind === "switchProject" && step.projectKey !== PROJECT_A.key && step.prNumber !== undefined) {
@@ -232,6 +237,35 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
     ]);
   });
 
+  it("pinned: advancing next after selecting a walkthrough PR clears selection before a same-project command", async () => {
+    await replayUiCommands(1, [
+      { kind: "mode", mode: "walkthrough" },
+      { kind: "advance", direction: "previous" },
+      { kind: "advance", direction: "next" },
+      { kind: "switchProject", projectKey: PROJECT_A.key },
+      { kind: "mode", mode: "board" },
+    ]);
+  });
+
+  it("pinned: entering walkthrough mode clears a previously selected passed PR", async () => {
+    await replayUiCommands(1, [
+      { kind: "mode", mode: "walkthrough" },
+      { kind: "advance", direction: "next" },
+      { kind: "focusPr", prNumber: 1 },
+      { kind: "mode", mode: "walkthrough" },
+      { kind: "switchProject", projectKey: PROJECT_A.key },
+    ]);
+  });
+
+  it("pinned: passing a selected walkthrough PR in a multi-item queue advances cleanly to the next unpassed PR", async () => {
+    await replayUiCommands(2, [
+      { kind: "mode", mode: "walkthrough" },
+      { kind: "focusPr", prNumber: 1 },
+      { kind: "advance", direction: "next" },
+      { kind: "switchProject", projectKey: PROJECT_A.key },
+    ]);
+  });
+
   it("pinned: switching project with a PR number does not bind the old project's repositoryId", async () => {
     await replayUiCommands(2, [
       { kind: "switchProject", projectKey: PROJECT_B.key, prNumber: 7 },
@@ -245,6 +279,17 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
       mode: "policy",
       focusedRow: makeRow(1),
       queueRows: [makeRow(1)],
+    });
+    expect(snap.factory?.focusedPr).toBeUndefined();
+  });
+
+  it("pinned: buildFactoryFocusSnapshot drops focusedPr in walkthrough mode if focusedRow is not in queueRows", () => {
+    const snap = buildFactoryFocusSnapshot({
+      projectKey: PROJECT_A.key,
+      repository: "northwind-labs/Aster",
+      mode: "walkthrough",
+      focusedRow: makeRow(1),
+      queueRows: [makeRow(2)],
     });
     expect(snap.factory?.focusedPr).toBeUndefined();
   });

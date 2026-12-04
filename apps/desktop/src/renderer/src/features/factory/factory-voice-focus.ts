@@ -58,8 +58,11 @@ export function buildFactoryFocusSnapshot(params: {
   queueRows: readonly FactoryRow[];
 }): OperatorFocusSnapshot {
   const allowsPrFocus = params.mode === "board" || params.mode === "walkthrough";
+  const focusedRow = params.mode === "walkthrough" && params.focusedRow
+    ? (params.queueRows.some((row) => row.key === params.focusedRow?.key) ? params.focusedRow : undefined)
+    : params.focusedRow;
   const focusedPr = allowsPrFocus
-    ? (params.focusedPrOverride ?? factoryPrFocusFromRow(params.focusedRow))
+    ? (params.focusedPrOverride ?? factoryPrFocusFromRow(focusedRow))
     : undefined;
   const focusedTodoId = params.mode === "todos" ? params.focusedTodoId : undefined;
   const seen = new Set<number>();
@@ -155,10 +158,14 @@ export async function runFactoryUiCommand(
   let nextProjectKey = ctx.projectKey;
   let nextRepository = ctx.currentRepositorySlug;
   let nextMode: OperatorFocusFactoryMode = ctx.currentMode;
-  let nextFocusedRow: FactoryRow | undefined = ctx.focusedRow;
+  let nextQueueRows = ctx.queueRows;
+  let nextFocusedRow: FactoryRow | undefined = nextMode === "walkthrough"
+    && ctx.focusedRow
+    && !ctx.queueRows.some((row) => row.key === ctx.focusedRow?.key)
+    ? ctx.queueRows[0]
+    : ctx.focusedRow;
   let nextFocusedPrOverride: OperatorFocusFactoryPr | undefined;
   let nextTodoId = ctx.selectedTodoId;
-  let nextQueueRows = ctx.queueRows;
   let switchedProject = false;
   const summaries: string[] = [];
 
@@ -200,14 +207,18 @@ export async function runFactoryUiCommand(
       ctx.setSelectedTodoId(undefined);
       nextFocusedRow = undefined;
       nextTodoId = undefined;
+      nextQueueRows = switchedProject ? [] : ctx.rows;
     } else if (args.mode === "walkthrough") {
       ctx.onTogglePolicy(false);
       ctx.setTask(undefined);
+      ctx.setSelection(undefined);
       ctx.setSelectedTodoId(undefined);
       nextTodoId = undefined;
-      const targetQueue = ctx.walkthroughQueue
-        ?? FACTORY_WALKTHROUGH_QUEUES.find((id) => (ctx.walkthroughPartition.queues[id]?.length ?? 0) > 0)
-        ?? "needs_you";
+      const targetQueue = switchedProject
+        ? "needs_you"
+        : (ctx.walkthroughQueue
+          ?? FACTORY_WALKTHROUGH_QUEUES.find((id) => (ctx.walkthroughPartition.queues[id]?.length ?? 0) > 0)
+          ?? "needs_you");
       ctx.setWalkthroughQueue(targetQueue);
       nextQueueRows = switchedProject ? [] : (ctx.walkthroughPartition.queues[targetQueue] ?? []).map((item) => item.row);
       nextFocusedRow = nextQueueRows[0];
@@ -220,6 +231,7 @@ export async function runFactoryUiCommand(
             : args.mode === "brief" ? "brief"
               : undefined,
       );
+      nextQueueRows = switchedProject ? [] : ctx.rows;
       if (args.mode !== "board") {
         ctx.setSelection(undefined);
         nextFocusedRow = undefined;
@@ -241,6 +253,7 @@ export async function runFactoryUiCommand(
     nextMode = "todos";
     nextFocusedRow = undefined;
     nextTodoId = args.todoId;
+    nextQueueRows = switchedProject ? [] : ctx.rows;
     summaries.push(`Focused to-do ${args.todoId}`);
   }
 
@@ -270,6 +283,7 @@ export async function runFactoryUiCommand(
       ctx.setWalkthroughQueue(undefined);
       ctx.setTask(undefined);
       nextMode = "board";
+      nextQueueRows = switchedProject ? [] : ctx.rows;
     }
     if (targetRow) {
       ctx.select(targetRow);
@@ -298,6 +312,7 @@ export async function runFactoryUiCommand(
     if (nextMode === "walkthrough" && args.advance === "next" && nextFocusedRow) {
       const passedKey = nextFocusedRow.key;
       ctx.markPassed(passedKey);
+      ctx.setSelection(undefined);
       const remaining = candidatePool.filter((row) => row.key !== passedKey);
       nextQueueRows = remaining;
       nextFocusedRow = remaining[0];
