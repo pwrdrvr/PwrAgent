@@ -42,7 +42,8 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Each chip cycles neutral → include → exclude → neutral, like the Star Map chips. Includes OR together; an exclude always hides; nothing selected shows every thread. Clear drops every selection. The rules live in `navigation-reaction-filter.ts` in the shared package; the owner, the viewer, and the chips all use them.
 - The filter is part of the lens query (`reactions`), so the owner filters before paging, Pinned group included. The viewer applies the same rule to a page from an older owner that ignores the field.
 - A chip's count is the number of lens threads carrying that emoji, counted before the emoji filter (`reactionFacets` on the list page). Clicking a chip never changes a count or moves a chip. The strip shows the four most-used emoji, then `+N`; a selected emoji always keeps a chip, at 0 if no thread carries it.
-- The filter is window-local and never persisted or federated. It survives a lens switch. Starting a thread clears it, because a new thread has no emoji and would never land in a filtered lens.
+- The filter is window-local and never persisted or federated. It survives a lens switch. Starting a thread from this window's composer clears it, because a new thread has no emoji and would never land in a filtered lens. A start this window did not submit (an agent's or an automation's) keeps the filter, and its row is hidden while the filter excludes it.
+- In a filtered lens, a thread whose parent the filter leaves out is drawn as its own row, as in Attention.
 - An emoji with and without the variation selector (U+FE0F) is one emoji.
 
 ### Attention order
