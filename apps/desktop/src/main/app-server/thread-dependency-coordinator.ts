@@ -1049,8 +1049,7 @@ export class ThreadDependencyCoordinator {
     if (this.busyConsumers.has(identity(current))) return;
     // A sibling claim may already have started this consumer. Do not admit
     // another saved plan until that uncertain delivery has been reviewed.
-    if (this.options.store.active().some((other) => identity(other) === identity(current)
-      && other.status === "dispatching" && other.error)) return;
+    if (this.options.store.hasUncertainDelivery(current.backend, current.threadId)) return;
     if ((current.conditions[0]?.localFile || current.conditions[0]?.resourceCheckout) && this.options.canClaimLocalFileWake?.() === false) return;
     const claim = { ...current, status: "dispatching" as const, dispatchOwnerPid: process.pid, updatedAt: this.now() };
     if (!this.options.store.replace(current, claim)) return;

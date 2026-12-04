@@ -100,9 +100,12 @@ export type ThreadPendingWakeSource =
     }
   | {
       kind: "dependency";
-      /** `continuation` is cut to `THREAD_PENDING_WAKE_TEXT_MAX_CHARS`. */
+      /**
+       * `continuation` is cut to `THREAD_PENDING_WAKE_TEXT_MAX_CHARS`.
+       * `holdMerge` is set while the wait also refuses the thread's merge.
+       */
       dependency: Pick<ThreadDependency,
-        "id" | "conditions" | "mode" | "onFailure" | "continuation" | "deliver" | "status" | "evidence">;
+        "id" | "conditions" | "mode" | "onFailure" | "continuation" | "deliver" | "status" | "evidence" | "holdMerge">;
     }
   | {
       kind: "monitor";

@@ -181,5 +181,19 @@ describe("Settle and Continue After", () => {
     expect(delivered.evidence[0]).toMatchObject({ state: "satisfied", markedDoneBy: "peer:owner", reason: THREAD_DEPENDENCY_SETTLED_REASON });
     expect(submit).toHaveBeenCalledTimes(1);
   });
+
+  it("ends many waits on one settled thread with a single scan of the active waits", async () => {
+    // Before the fix each delivery rescanned every active wait for an
+    // uncertain claim: 32/64/128 waits decoded 560/2,144/8,384 rows.
+    const agent = coordinator();
+    for (let index = 0; index < 8; index++) {
+      await agent.manage({ action: "create", backend: "codex", threadId: `fan-in-${index}`, continuation: "Go.",
+        conditions: [local("fan-out", "marked_done")] });
+    }
+    const scans = vi.spyOn(store, "active");
+    await agent.markSettledPrerequisitesDone([{ backend: "codex", threadId: "fan-out" }]);
+    expect(scans).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(8);
+  });
 });
 

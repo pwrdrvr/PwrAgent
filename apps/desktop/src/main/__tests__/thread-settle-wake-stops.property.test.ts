@@ -54,7 +54,10 @@ describe("Settle's wake stops", () => {
    * from idle is left, and Settle touches nothing else. PR watches, waiting
    * dependencies, scheduled or held actions and monitors stop, each once. A
    * compaction-recovery hook, an ended dependency or action, a background
-   * task, a backend's own schedule and a held send are left alone.
+   * task, a backend's own schedule and a held send are left alone. So are a
+   * wait that holds the thread's merge (a guard the operator set, not only a
+   * wake) and a resource checkout continuation (cancelling it would orphan
+   * the queued request, whose grant then holds the resource unused).
    */
   const ids = (prefix: string) => fc.uniqueArray(fc.integer({ min: 1, max: 9 }), { maxLength: 4 }).map((values) => values.map((value) => `${prefix}-${value}`));
   it("stops exactly the wakes that would un-settle the thread", async () => {
@@ -62,7 +65,7 @@ describe("Settle's wake stops", () => {
       ids("watch"),
       fc.array(fc.record({
         status: fc.constantFrom<ThreadDependency["status"]>("waiting", "ready", "delivered", "cancelled"),
-        compaction: fc.boolean(),
+        kind: fc.constantFrom("plain", "compaction", "holdMerge", "checkout"),
       }), { maxLength: 4 }),
       fc.array(fc.constantFrom<ScheduledThreadAction["status"]>("scheduled", "held", "started", "cancelled"), { maxLength: 4 }),
       ids("monitor"), ids("task"), ids("held"),
@@ -71,9 +74,12 @@ describe("Settle's wake stops", () => {
         const record = (entry: string) => { calls.push(entry); };
         await stopSettledThreadWakes(readers({
           prWatches: async () => watchIds.map((watchId) => prWatch({ watchId })),
-          dependencies: async () => dependencies.map(({ status, compaction }, index) => dependency({
+          dependencies: async () => dependencies.map(({ status, kind }, index) => dependency({
             id: `dep-${index}`, status,
-            ...(compaction ? { conditions: [{ backend: "claude", threadId: "waiting", when: "compaction_completed" }] } : {}),
+            ...(kind === "compaction" ? { conditions: [{ backend: "claude", threadId: "waiting", when: "compaction_completed" }] } : {}),
+            ...(kind === "holdMerge" ? { holdMerge: true } : {}),
+            ...(kind === "checkout" ? { conditions: [{ backend: "claude", threadId: "", when: "resource_checkout",
+              resourceCheckout: { resourceId: "machine:cpu", requestKey: `request-${index}` } }] } : {}),
           })),
           scheduledActions: () => ({ actions: actions.map((status, index) => scheduled({ id: `action-${index}`, status })) }),
           monitors: () => monitorIds.map((monitorId) => ({ monitorId, task: "Watch", backend: "claude", createdAt: 1, lastActivityAt: 1, pollIntervalSeconds: 60 })),
@@ -90,8 +96,8 @@ describe("Settle's wake stops", () => {
         }, THREAD);
         const expected = [
           ...watchIds.map((id) => `pr_watch:${id}`),
-          ...dependencies.flatMap(({ status, compaction }, index) =>
-            (status === "waiting" || status === "ready") && !compaction ? [`dependency:dep-${index}`] : []),
+          ...dependencies.flatMap(({ status, kind }, index) =>
+            (status === "waiting" || status === "ready") && kind === "plain" ? [`dependency:dep-${index}`] : []),
           ...actions.flatMap((status, index) => status === "scheduled" || status === "held" ? [`scheduled_action:action-${index}`] : []),
           ...monitorIds.map((id) => `monitor:${id}`),
         ];

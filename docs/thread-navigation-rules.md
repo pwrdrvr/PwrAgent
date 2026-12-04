@@ -229,8 +229,12 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     still applies, and the restore-on-send setting brings it back.
   - The release runs after Settle answers. A thread an Undo, Unsettle or
     turn start has un-settled by then keeps its wakes and its dependents'
-    waits. Settle keeps a compaction-recovery hook: it fires only after a
-    compaction, which needs a turn that already un-settled the thread.
+    waits. Settle keeps three kinds of wait. A compaction-recovery hook
+    fires only after a compaction, which needs a turn that already
+    un-settled the thread. A wait that holds the thread's merge is a guard
+    the operator set; cancelling it would let the PR merge. A resource
+    checkout continuation owns a queued request, and cancelling the wait
+    would leave that request queued so its grant holds the resource unused.
   - Settle releases the harness's live session when it is safe to do so.
     Codex uses `thread/unsubscribe` on idle threads. ACP uses `session/close`
     when the runtime can reload the session, one close at a time per worker
