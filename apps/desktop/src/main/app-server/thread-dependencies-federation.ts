@@ -131,10 +131,10 @@ export const PEER_ACTIVE_TIMEOUT_MS = 3_000;
 /** Share a burst of window reads without retaining a peer's snapshot for long. */
 export const PEER_ACTIVE_CACHE_MS = 1_000;
 
-function withinPeerTimeout<T>(request: Promise<T>): Promise<T> {
+function withinPeerTimeout<T>(request: Promise<T>, message = "The peer did not list its waits in time."): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("The peer did not list its waits in time.")), PEER_ACTIVE_TIMEOUT_MS);
+    timer = setTimeout(() => reject(new Error(message)), PEER_ACTIVE_TIMEOUT_MS);
   });
   return Promise.race([request, timeout]).finally(() => clearTimeout(timer));
 }
@@ -229,11 +229,12 @@ export async function appendPeerDependents(
 /**
  * Settle on this owner ends the `marked_done` waits other machines keep on
  * its settled threads, through the Mark Done each peer already takes from
- * this owner (recorded there as `peer:<this instance>`). One active listing
- * per connected peer, shared with the windows' reads, then one Mark Done per
- * open prerequisite: the work grows with the matching waits, never with the
- * threads settled. `onlyInstanceId` catches up one peer that was offline.
- * A peer that does not answer or refuses is left as it was.
+ * this owner (recorded there as `peer:<this instance>`). One fresh active
+ * listing per connected peer, then one Mark Done per open prerequisite: the
+ * work grows with the matching waits, never with the threads settled.
+ * `onlyInstanceId` catches up one peer that was offline. Peers are reached
+ * concurrently, each request bounded like the listing, so a slow peer holds
+ * up only itself. A peer that does not answer or refuses is left as it was.
  */
 export async function markPeerWaitsOnSettledThreadsDone(params: {
   runtime: ThreadDependenciesFederationRuntime;
@@ -256,26 +257,36 @@ export async function markPeerWaitsOnSettledThreadsDone(params: {
     }
     return answer;
   };
-  // A reconnect asks only the peer that came back: a restart reconnects
-  // every peer, and asking all of them each time is peers² listings.
+  // The windows' shared snapshot can predate a wait registered a moment
+  // before Settle. A reconnect asks only the peer that came back: a restart
+  // reconnects every peer, and asking all of them each time is peers² listings.
+  invalidatePeerActiveDependencies(runtime, onlyInstanceId);
+  const byPeer = new Map<string, { owner: FederationRemoteTarget; dependencies: ThreadDependency[] }>();
   for (const { dependency, owner } of await collectPeerActiveDependencies(runtime, onlyInstanceId)) {
-    if (dependency.status !== "waiting" && dependency.status !== "ready") continue;
-    for (const [conditionIndex, condition] of dependency.conditions.entries()) {
-      if (condition.when !== "marked_done" || condition.target?.instanceId !== localInstanceId) continue;
-      const key = JSON.stringify(condition);
-      if (dependency.evidence.some((entry) => entry.state === "satisfied" && JSON.stringify(entry.condition) === key)) continue;
-      if (!await settledThread(condition.backend, condition.threadId)) continue;
-      try {
-        await manageRemoteThreadDependencies({
-          action: "mark_done", backend: dependency.backend, threadId: dependency.threadId,
-          dependencyId: dependency.id, conditionIndex, note,
-        }, owner, localInstanceId, runtime);
-        marked += 1;
-      } catch {
-        failed += 1;
+    const entry = byPeer.get(owner.instanceId) ?? { owner, dependencies: [] };
+    entry.dependencies.push(dependency);
+    byPeer.set(owner.instanceId, entry);
+  }
+  await Promise.all([...byPeer.values()].map(async ({ owner, dependencies }) => {
+    for (const dependency of dependencies) {
+      if (dependency.status !== "waiting" && dependency.status !== "ready") continue;
+      for (const [conditionIndex, condition] of dependency.conditions.entries()) {
+        if (condition.when !== "marked_done" || condition.target?.instanceId !== localInstanceId) continue;
+        const key = JSON.stringify(condition);
+        if (dependency.evidence.some((entry) => entry.state === "satisfied" && JSON.stringify(entry.condition) === key)) continue;
+        if (!await settledThread(condition.backend, condition.threadId)) continue;
+        try {
+          await withinPeerTimeout(manageRemoteThreadDependencies({
+            action: "mark_done", backend: dependency.backend, threadId: dependency.threadId,
+            dependencyId: dependency.id, conditionIndex, note,
+          }, owner, localInstanceId, runtime), "The peer did not take Mark Done in time.");
+          marked += 1;
+        } catch {
+          failed += 1;
+        }
       }
     }
-  }
+  }));
   if (marked > 0) invalidatePeerActiveDependencies(runtime, onlyInstanceId);
   return { marked, failed };
 }

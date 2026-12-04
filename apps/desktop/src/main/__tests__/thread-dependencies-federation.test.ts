@@ -261,5 +261,53 @@ describe("Settle across machines", () => {
     await markPeerWaitsOnSettledThreadsDone({ runtime: value, localInstanceId: OWNER, note: "Settled", isSettled: () => true, onlyInstanceId: "peer-2" });
     expect(listed).toEqual(["peer-2"]);
   });
+
+  it("lists afresh at Settle, so a wait registered just before it is not missed", async () => {
+    const waits: ThreadDependency[] = [];
+    const marks: string[] = [];
+    const value: ThreadDependenciesFederationRuntime = {
+      connectedPeerTargets: () => [{ target: lab, capabilities: GRANTS }],
+      remoteTargetSupportsCapability: () => true,
+      remoteBackend: () => ({
+        manageThreadDependencies: async (request) => {
+          if (request.action === "active") return { dependencies: [...waits] };
+          marks.push(request.dependencyId!);
+          return { dependencies: [] };
+        },
+      }),
+    };
+    // A window's read caches the peer's (empty) snapshot; then the peer registers a wait.
+    expect(await collectPeerActiveDependencies(value)).toEqual([]);
+    waits.push(wait("fresh", OWNER));
+    await expect(markPeerWaitsOnSettledThreadsDone({ runtime: value, localInstanceId: OWNER, note: "Settled", isSettled: () => true }))
+      .resolves.toEqual({ marked: 1, failed: 0 });
+    expect(marks).toEqual(["fresh"]);
+  });
+
+  it("reaches every peer while one does not answer, and gives up on that one after the peer timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const marks: string[] = [];
+      const value: ThreadDependenciesFederationRuntime = {
+        connectedPeerTargets: () => [lab, win].map((target) => ({ target, capabilities: GRANTS })),
+        remoteTargetSupportsCapability: () => true,
+        remoteBackend: (target) => ({
+          manageThreadDependencies: async (request) => {
+            if (request.action === "active") return { dependencies: [wait(`wait-${target.instanceId}`, OWNER)] };
+            if (target.instanceId === "lab") return await new Promise<never>(() => {});
+            marks.push(target.instanceId);
+            return { dependencies: [] };
+          },
+        }),
+      };
+      const done = markPeerWaitsOnSettledThreadsDone({ runtime: value, localInstanceId: OWNER, note: "Settled", isSettled: () => true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(marks).toEqual(["win"]);
+      await vi.advanceTimersByTimeAsync(PEER_ACTIVE_TIMEOUT_MS);
+      await expect(done).resolves.toEqual({ marked: 1, failed: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 

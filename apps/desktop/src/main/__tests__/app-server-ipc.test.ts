@@ -205,6 +205,7 @@ const federationMock = vi.hoisted(() => {
         capabilities: string[];
       }> => []),
       health: vi.fn(async () => ({ instanceId: "pwr_local" })),
+      knownLocalInstanceId: vi.fn(() => "pwr_local"),
       searchThreadContent: vi.fn<DesktopFederationRuntime["searchThreadContent"]>(),
       hydrateThreadMessageOrigins: vi.fn(async (response) => response),
       remoteBackend: vi.fn(() => remoteBackend),
@@ -5186,6 +5187,51 @@ describe("app server ipc", () => {
     } finally {
       service.threadDependencyCoordinator = previous;
       stoppers.mockRestore(); readers.mockRestore(); mode.mockRestore(); overlay.mockRestore(); db.close();
+    }
+  });
+
+  it("catches up a reconnecting peer's waits on threads filed away here, asking that peer alone", async () => {
+    const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const appState = await import("../state/app-state");
+    const { openInMemoryStateDb } = await import("./sqlite-test-utils");
+    const db = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(db);
+    store.setThreadsSettled({ threads: [{ backend: "codex", threadId: "settled-root" }], settled: true, at: 1 });
+    await store.setThreadParent({ backend: "codex", threadId: "settled-child", parentThreadId: "settled-root", parentThreadBackend: "codex" });
+    const service = appServerService as unknown as { getOverlayStore: () => typeof store };
+    const overlay = vi.spyOn(service, "getOverlayStore").mockReturnValue(store);
+    const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+    const peerWait = (id: string, threadId: string) => ({
+      id, backend: "codex" as const, threadId: "waiting", status: "waiting" as const, mode: "all" as const, onFailure: "notify" as const,
+      createdAt: 1, updatedAt: 1, evidence: [],
+      conditions: [{ backend: "codex" as const, threadId, when: "marked_done" as const, target: { scope: "remote" as const, instanceId: "pwr_local" } }],
+    });
+    const listed: string[] = [];
+    const marked: string[] = [];
+    const backend = federationMock.remoteBackend as unknown as { manageThreadDependencies?: unknown };
+    const previousManage = backend.manageThreadDependencies;
+    backend.manageThreadDependencies = vi.fn(async (request: { action: string; dependencyId?: string }) => {
+      if (request.action === "active") {
+        listed.push("active");
+        return { dependencies: [peerWait("on-child", "settled-child"), peerWait("on-unsettled", "never-settled")] };
+      }
+      marked.push(request.dependencyId!);
+      return { dependencies: [] };
+    });
+    federationMock.runtime.connectedPeerTargets.mockReturnValue([
+      { target: { scope: "remote", instanceId: "pwr_peer" }, label: "Peer", capabilities: [] },
+      { target: { scope: "remote", instanceId: "pwr_other" }, label: "Other", capabilities: [] },
+    ]);
+    try {
+      await appServerService.catchUpPeerWaitsOnSettledThreads("pwr_peer");
+      // Filed away with its settled parent; the other thread was never settled.
+      expect(marked).toEqual(["on-child"]);
+      expect(listed).toEqual(["active"]);
+    } finally {
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([]);
+      backend.manageThreadDependencies = previousManage;
+      mode.mockRestore(); overlay.mockRestore(); db.close();
     }
   });
 
