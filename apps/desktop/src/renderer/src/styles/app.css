@@ -9510,6 +9510,7 @@ button.stack-display__thread,
 
 .transcript-message__time {
   flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
   line-height: 1.2;
   text-align: right;
   white-space: nowrap;
@@ -34460,6 +34461,11 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   width: 100%;
 }
 
+.transcript-user-turn--wide {
+  width: 100%;
+  max-width: 100%;
+}
+
 .transcript-message--user-media-only {
   display: flex;
   flex-direction: column;
@@ -34642,15 +34648,14 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   margin-top: 0;
 }
 
-/* Assistant commentary that follows other commentary in a work group. The
-   run's first message carries the label, so this one spends no line on a
-   header: its time and copy control sit at the top right and show on hover
-   or keyboard focus. */
-.transcript-message--run-continuation {
+/* An answer spends no line on an "Assistant" label (bb, orca, t3code and
+   Claude all leave it out): its time and copy control sit at the top right
+   and show on hover or keyboard focus. */
+.transcript-message--quiet-header {
   position: relative;
 }
 
-.transcript-message--run-continuation > .transcript-message__header {
+.transcript-message--quiet-header > .transcript-message__header {
   position: absolute;
   top: 4px;
   inset-inline-end: 0;
@@ -34659,12 +34664,12 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   opacity: 0;
 }
 
-.transcript-message--run-continuation:hover > .transcript-message__header,
-.transcript-message--run-continuation:focus-within > .transcript-message__header {
+.transcript-message--quiet-header:hover > .transcript-message__header,
+.transcript-message--quiet-header:focus-within > .transcript-message__header {
   opacity: 1;
 }
 
-.transcript-message--run-continuation > .transcript-message__text {
+.transcript-message--quiet-header > .transcript-message__text {
   margin-top: 0;
 }
 
@@ -34679,7 +34684,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 /* Without hover the header stays in the flow, so its controls are reachable. */
 @media (hover: none) {
-  .transcript-message--run-continuation > .transcript-message__header {
+  .transcript-message--quiet-header > .transcript-message__header {
     position: static;
     justify-content: flex-end;
     padding-inline-start: 0;
@@ -34687,7 +34692,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
     opacity: 1;
   }
 
-  .transcript-message--run-continuation > .transcript-message__text {
+  .transcript-message--quiet-header > .transcript-message__text {
     margin-top: 4px;
   }
 }
@@ -34796,11 +34801,43 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   max-width: min(100%, 760px);
 }
 
+/* Centered, not baseline: the controls row opens with 26px icon buttons
+   that hold no text, so on a baseline its time rode above the label. */
 .transcript-message__header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.transcript-message__header:has(> .transcript-message__attribution--stacked) {
+  align-items: flex-start;
+}
+
+/* Under each bubble on your side of the transcript: rewind, copy, then the
+   time, right-aligned to the bubble's edge. The time stays visible; the
+   buttons show on hover or focus. */
+.transcript-message-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-height: 26px;
+}
+
+.transcript-message-meta > .transcript-message__time {
+  padding-inline: 4px 2px;
+}
+
+.transcript-user-turn:hover .transcript-copy-button--message,
+.transcript-user-turn:focus-within .transcript-copy-button--message {
+  opacity: 1;
+}
+
+/* A message you typed has no visible header, so its text starts at the
+   bubble's padding. */
+.transcript-message > .transcript-message__role--hidden + .transcript-message__text {
+  margin-top: 0;
 }
 
 .transcript-voice-context__toggle {
@@ -34963,13 +35000,10 @@ a.transcript-message__messaging-origin:focus-visible {
 }
 
 .transcript-message--assistant > .transcript-message__header .transcript-message__role {
+  font-size: 12px;
   font-weight: 500;
   text-transform: none;
   color: var(--text-muted);
-}
-
-.transcript-message--assistant > .transcript-message__header .transcript-message__time {
-  font-variant-numeric: tabular-nums;
 }
 
 .transcript-message--user > .transcript-message__header .transcript-message__role,

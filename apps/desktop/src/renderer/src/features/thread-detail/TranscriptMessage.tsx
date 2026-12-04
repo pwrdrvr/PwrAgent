@@ -71,6 +71,7 @@ import {
 } from "./placed-image-store";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { TranscriptTime } from "./TranscriptTime";
 import { codexBrowserCompletionActivity } from "./codex-browser-completion";
 import { SubAgentDetailsModal } from "./context-panels/SubAgentDetailsModal";
 import { RailStatusChip, type RailChipTone } from "./context-panels/RailStatusChip";
@@ -80,12 +81,6 @@ import { asyncQuestionsOfEntry } from "./transcript-render-items";
 
 type TranscriptMessageProps = {
   applications?: DesktopApplicationsSnapshot;
-  /**
-   * Set on assistant commentary that directly follows other commentary in a
-   * work group. Only the first message of a run shows its label; the rest
-   * show their time and copy control on hover.
-   */
-  continuesAssistantRun?: boolean;
   desktopApi?: Pick<
     DesktopApi,
     | "copyText"
@@ -134,13 +129,6 @@ type MessageRewindControl = {
 // replace an otherwise equivalent message object. ReactMarkdown treats a new
 // component map as new element types, which remounts selected text nodes.
 const EMPTY_IMAGE_PARTS: AppServerThreadImagePart[] = [];
-
-const MESSAGE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
 
 export const TranscriptMessage = memo(function TranscriptMessage(props: TranscriptMessageProps) {
   // Only the live leaf subscribes. Its DOM survives promotion to replay.
@@ -352,47 +340,51 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
       ? { ...part, text: voiceRequest.request }
       : part);
     return (
-      <article className={`transcript-message ${messageToneClass(props.message)}`}>
-        {renderMessageHeader({
-          continuation: false,
-          desktopApi: props.desktopApi,
-          message: props.message,
-          label: "Voice request",
-          rewind,
-          sourceThreadLink,
-          threadLinks,
-          text: messageCopyText,
-        })}
-        <div className="transcript-message__text">
-          {groupMessageParts(parts).map((segment, index) => renderMessageSegment({
-            segment,
-            index,
-            applications: props.applications,
+      <div className={props.message.origin ? "transcript-user-turn transcript-user-turn--injected" : "transcript-user-turn"}>
+        <article className={`transcript-message ${messageToneClass(props.message)}`}>
+          {renderMessageHeader({
+            continuation: false,
             desktopApi: props.desktopApi,
-            fileViewerContext: props.fileViewerContext,
-            imageParts,
-            onOpenImage: props.onOpenImage,
-            skills: props.skills,
-            threadLinkSource: props.threadLinkSource,
-          }))}
-        </div>
-        {voiceRequest.context ? (
-          <div className="transcript-voice-context">
-            <button
-              type="button"
-              className="transcript-voice-context__toggle"
-              aria-expanded={voiceContextExpanded}
-              onClick={() => setVoiceContextExpanded((current) => !current)}
-            >
-              <span className="transcript-work-phase-group__chevron" aria-hidden="true" />
-              Voice context
-            </button>
-            {voiceContextExpanded ? (
-              <p className="transcript-voice-context__text">{voiceRequest.context}</p>
-            ) : null}
+            message: props.message,
+            label: "Voice request",
+            meta: "footer",
+            rewind,
+            sourceThreadLink,
+            threadLinks,
+            text: messageCopyText,
+          })}
+          <div className="transcript-message__text">
+            {groupMessageParts(parts).map((segment, index) => renderMessageSegment({
+              segment,
+              index,
+              applications: props.applications,
+              desktopApi: props.desktopApi,
+              fileViewerContext: props.fileViewerContext,
+              imageParts,
+              onOpenImage: props.onOpenImage,
+              skills: props.skills,
+              threadLinkSource: props.threadLinkSource,
+            }))}
           </div>
-        ) : null}
-      </article>
+          {voiceRequest.context ? (
+            <div className="transcript-voice-context">
+              <button
+                type="button"
+                className="transcript-voice-context__toggle"
+                aria-expanded={voiceContextExpanded}
+                onClick={() => setVoiceContextExpanded((current) => !current)}
+              >
+                <span className="transcript-work-phase-group__chevron" aria-hidden="true" />
+                Voice context
+              </button>
+              {voiceContextExpanded ? (
+                <p className="transcript-voice-context__text">{voiceRequest.context}</p>
+              ) : null}
+            </div>
+          ) : null}
+        </article>
+        {renderMessageMeta({ desktopApi: props.desktopApi, message: props.message, rewind, text: messageCopyText })}
+      </div>
     );
   }
 
@@ -797,29 +789,33 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
 
   if (questionReplies) {
     return (
-      <article
-        className={`transcript-message ${messageToneClass(props.message)}`}
-      >
-        {renderMessageHeader({
-          continuation: false,
-          desktopApi: props.desktopApi,
-          message: props.message,
-          sourceThreadLink,
-          threadLinks,
-          text: messageCopyText,
-        })}
-        <div className="transcript-message__text transcript-question-replies">
-          {questionReplies.map((reply, index) => (
-            <div
-              className="transcript-question-replies__item"
-              key={`${reply.questionItemId}:${index}`}
-            >
-              <p className="transcript-question-replies__question">{reply.question}</p>
-              <p className="transcript-question-replies__answer">{reply.answer}</p>
-            </div>
-          ))}
-        </div>
-      </article>
+      <div className={props.message.origin ? "transcript-user-turn transcript-user-turn--injected" : "transcript-user-turn"}>
+        <article
+          className={`transcript-message ${messageToneClass(props.message)}`}
+        >
+          {renderMessageHeader({
+            continuation: false,
+            desktopApi: props.desktopApi,
+            message: props.message,
+            meta: "footer",
+            sourceThreadLink,
+            threadLinks,
+            text: messageCopyText,
+          })}
+          <div className="transcript-message__text transcript-question-replies">
+            {questionReplies.map((reply, index) => (
+              <div
+                className="transcript-question-replies__item"
+                key={`${reply.questionItemId}:${index}`}
+              >
+                <p className="transcript-question-replies__question">{reply.question}</p>
+                <p className="transcript-question-replies__answer">{reply.answer}</p>
+              </div>
+            ))}
+          </div>
+        </article>
+        {renderMessageMeta({ desktopApi: props.desktopApi, message: props.message, text: messageCopyText })}
+      </div>
     );
   }
 
@@ -870,23 +866,23 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             .filter(Boolean)
             .join(" ")}
         >
-          {injected || rewind || props.message.createdAt
-            ? renderMessageHeader({
-                continuation: false,
-                desktopApi: props.desktopApi,
-                message: props.message,
-                rewind,
-                sourceThreadLink,
-                threadLinks,
-                text: "",
-              })
-            : null}
+          {renderMessageHeader({
+            continuation: false,
+            desktopApi: props.desktopApi,
+            message: props.message,
+            meta: "footer",
+            rewind,
+            sourceThreadLink,
+            threadLinks,
+            text: "",
+          })}
           <TranscriptImageGrid
             align="end"
             desktopApi={props.desktopApi}
             images={stripImageParts}
             onOpenImage={props.onOpenImage}
           />
+          {renderMessageMeta({ desktopApi: props.desktopApi, message: props.message, rewind, text: "" })}
         </article>
       );
     }
@@ -927,6 +923,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               continuation: index > 0,
               desktopApi: props.desktopApi,
               message: props.message,
+              meta: "footer",
               rewind,
               sourceThreadLink,
               threadLinks,
@@ -948,67 +945,86 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             </div>
           </article>
         ))}
+        {renderMessageMeta({ desktopApi: props.desktopApi, message: props.message, rewind, text: messageCopyText })}
       </div>
     );
   }
 
-  // A continuing message's header floats over its first line. A table, code
-  // block, image grid or file row keeps its controls at that corner, so a
-  // message that opens with one keeps its header in the flow.
-  const continuesAssistantRun =
-    props.continuesAssistantRun === true && opensWithProse(messageSegments[0]);
+  // An answer shows no label. Its time and copy float over its first line on
+  // hover, unless it opens with a table, code block, image grid or file row:
+  // those keep their own controls at that corner, so the header stays in the
+  // flow above them.
+  const plainAnswer = props.message.role === "assistant" && !props.message.origin;
+  const quietHeader = plainAnswer && opensWithProse(messageSegments[0]);
+  // Your side of the transcript: the time and controls sit under the bubble.
+  const userTurn = props.message.role === "user" && !props.insideCombinedDelivery;
+
+  const articles = messageSegments.map((segment, index) => (
+    <article
+      className={[
+        "transcript-message",
+        messageToneClass(props.message),
+        segment.type === "table" ? "transcript-message--table" : undefined,
+        segment.type === "table" && segment.wide
+          ? "transcript-message--table-wide"
+          : undefined,
+        index > 0 ? "transcript-message--continuation" : undefined,
+        index === 0 && quietHeader
+          ? "transcript-message--quiet-header"
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      key={`${props.message.id}:${index}`}
+    >
+      {renderMessageHeader({
+        continuation: index > 0,
+        desktopApi: props.desktopApi,
+        message: props.message,
+        meta: userTurn ? "footer" : undefined,
+        rewind,
+        roleHidden: plainAnswer,
+        sourceThreadLink,
+        threadLinks,
+        text: messageCopyText,
+      })}
+      <div className="transcript-message__text">
+        {renderMessageSegment({
+          stream: assistantTextStream(props.message),
+          segment,
+          index,
+          applications: props.applications,
+          desktopApi: props.desktopApi,
+          fileViewerContext: props.fileViewerContext,
+          imageAlign: userTurn ? "end" : "start",
+          imageParts,
+          onOpenImage: props.onOpenImage,
+          skills: props.skills,
+          threadLinkSource: props.threadLinkSource,
+        })}
+      </div>
+    </article>
+  ));
+
+  if (!userTurn) {
+    return <>{articles}</>;
+  }
 
   return (
-    <>
-      {messageSegments.map((segment, index) => (
-        <article
-          className={[
-            "transcript-message",
-            messageToneClass(props.message),
-            segment.type === "table" ? "transcript-message--table" : undefined,
-            segment.type === "table" && segment.wide
-              ? "transcript-message--table-wide"
-              : undefined,
-            index > 0 ? "transcript-message--continuation" : undefined,
-            index === 0 && continuesAssistantRun
-              ? "transcript-message--run-continuation"
-              : undefined,
-          ]
-            .filter(Boolean)
-            .join(" ")}
-          key={`${props.message.id}:${index}`}
-        >
-          {renderMessageHeader({
-            continuation: index > 0,
-            desktopApi: props.desktopApi,
-            message: props.message,
-            rewind,
-            roleHidden: continuesAssistantRun,
-            sourceThreadLink,
-            threadLinks,
-            text: messageCopyText,
-          })}
-          <div className="transcript-message__text">
-            {renderMessageSegment({
-              stream: assistantTextStream(props.message),
-              segment,
-              index,
-              applications: props.applications,
-              desktopApi: props.desktopApi,
-              fileViewerContext: props.fileViewerContext,
-              imageAlign:
-                props.message.role === "user" && !props.insideCombinedDelivery
-                  ? "end"
-                  : "start",
-              imageParts,
-              onOpenImage: props.onOpenImage,
-              skills: props.skills,
-              threadLinkSource: props.threadLinkSource,
-            })}
-          </div>
-        </article>
-      ))}
-    </>
+    <div
+      className={[
+        "transcript-user-turn",
+        props.message.origin ? "transcript-user-turn--injected" : undefined,
+        messageSegments.some((segment) => segment.type === "table" && segment.wide)
+          ? "transcript-user-turn--wide"
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      {articles}
+      {renderMessageMeta({ desktopApi: props.desktopApi, message: props.message, rewind, text: messageCopyText })}
+    </div>
   );
 }
 
@@ -1492,8 +1508,13 @@ function renderMessageHeader(params: {
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
   message: AppServerThreadMessageEntry;
   label?: string;
+  /**
+   * "footer": the message's time and controls sit in the meta row under its
+   * bubble (renderMessageMeta), so the header carries only who sent it.
+   */
+  meta?: "footer";
   rewind?: MessageRewindControl;
-  /** Keeps the label for screen readers only, for a message continuing a run. */
+  /** Keeps the label for screen readers only; time and copy float on hover. */
   roleHidden?: boolean;
   sourceThreadLink?: ResolvedThreadLink;
   threadLinks: ReturnType<typeof useThreadLinks>;
@@ -1505,6 +1526,15 @@ function renderMessageHeader(params: {
   // Copy, Pin, and Expand in the toolbar above it.
   if (params.continuation) {
     return null;
+  }
+  // A message you typed here needs no label: the bubble says it is yours.
+  // Screen readers still hear whose turn it is.
+  if (params.meta === "footer" && !params.message.origin && !params.label) {
+    return (
+      <span className="transcript-message__role transcript-message__role--hidden">
+        You
+      </span>
+    );
   }
 
   const attributionClassName =
@@ -1578,25 +1608,58 @@ function renderMessageHeader(params: {
           ) : null}
         {sourceInstanceChip}
       </span>
-      <span className="transcript-message__header-actions">
-        {params.rewind ? renderRewindButton(params.rewind) : null}
-        {params.text ? (
-          <TranscriptCopyButton
-            className="transcript-copy-button--message"
-            copiedLabel="Copied message"
-            desktopApi={params.desktopApi}
-            html={() => renderMarkdownToClipboardHtml(params.text)}
-            label="Copy message"
-            text={params.text}
-          />
-        ) : null}
-        {params.message.createdAt ? (
-          <time className="transcript-message__time tooltip-target" dateTime={new Date(params.message.createdAt).toISOString()} data-tooltip={new Date(params.message.createdAt).toISOString()}>
-            {MESSAGE_TIME_FORMATTER.format(params.message.createdAt)}
-          </time>
-        ) : null}
-      </span>
+      {params.meta === "footer" ? null : (
+        <span className="transcript-message__header-actions">
+          {renderMessageControls(params)}
+        </span>
+      )}
     </header>
+  );
+}
+
+/**
+ * The row under a bubble on your side of the transcript: rewind, copy, then
+ * the time. The time comes last so it holds still while the buttons appear.
+ */
+function renderMessageMeta(params: {
+  desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
+  message: AppServerThreadMessageEntry;
+  rewind?: MessageRewindControl;
+  text: string;
+}): ReactNode {
+  if (!params.rewind && !params.text && !params.message.createdAt) {
+    return null;
+  }
+  return (
+    <div className="transcript-message-meta">
+      {renderMessageControls(params)}
+    </div>
+  );
+}
+
+function renderMessageControls(params: {
+  desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
+  message: AppServerThreadMessageEntry;
+  rewind?: MessageRewindControl;
+  text: string;
+}): ReactNode {
+  return (
+    <>
+      {params.rewind ? renderRewindButton(params.rewind) : null}
+      {params.text ? (
+        <TranscriptCopyButton
+          className="transcript-copy-button--message"
+          copiedLabel="Copied message"
+          desktopApi={params.desktopApi}
+          html={() => renderMarkdownToClipboardHtml(params.text)}
+          label="Copy message"
+          text={params.text}
+        />
+      ) : null}
+      {params.message.createdAt ? (
+        <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
+      ) : null}
+    </>
   );
 }
 
@@ -1624,39 +1687,47 @@ function renderCombinedDelivery(params: {
 }): ReactNode {
   const { message } = params.props;
   return (
-    <article className="transcript-message transcript-message--injected transcript-message--delivery">
-      {renderMessageHeader({
-        continuation: false,
+    <div className="transcript-user-turn transcript-user-turn--injected">
+      <article className="transcript-message transcript-message--injected transcript-message--delivery">
+        {renderMessageHeader({
+          continuation: false,
+          desktopApi: params.props.desktopApi,
+          // The bubble speaks for the delivery; each section names its sender.
+          message: { ...message, origin: undefined },
+          label: `Delivered together · ${params.members.length}`,
+          meta: "footer",
+          threadLinks: params.threadLinks,
+          text: params.text,
+        })}
+        <div className="transcript-delivery">
+          {params.members.map((member, index) => (
+            <div className="transcript-delivery__member" key={`${message.id}:delivered:${index}`}>
+              <TranscriptMessage
+                {...params.props}
+                insideCombinedDelivery
+                message={{
+                  ...message,
+                  id: `${message.id}:delivered:${index}`,
+                  origin: member.origin,
+                  parts: member.parts,
+                  text: member.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"),
+                  createdAt: member.receivedAt,
+                }}
+                onRewind={undefined}
+                rewindDisabledReason={undefined}
+                rewindOpen={false}
+              />
+            </div>
+          ))}
+        </div>
+      </article>
+      {renderMessageMeta({
         desktopApi: params.props.desktopApi,
-        // The bubble speaks for the delivery; each section names its sender.
-        message: { ...message, origin: undefined },
-        label: `Delivered together · ${params.members.length}`,
+        message,
         rewind: params.rewind,
-        threadLinks: params.threadLinks,
         text: params.text,
       })}
-      <div className="transcript-delivery">
-        {params.members.map((member, index) => (
-          <div className="transcript-delivery__member" key={`${message.id}:delivered:${index}`}>
-            <TranscriptMessage
-              {...params.props}
-              insideCombinedDelivery
-              message={{
-                ...message,
-                id: `${message.id}:delivered:${index}`,
-                origin: member.origin,
-                parts: member.parts,
-                text: member.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"),
-                createdAt: member.receivedAt,
-              }}
-              onRewind={undefined}
-              rewindDisabledReason={undefined}
-              rewindOpen={false}
-            />
-          </div>
-        ))}
-      </div>
-    </article>
+    </div>
   );
 }
 

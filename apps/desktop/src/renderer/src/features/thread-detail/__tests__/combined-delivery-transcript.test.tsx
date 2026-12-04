@@ -97,7 +97,9 @@ describe("a combined delivery in the transcript", () => {
       </ThreadLinkProvider>,
     );
     await act(async () => {
-      fireEvent.click(screen.getAllByRole("button", { name: "Copy message" })[0]!);
+      // The delivery's own Copy sits in the row under its bubble, after the
+      // sections' controls.
+      fireEvent.click(screen.getAllByRole("button", { name: "Copy message" }).at(-1)!);
     });
     expect(copyText).toHaveBeenCalledWith([
       `From thread · Lane D\n${members[0]!.text}`,
