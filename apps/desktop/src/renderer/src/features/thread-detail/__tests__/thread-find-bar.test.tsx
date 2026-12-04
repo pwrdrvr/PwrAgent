@@ -869,18 +869,23 @@ it("keeps the selected hit as earlier deferred text changes its ordinal", async 
   expect(onLoadOlder).not.toHaveBeenCalled();
 });
 
+type PendingCountNavigation = { needles: number[]; frames: number; clicks: number[] };
+
 // Navigating to an unmounted hit mounts its row during the commit, and the
 // MutationObserver indexes that row's text only at the next microtask. Any
 // count report committed in the same flush (here a collection batch that is
 // still waiting on a deferred body) must not clear the active highlight the
-// landing just painted.
-it("keeps the active highlight when a count report commits with the navigation that mounts its row", async () => {
+// landing just painted. Rule: once every hit is counted, if the active hit's
+// row is mounted after the click's flush, the active highlight covers its
+// match, before any later task delivers observer records.
+async function replayNavigationWithPendingCounts({ needles, frames, clicks }: PendingCountNavigation) {
   const deferred: AppServerThreadEntry = {
     type: "reasoning", id: "remote", summary: [], content: [], preview: "Preview", bodyDeferred: true,
     bodyRef: { backend: "codex", threadId: "thread", turnId: "turn", entryId: "remote", revision: "r" },
   };
+  const hitRows = [...needles].sort((a, b) => a - b).map(String);
   const entries: AppServerThreadEntry[] = [deferred, ...Array.from({ length: 99 }, (_, i) => ({
-    type: "message" as const, role: "user" as const, id: String(i), text: i >= 97 ? "needle" : "other",
+    type: "message" as const, role: "user" as const, id: String(i), text: hitRows.includes(String(i)) ? "needle" : "other",
   }))];
   const readThread = vi.fn(() => new Promise<AppServerReadThreadResponse>(() => {}));
   function VirtualFind() {
@@ -891,28 +896,52 @@ it("keeps the active highlight when a count report commits with the navigation t
         onLoadOlder={async () => {}} expandedActivityIds={["remote"]} desktopApi={{ readThread }} /></div>
     </>;
   }
-  const activeRow = () => {
-    const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] } | undefined;
-    return highlight?.ranges[0]?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id");
-  };
-  vi.useFakeTimers();
+  CSS.highlights.clear();
   const view = render(<VirtualFind />);
   try {
     typeQuery("needle");
-    // One frame settles the window away from row 98 while collection batches
-    // for the never-resolving body are still queued.
-    await act(() => vi.advanceTimersByTimeAsync(8));
-    expect(screen.getByText("1 of 2")).toBeInTheDocument();
-    expect(document.querySelector('[data-entry-id="98"]')).toBeNull();
-    expect(vi.getTimerCount()).toBeGreaterThan(0);
-    act(() => {
-      fireEvent.click(screen.getByLabelText("Next match"));
-      vi.advanceTimersByTime(0);
-    });
-    expect(screen.getByText("2 of 2")).toBeInTheDocument();
-    expect(activeRow()).toBe("98");
+    // Partial frames leave collection batches for the never-resolving body
+    // queued, so a click can commit in the same flush as a count report.
+    for (let i = 0; i < frames; i++) await act(() => vi.advanceTimersByTimeAsync(8));
+    for (const advance of clicks) {
+      if (!screen.queryByText(/^\d+ of \d+$/)) continue;
+      act(() => {
+        fireEvent.click(screen.getByLabelText("Next match"));
+        vi.advanceTimersByTime(advance);
+      });
+      const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] } | undefined;
+      const range = highlight?.ranges[0];
+      const start = range?.startContainer;
+      const paintedRow = (start instanceof Element ? start : start?.parentElement)?.closest("[data-entry-id]");
+      // A highlight inside a mounted row never paints stale or replaced text.
+      if (paintedRow?.isConnected) expect(range?.toString()).toBe("needle");
+      // jsdom cannot scroll, so the window may evict the landed row. The rule
+      // holds only for a mounted active row; DOM order is hit order.
+      const [, ordinal, total] = screen.queryByText(/^\d+ of \d+$/)?.textContent?.match(/^(\d+) of (\d+)$/) ?? [];
+      const expected = Number(total) === hitRows.length ? hitRows[Number(ordinal) - 1] : undefined;
+      if (!expected || !document.querySelector(`[data-entry-id="${expected}"]`)) continue;
+      expect(range?.toString()).toBe("needle");
+      expect(paintedRow?.getAttribute("data-entry-id")).toBe(expected);
+    }
   } finally {
     view.unmount();
+  }
+}
+
+it("keeps the active highlight when a count report commits with the navigation that mounts its row", async () => {
+  vi.useFakeTimers();
+  try {
+    await fc.assert(fc.asyncProperty(fc.record({
+      needles: fc.uniqueArray(fc.integer({ min: 0, max: 98 }), { minLength: 1, maxLength: 4 }),
+      frames: fc.integer({ min: 1, max: 3 }),
+      clicks: fc.array(fc.constantFrom(0, 8, 16), { minLength: 1, maxLength: 3 }),
+    }), replayNavigationWithPendingCounts), {
+      numRuns: 5,
+      // Found by timing in CI: one frame moves the window off row 98, then
+      // Next commits together with the next collection batch.
+      examples: [[{ needles: [97, 98], frames: 1, clicks: [0] }]],
+    });
+  } finally {
     vi.useRealTimers();
   }
 });
