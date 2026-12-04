@@ -1,5 +1,5 @@
-/* Factory agent actions and PR chips, shared by the Factory window, the
-   thread menu's preparation dialog, and a thread's PR hover card. Imported by
+/* Factory agent actions and PR chips, shared by the Factory window and the
+   thread menu's preparation dialog. Imported by
    `FactoryDispatchAction.tsx` and `FactoryPrChip.tsx`, so it loads wherever
    they render, not only in the Factory window. Tokens only. */
 
@@ -15,6 +15,23 @@
   display: grid;
   gap: 10px;
   min-width: 0;
+}
+
+/* Why a PR has no step to send: a turn or review running, sent for this
+   head, or ready to land. Live states carry the running scanner. */
+.factory-next-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.factory-next-step > span:first-child {
+  display: inline-flex;
+  flex: none;
 }
 
 /* What an action does, in one always-visible line: where it goes, whether

@@ -134,7 +134,7 @@ describe("Factory Federation multi-scenario MBT & 2D scaling audit", () => {
       federationTarget: { scope: "remote", instanceId: "peer-b" },
     });
     expect(item!.hostLabel).toBe("Host B");
-    expect(item!.targetLabel).toBe("Messages its thread · Host B");
+    expect(item!.targetLabel).toBe("Its thread · Host B");
   });
 
   // Pinned counterexample: a reconnected peer with 0 open to-dos must clear stale cards and
@@ -329,7 +329,7 @@ describe("Factory Federation multi-scenario MBT & 2D scaling audit", () => {
 
     const activePlusOffline = sidebarPreparationItems([runningRemote, offlineRemote]);
     expect(activePlusOffline).toHaveLength(1);
-    expect(activePlusOffline[0]!.targetLabel).toBe("Messages its thread · Mac Studio · running");
+    expect(activePlusOffline[0]!.targetLabel).toBe("Its thread · Mac Studio · running");
 
     const offlineThenLocal = sidebarPreparationItems([offlineRemote, idleLocal]);
     expect(offlineThenLocal).toHaveLength(1);

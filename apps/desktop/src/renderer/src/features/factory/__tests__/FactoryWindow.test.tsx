@@ -14,8 +14,6 @@ import { factoryRows } from "../factory-board";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
-import { assessmentMessage, preparationMessage } from "../prepare-for-merge";
-import { ThreadFactoryActions } from "../ThreadFactoryActions";
 import { FactoryWindow } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
@@ -1631,15 +1629,15 @@ it("hands off ten selected PRs once each and retries only the failed delivery", 
   await load();
   await click(await screen.findByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
-  fireEvent.change(screen.getByLabelText("Feedback for #2"), { target: { value: "Cover cancellation" } });
-  fireEvent.change(screen.getByLabelText("Feedback for #8"), { target: { value: "Verify migration rollback" } });
-  await click(screen.getByRole("button", { name: "Make 10 merge-ready" }));
+  fireEvent.change(screen.getByLabelText("Note for #2"), { target: { value: "Cover cancellation" } });
+  fireEvent.change(screen.getByLabelText("Note for #8"), { target: { value: "Verify migration rollback" } });
+  await click(screen.getByRole("button", { name: "Send 10 next steps" }));
   await screen.findByText("Owner offline");
   expect(submit).toHaveBeenCalledTimes(10);
   expect(submit.mock.calls[1]?.[0]).toMatchObject({ threadId: "t2", input: [{ text: expect.stringContaining("Cover cancellation") }] });
   expect(submit.mock.calls[7]?.[0]).toMatchObject({ threadId: "t8", input: [{ text: expect.stringContaining("Verify migration rollback") }] });
   fail = false;
-  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
+  await click(screen.getByRole("button", { name: "Send 1 next step" }));
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(11));
   expect(submit.mock.calls[10]?.[0].threadId).toBe("t2");
   expect(read).toHaveBeenCalledTimes(1);
@@ -1745,8 +1743,8 @@ it("skips drafts, merge-queued, snoozed, and active-agent PRs on Select eligible
   expect(screen.getByRole("combobox", { name: "Thread for #6" })).toBeVisible();
   await click(screen.getByRole("button", { name: "Select eligible" }));
   // Only #1 and #6 should be selected by default (draft #2, running #3, merge-queued #4, snoozed #5 skipped).
-  expect(screen.getByRole("button", { name: "Make 2 merge-ready" })).toBeEnabled();
-  await click(screen.getByRole("button", { name: "Make 2 merge-ready" }));
+  expect(screen.getByRole("button", { name: "Send 2 next steps" })).toBeEnabled();
+  await click(screen.getByRole("button", { name: "Send 2 next steps" }));
   expect(await screen.findByText("Owner timed out")).toBeVisible();
   expect(screen.queryByText(/Error invoking remote method/)).toBeNull();
   expect(screen.getByRole("button", { name: "Retry 1 failed" })).toBeVisible();
@@ -1832,7 +1830,7 @@ it("starts unlinked PRs in separate worktrees without replacing the project comp
   await load();
   await click(screen.getByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
-  await click(screen.getByRole("button", { name: "Make 3 merge-ready" }));
+  await click(screen.getByRole("button", { name: "Send 3 next steps" }));
   expect(config).toHaveBeenCalledOnce();
   expect(start).toHaveBeenCalledTimes(3);
   for (const pr of inventory.pullRequests.slice(0, 3)) {
@@ -1930,7 +1928,9 @@ it("demotes Squash merge PR on failed checks in Walkthrough and omits contradict
   const drawer = within(screen.getByRole("complementary"));
   expect(await drawer.findByText(/Ready for your final merge decision/)).toBeVisible();
   expect(drawer.queryByText(/Landing unavailable/)).toBeNull();
-  expect(drawer.getByRole("button", { name: /^Make merge-ready (in thread|in new thread)$/ })).toBeVisible();
+  // A PR ready to land gets no preparation step, only its status.
+  expect(drawer.getByText("Ready to land", { selector: ".factory-next-step span" })).toBeVisible();
+  expect(drawer.queryByRole("button", { name: /merge-ready|Start thread|Fix |Rebase|Check CI|Start managed review/ })).toBeNull();
   await click(drawer.getByRole("button", { name: "Close and return to the board" }));
 
   // Open Walkthrough on Needs you (PR #1 with failed checks): Squash merge PR must NOT be primary.
@@ -2018,7 +2018,7 @@ it("strips unsent composer draft fields when factoryTaskStarter creates a worktr
   await load();
   await click(screen.getByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
-  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
+  await click(screen.getByRole("button", { name: "Send 1 next step" }));
   expect(start).toHaveBeenCalledOnce();
   const materialized = (start.mock.calls[0] as unknown as [{ launchpad: Record<string, unknown> }])[0]!.launchpad;
   expect(materialized.backend).toBe("codex");
@@ -2204,19 +2204,25 @@ it("prevents duplicate worktree creation when retrying or re-clicking Prepare in
 
   await click(cardForPr(1));
   const drawer = within(screen.getByRole("complementary"));
-  // No thread owns the PR yet, so the action says it starts one.
-  await click(await drawer.findByRole("button", { name: "Make merge-ready in new thread" }));
+  // No thread owns the PR yet, so the step says it starts one, for the gate that failed.
+  await click(await drawer.findByRole("button", { name: "Start thread to fix CI" }));
   expect(start).toHaveBeenCalledOnce();
   expect(await drawer.findByText(/Initial turn timed out/)).toBeVisible();
 
   // Retry uses the already-created thread instead of spawning a second worktree.
-  await click(drawer.getByRole("button", { name: "Retry · Make merge-ready in thread" }));
+  await click(drawer.getByRole("button", { name: "Retry in its thread" }));
   expect(start).toHaveBeenCalledOnce();
   expect(submit).toHaveBeenCalledOnce();
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId: "wt-drawer-1" }));
 
-  // Once prepared without error for this head, the button disables so re-clicks cannot spawn duplicates.
-  expect(await drawer.findByRole("button", { name: /^Sent (for head [0-9a-f]{7}|to thread)$/ })).toBeDisabled();
+  // The retry repeats the new thread's message: it still has to attach the PR.
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    input: [{ type: "text", text: expect.stringContaining("attach_thread_pull_request") }],
+  }));
+
+  // Once sent for this head, there is no button to click again, only the status.
+  expect(await drawer.findByText(/^Thread started for [0-9a-f]{7}$/)).toBeVisible();
+  expect(drawer.queryByRole("button", { name: /Retry in its thread|Start thread/ })).toBeNull();
 });
 
 it("encodes slash default branches per segment and hides semi-auto setup in enforce mode in FactoryPolicyPanel", async () => {
@@ -2319,7 +2325,7 @@ it("preserves typed feedback across board refreshes and retries worktree turnSta
     />,
   );
   await click(screen.getByRole("checkbox"));
-  fireEvent.change(screen.getByLabelText("Feedback for #401"), { target: { value: "Keep backoff capped at 30s" } });
+  fireEvent.change(screen.getByLabelText("Note for #401"), { target: { value: "Keep backoff capped at 30s" } });
 
   // Refreshing the board when a thread attaches must not erase selection or typed feedback.
   rerender(
@@ -2330,7 +2336,7 @@ it("preserves typed feedback across board refreshes and retries worktree turnSta
     />,
   );
   expect(screen.getByRole("checkbox")).toBeChecked();
-  expect(screen.getByLabelText("Feedback for #401")).toHaveValue("Keep backoff capped at 30s");
+  expect(screen.getByLabelText("Note for #401")).toHaveValue("Keep backoff capped at 30s");
 
   // Unlinked worktree turnStartFailure must stay retryable on the created thread without creating a second worktree.
   rerender(
@@ -2340,7 +2346,7 @@ it("preserves typed feedback across board refreshes and retries worktree turnSta
       starter={async () => startFn}
     />,
   );
-  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
+  await click(screen.getByRole("button", { name: "Send 1 next step" }));
   const retryBtn = await screen.findByRole("button", { name: "Retry 1 failed" });
   await click(retryBtn);
   expect(startFn).toHaveBeenCalledOnce();
@@ -2394,7 +2400,7 @@ it("batches handoff storage writes for multi-PR preparation and deduplicates tra
     render(<FactoryPreparation items={boardPreparationItems(rows, true, projectKey)} submit={submit} />);
     await click(screen.getByRole("button", { name: "Select eligible" }));
     setItemSpy.mockClear();
-    await click(screen.getByRole("button", { name: "Make 10 merge-ready" }));
+    await click(screen.getByRole("button", { name: "Send 10 next steps" }));
     const handoffWrites = setItemSpy.mock.calls.filter(([k]) => k === "pwragent.factory.recentHandoffs.v1").length;
     expect(handoffWrites).toBe(1);
     expect(readFactoryHandoffs()).toHaveLength(10);
@@ -2459,43 +2465,6 @@ it("coalesces to-do broadcast bursts with one listener, ignores stale listThread
     staleResolver({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } });
   });
   expect(screen.getByText("Fresh blocker")).toBeVisible();
-});
-
-it("resets ThreadFactoryActions state when PR changes and ignores stale inspect responses", async () => {
-  let resolveInspect1!: (v: unknown) => void;
-  const readFactoryProject = vi.fn(() => new Promise((r) => { resolveInspect1 = r; }));
-  const submitThreadReply = vi.fn(async () => ({ threadId: "t1", backend: "codex" as const, queueStatus: "started" as const }));
-  const api = { submitThreadReply, readFactoryProject } as never;
-  const thread = {
-    id: "t1",
-    source: "codex",
-    title: "T1",
-    linkedDirectories: [{ path: "/example/aster", label: "Aster" }],
-    homeProject: { directoryKey: projectKey },
-  } as never;
-  const pr1 = {
-    number: 401, org: repo.owner, repo: repo.name,
-    url: `https://github.com/${repo.owner}/${repo.name}/pull/401`,
-    title: "PR 1", state: "open", headSha: headOid, baseSha: baseOid,
-  } as never;
-  const pr2 = {
-    number: 402, org: repo.owner, repo: repo.name,
-    url: `https://github.com/${repo.owner}/${repo.name}/pull/402`,
-    title: "PR 2", state: "open", headSha: nextBase, baseSha: baseOid,
-  } as never;
-
-  const { rerender } = render(<ThreadFactoryActions thread={thread} pr={pr1} api={api} />);
-  await click(screen.getByRole("button", { name: "Make merge-ready in this thread" }));
-  expect(screen.getByRole("button", { name: "Started in thread" })).toBeDisabled();
-
-  fireEvent.click(screen.getByRole("button", { name: "Read checks & risk here" }));
-  rerender(<ThreadFactoryActions thread={thread} pr={pr2} api={api} />);
-  expect(screen.getByRole("button", { name: "Make merge-ready in this thread" })).toBeEnabled();
-
-  await act(async () => {
-    resolveInspect1({ repository: { owner: "other", name: "other", id: "x" }, pullRequests: [] });
-  });
-  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPanel and retries turnStartFailure without a second worktree", async () => {
@@ -2615,21 +2584,7 @@ it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPa
   expect(screen.getByRole("button", { name: "Update policy via worktree PR" })).toBeEnabled();
 });
 
-it("keeps Factory prompts aligned with live agent guardrails (advisory decisions fallback, deduplicated merge cards, planning-only briefs)", () => {
-  const prep = preparationMessage("https://github.com/northwind/aster/pull/42", "Check retry cap");
-  expect(prep).toContain("Leave the merge and any auto-merge enrollment to me");
-  expect(prep).toContain("My feedback: Check retry cap");
-  expect(prep).toContain("update_review_item");
-  expect(prep).toContain("do not retry other providers or block the PR on provider setup");
-  expect(prep).toContain("prAutomation.reviewReadiness");
-  expect(prep).toContain("omit unchecked items");
-  expect(prep).toContain("stable key");
-
-  const assess = assessmentMessage("https://github.com/northwind/aster/pull/42");
-  expect(assess).toContain("Keep this pass read-only");
-  expect(assess).toContain("do not retry other providers or block on provider setup");
-  expect(assess).toContain("stable key");
-
+it("keeps Factory prompts aligned with live agent guardrails (deduplicated merge cards, planning-only briefs)", () => {
   const brief = projectBriefMessage("Aster", "Add exponential backoff");
   expect(brief).toContain("Keep this pass planning-only: do not edit files or start implementation yet");
   expect(brief).toContain("stable key");
@@ -2914,12 +2869,12 @@ it("folds federated PR ownership into Kanban and Prepare, prevents duplicate loc
   await click(screen.getByRole("button", { name: "Prepare" }));
   // None of the 3 remotely-owned PRs should offer a duplicate local New worktree.
   expect(screen.queryByText("New thread · new worktree")).toBeNull();
-  expect(screen.getByText("Messages its thread · Mac Studio")).toBeVisible();
+  expect(screen.getByText("Its thread · Mac Studio")).toBeVisible();
   expect(screen.getByText("Linux Outpost is offline")).toBeVisible();
 
   await click(screen.getByRole("button", { name: "Select eligible" }));
-  expect(screen.getByRole("button", { name: "Make 1 merge-ready" })).toBeEnabled();
-  await click(screen.getByRole("button", { name: "Make 1 merge-ready" }));
+  expect(screen.getByRole("button", { name: "Send 1 next step" })).toBeEnabled();
+  await click(screen.getByRole("button", { name: "Send 1 next step" }));
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
     backend: "codex",
@@ -3200,65 +3155,6 @@ it("renders three federated Project to-do lanes, excludes basename collisions, g
   const briefBox = screen.getByRole("textbox", { name: /What should Aster deliver/ }) as HTMLTextAreaElement;
   expect(briefBox.value).toContain("Add OAuth token rotation");
   expect(briefBox.value).toContain("Wire refresh timer");
-});
-
-it("dispatches federated sidebar ThreadFactoryActions with federationTarget and disables offline peers", async () => {
-  const submit = vi.fn(async () => ({ queueStatus: "started" as const }));
-  const api = { submitThreadReply: submit, readFactoryProject: vi.fn() } as never;
-
-  const pr = {
-    provider: "github.com",
-    org: repo.owner,
-    repo: repo.name,
-    number: 77,
-    url: `https://github.com/${repo.owner}/${repo.name}/pull/77`,
-    title: "Federated sidebar PR",
-    state: "passing" as const,
-    lifecycleState: "open" as const,
-  };
-  const makeThread = (peerStatus: "connected" | "disconnected") => ({
-    id: "t-fed-77",
-    source: "codex" as const,
-    title: "Federated sidebar PR",
-    titleSource: "explicit" as const,
-    directoryKey: aster.key,
-    linkedDirectories: [{ id: "dir-aster", kind: "local" as const, label: aster.label, path: aster.path }],
-    prs: [pr],
-    federation: {
-      ref: { target: { scope: "remote" as const, instanceId: "peer-mac" }, backend: "codex" as const, threadId: "t-fed-77" },
-      instanceLabel: "Mac Studio",
-      peerStatus,
-    },
-  }) as unknown as Parameters<typeof ThreadFactoryActions>[0]["thread"];
-
-  const view = render(
-    <ThreadFactoryActions
-      thread={makeThread("connected")}
-      pr={pr}
-      prs={[pr]}
-      api={api}
-    />,
-  );
-  // Local-only Inspect button is hidden for remote federated threads.
-  expect(screen.queryByRole("button", { name: /Read checks/ })).toBeNull();
-  expect(screen.getByText(/Factory · #77 · Mac Studio/)).toBeVisible();
-  await click(screen.getByRole("button", { name: "Read-only review in this thread" }));
-  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-    backend: "codex",
-    threadId: "t-fed-77",
-    federationTarget: { scope: "remote", instanceId: "peer-mac" },
-  }));
-
-  view.rerender(
-    <ThreadFactoryActions
-      thread={makeThread("disconnected")}
-      pr={pr}
-      prs={[pr]}
-      api={api}
-    />,
-  );
-  expect(screen.getByText(/Factory · #77 · Mac Studio \(offline\)/)).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Read-only review in this thread" })).toBeNull();
 });
 
 it("updates stale cards and Start-on peer options live when peer connectivity changes while Factory stays focused", async () => {

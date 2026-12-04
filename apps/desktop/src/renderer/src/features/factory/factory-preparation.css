@@ -163,8 +163,16 @@
   flex: 0 1 auto;
 }
 
-/* Where the action goes, said as the action ("Messages its thread · Mac
-   Studio", "New thread · new worktree"). */
+/* The one step this PR gets ("Fix failing CI", "Start managed review"). */
+.factory-preparation-step {
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Where the step goes ("Its thread · Mac Studio", "New thread · new
+   worktree"). */
 .factory-preparation-target {
   display: inline-flex;
   align-items: center;

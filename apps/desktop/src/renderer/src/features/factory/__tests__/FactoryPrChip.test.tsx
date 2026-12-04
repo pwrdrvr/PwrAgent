@@ -136,7 +136,7 @@ describe("Prepare list PR chip", () => {
   it("opens the PR without toggling the row's checkbox, which keeps the PR number and title as its name", () => {
     const windowOpen = vi.spyOn(window, "open").mockImplementation(() => null);
     const items = boardPreparationItems([failingRow()], true, "directory:/aster");
-    render(<FactoryPreparation items={items} submit={vi.fn()} />);
+    render(<FactoryPreparation items={items} submit={vi.fn()} starter={vi.fn() as never} />);
     const checkbox = screen.getByRole("checkbox", { name: "#5022 fix(desktop): keep sidebar scroll position" });
     expect(checkbox).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 \(ready for review · checks failing\)/ }));
@@ -145,7 +145,7 @@ describe("Prepare list PR chip", () => {
     // The row says where the action goes.
     expect(screen.getByText("New thread · new worktree")).toBeVisible();
     fireEvent.click(checkbox);
-    expect(screen.getByRole("button", { name: "Make 1 merge-ready" }))
+    expect(screen.getByRole("button", { name: "Send 1 next step" }))
       .toHaveAccessibleDescription(/1 new thread · new worktree.*Never merges/);
   });
 });

@@ -1,6 +1,7 @@
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { canonicalRepositoryKeyFromPrUrl, normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
+import { isFactoryPrActionKind, type FactoryPrActionKind } from "./factory-pr-next-action";
 
 export type FactoryHandoffKind = "pr" | "brief" | "policy";
 export type FactoryHandoffDelivery = "started" | "queued" | "new_worktree" | "attention";
@@ -25,6 +26,10 @@ export interface FactoryHandoff {
   acceptedAt: number;
   delivery?: FactoryHandoffDelivery;
   hasFeedback?: boolean;
+  /** The PR head the action was sent for. A new head makes the action new again. */
+  headOid?: string;
+  /** Which next step Factory sent, so reopening a drawer never offers it twice for one head. */
+  action?: FactoryPrActionKind;
 }
 
 const STORAGE_KEY = "pwragent.factory.recentHandoffs.v1";
@@ -45,6 +50,11 @@ export function readFactoryHandoffs(): FactoryHandoff[] {
     const saved: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
     if (!Array.isArray(saved)) return [];
     return saved.slice(0, LIMIT).filter((item): item is FactoryHandoff => {
+      if (item && typeof item === "object" && (typeof item.headOid !== "string" || !isFactoryPrActionKind(item.action))) {
+        // An older receipt, or one without a head, records a handoff but never a sent step.
+        delete item.headOid;
+        delete item.action;
+      }
       if (!item || typeof item !== "object" || typeof item.threadRef !== "string") return false;
       const link = parseThreadUrl(item.threadRef);
       const kind: FactoryHandoffKind = item.kind === "brief" ? "brief" : item.kind === "policy" ? "policy" : "pr";
@@ -68,7 +78,14 @@ export interface FactoryPrHandoffInput {
   instanceLabel?: string;
   pr: { url: string; number: number; title?: string };
   threadRef: string;
-  meta?: { delivery?: FactoryHandoffDelivery; hasFeedback?: boolean };
+  meta?: FactoryHandoffMeta;
+}
+
+export interface FactoryHandoffMeta {
+  delivery?: FactoryHandoffDelivery;
+  hasFeedback?: boolean;
+  headOid?: string;
+  action?: FactoryPrActionKind;
 }
 
 function normalizedPrKey(url: string): string {
@@ -133,6 +150,7 @@ export async function rememberFactoryHandoffs(entries: readonly FactoryPrHandoff
       acceptedAt: now,
       ...(entry.meta?.delivery ? { delivery: entry.meta.delivery } : {}),
       ...(entry.meta?.hasFeedback ? { hasFeedback: true } : {}),
+      ...(entry.meta?.headOid && entry.meta.action ? { headOid: entry.meta.headOid, action: entry.meta.action } : {}),
     });
   }
   if (!receipts.length) return;
@@ -148,9 +166,32 @@ export async function rememberFactoryHandoff(
   projectKey: string | undefined,
   pr: { url: string; number: number; title?: string },
   threadRef: string,
-  meta?: { delivery?: FactoryHandoffDelivery; hasFeedback?: boolean },
+  meta?: FactoryHandoffMeta,
 ): Promise<void> {
   await rememberFactoryHandoffs([{ projectKey, pr, threadRef, meta }]);
+}
+
+/** Looks up the step Factory already sent for a PR at a head. */
+export type FactorySentStepLookup = (prUrl: string, headOid: string | undefined) => FactoryPrActionKind | undefined;
+
+/**
+ * Indexes the persisted handoffs once, so a panel of many PRs looks each one
+ * up without rescanning the history. The record that counts for a PR is its
+ * most recent write: storage keeps the newest first, whatever the clock said.
+ * A different head (a push, a rebase) clears the step.
+ */
+export function factorySentStepIndex(handoffs: readonly FactoryHandoff[]): FactorySentStepLookup {
+  const latestByPr = new Map<string, FactoryHandoff>();
+  for (const item of handoffs) {
+    if (item.kind === "brief" || item.kind === "policy") continue;
+    const key = normalizedPrKey(item.prUrl);
+    if (!latestByPr.has(key)) latestByPr.set(key, item);
+  }
+  return (prUrl, headOid) => {
+    if (!headOid) return undefined;
+    const latest = latestByPr.get(normalizedPrKey(prUrl));
+    return latest?.headOid === headOid ? latest.action : undefined;
+  };
 }
 
 export async function rememberFactoryBriefHandoff(

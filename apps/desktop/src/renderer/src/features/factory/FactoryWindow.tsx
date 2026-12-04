@@ -1112,6 +1112,7 @@ function FactoryBoard(props: {
               openThread={props.openThread}
               projectKey={projectKey}
               submitPreparation={props.submit}
+              startReview={api?.startReview}
               taskStarter={canStart && api && project ? () => factoryTaskStarter(api, project) : undefined}
               onPauseRun={(runId) => void runAutopilotAction({ action: "pause", projectKey, runId })}
               onResumeRun={(runId) => void runAutopilotAction({ action: "resume", projectKey, runId })}
@@ -1222,6 +1223,7 @@ function FactoryBoard(props: {
                       key={project.key}
                       items={preparationItems}
                       submit={props.submit}
+                      startReview={api.startReview}
                       starter={canStart ? () => factoryTaskStarter(api, project) : undefined}
                       openThread={props.openThread}
                       onOpenDecisions={api.listThreadTodos ? () => setTask("decisions") : undefined}
@@ -1385,6 +1387,7 @@ function FactoryBoard(props: {
               openThread={props.openThread}
               projectKey={projectKey}
               submitPreparation={props.submit}
+              startReview={api?.startReview}
               taskStarter={canStart && api && project ? () => factoryTaskStarter(api, project) : undefined}
               onPauseRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "pause", projectKey, runId }) : undefined}
               onResumeRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "resume", projectKey, runId }) : undefined}

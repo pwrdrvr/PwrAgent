@@ -329,8 +329,10 @@ for (const theme of themes) {
       const prepare = queue.getByRole("button", { name: "Prepare", exact: true });
       await prepare.click();
       await queue.getByRole("checkbox", { name: /#401 Fix queue retry/ }).check();
-      await queue.getByRole("checkbox", { name: /#407 Add live Kanban/ }).check();
-      await queue.getByLabel("Feedback for #401").fill("Cover the rate-limit retry path.");
+      // A running thread and a PR ready to land have no step to send.
+      await expect(queue.getByRole("checkbox", { name: /#403 Stream sub-agent terminal output/ })).toBeDisabled();
+      await expect(queue.getByRole("checkbox", { name: /#407 Add live Kanban/ })).toBeDisabled();
+      await queue.getByLabel("Note for #401").fill("Cover the rate-limit retry path.");
       if (captureDir) {
         await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-prepare-${theme}.png`) });
       }
@@ -341,8 +343,8 @@ for (const theme of themes) {
           threadId: request.threadId, backend: "codex", queueStatus: "queued", queueEntryId: `fixture-${request.threadId}`,
         }));
       }, AGENT_SUBMIT_THREAD_REPLY_CHANNEL));
-      await queue.getByRole("button", { name: "Make 2 merge-ready", exact: true }).click();
-      await expect(queue.getByText("Queued in thread", { exact: true })).toHaveCount(2);
+      await queue.getByRole("button", { name: "Send 1 next step", exact: true }).click();
+      await expect(queue.getByText("Queued in thread", { exact: true })).toHaveCount(1);
       // Board, not a second Prepare click, returns from a task view.
       await queue.getByRole("group", { name: "Project view" }).getByRole("button", { name: "Board", exact: true }).click();
       await expect(prepare).toHaveAttribute("aria-pressed", "false");
