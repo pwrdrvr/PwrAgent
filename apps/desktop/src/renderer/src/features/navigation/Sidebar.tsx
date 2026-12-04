@@ -18,7 +18,7 @@ import {
   isNavigationReactionFilterActive,
   passesNavigationReactionFilter,
 } from "@pwragent/shared/navigation-reaction-filter";
-import { EmojiFilterActiveStrip } from "./EmojiFilterStrip";
+import { EmojiFilterActiveStrip } from "./EmojiFilterChips";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { useThreadPullRequestAttachments } from "../../lib/useThreadPullRequestAttachments";
 import {

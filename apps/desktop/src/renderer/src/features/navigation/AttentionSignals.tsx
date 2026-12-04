@@ -9,7 +9,7 @@ import { SignalCount } from "../../components/SignalCount";
 import { BanIcon, HelpCircleIcon, PlanIcon, ShieldIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
-import { EmojiFilterCardSection } from "./EmojiFilterStrip";
+import { EmojiFilterCardSection } from "./EmojiFilterChips";
 import {
   formatActiveThreadCount,
   formatLocalActiveThreadCount,

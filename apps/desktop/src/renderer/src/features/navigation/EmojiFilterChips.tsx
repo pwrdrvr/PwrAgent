@@ -13,9 +13,9 @@ import {
 } from "@pwragent/shared/navigation-reaction-filter";
 
 /** Chips the card shows before the rest fold behind "+N". */
-export const EMOJI_FILTER_STRIP_LIMIT = 4;
+export const EMOJI_FILTER_CARD_LIMIT = 4;
 
-export type EmojiFilterStripModel = {
+export type EmojiFilterChipModel = {
   shown: NavigationReactionFacet[];
   folded: NavigationReactionFacet[];
   /**
@@ -36,11 +36,11 @@ export type EmojiFilterStripModel = {
  * the limit or after its last thread lost it (as a 0), so an active filter
  * can always be seen and turned off.
  */
-export function emojiFilterStripModel(
+export function emojiFilterChipModel(
   facets: readonly NavigationReactionFacet[],
   filter: NavigationReactionFilter | undefined,
-  limit = EMOJI_FILTER_STRIP_LIMIT,
-): EmojiFilterStripModel {
+  limit = EMOJI_FILTER_CARD_LIMIT,
+): EmojiFilterChipModel {
   const shown = facets.slice(0, limit);
   const shownKeys = new Set(shown.map((facet) => navigationReactionKey(facet.emoji)));
   for (const emoji of navigationReactionFilterEmoji(filter)) {
@@ -143,7 +143,7 @@ function EmojiFilterChips(props: {
   inert?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const model = emojiFilterStripModel(props.facets, props.filter);
+  const model = emojiFilterChipModel(props.facets, props.filter);
   const chips = expanded ? model.all : model.shown;
   return (
     <div className="emoji-filter__chips">
