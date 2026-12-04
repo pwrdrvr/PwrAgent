@@ -4879,10 +4879,6 @@ export class AcpBackendAdapter {
     const client = new AcpAgentClient({
       backendId: agent.backendId,
       clientCapabilities: { clientInfo: readAcpClientInfo() },
-      terminalBaseEnv: buildAcpChildProcessEnv(
-        stripParentPwrAgentDevAndElectronEnv(process.env),
-        agent.launchDescriptor.env,
-      ),
       resolveTerminalBaseEnv: async () =>
         buildAcpChildProcessEnv(
           stripParentPwrAgentDevAndElectronEnv(

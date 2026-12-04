@@ -44,13 +44,15 @@ export async function readAntigravityHeadlessUsageJson(
   processOptions: AntigravityHeadlessUsageProcessOptions = {},
 ): Promise<unknown | undefined> {
   if (signal.aborted) return undefined;
+  const baseEnv = processOptions.baseEnv ?? await resolveHostSpawnEnv();
+  if (signal.aborted) return undefined;
   // The companion CLI uses the same sign-in and installed binary as agy acp.
   // A scratch cwd keeps the read out of the project and its local configuration.
   const cwd = await mkdtemp(path.join(tmpdir(), "pwragent-agy-usage-"));
-  const baseEnv = processOptions.baseEnv ?? await resolveHostSpawnEnv();
   const env = buildPwrAgentChildProcessEnv(baseEnv, launch.env);
   const platform = processOptions.platform ?? process.platform;
   try {
+    if (signal.aborted) return undefined;
     const hold = platform === "win32"
       ? undefined
       : await holdAntigravityExecutable(

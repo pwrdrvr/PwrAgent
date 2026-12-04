@@ -305,6 +305,8 @@ export class AcpClientTerminalHost {
   private readonly resolveBaseEnv?: AcpClientTerminalHostOptions["resolveBaseEnv"];
   private onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
   private globalRetainedBytes = 0;
+  private disposed = false;
+  private readonly sessionDisposalGenerations = new Map<string, number>();
 
   constructor(options: AcpClientTerminalHostOptions = {}) {
     this.spawnProcess = options.spawn ?? spawn;
@@ -334,6 +336,9 @@ export class AcpClientTerminalHost {
     workspaceRoots: string[];
     approved?: boolean;
   }): Promise<AcpClientTerminalCreateResult> {
+    if (this.disposed) {
+      return { outcome: "denied", reason: "terminal-host-disposed" };
+    }
     if (request.approvalPolicy === "deny-all") {
       return { outcome: "denied", reason: "policy-deny-all" };
     }
@@ -359,6 +364,18 @@ export class AcpClientTerminalHost {
       };
     }
 
+    const sessionGeneration = this.sessionDisposalGenerations.get(request.sessionId) ?? 0;
+    const baseEnv = this.explicitBaseEnv
+      ?? (await this.resolveBaseEnv?.())
+      ?? await resolveHostSpawnEnv();
+
+    if (this.disposed) {
+      return { outcome: "denied", reason: "terminal-host-disposed" };
+    }
+    if ((this.sessionDisposalGenerations.get(request.sessionId) ?? 0) !== sessionGeneration) {
+      return { outcome: "denied", reason: "session-disposed" };
+    }
+
     let liveCount = 0;
     let unreleasedCount = 0;
     for (const record of this.terminals.values()) {
@@ -374,9 +391,6 @@ export class AcpClientTerminalHost {
 
     const byteLimit = clampOutputByteLimit(request.outputByteLimit);
     const terminalId = `acp-term-${randomUUID()}`;
-    const baseEnv = (await this.resolveBaseEnv?.())
-      ?? this.explicitBaseEnv
-      ?? await resolveHostSpawnEnv();
     const env = buildTerminalChildEnv(baseEnv, request.env);
     const args = request.args ?? [];
     const child = this.spawnProcess(request.command, args, {
@@ -582,6 +596,10 @@ export class AcpClientTerminalHost {
   }
 
   async disposeSession(sessionId: string): Promise<void> {
+    this.sessionDisposalGenerations.set(
+      sessionId,
+      (this.sessionDisposalGenerations.get(sessionId) ?? 0) + 1,
+    );
     const matching = [...this.terminals.values()].filter(
       (record) => record.sessionId === sessionId,
     );
@@ -600,6 +618,7 @@ export class AcpClientTerminalHost {
   }
 
   async disposeAll(): Promise<void> {
+    this.disposed = true;
     const all = [...this.terminals.values()];
     await Promise.all(all.map(async (record) => {
       this.clearOutputNotifyTimer(record);

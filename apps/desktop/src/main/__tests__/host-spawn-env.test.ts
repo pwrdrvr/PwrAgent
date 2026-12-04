@@ -6,6 +6,7 @@ import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AcpClientTerminalHost, type AcpClientTerminalSpawn } from "../acp/acp-client-terminals";
 import { AcpStdioJsonRpcTransport, type AcpStdioSpawn } from "../acp/acp-stdio-transport";
+import { readAntigravityHeadlessUsageJson } from "../acp/antigravity-usage";
 import { bundledGitEnvironment, isInsideDirectory, isPwrAgentGitPath } from "../bundled-git";
 import {
   getHostSpawnEnvResolver,
@@ -227,4 +228,142 @@ describe("centralized host spawn environment", () => {
       }
     },
   );
+
+  it("enforces maxLiveTerminals atomically across concurrent async env resolution and blocks post-disposal spawns", async () => {
+    const root = makeTempRoot("pwragent-acp-term-toctou-");
+    const envGate = Promise.withResolvers<NodeJS.ProcessEnv>();
+    const spawn = vi.fn<AcpClientTerminalSpawn>(
+      () => new MockChildProcess() as unknown as ReturnType<AcpClientTerminalSpawn>,
+    );
+    const host = new AcpClientTerminalHost({
+      spawn,
+      maxLiveTerminals: 1,
+      resolveBaseEnv: () => envGate.promise,
+    });
+    try {
+      const first = host.createTerminal({
+        sessionId: "sess-1",
+        command: "echo",
+        args: ["1"],
+        cwd: root,
+        executionMode: "full-access",
+        workspaceRoots: [root],
+      });
+      const second = host.createTerminal({
+        sessionId: "sess-1",
+        command: "echo",
+        args: ["2"],
+        cwd: root,
+        executionMode: "full-access",
+        workspaceRoots: [root],
+      });
+      envGate.resolve({ PATH: "/usr/bin:/bin" });
+      const results = await Promise.all([first, second]);
+      expect(results.filter((r) => r.outcome === "allowed")).toHaveLength(1);
+      expect(results.filter((r) => r.outcome === "denied" && r.reason === "live-terminal-limit-exceeded")).toHaveLength(1);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.disposeAll();
+    }
+
+    // Session disposal while env lookup is in flight must prevent spawn.
+    const sessionGate = Promise.withResolvers<NodeJS.ProcessEnv>();
+    const sessionSpawn = vi.fn<AcpClientTerminalSpawn>(
+      () => new MockChildProcess() as unknown as ReturnType<AcpClientTerminalSpawn>,
+    );
+    const sessionHost = new AcpClientTerminalHost({
+      spawn: sessionSpawn,
+      resolveBaseEnv: () => sessionGate.promise,
+    });
+    try {
+      const pending = sessionHost.createTerminal({
+        sessionId: "sess-disposed",
+        command: "echo",
+        cwd: root,
+        executionMode: "full-access",
+        workspaceRoots: [root],
+      });
+      await sessionHost.disposeSession("sess-disposed");
+      sessionGate.resolve({ PATH: "/usr/bin:/bin" });
+      expect(await pending).toEqual({ outcome: "denied", reason: "session-disposed" });
+      expect(sessionSpawn).not.toHaveBeenCalled();
+    } finally {
+      await sessionHost.disposeAll();
+    }
+
+    // Host disposal while env lookup is in flight must prevent spawn.
+    const hostGate = Promise.withResolvers<NodeJS.ProcessEnv>();
+    const disposedSpawn = vi.fn<AcpClientTerminalSpawn>(
+      () => new MockChildProcess() as unknown as ReturnType<AcpClientTerminalSpawn>,
+    );
+    const disposedHost = new AcpClientTerminalHost({
+      spawn: disposedSpawn,
+      resolveBaseEnv: () => hostGate.promise,
+    });
+    const pendingHost = disposedHost.createTerminal({
+      sessionId: "sess-1",
+      command: "echo",
+      cwd: root,
+      executionMode: "full-access",
+      workspaceRoots: [root],
+    });
+    await disposedHost.disposeAll();
+    hostGate.resolve({ PATH: "/usr/bin:/bin" });
+    expect(await pendingHost).toEqual({ outcome: "denied", reason: "terminal-host-disposed" });
+    expect(disposedSpawn).not.toHaveBeenCalled();
+  });
+
+  it("gives explicit baseEnv precedence over resolveBaseEnv in AcpClientTerminalHost", async () => {
+    const root = makeTempRoot("pwragent-acp-term-precedence-");
+    const resolveBaseEnv = vi.fn(async () => ({ FROM_RESOLVER: "1", PATH: "/resolver/bin" }));
+    const spawn = vi.fn<AcpClientTerminalSpawn>(
+      () => new MockChildProcess() as unknown as ReturnType<AcpClientTerminalSpawn>,
+    );
+    const host = new AcpClientTerminalHost({
+      spawn,
+      baseEnv: { FROM_EXPLICIT: "1", PATH: "/explicit/bin" },
+      resolveBaseEnv,
+    });
+    try {
+      const result = await host.createTerminal({
+        sessionId: "sess-1",
+        command: "echo",
+        cwd: root,
+        executionMode: "full-access",
+        workspaceRoots: [root],
+      });
+      expect(result.outcome).toBe("allowed");
+      expect(resolveBaseEnv).not.toHaveBeenCalled();
+      expect(spawn.mock.calls[0]?.[2].env).toMatchObject({
+        FROM_EXPLICIT: "1",
+        PATH: "/explicit/bin",
+      });
+      expect(spawn.mock.calls[0]?.[2].env).not.toHaveProperty("FROM_RESOLVER");
+    } finally {
+      await host.disposeAll();
+    }
+  });
+
+  it("stops before spawning when aborted while awaiting host env in readAntigravityHeadlessUsageJson", async () => {
+    const controller = new AbortController();
+    const envGate = Promise.withResolvers<NodeJS.ProcessEnv>();
+    setHostSpawnEnvResolver(() => envGate.promise);
+    const spawn = vi.fn();
+    const pending = readAntigravityHeadlessUsageJson(
+      {
+        backendId: "acp:antigravity",
+        registryId: "antigravity",
+        distributionKind: "local",
+        command: "/nonexistent/agy",
+        args: ["acp"],
+        env: {},
+      },
+      controller.signal,
+      { spawn },
+    );
+    controller.abort();
+    envGate.resolve({ PATH: "/usr/bin:/bin" });
+    expect(await pending).toBeUndefined();
+    expect(spawn).not.toHaveBeenCalled();
+  });
 });
