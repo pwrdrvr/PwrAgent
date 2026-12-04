@@ -231,11 +231,16 @@ export function UsageActivity({ desktopApi, initialProvider }: {
     ? [...usageAccounts, rememberedAccount] : usageAccounts;
   const accountLabels = new Map(accountChoices.map((account) => [account.key, account.label]));
   // Spend per account over the whole period, for the account menu.
-  const accountCosts = new Map<string, number>();
-  for (const row of allSummary?.groups.flatMap((group) => group.rows) ?? []) {
-    const key = usageAccountKey(row);
-    accountCosts.set(key, (accountCosts.get(key) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
-  }
+  const accountCosts = useMemo(() => {
+    const costs = new Map<string, number>();
+    for (const group of allSummary?.groups ?? []) {
+      for (const row of group.rows) {
+        const key = usageAccountKey(row);
+        costs.set(key, (costs.get(key) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
+      }
+    }
+    return costs;
+  }, [allSummary]);
   // Spend by account, and the account on each thread row, only when there is more than one to tell apart.
   const multipleAccounts = accountCosts.size > 1;
   // Deduplicate before filtering: an unkeyed monitor copy must not become a
@@ -422,42 +427,45 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   }, [discoverPeers]);
 
   const accountRows = summary?.groups.flatMap((group) => group.rows) ?? [];
-  const included = scopedSummary?.groups.flatMap((group) => group.rows) ?? [];
+  const included = useMemo(() => scopedSummary?.groups.flatMap((group) => group.rows) ?? [], [scopedSummary]);
   const instances = (snapshot?.sources ?? []).filter((source) => source.data).length;
   const shownDimension: UsageDimension = (dimension === "instance" && instances < 2) || (dimension === "account" && !multipleAccounts)
     ? "thread" : dimension;
   // The five most expensive threads (or models, providers, instances) get
   // chart colors; a thread keeps its color in every row, strip, and legend entry.
-  const seriesIndex = new Map(shownDimension === "thread"
-    ? (scopedSummary?.groups ?? []).slice(0, USAGE_SERIES).map((group, index) => [group.key, index]) : []);
-  const rowSeries = new Map<OwnedUsageRow, number>();
-  let facets: Array<{ value: string; cost: number }> = [];
-  if (shownDimension === "thread") {
-    for (const group of scopedSummary?.groups ?? []) {
-      const index = seriesIndex.get(group.key);
-      if (index !== undefined) for (const row of group.rows) rowSeries.set(row, index);
+  const { seriesIndex, rowSeries, facets, rowThread } = useMemo(() => {
+    const seriesIndex = new Map(shownDimension === "thread"
+      ? (scopedSummary?.groups ?? []).slice(0, USAGE_SERIES).map((group, index) => [group.key, index]) : []);
+    const nextRowSeries = new Map<OwnedUsageRow, number>();
+    let nextFacets: Array<{ value: string; cost: number }> = [];
+    if (shownDimension === "thread") {
+      for (const group of scopedSummary?.groups ?? []) {
+        const index = seriesIndex.get(group.key);
+        if (index !== undefined) for (const row of group.rows) nextRowSeries.set(row, index);
+      }
+    } else {
+      const costs = new Map<string, number>();
+      for (const row of included) {
+        const value = usageDimensionValue(row, shownDimension);
+        costs.set(value, (costs.get(value) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
+      }
+      nextFacets = [...costs].map(([value, cost]) => ({ value, cost })).sort((a, b) => b.cost - a.cost);
+      const index = new Map(nextFacets.slice(0, USAGE_SERIES).map((item, position) => [item.value, position]));
+      for (const row of included) {
+        const position = index.get(usageDimensionValue(row, shownDimension));
+        if (position !== undefined) nextRowSeries.set(row, position);
+      }
     }
-  } else {
-    const costs = new Map<string, number>();
-    for (const row of included) {
-      const value = usageDimensionValue(row, shownDimension);
-      costs.set(value, (costs.get(value) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
-    }
-    facets = [...costs].map(([value, cost]) => ({ value, cost })).sort((a, b) => b.cost - a.cost);
-    const index = new Map(facets.slice(0, USAGE_SERIES).map((item, position) => [item.value, position]));
-    for (const row of included) {
-      const position = index.get(usageDimensionValue(row, shownDimension));
-      if (position !== undefined) rowSeries.set(row, position);
-    }
-  }
+    // A bucket member is the row's thread, model, provider or instance; its
+    // thread is the group it rolls up to, so a helper counts as its parent.
+    const nextRowThread = new Map((scopedSummary?.groups ?? []).flatMap((group) => group.rows.map((row) => [row, group.key] as const)));
+    return { seriesIndex, rowSeries: nextRowSeries, facets: nextFacets, rowThread: nextRowThread };
+  }, [scopedSummary, included, shownDimension]);
   const activeFacet = shownDimension !== "thread" && facet !== undefined && facets.some((item) => item.value === facet) ? facet : undefined;
-  // A bucket member is the row's thread, model, provider or instance; its
-  // thread is the group it rolls up to, so a helper counts as its parent.
-  const rowThread = new Map((scopedSummary?.groups ?? []).flatMap((group) => group.rows.map((row) => [row, group.key] as const)));
-  const buckets = snapshot ? usageCompletionBuckets(included, snapshot.from, snapshot.to, (row) => rowSeries.get(row), (row) => {
+  const buckets = useMemo(() => snapshot ? usageCompletionBuckets(included, snapshot.from, snapshot.to, (row) => rowSeries.get(row), (row) => {
     const thread = rowThread.get(row) ?? "";
     return { key: shownDimension === "thread" ? thread : usageDimensionValue(row, shownDimension), thread };
-  }) : undefined;
+  }) : undefined, [snapshot, included, rowSeries, rowThread, shownDimension]);
   const selectedInterval = bucket === undefined ? undefined : buckets?.[bucket];
   const clearOverviewFilters = () => {
     setProviderFilters({});
@@ -467,16 +475,16 @@ export function UsageActivity({ desktopApi, initialProvider }: {
     ...Object.entries(providerFilters).map(([label, mode]) => `${mode === "include" ? "+" : "−"}${label}`),
     ...Object.entries(modelFilters).map(([name, mode]) => `${mode === "include" ? "+" : "−"}${name}`),
   ].join(", ");
-  const filteredSummary = snapshot && (selectedInterval || activeFacet !== undefined)
+  const filteredSummary = useMemo(() => snapshot && (selectedInterval || activeFacet !== undefined)
     ? summarizeUsageActivity(included.filter((row) => (!selectedInterval
       || (row.line.completedAt! >= selectedInterval.from && row.line.completedAt! < selectedInterval.to))
       && (activeFacet === undefined || usageDimensionValue(row, shownDimension as Exclude<UsageDimension, "thread">) === activeFacet)),
     snapshot.from, snapshot.to)
-    : scopedSummary;
+    : scopedSummary, [snapshot, scopedSummary, included, selectedInterval, activeFacet, shownDimension]);
   const matches = (text: string) => text.toLocaleLowerCase().includes(search.toLocaleLowerCase());
   const groups = [...(filteredSummary?.groups ?? [])].filter((group) => matches(`${group.title} ${group.rows[0].owner} ${group.rows[0].line.threadId}`))
     .sort((a, b) => sort === "tokens" ? (b.uncached + b.cached + b.output) - (a.uncached + a.cached + a.output)
-      : sort === "recent" ? Math.max(...b.rows.map((row) => row.line.completedAt!)) - Math.max(...a.rows.map((row) => row.line.completedAt!)) : b.cost - a.cost);
+      : sort === "recent" ? b.latestCompletedAt - a.latestCompletedAt : b.cost - a.cost);
   const excluded = (summary?.excluded ?? []).filter((row) => matches(`${row.title} ${row.owner}`));
   const total = summary?.groups.reduce((value, group) => value + group.cost, 0) ?? 0;
   const failures = (snapshot?.sources ?? []).filter((source) => source.error)

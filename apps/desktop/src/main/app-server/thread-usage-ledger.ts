@@ -976,12 +976,21 @@ export class ThreadUsageLedger {
   async persistReplayUsageLines(
     replay: AppServerThreadReplay,
   ): Promise<void> {
+    const lines = collectThreadUsageLinesFromReplay(replay);
+    if (lines.length === 0) {
+      return;
+    }
+    for (const line of lines) {
+      logUnpricedThreadUsageLine(line);
+    }
+    if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
+      await this.context.stores.usage.upsertThreadUsageLines({ lines, fromReplay: true });
+      return;
+    }
     if (typeof this.context.stores.usage.upsertThreadUsageLine !== "function") {
       return;
     }
-    const lines = collectThreadUsageLinesFromReplay(replay);
     for (const line of lines) {
-      logUnpricedThreadUsageLine(line);
       await this.context.stores.usage.upsertThreadUsageLine({ line, fromReplay: true });
     }
   }

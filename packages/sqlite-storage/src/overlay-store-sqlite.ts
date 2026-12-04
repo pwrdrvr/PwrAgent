@@ -74,6 +74,7 @@ import { ThreadDependencyStore } from "./thread-dependency-store";
 import { readTokenMiserLegacyReplayCounts } from "./token-miser-legacy-replays";
 import { prepareSubthreadGroup } from "./subthread-group-sqlite";
 import { ThreadUsageActivityTable } from "./thread-usage-activities";
+import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 import { CodexEnvironmentLiveOutput } from "./codex-environment-live-output";
 import type {
   NavigationLaunchpadAgent,
@@ -1030,8 +1031,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }>();
 
   private usageActivityCache?: {
-    from: number; to: number; dataVersion: number; changes: number;
-    activity: { rows: UsageActivityRow[]; truncated: boolean; limitHistory: UsageLimitObservation[] };
+    dataVersion: number;
+    activityVersion: number;
+    entries: Map<string, { rows: UsageActivityRow[]; truncated: boolean; limitHistory: UsageLimitObservation[] }>;
   };
 
   private readonly knownNavigationKeys = new WeakMap<string[], ReadonlySet<string>>();
@@ -2590,10 +2592,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       );
     };
     const unchangedSummaries = new Map<string, ThreadPricingSummary>();
+    let preserveLiveSelect: BetterSqlite3.Statement | undefined;
+    let preserveLiveUpdate: BetterSqlite3.Statement | undefined;
+    let supersedeLiveUpdate: BetterSqlite3.Statement | undefined;
     let usageTurnUpsert: BetterSqlite3.Statement | undefined;
     let usageLineUpsert: BetterSqlite3.Statement | undefined;
     let liveUsageLineUpdate: BetterSqlite3.Statement | undefined;
     let liveUsageLineTouch: BetterSqlite3.Statement | undefined;
+    let anyMutation = false;
     const upsertLine = (
       inputLine: ThreadUsageLineRecord,
     ): ThreadUsageLineRecord => {
@@ -2627,8 +2633,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         (line.source === "hydration" || line.source === "backfill") &&
         line.turnId &&
         line.scope !== "turn"
-          ? this.stateDb.raw
-              .prepare(
+          ? ((preserveLiveSelect ??= this.stateDb.raw.prepare(
                 `SELECT usage_line_id
                  FROM thread_usage_lines
                  WHERE provider = ?
@@ -2640,17 +2645,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
                    AND (turn_usage_attributed IS NULL OR turn_usage_attributed = 1)
                  ORDER BY updated_at DESC
                  LIMIT 1`,
-              )
-              .get(
+              )).get(
                 line.provider,
                 line.backend,
                 line.threadId,
                 line.turnId,
-              ) as { usage_line_id: string } | undefined
+              ) as { usage_line_id: string } | undefined)
           : undefined;
       if (preservedLiveTurnAggregate) {
-        this.stateDb.raw
-          .prepare(
+        const { changes } = (preserveLiveUpdate ??= this.stateDb.raw.prepare(
             `UPDATE thread_usage_lines
              SET status = CASE
                    WHEN usage_line_id = ? THEN 'pending'
@@ -2662,12 +2665,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
                AND thread_id = ?
                AND turn_id = ?
                AND (
-                 usage_line_id = ?
-                 OR source = 'hydration'
-                 OR source = 'backfill'
+                 (usage_line_id = ? AND status != 'pending')
+                 OR (usage_line_id != ? AND (source = 'hydration' OR source = 'backfill') AND status != 'superseded')
                )`,
-          )
-          .run(
+          )).run(
             preservedLiveTurnAggregate.usage_line_id,
             now,
             line.provider,
@@ -2675,14 +2676,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             line.threadId,
             line.turnId,
             preservedLiveTurnAggregate.usage_line_id,
+            preservedLiveTurnAggregate.usage_line_id,
           );
+        if (changes > 0) anyMutation = true;
         line = { ...line, status: "superseded" };
       } else if (
         (line.source === "hydration" || line.source === "backfill") &&
         line.turnId
       ) {
-        this.stateDb.raw
-          .prepare(
+        const { changes } = (supersedeLiveUpdate ??= this.stateDb.raw.prepare(
             `UPDATE thread_usage_lines
              SET status = 'superseded', updated_at = ?
              WHERE provider = ?
@@ -2690,9 +2692,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
                AND thread_id = ?
                AND turn_id = ?
                AND source = 'live'
+               AND status != 'superseded'
                AND usage_line_id != ?`,
-          )
-          .run(
+          )).run(
             now,
             line.provider,
             line.backend,
@@ -2700,12 +2702,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             line.turnId,
             line.usageLineId,
           );
+        if (changes > 0) anyMutation = true;
       }
       const rowParams = toThreadUsageLineRowParams(line);
       // A billing refresh usually leaves turn metadata unchanged. Avoid
       // touching the turn and its indexes for an updated_at-only refresh.
-      const { changes: turnChanges } = (usageTurnUpsert ??= this.stateDb.raw.prepare(
-          `INSERT INTO thread_usage_turns (
+      // Turn-less OpenAI Decisions monitor batches carry no turn metadata;
+      // omitting their turn row avoids dead rows and index writes.
+      const turnChanges = rowParams.usageTurnId !== null
+        ? (usageTurnUpsert ??= this.stateDb.raw.prepare(
+            `INSERT INTO thread_usage_turns (
             usage_turn_id,
             provider,
             backend,
@@ -2819,27 +2825,32 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             OR (excluded.final_context_tokens IS NOT NULL AND thread_usage_turns.final_context_tokens IS NOT excluded.final_context_tokens)
             OR (excluded.peak_context_tokens IS NOT NULL AND (thread_usage_turns.peak_context_tokens IS NULL OR excluded.peak_context_tokens > thread_usage_turns.peak_context_tokens))
             OR (excluded.model_context_window IS NOT NULL AND thread_usage_turns.model_context_window IS NOT excluded.model_context_window)`,
-      )).run(rowParams);
+          )).run(rowParams).changes
+        : 0;
+      if (turnChanges > 0) anyMutation = true;
 
-      if (line.source === "live" && line.scope === "turn" && line.turnId
-        && !params.fromReplay && existingRow
-        && usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_STABLE_BINDINGS)
-      ) {
+      if (existingRow && usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_STABLE_BINDINGS)) {
         const changedReplayTally = THREAD_USAGE_LINE_REPLAY_BINDINGS.some(([column, parameter]) =>
           rowParams[parameter] !== null && existingRow[column] !== rowParams[parameter],
         );
         if (changedReplayTally || !usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_ACCOUNTING_BINDINGS)) {
           (liveUsageLineUpdate ??= this.stateDb.raw.prepare(UPDATE_LIVE_THREAD_USAGE_SQL)).run(rowParams);
-        } else if (turnChanges > 0 && existingRow.updated_at !== rowParams.updatedAt) {
+          anyMutation = true;
+        } else if (
+          line.source === "live" && line.scope === "turn" && line.turnId
+          && !params.fromReplay && turnChanges > 0 && existingRow.updated_at !== rowParams.updatedAt
+        ) {
           // Startup repair uses the line timestamp to detect recent usage.
           // A genuine metadata change is a fresh observation even when the
           // accounting values match. Exact repeats skip both writes.
           (liveUsageLineTouch ??= this.stateDb.raw.prepare(
             "UPDATE thread_usage_lines SET updated_at = @updatedAt WHERE usage_line_id = @usageLineId",
           )).run(rowParams);
+          anyMutation = true;
         }
       } else {
         (usageLineUpsert ??= this.stateDb.raw.prepare(THREAD_USAGE_LINE_UPSERT_SQL)).run(rowParams);
+        anyMutation = true;
       }
 
       if (existing?.totalTokens === 0 && line.totalTokens > 0) {
@@ -2939,7 +2950,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     });
 
     const summaries = upsert();
-    if (params.fromReplay && summaryTargets.size) this.pricingRepairGeneration++;
+    if (params.fromReplay && anyMutation && summaryTargets.size) this.pricingRepairGeneration++;
     return { lines, summaries };
   }
 
@@ -3400,21 +3411,45 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }> {
     validateUsageActivityWindow(request);
     const db = this.stateDb.raw;
-    // total_changes catches local SQL, including title and automation writes;
-    // data_version catches every other connection, including older builds.
+    // Table-scoped TEMP triggers track only the tables materializeUsageActivity
+    // reads, so unrelated writes (overlays, meta, tool invocations, PR status)
+    // do not bust the cache; data_version catches every other connection.
     // Never cache a transaction's snapshot or expose a cached object to callers.
     const dataVersion = db.pragma("data_version", { simple: true }) as number;
-    const { changes } = db.prepare("SELECT total_changes() AS changes").get() as { changes: number };
+    const activityVersion = sqliteUsageActivityChangeVersion(db);
+    const windowKey = `${request.from}:${request.to}`;
     const cached = this.usageActivityCache;
-    if (!db.inTransaction && cached && cached.from === request.from && cached.to === request.to
-      && cached.dataVersion === dataVersion && cached.changes === changes) {
-      return structuredClone(cached.activity);
+    if (
+      !db.inTransaction
+      && activityVersion !== undefined
+      && cached
+      && cached.dataVersion === dataVersion
+      && cached.activityVersion === activityVersion
+    ) {
+      const hit = cached.entries.get(windowKey);
+      if (hit) {
+        cached.entries.delete(windowKey);
+        cached.entries.set(windowKey, hit);
+        return structuredClone(hit);
+      }
     }
     // The version checks and all dependent reads share one read snapshot.
     // A writer committing between the checks and BEGIN only invalidates the
     // cache early on the next read; it cannot leave stale data cached as current.
     const activity = db.transaction(() => this.materializeUsageActivity(request))();
-    if (!db.inTransaction) this.usageActivityCache = { ...request, dataVersion, changes, activity };
+    if (!db.inTransaction && activityVersion !== undefined) {
+      const entries = cached && cached.dataVersion === dataVersion && cached.activityVersion === activityVersion
+        ? cached.entries
+        : new Map<string, { rows: UsageActivityRow[]; truncated: boolean; limitHistory: UsageLimitObservation[] }>();
+      entries.delete(windowKey);
+      entries.set(windowKey, activity);
+      while (entries.size > 8) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      this.usageActivityCache = { dataVersion, activityVersion, entries };
+    }
     return structuredClone(activity);
   }
 
@@ -3424,97 +3459,167 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     type ActivityRow = ThreadUsageLineRow & {
       activity_started_at: number | null; activity_completed_at: number | null;
       activity_rate_limit_snapshot: string | null;
+      rollup_count?: number;
     };
-    // Read PwrAgent's ledger once, without parent-thread joins that duplicate
-    // helper costs. Candidate timestamps are not used to apportion turn cost.
+    type CombinedActivityRow = ThreadUsageLineRow & {
+      activity_started_at: number | null;
+      activity_completed_at: number | null;
+      activity_rate_limit_snapshot: string | null;
+      row_updated_at: number;
+      rollup_count: number | null;
+      sum_input_tokens: number | null;
+      sum_cached_input_tokens: number | null;
+      sum_uncached_input_tokens: number | null;
+      sum_cache_write_input_tokens: number | null;
+      sum_output_tokens: number | null;
+      sum_reasoning_output_tokens: number | null;
+      sum_total_tokens: number | null;
+      sum_cached_input_cost_micros: number | null;
+      sum_uncached_input_cost_micros: number | null;
+      sum_cache_write_input_cost_micros: number | null;
+      sum_output_cost_micros: number | null;
+      sum_total_cost_micros: number | null;
+    };
+    // Read PwrAgent's ledger once in a single scan, without parent-thread joins
+    // that duplicate helper costs. Candidate timestamps are not used to
+    // apportion turn cost.
     //
     // A monitor line is written already finalized and never gets a completion
     // time, so its write time is its completion. An open row whose last update
     // predates the window recorded no usage inside it: a turn whose completion
     // was never observed would otherwise match every later window.
     //
-    // Background helpers (Token Miser, title generation) write one monitor
-    // line per run, hundreds a day, each worth a fraction of a cent. The
-    // contained ones are read separately and rolled up per parent thread, so
-    // they cannot spend the row bound meant for turns.
-    const rows = this.stateDb.raw.prepare(`
-      SELECT l.*, COALESCE(t.started_at, l.created_at) AS activity_started_at,
-        COALESCE(t.completed_at, l.completed_at,
-          CASE WHEN l.scope = 'monitor' AND l.status = 'finalized' THEN l.created_at END) AS activity_completed_at,
-        t.rate_limit_snapshot AS activity_rate_limit_snapshot
-      FROM thread_usage_lines l
-        LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
-       WHERE l.status != 'superseded'
-         AND activity_started_at < @to
-         AND CASE WHEN activity_completed_at IS NULL THEN l.updated_at >= @from
-                  ELSE activity_completed_at >= @from END
-         AND NOT (l.scope = 'monitor' AND l.status = 'finalized'
-           AND COALESCE(l.source_item_id, '') LIKE 'system:%'
-           AND activity_started_at >= @from AND activity_completed_at < @to)
-       ORDER BY l.updated_at DESC, l.usage_line_id
-       LIMIT 5001
-    `).all({ from: request.from, to: request.to }) as ActivityRow[];
-    // Aggregate in SQLite. Only one representative ledger row per group
-    // crosses into JS, including in a window containing thousands of helpers.
-    const helperRows = this.stateDb.raw.prepare(`
-      WITH candidates AS (
-        SELECT l.*,
+    // Background helpers (Token Miser, title generation, Factory decisions)
+    // write monitor lines that are aggregated in SQLite from the same window
+    // scan so they cannot spend the 5,000-row bound meant for turns and only
+    // one representative ledger row per group crosses into JS.
+    const combined = this.stateDb.raw.prepare(`
+      WITH windowed AS MATERIALIZED (
+        SELECT l.usage_line_id, l.backend, l.provider, l.thread_id, l.parent_thread_id,
+          l.source, l.source_item_id, l.scope, l.status, l.model, l.price_status, l.currency,
+          l.account_key, l.updated_at,
+          l.input_tokens, l.cached_input_tokens, l.uncached_input_tokens, l.cache_write_input_tokens,
+          l.output_tokens, l.reasoning_output_tokens, l.total_tokens,
+          l.cached_input_cost_micros, l.uncached_input_cost_micros, l.cache_write_input_cost_micros,
+          l.output_cost_micros, l.total_cost_micros,
           COALESCE(t.started_at, l.created_at) AS activity_started_at,
-          COALESCE(t.completed_at, l.completed_at, l.created_at) AS activity_completed_at
+          COALESCE(t.completed_at, l.completed_at,
+            CASE WHEN l.scope = 'monitor' AND l.status = 'finalized' THEN l.created_at END) AS activity_completed_at,
+          t.rate_limit_snapshot AS activity_rate_limit_snapshot,
+          (l.scope = 'monitor' AND l.status = 'finalized'
+            AND COALESCE(l.source_item_id, '') LIKE 'system:%'
+            AND COALESCE(t.started_at, l.created_at) >= @from
+            AND COALESCE(t.completed_at, l.completed_at, l.created_at) < @to) AS is_helper
         FROM thread_usage_lines l
           LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
-        WHERE l.scope = 'monitor' AND l.status = 'finalized'
-          AND COALESCE(l.source_item_id, '') LIKE 'system:%'
-          AND activity_started_at >= @from AND activity_completed_at < @to
-      ), groups AS (
-        SELECT MIN(l.usage_line_id) AS representative,
-          MIN(l.activity_started_at) AS activity_started_at, MAX(l.activity_completed_at) AS activity_completed_at,
-          MAX(l.updated_at) AS updated_at,
+        WHERE l.status != 'superseded'
+          AND activity_started_at < @to
+          AND CASE WHEN activity_completed_at IS NULL THEN l.updated_at >= @from
+                   ELSE activity_completed_at >= @from END
+      ),
+      visible AS (
+        SELECT w.usage_line_id AS row_id, w.activity_started_at, w.activity_completed_at,
+          w.activity_rate_limit_snapshot, w.updated_at AS row_updated_at,
+          NULL AS rollup_count,
+          NULL AS sum_input_tokens, NULL AS sum_cached_input_tokens, NULL AS sum_uncached_input_tokens,
+          NULL AS sum_cache_write_input_tokens, NULL AS sum_output_tokens, NULL AS sum_reasoning_output_tokens,
+          NULL AS sum_total_tokens, NULL AS sum_cached_input_cost_micros, NULL AS sum_uncached_input_cost_micros,
+          NULL AS sum_cache_write_input_cost_micros, NULL AS sum_output_cost_micros, NULL AS sum_total_cost_micros
+        FROM windowed w
+        WHERE w.is_helper = 0
+        ORDER BY w.updated_at DESC, w.usage_line_id
+        LIMIT 5001
+      ),
+      helpers AS (
+        SELECT MIN(w.usage_line_id) AS row_id,
+          MIN(w.activity_started_at) AS activity_started_at,
+          MAX(w.activity_completed_at) AS activity_completed_at,
+          NULL AS activity_rate_limit_snapshot,
+          MAX(w.updated_at) AS row_updated_at,
           SUM(
             CASE
-              WHEN l.source = 'openai_decisions'
-                AND instr(l.source_item_id, ':batch:') > 0
-                AND instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') > 0
+              WHEN w.source = 'openai_decisions'
+                AND instr(w.source_item_id, ':batch:') > 0
+                AND instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') > 0
                 AND substr(
-                  substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7),
-                  instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') + 1
+                  substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7),
+                  instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') + 1
                 ) GLOB '[1-9]*'
                 AND substr(
-                  substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7),
-                  instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') + 1
+                  substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7),
+                  instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') + 1
                 ) NOT GLOB '*[^0-9]*'
               THEN CAST(
                 substr(
-                  substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7),
-                  instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') + 1
+                  substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7),
+                  instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') + 1
                 ) AS INTEGER
               )
               ELSE 1
             END
           ) AS rollup_count,
-          SUM(l.input_tokens) AS input_tokens, SUM(l.cached_input_tokens) AS cached_input_tokens,
-          SUM(l.uncached_input_tokens) AS uncached_input_tokens,
-          SUM(l.cache_write_input_tokens) AS cache_write_input_tokens,
-          SUM(l.output_tokens) AS output_tokens, SUM(l.reasoning_output_tokens) AS reasoning_output_tokens,
-          SUM(l.total_tokens) AS total_tokens,
-          SUM(l.cached_input_cost_micros) AS cached_input_cost_micros,
-          SUM(l.uncached_input_cost_micros) AS uncached_input_cost_micros,
-          SUM(l.cache_write_input_cost_micros) AS cache_write_input_cost_micros,
-          SUM(l.output_cost_micros) AS output_cost_micros, SUM(l.total_cost_micros) AS total_cost_micros
-        FROM candidates l
-        GROUP BY l.backend, l.provider,
-          COALESCE(NULLIF(CASE WHEN instr(substr(l.source_item_id, 8), ':') > 0
-            THEN substr(l.source_item_id, 8, instr(substr(l.source_item_id, 8), ':') - 1)
-            ELSE substr(l.source_item_id, 8) END, ''), 'helper'),
-          COALESCE(l.parent_thread_id, l.thread_id), COALESCE(l.model, ''), l.price_status, l.currency,
-          COALESCE(l.account_key, ''),
-          CAST(l.activity_completed_at / @step AS INTEGER)
-            - (l.activity_completed_at < 0 AND l.activity_completed_at % @step != 0)
+          SUM(w.input_tokens) AS sum_input_tokens,
+          SUM(w.cached_input_tokens) AS sum_cached_input_tokens,
+          SUM(w.uncached_input_tokens) AS sum_uncached_input_tokens,
+          SUM(w.cache_write_input_tokens) AS sum_cache_write_input_tokens,
+          SUM(w.output_tokens) AS sum_output_tokens,
+          SUM(w.reasoning_output_tokens) AS sum_reasoning_output_tokens,
+          SUM(w.total_tokens) AS sum_total_tokens,
+          SUM(w.cached_input_cost_micros) AS sum_cached_input_cost_micros,
+          SUM(w.uncached_input_cost_micros) AS sum_uncached_input_cost_micros,
+          SUM(w.cache_write_input_cost_micros) AS sum_cache_write_input_cost_micros,
+          SUM(w.output_cost_micros) AS sum_output_cost_micros,
+          SUM(w.total_cost_micros) AS sum_total_cost_micros
+        FROM windowed w
+        WHERE w.is_helper = 1
+        GROUP BY w.backend, w.provider,
+          COALESCE(NULLIF(CASE WHEN instr(substr(w.source_item_id, 8), ':') > 0
+            THEN substr(w.source_item_id, 8, instr(substr(w.source_item_id, 8), ':') - 1)
+            ELSE substr(w.source_item_id, 8) END, ''), 'helper'),
+          COALESCE(w.parent_thread_id, w.thread_id), COALESCE(w.model, ''), w.price_status, w.currency,
+          COALESCE(w.account_key, ''),
+          CAST(w.activity_completed_at / @step AS INTEGER)
+            - (w.activity_completed_at < 0 AND w.activity_completed_at % @step != 0)
       )
-      SELECT l.*, g.* FROM groups g
-        JOIN thread_usage_lines l ON l.usage_line_id = g.representative
-      ORDER BY g.representative
-    `).all({ from: request.from, to: request.to, step: usageRollupStep(request.from, request.to) }) as ActivityRow[];
+      SELECT l.*, r.activity_started_at, r.activity_completed_at, r.activity_rate_limit_snapshot,
+        r.row_updated_at, r.rollup_count,
+        r.sum_input_tokens, r.sum_cached_input_tokens, r.sum_uncached_input_tokens,
+        r.sum_cache_write_input_tokens, r.sum_output_tokens, r.sum_reasoning_output_tokens,
+        r.sum_total_tokens, r.sum_cached_input_cost_micros, r.sum_uncached_input_cost_micros,
+        r.sum_cache_write_input_cost_micros, r.sum_output_cost_micros, r.sum_total_cost_micros
+      FROM (
+        SELECT 0 AS branch_order, * FROM visible
+        UNION ALL
+        SELECT 1 AS branch_order, * FROM helpers
+      ) r
+      JOIN thread_usage_lines l ON l.usage_line_id = r.row_id
+      ORDER BY r.branch_order, CASE WHEN r.branch_order = 0 THEN -r.row_updated_at END, r.row_id
+    `).all({ from: request.from, to: request.to, step: usageRollupStep(request.from, request.to) }) as CombinedActivityRow[];
+    const rows: ActivityRow[] = [];
+    const helperRows: ActivityRow[] = [];
+    for (const row of combined) {
+      if (row.rollup_count === null) {
+        rows.push({ ...row, rollup_count: undefined });
+      } else {
+        helperRows.push({
+          ...row,
+          updated_at: row.row_updated_at,
+          rollup_count: row.rollup_count,
+          input_tokens: row.sum_input_tokens ?? row.input_tokens,
+          cached_input_tokens: row.sum_cached_input_tokens ?? row.cached_input_tokens,
+          uncached_input_tokens: row.sum_uncached_input_tokens ?? row.uncached_input_tokens,
+          cache_write_input_tokens: row.sum_cache_write_input_tokens ?? row.cache_write_input_tokens,
+          output_tokens: row.sum_output_tokens ?? row.output_tokens,
+          reasoning_output_tokens: row.sum_reasoning_output_tokens ?? row.reasoning_output_tokens,
+          total_tokens: row.sum_total_tokens ?? row.total_tokens,
+          cached_input_cost_micros: row.sum_cached_input_cost_micros ?? row.cached_input_cost_micros,
+          uncached_input_cost_micros: row.sum_uncached_input_cost_micros ?? row.uncached_input_cost_micros,
+          cache_write_input_cost_micros: row.sum_cache_write_input_cost_micros ?? row.cache_write_input_cost_micros,
+          output_cost_micros: row.sum_output_cost_micros ?? row.output_cost_micros,
+          total_cost_micros: row.sum_total_cost_micros ?? row.total_cost_micros,
+        });
+      }
+    }
     const visibleRows = rows.slice(0, 5000);
     const identityFor = (row: { backend: string; thread_id: string }) => buildLegacyEncodedThreadIdentityKey(
       row.backend as AppServerBackendKind, row.thread_id,
@@ -13993,14 +14098,28 @@ function normalizeThreadUsageLine(
     totalTokens,
     uncachedInputTokens,
     provider: line.provider || "openai",
-    usageTurnId:
-      line.usageTurnId ||
-      [
-        line.provider || "openai",
-        line.backend,
-        line.threadId,
-        line.turnId ?? line.usageLineId,
-      ].join(":"),
+    ...(line.usageTurnId
+      ? { usageTurnId: line.usageTurnId }
+      : line.source === "openai_decisions"
+          && line.scope === "monitor"
+          && !line.turnId
+          && line.startedAt === undefined
+          && line.observedColdReplayCount === undefined
+          && line.observedColdReplayUncachedTokens === undefined
+          && line.observedHotReplayCachedTokens === undefined
+          && line.observedHotReplayCount === undefined
+          && line.finalContextTokens === undefined
+          && line.peakContextTokens === undefined
+          && line.modelContextWindow === undefined
+        ? {}
+        : {
+            usageTurnId: [
+              line.provider || "openai",
+              line.backend,
+              line.threadId,
+              line.turnId ?? line.usageLineId,
+            ].join(":"),
+          }),
   };
 }
 

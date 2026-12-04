@@ -179,7 +179,7 @@ it("batches Factory OpenAI Decisions coverage and triage usage writes instead of
   expect(writes.commits).toBe(2);
   expectSqliteWriteBudget({
     scenario: "factory-decisions-usage-batched",
-    note: "60 review-triage calls plus 4 review-coverage calls through the shared OpenAI Decisions batcher: 2 SQLite commits (at 50 calls and on flush) instead of 64. ~145 KB WAL per large PR triage (~7.4 MB/day at 50 large triages/day); 0 commits idle.",
+    note: "60 review-triage calls plus 4 review-coverage calls through the shared OpenAI Decisions batcher: 2 SQLite commits (at 50 calls and on flush) instead of 64, without dummy turn rows. ~113 KB WAL per large PR triage (~5.8 MB/day at 50 large triages/day); 0 commits idle.",
     writes,
   });
 });

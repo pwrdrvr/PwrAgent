@@ -100,4 +100,21 @@ describe("usage activity aggregation", () => {
     expect(usageRollupLabel({ kind: "factory-review-coverage", count: 1 })).toBe("Factory review coverage · 1 run");
     expect(usageRollupLabel({ kind: "factory-review-triage", count: 3 })).toBe("Factory review triage · 3 runs");
   });
+
+  it("precomputes latestCompletedAt across each group's rows for O(1) recent sorting", () => {
+    const older = usageFixture({ threadId: "t1", usageLineId: "u1", turnId: "turn-1", startedAt: 110, completedAt: 150 });
+    const newerHelper = usageFixture({
+      threadId: "h1",
+      parentThreadId: "t1",
+      usageLineId: "u2",
+      turnId: "turn-2",
+      startedAt: 200,
+      completedAt: 280,
+    });
+    const other = usageFixture({ threadId: "t2", usageLineId: "u3", turnId: "turn-3", startedAt: 120, completedAt: 210 });
+    const result = summarizeUsageActivity([older, newerHelper, other], 100, 300);
+    const byKey = new Map(result.groups.map((g) => [g.rows[0].line.threadId, g.latestCompletedAt]));
+    expect(byKey.get("t1")).toBe(280);
+    expect(byKey.get("t2")).toBe(210);
+  });
 });

@@ -54,17 +54,39 @@ export function usagePaceAccountKey(backends: readonly BackendSummary[] | undefi
 }
 
 /**
- * The last account read survives thread and rail-tab remounts. A changed
- * limit reading refreshes it without hiding the chart during the throttle.
+ * The last account read survives thread and rail-tab remounts. Keyed per
+ * reader and accountKey so components with different backend subsets (such as
+ * UsagePaceCard for Codex-only vs ProviderGaugePeek for all providers) do not
+ * evict each other's cached pace.
  */
+type CachedPace = { key: string; sequence: number; pace: LocalUsagePace };
+const MAX_CACHED_ACCOUNTS_PER_READER = 8;
 let readSequence = 0;
-let shared: { read: UsageReader; accountKey: string; key: string; sequence: number; pace: LocalUsagePace } | undefined;
+const sharedByReader = new WeakMap<UsageReader, Map<string, CachedPace>>();
 
 function cachedPace(read: UsageReader | undefined, accountKey: string, requiredProvider: string | undefined) {
-  if (!shared || shared.read !== read || shared.accountKey !== accountKey) return undefined;
-  const { accounts } = shared.pace;
+  const entry = read ? sharedByReader.get(read)?.get(accountKey) : undefined;
+  if (!entry) return undefined;
+  const { accounts } = entry.pace;
   const usable = requiredProvider ? sinceResetSeries(accounts.get(requiredProvider)) : accounts.size;
-  return usable ? shared : undefined;
+  return usable ? entry : undefined;
+}
+
+function storeCachedPace(read: UsageReader, accountKey: string, entry: CachedPace): void {
+  let byAccount = sharedByReader.get(read);
+  if (!byAccount) {
+    byAccount = new Map();
+    sharedByReader.set(read, byAccount);
+  }
+  const existing = byAccount.get(accountKey);
+  if (existing && entry.sequence <= existing.sequence) return;
+  byAccount.delete(accountKey);
+  byAccount.set(accountKey, entry);
+  while (byAccount.size > MAX_CACHED_ACCOUNTS_PER_READER) {
+    const oldest = byAccount.keys().next().value;
+    if (oldest === undefined) break;
+    byAccount.delete(oldest);
+  }
 }
 
 function accountsOf(data: ReadUsageActivityResponse): ReadonlyMap<string, LimitAccount> {
@@ -161,8 +183,8 @@ export function useLocalUsagePace(
         );
         const next = { readAt: now, accounts, windowStart,
           costMicros: summary.groups.reduce((total, group) => total + group.cost, 0) };
-        if (runId === latestRun.current && sameSource() && (!shared || sequence > shared.sequence)) {
-          shared = { read, accountKey, key: refreshKey, sequence, pace: next };
+        if (runId === latestRun.current && sameSource()) {
+          storeCachedPace(read, accountKey, { key: refreshKey, sequence, pace: next });
         }
         if (current()) setState({ read, accountKey, pace: next });
       } catch {

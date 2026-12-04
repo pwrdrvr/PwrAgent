@@ -185,3 +185,63 @@ it("keeps a metadata-only usage refresh visible to a second connection's startup
     vi.unstubAllEnvs();
   }
 });
+
+it("batches hydration replay usage into one commit and writes zero WAL on repeat open", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const fixture = createTempStateDb("usage-replay-budget-");
+  const state = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(state);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
+  try {
+    const liveSeed = Array.from({ length: 40 }, (_, turn) => ({
+      ...usageLine(turn, 0, false, true),
+      threadId: "replay-thread",
+      usageLineId: `codex:replay-thread:turn-${turn}:live-token-usage`,
+    }));
+    await store.upsertThreadUsageLines({ lines: liveSeed });
+
+    const hydrationLines: ThreadUsageLineRecord[] = Array.from({ length: 40 }, (_, turn) => ({
+      ...usageLine(turn, 1, false, true),
+      threadId: "replay-thread",
+      usageLineId: `codex:replay-thread:turn-${turn}:hydration`,
+      source: "hydration",
+      status: "finalized",
+      completedAt: epoch + turn * 10_000 + 500,
+    }));
+
+    state.raw.pragma("wal_autocheckpoint=0");
+    state.raw.pragma("wal_checkpoint(TRUNCATE)");
+    resetSqliteWriteMetrics();
+
+    clock.mockReturnValue(epoch + 10_000);
+    const { writes: firstReplay } = await measureSqliteWrites(() =>
+      store.upsertThreadUsageLines({ lines: hydrationLines, fromReplay: true }),
+    );
+    expect(firstReplay.commits).toBe(1);
+    expectSqliteWriteBudget({
+      scenario: "thread-usage-replay-first-batch",
+      note: "First batched hydration replay of a 40-turn thread superseding 40 live rows: 1 commit instead of 40.",
+      writes: firstReplay,
+    });
+
+    state.raw.pragma("wal_checkpoint(TRUNCATE)");
+    resetSqliteWriteMetrics();
+    clock.mockReturnValue(epoch + 20_000);
+    const { writes: repeatReplay } = await measureSqliteWrites(() =>
+      store.upsertThreadUsageLines({ lines: hydrationLines, fromReplay: true }),
+    );
+    expect(repeatReplay.rowsChanged).toBe(0);
+    expect(repeatReplay.walBytes).toBe(0);
+    expect(writtenPages(readFileSync(fixture.dbPath + "-wal"))).toEqual([]);
+    expectSqliteWriteBudget({
+      scenario: "thread-usage-replay-repeat-noop",
+      note: "Repeat hydration replay of an unchanged 40-turn thread with already-superseded live rows: 0 rows changed, 0 WAL frames.",
+      writes: repeatReplay,
+    });
+  } finally {
+    clock.mockRestore();
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+    vi.unstubAllEnvs();
+  }
+});
