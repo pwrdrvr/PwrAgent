@@ -298,6 +298,7 @@ export function MarkdownFilesWindow() {
                   key={selectedFile.path}
                   desktopApi={viewerApi}
                   label={selectedFile.label}
+                  openSequence={snapshot?.openSequence}
                   path={selectedFile.path}
                 />
               ) : null}

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -24,6 +26,8 @@ export const MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES = 64 * 1024 * 1024;
  * and a 64 MiB PDF crosses in 32 chunks.
  */
 export const MAX_TRANSCRIPT_PDF_CHUNK_BYTES = 2 * 1024 * 1024;
+/** Maximum concurrent chunk reads on the owner to cap transient buffer memory. */
+export const MAX_ACTIVE_TRANSCRIPT_PDF_READS = 4;
 /** Finished covers kept in main, so another window or a remount reuses them. */
 export const MAX_CACHED_TRANSCRIPT_PDF_COVERS = 32;
 
@@ -38,10 +42,61 @@ export type ReadRetainedTranscriptPdfChunkResponse = {
   totalBytes: number;
   offset: number;
   bytesRead: number;
+  /** Opaque version token across chunks to detect same-size replacement. */
+  fileVersion?: string;
 };
 
-type RetainedPdf = { resolvedPath: string; size: number };
+type RetainedPdf = { resolvedPath: string; size: number; mtimeMs: number; fileVersion: string };
 type OpenRetainedPdf = RetainedPdf & { file: FileHandle };
+
+const READ_OPEN_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+function retainedFileVersion(info: {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+}): string {
+  return createHash("sha256")
+    .update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+type WaitingPdfRead = {
+  resume: () => void;
+  next?: WaitingPdfRead;
+};
+
+let activeTranscriptPdfReads = 0;
+let waitingPdfReadHead: WaitingPdfRead | undefined;
+let waitingPdfReadTail: WaitingPdfRead | undefined;
+
+function acquireTranscriptPdfReadSlot(): Promise<void> {
+  if (activeTranscriptPdfReads < MAX_ACTIVE_TRANSCRIPT_PDF_READS) {
+    activeTranscriptPdfReads += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const waiter: WaitingPdfRead = { resume: resolve };
+    if (waitingPdfReadTail) waitingPdfReadTail.next = waiter;
+    else waitingPdfReadHead = waiter;
+    waitingPdfReadTail = waiter;
+  });
+}
+
+function releaseTranscriptPdfReadSlot(): void {
+  if (waitingPdfReadHead) {
+    const waiter = waitingPdfReadHead;
+    waitingPdfReadHead = waiter.next;
+    if (!waitingPdfReadHead) waitingPdfReadTail = undefined;
+    // Hand the reserved slot directly to the next queued reader.
+    waiter.resume();
+    return;
+  }
+  activeTranscriptPdfReads = Math.max(0, activeTranscriptPdfReads - 1);
+}
 
 /**
  * A transcript path arrives from stored history (or a peer), not from the
@@ -60,7 +115,9 @@ async function withRetainedPdf<T>(
   if (!resolvedPath || !await isResolvedThreadAssetPath(resolvedPath)) {
     throw new Error("Only attachments retained with a thread can be previewed.");
   }
-  const file = await open(resolvedPath, "r");
+  // NOFOLLOW rejects a symlink swapped in after realpath; NONBLOCK avoids
+  // hanging on special files such as FIFOs before the regular-file check.
+  const file = await open(resolvedPath, READ_OPEN_FLAGS);
   try {
     const info = await file.stat();
     if (!info.isFile()) {
@@ -71,16 +128,24 @@ async function withRetainedPdf<T>(
     if (bytesRead !== PDF_MAGIC.byteLength || !header.equals(PDF_MAGIC)) {
       throw new Error("The retained attachment is not a PDF.");
     }
-    return await run({ file, resolvedPath, size: info.size });
+    return await run({
+      file,
+      resolvedPath,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      fileVersion: retainedFileVersion(info),
+    });
   } finally {
     await file.close();
   }
 }
 
 async function resolveRetainedPdf(candidatePath: unknown): Promise<RetainedPdf> {
-  return await withRetainedPdf(candidatePath, async ({ resolvedPath, size }) => ({
+  return await withRetainedPdf(candidatePath, async ({ resolvedPath, size, mtimeMs, fileVersion }) => ({
     resolvedPath,
     size,
+    mtimeMs,
+    fileVersion,
   }));
 }
 
@@ -195,12 +260,13 @@ export function clearRetainedTranscriptPdfCoverCache(): void {
 export async function readRetainedTranscriptPdf(
   request: ReadTranscriptPdfRequest,
 ): Promise<ReadTranscriptPdfResponse> {
-  return await withRetainedPdf(request?.path, async ({ file, size }) => {
+  return await withRetainedPdf(request?.path, async ({ file, size, mtimeMs }) => {
     if (size > MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES) {
       throw new Error("This PDF is too large to preview.");
     }
     const data = await readExactRange(file, 0, size);
-    if ((await file.stat()).size !== size) {
+    const after = await file.stat();
+    if (after.size !== size || after.mtimeMs !== mtimeMs) {
       throw new Error("The retained PDF changed while it was being read.");
     }
     return {
@@ -212,8 +278,8 @@ export async function readRetainedTranscriptPdf(
 /**
  * One bounded byte slice of a retained PDF, for federated Files-window reads.
  * Applies the same retained-PDF check and 64 MB ceiling as a local read while
- * keeping every response frame well below `FEDERATION_MAX_FRAME_BYTES` and
- * reading only the requested range from disk.
+ * keeping every response frame well below `FEDERATION_MAX_FRAME_BYTES`,
+ * bounding concurrent reads on the owner, and reading only the requested slice.
  */
 export async function readRetainedTranscriptPdfChunk(
   request: ReadRetainedTranscriptPdfChunkRequest,
@@ -231,23 +297,30 @@ export async function readRetainedTranscriptPdfChunk(
     throw new Error("Invalid PDF read chunk size.");
   }
   const maxBytes = Math.min(requestedMaxBytes, MAX_TRANSCRIPT_PDF_CHUNK_BYTES);
-  return await withRetainedPdf(request?.path, async ({ file, size }) => {
-    if (size > MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES) {
-      throw new Error("This PDF is too large to preview.");
-    }
-    if (offset >= size) {
-      throw new Error("Invalid PDF read offset.");
-    }
-    const toRead = Math.min(size - offset, maxBytes);
-    const chunk = await readExactRange(file, offset, toRead);
-    if ((await file.stat()).size !== size) {
-      throw new Error("The retained PDF changed while it was being read.");
-    }
-    return {
-      dataBase64: chunk.toString("base64"),
-      totalBytes: size,
-      offset,
-      bytesRead: chunk.byteLength,
-    };
-  });
+  await acquireTranscriptPdfReadSlot();
+  try {
+    return await withRetainedPdf(request?.path, async ({ file, size, mtimeMs, fileVersion }) => {
+      if (size > MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES) {
+        throw new Error("This PDF is too large to preview.");
+      }
+      if (offset >= size) {
+        throw new Error("Invalid PDF read offset.");
+      }
+      const toRead = Math.min(size - offset, maxBytes);
+      const chunk = await readExactRange(file, offset, toRead);
+      const after = await file.stat();
+      if (after.size !== size || after.mtimeMs !== mtimeMs) {
+        throw new Error("The retained PDF changed while it was being read.");
+      }
+      return {
+        dataBase64: chunk.toString("base64"),
+        totalBytes: size,
+        offset,
+        bytesRead: chunk.byteLength,
+        fileVersion,
+      };
+    });
+  } finally {
+    releaseTranscriptPdfReadSlot();
+  }
 }

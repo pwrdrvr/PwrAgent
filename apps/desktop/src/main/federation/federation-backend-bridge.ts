@@ -445,45 +445,72 @@ export const TRANSCRIPT_PDF_READ_UNSUPPORTED_MESSAGE =
  */
 export const MAX_TRANSCRIPT_PDF_READ_CHUNKS = 256;
 const TRANSCRIPT_PDF_HEADER_PREFIX = Buffer.from("%PDF-");
+const CANONICAL_BASE64_BODY = /^[A-Za-z0-9+/]*$/;
+
+function isCanonicalBase64(value: string, expectedBytes: number): boolean {
+  const expectedLength = Math.ceil(expectedBytes / 3) * 4;
+  if (value.length !== expectedLength) return false;
+  const remainder = expectedBytes % 3;
+  const expectedPadding = remainder === 0 ? 0 : 3 - remainder;
+  const bodyLength = expectedLength - expectedPadding;
+  if (expectedPadding > 0 && !value.endsWith("=".repeat(expectedPadding))) {
+    return false;
+  }
+  return CANONICAL_BASE64_BODY.test(value.slice(0, bodyLength));
+}
 
 /**
  * Assemble a peer's retained PDF from bounded `backend.readTranscriptPdf`
  * chunks. Single-chunk PDFs return in one round trip with no extra copy;
  * multi-chunk PDFs pre-allocate once (`O(n)` total bytes copied) and enforce
- * the 64 MB ceiling, PDF signature, exact chunk bounds, and chunk count cap.
+ * the 64 MB ceiling, PDF signature, canonical base64, consistent `fileVersion`,
+ * exact chunk bounds, chunk count cap, and optional abort signal.
  */
 export async function readFederatedTranscriptPdf(
   fetchChunk: (
     request: FederationReadTranscriptPdfRequest,
+    signal?: AbortSignal,
   ) => Promise<FederationReadTranscriptPdfResponse>,
   request: { path: string },
   options?: {
     chunkBytes?: number;
     maxTotalBytes?: number;
     maxChunks?: number;
+    signal?: AbortSignal;
   },
 ): Promise<ReadTranscriptPdfResponse> {
   const maxChunkBytes = options?.chunkBytes ?? MAX_TRANSCRIPT_PDF_CHUNK_BYTES;
   const maxTotalBytes = options?.maxTotalBytes ?? MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES;
   const maxChunks = options?.maxChunks ?? MAX_TRANSCRIPT_PDF_READ_CHUNKS;
+  const signal = options?.signal;
 
   let offset = 0;
   let totalBytes: number | undefined;
+  let expectedFileVersion: string | undefined;
+  let hasExpectedFileVersion = false;
   let assembled: Uint8Array | undefined;
   let chunks = 0;
 
   while (totalBytes === undefined || offset < totalBytes) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("PDF transfer cancelled.");
+    }
     if (chunks >= maxChunks) {
       throw new Error("The remote PDF exceeded the maximum number of transfer chunks.");
     }
     chunks += 1;
     let chunk: FederationReadTranscriptPdfResponse;
     try {
-      chunk = await fetchChunk({
-        path: request.path,
-        offset,
-        maxBytes: maxChunkBytes,
-      });
+      chunk = await fetchChunk(
+        {
+          path: request.path,
+          offset,
+          maxBytes: maxChunkBytes,
+        },
+        signal,
+      );
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
         throw new Error(TRANSCRIPT_PDF_READ_UNSUPPORTED_MESSAGE, { cause: error });
@@ -491,6 +518,12 @@ export async function readFederatedTranscriptPdf(
       throw error;
     }
     if (!chunk || typeof chunk !== "object") {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    if (
+      chunk.fileVersion !== undefined
+      && (typeof chunk.fileVersion !== "string" || chunk.fileVersion.length === 0)
+    ) {
       throw new Error("The remote PDF returned malformed chunk data.");
     }
     if (
@@ -505,7 +538,12 @@ export async function readFederatedTranscriptPdf(
     }
     if (totalBytes === undefined) {
       totalBytes = chunk.totalBytes;
-    } else if (chunk.totalBytes !== totalBytes) {
+      expectedFileVersion = chunk.fileVersion;
+      hasExpectedFileVersion = true;
+    } else if (
+      chunk.totalBytes !== totalBytes
+      || (hasExpectedFileVersion && chunk.fileVersion !== expectedFileVersion)
+    ) {
       throw new Error("The remote PDF changed while it was being read.");
     }
     if (
@@ -519,10 +557,9 @@ export async function readFederatedTranscriptPdf(
     ) {
       throw new Error("The remote PDF returned out-of-bounds data.");
     }
-    const expectedBase64Length = Math.ceil(chunk.bytesRead / 3) * 4;
     if (
       typeof chunk.dataBase64 !== "string"
-      || chunk.dataBase64.length !== expectedBase64Length
+      || !isCanonicalBase64(chunk.dataBase64, chunk.bytesRead)
     ) {
       throw new Error("The remote PDF returned malformed chunk data.");
     }
@@ -3111,8 +3148,18 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
+  private readonly pendingTranscriptPdfReads = new Map<
+    string,
+    {
+      controller: AbortController;
+      waiters: number;
+      promise: Promise<ReadTranscriptPdfResponse>;
+    }
+  >();
+
   async readTranscriptPdf(
     request: FederationReadTranscriptPdfRequest,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FederationReadTranscriptPdfResponse> {
     return await this.rpc.request<FederationReadTranscriptPdfResponse>({
       method: FEDERATION_BACKEND_METHODS.readTranscriptPdf,
@@ -3121,16 +3168,79 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
         ...(request.offset !== undefined ? { offset: request.offset } : {}),
         ...(request.maxBytes !== undefined ? { maxBytes: request.maxBytes } : {}),
       },
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });
   }
 
   async readTranscriptPdfBytes(
     request: ReadTranscriptPdfRequest,
+    options?: { signal?: AbortSignal },
   ): Promise<ReadTranscriptPdfResponse> {
-    return await readFederatedTranscriptPdf(
-      async (chunkRequest) => await this.readTranscriptPdf(chunkRequest),
-      { path: request.path },
-    );
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("PDF transfer cancelled.");
+    }
+    const key = request.path;
+    let pending = this.pendingTranscriptPdfReads.get(key);
+    if (!pending) {
+      const controller = new AbortController();
+      const promise = readFederatedTranscriptPdf(
+        async (chunkRequest, chunkSignal) =>
+          await this.readTranscriptPdf(chunkRequest, { signal: chunkSignal }),
+        { path: request.path },
+        { signal: controller.signal },
+      ).finally(() => {
+        if (this.pendingTranscriptPdfReads.get(key) === pending) {
+          this.pendingTranscriptPdfReads.delete(key);
+        }
+      });
+      pending = { controller, waiters: 0, promise };
+      this.pendingTranscriptPdfReads.set(key, pending);
+    }
+    pending.waiters += 1;
+    const active = pending;
+    if (!signal) {
+      try {
+        return await active.promise;
+      } finally {
+        active.waiters = Math.max(0, active.waiters - 1);
+      }
+    }
+    return await new Promise<ReadTranscriptPdfResponse>((resolve, reject) => {
+      let settled = false;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        active.waiters = Math.max(0, active.waiters - 1);
+        if (active.waiters === 0) {
+          active.controller.abort(signal.reason);
+        }
+        reject(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error("PDF transfer cancelled."),
+        );
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      active.promise.then(
+        (response) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          active.waiters = Math.max(0, active.waiters - 1);
+          resolve(response);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          active.waiters = Math.max(0, active.waiters - 1);
+          reject(error);
+        },
+      );
+    });
   }
 
   async supportsMessagingPdfTools(request: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {

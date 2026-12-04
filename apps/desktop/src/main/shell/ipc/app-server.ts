@@ -1725,11 +1725,23 @@ export function registerAppServerIpcHandlers(
       request: ReadTranscriptPdfRequest,
     ): Promise<ReadTranscriptPdfResponse> => {
       // The retained copy lives with the thread's owner, so a peer thread's
-      // PDF bytes are fetched from there in bounded chunks.
+      // PDF bytes are fetched from there in bounded chunks. Cancel remaining
+      // chunks if the Files window closes mid-transfer.
       if (request?.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-        return await getDesktopFederationRuntime()
-          .remoteBackend(request.federationTarget)
-          .readTranscriptPdfBytes({ path: request.path });
+        const controller = new AbortController();
+        const sender = event?.sender;
+        const onDestroyed = () => controller.abort(new Error("PDF viewer window closed."));
+        sender?.once?.("destroyed", onDestroyed);
+        try {
+          return await getDesktopFederationRuntime()
+            .remoteBackend(request.federationTarget)
+            .readTranscriptPdfBytes(
+              { path: request.path },
+              { signal: controller.signal },
+            );
+        } finally {
+          sender?.off?.("destroyed", onDestroyed);
+        }
       }
       if (isFederationWindowWebContents(event?.sender)) {
         throw new Error(

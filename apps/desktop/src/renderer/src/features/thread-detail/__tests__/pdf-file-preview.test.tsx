@@ -345,4 +345,55 @@ describe("MarkdownFilesWindow with a PDF", () => {
       "This PDF can be shown only on the instance that retained it.",
     );
   });
+
+  it("retries a failed remote PDF when reopened, without re-fetching an already-ready PDF", async () => {
+    const pdf = fakePdfRuntime(2);
+    fake.load = async () => pdf.runtime;
+    const data = new Uint8Array([37, 80, 68, 70, 45]);
+    const readTranscriptPdf = vi.fn()
+      .mockRejectedValueOnce(new Error("Peer is disconnected."))
+      .mockResolvedValueOnce({ data });
+    const remoteTarget = { scope: "remote" as const, instanceId: "owner" };
+    let notifySnapshot!: (response: { snapshot?: unknown }) => void;
+    const makeSnapshot = (openSequence: number) => ({
+      context: {
+        federationTarget: remoteTarget,
+        thread: { backend: "claude" as const, threadId: "t1" },
+        key: "claude:t1",
+        title: "Files - Resume review",
+      },
+      files: [{ path: retainedPdf, label: "Resume.pdf", viewerKind: "pdf" as const }],
+      selectedPath: retainedPdf,
+      openSequence,
+    });
+    window.location.hash = "#files/claude%3At1";
+    (window as Window & { pwragent?: DesktopApi }).pwragent = {
+      onMarkdownFileViewerSnapshotChanged: (listener) => {
+        notifySnapshot = listener as (response: { snapshot?: unknown }) => void;
+        return () => undefined;
+      },
+      readMarkdownFileViewerSnapshot: async () => ({ snapshot: makeSnapshot(1) }),
+      readTranscriptPdf,
+    };
+
+    render(<MarkdownFilesWindow />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Peer is disconnected.");
+    expect(readTranscriptPdf).toHaveBeenCalledTimes(1);
+
+    // Reopening the card bumps openSequence and retries the failed PDF read.
+    act(() => {
+      notifySnapshot({ snapshot: makeSnapshot(2) });
+    });
+    expect(await screen.findByText("Page 1 of 2")).toBeInTheDocument();
+    expect(readTranscriptPdf).toHaveBeenCalledTimes(2);
+
+    // Reopening again while ready focuses the window without re-fetching bytes.
+    act(() => {
+      notifySnapshot({ snapshot: makeSnapshot(3) });
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
+    });
+    expect(readTranscriptPdf).toHaveBeenCalledTimes(2);
+  });
 });

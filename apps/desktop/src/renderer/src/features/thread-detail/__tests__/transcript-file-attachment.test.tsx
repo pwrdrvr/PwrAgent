@@ -149,6 +149,45 @@ describe("TranscriptFileAttachment", () => {
     expect(openTranscriptPdf).not.toHaveBeenCalled();
   });
 
+  it("isolates cached PDF covers per owning instance when two owners share a retained path", async () => {
+    // Pinned MBT counterexample: a path-only cover cache served peer-a's cover
+    // for peer-b (and made peer-b clickable) when both retained the same path.
+    const coverA = { dataUrl: "data:image/png;base64,AAA", width: 300, height: 400, pageCount: 3 };
+    const coverB = { dataUrl: "data:image/png;base64,BBB", width: 300, height: 400, pageCount: 9 };
+    const renderTranscriptPdfCover = vi.fn(
+      async (req: { path: string; federationTarget?: { scope: string; instanceId?: string } }) => {
+        if (req.federationTarget?.scope === "remote" && req.federationTarget.instanceId === "peer-a") {
+          return coverA;
+        }
+        if (req.federationTarget?.scope === "remote" && req.federationTarget.instanceId === "peer-b") {
+          return coverB;
+        }
+        throw new Error("not retained locally");
+      },
+    );
+    const apiA = scopeDesktopApiToFederationTarget(
+      { renderTranscriptPdfCover },
+      { scope: "remote", instanceId: "peer-a" },
+    );
+    const apiB = scopeDesktopApiToFederationTarget(
+      { renderTranscriptPdfCover },
+      { scope: "remote", instanceId: "peer-b" },
+    );
+
+    const first = render(<TranscriptFileAttachment desktopApi={apiA} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
+    first.unmount();
+
+    const second = render(<TranscriptFileAttachment desktopApi={apiB} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 9 pages · 270 KB")).toBeInTheDocument();
+    second.unmount();
+
+    // Local instance with the same path must not inherit either peer's cover.
+    render(<TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />);
+    expect(await screen.findByText("application/pdf | 270 KB")).toBeInTheDocument();
+    expect(renderTranscriptPdfCover).toHaveBeenCalledTimes(3);
+  });
+
   it("does not offer to open a PDF before its cover proves the copy is local", () => {
     const renderTranscriptPdfCover = vi.fn(() => new Promise<typeof cover>(() => undefined));
     const openTranscriptPdf = vi.fn(async () => ({ opened: true }));

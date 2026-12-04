@@ -1,4 +1,4 @@
-import { mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, open, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -29,6 +29,7 @@ import {
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import {
+  MAX_ACTIVE_TRANSCRIPT_PDF_READS,
   MAX_TRANSCRIPT_PDF_CHUNK_BYTES,
   MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES,
   readRetainedTranscriptPdfChunk,
@@ -493,5 +494,157 @@ describe("federated transcript PDF owner guard and routing properties", () => {
     });
     expect(maxWire.byteLength).toBeLessThan(3 * 1024 * 1024);
     expect(maxWire.byteLength).toBeLessThan(FEDERATION_MAX_FRAME_BYTES);
+  });
+
+  it("rejects same-size atomic file replacement between chunks instead of splicing two PDFs", async () => {
+    // Pinned MBT counterexample: replacing a retained PDF with another PDF of
+    // identical byte length between chunks previously spliced chunk 0 + chunk 1.
+    const pdfA = Buffer.concat([PDF_PREFIX, Buffer.alloc(64, 0x41)]);
+    const pdfB = Buffer.concat([PDF_PREFIX, Buffer.alloc(64, 0x42)]);
+    const retained = await storeThreadAsset(ownerThread, pdfA, "replaced.pdf");
+    let calls = 0;
+
+    await expect(
+      readFederatedTranscriptPdf(
+        async (req) => {
+          calls += 1;
+          const chunk = await readRetainedTranscriptPdfChunk(req);
+          if (calls === 1) {
+            const next = path.join(path.dirname(retained), "replaced.pdf.next");
+            await writeFile(next, pdfB);
+            await rename(next, retained);
+          }
+          return chunk;
+        },
+        { path: retained },
+        { chunkBytes: 32 },
+      ),
+    ).rejects.toThrow("changed while it was being read");
+  });
+
+  it("rejects non-base64 characters in padding or body across all byte remainders", async () => {
+    // Pinned MBT counterexample: Node's Buffer.from(..., "base64") strips '!',
+    // so "AA!!" has length 4 and decodes to 1 byte unless validated canonically.
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 5, max: 32 }).filter((len) => len % 3 !== 0),
+        async (len) => {
+          const valid = Buffer.concat([PDF_PREFIX, Buffer.alloc(len - 5, 0x41)]);
+          const corrupted = valid
+            .toString("base64")
+            .replace(/=+$/, (eq) => "!".repeat(eq.length));
+          await expect(
+            readFederatedTranscriptPdf(
+              async () => ({
+                dataBase64: corrupted,
+                totalBytes: len,
+                offset: 0,
+                bytesRead: len,
+              }),
+              { path: "/owner/corrupt.pdf" },
+            ),
+          ).rejects.toThrow("malformed chunk data");
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
+
+  it("deduplicates concurrent viewer reads and aborts remaining chunks only when all waiters cancel", async () => {
+    const pdf = Buffer.concat([PDF_PREFIX, Buffer.alloc(96, 0x43)]);
+    let chunkCalls = 0;
+    const chunkResolvers: Array<() => void> = [];
+
+    const router = new FederationRouter({
+      localInstanceId: "owner-1",
+      methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+    });
+    let rpc!: FederationRpcEndpoint;
+    router.registerConnection({
+      peerId: "viewer-1",
+      capabilities: ["thread_detail"],
+      sendEnvelope: (envelope) => {
+        rpc.receiveEnvelope(envelope);
+      },
+    });
+    registerFederationBackendHandlers({
+      router,
+      backend: {
+        readTranscriptPdf: async (req: { path: string; offset?: number; maxBytes?: number }) => {
+          chunkCalls += 1;
+          await new Promise<void>((resolve) => {
+            chunkResolvers.push(resolve);
+          });
+          const offset = req.offset ?? 0;
+          const slice = pdf.subarray(offset, Math.min(pdf.byteLength, offset + 32));
+          return {
+            dataBase64: slice.toString("base64"),
+            totalBytes: pdf.byteLength,
+            offset,
+            bytesRead: slice.byteLength,
+            fileVersion: "v1",
+          };
+        },
+      } as unknown as FederationBackendOperations,
+    });
+    rpc = new FederationRpcEndpoint({
+      localInstanceId: "viewer-1",
+      remoteInstanceId: "owner-1",
+      sendEnvelope: (envelope) => {
+        void router.routeEnvelope({ sourcePeerId: "viewer-1", envelope });
+      },
+    });
+    const client = new FederationRemoteBackendClient(rpc);
+
+    // Two concurrent readers share one chunk stream; aborting one keeps the other alive.
+    const abortA = new AbortController();
+    const abortB = new AbortController();
+    const readA = client.readTranscriptPdfBytes({ path: "/owner/shared.pdf" }, { signal: abortA.signal });
+    const readB = client.readTranscriptPdfBytes({ path: "/owner/shared.pdf" }, { signal: abortB.signal });
+    await vi.waitFor(() => expect(chunkResolvers).toHaveLength(1));
+
+    abortA.abort(new Error("window A closed"));
+    await expect(readA).rejects.toThrow("window A closed");
+
+    // Drain remaining chunks for waiter B: 4 chunks total (never 8).
+    for (let step = 0; step < Math.ceil(pdf.byteLength / 32); step += 1) {
+      await vi.waitFor(() => expect(chunkResolvers.length).toBeGreaterThan(step));
+      chunkResolvers[step]!();
+    }
+    const resultB = await readB;
+    expect(Buffer.from(resultB.data).equals(pdf)).toBe(true);
+    expect(chunkCalls).toBe(Math.ceil(pdf.byteLength / 32));
+
+    // When the sole waiter aborts after chunk 1, no further chunks are requested.
+    chunkCalls = 0;
+    chunkResolvers.length = 0;
+    const abortSole = new AbortController();
+    const sole = client.readTranscriptPdfBytes({ path: "/owner/sole.pdf" }, { signal: abortSole.signal });
+    await vi.waitFor(() => expect(chunkResolvers).toHaveLength(1));
+    abortSole.abort(new Error("sole window closed"));
+    await expect(sole).rejects.toThrow("sole window closed");
+    chunkResolvers[0]!();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(chunkCalls).toBe(1);
+  });
+
+  it("caps concurrent owner PDF chunk reads at MAX_ACTIVE_TRANSCRIPT_PDF_READS without rejecting waiters", async () => {
+    const pdf = Buffer.concat([PDF_PREFIX, Buffer.alloc(1024, 0x44)]);
+    const retained = await storeThreadAsset(ownerThread, pdf, "burst.pdf");
+    const burst = MAX_ACTIVE_TRANSCRIPT_PDF_READS * 3;
+    const results = await Promise.all(
+      Array.from({ length: burst }, (_, index) =>
+        readRetainedTranscriptPdfChunk({
+          path: retained,
+          offset: (index % 4) * 16,
+          maxBytes: 16,
+        })),
+    );
+    expect(results).toHaveLength(burst);
+    for (const [index, result] of results.entries()) {
+      expect(result.offset).toBe((index % 4) * 16);
+      expect(result.bytesRead).toBe(16);
+      expect(result.fileVersion).toBeTruthy();
+    }
   });
 });
