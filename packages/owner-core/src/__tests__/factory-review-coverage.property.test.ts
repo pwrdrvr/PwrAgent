@@ -29,6 +29,8 @@ import {
 const sha = fc.stringMatching(/^[0-9a-f]{40}$/);
 
 const LOGIC_PATHS = [
+  "apps/desktop/src/main/app-server/managed-review-guidance-static.md",
+  "services/api/requirements-dev.txt",
   "apps/desktop/src/main/factory/factory-board-loader.ts",
   "apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx",
   "packages/owner-core/src/navigation-attention.ts",
@@ -53,6 +55,8 @@ const POLICY_PATHS = [
   "packages/owner-core/src/factory-policy.ts",
   "packages/shared/src/factory-autopilot.ts",
   "packages/owner-core/src/factory-review-coverage.ts",
+  "apps/desktop/src/main/factory/factory-review-coverage-runtime.ts",
+  "apps/desktop/src/main/factory/factory-review-staleness.ts",
 ];
 const SENSITIVE_PATHS = [
   "apps/desktop/src/main/acp/acp-mcp-permission.ts",

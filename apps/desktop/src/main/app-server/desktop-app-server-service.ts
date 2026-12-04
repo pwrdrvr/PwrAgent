@@ -4222,6 +4222,8 @@ class DesktopAppServerService {
       },
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readLocalPrStates: (repository, pullRequests, now, project) => {
+        // One wait budget for Decision Model answers across the whole page.
+        const coverageWaitUntil = Date.now() + 6_000;
         let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
         try {
           registry = getDesktopBackendRegistry();
@@ -4277,6 +4279,7 @@ class DesktopAppServerService {
             ...(request.baseOid ? { baseSha: request.baseOid } : {}),
             anchor: request.anchor,
             agentRunning: request.agentRunning,
+            waitUntil: coverageWaitUntil,
             ...this.reviewCoverageThreads(request.prKey, request.threads),
           }),
         });
@@ -10822,7 +10825,11 @@ class DesktopAppServerService {
           currentHead: pr.headSha,
           ...(pr.baseSha ? { baseSha: pr.baseSha } : {}),
           anchor,
-          agentRunning: registry.getActiveTurnForThread(thread) !== undefined,
+          // The coordinator judges a concrete green head and re-checks only on
+          // the next status change, so it waits for the answer rather than
+          // reading a pending or mid-turn verdict as "not covered".
+          agentRunning: false,
+          waitForModel: true,
           ...this.reviewCoverageThreads(prKey, [thread]),
         });
         return coverage.verdict === "covered";

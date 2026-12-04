@@ -50,10 +50,17 @@ const BEHAVIORAL_OR_POLICY_PATH =
  * covered by an earlier review (see #5015).
  */
 const POLICY_ENFORCEMENT_SOURCE =
-  /(^|\/)factory-(policy|autopilot|landing-risk|review-coverage)\.[cm]?[jt]sx?$/i;
+  /(^|\/)factory-(policy|autopilot|landing-risk|review-coverage[a-z-]*|review-staleness)\.[cm]?[jt]sx?$/i;
 
 const TEST_ONLY_PATH =
   /(^|\/)(__tests__|__mocks__|__fixtures__|tests?|e2e|fixtures|test-setup)\/|\.(test|spec|stories)\.[a-z0-9]+$|(^|\/)vitest[^/]*\.[cm]?[jt]s$|(^|\/)playwright[^/]*\.config\.[a-z0-9]+$/i;
+
+/**
+ * Text that ships as product behavior: prompts and guidance under a source
+ * tree, agent skills, and Python dependency lists. Never docs-only.
+ */
+const SHIPPED_TEXT_PATH =
+  /(^|\/)src\/.*\.(md|mdx|txt|rst|adoc)$|(^|\/)SKILL\.md$|(^|\/)requirements[^/]*\.txt$/i;
 
 const DOC_ONLY_PATH =
   /\.(md|mdx|txt|rst|adoc)$|(^|\/)(README|CHANGELOG|LICENSE|CONTRIBUTING|SECURITY|NOTICE)(\.(md|mdx|txt|rst|adoc))?$/i;
@@ -67,6 +74,7 @@ export function classifyReviewCoveragePath(filePath: string): ReviewCoveragePath
   if (!normalized || BEHAVIORAL_OR_POLICY_PATH.test(normalized)) return "logic";
   if (POLICY_ENFORCEMENT_SOURCE.test(normalized) && !TEST_ONLY_PATH.test(normalized)) return "logic";
   if (TEST_ONLY_PATH.test(normalized)) return "test";
+  if (SHIPPED_TEXT_PATH.test(normalized)) return "logic";
   if (DOC_ONLY_PATH.test(normalized)) return "doc";
   return "logic";
 }

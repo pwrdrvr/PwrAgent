@@ -72,8 +72,9 @@ edit.
 Factory merge readiness and these offers share one evaluator
 (`packages/owner-core/src/factory-review-coverage.ts`, run by
 `apps/desktop/src/main/factory/factory-review-coverage-runtime.ts`), so the
-Factory board and thread PR chips agree. It asks whether the newest settled
-review still covers a moved head. In order:
+Factory board and thread PR chips agree. It asks whether the newest handled
+review still covers a moved head. A dismissed review never anchors
+substantial coverage. In order:
 
 1. **Hard gates fail closed.** No settled review, open findings, an
    unreadable or truncated diff, an always-human or policy-enforcement path
@@ -87,7 +88,9 @@ review still covers a moved head. In order:
    commit.
 3. **Zero-cost passes** cover the exact head, a tree- or patch-equal rebase,
    and docs-only or tests-only changes. Test setup (`test-setup/`,
-   `vitest*.ts`, `playwright*.config.*`) counts as tests.
+   `vitest*.ts`, `playwright*.config.*`) counts as tests. Text under a
+   `src/` tree, any `SKILL.md`, and `requirements*.txt` ship as behavior and
+   count as logic, never docs.
 4. **Otherwise** the configured Decision Model answers
    `FACTORY_REVIEW_COVERAGE_DECISION_V1` from the review, the classified
    post-review files, a bounded interdiff (12,000 characters at most), and

@@ -295,8 +295,31 @@ describe("FactoryReviewCoverageRuntime", () => {
     expect(await restarted.evaluate(request)).toMatchObject({ verdict: "covered", judgedBy: "decision_model" });
     expect(port.calls).toBe(1);
 
-    await restarted.evaluate({ ...request, turnCursor: "42" });
-    expect(port.calls).toBe(2);
+    // New turns, same code: keep serving the last answer while re-asking.
+    expect(await restarted.evaluate({ ...request, turnCursor: "42" }))
+      .toMatchObject({ verdict: "covered", judgedBy: "decision_model" });
+    await vi.waitFor(() => expect(port.calls).toBe(2));
+  });
+
+  it("serves the last answer for the same head while an agent runs, and waits for background callers", async () => {
+    const port = covering();
+    const coverage = runtime({ resolveDecisionPort: async () => port });
+    expect(await coverage.evaluate({ ...request, waitForModel: true })).toMatchObject({ verdict: "covered" });
+    expect(await coverage.evaluate({ ...request, turnCursor: "7", agentRunning: true }))
+      .toMatchObject({ verdict: "covered", judgedBy: "decision_model" });
+    expect(port.calls).toBe(1);
+  });
+
+  it("stops waiting at a shared page deadline", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const slow: ReviewCoverageDecisionPort = { label: "slow", ask: async (input, signal) => { await gate; return covering().ask(input, signal); } };
+    const coverage = runtime({ resolveDecisionPort: async () => slow, modelWaitMs: 60_000 });
+    const started = Date.now();
+    expect(await coverage.evaluate({ ...request, waitUntil: Date.now() - 1 }))
+      .toMatchObject({ reasonCode: "decision_model_pending" });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    release();
   });
 
   it("reports a slow answer as pending and serves it once it arrives", async () => {
@@ -379,6 +402,18 @@ describe("review coverage helpers", () => {
     });
   });
 
+  it("never averages a real high-risk read down to an accepted level", () => {
+    const risk = (probabilities: number[]) => readReviewCoverageAnswers([{
+      type: "score",
+      name: "residual_risk",
+      score: probabilities.reduce((sum, p, index) => sum + p * index, 0),
+      probabilities: ["none", "low", "medium", "high"].map((label, value) => ({ label, value, probability: probabilities[value]! })),
+    }]).residual_risk;
+    expect(risk([0.55, 0, 0, 0.45])).toBe("high");
+    expect(risk([0.9, 0.08, 0.02, 0])).toBe("none");
+    expect(risk([0.2, 0.6, 0.15, 0.05])).toBe("low");
+  });
+
   it("computes a per-file interdiff that ignores rebase offsets", () => {
     const reviewed = normalizeUnifiedDiffByFile([
       "diff --git a/src/a.ts b/src/a.ts",
@@ -407,6 +442,16 @@ describe("review coverage helpers", () => {
     expect(interdiffNormalizedPatchMaps(reviewed, fixed)).toEqual([
       { path: "src/a.ts", introduced: ["+const b = 3;"], dropped: ["+const b = 2;"] },
       { path: "src/b.test.ts", introduced: ["+it('works', () => {});"], dropped: [] },
+    ]);
+    const plusPlus = normalizeUnifiedDiffByFile([
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,0 +1,1 @@",
+      "+++counter;",
+    ].join("\n"));
+    expect(interdiffNormalizedPatchMaps(new Map(), plusPlus)).toEqual([
+      { path: "src/a.ts", introduced: ["+++counter;"], dropped: [] },
     ]);
   });
 

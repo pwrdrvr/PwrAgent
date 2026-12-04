@@ -449,11 +449,14 @@ export async function analyzeFactoryReviewStaleness(
   });
 }
 
+/** File header lines of a unified diff, as opposed to content lines that start with `++` or `--`. */
+const PATCH_FILE_HEADER = /^(--- (a\/|\/dev\/null)|\+\+\+ (b\/|\/dev\/null))/;
+
 /** Patch content lines (`+`/`-`) of one file, without file headers. */
 function patchContentLines(normalized: string | undefined): string[] {
   if (!normalized) return [];
   return normalized.split("\n").filter((line) =>
-    (line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))
+    (line.startsWith("+") || line.startsWith("-")) && !PATCH_FILE_HEADER.test(line)
   );
 }
 

@@ -127,6 +127,14 @@ export interface ReviewCoverageRequest {
   /** Changes when a linked thread finishes a turn; part of the cache key. */
   turnCursor?: string;
   threads: readonly ReviewCoverageThreadRef[];
+  /**
+   * Epoch ms after which a read stops waiting for a Decision Model answer and
+   * reports it pending. One deadline shared by a whole board page bounds the
+   * page's added latency however many PRs need a model call.
+   */
+  waitUntil?: number;
+  /** Wait for the model's answer however long it takes (background callers). */
+  waitForModel?: boolean;
 }
 
 /**
@@ -186,6 +194,12 @@ type ModelVerdict = {
 export class FactoryReviewCoverageRuntime {
   private readonly deltas = new Map<string, Promise<ReviewCoverageGitDelta>>();
   private readonly verdicts = new Map<string, ModelVerdict>();
+  /**
+   * The latest real model answer per (review, head, base, policy), whatever
+   * the turn cursor. Served while a newer turn cursor is re-asked, so new
+   * chatter in a linked thread never drops a covered PR out of readiness.
+   */
+  private readonly latestInScope = new Map<string, ModelVerdict>();
   private readonly inFlight = new Map<string, Promise<ModelVerdict>>();
   private readonly policies = new Map<string, {
     at: number;
@@ -270,37 +284,56 @@ export class FactoryReviewCoverageRuntime {
     if (result.outcome !== "ask_model") {
       return summary(result.outcome, result.reasonCode, result.reason, result.judgedBy);
     }
-    if (request.agentRunning) {
-      return summary("needs_review", "agent_running", "Agent is still changing this PR; coverage is checked when it stops", "pending");
-    }
-
-    const cacheKey = reviewCoverageCacheKey({
+    const keyInput = {
       reviewId: anchor.reviewId,
       reviewedHead: anchor.reviewedHead,
       ...(anchor.fixedThrough ? { fixedThrough: anchor.fixedThrough } : {}),
       currentHead,
       ...(delta.mergeBase ? { mergeBase: delta.mergeBase } : {}),
-      ...(request.turnCursor ? { turnCursor: request.turnCursor } : {}),
       evaluatorVersion: FACTORY_REVIEW_COVERAGE_EVALUATOR_VERSION,
       policyHash: reviewCoveragePolicyHash({ mode, alwaysHumanPatterns: policy.alwaysHuman }),
+    };
+    const scopeKey = reviewCoverageCacheKey(keyInput);
+    const cacheKey = reviewCoverageCacheKey({
+      ...keyInput,
+      ...(request.turnCursor ? { turnCursor: request.turnCursor } : {}),
     });
     const known = this.knownVerdict(request.prKey, cacheKey);
-    if (known) return summary(known.verdict, known.reasonCode, known.reason, "decision_model");
+    if (known) {
+      if (known.retryAt === undefined) boundedSet(this.latestInScope, scopeKey, known, MAX_VERDICT_CACHE_ENTRIES);
+      return summary(known.verdict, known.reasonCode, known.reason, "decision_model");
+    }
+    const previous = this.latestInScope.get(scopeKey);
+    if (request.agentRunning) {
+      // The head may still move; judge it once the turn ends.
+      if (previous) return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
+      return summary("needs_review", "agent_running", "Agent is still changing this PR; coverage is checked when it stops", "pending");
+    }
 
     let job = this.inFlight.get(cacheKey);
     if (!job) {
-      job = this.judge(request, anchor, result.files, result.logicLines, delta, policy.alwaysHuman, cacheKey)
+      job = this.judge(request, anchor, result.files, result.logicLines, delta, policy.alwaysHuman, cacheKey, scopeKey)
         .finally(() => this.inFlight.delete(cacheKey));
       this.inFlight.set(cacheKey, job);
     }
-    const waitMs = this.ports.modelWaitMs ?? DEFAULT_MODEL_WAIT_MS;
+    // Same code, newer turns: keep serving the last answer while re-asking.
+    if (previous && !request.waitForModel) {
+      return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
+    }
+    const waitMs = request.waitForModel
+      ? undefined
+      : request.waitUntil !== undefined
+        ? Math.max(0, request.waitUntil - this.now())
+        : this.ports.modelWaitMs ?? DEFAULT_MODEL_WAIT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const answered = await Promise.race([
-      job,
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), waitMs);
-      }),
-    ]).finally(() => clearTimeout(timer));
+    const answered = waitMs === undefined
+      ? await job
+      : await Promise.race([
+        job,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), waitMs);
+        }),
+      ]).finally(() => clearTimeout(timer));
     if (!answered) {
       return summary("needs_review", "decision_model_pending", "Checking whether the review covers the new head", "pending");
     }
@@ -335,6 +368,7 @@ export class FactoryReviewCoverageRuntime {
     delta: ReviewCoverageGitDelta,
     alwaysHuman: readonly string[],
     cacheKey: string,
+    scopeKey: string,
   ): Promise<ModelVerdict> {
     let port: ReviewCoverageDecisionPort | undefined;
     try {
@@ -342,7 +376,7 @@ export class FactoryReviewCoverageRuntime {
     } catch {
       port = undefined;
     }
-    if (!port) return this.remember(request, cacheKey, combineModelAnswer(undefined), false);
+    if (!port) return this.remember(request, cacheKey, scopeKey, combineModelAnswer(undefined), false);
     const turns = this.ports.readPostReviewTurns
       ? await this.ports.readPostReviewTurns({
         threads: request.threads,
@@ -369,12 +403,13 @@ export class FactoryReviewCoverageRuntime {
       });
     }
     const combined = combineModelAnswer(answer);
-    return this.remember(request, cacheKey, combined, combined.reasonCode !== "decision_model_unavailable");
+    return this.remember(request, cacheKey, scopeKey, combined, combined.reasonCode !== "decision_model_unavailable");
   }
 
   private remember(
     request: ReviewCoverageRequest,
     cacheKey: string,
+    scopeKey: string,
     combined: ReturnType<typeof combineModelAnswer>,
     persist: boolean,
   ): ModelVerdict {
@@ -383,6 +418,7 @@ export class FactoryReviewCoverageRuntime {
       : { ...combined, retryAt: this.now() + UNAVAILABLE_RETRY_MS };
     boundedSet(this.verdicts, cacheKey, verdict, MAX_VERDICT_CACHE_ENTRIES);
     if (persist) {
+      boundedSet(this.latestInScope, scopeKey, verdict, MAX_VERDICT_CACHE_ENTRIES);
       try {
         this.ports.verdicts?.record({
           prKey: request.prKey,
@@ -467,9 +503,33 @@ function questionsForProviders(): OpenAIDecisionQuestion[] {
 /**
  * Reads normalized decision answers (OpenAI Decisions and System One share
  * one answer shape) into the coverage answer. A predicate is true at
- * probability ≥ 0.5; a score maps to the nearest level, rounding up at the
- * midpoint so an ambiguous risk reads as the higher level.
+ * probability ≥ 0.5. A score with level probabilities reads as the highest
+ * level that holds at least `RISK_TAIL_PROBABILITY` of the mass at or above
+ * it, so a split answer never averages a real high-risk read down to medium.
+ * A bare score rounds to the nearest level, up at the midpoint.
  */
+const RISK_TAIL_PROBABILITY = 0.3;
+
+function conservativeRiskLevel(probabilities: unknown): string | undefined {
+  if (!Array.isArray(probabilities)) return undefined;
+  const byLabel = new Map<string, number>();
+  for (const entry of probabilities) {
+    if (!entry || typeof entry !== "object") continue;
+    const { label, probability } = entry as { label?: unknown; probability?: unknown };
+    if (typeof label !== "string" || typeof probability !== "number" || !Number.isFinite(probability)) continue;
+    byLabel.set(label, Math.max(0, probability));
+  }
+  const total = [...byLabel.values()].reduce((sum, value) => sum + value, 0);
+  if (total <= 0) return undefined;
+  let tail = 0;
+  for (let index = FACTORY_REVIEW_COVERAGE_RISK_LEVELS.length - 1; index >= 0; index -= 1) {
+    const level = FACTORY_REVIEW_COVERAGE_RISK_LEVELS[index]!;
+    tail += (byLabel.get(level) ?? 0) / total;
+    if (tail >= RISK_TAIL_PROBABILITY) return level;
+  }
+  return FACTORY_REVIEW_COVERAGE_RISK_LEVELS[0];
+}
+
 export function readReviewCoverageAnswers(answers: readonly unknown[]): ReviewCoverageModelAnswer {
   const out: ReviewCoverageModelAnswer = {};
   for (const raw of answers) {
@@ -484,7 +544,10 @@ export function readReviewCoverageAnswers(answers: readonly unknown[]): ReviewCo
       else if (typeof answer.value === "boolean") out.narrative_matches_diff = answer.value;
     } else if (name === "residual_risk") {
       const score = typeof answer.score === "number" ? answer.score : undefined;
-      if (score !== undefined && Number.isFinite(score)) {
+      const conservative = conservativeRiskLevel(answer.probabilities);
+      if (conservative) {
+        out.residual_risk = conservative;
+      } else if (score !== undefined && Number.isFinite(score)) {
         const index = Math.min(
           FACTORY_REVIEW_COVERAGE_RISK_LEVELS.length - 1,
           Math.max(0, Math.floor(score + 0.5)),
