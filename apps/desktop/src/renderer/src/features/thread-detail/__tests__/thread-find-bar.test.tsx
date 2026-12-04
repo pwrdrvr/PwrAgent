@@ -869,6 +869,54 @@ it("keeps the selected hit as earlier deferred text changes its ordinal", async 
   expect(onLoadOlder).not.toHaveBeenCalled();
 });
 
+// Navigating to an unmounted hit mounts its row during the commit, and the
+// MutationObserver indexes that row's text only at the next microtask. Any
+// count report committed in the same flush (here a collection batch that is
+// still waiting on a deferred body) must not clear the active highlight the
+// landing just painted.
+it("keeps the active highlight when a count report commits with the navigation that mounts its row", async () => {
+  const deferred: AppServerThreadEntry = {
+    type: "reasoning", id: "remote", summary: [], content: [], preview: "Preview", bodyDeferred: true,
+    bodyRef: { backend: "codex", threadId: "thread", turnId: "turn", entryId: "remote", revision: "r" },
+  };
+  const entries: AppServerThreadEntry[] = [deferred, ...Array.from({ length: 99 }, (_, i) => ({
+    type: "message" as const, role: "user" as const, id: String(i), text: i >= 97 ? "needle" : "other",
+  }))];
+  const readThread = vi.fn(() => new Promise<AppServerReadThreadResponse>(() => {}));
+  function VirtualFind() {
+    const container = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={container} onClose={() => {}} />
+      <div ref={container}><TranscriptList threadId="thread" entries={entries} loading={false} loadingMore={false}
+        onLoadOlder={async () => {}} expandedActivityIds={["remote"]} desktopApi={{ readThread }} /></div>
+    </>;
+  }
+  const activeRow = () => {
+    const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] } | undefined;
+    return highlight?.ranges[0]?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id");
+  };
+  vi.useFakeTimers();
+  const view = render(<VirtualFind />);
+  try {
+    typeQuery("needle");
+    // One frame settles the window away from row 98 while collection batches
+    // for the never-resolving body are still queued.
+    await act(() => vi.advanceTimersByTimeAsync(8));
+    expect(screen.getByText("1 of 2")).toBeInTheDocument();
+    expect(document.querySelector('[data-entry-id="98"]')).toBeNull();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    act(() => {
+      fireEvent.click(screen.getByLabelText("Next match"));
+      vi.advanceTimersByTime(0);
+    });
+    expect(screen.getByText("2 of 2")).toBeInTheDocument();
+    expect(activeRow()).toBe("98");
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
+
 it.each([
   ...["before &amp; after", "escape \\* text", "one\ntwo", "> quote", "- bullet", "# heading",
     "See #42. prose", "A :rocket: launch"].map(initial => ({
