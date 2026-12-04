@@ -136,8 +136,11 @@ never calls the gateway itself.
   Fable 5+, and Sonnet 5+), PwrAgent exposes paired standard (`X[200k]`,
   200k) and 1M (`X[1m]`, `… 1M`) catalog entries; gateway catalogs kept in
   SDK order get the same ids for every SDK `X` / `X[1m]` pair. In the desktop
-  picker, each pair renders on one line with inline `200k` and `1M` choices;
-  messaging and agent tools see both entries as distinct models. On a turn,
+  picker, each pair renders on one line with inline `200k` and `1M` choices.
+  The model name picks the lit chip: the thread's own window on the chosen
+  row, otherwise the entry marked `defaultContextVariant` (200k when neither
+  is marked), always as an explicit id. A chip picks its own window.
+  Messaging and agent tools see both entries as distinct models. On a turn,
   `X[1m]` runs with 1M enabled (sending `X` on the wire for native-1M models
   unless the SDK advertised `X[1m]`), `X[200k]` sends `X` with
   `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` (200k), and a bare `X`, `default`, or an

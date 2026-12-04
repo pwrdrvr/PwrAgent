@@ -58361,7 +58361,7 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__option:focus-visible,
-.model-settings__context-chip--1m:focus-visible,
+.model-settings__context-chip:focus-visible,
 .model-settings__disclosure:focus-visible,
 .model-settings__reset:focus-visible,
 .model-settings__effort-default:focus-visible,
@@ -58388,8 +58388,16 @@ button.composer__subthread-source-parent:hover {
   padding-right: 2px;
 }
 
-.model-settings__option-pair.is-selected .model-settings__option--paired-main[aria-selected="true"] {
+.model-settings__option-pair.is-selected .model-settings__option--paired-main[aria-selected="true"],
+.model-settings__option-pair .model-settings__option--paired-main:hover:not([aria-disabled="true"]),
+.model-settings__option-pair .model-settings__option--paired-main:focus-visible:not([aria-disabled="true"]) {
   background: transparent;
+}
+
+/* Hovering or focusing the name paints the whole row, chips included. */
+.model-settings__option-pair:not(.is-selected):has(> .model-settings__option--paired-main:hover:not([aria-disabled="true"])),
+.model-settings__option-pair:not(.is-selected):has(> .model-settings__option--paired-main:focus-visible:not([aria-disabled="true"])) {
+  background: var(--accent-soft);
 }
 
 .model-settings__context-chip {
@@ -58408,32 +58416,43 @@ button.composer__subthread-source-parent:hover {
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
-}
-
-.model-settings__option--paired-main .model-settings__context-chip {
-  margin-left: auto;
-}
-
-.model-settings__context-chip--1m {
   cursor: pointer;
 }
 
-.model-settings__context-chip--1m:hover:not([aria-disabled="true"]),
-.model-settings__context-chip--1m:focus-visible:not([aria-disabled="true"]),
-.model-settings__option--paired-main:hover:not([aria-disabled="true"]) .model-settings__context-chip {
+/* Lit: the window a click on the name of a row that is not chosen picks. */
+.model-settings__context-chip.is-lit {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* Accent: what the pointer or focus would pick now. */
+.model-settings__context-chip:hover:not([aria-disabled="true"]),
+.model-settings__context-chip:focus-visible:not([aria-disabled="true"]),
+.model-settings__option-pair:has(> .model-settings__option--paired-main:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit,
+.model-settings__context-chip.is-active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-bright);
 }
 
 .model-settings__context-chip.is-active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-bright);
   font-weight: 600;
 }
 
-.model-settings__context-chip--1m[aria-disabled="true"] {
+/* Pointing at or focusing one chip quiets the row's other lit or chosen chip. */
+.model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit:not(:hover),
+.model-settings__option-pair:has(> .model-settings__context-chip:focus-visible:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit:not(:focus-visible) {
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-active:not(:hover),
+.model-settings__option-pair:has(> .model-settings__context-chip:focus-visible:not([aria-disabled="true"])) > .model-settings__context-chip.is-active:not(:focus-visible) {
+  border-color: var(--accent-border);
+  background: transparent;
+}
+
+.model-settings__context-chip[aria-disabled="true"] {
   cursor: default;
   opacity: 0.6;
 }

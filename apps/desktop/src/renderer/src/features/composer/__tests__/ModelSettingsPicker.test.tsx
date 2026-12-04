@@ -373,3 +373,120 @@ describe("ModelSettingsPicker Recent tab", () => {
     expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "false");
   });
 });
+
+// Rule: on a paired 200k / 1M row, the model name picks the lit chip's
+// window: the thread's own on the chosen row (no change), otherwise the
+// Default context window's variant, or 200k when the catalog marks neither.
+// A chip always picks its own window. Exactly the lit chip is marked lit.
+describe("ModelSettingsPicker paired context row clicks", () => {
+  type DefaultWindow = "1m" | "standard" | "unmarked";
+  const catalog = (defaultWindow: DefaultWindow) => ["opus", "sonnet"].flatMap((model) => [
+    {
+      id: `claude-${model}[200k]`, label: model === "opus" ? "Opus 5.5" : "Sonnet 5.5",
+      ...(defaultWindow === "standard" ? { defaultContextVariant: true } : {}),
+    },
+    {
+      id: `claude-${model}[1m]`, label: model === "opus" ? "Opus 5.5 1M" : "Sonnet 5.5 1M",
+      ...(defaultWindow === "1m" ? { defaultContextVariant: true } : {}),
+    },
+  ]).concat({ id: "claude-haiku", label: "Haiku 5.5" });
+
+  // What the thread has saved, and the row value it selects.
+  const threadValues = [
+    "claude-opus[200k]", "claude-opus[1m]", "claude-sonnet[200k]", "claude-sonnet[1m]", "claude-opus", "claude-haiku",
+  ];
+  const targets = ["name", "200k", "1m"] as const;
+
+  function oracle(defaultWindow: DefaultWindow, thread: string, target: (typeof targets)[number]): string | undefined {
+    const resolved = thread === "claude-opus"
+      ? defaultWindow === "1m" ? "claude-opus[1m]" : "claude-opus[200k]"
+      : thread;
+    const opusChosen = resolved.startsWith("claude-opus[");
+    const wanted = target === "200k" ? "claude-opus[200k]"
+      : target === "1m" ? "claude-opus[1m]"
+        : opusChosen ? resolved
+          : defaultWindow === "1m" ? "claude-opus[1m]" : "claude-opus[200k]";
+    return wanted === resolved ? undefined : wanted;
+  }
+
+  it("picks the lit chip's window from the name and a chip's own window from the chip", () => {
+    const failures: string[] = [];
+    for (const defaultWindow of ["1m", "standard", "unmarked"] as const) {
+      for (const thread of threadValues) {
+        for (const target of targets) {
+          const onChange = vi.fn();
+          render(
+            <ModelSettingsPicker
+              model={{ value: thread, label: thread, kind: "claude", models: catalog(defaultWindow), onChange }}
+            />,
+          );
+          fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+          const panel = screen.getByRole("dialog", { name: "Model settings" });
+          // Found by structure, not accessible name, so the rule runs against
+          // any markup that draws the pair.
+          const name = [...panel.querySelectorAll<HTMLElement>(".model-settings__option--paired-main")]
+            .find((element) => element.textContent?.includes("Opus 5.5"))!;
+          const chips = [...name.closest(".model-settings__option-pair")!
+            .querySelectorAll<HTMLElement>(".model-settings__context-chip")];
+          const chip200k = chips.find((chip) => chip.textContent === "200k")!;
+          const chip1m = chips.find((chip) => chip.textContent === "1M")!;
+          const expected = oracle(defaultWindow, thread, target);
+          const litWindow = expected && target === "name" ? (expected.endsWith("[1m]") ? "1m" : "200k") : undefined;
+          if (litWindow) {
+            const lit = [chip200k, chip1m].filter((chip) => chip.classList.contains("is-lit"));
+            if (lit.length !== 1 || lit[0] !== (litWindow === "1m" ? chip1m : chip200k)) {
+              failures.push(`${defaultWindow} ${thread}: lit chip is not ${litWindow}`);
+            }
+          }
+          fireEvent.click(target === "name" ? name : target === "200k" ? chip200k : chip1m);
+          const got = onChange.mock.calls.map((call) => call[0] as string);
+          const want = expected ? [expected] : [];
+          if (JSON.stringify(got) !== JSON.stringify(want)) {
+            failures.push(`${defaultWindow} ${thread} ${target}: sent ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+          }
+          cleanup();
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it("picks the Default context window from a paired Other Models row's name", () => {
+    const onChange = vi.fn();
+    const models = [
+      ...catalog("1m"),
+      { id: "claude-sonnet-4-6[200k]", label: "Sonnet 4.6", other: true },
+      { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", other: true, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus[200k]", label: "Opus 5.5", kind: "claude", models, onChange }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Other Models" }));
+    const name = within(panel).getByRole("option", { name: "Sonnet 4.6" });
+    expect(name).toHaveAttribute("aria-description", "Uses 1M context");
+    expect(within(panel).getByRole("option", { name: "Sonnet 4.6 1M (1M context)" })).toHaveClass("is-lit");
+    fireEvent.click(name);
+    expect(onChange).toHaveBeenCalledWith("claude-sonnet-4-6[1m]");
+  });
+
+  it("tells the name's window in its description and lands Tab on the chosen row's name", () => {
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-sonnet[200k]", label: "Sonnet 5.5", kind: "claude", models: catalog("1m"), onChange: vi.fn() }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    const opus = within(panel).getByRole("option", { name: "Opus 5.5" });
+    const sonnet = within(panel).getByRole("option", { name: "Sonnet 5.5" });
+    expect(opus).toHaveAttribute("aria-description", "Uses 1M context");
+    expect(sonnet).toHaveAttribute("aria-description", "Uses 200k context");
+    expect(sonnet).toHaveAttribute("aria-selected", "true");
+    expect(sonnet).toHaveAttribute("tabindex", "0");
+    expect(within(panel).getByRole("option", { name: "Sonnet 5.5 (200k context)" })).toHaveAttribute("tabindex", "-1");
+  });
+});
