@@ -144,6 +144,15 @@ export interface ReviewCoverageRequest {
   onSettled?: () => void;
 }
 
+export interface FactoryReviewCoverageEvaluationRequest extends Omit<ReviewCoverageRequest, "turnCursor"> {
+  /** Optional registered project key used to resolve `projectDir` when omitted. */
+  projectKey?: string;
+}
+
+export type EvaluateFactoryReviewCoverage = (
+  request: FactoryReviewCoverageEvaluationRequest,
+) => Promise<FactoryReviewCoverageSummary>;
+
 /**
  * The review whose coverage counts: the newest settled (handled, no open
  * findings) review of this PR that ran. A newer review that is still open

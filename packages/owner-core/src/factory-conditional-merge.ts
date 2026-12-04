@@ -26,7 +26,7 @@ export interface ImmediateMergePrObservation {
   mergeableState?: FactoryPrMergeableState;
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
-  /** True iff a settled independent review covers `headSha` (exact SHA match). */
+  /** True iff a settled independent review covers `headSha` (exact or verified substantial coverage). */
   independentReviewCoversHead: boolean;
   /** Number of unresolved blockers/findings on reviews covering `headSha`. */
   openReviewBlockers: number;

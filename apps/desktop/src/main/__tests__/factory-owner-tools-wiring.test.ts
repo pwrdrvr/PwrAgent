@@ -3,14 +3,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
+import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { createFactoryConditionalMergeCoordinator } from "../factory/factory-conditional-merge-coordinator";
 import {
   forwardBackendNotificationToConditionalMerge,
   parseGithubCompareForStaleness,
   wireOwnerFactoryTools,
 } from "../factory/factory-owner-tools-wiring";
+import { FactoryReviewCoverageRuntime } from "../factory/factory-review-coverage-runtime";
 import { StateDb } from "../state/state-db";
 import { createTempStateDb } from "./sqlite-test-utils";
 
@@ -19,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   readDecisionProvidersReadiness: vi.fn(),
   addTodo: vi.fn(),
   listTodos: vi.fn(() => []),
+  iterateThreadReviews: vi.fn((): ThreadReview[] => []),
 }));
 
 vi.mock("../pr-status/github-pr-fetcher", () => ({
@@ -40,7 +44,7 @@ vi.mock("../thread-todos/thread-todo-runtime", () => ({
 
 vi.mock("../storage/desktop-runtime-storage", () => ({
   createThreadReviewStorage: () => ({
-    iterate: () => [],
+    iterate: () => mocks.iterateThreadReviews(),
   }),
 }));
 
@@ -529,5 +533,244 @@ describe("wireOwnerFactoryTools production wiring", () => {
     const finalRun = engine.readRun(PROJECT_KEY, armed.run.id);
     expect(finalRun?.conditionalMergeGate?.status).toBe("queued");
     expect(finalRun?.prLifecycle).not.toBe("merged");
+  });
+
+  it("shares review coverage between wired agent tools and conditional merge for rebase-only vs outside-scope head moves", async () => {
+    const { dbPath, tempDir } = createTempStateDb("pwragent-wiring-coverage-");
+    const db = StateDb.open(dbPath);
+    cleanups.push(async () => {
+      db.close();
+      await rm(tempDir, { recursive: true, force: true });
+    });
+
+    let clock = 1_790_000_000_000;
+    const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+    const engine = new FactoryAutopilotEngine(new SqliteFactoryAutopilotStore(db), { now: () => ++clock });
+    const settledReview: ThreadReview = {
+      id: "rev-wired-1",
+      backend: "codex",
+      threadId: "t-42",
+      sourceKey: "review:rev-wired-1",
+      title: "Managed review",
+      status: "handled",
+      items: [],
+      createdAt: 1_000,
+      updatedAt: 2_000,
+      context: {
+        workspacePath: "/example/aster",
+        headCommit: HEAD_A,
+        pullRequest: {
+          provider: "github.com",
+          org: "northwind-labs",
+          repo: "Aster",
+          number: 42,
+          url: `https://github.com/${REPO}/pull/42`,
+        },
+      },
+    };
+    mocks.iterateThreadReviews.mockReturnValue([settledReview]);
+    mocks.readDecisionProvidersReadiness.mockResolvedValue({ providers: [] });
+    mocks.ghMergePullRequest.mockResolvedValue({ queued: false, summary: "Merged #42" });
+
+    let mode: "rebase_only" | "outside_scope" = "outside_scope";
+    const makeRuntime = () => new FactoryReviewCoverageRuntime({
+      operatorRequiresExactHead: () => false,
+      readDelta: async () => mode === "rebase_only"
+        ? { patchEqual: true, files: [], interdiff: [] }
+        : {
+            files: [{ path: "apps/desktop/src/main/factory/new-logic.ts", added: 10, deleted: 2 }],
+            reviewedFootprint: ["apps/desktop/src/main/factory/voice.ts"],
+            interdiff: [],
+          },
+    });
+    let activeRuntime = makeRuntime();
+
+    const submitReview = vi.fn(async () => ({}));
+    let offPage = false;
+    const readFactoryProject = vi.fn(async (): Promise<FactoryProjectProjection> => ({
+      projectKey: PROJECT_KEY,
+      repository: { host: "github.com", id: "repo-1", owner: "northwind-labs", name: "Aster" },
+      authority: { source: "local_owner_github", observedAt: clock },
+      inventory: "observed",
+      pullRequests: offPage
+        ? []
+        : [{
+            number: 42,
+            title: "PR 42",
+            url: `https://github.com/${REPO}/pull/42`,
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            revision: { headOid: HEAD_B, baseOid: BASE_SHA },
+            activity: { checks: "passed" },
+            localState: {
+              threads: [{
+                threadRef: "pwragent://thread/t-42?backend=codex",
+                running: false,
+                snoozed: false,
+                settled: false,
+              }],
+              agentRunning: false,
+              snoozed: false,
+              settled: false,
+            },
+          }],
+      truncated: offPage,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest: {
+            number: 42,
+            title: "PR 42",
+            url: `https://github.com/${REPO}/pull/42`,
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            revision: { headOid: HEAD_B, baseOid: BASE_SHA },
+          },
+          revision: { headOid: HEAD_B, baseOid: BASE_SHA },
+          revisionState: "current",
+          ci: "passed",
+          review: "absent",
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          receipts: [],
+          digest: "d-cov",
+        },
+      },
+    }));
+    const requestGithub = vi.fn(async (_slug: unknown, req: { graphql?: boolean }) => req.graphql
+      ? {
+          data: {
+            repository: {
+              pullRequest: {
+                state: "OPEN",
+                isDraft: false,
+                headRefOid: HEAD_B,
+                baseRefOid: BASE_SHA,
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                reviewDecision: null,
+                files: { nodes: [{ path: "apps/desktop/src/main/factory/voice.ts" }] },
+                reviews: { nodes: [] },
+              },
+            },
+          },
+        }
+      : undefined);
+
+    let registeredHandler: PwrAgentFactoryHandler | undefined;
+    const wired = wireOwnerFactoryTools({
+      host: {
+        starMap: { sendCommand: vi.fn(), readFocus: () => undefined },
+        factory: { sendCommand: vi.fn(), readFocus: () => undefined },
+      } as never,
+      registry: {
+        onEvent: () => () => {},
+        setPwrAgentFactoryHandler: (handler: PwrAgentFactoryHandler) => { registeredHandler = handler; },
+        submitReview,
+        submitTurn: vi.fn(),
+        startThread: vi.fn(),
+      } as never,
+      service: {
+        listFactoryProjects: async () => [{
+          key: PROJECT_KEY,
+          label: "Aster",
+          path: "/example/aster",
+          origin: { owner: "northwind-labs", repository: "Aster" },
+          repositoryKey: "github.com/northwind-labs/aster",
+        }],
+        readFactoryProject,
+        getForgeCiClient: () => ({ requestGithub }),
+        onPrStatusTransition: () => () => {},
+      } as never,
+      settings: { isForgeEnabled: () => true } as never,
+      federationRuntime: {
+        onRemoteBackendEvent: () => () => {},
+        remoteBackend: () => ({ startTurn: vi.fn(), startReview: vi.fn() }),
+      } as never,
+      decisionHandler: { invokeFactoryAssessment: vi.fn(async () => ({})) } as never,
+      factoryAutopilot: {
+        engine,
+        readPolicy: async () => ({ policy }),
+      } as never,
+      evaluateReviewCoverage: (req) => activeRuntime.evaluate(req),
+      recordTerminalPrLifecycle: vi.fn(),
+      ownerSubscriptions: new Set(),
+    });
+
+    // 1. Outside-scope change: agent tool reports needs_review and off-page conditional merge requests a new review without merging.
+    const outsideEvidence = await registeredHandler!({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO, prNumber: 42 },
+    });
+    expect(outsideEvidence.ok).toBe(true);
+    if (outsideEvidence.ok) {
+      expect(outsideEvidence.data.reviews).toMatchObject({ coversCurrentHead: false });
+      expect(outsideEvidence.data.reviewCoverage).toMatchObject({
+        mode: "substantial",
+        verdict: "needs_review",
+        reasonCode: "outside_reviewed_scope",
+      });
+    }
+
+    offPage = true;
+    const armedOutside = await wired.conditionalMerge!.armGate({
+      projectKey: PROJECT_KEY,
+      repository: REPO,
+      repositoryId: "repo-1",
+      prNumber: 42,
+      prUrl: `https://github.com/${REPO}/pull/42`,
+      prTitle: "PR 42",
+      initialHeadOid: HEAD_A,
+      threadRef: "pwragent://thread/t-42?backend=codex",
+      threadBackend: "codex",
+      threadId: "t-42",
+      turnId: "turn-outside",
+      method: "squash",
+      instructions: "Update code",
+      requestedSkills: [],
+      policy,
+    });
+    await wired.conditionalMerge!.observeTurnEvent({
+      backend: "codex",
+      threadId: "t-42",
+      turnId: "turn-outside",
+      status: "completed",
+    });
+    expect(submitReview).toHaveBeenCalledTimes(1);
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
+    expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
+
+    // 2. Rebase-only move: agent tool reports covered (rebase_only) and off-page conditional merge merges without a duplicate review.
+    mode = "rebase_only";
+    activeRuntime = makeRuntime();
+    submitReview.mockClear();
+
+    offPage = false;
+    const rebaseEvidence = await registeredHandler!({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO, prNumber: 42 },
+    });
+    expect(rebaseEvidence.ok).toBe(true);
+    if (rebaseEvidence.ok) {
+      expect(rebaseEvidence.data.reviews).toMatchObject({ coversCurrentHead: true });
+      expect(rebaseEvidence.data.reviewCoverage).toMatchObject({
+        mode: "substantial",
+        verdict: "covered",
+        reasonCode: "rebase_only",
+      });
+    }
+
+    offPage = true;
+    await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
+    expect(submitReview).not.toHaveBeenCalled();
+    expect(mocks.ghMergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
+      pullRequest: `https://github.com/${REPO}/pull/42`,
+      expectedHeadSha: HEAD_B,
+    }));
+    expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("merged");
   });
 });
