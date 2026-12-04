@@ -74,7 +74,7 @@ function StartActionButton(props: {
       }}
     >
       <span aria-hidden="true" className="sidebar-start-actions__icon">{props.icon}</span>
-      {props.label}
+      <span className="sidebar-start-actions__label">{props.label}</span>
     </button>
   );
 }
