@@ -272,6 +272,9 @@ type SyncScrollStateOptions = {
 
 const LEGACY_BOTTOM_THRESHOLD_PX = 24;
 const BOTTOM_ROUNDING_PX = 1;
+// Frames without a re-pin before an explicit jump stops holding the bottom.
+// A running smooth scroll delivers movement every frame until it ends.
+const HOLD_QUIET_FRAMES = 2;
 const LOAD_OLDER_THRESHOLD_PX = 160;
 // Callers that do not need skill links should not invalidate every memoized
 // transcript message on an unrelated live-turn render.
@@ -525,6 +528,18 @@ export function TranscriptList(props: TranscriptListProps) {
   const questionDrafts = useMemo(() => ({ scope: threadScope, values: draftValues }), [threadScope, draftValues]);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
   const isGluedToBottomRef = useRef(true);
+  // An explicit request for the latest message (the button, End, or a reglue
+  // after sending) holds the bottom until the reader's next input, or until
+  // scrolling stays quiet for HOLD_QUIET_FRAMES. Chromium does not cancel a
+  // running keyboard smooth scroll when scrollTop is assigned; it shifts the
+  // animation and keeps delivering the earlier gesture's upward movement
+  // after the jump. Without the hold, those scroll events read as the reader
+  // leaving the bottom. The quiet-frame end keeps scrolls that arrive without
+  // DOM input, such as assistive technology moving to an earlier message,
+  // from being reverted long after the jump.
+  const heldAtLatestRef = useRef(false);
+  const holdRepinnedRef = useRef(false);
+  const holdFrameRef = useRef<number | undefined>(undefined);
   const [hasContentBelow, setHasContentBelow] = useState(false);
   // Top-edge fade visibility (issue #240). The bottom-fade visibility
   // is the inverse of `hasContentBelow` — we already track that to
@@ -1309,9 +1324,11 @@ export function TranscriptList(props: TranscriptListProps) {
       || snapshot.scrollHeight !== previousSnapshot.scrollHeight
     );
 
-    if (options?.fromScrollEvent && resized && snapshot && wasGluedToBottom
-      && snapshot.distanceFromBottom > 0) {
+    if (options?.fromScrollEvent && snapshot && wasGluedToBottom
+      && snapshot.distanceFromBottom > 0
+      && (resized || heldAtLatestRef.current)) {
       const container = scrollContainerRef.current;
+      if (!resized) holdRepinnedRef.current = true;
       if (container) {
         container.scrollTop = container.scrollHeight;
         snapshot = captureSnapshot();
@@ -1411,15 +1428,60 @@ export function TranscriptList(props: TranscriptListProps) {
     });
   }, [syncScrollState]);
 
+  const releaseHold = useCallback(() => {
+    heldAtLatestRef.current = false;
+    if (holdFrameRef.current !== undefined) {
+      cancelAnimationFrame(holdFrameRef.current);
+      holdFrameRef.current = undefined;
+    }
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    releaseHold();
+    heldAtLatestRef.current = true;
+    holdRepinnedRef.current = false;
+    let quietFrames = 0;
+    const watchHold = () => {
+      holdFrameRef.current = requestAnimationFrame(() => {
+        quietFrames = holdRepinnedRef.current ? 0 : quietFrames + 1;
+        holdRepinnedRef.current = false;
+        if (quietFrames >= HOLD_QUIET_FRAMES) {
+          holdFrameRef.current = undefined;
+          heldAtLatestRef.current = false;
+          return;
+        }
+        watchHold();
+      });
+    };
+    watchHold();
+    scrollToBottom();
+  }, [releaseHold, scrollToBottom]);
+
   useLayoutEffect(() => () => {
+    releaseHold();
     if (bottomFollowFrameRef.current !== undefined) {
       cancelAnimationFrame(bottomFollowFrameRef.current);
       bottomFollowFrameRef.current = undefined;
     }
-  }, [props.threadId]);
+  }, [props.threadId, releaseHold]);
+
+  // Any reader input ends the hold. Listen on the window in the capture phase:
+  // after the button unmounts, focus and the next keystroke may be anywhere.
+  useEffect(() => {
+    const inputs = ["keydown", "pointerdown", "touchstart", "wheel"] as const;
+    for (const input of inputs) {
+      window.addEventListener(input, releaseHold, { capture: true, passive: true });
+    }
+    return () => {
+      for (const input of inputs) {
+        window.removeEventListener(input, releaseHold, { capture: true });
+      }
+    };
+  }, [releaseHold]);
 
   const disableBottomGlue = useCallback(() => {
     isGluedToBottomRef.current = false;
+    releaseHold();
     if (bottomFollowFrameRef.current !== undefined) {
       cancelAnimationFrame(bottomFollowFrameRef.current);
       bottomFollowFrameRef.current = undefined;
@@ -1433,7 +1495,7 @@ export function TranscriptList(props: TranscriptListProps) {
         scrollTop: snapshot.scrollTop,
       });
     }
-  }, []);
+  }, [releaseHold]);
 
   useEffect(() => {
     if (!highlightedMessageId) {
@@ -1520,8 +1582,8 @@ export function TranscriptList(props: TranscriptListProps) {
     }
 
     appliedReglueRequestKeyRef.current = props.reglueRequestKey;
-    scrollToBottom();
-  }, [props.reglueRequestKey, scrollToBottom]);
+    jumpToLatest();
+  }, [jumpToLatest, props.reglueRequestKey]);
 
   const onViewportChange = props.onViewportChange;
   const viewportThreadId = props.threadId;
@@ -1823,7 +1885,7 @@ export function TranscriptList(props: TranscriptListProps) {
             // Layout can already have clamped the viewport to the bottom,
             // so a deliberate End press may produce no scroll event.
             event.preventDefault();
-            scrollToBottom();
+            jumpToLatest();
           } else if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
             disableBottomGlue();
           }
@@ -2000,7 +2062,7 @@ export function TranscriptList(props: TranscriptListProps) {
           type="button"
           aria-label="Jump to latest message"
           onClick={() => {
-            scrollToBottom();
+            jumpToLatest();
           }}
         >
           <span className="transcript-list__scroll-bottom-icon" aria-hidden="true" />
