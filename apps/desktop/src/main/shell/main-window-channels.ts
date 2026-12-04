@@ -1,6 +1,8 @@
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import {
   AGENT_EVENT_CHANNEL,
+  APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
+  APP_UPDATE_STATUS_EVENT_CHANNEL,
   APPEARANCE_CHANGED_EVENT_CHANNEL,
   CODEX_RESTART_STATUS_CHANGED_EVENT_CHANNEL,
   RESTART_GATE_STATUS_CHANGED_EVENT_CHANNEL,
@@ -89,6 +91,12 @@ export function mainWindowEventChannels(
     MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
     // Updates this machine's Codex, so only its own windows hear about it.
     ...(viewer ? [] : [CODEX_USER_UPDATE_EVENT_CHANNEL]),
+    // This machine's desktop app updater; remote viewer windows and auxiliary
+    // windows must neither receive update broadcasts nor trigger a local restart.
+    ...(viewer ? [] : [
+      APP_UPDATE_STATUS_EVENT_CHANNEL,
+      APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
+    ]),
     MESSAGING_BINDINGS_CHANGED_EVENT_CHANNEL,
     MESSAGING_INBOUND_PREVIEW_EVENT_CHANNEL,
     MESSAGING_PAIRING_CHANGED_EVENT_CHANNEL,

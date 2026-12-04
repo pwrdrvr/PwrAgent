@@ -216,7 +216,8 @@ import {
   rebindWindowConfigStoreSubscriptions,
   stopWindowDiagnostics,
 } from "./window";
-import { subscribersForChannel } from "./window-channels";
+import { primaryMainWindowWebContents } from "./primary-main-window";
+import { isLocalMainWindowWebContents, subscribersForChannel } from "./window-channels";
 import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
@@ -1025,6 +1026,25 @@ function installApplicationMenu(): void {
     windows,
     actions: {
       checkForUpdates: () => {
+        const focused = BrowserWindow.getFocusedWindow();
+        const focusedIsLocalMain = Boolean(
+          focused
+          && !focused.isDestroyed()
+          && isLocalMainWindowWebContents(focused.webContents),
+        );
+        if (!focusedIsLocalMain) {
+          const localWebContents = primaryMainWindowWebContents();
+          const localWindow = localWebContents
+            ? BrowserWindow.fromWebContents(localWebContents)
+            : undefined;
+          if (localWindow && !localWindow.isDestroyed()) {
+            if (localWindow.isMinimized()) {
+              localWindow.restore();
+            }
+            localWindow.show();
+            localWindow.focus();
+          }
+        }
         void checkForAppUpdatesNow("menu");
       },
       copyLocalDiagnosticsInfo: requestCopyLocalDiagnosticsInfo,

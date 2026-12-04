@@ -149,6 +149,11 @@ export function subscribersForChannel(channel: string): WebContents[] {
   return result;
 }
 
+/** Whether any BrowserWindow is currently registered with window-channels. */
+export function hasRegisteredWindows(): boolean {
+  return entries.size > 0;
+}
+
 /**
  * For diagnostics / testing: return all currently registered windows.
  * Not used in production code paths.
