@@ -832,8 +832,19 @@ describe("Section headers' accessible names", () => {
     : entry === chartTokens ? { ...entry, threadStatus: "active" as const }
     : entry === glossary ? { ...entry, inbox: { inInbox: true, reason: "new-thread" as const } }
     : entry);
+  // A turn on another instance in each section adds the remote readout, the
+  // third digit run a folded header draws.
+  const onPeer = (entry: NavigationThreadSummary): NavigationThreadSummary => ({
+    ...entry,
+    threadStatus: "active",
+    federation: {
+      ref: { backend: "codex", target: { scope: "remote", instanceId: "peer" }, threadId: entry.id },
+      instanceLabel: "Peer",
+    } as NavigationThreadSummary["federation"],
+  });
+  const remote = busy.map((entry) => entry === releaseManager || entry === flakyFixture ? onPeer(entry) : entry);
 
-  for (const [populationName, threads] of [["idle", population], ["busy", busy]] as const) {
+  for (const [populationName, threads] of [["idle", population], ["busy", busy], ["remote", remote]] as const) {
     for (const browseMode of ["recents", "inbox"] as const) {
       it(`keeps both headers' visible text in their names, open and folded (${populationName}, ${browseMode})`, () => {
         renderRecents({ browseMode, threads });
@@ -849,6 +860,10 @@ describe("Section headers' accessible names", () => {
         fireEvent.click(listHeader());
         expect(pinnedHeader()).toHaveAttribute("aria-expanded", "false");
         expect(listHeader()).toHaveAttribute("aria-expanded", "false");
+        for (const folded of [pinnedHeader(), listHeader()]) {
+          expect(folded.querySelector("[data-attention-remote-active-count]") !== null)
+            .toBe(populationName === "remote");
+        }
         expectLabelInName(pinnedHeader());
         expectLabelInName(listHeader());
       });
