@@ -113,9 +113,40 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
   const [pointerHoveredKey, setPointerHoveredKey] = useState<string | null>(null);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const keyboardInputRef = useRef(false);
+
+  // Whether the last input was a key rather than a pointer press, the test
+  // Chromium applies to `:focus-visible` on buttons. Focus that a click leaves
+  // on a row, or that returns to the row after one (closing the Decision
+  // Drawer), never holds the board. Capture, so a handler that stops
+  // propagation cannot hide the input.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!MODIFIER_KEYS.has(event.key)) keyboardInputRef.current = true;
+    };
+    const onPointerDown = () => {
+      keyboardInputRef.current = false;
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, []);
+
+  // Keyboard focus on a row, or in a menu a row opened (a PR chip's), read
+  // live so a row that remounted with focus never leaves a stale hold.
+  const keyboardFocusRestsOnRow = useCallback(() => {
+    const grid = scrollRef.current;
+    const active = grid?.ownerDocument.activeElement ?? null;
+    return keyboardInputRef.current && (isTimelineRowTarget(grid, active) || isMenuTarget(active));
+  }, []);
+
   // Stale-while-revalidate: record observed transitions in memory immediately,
-  // and defer cross-group reorders only during active pointer hover (never
-  // while keyboard focus rests on a row).
+  // and defer cross-group reorders while the pointer or keyboard focus rests
+  // on the rows.
   useEffect(() => {
     if (snapshotRef.current.rows === rows && snapshotRef.current.anchorNowMs === incomingAnchorMs) {
       return;
@@ -123,14 +154,17 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
     recordObservedDwellTransitions(dwellHistoryRef.current, rows, incomingAnchorMs);
     recordObservedCiDurations(ciTrackerRef.current, rows, incomingAnchorMs);
     const nextSnapshot: TimelineSnapshot = { rows, anchorNowMs: incomingAnchorMs };
-    if (pointerHoveredKeyRef.current !== null && groupAssignmentChanged(snapshotRef.current.rows, rows)) {
+    if (
+      (pointerHoveredKeyRef.current !== null || keyboardFocusRestsOnRow())
+      && groupAssignmentChanged(snapshotRef.current.rows, rows)
+    ) {
       pendingSnapshotRef.current = nextSnapshot;
       return;
     }
     pendingSnapshotRef.current = null;
     snapshotRef.current = nextSnapshot;
     setSnapshot(nextSnapshot);
-  }, [incomingAnchorMs, rows]);
+  }, [incomingAnchorMs, keyboardFocusRestsOnRow, rows]);
 
   const projection = useMemo(
     () => projectFactoryTimeline({
@@ -150,7 +184,6 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
   }));
 
   const canvasRef = useRef<HTMLDivElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
   const leftRailRef = useRef<HTMLDivElement>(null);
   const zoomIndexRef = useRef<number>(1);
   const pphRef = useRef<number>(FACTORY_TIMELINE_ZOOMS[1]);
@@ -187,46 +220,113 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
   });
   const { show: showTooltip, hide: hideTooltip } = tooltip;
 
+  const rowsByKeyRef = useRef(projection.rowsByKey);
+  rowsByKeyRef.current = projection.rowsByKey;
+
+  // One card serves the pointer and keyboard focus. The most recent of the
+  // two shows its row's card; a PR chip either one rests on shows the PR card
+  // instead. When one ends, the card falls back to the other: the row the
+  // pointer rests on, or the row keyboard focus rests on. Focus a click left
+  // behind is not a fallback, so a row's card does not linger after a click.
+  const pointerCardRef = useRef<{ item: FactoryTimelineRow; target: HTMLElement; onChip: boolean } | null>(null);
+
+  const showPointerCard = useCallback(() => {
+    const pointer = pointerCardRef.current;
+    if (pointer && !pointer.onChip) {
+      // The latest row data: a refresh that kept the row in place may have changed it.
+      const item = rowsByKeyRef.current.get(pointer.item.row.key) ?? pointer.item;
+      showTooltip(pointer.target, <TimelineHoverCard item={item} />);
+    } else {
+      hideTooltip();
+    }
+  }, [hideTooltip, showTooltip]);
+
+  const showKeyboardFocusCard = useCallback(() => {
+    const grid = scrollRef.current;
+    const active = grid?.ownerDocument.activeElement;
+    const row = keyboardInputRef.current && active instanceof HTMLElement && grid?.contains(active)
+      && active.matches(".factory-timeline__row-open")
+      ? active.closest<HTMLElement>(".factory-timeline__row")
+      : null;
+    const item = row && active instanceof HTMLElement ? rowsByKeyRef.current.get(active.dataset.rowKey ?? "") : undefined;
+    if (row && item) showTooltip(row, <TimelineHoverCard item={item} />);
+    else hideTooltip();
+  }, [hideTooltip, showTooltip]);
+
   const handleRowPointerEnter = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
     pointerHoveredKeyRef.current = item.row.key;
     setPointerHoveredKey(item.row.key);
+    pointerCardRef.current = { item, target, onChip: false };
     showTooltip(target, <TimelineHoverCard item={item} />);
   }, [showTooltip]);
 
-  const handleRowPointerLeave = useCallback((rowKey: string) => {
+  const applyHeldSnapshot = useCallback(() => {
+    const queued = pendingSnapshotRef.current;
+    if (!queued) return;
+    pendingSnapshotRef.current = null;
+    snapshotRef.current = queued;
+    setSnapshot(queued);
+  }, []);
+
+  // A held refresh applies only once the pointer leaves the rows altogether:
+  // on a move straight from one row or lane to another, React fires this
+  // leave and then the next row's enter in the same event, so applying here
+  // would regroup or remount the row the pointer is arriving on.
+  const handleRowPointerLeave = useCallback((rowKey: string, nextTarget: EventTarget | null) => {
     if (pointerHoveredKeyRef.current === rowKey) {
       pointerHoveredKeyRef.current = null;
       setPointerHoveredKey(null);
-      hideTooltip();
-      if (pendingSnapshotRef.current) {
-        const queued = pendingSnapshotRef.current;
-        pendingSnapshotRef.current = null;
-        snapshotRef.current = queued;
-        setSnapshot(queued);
+      pointerCardRef.current = null;
+      showKeyboardFocusCard();
+      if (!isTimelineRowTarget(scrollRef.current, nextTarget) && !keyboardFocusRestsOnRow()) {
+        applyHeldSnapshot();
       }
     }
-  }, [hideTooltip]);
+  }, [applyHeldSnapshot, keyboardFocusRestsOnRow, showKeyboardFocusCard]);
 
   // Resting on a row's PR chip shows the PR card in place of the row's card.
-  const handleChipHover = useCallback((item: FactoryTimelineRow, target: HTMLElement, hovered: boolean) => {
-    if (hovered) {
-      hideTooltip();
-    } else if (pointerHoveredKeyRef.current === item.row.key) {
-      showTooltip(target, <TimelineHoverCard item={item} />);
-    }
-  }, [hideTooltip, showTooltip]);
+  const handleChipHover = useCallback((item: FactoryTimelineRow, hovered: boolean) => {
+    const pointer = pointerCardRef.current;
+    if (pointer?.item.row.key !== item.row.key) return;
+    pointer.onChip = hovered;
+    showPointerCard();
+  }, [showPointerCard]);
 
   const handleRowFocus = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
     setFocusedKey(item.row.key);
     showTooltip(target, <TimelineHoverCard item={item} />);
   }, [showTooltip]);
 
+  // Keyboard focus on a row's PR chip shows the PR card in place of the row's card.
+  const handleChipFocus = useCallback(() => {
+    hideTooltip();
+  }, [hideTooltip]);
+
   const handleRowBlur = useCallback((rowKey: string) => {
     setFocusedKey((prev) => (prev === rowKey ? null : prev));
-    if (pointerHoveredKeyRef.current !== rowKey) {
-      hideTooltip();
+  }, []);
+
+  // Focus leaving anything in a row (its select button or PR chip), or a menu
+  // a row opened. The card falls back to the pointer's row; focus arriving
+  // elsewhere in the rows replaces it next. A move to another row (arrow
+  // keys, Tab) or into a PR chip's menu keeps a held refresh held, like the
+  // pointer, and so does the window losing focus: that blur has no next
+  // target and leaves focus on the element it left, where a real move clears
+  // it first. Focus leaving the rows applies it unless the pointer still
+  // rests on one.
+  const handleRowFocusOut = useCallback((nextTarget: EventTarget | null, leaving: EventTarget) => {
+    showPointerCard();
+    const grid = scrollRef.current;
+    const windowBlur = nextTarget === null && grid?.ownerDocument.activeElement === leaving;
+    if (
+      pointerHoveredKeyRef.current === null
+      && !isTimelineRowTarget(grid, nextTarget)
+      && !isMenuTarget(nextTarget)
+      && !windowBlur
+    ) {
+      applyHeldSnapshot();
     }
-  }, [hideTooltip]);
+  }, [applyHeldSnapshot, showPointerCard]);
 
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
@@ -235,9 +335,6 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
   const stableSelectRow = useCallback((row: FactoryRow) => {
     onSelectRef.current(row);
   }, []);
-
-  const rowsByKeyRef = useRef(projection.rowsByKey);
-  rowsByKeyRef.current = projection.rowsByKey;
 
   const handleAgentActivate = useCallback((agent: FactoryTimelineActiveAgent) => {
     if (agent.rowKey) {
@@ -334,7 +431,9 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                       onPointerLeave={handleRowPointerLeave}
                       onFocusRow={handleRowFocus}
                       onBlurRow={handleRowBlur}
+                      onFocusOut={handleRowFocusOut}
                       onChipHover={handleChipHover}
+                      onChipFocus={handleChipFocus}
                     />
                   );
                 }) : null}
@@ -574,6 +673,22 @@ const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: Fac
   );
 });
 
+const MODIFIER_KEYS = new Set(["Alt", "AltGraph", "CapsLock", "Control", "Fn", "Meta", "Shift"]);
+
+/**
+ * Whether `target` lies in a menu popup, such as a PR chip's context menu: a
+ * portal on `document.body`, outside the grid, that a row opened.
+ */
+function isMenuTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("[role='menu']") !== null;
+}
+
+/** Whether `target` lies on a row or lane of the Timeline grid `grid`. */
+function isTimelineRowTarget(grid: HTMLElement | null, target: EventTarget | null): boolean {
+  if (!grid || !(target instanceof Element) || !grid.contains(target)) return false;
+  return target.closest(".factory-timeline__row, .factory-timeline__lane") !== null;
+}
+
 const TimelineRowLeft = memo(function TimelineRowLeft(props: {
   item: FactoryTimelineRow;
   selected: boolean;
@@ -581,10 +696,12 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
   tooltipId?: string;
   onSelect: (row: FactoryRow) => void;
   onPointerEnter: (item: FactoryTimelineRow, target: HTMLElement) => void;
-  onPointerLeave: (rowKey: string) => void;
+  onPointerLeave: (rowKey: string, nextTarget: EventTarget | null) => void;
   onFocusRow: (item: FactoryTimelineRow, target: HTMLElement) => void;
   onBlurRow: (rowKey: string) => void;
-  onChipHover: (item: FactoryTimelineRow, target: HTMLElement, hovered: boolean) => void;
+  onFocusOut: (nextTarget: EventTarget | null, leaving: EventTarget) => void;
+  onChipHover: (item: FactoryTimelineRow, hovered: boolean) => void;
+  onChipFocus: () => void;
 }) {
   const {
     item,
@@ -596,7 +713,9 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
     onPointerLeave,
     onFocusRow,
     onBlurRow,
+    onFocusOut,
     onChipHover,
+    onChipFocus,
   } = props;
   const rowRef = useRef<HTMLDivElement>(null);
   const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
@@ -624,7 +743,11 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
         if (!isFactoryCardControlClick(event)) onSelect(item.row);
       }}
       onMouseEnter={(event) => onPointerEnter(item, event.currentTarget)}
-      onMouseLeave={() => onPointerLeave(item.row.key)}
+      onMouseLeave={(event) => onPointerLeave(item.row.key, event.relatedTarget)}
+      onFocus={(event) => {
+        if (event.target instanceof Element && event.target.closest("[data-factory-pr-chip]")) onChipFocus();
+      }}
+      onBlur={(event) => onFocusOut(event.relatedTarget, event.target)}
     >
       <PullRequestIcon size={14} className="factory-timeline__row-icon" />
       <button
@@ -653,9 +776,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
             url={prUrl}
             number={prNumber}
             summary={prSummary}
-            onHoverChange={(chipHovered) => {
-              if (rowRef.current) onChipHover(item, rowRef.current, chipHovered);
-            }}
+            onHoverChange={(chipHovered) => onChipHover(item, chipHovered)}
           />
         ) : (
           <span>{item.row.branch ? "Branch" : "Run"}</span>
@@ -687,7 +808,7 @@ const TimelineLaneRight = memo(function TimelineLaneRight(props: {
   hovered: boolean;
   onSelect: (row: FactoryRow) => void;
   onEnter: (item: FactoryTimelineRow, target: HTMLElement) => void;
-  onLeave: (rowKey: string) => void;
+  onLeave: (rowKey: string, nextTarget: EventTarget | null) => void;
 }) {
   const { item, selected, hovered, onSelect, onEnter, onLeave } = props;
 
@@ -699,7 +820,7 @@ const TimelineLaneRight = memo(function TimelineLaneRight(props: {
       data-hover={hovered ? "true" : undefined}
       onClick={() => onSelect(item.row)}
       onMouseEnter={(event) => onEnter(item, event.currentTarget)}
-      onMouseLeave={() => onLeave(item.row.key)}
+      onMouseLeave={(event) => onLeave(item.row.key, event.relatedTarget)}
     >
       {item.segments.map((seg, index) => (
         <span

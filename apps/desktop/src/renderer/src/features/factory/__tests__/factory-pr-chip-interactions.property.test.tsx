@@ -13,19 +13,19 @@ import { FactoryTimelineView } from "../FactoryTimelineView";
  * The PR chip sits inside selectable Factory rows and cards that have their
  * own pointer and click behavior. The promises:
  *
- * - Timeline: the row's hover card shows exactly while the pointer rests on
- *   the row but not on its chip; the PR card shows only after the hover delay
- *   on the chip; the two never show together. While the pointer stays inside
- *   one row (chip included), a background refresh never reorders the rows;
- *   once the pointer leaves the rows, they match a fresh render of the latest
- *   data.
+ * - Timeline: the window shows one card, for the most recent of the pointer
+ *   and keyboard focus. On a row (or lane) that is the row's card; on a PR
+ *   chip it is the PR card, after the hover delay for the pointer, and never
+ *   that input's row card. When one input ends, the row card falls back to
+ *   the other's row. While the pointer
+ *   stays on the rows, moving straight from one row or lane to another
+ *   included, a background refresh never reorders them. Keyboard focus on a
+ *   row holds them the same way, across moves between rows, and stays on the
+ *   row it moved to (a regrouped row remounts and drops it). Once neither the
+ *   pointer nor keyboard focus is on the rows, they match a fresh render of
+ *   the latest data.
  * - Kanban: a click anywhere on a card selects it once, except on the chip,
  *   which opens the PR and never selects.
- *
- * Scope: a pointer moving straight from one row to another flushes a held
- * refresh on leaving the first row (pre-existing Timeline design), which can
- * remount the row it enters. The replay sends such moves through the gap
- * between rows, so the oracle covers dwells that begin from outside the rows.
  */
 
 const ANCHOR_MS = 1_790_000_000_000;
@@ -53,25 +53,36 @@ function makeRow(index: number, failing: boolean): FactoryRow {
   };
 }
 
-type Part = "title" | "status" | "meta" | "chip";
+type Part = "title" | "status" | "meta" | "chip" | "lane";
 type Position = { kind: "out" } | { kind: "row"; row: number; part: Part };
 type Step =
   | { kind: "move"; to: Position }
   | { kind: "wait" }
-  | { kind: "refresh"; row: number };
+  | { kind: "refresh"; row: number }
+  | { kind: "focus"; row: number; on: "row" | "chip" }
+  | { kind: "blur" };
 
 const position: fc.Arbitrary<Position> = fc.oneof(
   fc.constant({ kind: "out" as const }),
   fc.record({
     kind: fc.constant("row" as const),
     row: fc.integer({ min: 0, max: 2 }),
-    part: fc.constantFrom<Part>("title", "status", "meta", "chip"),
+    part: fc.constantFrom<Part>("title", "status", "meta", "chip", "lane"),
   }),
 );
 const step: fc.Arbitrary<Step> = fc.oneof(
   { arbitrary: fc.record({ kind: fc.constant("move" as const), to: position }), weight: 4 },
   { arbitrary: fc.constant({ kind: "wait" as const }), weight: 1 },
   { arbitrary: fc.record({ kind: fc.constant("refresh" as const), row: fc.integer({ min: 0, max: 2 }) }), weight: 2 },
+  {
+    arbitrary: fc.record({
+      kind: fc.constant("focus" as const),
+      row: fc.integer({ min: 0, max: 2 }),
+      on: fc.constantFrom<"row" | "chip">("row", "chip"),
+    }),
+    weight: 1,
+  },
+  { arbitrary: fc.constant({ kind: "blur" as const }), weight: 1 },
 );
 const scenario = fc.array(step, { minLength: 1, maxLength: 30, size: "max" });
 
@@ -100,14 +111,38 @@ function freshOrder(rows: FactoryRow[]): string[] {
 function replayTimeline(steps: Step[]) {
   vi.useFakeTimers();
   const outside = document.body.appendChild(document.createElement("div"));
+  const outsideButton = document.body.appendChild(document.createElement("button"));
   const failing = [false, false, false];
   const data = () => failing.map((value, index) => makeRow(index, value));
   const view = render(timeline(data()));
   const root = view.container;
   try {
     let pos: Position = { kind: "out" };
+    let focused: { row: number; on: "row" | "chip" } | undefined;
+    // Which input the card follows: the most recent, or what is left.
+    let cardOwner: "pointer" | "focus" | undefined;
+    let usedFocus = false;
+    // The pointer's chip card is still due: the chip's own blur handler hides
+    // its card and drops a pending hover show when focus leaves it.
+    let chipCardDue = false;
+    const focusLeaves = (next: { row: number; on: "row" | "chip" } | undefined) => {
+      if (
+        focused?.on === "chip" && pos.kind === "row" && pos.part === "chip" && pos.row === focused.row
+        && (next?.row !== focused.row || next.on !== "chip")
+      ) {
+        chipCardDue = false;
+      }
+    };
     let chipDwellMs = 0;
     let dwellOrder: string[] | undefined;
+    const holding = () => pos.kind === "row" || focused !== undefined;
+    // The order found when the pointer or keyboard focus arrives on the rows
+    // must hold until both have left, however they move between rows.
+    const beforeStep = () => holding() ? undefined : renderedOrder(root);
+    const afterStep = (before: string[] | undefined) => {
+      if (!holding()) dwellOrder = undefined;
+      else if (before) dwellOrder = before;
+    };
 
     const rowElement = (row: number) =>
       root.querySelector<HTMLElement>(`[data-row-key="${KEYS[row]}"]`)!.closest<HTMLElement>(".factory-timeline__row")!;
@@ -119,37 +154,39 @@ function replayTimeline(steps: Step[]) {
         case "status": return row.querySelector(".factory-timeline__row-status")!;
         case "meta": return row.querySelector(".factory-timeline__row-meta")!;
         case "chip": return row.querySelector(".pr-chip")!;
+        case "lane": return root.querySelector(`[data-lane-key="${KEYS[at.row]}"]`)!;
       }
     };
     const sameRow = (a: Position, b: Position) => a.kind === "row" && b.kind === "row" && a.row === b.row;
 
+    const focusTarget = (at: { row: number; on: "row" | "chip" }) =>
+      rowElement(at.row).querySelector<HTMLElement>(at.on === "row" ? ".factory-timeline__row-open" : ".pr-chip")!;
     const check = (label: string) => {
-      const rowCard = document.body.querySelector(":scope > .factory-timeline__hovercard");
-      const prCard = document.body.querySelector(":scope > .pr-status-card");
-      const onBody = pos.kind === "row" && pos.part !== "chip";
-      const onChip = pos.kind === "row" && pos.part === "chip";
-      expect({
-        label,
-        rowCard: Boolean(rowCard),
-        prCard: Boolean(prCard),
-      }).toEqual({
-        label,
-        rowCard: onBody,
-        prCard: onChip && chipDwellMs >= TOOLTIP_HOVER_DELAY_MS,
-      });
+      if (focused) {
+        expect({ label, focused: document.activeElement === focusTarget(focused) }).toEqual({ label, focused: true });
+      }
       if (dwellOrder) expect({ label, order: renderedOrder(root) }).toEqual({ label, order: dwellOrder });
-      if (pos.kind === "out") expect({ label, order: renderedOrder(root) }).toEqual({ label, order: freshOrder(data()) });
+      if (!holding()) expect({ label, order: renderedOrder(root) }).toEqual({ label, order: freshOrder(data()) });
+      const rowCard = document.body.querySelector(":scope > .factory-timeline__hovercard");
+      const cardRow = rowCard ? Number(/Fixture PR (\d+)/.exec(rowCard.textContent ?? "")?.[1]) - 400 : null;
+      const expectedRow = cardOwner === "pointer"
+        ? (pos.kind === "row" && pos.part !== "chip" ? pos.row : null)
+        : cardOwner === "focus"
+          ? (focused?.on === "row" ? focused.row : null)
+          : null;
+      expect({ label, rowCard: cardRow }).toEqual({ label, rowCard: expectedRow });
+      // The PR chip runs its own card, which the Timeline cannot bring back
+      // as a fallback, so the PR card is checked on pointer-only paths here
+      // and as keyboard focus lands on a chip below.
+      if (usedFocus) return;
+      const prCard = document.body.querySelector(":scope > .pr-status-card");
+      expect({ label, prCard: Boolean(prCard) }).toEqual({
+        label,
+        prCard: pos.kind === "row" && pos.part === "chip" && chipDwellMs >= TOOLTIP_HOVER_DELAY_MS,
+      });
     };
 
-    const queue = [...steps];
-    for (let index = 0; queue.length > 0; index += 1) {
-      const current = queue.shift()!;
-      // A move to another row passes through the gap between rows first.
-      if (current.kind === "move" && current.to.kind === "row" && pos.kind === "row" && pos.row !== current.to.row) {
-        queue.unshift({ kind: "move", to: { kind: "out" } }, current);
-        index -= 1;
-        continue;
-      }
+    for (const [index, current] of steps.entries()) {
       const label = `${index}: ${JSON.stringify(current)}`;
       if (current.kind === "move") {
         const from: Position = pos;
@@ -157,27 +194,65 @@ function replayTimeline(steps: Step[]) {
         if (from.kind === to.kind && (from.kind === "out" || (sameRow(from, to) && from.kind === "row" && to.kind === "row" && from.part === to.part))) {
           continue;
         }
+        const before = beforeStep();
         // React derives enter/leave from `mouseout` and its relatedTarget, and
         // from `mouseover` only when the pointer arrives from outside its tree.
         act(() => {
           if (from.kind === "out") fireEvent.mouseOver(target(to), { relatedTarget: outside });
           else fireEvent.mouseOut(target(from), { relatedTarget: target(to) });
         });
-        if (!sameRow(from, to)) dwellOrder = to.kind === "row" ? renderedOrder(root) : undefined;
+        // Moving within a row's body fires no enter or leave, so the card keeps
+        // its owner; any other move makes the pointer the most recent input.
+        const quiet = sameRow(from, to)
+          && ![from, to].some((at) => at.kind === "row" && (at.part === "chip" || at.part === "lane"));
+        if (!quiet) cardOwner = to.kind === "row" ? "pointer" : focused ? "focus" : undefined;
+        chipCardDue = to.kind === "row" && to.part === "chip";
         chipDwellMs = 0;
         pos = to;
+        afterStep(before);
       } else if (current.kind === "wait") {
         act(() => { vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS + 50); });
+        // The chip's PR card arriving makes the pointer the most recent input.
+        if (chipCardDue && chipDwellMs < TOOLTIP_HOVER_DELAY_MS) cardOwner = "pointer";
         chipDwellMs += TOOLTIP_HOVER_DELAY_MS + 50;
-      } else {
+      } else if (current.kind === "refresh") {
         failing[current.row] = !failing[current.row];
         act(() => { view.rerender(timeline(data())); });
+      } else if (current.kind === "focus") {
+        // Arrow-key navigation: a key press, then focus moves to the row.
+        const before = beforeStep();
+        const moves = focused?.row !== current.row || focused.on !== current.on;
+        focusLeaves(current);
+        act(() => {
+          fireEvent.keyDown(document.activeElement ?? document.body, { key: "ArrowDown" });
+          focusTarget(current).focus();
+        });
+        focused = { row: current.row, on: current.on };
+        if (moves) cardOwner = "focus";
+        usedFocus = true;
+        afterStep(before);
+        if (moves && current.on === "chip") {
+          expect({ label, prCard: Boolean(document.body.querySelector(":scope > .pr-status-card")) })
+            .toEqual({ label, prCard: true });
+        }
+      } else {
+        // Tab out of the rows.
+        act(() => {
+          fireEvent.keyDown(document.activeElement ?? document.body, { key: "Tab" });
+          outsideButton.focus();
+        });
+        focusLeaves(undefined);
+        if (focused) cardOwner = pos.kind === "row" ? "pointer" : undefined;
+        focused = undefined;
+        usedFocus = true;
+        afterStep(undefined);
       }
       check(label);
     }
   } finally {
     view.unmount();
     outside.remove();
+    outsideButton.remove();
     cleanup();
     vi.useRealTimers();
   }
@@ -234,6 +309,94 @@ describe("Timeline row hover card and PR chip", () => {
     replayTimeline([{ kind: "move", to: { kind: "row", row: 0, part: "chip" } }, { kind: "wait" }]);
   });
 
+  // Pinned (shrunk counterexample): leaving row 0 straight for row 2 applied
+  // the held refresh while the pointer was already on row 2, so row 2 moved
+  // to another group under the pointer, remounted, and dropped its chip's
+  // hover timer: the PR card never showed.
+  it("keeps a held refresh held when the pointer moves straight from one row onto another row's chip", () => {
+    replayTimeline([
+      { kind: "move", to: { kind: "row", row: 0, part: "title" } },
+      { kind: "refresh", row: 2 },
+      { kind: "move", to: { kind: "row", row: 2, part: "chip" } },
+      { kind: "wait" },
+      { kind: "move", to: { kind: "out" } },
+    ]);
+  });
+
+  // Pinned: crossing from a row to its lane and on to another row keeps the
+  // refresh held; leaving the rows applies it.
+  it("keeps a held refresh held across the rail and the lanes", () => {
+    replayTimeline([
+      { kind: "move", to: { kind: "row", row: 1, part: "status" } },
+      { kind: "refresh", row: 0 },
+      { kind: "move", to: { kind: "row", row: 1, part: "lane" } },
+      { kind: "move", to: { kind: "row", row: 0, part: "lane" } },
+      { kind: "move", to: { kind: "row", row: 2, part: "meta" } },
+      { kind: "move", to: { kind: "out" } },
+    ]);
+  });
+
+  // Pinned: keyboard focus holds a refresh across arrow-style moves between
+  // rows, and focus leaving the rows applies it.
+  it("keeps a held refresh held while keyboard focus moves between rows", () => {
+    replayTimeline([
+      { kind: "focus", row: 0, on: "row" },
+      { kind: "refresh", row: 0 },
+      { kind: "refresh", row: 2 },
+      { kind: "focus", row: 2, on: "row" },
+      { kind: "focus", row: 2, on: "chip" },
+      { kind: "refresh", row: 1 },
+      { kind: "focus", row: 1, on: "row" },
+      { kind: "blur" },
+    ]);
+  });
+
+  // Pinned (shrunk counterexample): Tab out of the rows from a row's PR chip
+  // applies the held refresh; only the select button's blur did.
+  it("applies a held refresh when keyboard focus leaves the rows from a PR chip", () => {
+    replayTimeline([
+      { kind: "focus", row: 0, on: "chip" },
+      { kind: "refresh", row: 0 },
+      { kind: "blur" },
+      { kind: "refresh", row: 0 },
+    ]);
+  });
+
+  // Pinned: the pointer leaving the rows while keyboard focus stays on one
+  // keeps the refresh held until focus leaves too.
+  it("keeps a held refresh held while keyboard focus outlasts the pointer", () => {
+    replayTimeline([
+      { kind: "move", to: { kind: "row", row: 1, part: "title" } },
+      { kind: "focus", row: 0, on: "row" },
+      { kind: "refresh", row: 0 },
+      { kind: "move", to: { kind: "out" } },
+      { kind: "focus", row: 2, on: "row" },
+      { kind: "blur" },
+    ]);
+  });
+
+  // Pinned: keyboard focus leaving one row hid the card of the row the pointer
+  // still rested on; it now falls back to the pointer's row.
+  it("brings back the pointer's row card when keyboard focus leaves another row", () => {
+    replayTimeline([
+      { kind: "move", to: { kind: "row", row: 1, part: "status" } },
+      { kind: "focus", row: 0, on: "row" },
+      { kind: "blur" },
+      { kind: "move", to: { kind: "row", row: 1, part: "title" } },
+    ]);
+  });
+
+  // Pinned (shrunk counterexample): the pointer leaving the rows hid the card
+  // of the row keyboard focus still rested on; it now falls back to it.
+  it("falls back to the keyboard-focused row's card when the pointer leaves", () => {
+    replayTimeline([
+      { kind: "focus", row: 0, on: "row" },
+      { kind: "move", to: { kind: "row", row: 0, part: "title" } },
+      { kind: "move", to: { kind: "out" } },
+      { kind: "blur" },
+    ]);
+  });
+
   // Pinned: a refresh while the pointer rests on the chip stays held, and the
   // row card comes back when the pointer returns to the row body.
   it("holds a refresh while the pointer is on the chip, and brings the row card back off it", () => {
@@ -246,7 +409,7 @@ describe("Timeline row hover card and PR chip", () => {
     ]);
   });
 
-  it("keeps the hover cards and row order consistent across generated pointer paths", () => {
+  it("keeps the hover cards, row order, and keyboard focus consistent across generated pointer and keyboard paths", () => {
     fc.assert(fc.property(scenario, (steps) => { replayTimeline(steps); }), {
       // These render with Testing Library, so CI keeps 5 runs. For a wide
       // local search, raise this temporarily (1,000 runs passed) with a longer
