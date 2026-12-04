@@ -5018,11 +5018,30 @@ describe("Claude transcript fidelity", () => {
     const [group] = (await f.backend.readThread(threadId)).entries.filter((entry) => entry.type === "activity");
     if (group?.type !== "activity") throw new Error("Expected the tools' row");
     expect(group.details.find((detail) => detail.id === "publish-1")).toEqual({
-      id: "publish-1", kind: "write", label: "Published Settings screen", url: page, status: "completed",
+      id: "publish-1",
+      kind: "write",
+      label: "Published Settings screen",
+      url: page,
+      artifact: {
+        id: "630f38d3-9e88-4301-bf28-0d6e5f81bd5b",
+        url: page,
+        title: "Settings screen",
+        change: "created",
+      },
+      status: "completed",
     });
     expect(group.details.some((detail) => detail.id === "publish-1:output")).toBe(false);
     expect(group.details.filter((detail) => detail.id.startsWith("create-1"))).toEqual([{
-      id: "create-1", kind: "write", label: "Published Canvas", url: page, status: "completed",
+      id: "create-1",
+      kind: "write",
+      label: "Published Canvas",
+      url: page,
+      artifact: {
+        url: page,
+        title: "Canvas",
+        change: "created",
+      },
+      status: "completed",
     }]);
     expect(group.details.find((detail) => detail.id === "read-1")).toMatchObject({ label: "Read Settings screen", url: page });
     // A read's raw HTML is for the model; a listing is for the operator.

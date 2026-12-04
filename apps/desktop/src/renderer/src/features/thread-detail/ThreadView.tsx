@@ -18,7 +18,10 @@ import {
   readProviderResponseBlockNotification,
 } from "@pwragent/shared/provider-response-block";
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
-import { collectThreadArtifacts } from "@pwragent/shared/thread-artifacts";
+import {
+  createThreadArtifactsCollector,
+  type ThreadArtifactsCollector,
+} from "./thread-artifacts-collector";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
@@ -2492,12 +2495,19 @@ export function ThreadView(props: ThreadViewProps) {
     ],
   );
 
-  const threadArtifacts = useMemo(() => {
-    const entries = pendingRailActivityEntry
-      ? [...props.transcriptEntries, pendingRailActivityEntry]
-      : props.transcriptEntries;
-    return collectThreadArtifacts(entries);
-  }, [pendingRailActivityEntry, props.transcriptEntries]);
+  const threadArtifactsCollectorRef = useRef<ThreadArtifactsCollector>(
+    undefined,
+  );
+  threadArtifactsCollectorRef.current ??= createThreadArtifactsCollector();
+  const threadArtifactsCollector = threadArtifactsCollectorRef.current;
+  const threadArtifacts = useMemo(
+    () =>
+      threadArtifactsCollector.collect({
+        entries: props.transcriptEntries,
+        livePendingEntry: pendingRailActivityEntry,
+      }),
+    [pendingRailActivityEntry, props.transcriptEntries, threadArtifactsCollector],
+  );
   const [artifactsRevealKey, setArtifactsRevealKey] = useState(0);
   const showArtifactsInDetails = useCallback(() => {
     onActiveContextTabChange("edits");
