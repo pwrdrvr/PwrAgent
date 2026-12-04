@@ -67,7 +67,7 @@ describe("inline file links", () => {
     // The header names the file once, though the link text was its path.
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByRole("heading", { level: 2, name: "NOTES.md" })).toBeInTheDocument();
-    expect(within(dialog).getByRole("button", { name: "Copy path" }))
+    expect(within(dialog).getByRole("button", { name: "/owner/project/research/pwr-video-pilot, copy path" }))
       .toHaveTextContent(/^\/owner\/project\/research\/pwr-video-pilot$/);
     expect(within(dialog).queryByText(reference)).toBeNull();
     expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({

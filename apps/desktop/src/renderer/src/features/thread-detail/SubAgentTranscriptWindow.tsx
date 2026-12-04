@@ -178,7 +178,7 @@ export function SubAgentTranscriptWindow() {
 
   return (
     <div className="subagent-transcript-window">
-      <section aria-label="Sub-agent transcript" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb" aria-label="Sub-agents > Transcript">
@@ -235,7 +235,7 @@ export function SubAgentTranscriptWindow() {
             onLoadOlder={loadOlder}
           />
         </main>
-      </section>
+      </div>
     </div>
   );
 }

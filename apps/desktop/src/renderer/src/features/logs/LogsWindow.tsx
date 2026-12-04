@@ -886,7 +886,7 @@ export function LogsWindow() {
 
   return (
     <div className="document-window document-window--logs">
-      <section aria-label="PwrAgent logs" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
@@ -1308,7 +1308,7 @@ export function LogsWindow() {
             ) : null}
           </footer>
         </main>
-      </section>
+      </div>
     </div>
   );
 }

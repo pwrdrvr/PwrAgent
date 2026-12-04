@@ -10,6 +10,7 @@ import type {
 import { AppIcon } from "../../components/AppIcon";
 import { CloseIcon, PopoutIcon } from "../../icons";
 import { useDesktopApi } from "../../lib/desktop-api";
+import { tildifyPath } from "../../lib/tildify-path";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
@@ -169,7 +170,9 @@ export function MarkdownFilesWindow() {
 
   return (
     <div className="document-window markdown-files-window">
-      <section aria-label="Files" className="activity-screen">
+      {/* Not a landmark: the window is the Files view, and a named section
+          would hold <main> inside another landmark. */}
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div
@@ -337,7 +340,7 @@ export function MarkdownFilesWindow() {
             </div>
           </article>
         </main>
-      </section>
+      </div>
     </div>
   );
 }
@@ -351,14 +354,12 @@ function markdownFilesContextKeyFromHash(): string | undefined {
   return decodeURIComponent(hash.slice("files/".length));
 }
 
+/** Relative to the project when inside it; otherwise home reads as "~". */
 function relativeFilePath(filePath: string, projectPath: string | undefined): string {
-  if (!projectPath) {
-    return filePath;
+  if (projectPath && (filePath === projectPath || filePath.startsWith(`${projectPath}/`))) {
+    return filePath.slice(projectPath.length).replace(/^\//, "") || filePath;
   }
-
-  return filePath === projectPath || filePath.startsWith(`${projectPath}/`)
-    ? filePath.slice(projectPath.length).replace(/^\//, "") || filePath
-    : filePath;
+  return tildifyPath(filePath);
 }
 
 function markdownFilesBreadcrumbParts(

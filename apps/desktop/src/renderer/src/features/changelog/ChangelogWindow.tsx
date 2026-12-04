@@ -40,7 +40,7 @@ export function ChangelogWindow() {
 
   return (
     <div className="document-window">
-      <section aria-label="PwrAgent changelog" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
@@ -68,7 +68,7 @@ export function ChangelogWindow() {
             )}
           </article>
         </main>
-      </section>
+      </div>
     </div>
   );
 }

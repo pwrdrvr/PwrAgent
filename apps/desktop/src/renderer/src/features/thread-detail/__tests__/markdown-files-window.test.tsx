@@ -71,7 +71,7 @@ describe("MarkdownFilesWindow", () => {
       screen.getByLabelText("PwrAgent > Slack-to-Agent automation plan > Files"),
     ).toBeInTheDocument();
     // The folder is shown once, beside the name, and copies the full path.
-    expect(screen.getByRole("button", { name: "Copy path" })).toHaveTextContent("/repo/PwrAgent/docs");
+    expect(screen.getByRole("button", { name: "/repo/PwrAgent/docs, copy path" })).toHaveTextContent("/repo/PwrAgent/docs");
     if (kind === "JSON") {
       expect(await screen.findByLabelText("JSON contents")).toHaveTextContent('"title": "Widget"');
     } else {
