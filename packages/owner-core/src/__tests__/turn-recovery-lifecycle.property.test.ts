@@ -214,18 +214,29 @@ describe("turn-recovery-lifecycle properties", () => {
             if (state.attempt !== undefined && state.maxAttempts !== undefined) {
               expect(state.attempt).toBeLessThanOrEqual(state.maxAttempts);
             }
+            return state;
           };
 
           for (const op of ops) {
             switch (op.kind) {
               case "fail-transient": {
                 const turnId = op.duplicateTurnId && lastTurnId ? lastTurnId : `turn-${++turnCounter}`;
+                const isDuplicate = op.duplicateTurnId && lastTurnId !== undefined
+                  && (state.lastFailedTurnId ?? state.streak?.lastFailedTurnId) === turnId;
+                const prevPhase = state.phase;
                 lastTurnId = turnId;
                 const failure: TurnRecoveryFailureClassification = {
                   kind: "transient-error",
                   message: "503 Service Unavailable",
                 };
                 apply({ kind: "turn-failed", failure, turnId, now, jitter: op.jitter, context });
+                if (context.locked) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                } else if (!isDuplicate && prevPhase !== "dispatching" && !policy.transientErrorAutoRetry) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                }
                 break;
               }
               case "fail-rate-limit": {
@@ -237,6 +248,10 @@ describe("turn-recovery-lifecycle properties", () => {
                   ...(op.hasResetAt ? { resetAt: now + op.resetDeltaMs } : {}),
                 };
                 apply({ kind: "turn-failed", failure, turnId, now, jitter: op.jitter, context });
+                if (context.locked) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                }
                 break;
               }
               case "fail-non-retryable": {
@@ -254,8 +269,13 @@ describe("turn-recovery-lifecycle properties", () => {
                 break;
               }
               case "tick": {
+                const wasArmed = state.phase === "armed" && state.mode !== undefined;
                 now += op.deltaMs;
                 apply({ kind: "tick", now, context });
+                if (wasArmed && context.locked) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                }
                 // Invariant: an armed recovery deferred on tick never leaves scheduledAt <= now (no 0ms spin).
                 if (state.phase === "armed" && state.scheduledAt !== undefined) {
                   expect(state.scheduledAt).toBeGreaterThan(now);
@@ -263,12 +283,17 @@ describe("turn-recovery-lifecycle properties", () => {
                 break;
               }
               case "clock-jump": {
+                const wasArmed = state.phase === "armed" && state.mode !== undefined;
                 const prevNow = now;
                 now += op.deltaMs;
                 if (now < prevNow) {
                   sawBackwardJumpSinceDispatch = true;
                 }
                 apply({ kind: "tick", now, context });
+                if (wasArmed && context.locked) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                }
                 // Backward clock jump must not stall a transient retry past transientMaxDelayMs.
                 if (
                   now < prevNow
@@ -285,18 +310,33 @@ describe("turn-recovery-lifecycle properties", () => {
                 }
                 break;
               }
-              case "arm":
+              case "arm": {
+                const wasOfferedRateLimit = state.phase === "offered" && state.mode === "rate-limit";
                 apply({ kind: "arm", now, context });
+                if (wasOfferedRateLimit && context.locked) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                }
                 if (state.phase === "armed" && state.scheduledAt !== undefined) {
                   expect(state.scheduledAt).toBeGreaterThan(now);
                 }
                 break;
+              }
               case "disarm":
                 apply({ kind: "disarm" });
                 break;
-              case "retry-now":
+              case "retry-now": {
+                const canRetry =
+                  state.phase === "armed"
+                  || state.phase === "offered"
+                  || state.phase === "exhausted";
                 apply({ kind: "retry-now", now, context });
+                if (canRetry && context.locked) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                }
                 break;
+              }
               case "accept":
                 if (state.phase === "dispatching") {
                   const wasManual = pendingDispatch?.manual === true;
@@ -320,19 +360,47 @@ describe("turn-recovery-lifecycle properties", () => {
                     }
                   }
                   pendingDispatch = undefined;
-                  apply({ kind: "dispatch-deferred", now, retryAfterMs: op.retryAfterMs });
+                  const nextState = apply({ kind: "dispatch-deferred", now, retryAfterMs: op.retryAfterMs });
+                  if (
+                    nextState.phase === "armed"
+                    && nextState.mode === "transient-error"
+                    && nextState.scheduledAt !== undefined
+                  ) {
+                    expect(nextState.scheduledAt - now).toBeLessThanOrEqual(
+                      Math.max(policy.transientMaxDelayMs, policy.minCooldownMs),
+                    );
+                  }
                 }
                 break;
               case "refuse":
                 if (state.phase === "dispatching") {
                   const wasManual = pendingDispatch?.manual === true;
+                  const priorPhase = state.priorPhase;
+                  const refusedDispatch = pendingDispatch;
                   pendingDispatch = undefined;
-                  apply({ kind: "dispatch-refused", now, reason: "Policy blocked" });
-                  if (!wasManual) {
-                    expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  const nextState = apply({ kind: "dispatch-refused", now, reason: "Policy blocked" });
+                  if (!wasManual && priorPhase === undefined) {
+                    expect(nextState).toEqual(INITIAL_TURN_RECOVERY_STATE);
                     resetEpisode();
                   } else {
-                    expect(state.phase).not.toBe("dispatching");
+                    if (!wasManual && refusedDispatch) {
+                      // Refused immediate `arm` dispatch did not send a turn and restored `offered`.
+                      autoDispatchesInEpisode = Math.max(0, autoDispatchesInEpisode - 1);
+                      if (refusedDispatch.mode === "transient-error") {
+                        autoTransientDispatches = Math.max(0, autoTransientDispatches - 1);
+                      } else {
+                        autoRateLimitDispatches = Math.max(0, autoRateLimitDispatches - 1);
+                      }
+                    }
+                    expect(nextState.phase).toBe(priorPhase ?? "offered");
+                    if (nextState.phase === "armed" && nextState.scheduledAt !== undefined) {
+                      expect(nextState.scheduledAt).toBeGreaterThan(now);
+                      if (nextState.mode === "transient-error") {
+                        expect(nextState.scheduledAt - now).toBeLessThanOrEqual(
+                          Math.max(policy.transientMaxDelayMs, policy.minCooldownMs),
+                        );
+                      }
+                    }
                   }
                 }
                 break;
@@ -388,10 +456,16 @@ describe("turn-recovery-lifecycle properties", () => {
                 policy = { ...policy, rateLimitAutoContinue: op.enabled };
                 apply({ kind: "policy-updated", policy: { rateLimitAutoContinue: op.enabled } });
                 break;
-              case "toggle-transient-policy":
+              case "toggle-transient-policy": {
+                const wasArmedTransient = state.phase === "armed" && state.mode === "transient-error";
                 policy = { ...policy, transientErrorAutoRetry: op.enabled };
                 apply({ kind: "policy-updated", policy: { transientErrorAutoRetry: op.enabled } });
+                if (wasArmedTransient && !op.enabled) {
+                  expect(state).toEqual(INITIAL_TURN_RECOVERY_STATE);
+                  resetEpisode();
+                }
                 break;
+              }
               case "set-context":
                 context = {
                   ...context,
@@ -827,5 +901,194 @@ describe("turn-recovery-lifecycle properties", () => {
       reason: "Automation blocked by policy",
     });
     expect(afterRefused.state.phase).toBe("offered");
+  });
+
+  it("restores offered without exhausting rate-limit attempts when immediate arm past fallback reset is refused", () => {
+    const policy: Partial<TurnRecoveryPolicy> = { rateLimitAutoContinue: false };
+    const context: TurnRecoveryContext = { turnRunning: false };
+    let now = 1_700_000_000_000;
+
+    let state = stepTurnRecovery(
+      INITIAL_TURN_RECOVERY_STATE,
+      {
+        kind: "turn-failed",
+        failure: { kind: "rate-limit", message: "429 Too Many Requests" },
+        turnId: "turn-1",
+        now,
+        jitter: 0,
+        context,
+      },
+      policy,
+    ).state;
+    expect(state.phase).toBe("offered");
+
+    // Advance past the 60s fallback schedule; tick on offered is a no-op.
+    now += DEFAULT_TURN_RECOVERY_POLICY.rateLimitFallbackDelayMs;
+    state = stepTurnRecovery(state, { kind: "tick", now, context }, policy).state;
+    expect(state.phase).toBe("offered");
+
+    // Clicking arm dispatches immediately (manual: false, priorPhase: "offered");
+    // refusal restores offered rather than resetting to idle.
+    const armed = stepTurnRecovery(state, { kind: "arm", now, context }, policy);
+    expect(armed.state.phase).toBe("dispatching");
+    expect(armed.command).toMatchObject({
+      kind: "dispatch-recovery",
+      mode: "rate-limit",
+      attempt: 1,
+      manual: false,
+    });
+
+    const refused = stepTurnRecovery(
+      armed.state,
+      { kind: "dispatch-refused", now, reason: "Policy blocked" },
+      policy,
+    );
+    expect(refused.state.phase).toBe("offered");
+    expect(refused.state.attempt).toBe(1);
+    expect(refused.state.priorPhase).toBeUndefined();
+  });
+
+  it("reanchors armedAt when tick applies cooldown floor so a subsequent backward clock jump cannot stall transient retries", () => {
+    const context: TurnRecoveryContext = { turnRunning: false };
+    let now = 1_700_000_000_000;
+
+    let state = stepTurnRecovery(INITIAL_TURN_RECOVERY_STATE, {
+      kind: "turn-failed",
+      failure: { kind: "transient-error", message: "503 Service Unavailable" },
+      turnId: "turn-1",
+      now,
+      jitter: 0,
+      context,
+    }).state;
+
+    now += DEFAULT_TURN_RECOVERY_POLICY.transientBaseDelayMs;
+    const dispatched = stepTurnRecovery(state, { kind: "tick", now, context });
+    expect(dispatched.command?.kind).toBe("dispatch-recovery");
+    state = stepTurnRecovery(dispatched.state, {
+      kind: "dispatch-accepted",
+      turnId: "recovery-1",
+    }).state;
+
+    // Backward jump, second failure, forward jump past cooldown floor, then backward jump back to armedAt.
+    now -= 59_001;
+    state = stepTurnRecovery(state, {
+      kind: "turn-failed",
+      failure: { kind: "transient-error", message: "503 Service Unavailable" },
+      turnId: "turn-2",
+      now,
+      jitter: 0,
+      context,
+    }).state;
+
+    now += 60_000;
+    state = stepTurnRecovery(state, { kind: "tick", now, context }).state;
+    expect(state.phase).toBe("armed");
+    expect(state.armedAt).toBe(now);
+
+    now -= 60_000;
+    state = stepTurnRecovery(state, { kind: "tick", now, context }).state;
+    expect(state.phase).toBe("armed");
+    expect(state.scheduledAt).toBeGreaterThan(now);
+    expect(state.scheduledAt! - now).toBeLessThanOrEqual(
+      Math.max(DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs, DEFAULT_TURN_RECOVERY_POLICY.minCooldownMs),
+    );
+  });
+
+  it("reanchors transient retries on dispatch-deferred and dispatch-refused after a backward clock jump while dispatching", () => {
+    const context: TurnRecoveryContext = { turnRunning: false };
+    const t0 = 1_700_000_000_000;
+    const armed = stepTurnRecovery(INITIAL_TURN_RECOVERY_STATE, {
+      kind: "turn-failed",
+      failure: { kind: "transient-error", message: "503 Service Unavailable" },
+      turnId: "turn-1",
+      now: t0,
+      jitter: 0,
+      context,
+    }).state;
+
+    // Manual retry-now followed by backward jump and dispatch-deferred / dispatch-refused.
+    const manualDispatching = stepTurnRecovery(armed, {
+      kind: "retry-now",
+      now: t0,
+      context,
+    }).state;
+    const jumpedNow = t0 - 58_001;
+
+    const deferredManual = stepTurnRecovery(manualDispatching, {
+      kind: "dispatch-deferred",
+      now: jumpedNow,
+    }).state;
+    expect(deferredManual.phase).toBe("armed");
+    expect(deferredManual.scheduledAt! - jumpedNow).toBeLessThanOrEqual(
+      DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs,
+    );
+
+    const refusedManual = stepTurnRecovery(manualDispatching, {
+      kind: "dispatch-refused",
+      now: jumpedNow,
+      reason: "Model unavailable",
+    }).state;
+    expect(refusedManual.phase).toBe("armed");
+    expect(refusedManual.scheduledAt! - jumpedNow).toBeLessThanOrEqual(
+      DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs,
+    );
+
+    // Automatic tick dispatch followed by backward jump and dispatch-deferred must not pin to stale scheduledAt.
+    const autoDispatching = stepTurnRecovery(armed, {
+      kind: "tick",
+      now: armed.scheduledAt!,
+      context,
+    }).state;
+    expect(autoDispatching.phase).toBe("dispatching");
+    const hourBack = armed.scheduledAt! - 3_600_000;
+    const deferredAuto = stepTurnRecovery(autoDispatching, {
+      kind: "dispatch-deferred",
+      now: hourBack,
+    }).state;
+    expect(deferredAuto.phase).toBe("armed");
+    expect(deferredAuto.scheduledAt).toBe(hourBack + DEFAULT_TURN_RECOVERY_POLICY.deferredRetryMs);
+  });
+
+  it("disarms an in-flight dispatch immediately when a locked context reports turn-failed", () => {
+    const policy: Partial<TurnRecoveryPolicy> = { rateLimitAutoContinue: true };
+    const t0 = 1_700_000_000_000;
+    const armed = stepTurnRecovery(
+      INITIAL_TURN_RECOVERY_STATE,
+      {
+        kind: "turn-failed",
+        failure: { kind: "rate-limit", message: "429 Too Many Requests" },
+        turnId: "turn-1",
+        now: t0,
+        jitter: 0,
+        context: { turnRunning: false },
+      },
+      policy,
+    ).state;
+    const dispatching = stepTurnRecovery(
+      armed,
+      { kind: "tick", now: armed.scheduledAt!, context: { turnRunning: false } },
+      policy,
+    ).state;
+    expect(dispatching.phase).toBe("dispatching");
+
+    const disarmed = stepTurnRecovery(
+      dispatching,
+      {
+        kind: "turn-failed",
+        failure: { kind: "transient-error", message: "503 Service Unavailable" },
+        turnId: "turn-2",
+        now: armed.scheduledAt!,
+        jitter: 0,
+        context: { turnRunning: false, locked: true },
+      },
+      policy,
+    ).state;
+    expect(disarmed).toEqual(INITIAL_TURN_RECOVERY_STATE);
+
+    const lateAccept = stepTurnRecovery(disarmed, {
+      kind: "dispatch-accepted",
+      turnId: "recovery-1",
+    }).state;
+    expect(lateAccept).toEqual(INITIAL_TURN_RECOVERY_STATE);
   });
 });
