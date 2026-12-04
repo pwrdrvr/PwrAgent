@@ -5,7 +5,8 @@ description: >-
   work through PwrSuiteLab Control MCP, with managed-controller fallback only
   when MCP is unavailable.
   Use when a user mentions Tart, a local macOS VM, self-hosted macOS runners,
-  E2E windows stealing focus, or PwrAgent visual goldens. Do not use for
+  E2E windows stealing focus, PwrAgent visual goldens, or screenshot capture
+  in the lab VM. Do not use for
   Windows VM probes or Windows E2E.
 ---
 
@@ -88,21 +89,43 @@ For `lab_e2e_acquire`, use the same top-level target and attribution but omit
    Select setup, runtime versions, commands, and artifacts from the repository's
    current package scripts and CI. See the product example in
    [CONTRIBUTING.md](../../../CONTRIBUTING.md).
-3. Call `lab_e2e_run` with top-level `target`, `agent_name`, `project_name`,
+3. For a visual run, open the guest desktop viewer before submitting the job.
+   Visual runs are headed desktop E2E, Playwright inspect specs, visual
+   goldens, and screenshot capture. The guest window layer may not draw unless
+   a desktop viewer is connected; Electron then launches but never produces a
+   window. Use this order:
+   1. Call `lab_e2e_acquire` with the target and caller attribution (no
+      `job`). Poll `lab_request_status` until the request completes.
+   2. Call `lab_status` and require `roles.e2e.vm_state: running` and
+      `vnc_metadata_available: true`. If either does not hold, report the
+      status instead of continuing.
+   3. Call `lab_e2e_open` with `{"target": "<exact roles.e2e.target>"}`. Poll
+      `lab_request_status` until the request completes and require
+      `desktop_view.viewer_connected: true`. The call is idempotent: an
+      already-connected viewer is left as is.
+   4. Call `lab_e2e_run` with the job as described below. It consumes this
+      connection's reservation.
+   5. Keep the viewer open until `lab_e2e_collect` reports a finished job.
+
+   If `desktop_view.viewer_state` is `opened_not_connected`, ask the operator
+   to check the Screen Sharing window on the Control Mac, then call
+   `lab_e2e_open` again. Do not submit the run until `viewer_connected` is
+   true. Non-visual jobs skip this step.
+4. Call `lab_e2e_run` with top-level `target`, `agent_name`, `project_name`,
    `thread_name`, and `job`. Both run and `lab_e2e_acquire` require those three
    attribution fields, including a run consuming an existing reservation.
    Use the actual agent, `PwrAgent` as the project, and the current thread title
    (or a descriptive task title if unavailable). Add `pr_number` as a string
    of decimal digits when known; omit it otherwise. Attribution is display
    metadata, not authorization; do not include credentials or local paths.
-4. Set `job.repository` to the absolute worktree path, `job.command` to an
+5. Set `job.repository` to the absolute worktree path, `job.command` to an
    argv array, `job.setup` to an ordered array of argv arrays, and
    `job.artifacts` to relative checkout paths. These are not shell strings.
    For a necessary shell function or compound command, explicitly use
    `["bash", "-c", "..."]` and source/select the required runtime there.
    Dependency installation runs in the guest; do not install host tools or
    copy host environment files or credentials as a workaround.
-5. Save the request ID and `run_id`. Poll `lab_request_status` for the launch
+6. Save the request ID and `run_id`. Poll `lab_request_status` for the launch
    request; a completed launch with `job_state: running` is not a passed test.
    Use `lab_e2e_collect` with the target and saved run ID, polling its request
    if needed. Inspect the returned artifact directory and log, and report test
@@ -112,6 +135,25 @@ For `lab_e2e_acquire`, use the same top-level target and attribution but omit
    the host CPU checkout guidance above before calling `lab_e2e_start` for
    the exact target, within the authorized task. Do not rerun tests just to
    retrieve artifacts.
+
+### Visual run: Electron never produces a window
+
+When a visual run's canary times out because Electron launches but never
+produces a window:
+
+1. Collect the failed run's artifacts with `lab_e2e_collect`.
+2. Call `lab_e2e_open` again and read `desktop_view.viewer_state` from its
+   completed request.
+3. If the viewer was not connected (`connected`: this call connected it),
+   resubmit the run once through the visual order above. For
+   `opened_not_connected`, follow the Screen Sharing guidance above first.
+4. If the viewer was already connected (`already_connected`), do not retry.
+   Report the failure to the operator and ask them to inspect the guest
+   desktop for a native dialog or lock screen.
+
+Never reboot the VM, stop guest processes, or recover locks for this failure.
+A canary failure on the host does not prove the guest would fail, so run
+visual captures in the lab VM.
 
 ### Invalid arguments are not a permission diagnosis
 
@@ -131,8 +173,10 @@ Read the E2E role's `lock_state`, `owner_kind`, `session_active`, and
 `lock_age_seconds`, not the chart window or Control uptime. Preserve unknown
 or not-collected values; age is not an expiry or proof that recovery is safe.
 
-A run claims the display before staging or setup; no preliminary acquire is
-needed. It can consume this OAuth connection's reservation atomically, and the
+A run claims the display before staging or setup, so a non-visual job needs
+no preliminary acquire. A visual run acquires first so the viewer is open
+before the job starts (see the visual order above). A run can consume this
+OAuth connection's reservation atomically, and the
 guest releases its own workload lock on completion. Do not call
 `lab_e2e_release` after that handoff. Release only this connection's interactive
 reservation when finished; another connection does not inherit ownership.
