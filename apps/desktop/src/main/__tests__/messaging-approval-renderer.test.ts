@@ -654,4 +654,30 @@ describe("buildApprovalIntent", () => {
     expect(intent.body).not.toContain("```diff");
     expect(intent.body).not.toContain("Draft PR body");
   });
+
+  it("includes Codex/Claude reasons, sandbox bypass warnings, blocked paths, and network targets in approval intents", () => {
+    const intent = buildApprovalIntent({
+      id: "approval-reason-bypass",
+      createdAt: 1000,
+      directoryPaths: ["/repo/pwragent"],
+      request: {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "request-reason-bypass",
+          reason: "Needs access outside the workspace sandbox.",
+          command: ".local/bench/target/release/profile_tree /",
+          bypassSandbox: true,
+          blockedPath: "/",
+          networkApprovalContext: { protocol: "https", host: "registry.npmjs.org" },
+        },
+      },
+    });
+
+    expect(intent.body).toContain("Needs access outside the workspace sandbox.");
+    expect(intent.body).toContain("Requested to run outside the sandbox.");
+    expect(intent.body).toContain("Path: /");
+    expect(intent.body).toContain("Network: https://registry.npmjs.org");
+    expect(intent.body).not.toContain("Approve this action?");
+  });
 });

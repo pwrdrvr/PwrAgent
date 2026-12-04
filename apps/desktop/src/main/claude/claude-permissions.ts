@@ -235,12 +235,31 @@ function claudeApprovalText(
     : undefined;
   if (question) return { prompt: question, reason: question };
   const redactedInput = redactToolArgumentsForDisplay(displayInput(toolName, input));
+  const explicitReason = context.decisionReason ?? context.description ?? context.title;
   return {
     command: toolName === "Bash"
       ? String(input.command ?? "")
       : `${toolName}: ${JSON.stringify(redactedInput)}`,
-    reason: context.decisionReason ?? `Claude requests permission to use ${toolName}.`,
+    reason: explicitReason
+      ? redactSecretStringValue(explicitReason)
+      : `Claude requests permission to use ${toolName}.`,
   };
+}
+
+function claudeBypassSandbox(input: Record<string, unknown>): boolean {
+  for (const key of [
+    "dangerouslyDisableSandbox",
+    "dangerously_disable_sandbox",
+    "bypassSandbox",
+    "BypassSandbox",
+    "bypass_sandbox",
+  ]) {
+    const value = input[key];
+    if (value === true || (typeof value === "string" && value.trim().toLowerCase() === "true")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function createClaudePermissionHandler(options: {
@@ -320,6 +339,10 @@ export function createClaudePermissionHandler(options: {
           "cancel",
         ]
       : ["accept", "decline", "cancel"];
+    const bypassSandbox = claudeBypassSandbox(cardInput);
+    const blockedPath = typeof context.blockedPath === "string" && context.blockedPath.trim()
+      ? context.blockedPath.trim()
+      : undefined;
     const request: AppServerPendingRequestNotification = toolName === "AskUserQuestion"
       ? {
           method: "item/tool/requestUserInput",
@@ -350,6 +373,8 @@ export function createClaudePermissionHandler(options: {
             itemId: context.toolUseID,
             toolName,
             arguments: redactedArguments,
+            ...(bypassSandbox ? { bypassSandbox: true } : {}),
+            ...(blockedPath ? { blockedPath } : {}),
             ...(mcpApproval
               ? {
                   acpMcpToolName: mcpApproval.acpMcpToolName,

@@ -4698,13 +4698,21 @@ export class AcpAgentClient {
     const acpMcpToolDetail = mcpInspection?.displayDetail;
     const command = mcpInspection ? undefined : permissionCommand(title, toolCall);
     const cwd = readPermissionCwd(toolCall);
+    const bypassSandbox = readPermissionBypassSandbox(params, toolCall);
+    const blockedPath = readPermissionBlockedPath(params, toolCall);
+    const justification = readPermissionReason(params, toolCall);
     const basePrompt = mcpInspection
       ? mcpInspection.prompt
       : permissionPrompt(this.approvalRequesterName, title, toolCall, command);
     const securityWarnings = [
       ...new Set(
-        permissionOptions
-          .map((option) => option.securityWarning?.trim())
+        [
+          ...permissionOptions.map((option) => option.securityWarning),
+          this.dialect.extractPermissionOptionWarning?.(toolCall),
+          this.dialect.extractPermissionOptionWarning?.(params),
+          readPermissionDirectWarning(params, toolCall),
+        ]
+          .map((warning) => warning?.trim())
           .filter((warning): warning is string => Boolean(warning)),
       ),
     ];
@@ -4719,7 +4727,10 @@ export class AcpAgentClient {
         ...(activeTurn?.turnId ? { turnId: activeTurn.turnId } : {}),
         requestId,
         prompt,
-        reason: prompt,
+        reason: justification ?? prompt,
+        ...(justification ? { justification } : {}),
+        ...(bypassSandbox ? { bypassSandbox: true } : {}),
+        ...(blockedPath ? { blockedPath } : {}),
         ...(cwd ? { cwd } : {}),
         ...(acpMcpToolName
           ? {
@@ -6423,9 +6434,118 @@ function normalizeWhitespace(value: string): string {
 
 function readPermissionCwd(toolCall: Record<string, unknown>): string | undefined {
   const rawInput = asRecord(toolCall.rawInput);
-  for (const source of [toolCall, rawInput]) {
+  const args = asRecord(toolCall.args);
+  for (const source of [toolCall, rawInput, args]) {
     if (!source) continue;
     for (const key of ["cwd", "Cwd", "workingDirectory", "working_directory"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function readPermissionBypassSandbox(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): boolean {
+  const sources = [
+    asRecord(toolCall.rawInput),
+    asRecord(toolCall.args),
+    toolCall,
+    params,
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of [
+      "BypassSandbox",
+      "bypassSandbox",
+      "bypass_sandbox",
+      "dangerouslyDisableSandbox",
+      "dangerously_disable_sandbox",
+      "withEscalatedPermissions",
+      "with_escalated_permissions",
+    ]) {
+      const value = source[key];
+      if (value === true || (typeof value === "string" && value.trim().toLowerCase() === "true")) {
+        return true;
+      }
+    }
+    for (const key of ["sandboxPermissions", "sandbox_permissions"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim().toLowerCase() === "require_escalated") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function readPermissionBlockedPath(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): string | undefined {
+  const sources = [
+    params,
+    toolCall,
+    asRecord(toolCall.rawInput),
+    asRecord(toolCall.args),
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of ["blockedPath", "blocked_path"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function readPermissionReason(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): string | undefined {
+  const sources = [
+    params,
+    toolCall,
+    asRecord(toolCall.rawInput),
+    asRecord(toolCall.args),
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of ["reason", "justification", "decisionReason", "decision_reason", "message"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function readPermissionDirectWarning(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): string | undefined {
+  const sources = [
+    params,
+    toolCall,
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of ["securityWarning", "security_warning", "riskWarning", "warning"]) {
       const value = source[key];
       if (typeof value === "string" && value.trim()) {
         return value.trim();

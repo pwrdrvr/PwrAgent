@@ -1,6 +1,10 @@
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  extractPendingRequestApprovalWarnings,
   formatApprovalPath,
+  readPendingRequestBlockedPath,
+  readPendingRequestNetworkTarget,
+  splitPendingRequestWarnings,
   type PendingRequestAction,
   type PendingRequestApprovalContext,
 } from "@pwragent/shared/pending-request-response";
@@ -79,7 +83,11 @@ export function buildPendingApprovalViewModel(params: {
     "working_directory",
     "workdir",
   ]);
-  const networkTarget = readNetworkTarget(rawParams);
+  const networkTarget = context?.networkTarget ?? readPendingRequestNetworkTarget(rawParams);
+  const blockedPath = context?.blockedPath ?? readPendingRequestBlockedPath(rawParams);
+  const displayBlockedPath =
+    context?.displayBlockedPath
+    ?? (blockedPath ? formatApprovalPath(blockedPath, directoryPaths) : undefined);
   const files = resolveApprovalFiles(context);
   const kind = classifyApprovalKind({
     request,
@@ -92,13 +100,15 @@ export function buildPendingApprovalViewModel(params: {
 
   const rawPrompt = readTrimmedString(rawParams.prompt);
   const rawReason = readTrimmedString(rawParams.reason);
-  const promptParts = splitWarningsFromText(rawPrompt);
-  const reasonParts = splitWarningsFromText(rawReason);
-  const warnings = collectUniqueStrings([
-    ...promptParts.warnings,
-    ...reasonParts.warnings,
-    readFirstTrimmedString(rawParams, ["securityWarning", "security_warning", "riskWarning", "warning"]),
+  const rawJustification = readFirstTrimmedString(rawParams, [
+    "justification",
+    "decisionReason",
+    "decision_reason",
   ]);
+  const promptParts = splitPendingRequestWarnings(rawPrompt);
+  const reasonParts = splitPendingRequestWarnings(rawReason);
+  const justificationParts = splitPendingRequestWarnings(rawJustification);
+  const warnings = extractPendingRequestApprovalWarnings(rawParams);
 
   const { title, prose } = resolveHeaderAndProse({
     kind,
@@ -106,11 +116,15 @@ export function buildPendingApprovalViewModel(params: {
     command,
     promptBody: promptParts.body,
     reasonBody: reasonParts.body,
+    justificationBody: justificationParts.body,
     files,
     acpMcpToolName,
     hasContextMetadata: Boolean(
       files.length > 0
+      || blockedPath
       || context?.displayGrantRoot
+      || context?.additionalFileSystem
+      || context?.additionalNetwork
       || context?.macosPermissions?.length
       || networkTarget,
     ),
@@ -123,7 +137,9 @@ export function buildPendingApprovalViewModel(params: {
   });
 
   const facts = buildApprovalFacts({
+    blockedPath,
     context,
+    displayBlockedPath,
     files,
     networkTarget,
   });
@@ -345,6 +361,7 @@ function resolveHeaderAndProse(params: {
   command: string;
   promptBody: string;
   reasonBody: string;
+  justificationBody: string;
   files: readonly ResolvedApprovalFile[];
   acpMcpToolName: string | undefined;
   hasContextMetadata: boolean;
@@ -354,6 +371,7 @@ function resolveHeaderAndProse(params: {
     command,
     promptBody,
     reasonBody,
+    justificationBody,
     files,
     acpMcpToolName,
     hasContextMetadata,
@@ -361,15 +379,20 @@ function resolveHeaderAndProse(params: {
   const fallbackTitle = defaultTitleForKind(kind, files);
 
   if (acpMcpToolName) {
-    const prose = promptBody || reasonBody || undefined;
+    const prose = collectUniqueStrings([promptBody, reasonBody, justificationBody]).join("\n\n") || undefined;
     return { title: fallbackTitle, ...(prose ? { prose } : {}) };
   }
 
-  const primaryText = promptBody || reasonBody;
-  const secondaryText =
+  const primaryText = promptBody || reasonBody || justificationBody;
+  const secondaryTexts = collectUniqueStrings([
     promptBody && reasonBody && normalizeCompare(promptBody) !== normalizeCompare(reasonBody)
       ? reasonBody
-      : "";
+      : undefined,
+    justificationBody
+    && normalizeCompare(justificationBody) !== normalizeCompare(primaryText)
+      ? justificationBody
+      : undefined,
+  ]);
 
   if (kind === "command" && command) {
     const analyzedPrimary = analyzeCommandText(primaryText, command);
@@ -378,7 +401,7 @@ function resolveHeaderAndProse(params: {
     if (analyzedPrimary.prose) {
       distinctParts.push(analyzedPrimary.prose);
     }
-    if (secondaryText) {
+    for (const secondaryText of secondaryTexts) {
       const analyzedSecondary = analyzeCommandText(secondaryText, command);
       if (
         analyzedSecondary.prose
@@ -396,12 +419,28 @@ function resolveHeaderAndProse(params: {
   if (kind === "file" && files.length > 0) {
     const analyzedFile = analyzeFileText(primaryText, files);
     const title = analyzedFile.headerTitle ?? fallbackTitle;
-    const prose = analyzedFile.prose || undefined;
+    const distinctParts: string[] = [];
+    if (analyzedFile.prose) {
+      distinctParts.push(analyzedFile.prose);
+    }
+    for (const secondaryText of secondaryTexts) {
+      const analyzedSecondary = analyzeFileText(secondaryText, files);
+      if (
+        analyzedSecondary.prose
+        && !distinctParts.some(
+          (part) => normalizeCompare(part) === normalizeCompare(analyzedSecondary.prose!),
+        )
+      ) {
+        distinctParts.push(analyzedSecondary.prose);
+      }
+    }
+    const prose = distinctParts.join("\n\n") || undefined;
     return { title, ...(prose ? { prose } : {}) };
   }
 
   if (primaryText) {
-    return { title: fallbackTitle, prose: primaryText };
+    const prose = collectUniqueStrings([primaryText, ...secondaryTexts]).join("\n\n");
+    return { title: fallbackTitle, prose };
   }
 
   if (command || hasContextMetadata) {
@@ -644,11 +683,13 @@ function resolveApprovalFiles(
 }
 
 function buildApprovalFacts(params: {
+  blockedPath: string | undefined;
   context: PendingRequestApprovalContext | undefined;
+  displayBlockedPath: string | undefined;
   files: readonly ResolvedApprovalFile[];
   networkTarget: string | undefined;
 }): PendingApprovalFact[] {
-  const { context, files, networkTarget } = params;
+  const { blockedPath, context, displayBlockedPath, files, networkTarget } = params;
   const facts: PendingApprovalFact[] = [];
 
   if (files.length === 0 && context?.action) {
@@ -683,6 +724,16 @@ function buildApprovalFacts(params: {
     });
   }
 
+  if (displayBlockedPath && !files.some((file) => file.path === blockedPath)) {
+    facts.push({
+      key: "blocked-path",
+      label: "Path",
+      value: displayBlockedPath,
+      mono: true,
+      ...(blockedPath && blockedPath !== displayBlockedPath ? { fullValue: blockedPath } : {}),
+    });
+  }
+
   if (context?.displayGrantRoot) {
     facts.push({
       key: "grant-root",
@@ -695,12 +746,42 @@ function buildApprovalFacts(params: {
     });
   }
 
+  if (context?.additionalFileSystem?.read?.length) {
+    context.additionalFileSystem.read.forEach((entry, index) => {
+      facts.push({
+        key: `fs-read:${index}:${entry.path}`,
+        label: index === 0 ? "Read access" : "",
+        value: entry.displayPath,
+        mono: true,
+        ...(entry.path !== entry.displayPath ? { fullValue: entry.path } : {}),
+      });
+    });
+  }
+
+  if (context?.additionalFileSystem?.write?.length) {
+    context.additionalFileSystem.write.forEach((entry, index) => {
+      facts.push({
+        key: `fs-write:${index}:${entry.path}`,
+        label: index === 0 ? "Write access" : "",
+        value: entry.displayPath,
+        mono: true,
+        ...(entry.path !== entry.displayPath ? { fullValue: entry.path } : {}),
+      });
+    });
+  }
+
   if (networkTarget) {
     facts.push({
       key: "network-target",
       label: "Network",
       value: networkTarget,
       mono: true,
+    });
+  } else if (context?.additionalNetwork) {
+    facts.push({
+      key: "additional-network",
+      label: "Network",
+      value: "allowed",
     });
   }
 
@@ -776,54 +857,6 @@ function pathBasename(value: string): string {
   const trimmed = value.replace(/[\\/]+$/, "");
   const parts = trimmed.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? value;
-}
-
-function readNetworkTarget(params: Record<string, unknown>): string | undefined {
-  const rawContext =
-    asRecord(params.networkApprovalContext)
-    ?? asRecord(params.network_approval_context);
-  if (rawContext) {
-    const url = readTrimmedString(rawContext.url);
-    if (url) {
-      return url;
-    }
-    const host = readTrimmedString(rawContext.host);
-    const protocol = readTrimmedString(rawContext.protocol);
-    if (host) {
-      return protocol ? `${protocol}://${host}` : host;
-    }
-  }
-  return readTrimmedString(params.url);
-}
-
-function splitWarningsFromText(text: string | undefined): {
-  body: string;
-  warnings: string[];
-} {
-  if (!text) {
-    return { body: "", warnings: [] };
-  }
-  const paragraphs = text.split(/\n{2,}/);
-  const bodyParts: string[] = [];
-  const warnings: string[] = [];
-
-  for (const rawParagraph of paragraphs) {
-    const paragraph = rawParagraph.trim();
-    if (!paragraph) {
-      continue;
-    }
-    const securityMatch = /^Security warning:\s*([\s\S]+)$/i.exec(paragraph);
-    if (securityMatch?.[1]) {
-      warnings.push(securityMatch[1].trim());
-      continue;
-    }
-    bodyParts.push(paragraph);
-  }
-
-  return {
-    body: bodyParts.join("\n\n").trim(),
-    warnings,
-  };
 }
 
 function collectUniqueStrings(values: Array<string | undefined>): string[] {

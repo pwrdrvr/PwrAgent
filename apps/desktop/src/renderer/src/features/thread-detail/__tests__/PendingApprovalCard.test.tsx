@@ -586,4 +586,49 @@ describe("PendingApprovalCard", () => {
 
     expect(screen.getByRole("button", { name: "Show all 6 lines" })).toBeInTheDocument();
   });
+
+  it("highlights sandbox-bypass command approvals with risk styling, alert warning, blocked path, and additional permissions", () => {
+    renderApprovalCard(
+      {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "req-bypass-1",
+          prompt: "Antigravity wants to run a command",
+          reason: "Antigravity wants to run a command",
+          command: ".local/bench/target/release/profile_tree /",
+          bypassSandbox: true,
+          blockedPath: "/",
+          additionalPermissions: {
+            fileSystem: {
+              read: ["/repo/pwragent/docs"],
+              write: ["/tmp/bench-out"],
+            },
+            network: { enabled: true },
+          },
+          acpPermissionOptions: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      },
+      { directoryPaths: ["/repo/pwragent"] },
+    );
+
+    const card = screen.getByRole("group", { name: "Pending approval" });
+    expect(card).toHaveClass("transcript-request--risk");
+    expect(within(card).getByText("Antigravity wants to run a command")).toBeInTheDocument();
+    expect(within(card).getByRole("alert")).toHaveTextContent(
+      "Requested to run outside the sandbox.",
+    );
+    const facts = card.querySelector(".transcript-request__facts") as HTMLElement;
+    expect(within(facts).getByText("Path")).toBeInTheDocument();
+    expect(within(facts).getByText("/")).toBeInTheDocument();
+    expect(within(facts).getByText("Read access")).toBeInTheDocument();
+    expect(within(facts).getByText("docs")).toBeInTheDocument();
+    expect(within(facts).getByText("Write access")).toBeInTheDocument();
+    expect(within(facts).getByText("/tmp/bench-out")).toBeInTheDocument();
+    expect(within(facts).getByText("Network")).toBeInTheDocument();
+    expect(within(facts).getByText("allowed")).toBeInTheDocument();
+  });
 });

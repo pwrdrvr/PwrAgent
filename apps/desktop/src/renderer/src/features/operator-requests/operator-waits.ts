@@ -9,6 +9,12 @@ import type {
   ListOperatorRequestsResponse,
   OperatorAsyncQuestion,
 } from "@pwragent/shared/contracts/operator-requests";
+import {
+  extractPendingRequestApprovalWarnings,
+  readPendingRequestBypassSandbox,
+  readPendingRequestDistinctReason,
+  readPendingRequestNetworkTarget,
+} from "@pwragent/shared/pending-request-response";
 import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import {
@@ -186,22 +192,48 @@ function waitForServerRequest(
 function approvalText(
   request: AppServerPendingRequestNotification,
 ): { title: string; detail?: string } {
+  const bypassSandbox = readPendingRequestBypassSandbox(request.params);
+  const warnings = extractPendingRequestApprovalWarnings(request.params);
+  const networkTarget = readPendingRequestNetworkTarget(request.params);
   if (request.params.acpMcpToolName) {
     return { title: truncate(`Use ${request.params.acpMcpToolName}`), detail: "MCP tool" };
   }
   const command = approvalDisplayCommand(request.params);
   if (command) {
-    return { title: truncate(`Run ${firstLine(command)}`), detail: "command" };
+    const distinctReason = readPendingRequestDistinctReason(request.params, command);
+    const detail = bypassSandbox
+      ? "outside sandbox"
+      : warnings[0]
+        ? firstLine(warnings[0])
+        : networkTarget
+          ? networkTarget
+          : distinctReason
+            ? firstLine(distinctReason)
+            : "command";
+    return { title: truncate(`Run ${firstLine(command)}`), detail };
   }
   if (request.method === "item/fileChange/requestApproval") {
-    return { title: "Apply file changes", detail: "file changes" };
+    const detail = bypassSandbox
+      ? "outside sandbox"
+      : warnings[0]
+        ? firstLine(warnings[0])
+        : "file changes";
+    return { title: "Apply file changes", detail };
   }
   const text = [request.params.prompt, request.params.reason]
     .find((value): value is string => typeof value === "string" && value.trim().length > 0);
   if (request.method === "review/requestApproval") {
     return { title: text ? firstLine(text) : "Start the review", detail: "review" };
   }
-  return { title: text ? firstLine(text) : "Continue this turn" };
+  const detail = bypassSandbox
+    ? "outside sandbox"
+    : warnings[0]
+      ? firstLine(warnings[0])
+      : undefined;
+  return {
+    title: text ? firstLine(text) : "Continue this turn",
+    ...(detail ? { detail } : {}),
+  };
 }
 
 function waitForQuestion(question: OperatorAsyncQuestion): OperatorWait | undefined {

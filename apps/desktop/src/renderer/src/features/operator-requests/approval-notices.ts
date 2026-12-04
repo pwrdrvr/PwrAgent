@@ -7,6 +7,15 @@ import {
   type ThreadTodo,
   type ThreadTodoCiApproval,
 } from "@pwragent/shared/contracts/thread-todos";
+import {
+  extractPendingRequestApprovalWarnings,
+  readPendingRequestBlockedPath,
+  readPendingRequestBypassSandbox,
+  readPendingRequestDistinctReason,
+  readPendingRequestNetworkTarget,
+  SANDBOX_BYPASS_APPROVAL_WARNING,
+  splitPendingRequestWarnings,
+} from "@pwragent/shared/pending-request-response";
 import { openExternalUrl } from "../../lib/open-external-url";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { approvalDisplayCommand } from "../thread-detail/approval-display-command";
@@ -160,29 +169,91 @@ function approvalNoticeText(
         : {}),
     };
   }
-  const acpMcpToolName = wait.request?.params.acpMcpToolName;
+  const params = wait.request?.params;
+  const warnings = params ? extractPendingRequestApprovalWarnings(params) : [];
+  const bypassSandbox = params ? readPendingRequestBypassSandbox(params) : false;
+  const blockedPath = params ? readPendingRequestBlockedPath(params) : undefined;
+  const networkTarget = params ? readPendingRequestNetworkTarget(params) : undefined;
+  const acpMcpToolName = params?.acpMcpToolName;
   if (acpMcpToolName) {
+    const promptBody = splitPendingRequestWarnings(params?.prompt).body;
+    const message = promptBody || "The agent wants to use an MCP tool.";
     return {
-      message: wait.request?.params.prompt || "The agent wants to use an MCP tool.",
-      facts: [{ label: "MCP tool", value: acpMcpToolName }],
+      message,
+      facts: [
+        { label: "MCP tool", value: acpMcpToolName },
+        ...approvalNoticeMetadataFacts({ warnings, bypassSandbox, blockedPath, networkTarget, shownMessage: message }),
+      ],
     };
   }
-  const command = wait.request ? approvalDisplayCommand(wait.request.params) : "";
+  const command = params ? approvalDisplayCommand(params) : "";
   if (command) {
+    const distinctReason = params ? readPendingRequestDistinctReason(params, command) : undefined;
+    const message = distinctReason || warnings[0] || "The agent wants to run a command.";
     return {
-      message: "The agent wants to run a command.",
-      facts: [{ label: "Command", value: command }],
+      message,
+      facts: [
+        { label: "Command", value: command },
+        ...approvalNoticeMetadataFacts({ warnings, bypassSandbox, blockedPath, networkTarget, shownMessage: message }),
+      ],
     };
   }
   if (wait.request?.method === "item/fileChange/requestApproval") {
-    const reason = wait.request.params.reason;
+    const distinctReason = params ? readPendingRequestDistinctReason(params) : undefined;
+    const message = distinctReason || warnings[0] || "The agent wants to apply file changes.";
+    const facts = approvalNoticeMetadataFacts({
+      warnings,
+      bypassSandbox,
+      blockedPath,
+      networkTarget,
+      shownMessage: message,
+    });
     return {
-      message: typeof reason === "string" && reason.trim()
-        ? reason.trim()
-        : "The agent wants to apply file changes.",
+      message,
+      ...(facts.length > 0 ? { facts } : {}),
     };
   }
-  return { message: wait.title };
+  const distinctReason = params ? readPendingRequestDistinctReason(params) : undefined;
+  const message = distinctReason || warnings[0] || wait.title;
+  const facts = approvalNoticeMetadataFacts({
+    warnings,
+    bypassSandbox,
+    blockedPath,
+    networkTarget,
+    shownMessage: message,
+  });
+  return {
+    message,
+    ...(facts.length > 0 ? { facts } : {}),
+  };
+}
+
+function approvalNoticeMetadataFacts(input: {
+  warnings: readonly string[];
+  bypassSandbox: boolean;
+  blockedPath?: string;
+  networkTarget?: string;
+  shownMessage: string;
+}): Array<{ label: string; value: string }> {
+  const facts: Array<{ label: string; value: string }> = [];
+  const normalizedShown = input.shownMessage.trim().replace(/\s+/g, " ");
+  for (const warning of input.warnings) {
+    if (warning.trim().replace(/\s+/g, " ") === normalizedShown) {
+      continue;
+    }
+    if (input.bypassSandbox && warning === SANDBOX_BYPASS_APPROVAL_WARNING) {
+      facts.push({ label: "Sandbox", value: "Outside sandbox" });
+    } else {
+      facts.push({ label: "Warning", value: warning });
+    }
+  }
+  if (input.blockedPath) {
+    facts.push({ label: "Path", value: input.blockedPath });
+  }
+  if (input.networkTarget) {
+    facts.push({ label: "Network", value: input.networkTarget });
+  }
+  return facts;
 }
 
 /**

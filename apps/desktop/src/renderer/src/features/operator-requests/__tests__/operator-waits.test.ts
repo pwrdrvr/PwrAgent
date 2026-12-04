@@ -128,4 +128,26 @@ describe("buildOperatorWaits", () => {
       } as unknown as AppServerPendingRequestNotification,
     }])).toEqual([]);
   });
+
+  it("names outside-sandbox and distinct-reason details on command approval waits", () => {
+    const waits = waitsFor([
+      serverRequest("item/commandExecution/requestApproval", {
+        command: ".local/bench/target/release/profile_tree /",
+        bypassSandbox: true,
+      }, 2_000),
+      serverRequest("item/commandExecution/requestApproval", {
+        command: "npm view pwragent version",
+        reason: "Needs network access to query the npm registry.",
+      }, 1_000),
+    ]);
+
+    expect(waits[0]).toMatchObject({
+      title: "Run .local/bench/target/release/profile_tree /",
+      detail: "outside sandbox",
+    });
+    expect(waits[1]).toMatchObject({
+      title: "Run npm view pwragent version",
+      detail: "Needs network access to query the npm registry.",
+    });
+  });
 });

@@ -48,16 +48,34 @@ export type PendingRequestMacosPermission = {
   access: string;
 };
 
+export type PendingRequestApprovalPathEntry = {
+  displayPath: string;
+  path: string;
+};
+
+export type PendingRequestApprovalFileSystemPermissions = {
+  read?: PendingRequestApprovalPathEntry[];
+  write?: PendingRequestApprovalPathEntry[];
+};
+
 export type PendingRequestApprovalContext = {
   action?: string;
+  additionalFileSystem?: PendingRequestApprovalFileSystemPermissions;
+  additionalNetwork?: boolean;
+  blockedPath?: string;
+  bypassSandbox?: boolean;
   diff?: string;
+  displayBlockedPath?: string;
   displayGrantRoot?: string;
   displayPath?: string;
   files?: PendingRequestApprovalFileContext[];
   grantRoot?: string;
   macosPermissions?: PendingRequestMacosPermission[];
+  networkTarget?: string;
   path?: string;
 };
+
+export const SANDBOX_BYPASS_APPROVAL_WARNING = "Requested to run outside the sandbox.";
 
 export type PendingRequestApprovalFileContext = {
   action?: string;
@@ -120,12 +138,32 @@ export function buildPendingRequestApprovalContext(
   const resolvedAction = action ?? primaryFile?.action;
   const resolvedDiff = diff ?? primaryFile?.diff;
   const macosPermissions = extractAdditionalMacosPermissions(params);
+  const additionalFileSystem = extractAdditionalFileSystemPermissions(
+    params,
+    options.directoryPaths,
+  );
+  const additionalNetwork = extractAdditionalNetworkPermission(params);
+  const blockedPath = readPendingRequestBlockedPath(params);
+  const bypassSandbox = readPendingRequestBypassSandbox(params);
+  const networkTarget =
+    request.method === "mcpServer/elicitation/request"
+      ? undefined
+      : readPendingRequestNetworkTarget(params);
   const hasSubject = Boolean(
     resolvedPath || grantRoot || resolvedDiff || inferredFiles.length || macosPermissions.length,
   );
 
   const context: PendingRequestApprovalContext = {
     ...(hasSubject && resolvedAction ? { action: resolvedAction } : {}),
+    ...(additionalFileSystem ? { additionalFileSystem } : {}),
+    ...(additionalNetwork ? { additionalNetwork: true } : {}),
+    ...(blockedPath
+      ? {
+          blockedPath,
+          displayBlockedPath: formatApprovalPath(blockedPath, options.directoryPaths),
+        }
+      : {}),
+    ...(bypassSandbox ? { bypassSandbox: true } : {}),
     ...(resolvedPath
       ? {
           path: resolvedPath,
@@ -140,10 +178,342 @@ export function buildPendingRequestApprovalContext(
         }
       : {}),
     ...(macosPermissions.length ? { macosPermissions } : {}),
+    ...(networkTarget ? { networkTarget } : {}),
     ...(resolvedDiff ? { diff: resolvedDiff } : {}),
   };
 
   return Object.keys(context).length > 0 ? context : undefined;
+}
+
+const SANDBOX_WARNING_MENTION_PATTERN =
+  /\b(?:outside(?:\s+the)?\s+sandbox|bypass(?:es|ing|ed)?(?:\s+the)?\s+sandbox|unsandboxed)\b/i;
+
+export function readPendingRequestBypassSandbox(params: Record<string, unknown>): boolean {
+  const candidates = [
+    params,
+    asRecord(params.arguments),
+    asRecord(params.rawInput),
+    asRecord(params._meta),
+  ];
+  for (const record of candidates) {
+    if (!record) {
+      continue;
+    }
+    if (
+      isTruthyFlag(record.bypassSandbox)
+      || isTruthyFlag(record.BypassSandbox)
+      || isTruthyFlag(record.bypass_sandbox)
+      || isTruthyFlag(record.dangerouslyDisableSandbox)
+      || isTruthyFlag(record.dangerously_disable_sandbox)
+      || isTruthyFlag(record.withEscalatedPermissions)
+      || isTruthyFlag(record.with_escalated_permissions)
+    ) {
+      return true;
+    }
+    const sandboxPermissions = readFirstString(record, [
+      "sandboxPermissions",
+      "sandbox_permissions",
+    ]);
+    if (sandboxPermissions?.toLowerCase() === "require_escalated") {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function readPendingRequestBlockedPath(
+  params: Record<string, unknown>,
+): string | undefined {
+  return readFirstString(params, ["blockedPath", "blocked_path"]);
+}
+
+export function readPendingRequestNetworkTarget(
+  params: Record<string, unknown>,
+): string | undefined {
+  const rawContext =
+    asRecord(params.networkApprovalContext)
+    ?? asRecord(params.network_approval_context);
+  if (rawContext) {
+    const url = readString(rawContext.url);
+    if (url) {
+      return url;
+    }
+    const host = readString(rawContext.host);
+    const protocol = readString(rawContext.protocol);
+    if (host) {
+      return protocol ? `${protocol}://${host}` : host;
+    }
+  }
+  // Never treat an MCP URL-mode elicitation's one-time auth URL as a network
+  // approval target: chat history and link previews must never receive it.
+  if (params.mode === "url" || params.elicitationId !== undefined || params.elicitation_id !== undefined) {
+    return undefined;
+  }
+  return readString(params.url);
+}
+
+export function splitPendingRequestWarnings(text: string | undefined): {
+  body: string;
+  warnings: string[];
+} {
+  if (!text) {
+    return { body: "", warnings: [] };
+  }
+  const paragraphs = text.split(/\n{2,}/);
+  const bodyParts: string[] = [];
+  const warnings: string[] = [];
+
+  for (const rawParagraph of paragraphs) {
+    const paragraph = rawParagraph.trim();
+    if (!paragraph) {
+      continue;
+    }
+    const securityMatch = /^Security warning:\s*([\s\S]+)$/i.exec(paragraph);
+    if (securityMatch?.[1]) {
+      warnings.push(securityMatch[1].trim());
+      continue;
+    }
+    bodyParts.push(paragraph);
+  }
+
+  return {
+    body: bodyParts.join("\n\n").trim(),
+    warnings,
+  };
+}
+
+export function extractPendingRequestApprovalWarnings(
+  params: Record<string, unknown>,
+): string[] {
+  const promptParts = splitPendingRequestWarnings(readString(params.prompt));
+  const reasonParts = splitPendingRequestWarnings(readString(params.reason));
+  const justificationParts = splitPendingRequestWarnings(
+    readFirstString(params, ["justification", "decisionReason", "decision_reason"]),
+  );
+  const rawWarnings = dedupeNormalizedStrings([
+    ...promptParts.warnings,
+    ...reasonParts.warnings,
+    ...justificationParts.warnings,
+    readFirstString(params, ["securityWarning", "security_warning", "riskWarning", "warning"]),
+  ]);
+  if (
+    readPendingRequestBypassSandbox(params)
+    && !rawWarnings.some((warning) => SANDBOX_WARNING_MENTION_PATTERN.test(warning))
+  ) {
+    rawWarnings.push(SANDBOX_BYPASS_APPROVAL_WARNING);
+  }
+  return rawWarnings;
+}
+
+export function readPendingRequestDistinctReason(
+  params: Record<string, unknown>,
+  command?: string,
+): string | undefined {
+  const candidates = [
+    readFirstString(params, ["justification", "decisionReason", "decision_reason"]),
+    readString(params.reason),
+    readString(params.prompt),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) {
+      continue;
+    }
+    const body = splitPendingRequestWarnings(candidate).body;
+    if (!body) {
+      continue;
+    }
+    const distinct = extractDistinctReasonText(body, command);
+    if (distinct) {
+      return distinct;
+    }
+  }
+  return undefined;
+}
+
+function extractDistinctReasonText(
+  text: string,
+  command: string | undefined,
+): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed || /^Approve this action\??$/i.test(trimmed)) {
+    return undefined;
+  }
+  const paragraphSplit = trimmed.indexOf("\n\n");
+  if (paragraphSplit > 0) {
+    const first = trimmed.slice(0, paragraphSplit).trim();
+    const rest = trimmed.slice(paragraphSplit + 2).trim();
+    if (isBoilerplateApprovalLeadIn(first, command)) {
+      return rest ? extractDistinctReasonText(rest, command) : undefined;
+    }
+  }
+  if (isBoilerplateApprovalLeadIn(trimmed, command)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function isBoilerplateApprovalLeadIn(
+  text: string,
+  command: string | undefined,
+): boolean {
+  const normalizedText = normalizeApprovalCompare(text);
+  const normalizedCommand = command ? normalizeApprovalCompare(command) : "";
+  if (normalizedCommand && matchesApprovalCommandText(text, normalizedText, normalizedCommand)) {
+    return true;
+  }
+  if (/^Requesting approval to Running:\s*([\s\S]+)$/i.test(text)) {
+    const extracted = text.replace(/^Requesting approval to Running:\s*/i, "").trim();
+    if (
+      !normalizedCommand
+      || matchesApprovalCommandText(extracted, normalizeApprovalCompare(extracted), normalizedCommand)
+    ) {
+      return true;
+    }
+  }
+  if (/^Claude requests permission to use (?:bash|shell|sh|zsh|dash|fish|powershell|pwsh|cmd|terminal|tool|command|execute)\.?$/i.test(text)) {
+    return true;
+  }
+  const requesterMatch =
+    /^([^\r\n:]{1,80}?)\s+wants to run\s+(?:(execute|exec|command|command_execution|shell|bash|zsh|sh|terminal)\s*:\s*)?([\s\S]+)$/i.exec(
+      text,
+    );
+  if (requesterMatch?.[3]) {
+    const rawKind = requesterMatch[2]?.trim();
+    const rest = requesterMatch[3].trim();
+    const normalizedRest = normalizeApprovalCompare(rest);
+    if (
+      normalizedRest === "a command"
+      || /^(?:run\s+)?(?:a\s+)?(?:shell\s+)?command$/i.test(normalizedRest)
+      || (normalizedCommand && matchesApprovalCommandText(rest, normalizedRest, normalizedCommand))
+      || (Boolean(rawKind) && /^(?:bash|shell|sh|zsh|dash|fish|powershell|pwsh|cmd|terminal|tool|command|execute)$/i.test(rest))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesApprovalCommandText(
+  rawText: string,
+  normalizedText: string,
+  normalizedCommand: string,
+): boolean {
+  if (normalizedText === normalizedCommand) {
+    return true;
+  }
+  const stripped = stripApprovalShellLauncher(rawText);
+  if (stripped !== rawText && normalizeApprovalCompare(stripped) === normalizedCommand) {
+    return true;
+  }
+  const verbMatch = /^(?:run|execute)\s+([\s\S]+)$/i.exec(rawText);
+  if (verbMatch?.[1]) {
+    const body = verbMatch[1].trim();
+    if (normalizeApprovalCompare(body) === normalizedCommand) {
+      return true;
+    }
+    const unwrappedBody = stripApprovalShellLauncher(body);
+    if (unwrappedBody !== body && normalizeApprovalCompare(unwrappedBody) === normalizedCommand) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripApprovalShellLauncher(command: string): string {
+  const match = command.match(
+    /^(?:\/[/\w]*\/)?(?:bash|zsh|sh|dash|ksh|tcsh|fish)\s+-lc\s+(['"])([\s\S]*)\1\s*$/,
+  );
+  return match ? match[2] : command;
+}
+
+function normalizeApprovalCompare(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function dedupeNormalizedStrings(values: Array<string | undefined>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const key = normalizeApprovalCompare(trimmed);
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function isTruthyFlag(value: unknown): boolean {
+  if (value === true) {
+    return true;
+  }
+  return typeof value === "string" && value.trim().toLowerCase() === "true";
+}
+
+function extractAdditionalFileSystemPermissions(
+  params: Record<string, unknown>,
+  directoryPaths: string[] | undefined,
+): PendingRequestApprovalFileSystemPermissions | undefined {
+  const additional =
+    asRecord(params.additionalPermissions)
+    ?? asRecord(params.additional_permissions)
+    ?? asRecord(params.permissions);
+  const fileSystem =
+    asRecord(additional?.fileSystem)
+    ?? asRecord(additional?.file_system);
+  if (!fileSystem) {
+    return undefined;
+  }
+  const read = extractPathEntries(fileSystem.read, directoryPaths);
+  const write = extractPathEntries(fileSystem.write, directoryPaths);
+  if (!read.length && !write.length) {
+    return undefined;
+  }
+  return {
+    ...(read.length ? { read } : {}),
+    ...(write.length ? { write } : {}),
+  };
+}
+
+function extractPathEntries(
+  value: unknown,
+  directoryPaths: string[] | undefined,
+): PendingRequestApprovalPathEntry[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const entries: PendingRequestApprovalPathEntry[] = [];
+  for (const raw of value) {
+    const path = readString(raw);
+    if (!path || seen.has(path)) {
+      continue;
+    }
+    seen.add(path);
+    entries.push({
+      path,
+      displayPath: formatApprovalPath(path, directoryPaths),
+    });
+  }
+  return entries;
+}
+
+function extractAdditionalNetworkPermission(params: Record<string, unknown>): boolean {
+  const additional =
+    asRecord(params.additionalPermissions)
+    ?? asRecord(params.additional_permissions)
+    ?? asRecord(params.permissions);
+  const network = additional?.network;
+  if (network === true || network === "enabled") {
+    return true;
+  }
+  const networkRecord = asRecord(network);
+  return networkRecord?.enabled === true;
 }
 
 function extractAdditionalMacosPermissions(

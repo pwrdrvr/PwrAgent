@@ -124,6 +124,45 @@ describe("buildApprovalNotices", () => {
     });
     expect(notices.map((notice) => notice.threadLink?.threadId)).toEqual(["thread-b"]);
   });
+
+  it("surfaces sandbox bypass, distinct reasons, blocked paths, and network targets on off-screen approval notices", () => {
+    const bypassCommand = serverRequest("item/commandExecution/requestApproval", {
+      prompt: "Antigravity wants to run a command",
+      reason: "Antigravity wants to run a command",
+      command: ".local/bench/target/release/profile_tree /",
+      bypassSandbox: true,
+    }, { createdAt: 5_000, threadId: "thread-a" });
+    const reasonedCommand = serverRequest("item/commandExecution/requestApproval", {
+      reason: "Needs network access to query the npm registry.",
+      command: "npm view pwragent version",
+      bypassSandbox: true,
+      blockedPath: "/etc/hosts",
+      networkApprovalContext: { protocol: "https", host: "registry.npmjs.org" },
+    }, { createdAt: 4_000, threadId: "thread-b" });
+
+    const notices = buildApprovalNotices({
+      waits: waitsFor([bypassCommand, reasonedCommand]),
+      hiddenKeys: new Set(),
+      threadTitleForKey: titleFor,
+      onReview: vi.fn(),
+      onHide: vi.fn(),
+      onHideAll: vi.fn(),
+    });
+
+    expect(notices[0]).toMatchObject({
+      message: "Requested to run outside the sandbox.",
+      facts: [{ label: "Command", value: ".local/bench/target/release/profile_tree /" }],
+    });
+    expect(notices[1]).toMatchObject({
+      message: "Needs network access to query the npm registry.",
+      facts: [
+        { label: "Command", value: "npm view pwragent version" },
+        { label: "Sandbox", value: "Outside sandbox" },
+        { label: "Path", value: "/etc/hosts" },
+        { label: "Network", value: "https://registry.npmjs.org" },
+      ],
+    });
+  });
 });
 
 function Harness(props: {

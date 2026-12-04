@@ -7120,4 +7120,60 @@ describe("AcpAgentClient", () => {
     const newCall = transport.requests.find((entry) => entry.method === "session/new");
     expect(newCall?.params).not.toHaveProperty("additionalDirectories");
   });
+
+  it("forwards BypassSandbox, blockedPath, explicit reason, and toolCall security warnings from ACP permission requests", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 2000,
+      onRequest: async (request) => {
+        seenRequests.push(request.params);
+        return { decision: "accept" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: tempDir,
+      executionMode: "auto",
+    });
+
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      reason: "Scanning `/` requires leaving the workspace sandbox.",
+      toolCall: {
+        toolCallId: "call-bypass-1",
+        name: "run_command",
+        kind: "execute",
+        title: ".local/bench/target/release/profile_tree /",
+        rawInput: {
+          BypassSandbox: true,
+          CommandLine: ".local/bench/target/release/profile_tree /",
+          Cwd: tempDir,
+          blockedPath: "/",
+        },
+        _meta: {
+          "agy.security.warning": "Accesses paths outside the workspace.",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 42);
+
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]).toMatchObject({
+      bypassSandbox: true,
+      blockedPath: "/",
+      cwd: tempDir,
+      command: ".local/bench/target/release/profile_tree /",
+      reason: "Scanning `/` requires leaving the workspace sandbox.",
+      justification: "Scanning `/` requires leaving the workspace sandbox.",
+    });
+    expect(seenRequests[0]?.prompt).toContain("Security warning: Accesses paths outside the workspace.");
+  });
 });
