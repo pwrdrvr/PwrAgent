@@ -110,7 +110,12 @@ pnpm --filter @pwragent/desktop screenshot:portfolio
 ```
 
 PNGs land in `test-results/portfolio/`, or in
-`PWRAGENT_PORTFOLIO_OUTPUT_DIR`. `diagnostics/` beside them holds
+`PWRAGENT_PORTFOLIO_OUTPUT_DIR`. Playwright deletes `test-results/` at the
+start of every run, including runs of other specs, so copy the frames out
+or set the variable before the next one. Each test deletes its own frames
+before it starts, so a folder reused across runs never mixes old frames
+with new ones. A test fails when it leaves out a frame, writes one at the
+wrong size, or an optional step fails, after taking the frames it can. `diagnostics/` beside them holds
 `notes.txt` (each frame's size, theme and device pixel ratio, and any
 optional step that failed) and an accessibility snapshot per frame, for
 fixing a locator after a UI change. `PWRAGENT_SCREENSHOT_THEME` and

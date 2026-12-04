@@ -507,7 +507,7 @@ function portfolioPr(params: {
     deletions: params.deletions,
     changedFiles: params.changedFiles,
     commitCount: params.commitCount,
-  } as PrSummary;
+  };
 }
 
 /**

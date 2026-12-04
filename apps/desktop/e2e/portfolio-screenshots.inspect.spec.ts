@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyDesktopSettingsPatch } from "../src/main/settings/desktop-config";
@@ -108,7 +108,29 @@ function pngSize(file: string): { width: number; height: number } {
   return { width: header.readUInt32BE(16), height: header.readUInt32BE(20) };
 }
 
-const captureProblems: string[] = [];
+/**
+ * What the running test owes and what went wrong so far. A test calls
+ * `beginCaptures` with the frames it writes and `expectCleanCaptures` at the
+ * end, so a frame that was not written, a frame of the wrong size, or an
+ * optional step that failed fails the test once its other frames are taken.
+ */
+const run = {
+  expected: [] as string[],
+  written: new Set<string>(),
+  problems: [] as string[],
+};
+
+/**
+ * Start a test: forget the last test's state, and delete this test's frames
+ * so a frame it fails to write is not left over from an earlier run.
+ */
+function beginCaptures(files: string[]): void {
+  run.expected = files;
+  run.written.clear();
+  run.problems = [];
+  for (const file of files) rmSync(path.join(outputDir, file), { force: true });
+  note(`--- ${test.info().title} at ${new Date().toISOString()}`);
+}
 
 /**
  * Write the window's current frame as a lossless 2x PNG, then put the window
@@ -125,39 +147,49 @@ async function capture(
   mkdirSync(outputDir, { recursive: true });
   await page.mouse.move(-10, -10);
   await setWindowScale(app, page, SCALE);
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  });
-  await page.waitForTimeout(1_200);
-  if (ensure) {
-    await ensure();
-    await page.waitForTimeout(600);
+  try {
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await page.waitForTimeout(1_200);
+    if (ensure) {
+      await ensure();
+      await page.waitForTimeout(600);
+    }
+    const state = await page.evaluate(() => ({
+      theme: document.documentElement.dataset.theme,
+      colorScheme: getComputedStyle(document.documentElement).colorScheme,
+      dpr: window.devicePixelRatio,
+      inner: `${window.innerWidth}x${window.innerHeight}`,
+    }));
+    const file = path.join(outputDir, basename);
+    const browserWindow = await app.electronApp.browserWindow(page);
+    const png = await browserWindow.evaluate(async (win) => {
+      const image = await win.webContents.capturePage();
+      return image.toPNG().toString("base64");
+    });
+    writeFileSync(file, Buffer.from(png, "base64"));
+    run.written.add(basename);
+    const size = pngSize(file);
+    note(`${basename}: ${size.width}x${size.height} ${JSON.stringify(state)}`);
+    if (size.width !== WINDOW_SIZE.width * SCALE || size.height !== WINDOW_SIZE.height * SCALE) {
+      run.problems.push(`${basename} is ${size.width}x${size.height}`);
+    }
+  } finally {
+    // Put the window back even when the frame failed, so later steps drive
+    // it at the scale they expect.
+    await setWindowScale(app, page, 1);
+    await page.waitForTimeout(400);
   }
-  const state = await page.evaluate(() => ({
-    theme: document.documentElement.dataset.theme,
-    colorScheme: getComputedStyle(document.documentElement).colorScheme,
-    dpr: window.devicePixelRatio,
-    inner: `${window.innerWidth}x${window.innerHeight}`,
-  }));
-  const file = path.join(outputDir, basename);
-  const browserWindow = await app.electronApp.browserWindow(page);
-  const png = await browserWindow.evaluate(async (win) => {
-    const image = await win.webContents.capturePage();
-    return image.toPNG().toString("base64");
-  });
-  writeFileSync(file, Buffer.from(png, "base64"));
-  const size = pngSize(file);
-  note(`${basename}: ${size.width}x${size.height} ${JSON.stringify(state)}`);
-  if (size.width !== WINDOW_SIZE.width * SCALE || size.height !== WINDOW_SIZE.height * SCALE) {
-    captureProblems.push(`${basename} is ${size.width}x${size.height}`);
-  }
-  await setWindowScale(app, page, 1);
-  await page.waitForTimeout(400);
 }
 
 function expectCleanCaptures(): void {
-  const problems = captureProblems.splice(0);
+  const missing = run.expected.filter((file) => !run.written.has(file));
+  const problems = [
+    ...run.problems,
+    ...missing.map((file) => `${file} was not written`),
+  ];
   expect(problems).toEqual([]);
 }
 
@@ -172,14 +204,17 @@ async function dump(page: Page, name: string): Promise<void> {
   }
 }
 
-/** Run one optional step; a miss is noted and the capture carries on. */
-async function attempt(name: string, run: () => Promise<void>): Promise<boolean> {
+/**
+ * Run one step whose failure should not stop the test's other frames. A
+ * failure is noted and recorded, and fails the test at `expectCleanCaptures`.
+ */
+async function attempt(name: string, step: () => Promise<void>): Promise<void> {
   try {
-    await run();
-    return true;
+    await step();
   } catch (error) {
-    note(`step failed: ${name}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-    return false;
+    const message = `step failed: ${name}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+    note(message);
+    run.problems.push(message);
   }
 }
 
@@ -270,7 +305,10 @@ async function launchPortfolioApp(options: { reviewThreadActive: boolean }) {
 }
 
 async function openDirectoriesLens(page: Page): Promise<void> {
-  await page.getByRole("tab", { name: "directories" }).click();
+  await page.getByRole("complementary", { name: "Threads" })
+    .getByRole("tablist", { name: "Thread lenses" })
+    .getByRole("tab", { name: "Directories", exact: true })
+    .click();
   const header = (repo: string) =>
     page.getByRole("button", { name: new RegExp(`^${repo}(,|$)`) }).first();
   for (const repo of ["billing-service", "infra", "mobile-app"]) {
@@ -302,6 +340,12 @@ async function blur(page: Page): Promise<void> {
 
 test("01 main window, 06 turn usage, 07 Decisions — Directories lens, task plan, transcript and changes", async () => {
   test.setTimeout(240_000);
+  beginCaptures([
+    "01b-main-window-turn-collapsed.png",
+    "01-main-window.png",
+    "06-turn-usage-pricing.png",
+    "07-decisions-tab.png",
+  ]);
   const app = await launchPortfolioApp({ reviewThreadActive: true });
   const page = app.window;
   try {
@@ -310,7 +354,9 @@ test("01 main window, 06 turn usage, 07 Decisions — Directories lens, task pla
     await expect(page.getByRole("heading", { level: 2, name: SHOWCASE_CHAT_THREAD.title })).toBeVisible();
     const edits = page.getByRole("complementary", { name: /^Edited 2 files/ });
     await expect(edits).toBeVisible();
-    await expect(page.getByText("4 out of 5 tasks completed")).toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "Transcript" }).getByText("4 out of 5 tasks completed", { exact: true }),
+    ).toBeVisible();
     await openDirectoriesLens(page);
     await page.waitForTimeout(1_000);
     await expect(page.getByRole("heading", { level: 2, name: SHOWCASE_CHAT_THREAD.title })).toBeVisible();
@@ -320,7 +366,7 @@ test("01 main window, 06 turn usage, 07 Decisions — Directories lens, task pla
     const rail = page.getByRole("complementary", { name: "Thread context" });
     const details = rail.getByRole("tablist", { name: "Details" });
     await details.getByRole("tab", { name: /^Changes/ }).click();
-    await page.getByRole("button", { name: "Move edited files to the sidebar Edits panel" }).click();
+    await edits.getByRole("button", { name: "Move edited files to the sidebar Edits panel", exact: true }).click();
     await rail.getByRole("button", { name: /^Update cart\.spec\.ts/ }).first().click();
     await expect(rail.getByText("waitForPaymentFrame").first()).toBeVisible();
     await page.waitForTimeout(1_500);
@@ -382,6 +428,10 @@ async function chooseChatCardAutoAccess(map: Page, chat: Locator): Promise<void>
 
 test("02 star map — Orbit layout, two machines, a chat card and its terminal", async () => {
   test.setTimeout(300_000);
+  beginCaptures([
+    "02-star-map.png",
+    "02b-star-map-closer.png",
+  ]);
   // The README capture's pointer targets are for a 1440x900 window.
   const k = WINDOW_SIZE.width / 1440;
   const gateway = await startInProcessFederationGateway({
@@ -540,6 +590,9 @@ test("02 star map — Orbit layout, two machines, a chat card and its terminal",
 
 test("03 new thread — provider and model picker open", async () => {
   test.setTimeout(180_000);
+  beginCaptures([
+    "03-new-thread-model-picker.png",
+  ]);
   const app = await launchShowcaseApp();
   const page = app.window;
   try {
@@ -572,8 +625,11 @@ test("03 new thread — provider and model picker open", async () => {
     await expect(picker).toBeVisible();
     await picker.click();
     const menu = page.locator(".model-settings__menu, [role=menu], [role=dialog]").last();
-    await expect(menu.getByText("Claude", { exact: true })).toBeVisible();
-    await expect(menu.getByText("Antigravity", { exact: true })).toBeVisible();
+    // Every agent provider the showcase fakes must be listed. Qwen dropped
+    // out once before, when discovery began requiring "Qwen Code" in its help.
+    for (const provider of ["OpenAI", "Claude", "Gemini", "Kimi", "Grok", "Qwen", "Antigravity"]) {
+      await expect(menu.getByText(provider, { exact: true })).toBeVisible();
+    }
     await menu.getByText("OpenAI", { exact: true }).click();
     await menu.getByText("GPT-6.2-Astra", { exact: true }).click();
     await expect(picker).toHaveAccessibleName(/GPT-6\.2-Astra/);
@@ -600,6 +656,10 @@ test("03 new thread — provider and model picker open", async () => {
 
 test("04 code review — findings by priority, with PR status", async () => {
   test.setTimeout(240_000);
+  beginCaptures([
+    "04-code-review.png",
+    "04b-code-review-auto-fix-card.png",
+  ]);
   const app = await launchPortfolioApp({ reviewThreadActive: false });
   const page = app.window;
   try {
@@ -640,6 +700,11 @@ test("04 code review — findings by priority, with PR status", async () => {
 
 test("05 factory — board, timeline and decision drawer", async () => {
   test.setTimeout(240_000);
+  beginCaptures([
+    "05c-factory-kanban-board.png",
+    "05-factory-timeline.png",
+    "05b-factory-decision-drawer.png",
+  ]);
   const app = await launchElectronApp({
     fixturePath: path.resolve(specDir, "fixtures/smoke/replay.fixture.json"),
     appearance: APPEARANCE,
