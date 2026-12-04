@@ -1,0 +1,535 @@
+diff --git a/.github/actions/restore-mcp-stdio-test-fixture/action.yml b/.github/actions/restore-mcp-stdio-test-fixture/action.yml
+new file mode 100644
+index 000000000..6bc281308
+--- /dev/null
++++ b/.github/actions/restore-mcp-stdio-test-fixture/action.yml
+@@ -0,0 +1,55 @@
++name: Restore the Rust MCP test fixture
++description: Look up an exact binary from the successful main-only publisher.
++outputs:
++  directory:
++    description: Directory containing a restored binary, or empty for a source build.
++    value: ${{ steps.download.outcome == 'success' && format('{0}/mcp-stdio-test-artifact', runner.temp) || '' }}
++runs:
++  using: composite
++  steps:
++    - name: Identify Rust relay inputs
++      id: key
++      continue-on-error: true
++      shell: bash
++      run: |
++        key=$(node apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs key)
++        echo "name=$key" >> "$GITHUB_OUTPUT"
++    - name: Find an exact artifact from the trusted publisher
++      id: lookup
++      if: steps.key.outputs.name != ''
++      continue-on-error: true
++      uses: actions/github-script@v9
++      env:
++        ARTIFACT_NAME: ${{ steps.key.outputs.name }}
++      with:
++        script: |
++          const name = process.env.ARTIFACT_NAME;
++          const { owner, repo } = context.repo;
++          const repositoryId = context.payload.repository.id;
++          const { data: { artifacts } } = await github.rest.actions.listArtifactsForRepo({
++            owner, repo, name, per_page: 100,
++          });
++          for (const artifact of artifacts) {
++            const origin = artifact.workflow_run;
++            if (artifact.expired || artifact.name !== name || origin?.head_branch !== "main"
++              || origin.head_repository_id !== repositoryId || origin.repository_id !== repositoryId) continue;
++            const { data: run } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: origin.id });
++            if (run.path !== ".github/workflows/mcp-stdio-test-fixture.yml" || run.head_branch !== "main"
++              || !["push", "schedule"].includes(run.event) || run.conclusion !== "success") continue;
++            core.setOutput("run", run.id);
++            core.setOutput("artifact", artifact.id);
++            core.info(`Found ${name} in main run ${run.id}`);
++            break;
++          }
++          if (!artifacts.length) core.info(`No artifact for ${name}. Selected tests will build from source.`);
++    - name: Download the exact binary
++      id: download
++      if: steps.lookup.outputs.artifact != ''
++      continue-on-error: true
++      uses: actions/download-artifact@v8
++      with:
++        artifact-ids: ${{ steps.lookup.outputs.artifact }}
++        github-token: ${{ github.token }}
++        run-id: ${{ steps.lookup.outputs.run }}
++        path: ${{ runner.temp }}/mcp-stdio-test-artifact
++        digest-mismatch: error
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 256b7caa5..6802bfd89 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -517,6 +517,10 @@ jobs:
+     # (~4m). See docs/linux-unit-sharding.md. Setup costs about 30s per lane.
+     name: Test (lane ${{ matrix.lane }} of 6)
+     runs-on: ubuntu-latest
++    permissions:
++      actions: read
++      contents: read
++      pull-requests: read
+     timeout-minutes: 20
+     needs: [changes, install-deps, pr-test-impact-plan]
+     # A pull request's test plan can narrow these lanes; see the
+@@ -554,11 +558,17 @@ jobs:
+           name: pr-test-impact-plan
+           path: .local/ci/pr-test-impact
+ 
++      - name: Restore the Rust MCP test fixture
++        id: mcp-stdio
++        if: github.event_name == 'pull_request'
++        uses: ./.github/actions/restore-mcp-stdio-test-fixture
++
+       - name: Test
+         id: unit-tests
+         continue-on-error: true
+         timeout-minutes: 10
+         env:
++          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
+           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+           # Keep the linked-input relay oracle's first-attempt phases with the retry reports.
+           PWRAGENT_NATIVE_ORACLE_LINKED_INPUT_PROFILE: ${{ github.workspace }}/.local/ci/retry/native-relay-first.jsonl
+@@ -578,6 +588,7 @@ jobs:
+         id: unit-retry
+         if: steps.unit-tests.outcome == 'failure'
+         env:
++          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
+           # Keep the same accounting on the retry so a budget mismatch still fails.
+           PWRAGENT_DEV_SQLITE_WRITE_METRICS: ${{ github.event_name == 'pull_request' && '1' || '' }}
+           PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE: ${{ github.event_name == 'pull_request' && format('{0}/.local/ci/sqlite-writes/retry.jsonl', github.workspace) || '' }}
+@@ -1467,6 +1478,10 @@ jobs:
+   test-macos:
+     name: macOS unit tests (lane ${{ matrix.lane }} of 4)
+     runs-on: macos-26
++    permissions:
++      actions: read
++      contents: read
++      pull-requests: read
+     needs: [changes, macos-install-deps, pr-test-impact-plan]
+     # Exercise the release unit-test platform before a tag is cut. Pull
+     # requests and main pushes scope to Darwin-native unit tests unless
+@@ -1522,10 +1537,18 @@ jobs:
+           name: pr-test-impact-plan
+           path: .local/ci/pr-test-impact
+ 
++      - name: Restore the Rust MCP test fixture
++        id: mcp-stdio
++        if: github.event_name == 'pull_request'
++        uses: ./.github/actions/restore-mcp-stdio-test-fixture
++        env:
++          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
++
+       - name: Test (unit)
+         id: unit-tests
+         continue-on-error: true
+         env:
++          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
+           # Require the icon compile check wherever Vitest assigns its suite.
+           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+           PWRAGENT_REQUIRE_ACTOOL: "1"
+@@ -1549,6 +1572,7 @@ jobs:
+         id: unit-retry
+         if: steps.unit-tests.outcome == 'failure'
+         env:
++          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
+           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+           PWRAGENT_REQUIRE_ACTOOL: "1"
+         run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+diff --git a/.github/workflows/mcp-stdio-test-fixture.yml b/.github/workflows/mcp-stdio-test-fixture.yml
+new file mode 100644
+index 000000000..84968e9af
+--- /dev/null
++++ b/.github/workflows/mcp-stdio-test-fixture.yml
+@@ -0,0 +1,54 @@
++name: Publish the Rust MCP test fixture
++
++on:
++  push:
++    branches: [main]
++    paths:
++      - .github/workflows/mcp-stdio-test-fixture.yml
++      - .github/actions/select-xcode-for-actool/action.yml
++      - apps/desktop/native/mcp-stdio-relay/**
++      - apps/desktop/scripts/build-mcp-stdio-relay.mjs
++      - apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs
++      - '**/.cargo/config*'
++      - '**/rust-toolchain*'
++  schedule:
++    # Hosted runner images and their toolchains can change without a source edit.
++    - cron: '13 8 * * *'
++
++permissions:
++  contents: read
++
++jobs:
++  publish:
++    if: github.repository == 'pwrdrvr/PwrAgent' && github.ref == 'refs/heads/main'
++    runs-on: ${{ matrix.runner }}
++    timeout-minutes: 5
++    strategy:
++      fail-fast: false
++      matrix:
++        runner: [ubuntu-latest, macos-26]
++    steps:
++      - uses: actions/checkout@v7.0.1
++        with:
++          persist-credentials: false
++      - uses: actions/setup-node@v6
++        with:
++          node-version: '24.22.1'
++      - uses: ./.github/actions/select-xcode-for-actool
++        if: runner.os == 'macOS'
++        id: xcode
++      - name: Build unsigned test binary from source
++        id: build
++        env:
++          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
++        shell: bash
++        run: |
++          fixture="$RUNNER_TEMP/mcp-stdio-test-artifact"
++          node apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs publish "$fixture"
++          echo "name=$(jq -er .key "$fixture/fixture.json")" >> "$GITHUB_OUTPUT"
++      - uses: actions/upload-artifact@v7
++        with:
++          name: ${{ steps.build.outputs.name }}
++          path: ${{ runner.temp }}/mcp-stdio-test-artifact
++          if-no-files-found: error
++          retention-days: 7
+diff --git a/apps/desktop/scripts/build-mcp-stdio-relay.mjs b/apps/desktop/scripts/build-mcp-stdio-relay.mjs
+index 8ec272209..b1fa2fe9d 100644
+--- a/apps/desktop/scripts/build-mcp-stdio-relay.mjs
++++ b/apps/desktop/scripts/build-mcp-stdio-relay.mjs
+@@ -16,12 +16,16 @@ export function mcpStdioRelayName(platform = process.platform) {
+   return name + (platform === "win32" ? ".exe" : "");
+ }
+ 
++export function mcpStdioRelayTarget(platform, arch) {
++  return targets[platform]?.[arch];
++}
++
+ export function stagedMcpStdioRelay(root, platform, arch) {
+   return join(root, "build/mcp-stdio-relay/release-input", `${platform}-${arch}`, mcpStdioRelayName(platform));
+ }
+ 
+ export function buildMcpStdioRelay({ arch = process.arch, outputRoot = root, packaged = false, destination } = {}) {
+-  const target = targets[process.platform]?.[arch];
++  const target = mcpStdioRelayTarget(process.platform, arch);
+   if (!target || (process.platform !== "darwin" && arch !== process.arch)) {
+     throw new Error(`Build the MCP stdio relay on its supported target platform and architecture (${process.platform}-${arch}).`);
+   }
+diff --git a/apps/desktop/scripts/mcp-stdio-relay-test-fixture.d.mts b/apps/desktop/scripts/mcp-stdio-relay-test-fixture.d.mts
+new file mode 100644
+index 000000000..faa44a288
+--- /dev/null
++++ b/apps/desktop/scripts/mcp-stdio-relay-test-fixture.d.mts
+@@ -0,0 +1 @@
++export function supportsMcpStdioRelayTests(platform?: string, arch?: string, kernelRelease?: string): boolean;
+diff --git a/apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs b/apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs
+new file mode 100644
+index 000000000..73ff7a25c
+--- /dev/null
++++ b/apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs
+@@ -0,0 +1,119 @@
++import { execFileSync } from "node:child_process";
++import { createHash } from "node:crypto";
++import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
++import { homedir, release, tmpdir } from "node:os";
++import { dirname, join, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++import { buildMcpStdioRelay, mcpStdioRelayName, mcpStdioRelayTarget } from "./build-mcp-stdio-relay.mjs";
++
++const repo = fileURLToPath(new URL("../../..", import.meta.url));
++const source = join(repo, "apps/desktop/native/mcp-stdio-relay");
++const binary = mcpStdioRelayName();
++const hash = (data) => createHash("sha256").update(data).digest("hex");
++
++export function supportsMcpStdioRelayTests(platform = process.platform, arch = process.arch, kernelRelease = release()) {
++  if (arch !== "arm64" && arch !== "x64") return false;
++  if (platform === "darwin") return true;
++  const [major, minor] = kernelRelease.split(".").map(Number);
++  return platform === "linux" && (major > 6 || (major === 6 && minor >= 5));
++}
++
++function sourceFiles(directory) {
++  return readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap((entry) => {
++    const filename = join(directory, entry.name);
++    if (entry.isDirectory()) return sourceFiles(filename);
++    if (entry.isFile()) return [filename];
++    throw new Error(`Unsupported relay input: ${filename}`);
++  });
++}
++
++function hasCargoConfig() {
++  const cargoHomes = [process.env.CARGO_HOME ?? join(homedir(), ".cargo")];
++  for (let directory = repo; ; directory = dirname(directory)) {
++    cargoHomes.push(join(directory, ".cargo"));
++    if (directory === dirname(directory)) break;
++  }
++  return cargoHomes.some((directory) => ["config", "config.toml"].some((file) => existsSync(join(directory, file))));
++}
++
++export function mcpStdioTestArtifactKey() {
++  if (!supportsMcpStdioRelayTests()) return undefined;
++  // Cargo config and compiler overrides can inject inputs outside the crate.
++  // Use the normal source build whenever those settings are present.
++  if (hasCargoConfig() || Object.keys(process.env).some((name) =>
++    name !== "CARGO_BUILD_JOBS" && process.env[name]
++    && /^(?:CARGO_(?:BUILD|PROFILE|TARGET|SOURCE|PATCH|REGISTR)|RUSTC(?:_|$)|RUSTDOC(?:_|$)|RUSTFLAGS$|CARGO_ENCODED_RUSTFLAGS$|(?:CC|CXX|LD|AR|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS)(?:_|$)|(?:SDKROOT|LIBRARY_PATH|CPATH|RUSTUP_TOOLCHAIN)$)/.test(name))) return undefined;
++  const command = (file, ...args) => execFileSync(file, args, { cwd: repo, encoding: "utf8", timeout: 5_000 }).trim();
++  const files = [
++    ...sourceFiles(source),
++    fileURLToPath(new URL("./build-mcp-stdio-relay.mjs", import.meta.url)),
++    fileURLToPath(import.meta.url),
++  ];
++  const key = hash(JSON.stringify({
++    target: mcpStdioRelayTarget(process.platform, process.arch),
++    image: [process.env.ImageOS, process.env.ImageVersion],
++    rustc: command("rustc", "-vV"),
++    cargo: command("cargo", "-vV"),
++    cc: command("cc", "--version"),
++    platformTools: process.platform === "darwin"
++      ? [command("xcrun", "--sdk", "macosx", "--show-sdk-build-version"), command("xcodebuild", "-version")]
++      : [command("ld", "--version"), command("getconf", "GNU_LIBC_VERSION")],
++    files: files.map((file) => [file.slice(repo.length), hash(readFileSync(file))]),
++  }));
++  return `mcp-stdio-relay-test-${key}`;
++}
++
++function buildArtifact(directory) {
++  const key = mcpStdioTestArtifactKey();
++  if (!key) throw new Error("Expected the standard Rust MCP relay test toolchain");
++  const buildRoot = mkdtempSync(join(tmpdir(), "mcp-stdio-relay-build-"));
++  try {
++    const destination = join(directory, binary);
++    buildMcpStdioRelay({ outputRoot: buildRoot, destination });
++    writeFileSync(join(directory, "fixture.json"), JSON.stringify({ key, sha256: hash(readFileSync(destination)) }));
++    return key;
++  } finally {
++    rmSync(buildRoot, { recursive: true, force: true });
++  }
++}
++
++function restoreTestBinary(directory, destination, key) {
++  if (!key) return false;
++  const manifest = JSON.parse(readFileSync(join(directory, "fixture.json"), "utf8"));
++  const input = join(directory, binary);
++  if (manifest.key !== key || !lstatSync(input).isFile()) return false;
++  const bytes = readFileSync(input);
++  if (bytes.length === 0 || hash(bytes) !== manifest.sha256) return false;
++  mkdirSync(dirname(destination), { recursive: true });
++  writeFileSync(destination, bytes);
++  chmodSync(destination, 0o755);
++  return true;
++}
++
++export function prepareMcpStdioTestBinary(root) {
++  const destination = join(root, binary);
++  const directory = process.env.PWRAGENT_MCP_STDIO_TEST_ARTIFACT;
++  if (directory) {
++    try {
++      if (restoreTestBinary(directory, destination, mcpStdioTestArtifactKey())) return "artifact";
++    } catch (error) {
++      console.warn(`MCP stdio test artifact unavailable: ${error.message}`);
++    }
++  }
++  buildMcpStdioRelay({ outputRoot: root, destination });
++  return "source";
++}
++
++if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
++  const [operation, directory] = process.argv.slice(2);
++  if (operation === "key") {
++    const key = mcpStdioTestArtifactKey();
++    if (key) console.log(key);
++  } else if (operation === "publish" && directory) {
++    console.log(`Published fixture inputs as ${buildArtifact(directory)}`);
++  } else if (operation === "prepare" && directory) {
++    console.log(`MCP stdio test fixture: ${prepareMcpStdioTestBinary(directory)}`);
++  } else {
++    throw new Error("Expected key, publish <directory>, or prepare <directory>");
++  }
++}
+diff --git a/apps/desktop/src/main/__tests__/codex-agent-tool-ipc.property.test.ts b/apps/desktop/src/main/__tests__/codex-agent-tool-ipc.property.test.ts
+index 2cd39c7d8..1a72f7c2f 100644
+--- a/apps/desktop/src/main/__tests__/codex-agent-tool-ipc.property.test.ts
++++ b/apps/desktop/src/main/__tests__/codex-agent-tool-ipc.property.test.ts
+@@ -1,23 +1,21 @@
+ import { spawn } from "node:child_process";
+ import { once } from "node:events";
+ import { lstat } from "node:fs/promises";
+-import { release } from "node:os";
+ import { dirname } from "node:path";
+ import { expect, inject, it, vi } from "vitest";
+ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
++import { supportsMcpStdioRelayTests } from "../../../scripts/mcp-stdio-relay-test-fixture.mjs";
+ import { AgentToolMcpServer, type CodexAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
+ import { AgentToolRouter } from "../agent-tools/agent-tool-router";
+ import { bindCodexAgentToolRuntime } from "../agent-tools/codex-agent-tool-ipc";
+ import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
+ import { buildCodexAgentToolsMcpConfig } from "../app-server/codex-thread-config";
+ 
+-const [kernel, minor] = release().split(".").map(Number);
+-const supported = process.platform === "darwin"
+-  || (process.platform === "linux" && (kernel > 6 || (kernel === 6 && minor >= 5)));
++const supported = supportsMcpStdioRelayTests();
+ 
+ it.skipIf(!supported)("uses the native socket and preserves owner dispatch across a fork and runtime replacement", async () => {
+-  const executable = inject("nativeHelperFixtures").mcpIpc!.stdioRelay!;
++  const executable = inject("nativeHelperFixtures").mcpStdio!;
+   const toolName = "get_current_turn_input_source";
+   const dispatch = vi.fn(() => "desktop" as const);
+   let activeThread: string | undefined = "parent";
+@@ -120,14 +118,14 @@ function fixtureLauncher() {
+   };
+ }
+ 
+-it.skipIf(process.platform !== "darwin").each([
++it.skipIf(!supported || process.platform !== "darwin").each([
+   ["claude", false],
+   ["acp:antigravity", false],
+   ["acp:antigravity", true],
+ ] as const)(
+   "keeps the owned %s relay scoped to its catalog and bound active turn (task monitor: %s)",
+   async (backend, taskMonitor) => {
+-    const executable = inject("nativeHelperFixtures").mcpIpc!.stdioRelay!;
++    const executable = inject("nativeHelperFixtures").mcpStdio!;
+     const dispatch = vi.fn(() => "desktop" as const);
+     const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(dispatch)]);
+     let active = false;
+diff --git a/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts b/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts
+index 947a45e7e..fe507cb7c 100644
+--- a/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts
++++ b/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts
+@@ -19,20 +19,31 @@ describe("native helper fixture ownership", () => {
+     fc.assert(fc.property(
+       fc.array(fc.constantFrom(cargo, allocation, ipc, codexIpc, launcher, path.resolve("unrelated.test.ts"))),
+       (files) => {
+-        const relayConsumers = [
++        const httpConsumers = [
+           ...(files.includes(cargo) ? ["maintenanceCargo"] : []),
+           ...(files.includes(allocation) ? ["maintenanceAllocation"] : []),
+-          ...(files.includes(ipc) || files.includes(codexIpc) ? ["mcpIpc"] : []),
++          ...(files.includes(ipc) ? ["mcpIpc"] : []),
+         ];
+-        expect(nativeHelperConsumers(files, "darwin")).toEqual(relayConsumers);
++        expect(nativeHelperConsumers(files, "darwin")).toEqual([
++          ...httpConsumers,
++          ...(files.includes(codexIpc) ? ["mcpStdio"] : []),
++        ]);
+         expect(nativeHelperConsumers(files, "win32")).toEqual([
+-          ...relayConsumers,
++          ...httpConsumers,
+           ...(files.includes(launcher) ? ["windowsGitJobLauncher"] : []),
+         ]);
+       },
+     ), { examples: [[[launcher]], [[codexIpc]], [[ipc, codexIpc]]] });
+   });
+ 
++  it.each([["6.4.0", []], ["6.5.0", ["mcpStdio"]], ["7.0.0", ["mcpStdio"]]] as const)(
++    "selects the stdio fixture only on a Linux kernel with peer credentials (%s)",
++    (kernel, expected) => {
++      const codexIpc = path.resolve("apps/desktop/src/main/__tests__/codex-agent-tool-ipc.property.test.ts");
++      expect(nativeHelperConsumers([codexIpc], "linux", "x64", kernel)).toEqual(expected);
++    },
++  );
++
+   it("prepares the native pipe probe only for its selected Windows x64 suite", () => {
+     const probe = path.resolve("apps/desktop/scripts/windows-pipe-observation.test.mjs");
+     expect(nativeHelperConsumers([probe], "win32", "x64")).toEqual(["windowsPipeProbe"]);
+diff --git a/apps/desktop/src/test-setup/native-helper-fixtures.ts b/apps/desktop/src/test-setup/native-helper-fixtures.ts
+index 7f0c64439..4f3193bbd 100644
+--- a/apps/desktop/src/test-setup/native-helper-fixtures.ts
++++ b/apps/desktop/src/test-setup/native-helper-fixtures.ts
+@@ -2,13 +2,15 @@ import { access } from "node:fs/promises";
+ import path from "node:path";
+ import { fileURLToPath, pathToFileURL } from "node:url";
+ import type { TestProject, TestSpecification } from "vitest/node";
++import { supportsMcpStdioRelayTests } from "../../scripts/mcp-stdio-relay-test-fixture.mjs";
+ import { createNativeHelperFixture, runNativeFixtureCommand } from "./native-helper-fixture";
+ 
+ const desktop = fileURLToPath(new URL("../..", import.meta.url));
+ const consumers = {
+   maintenanceCargo: "maintenance-cargo-output.property.test.ts",
+   maintenanceAllocation: "maintenance-disk-usage.property.test.ts",
+-  mcpIpc: ["mcp-ipc-http.test.ts", "codex-agent-tool-ipc.property.test.ts"],
++  mcpIpc: "mcp-ipc-http.test.ts",
++  mcpStdio: "codex-agent-tool-ipc.property.test.ts",
+   markerProbe: "thread-dependency-marker-probe.property.test.ts",
+   stackEngine: ["stack-engine-ports.test.ts", "stack-provisioning.property.test.ts", "stack-recovery.property.test.ts"],
+   windowsGitJobLauncher: [
+@@ -42,8 +44,9 @@ const consumers = {
+ const pipeProbeTest = path.join(desktop, "scripts/windows-pipe-observation.test.mjs");
+ type Consumer = keyof typeof consumers | "windowsPipeProbe";
+ type WindowsConsumer = "windowsGitJobLauncher" | "windowsPipeProbe";
+-type HelperPaths = { relay: string; identity?: string; stdioRelay?: string };
+-type FixturePaths = Partial<Record<Exclude<Consumer, WindowsConsumer>, HelperPaths> & Record<WindowsConsumer, string>>;
++type HelperPaths = { relay: string; identity?: string };
++type ExecutableConsumer = WindowsConsumer | "mcpStdio";
++type FixturePaths = Partial<Record<Exclude<Consumer, ExecutableConsumer>, HelperPaths> & Record<ExecutableConsumer, string>>;
+ 
+ declare module "vitest" {
+   export interface ProvidedContext {
+@@ -51,38 +54,41 @@ declare module "vitest" {
+   }
+ }
+ 
+-export function nativeHelperConsumers(files: readonly string[], platform = process.platform, arch = process.arch): Consumer[] {
++export function nativeHelperConsumers(
++  files: readonly string[], platform = process.platform, arch = process.arch, kernelRelease?: string,
++): Consumer[] {
+   const selected = new Set(files.map((file) => path.resolve(file)));
+   const required: Consumer[] = (Object.keys(consumers) as (keyof typeof consumers)[]).filter((consumer) =>
+     (consumer !== "windowsGitJobLauncher" || platform === "win32")
++    && (consumer !== "mcpStdio" || supportsMcpStdioRelayTests(platform, arch, kernelRelease))
+     && [consumers[consumer]].flat().some((filename) => selected.has(path.join(desktop, "src/main/__tests__", filename))));
+   if (platform === "win32" && arch === "x64" && selected.has(pipeProbeTest)) required.push("windowsPipeProbe");
+   return required;
+ }
+ 
+-async function buildHelpers(root: string, identity: boolean, stdio: boolean): Promise<HelperPaths> {
++async function buildHelpers(root: string, identity: boolean): Promise<HelperPaths> {
+   const builder = pathToFileURL(path.join(desktop, "scripts/build-mcp-ipc-relay.mjs")).href;
+-  const stdioBuilder = pathToFileURL(path.join(desktop, "scripts/build-mcp-stdio-relay.mjs")).href;
+   await runNativeFixtureCommand(process.execPath, ["--input-type=module", "-e", `
+     import { buildMcpIpcRelay } from ${JSON.stringify(builder)};
+     buildMcpIpcRelay({ outputRoot: process.argv[1] });
+     if (${identity}) buildMcpIpcRelay({ outputRoot: process.argv[1], identityTest: true });
+-    if (${stdio}) {
+-      const { buildMcpStdioRelay } = await import(${JSON.stringify(stdioBuilder)});
+-      buildMcpStdioRelay({ outputRoot: process.argv[1] });
+-    }
+   `, root]);
+   const directory = path.join(root, "build/mcp-ipc-relay", `${process.platform}-${process.arch}`);
+   const suffix = process.platform === "win32" ? ".exe" : "";
+   return {
+     relay: path.join(directory, `mcp-ipc-relay${suffix}`),
+     ...(identity ? { identity: path.join(directory, `mcp-ipc-identity-test${suffix}`) } : {}),
+-    ...(stdio ? { stdioRelay: path.join(root, "build/mcp-stdio-relay", `${process.platform}-${process.arch}`,
+-      `pwragent-mcp-stdio-relay${suffix}`) } : {}),
+   };
+ }
+ 
+ async function prepareHelper(root: string, consumer: Consumer): Promise<FixturePaths> {
++  if (consumer === "mcpStdio") {
++    const executable = path.join(root, "pwragent-mcp-stdio-relay");
++    await runNativeFixtureCommand(process.execPath, [
++      path.join(desktop, "scripts/mcp-stdio-relay-test-fixture.mjs"), "prepare", root,
++    ]);
++    return { mcpStdio: executable };
++  }
+   if (consumer === "windowsGitJobLauncher") {
+     await runNativeFixtureCommand(process.execPath, [path.join(desktop, "scripts/build-windows-job-launcher.mjs"), root]);
+     const launcher = path.join(root, "pwragent-windows-job.exe");
+@@ -99,7 +105,7 @@ async function prepareHelper(root: string, consumer: Consumer): Promise<FixtureP
+     await access(executable);
+     return { windowsPipeProbe: executable };
+   }
+-  return { [consumer]: await buildHelpers(root, consumer === "mcpIpc" || consumer === "markerProbe", consumer === "mcpIpc") };
++  return { [consumer]: await buildHelpers(root, consumer === "mcpIpc" || consumer === "markerProbe") };
+ }
+ 
+ // A selected suite receives completed, run-owned outputs. No worker hook owns

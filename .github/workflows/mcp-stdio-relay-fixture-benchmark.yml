@@ -1,0 +1,69 @@
+name: MCP relay fixture A/B
+on:
+  push:
+    branches: [experiment/mcp-stdio-relay-fixture-4371]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  fixture:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-26, windows-latest]
+        order: [baseline-first, candidate-first]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      ORDER: ${{ matrix.order }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - uses: ./.github/actions/select-xcode-for-actool
+        if: runner.os == 'macOS'
+        id: xcode
+      - name: Record runner and build the candidate artifact from source
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+        run: |
+          node .github/experiments/mcp-stdio-relay/bench.mjs metadata
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            git apply .github/experiments/mcp-stdio-relay/candidate.patch
+            node apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs publish "$RUNNER_TEMP/relay-upload"
+            git apply -R .github/experiments/mcp-stdio-relay/candidate.patch
+            git diff --exit-code
+            git ls-files --others --exclude-standard --error-unmatch 'apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs' >/dev/null 2>&1 && exit 1
+          fi
+          true
+      - name: Upload relay payload for the transport measurement
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relay-fixture-${{ matrix.runner }}-${{ matrix.order }}
+          path: ${{ runner.temp }}/relay-upload
+          retention-days: 1
+      - name: Download the relay payload
+        if: runner.os != 'Windows'
+        uses: actions/download-artifact@v8
+        with:
+          name: relay-fixture-${{ matrix.runner }}-${{ matrix.order }}
+          path: ${{ runner.temp }}/relay-download
+      - name: Benchmark both variants
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+          RELAY_ARTIFACT: ${{ runner.temp }}/relay-download
+        run: node .github/experiments/mcp-stdio-relay/bench.mjs run
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fixture-timings-${{ matrix.runner }}-${{ matrix.order }}
+          path: ${{ runner.temp }}/mcp-relay-report
+          retention-days: 3
