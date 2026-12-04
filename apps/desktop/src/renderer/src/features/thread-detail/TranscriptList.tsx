@@ -523,6 +523,13 @@ export function TranscriptList(props: TranscriptListProps) {
   const questionDrafts = useMemo(() => ({ scope: threadScope, values: draftValues }), [threadScope, draftValues]);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
   const isGluedToBottomRef = useRef(true);
+  // An explicit request for the latest message (the button, End, or a reglue
+  // after sending) holds the bottom until the reader's next input. Chromium
+  // does not cancel a running keyboard smooth scroll when scrollTop is
+  // assigned; it shifts the animation and keeps delivering the earlier
+  // gesture's upward movement after the jump. Without the hold, those scroll
+  // events read as the reader leaving the bottom.
+  const heldAtLatestRef = useRef(false);
   const [hasContentBelow, setHasContentBelow] = useState(false);
   // Top-edge fade visibility (issue #240). The bottom-fade visibility
   // is the inverse of `hasContentBelow` — we already track that to
@@ -1307,8 +1314,9 @@ export function TranscriptList(props: TranscriptListProps) {
       || snapshot.scrollHeight !== previousSnapshot.scrollHeight
     );
 
-    if (options?.fromScrollEvent && resized && snapshot && wasGluedToBottom
-      && snapshot.distanceFromBottom > 0) {
+    if (options?.fromScrollEvent && snapshot && wasGluedToBottom
+      && snapshot.distanceFromBottom > 0
+      && (resized || heldAtLatestRef.current)) {
       const container = scrollContainerRef.current;
       if (container) {
         container.scrollTop = container.scrollHeight;
@@ -1409,15 +1417,39 @@ export function TranscriptList(props: TranscriptListProps) {
     });
   }, [syncScrollState]);
 
+  const jumpToLatest = useCallback(() => {
+    heldAtLatestRef.current = true;
+    scrollToBottom();
+  }, [scrollToBottom]);
+
   useLayoutEffect(() => () => {
+    heldAtLatestRef.current = false;
     if (bottomFollowFrameRef.current !== undefined) {
       cancelAnimationFrame(bottomFollowFrameRef.current);
       bottomFollowFrameRef.current = undefined;
     }
   }, [props.threadId]);
 
+  // Any reader input ends the hold. Listen on the window in the capture phase:
+  // after the button unmounts, focus and the next keystroke may be anywhere.
+  useEffect(() => {
+    const releaseHold = () => {
+      heldAtLatestRef.current = false;
+    };
+    const inputs = ["keydown", "pointerdown", "touchstart", "wheel"] as const;
+    for (const input of inputs) {
+      window.addEventListener(input, releaseHold, { capture: true, passive: true });
+    }
+    return () => {
+      for (const input of inputs) {
+        window.removeEventListener(input, releaseHold, { capture: true });
+      }
+    };
+  }, []);
+
   const disableBottomGlue = useCallback(() => {
     isGluedToBottomRef.current = false;
+    heldAtLatestRef.current = false;
     if (bottomFollowFrameRef.current !== undefined) {
       cancelAnimationFrame(bottomFollowFrameRef.current);
       bottomFollowFrameRef.current = undefined;
@@ -1518,8 +1550,8 @@ export function TranscriptList(props: TranscriptListProps) {
     }
 
     appliedReglueRequestKeyRef.current = props.reglueRequestKey;
-    scrollToBottom();
-  }, [props.reglueRequestKey, scrollToBottom]);
+    jumpToLatest();
+  }, [jumpToLatest, props.reglueRequestKey]);
 
   const onViewportChange = props.onViewportChange;
   const viewportThreadId = props.threadId;
@@ -1821,7 +1853,7 @@ export function TranscriptList(props: TranscriptListProps) {
             // Layout can already have clamped the viewport to the bottom,
             // so a deliberate End press may produce no scroll event.
             event.preventDefault();
-            scrollToBottom();
+            jumpToLatest();
           } else if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
             disableBottomGlue();
           }
@@ -1998,7 +2030,7 @@ export function TranscriptList(props: TranscriptListProps) {
           type="button"
           aria-label="Jump to latest message"
           onClick={() => {
-            scrollToBottom();
+            jumpToLatest();
           }}
         >
           <span className="transcript-list__scroll-bottom-icon" aria-hidden="true" />

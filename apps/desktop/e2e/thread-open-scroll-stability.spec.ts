@@ -517,6 +517,29 @@ test("jump-to-latest reaches the bottom on one click and stays pinned as content
       })
       .toBeLessThanOrEqual(4);
     await expect(jumpToLatest).toHaveCount(0);
+
+    // Assigning scrollTop does not cancel Chromium's keyboard smooth scroll:
+    // the rest of a PageUp still arrives after the jump. Click while that
+    // animation runs; the jump must hold the bottom once scrolling settles.
+    await list.press("PageUp");
+    await list.evaluate(async (element) => {
+      const button = () => element.parentElement?.querySelector<HTMLButtonElement>(
+        "button[aria-label='Jump to latest message']"
+      );
+      while (!button()) {
+        await new Promise(requestAnimationFrame);
+      }
+      button()!.click();
+      let stableFrames = 0;
+      let scrollTop = element.scrollTop;
+      while (stableFrames < 10) {
+        await new Promise(requestAnimationFrame);
+        stableFrames = element.scrollTop === scrollTop ? stableFrames + 1 : 0;
+        scrollTop = element.scrollTop;
+      }
+    });
+    expect(await distanceFromTranscriptBottom(list)).toBeLessThanOrEqual(1);
+    await expect(jumpToLatest).toHaveCount(0);
   } finally {
     await app.close();
   }
