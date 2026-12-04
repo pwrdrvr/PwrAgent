@@ -36098,15 +36098,16 @@ ul.transcript-message__list > li::marker {
    the end of the block above. The table keeps the normal block gap. A table
    that opens its container keeps the row, because nothing above it is
    prose (a message header or a dialog edge), and so do touch devices, where
-   the toolbar is always shown. z-index 3 ties a preceding table's
+   the toolbar is always shown. Tables inside list items and blockquotes
+   follow the same rule. z-index 3 ties a preceding table's
    sticky-header wrap (and wins on DOM order) but stays under the pinned
    transcript headers (4 and up). */
 @media (hover: hover) {
-  .thread-markdown > .thread-markdown__table-frame:not(:first-child) {
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child) {
     position: relative;
   }
 
-  .thread-markdown > .thread-markdown__table-frame:not(:first-child) > .thread-markdown__table-actions {
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child) > .thread-markdown__table-actions {
     position: absolute;
     bottom: 100%;
     inset-inline-end: 0;
@@ -36119,9 +36120,9 @@ ul.transcript-message__list > li::marker {
     pointer-events: none;
   }
 
-  .thread-markdown > .thread-markdown__table-frame:not(:first-child):is(:hover, :focus-within)
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child):is(:hover, :focus-within)
     > .thread-markdown__table-actions,
-  .thread-markdown > .thread-markdown__table-frame:not(:first-child)
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child)
     > .thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
     pointer-events: auto;
   }

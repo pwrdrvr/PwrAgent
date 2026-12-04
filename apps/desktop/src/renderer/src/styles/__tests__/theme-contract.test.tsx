@@ -3014,7 +3014,7 @@ describe("Tangerine Terminal theme contract", () => {
     // between paragraphs. It must stay outside the table (bottom: 100%),
     // opaque, and inert while hidden so it never blocks the prose under it.
     // A table that opens its container keeps the in-flow row.
-    const overlayFrameSelector = ".thread-markdown > .thread-markdown__table-frame:not(:first-child)";
+    const overlayFrameSelector = ":is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child)";
     const overlayRuleBody = (selector: string) => {
       const start = css.indexOf(`${selector} {`);
       expect(start).toBeGreaterThan(-1);
