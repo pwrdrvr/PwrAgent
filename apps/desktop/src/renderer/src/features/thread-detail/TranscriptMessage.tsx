@@ -757,6 +757,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           continuation: false,
           desktopApi: props.desktopApi,
           message: props.message,
+          roleHidden: props.message.role === "assistant" && !props.message.origin,
           sourceThreadLink,
           threadLinks,
           text: messageCopyText,
@@ -820,6 +821,28 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   }
 
   if (messageSegments.length === 0) {
+    if (props.message.role === "user" && !props.insideCombinedDelivery) {
+      // Nothing to draw in a bubble: a message you typed keeps only its meta
+      // row, and one from elsewhere keeps the bubble for its provenance.
+      return (
+        <div className={props.message.origin ? "transcript-user-turn transcript-user-turn--injected" : "transcript-user-turn"}>
+          {props.message.origin ? (
+            <article className={`transcript-message ${messageToneClass(props.message)}`}>
+              {renderMessageHeader({
+                continuation: false,
+                desktopApi: props.desktopApi,
+                message: props.message,
+                meta: "footer",
+                sourceThreadLink,
+                threadLinks,
+                text: messageCopyText,
+              })}
+            </article>
+          ) : null}
+          {renderMessageMeta({ desktopApi: props.desktopApi, message: props.message, rewind, text: messageCopyText })}
+        </div>
+      );
+    }
     return (
       <article
         className={`transcript-message ${messageToneClass(props.message)}`}
@@ -829,6 +852,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           desktopApi: props.desktopApi,
           message: props.message,
           rewind,
+          roleHidden: props.message.role === "assistant" && !props.message.origin,
           sourceThreadLink,
           threadLinks,
           text: messageCopyText,

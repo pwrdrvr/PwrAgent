@@ -1,4 +1,4 @@
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AppServerThreadEntry,
@@ -6,6 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { formatTranscriptTime, formatTranscriptTimeTooltip } from "../../../lib/transcript-time";
 import { TranscriptMessage } from "../TranscriptMessage";
+import { TranscriptTime } from "../TranscriptTime";
 import { TranscriptWorkPhaseGroup } from "../TranscriptWorkPhaseGroup";
 
 afterEach(cleanup);
@@ -133,6 +134,13 @@ describe("your messages", () => {
     expect(meta.querySelector("time")?.getAttribute("data-tooltip")).toBe(formatTranscriptTimeTooltip(createdAt));
   });
 
+  it("keep only that row when there is nothing to draw in a bubble", () => {
+    const { container } = renderMessage({ text: "" });
+    expect(container.querySelector(".transcript-message__role")).toBeNull();
+    expect(container.querySelector(".transcript-message")).toBeNull();
+    expect(container.querySelector(".transcript-user-turn > .transcript-message-meta time")).not.toBeNull();
+  });
+
   it("keep that row for a message that is only images", () => {
     const { container } = renderMessage({
       text: "",
@@ -162,5 +170,29 @@ describe("messages you did not type here", () => {
     expect(header.querySelector(".transcript-message__messaging-origin")).not.toBeNull();
     expect(header.querySelector("time, .transcript-message__header-actions")).toBeNull();
     expect(turnElement.querySelector(":scope > .transcript-message-meta time")).not.toBeNull();
+  });
+});
+
+describe("transcript times", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // A memoized row never renders again, so the time itself must notice the
+  // day change: otherwise yesterday's message keeps a bare clock time.
+  it("relabel today's time as Yesterday when the local day changes", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 4, 23, 58));
+    const sent = new Date(2026, 11, 4, 8, 51).getTime();
+    const { container } = render(<TranscriptTime className="transcript-message__time" timestamp={sent} />);
+    const time = container.querySelector("time")!;
+    expect(time.textContent).toBe(formatTranscriptTime(sent, Date.now()));
+    expect(time.textContent).not.toMatch(/^Yesterday/);
+
+    act(() => {
+      vi.advanceTimersByTime(3 * 60_000);
+    });
+    expect(time.textContent).toBe(formatTranscriptTime(sent, Date.now()));
+    expect(time.textContent).toMatch(/^Yesterday /);
   });
 });

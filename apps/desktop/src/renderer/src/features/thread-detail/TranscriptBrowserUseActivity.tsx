@@ -12,6 +12,7 @@ import { GlobeIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptImage } from "./TranscriptImage";
+import { TranscriptTime } from "./TranscriptTime";
 
 type TranscriptBrowserUseActivityProps = {
   browserUse: AppServerThreadBrowserUsePresentation;
@@ -28,13 +29,6 @@ type TranscriptBrowserUseActivityProps = {
   intent?: ReturnType<typeof import("./transcript-diff-reads").useDiffIntent>;
   onToggleExpanded: () => void;
 };
-
-const TIMESTAMP_FORMATTER = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
 
 function isHttpUrl(url: string | undefined): url is string {
   return Boolean(url && /^https?:\/\//i.test(url));
@@ -132,13 +126,7 @@ export function TranscriptBrowserUseActivity(props: TranscriptBrowserUseActivity
             text={props.copyText}
           />
           {entry.createdAt ? (
-            <time
-              className="transcript-activity__time tooltip-target"
-              dateTime={new Date(entry.createdAt).toISOString()}
-              data-tooltip={new Date(entry.createdAt).toISOString()}
-            >
-              {TIMESTAMP_FORMATTER.format(entry.createdAt)}
-            </time>
+            <TranscriptTime className="transcript-activity__time" timestamp={entry.createdAt} />
           ) : null}
         </span>
       </header>
