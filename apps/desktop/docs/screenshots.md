@@ -101,11 +101,9 @@ Run it on the E2E VM, so no window opens on the operator's desktop. Submit
 `lab_e2e_run` from a clean committed worktree (see the macOS VM E2E lab
 skill) with `cwd: apps/desktop`, setup `pnpm install --frozen-lockfile`,
 the command `PWRAGENT_E2E_DISABLE_GPU=1 pnpm screenshot:portfolio`, and
-artifacts `apps/desktop/test-results`. A run takes about ten minutes. While the guest
-runs macOS 15, `pnpm build` cannot compile the speech transcriber, which
-needs the macOS 26 SDK; in that case, create a stub
-`build/native/speech-transcriber` in the guest checkout before the build.
-On a host, the same script works and opens six windows in turn:
+artifacts `apps/desktop/test-results`. A run takes about ten minutes,
+most of it install and build. On a host, the same script works, and
+launches the app five times in front of whatever else is open:
 
 ```bash
 pnpm --filter @pwragent/desktop screenshot:portfolio

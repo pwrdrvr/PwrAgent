@@ -671,7 +671,9 @@ test("05 factory — board, timeline and decision drawer", async () => {
     await capture(app, factory, "05-factory-timeline.png");
 
     await attempt("timeline decision drawer", async () => {
-      const row = timeline.locator(".factory-timeline__row").nth(1);
+      // A row's title band is its select button; the row itself is not
+      // focusable.
+      const row = timeline.locator(".factory-timeline__row-open").nth(1);
       await row.focus();
       await row.press("Enter");
       await expect(factory!.getByRole("complementary")).toBeVisible();
