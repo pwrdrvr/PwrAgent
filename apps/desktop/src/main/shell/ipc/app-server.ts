@@ -1724,8 +1724,25 @@ export function registerAppServerIpcHandlers(
       event,
       request: ReadTranscriptPdfRequest,
     ): Promise<ReadTranscriptPdfResponse> => {
-      // A federation window's thread is retained on its owner, and nothing on
-      // the federation wire serves attachment bytes yet.
+      // The retained copy lives with the thread's owner, so a peer thread's
+      // PDF bytes are fetched from there in bounded chunks. Cancel remaining
+      // chunks if the Files window closes mid-transfer.
+      if (request?.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+        const controller = new AbortController();
+        const sender = event?.sender;
+        const onDestroyed = () => controller.abort(new Error("PDF viewer window closed."));
+        sender?.once?.("destroyed", onDestroyed);
+        try {
+          return await getDesktopFederationRuntime()
+            .remoteBackend(request.federationTarget)
+            .readTranscriptPdfBytes(
+              { path: request.path },
+              { signal: controller.signal },
+            );
+        } finally {
+          sender?.off?.("destroyed", onDestroyed);
+        }
+      }
       if (isFederationWindowWebContents(event?.sender)) {
         throw new Error(
           "Remote attachments cannot be read on the viewing instance.",

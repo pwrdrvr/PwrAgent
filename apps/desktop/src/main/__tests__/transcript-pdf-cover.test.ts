@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { storeThreadAsset } from "../app-server/thread-assets";
 import {
   clearRetainedTranscriptPdfCoverCache,
+  MAX_TRANSCRIPT_PDF_CHUNK_BYTES,
+  MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES,
   readRetainedTranscriptPdf,
+  readRetainedTranscriptPdfChunk,
   renderRetainedTranscriptPdfCover,
   resolveRetainedTranscriptPdf,
 } from "../pdf/transcript-pdf-cover";
@@ -184,5 +187,78 @@ describe("retained transcript PDF reads", () => {
       ),
       { numRuns: 25 },
     );
+  });
+
+  it("reads a retained PDF in bounded chunks with the same guard and 64 MB ceiling", async () => {
+    const bytes = await readFile(jeepStickerPageFixture);
+    const retained = await storeThreadAsset(owner, bytes, "sticker.pdf");
+    const chunkSize = 1024;
+    const chunks: Buffer[] = [];
+    for (let offset = 0; offset < bytes.byteLength;) {
+      const response = await readRetainedTranscriptPdfChunk({
+        path: retained,
+        offset,
+        maxBytes: chunkSize,
+      });
+      expect(response.totalBytes).toBe(bytes.byteLength);
+      expect(response.offset).toBe(offset);
+      const decoded = Buffer.from(response.dataBase64, "base64");
+      expect(decoded.byteLength).toBe(response.bytesRead);
+      chunks.push(decoded);
+      offset += response.bytesRead;
+    }
+    expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+
+    // Invalid offsets and chunk sizes are rejected.
+    await expect(readRetainedTranscriptPdfChunk({ path: retained, offset: -1 }))
+      .rejects.toThrow("Invalid PDF read offset.");
+    await expect(readRetainedTranscriptPdfChunk({ path: retained, offset: bytes.byteLength }))
+      .rejects.toThrow("Invalid PDF read offset.");
+    await expect(readRetainedTranscriptPdfChunk({ path: retained, maxBytes: 0 }))
+      .rejects.toThrow("Invalid PDF read chunk size.");
+
+    // Outside paths and non-PDFs are rejected by the same guard.
+    const outside = path.join(testRoot, "outside-chunk.pdf");
+    await writeFile(outside, "%PDF-1.7\n");
+    await expect(readRetainedTranscriptPdfChunk({ path: outside }))
+      .rejects.toThrow("Only attachments retained with a thread");
+
+    // Sparse files exercise the exact 64 MB ceiling without writing 64 MB to disk.
+    const exactMax = await storeThreadAsset(owner, Buffer.from("%PDF-1.7\n"), "exact-max.pdf");
+    const exactHandle = await open(exactMax, "r+");
+    try {
+      await exactHandle.truncate(MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES);
+    } finally {
+      await exactHandle.close();
+    }
+    const clamped = await readRetainedTranscriptPdfChunk({
+      path: exactMax,
+      offset: 0,
+      maxBytes: MAX_TRANSCRIPT_PDF_CHUNK_BYTES * 4,
+    });
+    expect(clamped.totalBytes).toBe(MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES);
+    expect(clamped.bytesRead).toBe(MAX_TRANSCRIPT_PDF_CHUNK_BYTES);
+    expect(Buffer.from(clamped.dataBase64, "base64").subarray(0, 5).toString("ascii")).toBe("%PDF-");
+
+    const tailOffset = MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES - 512;
+    const tail = await readRetainedTranscriptPdfChunk({
+      path: exactMax,
+      offset: tailOffset,
+      maxBytes: MAX_TRANSCRIPT_PDF_CHUNK_BYTES,
+    });
+    expect(tail.offset).toBe(tailOffset);
+    expect(tail.bytesRead).toBe(512);
+
+    const oversized = await storeThreadAsset(owner, Buffer.from("%PDF-1.7\n"), "oversized.pdf");
+    const overHandle = await open(oversized, "r+");
+    try {
+      await overHandle.truncate(MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES + 1);
+    } finally {
+      await overHandle.close();
+    }
+    await expect(readRetainedTranscriptPdfChunk({ path: oversized }))
+      .rejects.toThrow("This PDF is too large to preview.");
+    await expect(readRetainedTranscriptPdf({ path: oversized }))
+      .rejects.toThrow("This PDF is too large to preview.");
   });
 });

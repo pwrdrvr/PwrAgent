@@ -6,6 +6,7 @@ import {
   TranscriptFileAttachment,
 } from "../TranscriptFileAttachment";
 import { TranscriptMessage } from "../TranscriptMessage";
+import { scopeDesktopApiToFederationTarget } from "../../../lib/federation-desktop-api";
 import { messageContentFromUserItem } from "../../../lib/useThreadSessionState";
 
 const retainedPdf = "/profiles/test/state/thread-assets/claude/t1/abc/Resume.pdf";
@@ -93,9 +94,7 @@ describe("TranscriptFileAttachment", () => {
     expect(openMarkdownFileViewer).not.toHaveBeenCalled();
   });
 
-  it("keeps a peer thread's PDF static even after its owner renders the cover", async () => {
-    // The federation-scoped API routes the cover to the owner but has neither
-    // a local byte read nor a default-app open for the owner's path.
+  it("keeps a PDF static when neither the Files window reader nor default-app open is available", async () => {
     const renderTranscriptPdfCover = vi.fn(async () => cover);
     const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
     render(
@@ -107,6 +106,86 @@ describe("TranscriptFileAttachment", () => {
     expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(openMarkdownFileViewer).not.toHaveBeenCalled();
+  });
+
+  it("opens a peer thread's PDF in the Files window routed to its owner", async () => {
+    const remoteTarget = { scope: "remote" as const, instanceId: "owner-mac" };
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const readTranscriptPdf = vi.fn(async () => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }));
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    const scopedApi = scopeDesktopApiToFederationTarget(
+      {
+        openMarkdownFileViewer,
+        openTranscriptPdf,
+        readTranscriptPdf,
+        renderTranscriptPdfCover,
+      },
+      remoteTarget,
+    );
+    const fileViewerContext = { key: "claude:t1", title: "Files - Peer thread" };
+    render(
+      <TranscriptFileAttachment
+        desktopApi={scopedApi}
+        filePart={pdfPart}
+        fileViewerContext={fileViewerContext}
+      />,
+    );
+
+    const card = await screen.findByRole("button", { name: "Open Resume.pdf" });
+    expect(renderTranscriptPdfCover).toHaveBeenCalledWith({
+      path: retainedPdf,
+      federationTarget: remoteTarget,
+    });
+    fireEvent.click(card);
+    expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+      context: {
+        ...fileViewerContext,
+        key: "remote:owner-mac:claude:t1",
+        federationTarget: remoteTarget,
+      },
+      file: { path: retainedPdf, label: "Resume.pdf", viewerKind: "pdf" },
+    });
+    expect(openTranscriptPdf).not.toHaveBeenCalled();
+  });
+
+  it("isolates cached PDF covers per owning instance when two owners share a retained path", async () => {
+    // Pinned MBT counterexample: a path-only cover cache served peer-a's cover
+    // for peer-b (and made peer-b clickable) when both retained the same path.
+    const coverA = { dataUrl: "data:image/png;base64,AAA", width: 300, height: 400, pageCount: 3 };
+    const coverB = { dataUrl: "data:image/png;base64,BBB", width: 300, height: 400, pageCount: 9 };
+    const renderTranscriptPdfCover = vi.fn(
+      async (req: { path: string; federationTarget?: { scope: string; instanceId?: string } }) => {
+        if (req.federationTarget?.scope === "remote" && req.federationTarget.instanceId === "peer-a") {
+          return coverA;
+        }
+        if (req.federationTarget?.scope === "remote" && req.federationTarget.instanceId === "peer-b") {
+          return coverB;
+        }
+        throw new Error("not retained locally");
+      },
+    );
+    const apiA = scopeDesktopApiToFederationTarget(
+      { renderTranscriptPdfCover },
+      { scope: "remote", instanceId: "peer-a" },
+    );
+    const apiB = scopeDesktopApiToFederationTarget(
+      { renderTranscriptPdfCover },
+      { scope: "remote", instanceId: "peer-b" },
+    );
+
+    const first = render(<TranscriptFileAttachment desktopApi={apiA} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
+    first.unmount();
+
+    const second = render(<TranscriptFileAttachment desktopApi={apiB} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 9 pages · 270 KB")).toBeInTheDocument();
+    second.unmount();
+
+    // Local instance with the same path must not inherit either peer's cover.
+    render(<TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />);
+    expect(await screen.findByText("application/pdf | 270 KB")).toBeInTheDocument();
+    expect(renderTranscriptPdfCover).toHaveBeenCalledTimes(3);
   });
 
   it("does not offer to open a PDF before its cover proves the copy is local", () => {

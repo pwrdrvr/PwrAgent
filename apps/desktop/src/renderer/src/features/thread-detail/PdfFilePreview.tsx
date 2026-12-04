@@ -60,16 +60,20 @@ export function PdfFilePreview(props: {
   desktopApi?: PdfFilePreviewApi;
   label: string;
   path: string;
+  /** Reopening the card after a failed read retries without re-fetching ready PDFs. */
+  openSequence?: number;
   /** Test seam: the pdf.js runtime, which jsdom cannot run. */
   loadRuntime?: () => Promise<PdfRuntime>;
 }) {
-  const { label, path } = props;
+  const { label, openSequence, path } = props;
   const read = props.desktopApi?.readTranscriptPdf;
   const loadRuntime = props.loadRuntime ?? loadDefaultPdfRuntime;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pagesRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const handlesRef = useRef<ViewerHandles | undefined>(undefined);
+  const lastOpenSequenceRef = useRef(openSequence);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [load, setLoad] = useState<LoadState>({ status: "loading" });
   const [pageNumber, setPageNumber] = useState(1);
   const [scale, setScale] = useState<number>();
@@ -77,6 +81,14 @@ export function PdfFilePreview(props: {
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState<FindMatches>({ current: 0, total: 0 });
   const [findPending, setFindPending] = useState(false);
+
+  useEffect(() => {
+    if (openSequence === lastOpenSequenceRef.current) return;
+    lastOpenSequenceRef.current = openSequence;
+    if (load.status === "error") {
+      setRetryNonce((current) => current + 1);
+    }
+  }, [load.status, openSequence]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -183,7 +195,7 @@ export function PdfFilePreview(props: {
       resetViewer?.();
       void destroyLoading?.().catch(() => undefined);
     };
-  }, [loadRuntime, path, read]);
+  }, [loadRuntime, path, read, retryNonce]);
 
   const find = useCallback((
     nextQuery: string,
@@ -211,6 +223,14 @@ export function PdfFilePreview(props: {
   }, []);
 
   const ready = load.status === "ready";
+  useEffect(() => {
+    if (openSequence === lastOpenSequenceRef.current) return;
+    lastOpenSequenceRef.current = openSequence;
+    if (load.status === "error") {
+      setRetryNonce((current) => current + 1);
+    }
+  }, [load.status, openSequence]);
+
   useEffect(() => {
     if (!ready) return undefined;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {

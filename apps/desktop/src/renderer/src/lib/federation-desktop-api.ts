@@ -2,6 +2,18 @@ import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federati
 import type { ResearchChange } from "@pwragent/shared/research";
 import type { DesktopApi } from "./desktop-api";
 
+/** Tags a remote-scoped cover reader with its owner so cover caches stay per-instance. */
+const coverReaderOwnerKeys = new WeakMap<
+  NonNullable<DesktopApi["renderTranscriptPdfCover"]>,
+  string
+>();
+
+export function coverReaderOwnerKey(
+  reader: DesktopApi["renderTranscriptPdfCover"],
+): string | undefined {
+  return reader ? coverReaderOwnerKeys.get(reader) : undefined;
+}
+
 export function scopeDesktopApiToFederationTarget(
   desktopApi: DesktopApi | undefined,
   federationTarget: FederationRemoteTarget | undefined,
@@ -16,6 +28,17 @@ export function scopeDesktopApiToFederationTarget(
   const resolveTranscriptFiles = desktopApi.resolveTranscriptFiles;
   const readMarkdownFile = desktopApi.readMarkdownFile;
   const renderTranscriptPdfCover = desktopApi.renderTranscriptPdfCover;
+  const scopedRenderTranscriptPdfCover = renderTranscriptPdfCover
+    ? async (request: Parameters<typeof renderTranscriptPdfCover>[0]) =>
+        await renderTranscriptPdfCover({ ...request, federationTarget })
+    : undefined;
+  if (scopedRenderTranscriptPdfCover) {
+    coverReaderOwnerKeys.set(
+      scopedRenderTranscriptPdfCover,
+      `remote:${federationTarget.instanceId}`,
+    );
+  }
+  const readTranscriptPdf = desktopApi.readTranscriptPdf;
   const readUsageActivity = desktopApi.readUsageActivity;
   const openMarkdownFileViewer = desktopApi.openMarkdownFileViewer;
   const refreshDirectoryGitStatuses = desktopApi.refreshDirectoryGitStatuses;
@@ -135,15 +158,14 @@ export function scopeDesktopApiToFederationTarget(
     resolveTranscriptFiles: resolveTranscriptFiles
       ? async (request) => await resolveTranscriptFiles({ ...request, federationTarget })
       : undefined,
-    // A peer thread's retained PDF lives on its owner: render the cover there,
-    // and never hand its owner-local path to this machine's default app.
-    renderTranscriptPdfCover: renderTranscriptPdfCover
-      ? async (request) => await renderTranscriptPdfCover({ ...request, federationTarget })
-      : undefined,
+    // A peer thread's retained PDF lives on its owner: render the cover and
+    // read the viewer's bytes there, and never hand its owner-local path to
+    // this machine's default app.
+    renderTranscriptPdfCover: scopedRenderTranscriptPdfCover,
     openTranscriptPdf: undefined,
-    // The Files window's PDF viewer is local-only: nothing on the federation
-    // wire serves a peer's attachment bytes, so a peer's card stays static.
-    readTranscriptPdf: undefined,
+    readTranscriptPdf: readTranscriptPdf
+      ? async (request) => await readTranscriptPdf({ ...request, federationTarget })
+      : undefined,
     readMarkdownFile: readMarkdownFile
       ? async (request) => await readMarkdownFile({ ...request, federationTarget })
       : undefined,

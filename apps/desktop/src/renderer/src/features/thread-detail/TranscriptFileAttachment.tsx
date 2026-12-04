@@ -3,6 +3,7 @@ import type { RenderTranscriptPdfCoverResponse } from "@pwragent/shared/contract
 import type { AppServerThreadFilePart } from "@pwragent/shared/contracts/normalized-app-server";
 import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { coverReaderOwnerKey } from "../../lib/federation-desktop-api";
 
 export type TranscriptFileAttachmentApi = Pick<
   DesktopApi,
@@ -33,9 +34,22 @@ const MAX_CACHED_COVERS = 48;
 const pendingCovers = new Map<string, Promise<RenderTranscriptPdfCoverResponse>>();
 const finishedCovers = new Map<string, RenderTranscriptPdfCoverResponse>();
 
-function rememberCover(filePath: string, cover: RenderTranscriptPdfCoverResponse): void {
-  finishedCovers.delete(filePath);
-  finishedCovers.set(filePath, cover);
+function coverCacheKey(
+  render: TranscriptFileAttachmentApi["renderTranscriptPdfCover"],
+  fileViewerContext: MarkdownFileViewerContext | undefined,
+  filePath: string,
+): string {
+  const ownerKey =
+    coverReaderOwnerKey(render)
+    ?? (fileViewerContext?.federationTarget?.scope === "remote"
+      ? `remote:${fileViewerContext.federationTarget.instanceId}`
+      : "local");
+  return `${ownerKey}\0${filePath}`;
+}
+
+function rememberCover(cacheKey: string, cover: RenderTranscriptPdfCoverResponse): void {
+  finishedCovers.delete(cacheKey);
+  finishedCovers.set(cacheKey, cover);
   while (finishedCovers.size > MAX_CACHED_COVERS) {
     const oldest = finishedCovers.keys().next().value;
     if (oldest === undefined) break;
@@ -45,25 +59,26 @@ function rememberCover(filePath: string, cover: RenderTranscriptPdfCoverResponse
 
 function loadCover(
   render: NonNullable<TranscriptFileAttachmentApi["renderTranscriptPdfCover"]>,
+  cacheKey: string,
   filePath: string,
 ): Promise<RenderTranscriptPdfCoverResponse> {
-  const finished = finishedCovers.get(filePath);
+  const finished = finishedCovers.get(cacheKey);
   if (finished) {
-    rememberCover(filePath, finished);
+    rememberCover(cacheKey, finished);
     return Promise.resolve(finished);
   }
-  const pending = pendingCovers.get(filePath);
+  const pending = pendingCovers.get(cacheKey);
   if (pending) return pending;
   // A failure is not remembered: the next mount asks again.
   const request = render({ path: filePath }).then(
     (cover) => {
-      rememberCover(filePath, cover);
+      rememberCover(cacheKey, cover);
       return cover;
     },
   ).finally(() => {
-    pendingCovers.delete(filePath);
+    pendingCovers.delete(cacheKey);
   });
-  pendingCovers.set(filePath, request);
+  pendingCovers.set(cacheKey, request);
   return request;
 }
 
@@ -97,9 +112,9 @@ function pageCountLabel(pageCount: number): string {
   return pageCount === 1 ? "1 page" : `${pageCount} pages`;
 }
 
-function initialCoverState(wantsCover: boolean, filePath: string | undefined): CoverState {
-  if (!wantsCover || !filePath) return { status: "unavailable" };
-  const finished = finishedCovers.get(filePath);
+function initialCoverState(wantsCover: boolean, cacheKey: string | undefined): CoverState {
+  if (!wantsCover || !cacheKey) return { status: "unavailable" };
+  const finished = finishedCovers.get(cacheKey);
   return finished ? { status: "ready", cover: finished } : { status: "loading" };
 }
 
@@ -119,23 +134,24 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
   // read, the card opens the PDF in the default app instead.
   const viewsInFilesWindow = Boolean(desktopApi?.readTranscriptPdf) && Boolean(openFileViewer);
   const wantsCover = isPdf && Boolean(filePath) && Boolean(renderCover);
+  const cacheKey = filePath ? coverCacheKey(renderCover, fileViewerContext, filePath) : undefined;
   const [cover, setCover] = useState<CoverState>(() =>
-    initialCoverState(wantsCover, filePath));
+    initialCoverState(wantsCover, cacheKey));
 
   useEffect(() => {
-    if (!isPdf || !filePath || !renderCover) {
+    if (!isPdf || !filePath || !renderCover || !cacheKey) {
       setCover({ status: "unavailable" });
       return;
     }
-    const finished = finishedCovers.get(filePath);
+    const finished = finishedCovers.get(cacheKey);
     if (finished) {
-      rememberCover(filePath, finished);
+      rememberCover(cacheKey, finished);
       setCover({ status: "ready", cover: finished });
       return;
     }
     let current = true;
     setCover({ status: "loading" });
-    loadCover(renderCover, filePath).then(
+    loadCover(renderCover, cacheKey, filePath).then(
       (result) => {
         if (current) setCover({ status: "ready", cover: result });
       },
@@ -146,7 +162,7 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
     return () => {
       current = false;
     };
-  }, [filePath, isPdf, renderCover]);
+  }, [cacheKey, filePath, isPdf, renderCover]);
 
   const badge = isPdf ? "PDF" : "FILE";
   const size = formatAttachmentByteSize(filePart.sizeBytes);
@@ -166,8 +182,8 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
     );
   }
 
-  // Only a cover the owner rendered proves the path is a retained PDF on this
-  // machine, so only then does the card open it.
+  // Only a cover the owner rendered proves the path is a retained PDF on its
+  // owner, so only then does the card open it.
   const open = cover.status !== "ready" || !filePath
     ? undefined
     : viewsInFilesWindow && openFileViewer

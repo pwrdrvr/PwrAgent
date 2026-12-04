@@ -111,6 +111,12 @@ const federationMock = vi.hoisted(() => {
     setThreadAgent: vi.fn(),
     setThreadTokenMiser: vi.fn(),
     inspectTokenMiserOutput: vi.fn(async () => ({ available: false })),
+    readTranscriptPdfBytes: vi.fn(
+      async (
+        _request?: { path: string },
+        _options?: { signal?: AbortSignal },
+      ): Promise<{ data: Uint8Array }> => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }),
+    ),
     readThreadFamilyPricing: vi.fn(),
     archiveThread: vi.fn(async (request: ArchiveThreadRequest) => ({
       backend: request.backend,
@@ -2046,7 +2052,7 @@ describe("app server ipc", () => {
     }
   });
 
-  it("reads a sent PDF only for a local window, and only from the thread's retained copies", async () => {
+  it("routes remote PDF reads to the owning peer and guards local reads to retained copies", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-read-transcript-pdf-ipc-"));
     const outside = path.join(root, "outside.pdf");
     await writeFile(outside, "%PDF-1.7\n");
@@ -2056,7 +2062,51 @@ describe("app server ipc", () => {
       const handler = handlers.get(NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL);
       expect(handler).toBeDefined();
 
-      // A federation window's thread is retained on its owner, never here.
+      const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+      const remotePath = "/owner/state/thread-assets/claude/t1/abc/Resume.pdf";
+      const senderListeners = new Map<string, () => void>();
+      const sender = {
+        id: 1,
+        once: vi.fn((event: string, listener: () => void) => {
+          senderListeners.set(event, listener);
+        }),
+        off: vi.fn((event: string) => {
+          senderListeners.delete(event);
+        }),
+      };
+      const remoteResponse = await handler!(
+        { sender },
+        { path: remotePath, federationTarget: remoteTarget },
+      );
+      expect(remoteResponse).toEqual({ data: new Uint8Array([37, 80, 68, 70, 45]) });
+      expect(federationMock.remoteBackend.readTranscriptPdfBytes).toHaveBeenCalledWith(
+        { path: remotePath },
+        { signal: expect.any(AbortSignal) },
+      );
+      expect(sender.off).toHaveBeenCalledWith("destroyed", expect.any(Function));
+
+      // Destroying the Files window aborts an in-flight federated PDF read.
+      let capturedSignal: AbortSignal | undefined;
+      federationMock.remoteBackend.readTranscriptPdfBytes.mockImplementationOnce(
+        async (_req: unknown, options?: { signal?: AbortSignal }) => {
+          capturedSignal = options?.signal;
+          return await new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener("abort", () => {
+              reject(options.signal?.reason ?? new Error("aborted"));
+            }, { once: true });
+          });
+        },
+      );
+      const inFlight = handler!(
+        { sender },
+        { path: remotePath, federationTarget: remoteTarget },
+      );
+      expect(capturedSignal?.aborted).toBe(false);
+      senderListeners.get("destroyed")?.();
+      await expect(inFlight).rejects.toThrow("PDF viewer window closed.");
+      expect(capturedSignal?.aborted).toBe(true);
+
+      // A federation window without a remote target is never served local disk.
       await expect(handler!({ sender: { id: 999 } }, { path: outside }))
         .rejects.toThrow("Remote attachments cannot be read on the viewing instance.");
       // A local window still gets only a retained copy, never an arbitrary PDF.
