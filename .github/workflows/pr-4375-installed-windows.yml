@@ -1,0 +1,162 @@
+name: PR 4375 installed Windows qualification
+
+on:
+  push:
+    branches:
+      - experiments/pr-4375-installed-windows-20261204
+
+permissions:
+  contents: read
+
+jobs:
+  installed-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        timeout-minutes: 10
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 15
+        with:
+          node-version: "^24.22.1"
+          working-directory: .
+          cache-electron: "true"
+
+      - name: Prepare Windows installer signing input
+        timeout-minutes: 25
+        run: node apps/desktop/scripts/release.mjs --win --prepare-only
+
+      # Exercise the same archive boundary as the protected release job without
+      # granting this PR job signing credentials.
+      - name: Archive and expand Windows installer signing input
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "windows-installer-pr-input.tgz"
+          ./scripts/release/archive-windows-signing-input.ps1 -ArchivePath $archive
+          $input = Join-Path $env:RUNNER_TEMP "windows-installer-pr-input"
+          New-Item -ItemType Directory -Path $input -Force | Out-Null
+          Push-Location $input
+          & tar.exe -xzf $archive
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to expand Windows installer signing input (exit code $LASTEXITCODE)."
+          }
+          Pop-Location
+
+      - name: Package Windows installer from prepared input (unsigned, no publish)
+        timeout-minutes: 25
+        shell: pwsh
+        run: |
+          $input = Join-Path $env:RUNNER_TEMP "windows-installer-pr-input"
+          Push-Location $input
+          node apps/desktop/scripts/release.mjs --win --sign-stage-only --no-publish
+          Pop-Location
+
+      - name: Download pinned Windows Codex
+        shell: pwsh
+        run: |
+          $asset = 'codex-npm-win32-x64-0.169.0.tgz'
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $root = Join-Path $env:RUNNER_TEMP 'windows-codex-0.169.0'
+          curl.exe --fail --location --silent --show-error --output $archive "https://github.com/openai/codex/releases/download/rust-v0.169.0/$asset"
+          if ($LASTEXITCODE -ne 0) { throw 'Codex release download failed' }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'c48d07b46034d2b0a6c091227993c50e19c389680169244d0dcbb96c4ebc429f') {
+            throw 'Unexpected Codex release hash'
+          }
+          New-Item -ItemType Directory -Force $root | Out-Null
+          tar.exe -xzf $archive -C $root
+          if ($LASTEXITCODE -ne 0) { throw 'Codex release extraction failed' }
+          $codex = @(Get-ChildItem $root -Recurse -Filter codex.exe)
+          if ($codex.Count -ne 1) { throw 'Expected exactly one native codex.exe in the release' }
+          "PWRAGENT_WINDOWS_PROTOTYPE_CODEX=$($codex[0].FullName)" >> $env:GITHUB_ENV
+
+      - name: Install and inventory the exact candidate
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP "windows-installer-pr-input/apps/desktop/release-stage/dist"
+          $setup = @(Get-ChildItem $dist -Filter "*-setup.exe" -File)
+          if ($setup.Count -ne 1) { throw "Expected exactly one candidate installer" }
+          $root = Join-Path $env:RUNNER_TEMP "pwragent-4375-installed"
+          $install = Join-Path $root "app"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $process = Start-Process -FilePath $setup[0].FullName -ArgumentList "/S /D=$install" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Installer exited with code $($process.ExitCode)" }
+          $app = Join-Path $install "PwrAgent.exe"
+          $supervisor = Join-Path $install "resources/mcp-ipc-relay/mcp-ipc-relay.exe"
+          $relay = Join-Path $install "resources/mcp-stdio-relay/pwragent-mcp-stdio-relay.exe"
+          $files = foreach ($file in @($setup[0].FullName, $app, $supervisor, $relay)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Installed resource missing: $file" }
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            [ordered]@{
+              name = Split-Path $file -Leaf
+              sha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+              signature = [string]$signature.Status
+              signer = $signature.SignerCertificate.Subject
+            }
+          }
+          $inventory = [ordered]@{
+            commit = $env:GITHUB_SHA
+            windowsBuild = [System.Environment]::OSVersion.Version.ToString()
+            integritySid = [regex]::Match((whoami.exe /groups | Out-String), 'S-1-16-\d+').Value
+            version = (Get-Item -LiteralPath $app).VersionInfo.FileVersion
+            files = $files
+          }
+          $inventory | ConvertTo-Json -Depth 5 | Tee-Object -FilePath (Join-Path $root "inventory.json")
+          "QUALIFICATION_ROOT=$root" >> $env:GITHUB_ENV
+          "QUALIFICATION_APP=$app" >> $env:GITHUB_ENV
+          "QUALIFICATION_SUPERVISOR=$supervisor" >> $env:GITHUB_ENV
+          "QUALIFICATION_RELAY=$relay" >> $env:GITHUB_ENV
+
+      - name: Smoke test the installed Electron app
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $env:PWRAGENT_HOME = Join-Path $env:QUALIFICATION_ROOT "profile"
+          $app = Start-Process -FilePath $env:QUALIFICATION_APP -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 250
+              $app.Refresh()
+            } until ($app.HasExited -or $app.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
+            if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw "Installed Electron did not open a window" }
+            if (Get-Process -Name "mcp-ipc-relay", "pwragent-mcp-stdio-relay" -ErrorAction SilentlyContinue) {
+              throw "MCP helper running with the default settings"
+            }
+            "Installed app opened a window with no MCP helpers running." |
+              Tee-Object -FilePath (Join-Path $env:QUALIFICATION_ROOT "app-smoke.txt")
+          } finally {
+            if (-not $app.HasExited) {
+              [void]$app.CloseMainWindow()
+              if (-not $app.WaitForExit(10000)) { Stop-Process -Id $app.Id -ErrorAction Stop }
+            }
+          }
+
+      - name: Run the concurrency oracle with the installed resources
+        if: ${{ !cancelled() && env.QUALIFICATION_APP != '' }}
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $env:QUALIFICATION_ORACLE = Join-Path $env:QUALIFICATION_ROOT "oracle.cjs"
+          node --input-type=module -e "import { buildPrototypeHarness } from './apps/desktop/scripts/run-windows-codex-mcp-prototype.mjs'; await buildPrototypeHarness(process.env.QUALIFICATION_ORACLE)"
+          if ($LASTEXITCODE -ne 0) { throw "Could not build the stock oracle" }
+          $env:ELECTRON_RUN_AS_NODE = "1"
+          $env:PWRAGENT_TEST_MCP_STDIO_RELAY = $env:QUALIFICATION_RELAY
+          & $env:QUALIFICATION_APP $env:QUALIFICATION_ORACLE $env:QUALIFICATION_SUPERVISOR $env:PWRAGENT_WINDOWS_PROTOTYPE_CODEX |
+            Tee-Object -FilePath (Join-Path $env:QUALIFICATION_ROOT "oracle.txt")
+          if ($LASTEXITCODE -ne 0) { throw "Installed-resource oracle failed with code $LASTEXITCODE" }
+
+      - name: Retain installer and verification evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-4375-qualification
+          path: |
+            ${{ runner.temp }}/windows-installer-pr-input/apps/desktop/release-stage/dist/*-setup.exe
+            ${{ runner.temp }}/pwragent-4375-installed/inventory.json
+            ${{ runner.temp }}/pwragent-4375-installed/app-smoke.txt
+            ${{ runner.temp }}/pwragent-4375-installed/oracle.txt
+          retention-days: 7
