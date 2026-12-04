@@ -14,6 +14,8 @@ export type AcpRuntimeCapabilityProbeOptions = {
   /** Cancel this request. A shared probe stays alive for its other callers. */
   signal?: AbortSignal;
   onStage?: (stage: string) => void;
+  baseEnv?: NodeJS.ProcessEnv;
+  resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
 };
 
 type RuntimeDiscoveryOptions = Parameters<typeof discoverAcpRuntimeCapabilities>[1];
@@ -114,6 +116,8 @@ export async function probeAcpRuntimeCapabilities(
   try {
     const discoveryOptions = {
       cwd,
+      ...(options?.baseEnv ? { baseEnv: options.baseEnv } : {}),
+      ...(options?.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
       ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onStage ? { onStage: options.onStage } : {}),

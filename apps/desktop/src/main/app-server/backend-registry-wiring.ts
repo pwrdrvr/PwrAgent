@@ -110,6 +110,7 @@ import { ThreadTitleGenerationService } from "@pwragent/owner-core/thread-title-
 import { AcpThreadTitleGenerator } from "./acp-thread-title-generator";
 import { ensureAcpHelperWorkspace } from "../acp/acp-capability-probe";
 import { getDesktopConfigStore, getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { resolveHostSpawnEnv } from "../host-spawn-env";
 import { resolveSpendAlertPolicy, resolveToolOutputAlertPolicy } from "../settings/config-store/config-domains";
 import {
   acpProviderEnabledFromSnapshot,
@@ -573,8 +574,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }
   });
   const codexCommand = settingsService?.resolveCodexCommandPreference();
+  const resolveHostSpawnEnvFn =
+    typeof settingsService?.resolveHostSpawnEnvAsync === "function"
+      ? async () => await settingsService.resolveHostSpawnEnvAsync()
+      : typeof settingsService?.resolveTerminalSpawnEnvAsync === "function"
+        ? async () => await settingsService.resolveTerminalSpawnEnvAsync()
+        : typeof settingsService?.resolveCodexSpawnEnvAsync === "function"
+          ? async () => await settingsService.resolveCodexSpawnEnvAsync()
+          : undefined;
   const codexEnv =
-    typeof settingsService?.readCodexSpawnEnvSnapshot === "function"
+    typeof settingsService?.readHostSpawnEnvSnapshot === "function"
+      ? settingsService.readHostSpawnEnvSnapshot()
+      : typeof settingsService?.readCodexSpawnEnvSnapshot === "function"
       ? settingsService.readCodexSpawnEnvSnapshot()
       : typeof settingsService?.resolveCodexSpawnEnv === "function"
       ? settingsService.resolveCodexSpawnEnv()
@@ -593,11 +604,11 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             return selected;
           }
       : undefined);
-  resolveTokenMiserCodexRuntimeFn = settingsService
+  resolveTokenMiserCodexRuntimeFn = settingsService && resolveHostSpawnEnvFn
     ? async () => {
         const [resolvedCommand, resolvedEnv] = await Promise.all([
           settingsService.resolveCodexCommand(),
-          settingsService.resolveCodexSpawnEnvAsync(),
+          resolveHostSpawnEnvFn(),
         ]);
         return {
           codexCommand: resolvedCommand.command,
@@ -606,7 +617,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       }
     : async () => ({
         codexCommand: codexCommand ?? "codex",
-        codexEnv: codexEnv ?? process.env,
+        codexEnv: codexEnv ?? await resolveHostSpawnEnv(),
       });
   codexEnvironmentCommandEnv = codexEnv;
   codexEnvironmentCommandRunner = options?.codexEnvironmentCommandRunner;
@@ -675,10 +686,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             return selected;
           }
         : undefined,
-      resolveEnv: settingsService
+      resolveEnv: settingsService && resolveHostSpawnEnvFn
         ? async () => withTokenMiserBridgeDescriptorEnv(
             {
-              ...await settingsService.resolveCodexSpawnEnvAsync(),
+              ...await resolveHostSpawnEnvFn(),
               // Model provider keys go to the App Server alone.
               ...await settingsService.resolveCodexModelProviderEnv?.(),
             },
@@ -1186,7 +1197,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     inspectInstallation: options?.useMachineClaudeDiscovery
       ? inspectClaudeInstallation
       : async () => ({ authStatus: "unknown" }),
-    resolveEnv: async () => await settingsService?.resolveTerminalSpawnEnvAsync() ?? process.env,
+    resolveEnv: async () => (await resolveHostSpawnEnvFn?.()) ?? await resolveHostSpawnEnv(),
     readContextWindow: () => options?.configStore?.read("models")?.claude?.contextWindow,
     openExternal: async (url) => { await getOwnerHostServices().links.openExternal(url); },
     // A chunk's __dirname is its own folder; this module is bundled into
@@ -1313,6 +1324,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     managedMcpGatewayAvailable: mcpGatewayTools !== undefined,
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
+    ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
           antigravityTokenMiserHook: {
@@ -1331,12 +1343,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         ? createLocalAcpAgentDiscovery(
             {
               configStore: options?.configStore ?? getDesktopConfigStore(),
-              ...(settingsService
-                ? {
-                    resolveEnv: async () =>
-                      await settingsService.resolveTerminalSpawnEnvAsync(),
-                  }
-                : {}),
+              ...(resolveHostSpawnEnvFn ? { resolveEnv: resolveHostSpawnEnvFn } : {}),
             },
           )
         : noLocalAcpAgentDiscovery),
@@ -2119,6 +2126,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveCodexRuntimeCommandFn,
     resolveTokenMiserCodexRuntimeFn,
     codexEnvironmentCommandEnv,
+    resolveCodexEnvironmentCommandEnv: resolveHostSpawnEnvFn,
     localFilePrivateStorageRoots,
     codexClient,
     tokenMiserDiagnostics,

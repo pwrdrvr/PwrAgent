@@ -22,6 +22,8 @@ export async function discoverAcpRuntimeCapabilities(
   agent: AcpInstalledAgentRecord,
   options: {
     cwd: string;
+    baseEnv?: NodeJS.ProcessEnv;
+    resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
     now?: () => number;
     requestTimeoutMs?: number;
     transportFactory?: (agent: AcpInstalledAgentRecord) => AcpJsonRpcTransport;
@@ -47,6 +49,8 @@ export async function discoverAcpRuntimeCapabilities(
     options.transportFactory?.(agent) ??
     new AcpStdioJsonRpcTransport({
       launchDescriptor: agent.launchDescriptor,
+      ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+      ...(options.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
       requestTimeoutMs:
         options.requestTimeoutMs ?? ACP_DISCOVERY_REQUEST_TIMEOUT_MS,
     });

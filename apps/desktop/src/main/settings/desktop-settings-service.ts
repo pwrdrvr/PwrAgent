@@ -71,7 +71,8 @@ import {
 } from "@pwragent/shared/codex-model-providers";
 import { normalizeCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
 import { normalizeThreadArchivePolicy } from "@pwragent/shared/thread-archive-policy";
-import { bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
+import { bundledGitDirectory, bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
+import { getSelectedManagedGit } from "../git-command";
 import { gitRuntimeEnvironment } from "../git-runtime";
 import { createTokenMiserStorage } from "../storage/desktop-runtime-storage";
 import {
@@ -390,10 +391,7 @@ import { resolvePwragentRoot } from "../profile";
 import { discoverGlabCommands } from "./glab-discovery";
 import { discoverGhCommands } from "./gh-discovery";
 import { getMainLogger } from "../log";
-import {
-  buildPwrAgentChildProcessEnv,
-  mergePwrAgentChildProcessEnv,
-} from "../child-process-env";
+import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 // Login-shell PATH hydration is now shared via @pwrdrvr/agent-transport (it was
 // extracted FROM this file). Behavior-identical: same `mergeLoginShellEnvIntoEnv`
 // shape + the `resolveShellEnv` test seam; the kit takes an injected logger
@@ -825,12 +823,13 @@ export class DesktopSettingsService {
     promise: ReturnType<typeof discoverGlabCommands>;
     result?: Awaited<ReturnType<typeof discoverGlabCommands>>;
   };
-  private codexSpawnEnv?: NodeJS.ProcessEnv;
-  private codexSpawnEnvHydratedAt?: number;
-  private codexSpawnEnvHydrationSucceeded = false;
-  private codexSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
-  private terminalSpawnEnv?: NodeJS.ProcessEnv;
-  private terminalSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
+  private rawHostSpawnEnv?: NodeJS.ProcessEnv;
+  private rawHostSpawnEnvRevision = 0;
+  private hostSpawnEnv?: NodeJS.ProcessEnv;
+  private hostSpawnEnvGitKey?: string;
+  private hostSpawnEnvHydratedAt?: number;
+  private hostSpawnEnvHydrationSucceeded = false;
+  private hostSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
   private managedCodexRuntime?: ManagedCodexRuntime;
   /** The PwrAgent-installed OpenAI Codex, while discovery selects it. */
   private openAiCodexRuntime?: OpenAiCodexRuntime;
@@ -3907,7 +3906,7 @@ export class DesktopSettingsService {
     const selectionChanged = () =>
       signal.aborted || selectionGeneration !== this.sessionCodexSelectionGeneration;
     if (selectionChanged()) return;
-    this.codexSpawnEnvHydratedAt = undefined;
+    this.hostSpawnEnvHydratedAt = undefined;
     const config = this.readConfig().config;
     const checkMode = permit.intent === "startup" ? "ttl" : "force";
     const previousManagedCommand =
@@ -4666,11 +4665,16 @@ export class DesktopSettingsService {
   }
 
   /** Registry construction needs the cached env, not an interactive shell.
-   * Actual provider launches await resolveCodexSpawnEnvAsync before spawning. */
-  readCodexSpawnEnvSnapshot(): NodeJS.ProcessEnv {
+   * Actual provider, ACP, terminal, and setup-script launches await
+   * resolveHostSpawnEnvAsync before spawning. */
+  readHostSpawnEnvSnapshot(): NodeJS.ProcessEnv {
     return this.options.resolveCodexShellEnv
       ? this.resolveCodexSpawnEnv()
-      : this.ensureBaseCodexSpawnEnv();
+      : this.ensureBaseHostSpawnEnv();
+  }
+
+  readCodexSpawnEnvSnapshot(): NodeJS.ProcessEnv {
+    return this.readHostSpawnEnvSnapshot();
   }
 
   resolveCodexSpawnEnv(): NodeJS.ProcessEnv {
@@ -4687,27 +4691,33 @@ export class DesktopSettingsService {
       );
     }
 
-    const targetEnv = this.ensureBaseCodexSpawnEnv();
-    void this.resolveCodexSpawnEnvAsync();
+    const targetEnv = this.ensureBaseHostSpawnEnv();
+    void this.resolveHostSpawnEnvAsync();
     return targetEnv;
   }
 
-  async resolveCodexSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+  /**
+   * Single hydrated interactive login-shell environment shared by every
+   * provider (Codex, Claude, ACP), integrated terminals, and workspace setup
+   * commands so no runtime can drift or miss the user's shell PATH.
+   */
+  async resolveHostSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
     if (this.options.resolveCodexShellEnv) {
       return this.resolveCodexSpawnEnv();
     }
 
-    if (this.codexSpawnEnvHydrationPromise) {
-      return this.applyGitRuntime(await this.codexSpawnEnvHydrationPromise);
+    if (this.hostSpawnEnvHydrationPromise) {
+      await this.hostSpawnEnvHydrationPromise;
+      return this.syncHostSpawnEnvGitRuntime();
     }
 
-    const targetEnv = this.ensureBaseCodexSpawnEnv();
-    const hydrationTtlMs = this.codexSpawnEnvHydrationSucceeded
+    const targetEnv = this.ensureBaseHostSpawnEnv();
+    const hydrationTtlMs = this.hostSpawnEnvHydrationSucceeded
       ? CODEX_DISCOVERY_SUCCESS_TTL_MS
       : CODEX_DISCOVERY_NOT_INSTALLED_TTL_MS;
     if (
-      this.codexSpawnEnvHydratedAt !== undefined
-      && this.now() - this.codexSpawnEnvHydratedAt < hydrationTtlMs
+      this.hostSpawnEnvHydratedAt !== undefined
+      && this.now() - this.hostSpawnEnvHydratedAt < hydrationTtlMs
     ) {
       return targetEnv;
     }
@@ -4717,14 +4727,14 @@ export class DesktopSettingsService {
         .then((shellEnv) => {
           const logger = getMainLogger("pwragent:shell-environment");
           if (!shellEnv || Object.keys(shellEnv).length === 0) {
-            this.codexSpawnEnvHydratedAt = this.now();
-            this.codexSpawnEnvHydrationSucceeded = false;
+            this.hostSpawnEnvHydratedAt = this.now();
+            this.hostSpawnEnvHydrationSucceeded = false;
             logger.warn("login-shell-env-merge-empty", {
               parentPathLength: this.env.PATH?.length ?? 0,
               parentShell: this.env.SHELL,
               shellCandidates: defaultLoginShellCandidates(this.env),
             });
-            return targetEnv;
+            return this.syncHostSpawnEnvGitRuntime();
           }
 
           logger.info("login-shell-env-merged", {
@@ -4734,88 +4744,47 @@ export class DesktopSettingsService {
             hadNvmDir: Boolean(shellEnv.NVM_DIR),
             hadHomebrewPrefix: Boolean(shellEnv.HOMEBREW_PREFIX),
           });
-          mergePwrAgentChildProcessEnv(targetEnv, shellEnv);
-          const bundledEnv = gitRuntimeEnvironment(targetEnv, this.resolveGitCommandPreference());
-          for (const key of Object.keys(targetEnv)) delete targetEnv[key];
-          Object.assign(targetEnv, bundledEnv);
+          const rebuiltRaw = buildPwrAgentChildProcessEnv(this.env, shellEnv);
           if (this.startupCodexHome) {
-            targetEnv.CODEX_HOME = this.startupCodexHome;
+            rebuiltRaw.CODEX_HOME = this.startupCodexHome;
           }
-          this.codexSpawnEnvHydratedAt = this.now();
-          this.codexSpawnEnvHydrationSucceeded = true;
-          return targetEnv;
+          this.rawHostSpawnEnv = rebuiltRaw;
+          this.rawHostSpawnEnvRevision += 1;
+          this.hostSpawnEnvHydratedAt = this.now();
+          this.hostSpawnEnvHydrationSucceeded = true;
+          return this.syncHostSpawnEnvGitRuntime();
         }),
       targetEnv,
     );
-    this.codexSpawnEnvHydrationPromise = hydrationPromise;
+    this.hostSpawnEnvHydrationPromise = hydrationPromise;
     try {
       return await hydrationPromise;
     } finally {
-      if (this.codexSpawnEnvHydrationPromise === hydrationPromise) {
-        this.codexSpawnEnvHydrationPromise = undefined;
+      if (this.hostSpawnEnvHydrationPromise === hydrationPromise) {
+        this.hostSpawnEnvHydrationPromise = undefined;
       }
     }
   }
 
-  async resolveTerminalSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
-    if (this.options.resolveCodexShellEnv) {
-      return this.withStartupCodexHome(
-        buildPwrAgentChildProcessEnv(
-          mergeLoginShellEnvIntoEnv(buildPwrAgentChildProcessEnv(this.env), {
-            resolveShellEnv: this.options.resolveCodexShellEnv,
-            logger: getMainLogger("pwragent:shell-environment"),
-          }),
-        ),
-      );
-    }
-
-    if (this.terminalSpawnEnvHydrationPromise) {
-      return this.applyGitRuntime(await this.terminalSpawnEnvHydrationPromise);
-    }
-
-    const targetEnv = this.ensureBaseTerminalSpawnEnv();
-    this.terminalSpawnEnvHydrationPromise = this.commandDiscoveryLifetime.run(
-      () => resolveInteractiveLoginShellEnvAsync(
-        this.env,
-        this.commandDiscoveryLifetime.signal,
-      ).then((shellEnv) => {
-        const logger = getMainLogger("pwragent:shell-environment");
-        if (!shellEnv || Object.keys(shellEnv).length === 0) {
-          logger.warn("terminal-login-shell-env-merge-empty", {
-            parentPathLength: this.env.PATH?.length ?? 0,
-            parentShell: this.env.SHELL,
-            shellCandidates: defaultLoginShellCandidates(this.env),
-          });
-          return targetEnv;
-        }
-
-        logger.info("terminal-login-shell-env-merged", {
-          keys: Object.keys(shellEnv).length,
-          parentPathLength: this.env.PATH?.length ?? 0,
-          hydratedPathLength: shellEnv.PATH?.length ?? 0,
-          hadNvmDir: Boolean(shellEnv.NVM_DIR),
-          hadHomebrewPrefix: Boolean(shellEnv.HOMEBREW_PREFIX),
-        });
-        mergePwrAgentChildProcessEnv(targetEnv, shellEnv);
-        const bundledEnv = gitRuntimeEnvironment(targetEnv, this.resolveGitCommandPreference());
-        for (const key of Object.keys(targetEnv)) delete targetEnv[key];
-        Object.assign(targetEnv, bundledEnv);
-        if (this.startupCodexHome) {
-          targetEnv.CODEX_HOME = this.startupCodexHome;
-        }
-        return targetEnv;
-      }),
-      targetEnv,
-    );
-
-    return this.applyGitRuntime(await this.terminalSpawnEnvHydrationPromise);
+  async resolveCodexSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+    return await this.resolveHostSpawnEnvAsync();
   }
 
-  private ensureBaseCodexSpawnEnv(): NodeJS.ProcessEnv {
-    this.codexSpawnEnv ??= this.withStartupCodexHome(
-      buildPwrAgentChildProcessEnv(this.env),
-    );
-    return this.applyGitRuntime(this.codexSpawnEnv);
+  async resolveTerminalSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+    return await this.resolveHostSpawnEnvAsync();
+  }
+
+  private ensureBaseHostSpawnEnv(): NodeJS.ProcessEnv {
+    if (!this.rawHostSpawnEnv) {
+      const baseRaw = buildPwrAgentChildProcessEnv(this.env);
+      if (this.startupCodexHome) {
+        baseRaw.CODEX_HOME = this.startupCodexHome;
+      }
+      this.rawHostSpawnEnv = baseRaw;
+      this.rawHostSpawnEnvRevision += 1;
+    }
+    this.hostSpawnEnv ??= {};
+    return this.syncHostSpawnEnvGitRuntime();
   }
 
   /**
@@ -4885,18 +4854,27 @@ export class DesktopSettingsService {
     this.managedCodexUpdateAbortController = undefined;
   }
 
-  private ensureBaseTerminalSpawnEnv(): NodeJS.ProcessEnv {
-    this.terminalSpawnEnv ??= this.withStartupCodexHome(
-      buildPwrAgentChildProcessEnv(this.env),
-    );
-    return this.applyGitRuntime(this.terminalSpawnEnv);
-  }
-
-  private applyGitRuntime(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    const next = gitRuntimeEnvironment(env, this.resolveGitCommandPreference());
-    for (const key of Object.keys(env)) delete env[key];
-    Object.assign(env, next);
-    return env;
+  private syncHostSpawnEnvGitRuntime(): NodeJS.ProcessEnv {
+    const gitPreference = this.resolveGitCommandPreference();
+    const gitKey = [
+      this.rawHostSpawnEnvRevision,
+      gitPreference ?? "",
+      getSelectedManagedGit() ?? "",
+      bundledGitDirectory(),
+      resolvePwragentRoot(),
+    ].join("\0");
+    if (this.hostSpawnEnvGitKey === gitKey) {
+      return this.hostSpawnEnv!;
+    }
+    const next = gitRuntimeEnvironment(this.rawHostSpawnEnv!, gitPreference);
+    if (this.startupCodexHome) {
+      next.CODEX_HOME = this.startupCodexHome;
+    }
+    const target = this.hostSpawnEnv!;
+    for (const key of Object.keys(target)) delete target[key];
+    Object.assign(target, next);
+    this.hostSpawnEnvGitKey = gitKey;
+    return target;
   }
 
   private withStartupCodexHome(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

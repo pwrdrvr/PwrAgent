@@ -8,6 +8,7 @@ import {
   type OwnedChildProcess,
 } from "../process-tree.js";
 import { resolveCanonicalWorkspacePath } from "./acp-client-request-handler.js";
+import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 
 export const MAX_LIVE_ACP_CLIENT_TERMINALS = 16;
 export const MAX_UNRELEASED_ACP_CLIENT_TERMINALS = 64;
@@ -288,6 +289,7 @@ export type AcpClientTerminalHostOptions = {
   maxGlobalRetainedBytes?: number;
   now?: () => number;
   baseEnv?: NodeJS.ProcessEnv;
+  resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
 };
 
@@ -299,9 +301,12 @@ export class AcpClientTerminalHost {
   private readonly maxRetainedTerminals: number;
   private readonly maxGlobalRetainedBytes: number;
   private readonly now: () => number;
-  private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly explicitBaseEnv?: NodeJS.ProcessEnv;
+  private readonly resolveBaseEnv?: AcpClientTerminalHostOptions["resolveBaseEnv"];
   private onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
   private globalRetainedBytes = 0;
+  private disposed = false;
+  private readonly pendingCreates = new Set<{ sessionId: string; cancelled: boolean }>();
 
   constructor(options: AcpClientTerminalHostOptions = {}) {
     this.spawnProcess = options.spawn ?? spawn;
@@ -310,7 +315,8 @@ export class AcpClientTerminalHost {
     this.maxRetainedTerminals = options.maxRetainedTerminals ?? MAX_RETAINED_ACP_CLIENT_TERMINALS;
     this.maxGlobalRetainedBytes = options.maxGlobalRetainedBytes ?? MAX_GLOBAL_RETAINED_ACP_TERMINAL_BYTES;
     this.now = options.now ?? Date.now;
-    this.baseEnv = options.baseEnv ?? process.env;
+    this.explicitBaseEnv = options.baseEnv;
+    this.resolveBaseEnv = options.resolveBaseEnv;
     this.onTerminalChange = options.onTerminalChange;
   }
 
@@ -330,6 +336,9 @@ export class AcpClientTerminalHost {
     workspaceRoots: string[];
     approved?: boolean;
   }): Promise<AcpClientTerminalCreateResult> {
+    if (this.disposed) {
+      return { outcome: "denied", reason: "terminal-host-disposed" };
+    }
     if (request.approvalPolicy === "deny-all") {
       return { outcome: "denied", reason: "policy-deny-all" };
     }
@@ -355,6 +364,24 @@ export class AcpClientTerminalHost {
       };
     }
 
+    const pendingCreate = { sessionId: request.sessionId, cancelled: false };
+    this.pendingCreates.add(pendingCreate);
+    let baseEnv: NodeJS.ProcessEnv;
+    try {
+      baseEnv = this.explicitBaseEnv
+        ?? (await this.resolveBaseEnv?.())
+        ?? await resolveHostSpawnEnv();
+    } finally {
+      this.pendingCreates.delete(pendingCreate);
+    }
+
+    if (this.disposed) {
+      return { outcome: "denied", reason: "terminal-host-disposed" };
+    }
+    if (pendingCreate.cancelled) {
+      return { outcome: "denied", reason: "session-disposed" };
+    }
+
     let liveCount = 0;
     let unreleasedCount = 0;
     for (const record of this.terminals.values()) {
@@ -370,7 +397,7 @@ export class AcpClientTerminalHost {
 
     const byteLimit = clampOutputByteLimit(request.outputByteLimit);
     const terminalId = `acp-term-${randomUUID()}`;
-    const env = buildTerminalChildEnv(this.baseEnv, request.env);
+    const env = buildTerminalChildEnv(baseEnv, request.env);
     const args = request.args ?? [];
     const child = this.spawnProcess(request.command, args, {
       cwd: resolved.canonicalPath,
@@ -575,6 +602,11 @@ export class AcpClientTerminalHost {
   }
 
   async disposeSession(sessionId: string): Promise<void> {
+    for (const pending of this.pendingCreates) {
+      if (pending.sessionId === sessionId) {
+        pending.cancelled = true;
+      }
+    }
     const matching = [...this.terminals.values()].filter(
       (record) => record.sessionId === sessionId,
     );
@@ -593,6 +625,10 @@ export class AcpClientTerminalHost {
   }
 
   async disposeAll(): Promise<void> {
+    this.disposed = true;
+    for (const pending of this.pendingCreates) {
+      pending.cancelled = true;
+    }
     const all = [...this.terminals.values()];
     await Promise.all(all.map(async (record) => {
       this.clearOutputNotifyTimer(record);

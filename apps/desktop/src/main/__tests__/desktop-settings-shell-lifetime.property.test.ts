@@ -41,20 +41,29 @@ function fixture() {
   return { service, configStore, probes, expire: () => { now += 86_400_000; } };
 }
 
-// Model: each kind admits at most one hydration; close removes admission and
-// joins every admitted child through close, independently of callback or exit.
-// Exhaust the order of the two independent retirements and each failure mode.
+// Model: concurrent codex, terminal, and host spawn-env requests share one
+// admitted login-shell hydration; close removes admission and joins the
+// admitted child through close, independently of callback or exit.
 it.skipIf(process.platform === "win32").each([
   ["codex", false], ["terminal", false], ["codex", true], ["terminal", true],
-] as const)("joins concurrent hydration through stdio close (%s first, failure=%s)", async (first, failure) => {
+] as const)("joins shared concurrent hydration through stdio close (%s first, failure=%s)", async (first, failure) => {
   const { service, configStore, probes, expire } = fixture();
   const requests: Promise<NodeJS.ProcessEnv>[] = [];
   const read = (kind: string) => kind === "codex"
-    ? service.resolveCodexSpawnEnvAsync() : service.resolveTerminalSpawnEnvAsync();
+    ? service.resolveCodexSpawnEnvAsync()
+    : kind === "terminal"
+      ? service.resolveTerminalSpawnEnvAsync()
+      : service.resolveHostSpawnEnvAsync();
   try {
     expect(probes).toHaveLength(0);
-    requests.push(read("codex"), read("terminal"), read("codex"), read("terminal"));
-    expect(probes).toHaveLength(2);
+    requests.push(
+      read(first),
+      read(first === "codex" ? "terminal" : "codex"),
+      read("host"),
+      read("codex"),
+      read("terminal"),
+    );
+    expect(probes).toHaveLength(1);
     for (const call of vi.mocked(execFile).mock.calls) {
       expect(call[2]).toMatchObject({ timeout: 2_500, maxBuffer: 1024 * 1024 });
       expect(call[2]).not.toHaveProperty("signal");
@@ -65,29 +74,24 @@ it.skipIf(process.platform === "win32").each([
     expect(service.closeCommandDiscovery()).toBe(service.closeCommandDiscovery());
     await drain();
     expect(closed).toBe(false);
-    requests.push(read("codex"), read("terminal"));
-    const order = first === "codex" ? [probes[0]!, probes[1]!] : [probes[1]!, probes[0]!];
-    for (const probe of order) {
-      probe.callback(failure ? new Error("controlled shell failure") : null, failure ? "" : marked, "");
-      probe.child.emit("exit", failure ? 1 : 0, null);
-      await drain();
-      expect(closed).toBe(false);
-      expect(probes).toHaveLength(2);
-      probe.child.emit("close", failure ? 1 : 0, null);
-    }
+    requests.push(read("codex"), read("terminal"), read("host"));
+    const probe = probes[0]!;
+    probe.callback(failure ? new Error("controlled shell failure") : null, failure ? "" : marked, "");
+    probe.child.emit("exit", failure ? 1 : 0, null);
+    await drain();
+    expect(closed).toBe(false);
+    expect(probes).toHaveLength(1);
+    probe.child.emit("close", failure ? 1 : 0, null);
     await closing;
     const values = await Promise.all(requests);
-    expect(values[0]).toBe(values[2]);
-    expect(values[1]).toBe(values[3]);
-    expect(values[0]).toBe(values[4]);
-    expect(values[1]).toBe(values[5]);
-    for (const env of values) {
-      expect(env.HYDRATED).toBe(failure ? undefined : "yes");
-      expect(env.ELECTRON_RENDERER_URL).toBeUndefined();
+    for (const value of values) {
+      expect(value).toBe(values[0]);
+      expect(value.HYDRATED).toBe(failure ? undefined : "yes");
+      expect(value.ELECTRON_RENDERER_URL).toBeUndefined();
     }
     expire();
-    await Promise.all([read("codex"), read("terminal")]);
-    expect(probes).toHaveLength(2);
+    await Promise.all([read("codex"), read("terminal"), read("host")]);
+    expect(probes).toHaveLength(1);
   } finally {
     // Retire all admitted fixtures even when the pre-fix assertion fails.
     for (const probe of probes) {
@@ -139,7 +143,7 @@ it.skipIf(process.platform === "win32").each(["error", "missing-markers"])("stop
   }
 });
 
-it.skipIf(process.platform === "win32")("preserves first use, fallback, successful caches and Codex TTL refresh", async () => {
+it.skipIf(process.platform === "win32")("preserves first use, fallback, shared cache, and TTL refresh across Codex and terminal callers", async () => {
   const { service, configStore, probes, expire } = fixture();
   try {
     const first = service.resolveCodexSpawnEnvAsync();
@@ -151,19 +155,17 @@ it.skipIf(process.platform === "win32")("preserves first use, fallback, successf
     probes[1]!.child.emit("close", 0, null);
     expect((await first).HYDRATED).toBe("yes");
     await service.resolveCodexSpawnEnvAsync();
+    await service.resolveTerminalSpawnEnvAsync();
+    await service.resolveHostSpawnEnvAsync();
     expect(probes).toHaveLength(2);
-    const terminal = service.resolveTerminalSpawnEnvAsync();
+    expire();
+    const refresh = service.resolveTerminalSpawnEnvAsync();
+    expect(probes).toHaveLength(3);
     probes[2]!.callback(null, marked, "");
     probes[2]!.child.emit("close", 0, null);
-    await terminal;
-    expire();
-    const refresh = service.resolveCodexSpawnEnvAsync();
-    expect(probes).toHaveLength(4);
-    probes[3]!.callback(null, marked, "");
-    probes[3]!.child.emit("close", 0, null);
     await refresh;
-    await service.resolveTerminalSpawnEnvAsync();
-    expect(probes).toHaveLength(4);
+    await service.resolveCodexSpawnEnvAsync();
+    expect(probes).toHaveLength(3);
   } finally {
     for (const probe of probes) { probe.callback(null, marked, ""); probe.child.emit("close", 0, null); }
     await service.closeCommandDiscovery();

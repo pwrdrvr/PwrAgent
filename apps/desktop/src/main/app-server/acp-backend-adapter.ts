@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { filterAllowedCapturedShellEnvironment } from "@pwragent/owner-core/agent-setup-variables";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { stripParentPwrAgentDevAndElectronEnv } from "../child-process-env";
+import { resolveHostSpawnEnv } from "../host-spawn-env";
 import {
   acpRuntimeModeSelector,
   findAcpPermissionModeConfigOption,
@@ -549,6 +550,8 @@ export type AcpBackendAdapterOptions = {
   createAcpClient?: AcpClientFactory;
   assertOwnerAdmission?: () => void;
   createAcpTransport?: AcpTransportFactory;
+  /** Resolve the base process environment (e.g. hydrated interactive login-shell env on macOS) for ACP transports and client terminals. */
+  resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
@@ -925,6 +928,7 @@ export function describeInstalledAcpBackend(
 async function withAcpSessionEnvironment(
   descriptor: AcpLaunchDescriptor,
   shellEnvironment?: Record<string, string>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
 ): Promise<AcpLaunchDescriptor> {
   const allowedShellEnvironment = filterAllowedCapturedShellEnvironment(shellEnvironment);
   const env = { ...descriptor.env, ...allowedShellEnvironment };
@@ -933,7 +937,7 @@ async function withAcpSessionEnvironment(
   if (descriptor.backendId === "acp:antigravity"
     && await isManagedAntigravityCommand(descriptor.command, {
       cwd: descriptor.cwd,
-      env: { ...process.env, ...env },
+      env: { ...baseEnv, ...env },
     })) {
     Object.assign(env, MANAGED_ANTIGRAVITY_ENV);
   }
@@ -1622,6 +1626,7 @@ export class AcpBackendAdapter {
   private readonly readJobMonitorCreationPreference?: AcpBackendAdapterOptions["readJobMonitorCreationPreference"];
   private readonly createAcpClient: (agent: AcpInstalledAgentRecord, workspaceCwd?: string) => AcpRuntimeClient;
   private readonly createAcpTransport?: AcpTransportFactory;
+  private readonly resolveBaseEnv?: AcpBackendAdapterOptions["resolveBaseEnv"];
   private readonly discoverLocalAcpAgents: LocalAcpDiscovery;
   private readonly isAcpAgentEnabled?: (registryId: string) => boolean;
   private readonly resolveProviderDependencyFingerprint?: (
@@ -1769,7 +1774,12 @@ export class AcpBackendAdapter {
         ?? (isAppStateInitialized()
           ? async (agent, canProbe, signal) => {
               const cwd = await ensureAcpRuntimeDiscoveryWorkspace();
-              return canProbe() ? await refreshAcpRuntimeCapabilities(agent, cwd, undefined, { signal }) : agent;
+              return canProbe()
+                ? await refreshAcpRuntimeCapabilities(agent, cwd, undefined, {
+                    signal,
+                    ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+                  })
+                : agent;
             }
           : undefined);
     this.acpAgentStore =
@@ -1798,6 +1808,7 @@ export class AcpBackendAdapter {
     this.resolveProviderDependencyFingerprint =
       options.resolveProviderDependencyFingerprint;
     this.createAcpTransport = options.createAcpTransport;
+    this.resolveBaseEnv = options.resolveBaseEnv;
     this.createAcpClient = (agent, workspaceCwd) => {
       if (this.closed) throw new Error("ACP backend adapter is closed");
       options.assertOwnerAdmission?.();
@@ -1988,14 +1999,16 @@ export class AcpBackendAdapter {
     launch: AcpLaunchDescriptor,
     signal: AbortSignal,
   ): Promise<AcpProviderStatus | undefined> {
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
     const billingRevision = getAntigravityBillingDetector().getSessionRevision();
     const probe = withAntigravityUsageCooldown((onStarted) => (
       (this.options.readAntigravityUsage ?? readAntigravityUsage)(launch, signal, {
+        baseEnv,
         onStarted,
         onRawPayload: (payload) => {
           getAntigravityBillingDetector().observeUsagePayload(payload, {
             commandIdentity: launch.command,
-            env: { ...process.env, ...launch.env },
+            env: { ...baseEnv, ...launch.env },
             expectedSessionRevision: billingRevision,
           });
         },
@@ -2591,9 +2604,10 @@ export class AcpBackendAdapter {
     const previous = this.environmentClients.get(key);
     const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), session.executionMode);
     if (!agent.launchDescriptor) throw new Error(`ACP backend ${backend} has no launch descriptor`);
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
     const configuredAgent = {
       ...agent,
-      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, previous?.shellEnvironment),
+      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, previous?.shellEnvironment, baseEnv),
     };
     const client = this.createAcpClient(configuredAgent);
     const entry: AcpClientEntry = {
@@ -3141,9 +3155,10 @@ export class AcpBackendAdapter {
     if (!agent.launchDescriptor) {
       throw new Error(`ACP backend ${backend} has no launch descriptor`);
     }
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
     const configuredAgent = {
       ...agent,
-      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment),
+      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment, baseEnv),
     };
     const launchIdentity = acpAgentLaunchIdentity(configuredAgent);
     const workspaceCwd = this.scopedWorkspaceCwd(configuredAgent, session, forceWorker);
@@ -4032,6 +4047,7 @@ export class AcpBackendAdapter {
       run.transport = this.createAcpTransport?.(agent)
         ?? new AcpStdioJsonRpcTransport({
           launchDescriptor: agent.launchDescriptor,
+          ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           observer: createProtocolLogObserverFromEnv({ backend }),
         });
       if (this.closed) throw new Error("ACP backend adapter is closed");
@@ -4169,9 +4185,10 @@ export class AcpBackendAdapter {
       return;
     }
     if (launch.command !== command) {
+      const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
       const [selected, installed] = await Promise.all([
-        resolveAntigravityCommandPath(launch.command, { cwd: launch.cwd, env: { ...process.env, ...launch.env } }),
-        resolveAntigravityCommandPath(command),
+        resolveAntigravityCommandPath(launch.command, { cwd: launch.cwd, env: { ...baseEnv, ...launch.env } }),
+        resolveAntigravityCommandPath(command, { env: baseEnv }),
       ]);
       if (!selected || selected !== installed) return;
     }
@@ -4862,10 +4879,13 @@ export class AcpBackendAdapter {
     const client = new AcpAgentClient({
       backendId: agent.backendId,
       clientCapabilities: { clientInfo: readAcpClientInfo() },
-      terminalBaseEnv: buildAcpChildProcessEnv(
-        stripParentPwrAgentDevAndElectronEnv(process.env),
-        agent.launchDescriptor.env,
-      ),
+      resolveTerminalBaseEnv: async () =>
+        buildAcpChildProcessEnv(
+          stripParentPwrAgentDevAndElectronEnv(
+            (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv(),
+          ),
+          agent.launchDescriptor!.env,
+        ),
       ...(antigravity ? {
         antigravityFullAccess: fullAccess,
         antigravityWorkspaceCwd: workspaceCwd,
@@ -4933,6 +4953,7 @@ export class AcpBackendAdapter {
         this.createAcpTransport?.({ ...agent, launchDescriptor }) ??
         new AcpStdioJsonRpcTransport({
           launchDescriptor,
+          ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           ...(antigravity && this.options.antigravityTokenMiserHook
             ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
             : {}),

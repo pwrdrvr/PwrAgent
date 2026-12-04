@@ -1,5 +1,6 @@
 import { applicationHost as app, secretEncryption as safeStorage, getOwnerHostServices, rendererSubscribers as subscribersForChannel } from "../owner-host";
 import { setGitCommandResolver, setManagedGitSelectionResolver } from "../git-command";
+import { setHostSpawnEnvResolver } from "../host-spawn-env";
 import { codexAuthState } from "../codex-auth-state";
 import { DesktopSettingsService } from "./desktop-settings-service";
 import { createDesktopSecretStorage, getAppStateMode, releaseTelegramConnectionId, reserveTelegramConnectionId } from "../storage/desktop-settings-storage";
@@ -136,6 +137,7 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
     const service = desktopSettingsService;
     setGitCommandResolver(() => service.resolveGitCommandPreference());
     setManagedGitSelectionResolver(() => service.resolveManagedGitSelection());
+    setHostSpawnEnvResolver(() => service.resolveHostSpawnEnvAsync());
     setProviderAutomationGlobalDefaultResolver(() => service.resolveProviderAutomationGlobalDefault());
     setProviderAutomationPoliciesResolver(() => service.resolveProviderAutomationPolicies());
     const antigravityBillingDetector = getAntigravityBillingDetector();
@@ -200,6 +202,7 @@ export function disposeDesktopSettingsService(): void {
   commandDiscoveryClosed = false;
   setGitCommandResolver(undefined);
   setManagedGitSelectionResolver(undefined);
+  setHostSpawnEnvResolver(undefined);
   setProviderAutomationGlobalDefaultResolver(undefined);
   setProviderAutomationPoliciesResolver(undefined);
   disposeDesktopConfigStore();

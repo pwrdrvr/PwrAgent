@@ -1315,6 +1315,7 @@ export class DesktopBackendRegistry {
   private readonly threadTitleGenerationService?: ThreadTitleService;
   private readonly modelCatalog: BackendModelCatalog;
   private readonly codexEnvironmentCommandEnv?: NodeJS.ProcessEnv;
+  private readonly resolveCodexEnvironmentCommandEnv?: () => Promise<NodeJS.ProcessEnv>;
   private readonly threadListCacheOwnerId = `backend-thread-list-cache-${++threadListCacheSequence}`;
   private readonly threadListCache = new Map<string, ThreadListCacheState>();
   private readonly codexInventorySequences = new WeakMap<AppServerThreadSummary[], number>();
@@ -2342,6 +2343,7 @@ export class DesktopBackendRegistry {
     this.resolveCodexRuntimeCommandFn = dependencies.resolveCodexRuntimeCommandFn;
     this.resolveTokenMiserCodexRuntimeFn = dependencies.resolveTokenMiserCodexRuntimeFn;
     this.codexEnvironmentCommandEnv = dependencies.codexEnvironmentCommandEnv;
+    this.resolveCodexEnvironmentCommandEnv = dependencies.resolveCodexEnvironmentCommandEnv;
     this.localFilePrivateStorageRoots = dependencies.localFilePrivateStorageRoots;
     this.codexClient = dependencies.codexClient;
     this.tokenMiserDiagnostics = dependencies.tokenMiserDiagnostics;
@@ -2533,6 +2535,7 @@ export class DesktopBackendRegistry {
       codexThreadNeedsLiveEvents: (threadId: string) => current().codexRuntimeSupervisor.codexThreadNeedsLiveEvents(threadId),
       handleCodexAppServerGenerationPromoted: (...args: Parameters<typeof this.handleCodexAppServerGenerationPromoted>) => this.handleCodexAppServerGenerationPromoted(...args),
       get codexEnvironmentCommandEnv() { return current().codexEnvironmentCommandEnv; },
+      get resolveCodexEnvironmentCommandEnv() { return current().resolveCodexEnvironmentCommandEnv; },
       get codexModelProviderCatalog() { return current().codexModelProviderCatalog; },
       get codexModelProviderKeysRead() { return current().codexModelProviderKeysRead; },
       set codexModelProviderKeysRead(value) { current().codexModelProviderKeysRead = value; },

@@ -22,6 +22,7 @@ import {
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { prependBundledToolsToPath } from "../bundled-tools.js";
 import { customGitEnvironment } from "../git-runtime.js";
+import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 import { getMainLogger } from "../log.js";
 import { AcpQuotaRpcError, readAcpRetryDelayMs } from "./acp-quota-holds.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
@@ -70,6 +71,8 @@ export type AcpStdioJsonRpcTransportOptions = {
   launchDescriptor: AcpLaunchDescriptor;
   /** Replace the inherited environment for isolated runtime verification. */
   baseEnv?: NodeJS.ProcessEnv;
+  /** Resolve the base process environment asynchronously before launch (e.g. hydrated login-shell env). */
+  resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   /** Private directory already created and cleaned up by the sign-in flow. */
   isolatedLaunchDirectory?: string;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
@@ -119,20 +122,24 @@ function antigravityGitEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return env;
 }
 
-function appendExecutableSearchPaths(env: NodeJS.ProcessEnv, home: string | undefined): NodeJS.ProcessEnv {
-  if (process.platform === "win32") {
+function appendExecutableSearchPaths(
+  env: NodeJS.ProcessEnv,
+  home: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform === "win32") {
     return env;
   }
 
   const pathKey = "PATH";
   const pathEntries = (env[pathKey] ?? "").split(":").filter(Boolean);
   const pathSet = new Set(pathEntries);
-  for (const candidate of [
+  const candidates = [
     "/opt/homebrew/bin",
     "/usr/local/bin",
-    `${home ?? ""}/.local/bin`,
-    `${home ?? ""}/bin`,
-  ]) {
+    ...(home ? [`${home}/.local/bin`, `${home}/bin`] : []),
+  ];
+  for (const candidate of candidates) {
     if (candidate && !pathSet.has(candidate)) {
       pathEntries.push(candidate);
       pathSet.add(candidate);
@@ -153,12 +160,12 @@ export function buildAcpChildProcessEnv(
     platform?: NodeJS.Platform;
   } = {},
 ): NodeJS.ProcessEnv {
+  const merged = buildPwrAgentChildProcessEnv(baseEnv, descriptorEnv);
   return prependBundledToolsToPath(
-    buildPwrAgentChildProcessEnv(
-      appendExecutableSearchPaths(
-        buildPwrAgentChildProcessEnv(baseEnv, descriptorEnv),
-        baseEnv.HOME,
-      ),
+    appendExecutableSearchPaths(
+      merged,
+      merged.HOME ?? baseEnv.HOME,
+      options.platform,
     ),
     {
       ...(options.bundledToolsDirectory
@@ -512,8 +519,11 @@ class AcpLineStdioTransport implements JsonRpcTransport {
 
   private async launchChild(): Promise<void> {
     const descriptor = normalizeAcpLaunchDescriptor(this.options.launchDescriptor);
-    const baseEnv = this.options.baseEnv ?? process.env;
-    const env = buildAcpChildProcessEnv(baseEnv, descriptor.env, {
+    const resolvedBaseEnv = this.options.baseEnv
+      ?? await this.options.resolveBaseEnv?.()
+      ?? await resolveHostSpawnEnv();
+    this.assertOpen();
+    const env = buildAcpChildProcessEnv(resolvedBaseEnv, descriptor.env, {
       bundledToolsDirectory: this.options.bundledToolsDirectory,
       platform: this.options.platform,
     });
