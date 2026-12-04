@@ -2464,6 +2464,109 @@ describe("bootstrapApp", async () => {
     ).toBeUndefined();
   });
 
+  it("focuses the primary local window before checking for updates when a remote viewer window is focused", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const electron = await import("electron");
+    const { isFederationWindowWebContents } = await import("../shell/window");
+    const {
+      _resetWindowChannelsForTests,
+      registerWindowChannels,
+      WINDOW_KIND_MAIN,
+    } = await import("../shell/window-channels");
+    const { WINDOW_SHOW_THREAD_CHANNEL } = await import("../../shared/ipc");
+
+    type TemplateItem = {
+      label?: string;
+      click?: () => void | Promise<void>;
+      submenu?: TemplateItem[];
+    };
+    const template = buildFromTemplateMock.mock.calls[0]?.[0] as
+      | TemplateItem[]
+      | undefined;
+    const flat = (items: TemplateItem[]): TemplateItem[] =>
+      items.flatMap((entry) => [entry, ...flat(entry.submenu ?? [])]);
+    const checkForUpdatesItem = flat(template ?? []).find(
+      (menuItem) => menuItem.label === "Check for Updates…",
+    );
+    if (!checkForUpdatesItem) {
+      throw new Error("Menu item not found: Check for Updates…");
+    }
+
+    const events: string[] = [];
+    const localWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => true,
+      restore: vi.fn(() => events.push("restore")),
+      show: vi.fn(() => events.push("show")),
+      focus: vi.fn(() => events.push("focus")),
+      webContents: { id: 401, isDestroyed: () => false },
+    });
+    const remoteWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      webContents: { id: 402, isDestroyed: () => false },
+    });
+
+    const previousWindows = getAllWindowsMock.getMockImplementation();
+    const focusedMock = vi.mocked(electron.BrowserWindow.getFocusedWindow);
+    const previousFocused = focusedMock.getMockImplementation();
+    const federationMock = vi.mocked(isFederationWindowWebContents);
+    const previousFederation = federationMock.getMockImplementation();
+
+    try {
+      registerWindowChannels(
+        localWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_MAIN,
+        [WINDOW_SHOW_THREAD_CHANNEL],
+      );
+      registerWindowChannels(
+        remoteWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_MAIN,
+        [WINDOW_SHOW_THREAD_CHANNEL],
+        { scope: "remote", instanceId: "pwr_m2_max" },
+      );
+      getAllWindowsMock.mockReturnValue([localWindow, remoteWindow]);
+      focusedMock.mockReturnValue(remoteWindow as unknown as Electron.BrowserWindow);
+      federationMock.mockImplementation(
+        (contents) => contents === remoteWindow.webContents,
+      );
+      checkForAppUpdatesNowMock.mockImplementation((trigger: string) => {
+        events.push(`check:${trigger}`);
+      });
+
+      checkForUpdatesItem.click?.();
+
+      expect(events).toEqual(["restore", "show", "focus", "check:menu"]);
+      expect(checkForAppUpdatesNowMock).toHaveBeenCalledWith("menu");
+      expect(remoteWindow.show).not.toHaveBeenCalled();
+      expect(remoteWindow.focus).not.toHaveBeenCalled();
+    } finally {
+      _resetWindowChannelsForTests();
+      if (previousWindows) {
+        getAllWindowsMock.mockImplementation(previousWindows);
+      } else {
+        getAllWindowsMock.mockReset();
+      }
+      if (previousFocused) {
+        focusedMock.mockImplementation(previousFocused);
+      } else {
+        focusedMock.mockReset();
+      }
+      if (previousFederation) {
+        federationMock.mockImplementation(previousFederation);
+      } else {
+        federationMock.mockReturnValue(false);
+      }
+    }
+  });
+
   it("wires the Profiles menu to profile opening and profile settings", async () => {
     startupProfilerInstance.start.mockResolvedValue();
     listDesktopPwrAgentProfilesMock.mockReturnValue({

@@ -2321,9 +2321,42 @@ describe("auto updater", () => {
       ] as unknown as ReturnType<typeof BrowserWindow.getAllWindows>);
 
       try {
+        updater.registerAppUpdateIpcHandlers({ requestQuit });
+
+        const readStatus = ipcHandlers.get("app:read-update-status");
+        const readReleases = ipcHandlers.get("app:read-update-releases");
+        const installUpdate = ipcHandlers.get("app:install-update");
+        const checkUpdates = ipcHandlers.get("app:check-for-updates");
+
+        // Exercise `app:read-update-releases` on a cold cache (before
+        // `initAutoUpdater()` starts its startup check) so the remote guard
+        // is falsified against GitHub release reads.
+        mockGitHubReleases([githubRelease("v1.0.0-beta.8")]);
+        fetchMock.mockClear();
+        checkForUpdatesMock.mockClear();
+        const unavailableRelease = {
+          unavailableReason: "A remote window cannot read update releases for this instance.",
+        };
+        await expect(readReleases?.({ sender: remoteSender })).resolves.toEqual(
+          expect.objectContaining({
+            stable: { latest: unavailableRelease, prerelease: unavailableRelease },
+            beta: { latest: unavailableRelease, prerelease: unavailableRelease },
+          }),
+        );
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(checkForUpdatesMock).not.toHaveBeenCalled();
+
+        await expect(readReleases?.({ sender: localSender })).resolves.toEqual(
+          expect.objectContaining({
+            stable: expect.objectContaining({
+              latest: expect.objectContaining({ version: "v1.0.0-beta.8" }),
+            }),
+          }),
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
         updater.initAutoUpdater();
         await updater.checkForAppUpdatesNow("startup");
-        updater.registerAppUpdateIpcHandlers({ requestQuit });
         updateEventHandlers.get("update-downloaded")?.({ version: "1.6.3" });
 
         expect(localSend).toHaveBeenCalledWith(
@@ -2331,11 +2364,6 @@ describe("auto updater", () => {
           expect.objectContaining({ status: "downloaded", version: "1.6.3" }),
         );
         expect(remoteSend).not.toHaveBeenCalled();
-
-        const readStatus = ipcHandlers.get("app:read-update-status");
-        const installUpdate = ipcHandlers.get("app:install-update");
-        const checkUpdates = ipcHandlers.get("app:check-for-updates");
-        const cancelDownload = ipcHandlers.get("app:cancel-update-download");
 
         await expect(readStatus?.({ sender: remoteSender })).resolves.toEqual({
           status: "idle",
@@ -2350,16 +2378,53 @@ describe("auto updater", () => {
         );
         expect(checkForUpdatesMock).not.toHaveBeenCalled();
 
-        await expect(cancelDownload?.({ sender: remoteSender })).resolves.toEqual({
-          canceled: false,
-        });
-
         await expect(installUpdate?.({ sender: remoteSender })).resolves.toEqual({
           status: "error",
           message: "A remote window cannot update this instance.",
         });
         expect(requestQuit).not.toHaveBeenCalled();
         expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
+      } finally {
+        unregisterRemote();
+      }
+    });
+
+    it("refuses to cancel an active local download from a federation viewer window while allowing a local window to cancel it", async () => {
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const updater = await importAutoUpdater();
+      const download = createDeferred<string[]>();
+      const cancel = vi.fn(() => {
+        download.reject(new Error("cancelled"));
+      });
+      checkForUpdatesMock.mockResolvedValue({
+        cancellationToken: { cancel },
+        downloadPromise: download.promise,
+        isUpdateAvailable: true,
+        updateInfo: { version: "1.0.0-beta.8" },
+      });
+
+      const localSender = { id: 711 };
+      const remoteSender = { id: 712 };
+      const unregisterRemote = registerFederationWindowWebContents(remoteSender.id, {
+        scope: "remote",
+        instanceId: "pwr_m2_max",
+      });
+
+      try {
+        updater.initAutoUpdater();
+        updater.registerAppUpdateIpcHandlers();
+        await updater.checkForAppUpdatesNow("menu");
+
+        const cancelDownload = ipcHandlers.get("app:cancel-update-download");
+        await expect(cancelDownload?.({ sender: remoteSender })).resolves.toEqual({
+          canceled: false,
+        });
+        expect(cancel).not.toHaveBeenCalled();
+
+        await expect(cancelDownload?.({ sender: localSender })).resolves.toEqual({
+          canceled: true,
+        });
+        expect(cancel).toHaveBeenCalledTimes(1);
       } finally {
         unregisterRemote();
       }

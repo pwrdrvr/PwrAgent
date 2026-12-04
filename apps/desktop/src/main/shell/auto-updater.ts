@@ -2351,8 +2351,19 @@ export function registerAppUpdateIpcHandlers(options?: {
   );
   ipcMain.handle(
     APP_UPDATE_RELEASES_READ_CHANNEL,
-    async (): Promise<AppUpdateReleaseVersions> =>
-      await readAppUpdateReleaseVersions(),
+    async (event): Promise<AppUpdateReleaseVersions> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        const unavailable = {
+          unavailableReason: "A remote window cannot read update releases for this instance.",
+        };
+        return {
+          fetchedAt: Date.now(),
+          stable: { latest: unavailable, prerelease: unavailable },
+          beta: { latest: unavailable, prerelease: unavailable },
+        };
+      }
+      return await readAppUpdateReleaseVersions();
+    },
   );
   ipcMain.handle(
     APP_UPDATE_INSTALL_CHANNEL,
