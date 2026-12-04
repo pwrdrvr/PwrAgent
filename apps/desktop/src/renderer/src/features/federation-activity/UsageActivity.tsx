@@ -4,6 +4,7 @@ import {
   type ReadUsageActivityResponse,
   type UsageAnalysisModelBackend,
 } from "@pwragent/shared/contracts/usage-activity";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type DesktopHelperModelSettings } from "@pwragent/shared/helper-models";
 import { formatFederationPeerDisplayLabelParts, type FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -506,7 +507,7 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   // Only a window anchored on the limit ends now and belongs beside its reset.
   const forecast = snapshot?.preset === "reset" || (snapshot?.preset === "five" && fiveHour) ? limitForecast(lineSeries) : undefined;
   const coverageKey = coverage.join("|");
-  const openThread = (row: OwnedUsageRow) => desktopApi?.openUsageThreadInMainWindow
+  const openThread = (row: OwnedUsageRow) => desktopApi?.openUsageThreadInMainWindow && isAppServerBackendKind(row.line.backend)
     ? () => void desktopApi.openUsageThreadInMainWindow!({
       backend: row.line.backend as AppServerBackendKind, threadId: row.line.threadId,
       ...row.target.scope === "remote" ? { federationTarget: row.target } : {},
@@ -766,7 +767,7 @@ export function UsageActivity({ desktopApi, initialProvider }: {
           scope={scope} onScope={setScope}
           models={models} defaultModel={defaultModel} model={selectedModel} onModel={setModel}
           entryLimit={entryLimit} onEntryLimit={setEntryLimit} characterLimit={characterLimit} onCharacterLimit={setCharacterLimit}
-          analysis={analysis?.key === currentAnalysisKey ? analysis : undefined} analyzing={analyzing} canAnalyze={Boolean(desktopApi?.analyzeUsageActivity)} onAnalyze={runAnalysis} /> : null}
+          analysis={analysis?.key === currentAnalysisKey ? analysis : undefined} analyzing={analyzing} canAnalyze={Boolean(desktopApi?.analyzeUsageActivity && isAppServerBackendKind(inspected.line.backend))} onAnalyze={runAnalysis} /> : null}
       </div>
       <div className="usage-results-grip" role="separator" aria-orientation="horizontal" aria-label="Resize thread list"
         aria-valuenow={Math.round(resultsHeight ?? resultsRef.current?.getBoundingClientRect().height ?? USAGE_RESULTS_MIN_HEIGHT)}

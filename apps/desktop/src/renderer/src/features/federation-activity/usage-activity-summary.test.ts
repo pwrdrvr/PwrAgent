@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { usageRollupLabel } from "./usage-activity-presentation";
 import { summarizeUsageActivity, type OwnedUsageRow } from "./usage-activity-summary";
 
 import { usageFixture } from "./usage-activity-fixture";
@@ -93,5 +94,10 @@ describe("usage activity aggregation", () => {
     expect(result.groups[0]).toMatchObject({ coldReplays: 7, peakContextShare: 0.94, fastMode: true });
     expect(result.groups[0].rows[0].line.threadId).toBe("parent");
     expect(result.groups[1].coldReplays).toBeUndefined();
+  });
+
+  it("formats Factory internal Decision Model rollups cleanly", () => {
+    expect(usageRollupLabel({ kind: "factory-review-coverage", count: 1 })).toBe("Factory review coverage · 1 run");
+    expect(usageRollupLabel({ kind: "factory-review-triage", count: 3 })).toBe("Factory review triage · 3 runs");
   });
 });

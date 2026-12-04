@@ -17,11 +17,17 @@ import { resolveActiveProfileName, resolvePwragentRoot } from "../profile";
 import type { OpenAIDecisionRegistryStorage } from "../storage/openai-decision-store";
 import { createOpenAIDecisionStorage } from "../storage/desktop-runtime-storage";
 import type { DecisionFileAccess } from "./decision-io-files";
-import { OpenAIDecisionsService, type OpenAIDecisionsServiceOptions } from "./openai-decisions-service";
+import {
+  OpenAIDecisionsService,
+  type OpenAIDecisionsAttemptsUsage,
+  type OpenAIDecisionsServiceOptions,
+  type OpenAIDecisionsUsageRecorder,
+} from "./openai-decisions-service";
 
 const openAIDecisionsLog = getMainLogger("pwragent:openai-decisions");
 
 let flushPendingUsage: (() => Promise<void>) | undefined;
+let recordExternalUsage: OpenAIDecisionsUsageRecorder | undefined;
 
 /**
  * What the thread's Decisions tab and Settings → AI Providers → Decisions
@@ -60,8 +66,17 @@ export async function flushOpenAIDecisionsUsage(): Promise<void> {
   await flushPendingUsage?.();
 }
 
+/**
+ * Records OpenAI Decisions HTTP usage from internal host callers (such as
+ * Factory) through this owner's shared usage batcher when initialized.
+ */
+export function recordOpenAIDecisionsAttemptsUsage(params: OpenAIDecisionsAttemptsUsage): void {
+  recordExternalUsage?.(params);
+}
+
 export function disposeOpenAIDecisionsRuntime(): void {
   flushPendingUsage = undefined;
+  recordExternalUsage = undefined;
   rail = undefined;
 }
 
@@ -174,6 +189,7 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
     },
   });
   flushPendingUsage = async () => await service.close();
+  recordExternalUsage = (usageParams) => service.recordAttemptsUsage(usageParams);
   rail = {
     railSnapshot: async (caller) => await service.railSnapshot(caller),
     railActiveBatches: (caller) => service.railActiveBatches(caller),
