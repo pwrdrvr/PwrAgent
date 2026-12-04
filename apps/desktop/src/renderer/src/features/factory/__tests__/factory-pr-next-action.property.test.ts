@@ -111,6 +111,18 @@ describe("factoryPrNextAction", () => {
     }));
   });
 
+  it("says to choose a thread, and offers nothing, when several threads own the PR", () => {
+    fc.assert(fc.property(idleAttachedArb, (idle) => {
+      const state: FactoryPrState = {
+        ...idle,
+        thread: { kind: "attached", turnRunning: false, offline: false, canMessage: false, canStartReview: false, ownerAmbiguous: true },
+      };
+      const next = factoryPrNextAction(state);
+      expect(next.type).toBe("status");
+      if (next.type === "status" && next.status === "unavailable") expect(next.label).toMatch(/ · choose its thread$/);
+    }));
+  });
+
   it("never offers a step again once it was sent for the current head", () => {
     fc.assert(fc.property(stateArb, (state) => {
       const { sentForHead: _sent, ...unsent } = state;

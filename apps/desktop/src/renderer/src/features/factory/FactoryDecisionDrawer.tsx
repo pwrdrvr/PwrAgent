@@ -79,9 +79,11 @@ import { FactoryDispatchAction } from "./FactoryDispatchAction";
 import {
   factoryPrActionPrompt,
   factoryPrNextAction,
-  factoryRowPrState,
+  factoryRowPrGates,
   isFactoryPromptAction,
+  type FactoryPrActionKind,
   type FactoryPrNextAction,
+  type FactoryPrState,
   type FactoryPrThreadState,
 } from "./factory-pr-next-action";
 import { factoryPrSummary } from "./factory-pr-summary";
@@ -100,6 +102,7 @@ import {
 const DRAWER_ID_PREFIX = "factory-drawer";
 
 type PrepReceipt = { label: string; threadRef: string; error?: string };
+type DrawerStep = { action: FactoryPrActionKind; label: string };
 
 export function FactoryDecisionDrawer(props: {
   row: FactoryRow;
@@ -145,6 +148,8 @@ export function FactoryDecisionDrawer(props: {
   const [prepReceipt, setPrepReceipt] = useState<PrepReceipt>();
   // Persisted per PR and head, so closing and reopening the drawer never offers a step twice.
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
+  // What this drawer sent, until the persisted handoff lands (or when the head is unknown and nothing persists).
+  const [sentHere, setSentHere] = useState<{ headOid?: string; action: FactoryPrActionKind }>();
   useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
 
   useEffect(() => {
@@ -220,16 +225,34 @@ export function FactoryDecisionDrawer(props: {
       }
       : prThreads.length > 0
         // Several threads own the PR and none is linked: act from the chosen thread.
-        ? { kind: "attached", turnRunning: prThreads.some((entry) => entry.running), offline: false, canMessage: false, canStartReview: false }
+        ? {
+          kind: "attached",
+          turnRunning: prThreads.some((entry) => entry.running),
+          offline: false,
+          canMessage: false,
+          canStartReview: false,
+          ownerAmbiguous: true,
+        }
         : { kind: "none", canStartThread: canCreateWorktree };
-  const sentForHead = row.pr ? factoryActionSentForHead(handoffs, row.pr.url, currentHeadOid) : undefined;
-  const prState = factoryRowPrState(row, { evidence, thread: threadState, ...(sentForHead ? { sentForHead } : {}) });
+  // Keyed by the PR's own head, the same one the step's message and label name.
+  const gates = factoryRowPrGates(row, evidence);
+  const sentForHead = (row.pr ? factoryActionSentForHead(handoffs, row.pr.url, gates.headOid) : undefined)
+    ?? (sentHere && sentHere.headOid === gates.headOid ? sentHere.action : undefined);
+  const prState: FactoryPrState = { ...gates, thread: threadState, ...(sentForHead ? { sentForHead } : {}) };
   // A new thread whose first turn failed gets the same message again, not the next step for an attached PR.
   const retryCreatedThread = Boolean(prepReceipt?.error && createdTarget && !candidateTarget && props.submitPreparation);
   const nextAction: FactoryPrNextAction | undefined = row.pr && props.unavailable !== "missing"
     ? retryCreatedThread
       ? { type: "dispatch", action: "start_thread", label: "Retry in its thread" }
       : factoryPrNextAction(prState)
+    : undefined;
+  // A message already sent for this head can go again, but only with a note the operator typed.
+  const unsent = nextAction?.type === "status" && nextAction.status === "sent" && sentForHead
+    && sentForHead !== "start_review" && sentForHead !== "start_thread" && effectiveTarget && props.submitPreparation
+    ? factoryPrNextAction({ ...prState, sentForHead: undefined })
+    : undefined;
+  const resendStep: DrawerStep | undefined = unsent?.type === "dispatch" && unsent.action === sentForHead
+    ? { action: unsent.action, label: `Send again with note · ${unsent.label}` }
     : undefined;
 
   const rowWithEvidence = useMemo(() => ({ ...row, evidence: evidence ?? row.evidence }), [row, evidence]);
@@ -258,13 +281,14 @@ export function FactoryDecisionDrawer(props: {
           : { label: "Open", tone: "success" as const }
     : { label: row.branch ? "Local branch" : "Run", tone: "quiet" as const };
 
-  async function dispatchNextAction() {
-    if (!row.pr || prepBusy || nextAction?.type !== "dispatch") return;
-    const action = nextAction.action;
+  async function dispatchNextAction(step: DrawerStep | undefined) {
+    if (!row.pr || prepBusy || !step) return;
+    const action = step.action;
     const pr = row.pr;
     const feedback = isFactoryPromptAction(action) ? prepFeedback : "";
     const hasFeedback = Boolean(feedback.trim());
-    const headMeta = currentHeadOid ? { headOid: currentHeadOid, action } : {};
+    const headOid = prState.headOid;
+    const headMeta = headOid ? { headOid, action } : {};
     setPrepBusy(true);
     setNavigationError("");
     try {
@@ -276,10 +300,11 @@ export function FactoryDecisionDrawer(props: {
         const problem = result.turnStartFailure?.message ?? result.codexEnvironmentStartupFailure?.message
           ?? result.codexSkillProfilePersistenceFailure?.message;
         const threadRef = buildThreadUrl(result);
-        void rememberFactoryHandoff(props.projectKey, pr, threadRef, {
+        // A turn that never started has not been sent, so the step stays on offer as a retry.
+        if (!problem) setSentHere({ headOid, action });
+        await rememberFactoryHandoff(props.projectKey, pr, threadRef, {
           delivery: problem ? "attention" : "new_worktree",
           hasFeedback,
-          // A turn that never started has not been sent, so the step stays on offer as a retry.
           ...(problem ? {} : headMeta),
         });
         setPrepReceipt({
@@ -310,7 +335,8 @@ export function FactoryDecisionDrawer(props: {
       const remoteInstanceId = target.federationTarget?.scope === "remote"
         ? target.federationTarget.instanceId
         : undefined;
-      void rememberFactoryHandoff(props.projectKey ?? (repositoryKey ? `repo:${repositoryKey}` : undefined), pr, threadRef, {
+      setSentHere({ headOid, action });
+      await rememberFactoryHandoff(props.projectKey ?? (repositoryKey ? `repo:${repositoryKey}` : undefined), pr, threadRef, {
         delivery: receipt.queued ? "queued" : "started",
         hasFeedback,
         ...headMeta,
@@ -482,7 +508,9 @@ export function FactoryDecisionDrawer(props: {
           canCompare={props.canCompare}
           trackedNumber={props.trackedNumber}
           onChangeFeedback={setPrepFeedback}
-          onDispatchNext={() => void dispatchNextAction()}
+          onDispatchNext={() => void dispatchNextAction(nextAction?.type === "dispatch" ? nextAction : undefined)}
+          resendStep={resendStep}
+          onResend={() => void dispatchNextAction(resendStep)}
           onRefresh={() => props.onRefresh()}
           onCompare={props.onCompare}
           onApproveSpec={run && props.onApproveSpec ? () => props.onApproveSpec!(run.id) : undefined}
@@ -809,6 +837,8 @@ function OverviewTabPanel(props: {
   trackedNumber?: number;
   onChangeFeedback: (value: string) => void;
   onDispatchNext: () => void;
+  resendStep?: DrawerStep;
+  onResend: () => void;
   onRefresh: () => void;
   onCompare: () => void;
   onApproveSpec?: () => void;
@@ -950,6 +980,39 @@ function OverviewTabPanel(props: {
               )}
             </span>
             <span>{next.label}</span>
+          </div>
+        ) : null}
+
+        {row.pr && props.resendStep && props.dispatchTarget ? (
+          <div className="factory-dispatch-list">
+            <details className="factory-fold factory-fold--inline">
+              <summary>
+                <ChevronRightIcon size={12} />
+                <span>Add a note and send again (optional)</span>
+              </summary>
+              <div className="factory-fold__body">
+                <label className="factory-sr" htmlFor="factory-drawer-resend-note">
+                  Note for #{row.pr.number}
+                </label>
+                <textarea
+                  id="factory-drawer-resend-note"
+                  className="factory-textarea"
+                  aria-label={`Note for #${row.pr.number}`}
+                  placeholder="Say what the agent missed"
+                  value={props.prepFeedback}
+                  onChange={(event) => props.onChangeFeedback(event.target.value)}
+                />
+                {props.prepFeedback.trim() ? (
+                  <FactoryDispatchAction
+                    copy={factoryPrActionCopy(props.resendStep.action, props.resendStep.label, props.dispatchTarget)}
+                    tone="secondary"
+                    disabled={props.prepBusy}
+                    label={props.prepBusy ? "Sending…" : undefined}
+                    onClick={props.onResend}
+                  />
+                ) : null}
+              </div>
+            </details>
           </div>
         ) : null}
 

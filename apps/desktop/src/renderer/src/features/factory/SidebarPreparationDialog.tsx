@@ -8,7 +8,12 @@ import {
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { useModalDialog } from "../../lib/useModalDialog";
 import type { FactoryPrCiState, FactoryPrGateState } from "./factory-pr-next-action";
-import { FactoryPreparation, type PreparationItem, type PreparationThreadOption } from "./FactoryPreparation";
+import {
+  FactoryPreparation,
+  preparationNextAction,
+  type PreparationItem,
+  type PreparationThreadOption,
+} from "./FactoryPreparation";
 export type { PreparationItem };
 import {
   attachedPrProjectKey,
@@ -165,7 +170,16 @@ export function sidebarPrepareMenuSection(
   onSelect: (items: PreparationItem[]) => void,
 ) {
   const candidates = sidebarPreparationItems(threads, prUrl);
-  if (!candidates.length) return null;
+  // Offer the menu only when some PR has a step to send; a dialog of disabled rows is a dead end.
+  const sendable = candidates.some((item) => !item.reason && (item.threadOptions?.length
+    ? item.threadOptions
+    : [{ target: item.target, running: item.targetRunning, hostLabel: item.hostLabel }]
+  ).some((option) => preparationNextAction(
+    item,
+    { target: option.target, running: option.running, hostLabel: option.hostLabel },
+    { canStartThread: false, canStartReview: false },
+  ).type === "dispatch"));
+  if (!sendable) return null;
   return (
     <div key="prepare-prs" className="thread-context-menu__section">
       <button type="button" role="menuitem" onClick={() => onSelect(candidates)}>

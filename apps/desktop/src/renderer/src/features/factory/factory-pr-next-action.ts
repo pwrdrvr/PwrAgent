@@ -46,6 +46,8 @@ export type FactoryPrThreadState =
     canMessage: boolean;
     /** PwrAgent's native review can be started on the thread from here. */
     canStartReview: boolean;
+    /** Several threads own the PR and none is linked, so no one thread can be messaged. */
+    ownerAmbiguous?: boolean;
   }
   | { kind: "none"; canStartThread: boolean };
 
@@ -137,6 +139,7 @@ function wantedForAttached(
   const step = (action: FactoryPrNeed): FactoryPrNextAction => {
     const label = factoryPrActionLabel(action, state);
     const possible = action === "start_review" ? thread.canStartReview : thread.canMessage;
+    if (thread.ownerAmbiguous) return { type: "status", status: "unavailable", label: `${label} · choose its thread` };
     return possible
       ? { type: "dispatch", action, label }
       : { type: "status", status: "unavailable", label: `${label} from its thread` };

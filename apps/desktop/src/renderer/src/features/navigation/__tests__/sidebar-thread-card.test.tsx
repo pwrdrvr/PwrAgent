@@ -1464,6 +1464,13 @@ it("keeps Factory's prompt actions off a thread's hover card", () => {
   expect(submit).not.toHaveBeenCalled();
 });
 
+it("hides the PR next-step menu when no selected PR has a step to send", () => {
+  Object.assign(window, { pwragent: { submitThreadReply: vi.fn() } });
+  renderSidebar({ threads: [thread("green", { prs: [pr(7)] })] });
+  fireEvent.contextMenu(row("green").querySelector<HTMLElement>(".thread-row__open")!);
+  expect(screen.queryByRole("menuitem", { name: /next step/i })).toBeNull();
+});
+
 it("sends the sidebar selection only the steps its PRs need, with its own note, and excludes legacy fork attachments", async () => {
   const submit = vi.fn().mockResolvedValue({ queueStatus: "queued" });
   Object.assign(window, { pwragent: { submitThreadReply: submit } });

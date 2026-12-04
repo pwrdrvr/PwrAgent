@@ -640,6 +640,43 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     expect(reopened.queryByRole("button", { name: "Fix failing CI" })).toBeNull();
   });
 
+  it("sends a step again only with a typed note once it was sent for the head", async () => {
+    const submit = vi.fn(async () => ({ queueStatus: "started" as const }));
+    renderDrawer(idleRow(), { submitPreparation: submit as never });
+    const drawer = within(screen.getByRole("complementary"));
+    await act(async () => { fireEvent.click(drawer.getByRole("button", { name: "Fix failing CI" })); });
+    expect(await drawer.findByText(`Fix failing CI · Sent for ${HEAD.slice(0, 7)}`)).toBeVisible();
+    // No resend without a note.
+    expect(drawer.queryByRole("button", { name: /Send again/ })).toBeNull();
+    fireEvent.change(drawer.getByLabelText("Note for #42"), { target: { value: "The e2e failure is a real timeout" } });
+    await act(async () => { fireEvent.click(drawer.getByRole("button", { name: "Send again with note · Fix failing CI" })); });
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: expect.stringContaining("My note: The e2e failure is a real timeout") }],
+    }));
+  });
+
+  it("never offers the new thread a second step right after starting it, even with no known head", async () => {
+    const row = idleRow();
+    const unowned: FactoryRow = {
+      ...row,
+      linkedThread: undefined,
+      pr: { ...row.pr!, revision: undefined, localState: { ...row.pr!.localState!, threads: [] } },
+    };
+    const { revision: _revision, ...headless } = makeEvidence();
+    const start = vi.fn(async () => ({ backend: "codex" as const, threadId: "new-thread" }));
+    renderDrawer(unowned, {
+      evidence: headless as FactoryEvidenceSnapshot,
+      submitPreparation: vi.fn() as never,
+      taskStarter: (async () => start) as never,
+    });
+    const drawer = within(screen.getByRole("complementary"));
+    await act(async () => { fireEvent.click(drawer.getByRole("button", { name: "Start thread to fix CI" })); });
+    expect(start).toHaveBeenCalledOnce();
+    expect(await drawer.findByText("Thread started", { selector: ".factory-next-step span" })).toBeVisible();
+    expect(drawer.queryByRole("button", { name: /Fix failing CI|Start thread/ })).toBeNull();
+  });
+
   it("starts PwrAgent's own managed review for a green, unreviewed PR instead of a chat message", async () => {
     const submit = vi.fn();
     const startReview = vi.fn(async () => ({ backend: "codex" as const, threadId: UUID_OWNER, reviewThreadId: "r1", turnId: "t1" }));
