@@ -511,6 +511,7 @@ describe("ManagedReviewService pending review starts", () => {
           });
           continue;
         }
+        activeTurnId = undefined;
         startsSucceed = command.starts;
         const candidates = model
           .map((record, index) => ({ record, index }))

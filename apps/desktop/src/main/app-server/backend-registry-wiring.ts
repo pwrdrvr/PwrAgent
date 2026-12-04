@@ -1661,6 +1661,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     isDispatchHeld: (entry) => restartGateHolds(ports.restartGate, {
       ...(entry.restartContinuation && entry.id ? { restartEntryId: entry.id } : {}),
     }, Date.now()),
+    onDispatchAvailable: (thread) => {
+      if (context.lifecycle.closed || ports.stoppingRunningTurnsForShutdown) return;
+      managedReviewService.scheduleDrainDeferredReviewStarts(thread);
+    },
     onLifecycle: async (event) => await ports.emitTurnQueueLifecycle(event),
   });
   initialize.push(() => {
@@ -1682,6 +1686,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           turn.backend,
           buildThreadIdentityKey(turn.backend, turn.threadId),
         );
+        managedReviewService.rebindDeferredReviewStartsForStartedTurn(turn);
+      }),
+    );
+    ports.unsubscribers.push(
+      context.turnState.onStartReservationReleased((threadId) => {
+        if (context.lifecycle.closed || ports.stoppingRunningTurnsForShutdown) return;
+        managedReviewService.scheduleDrainDeferredReviewStarts({ backend: "codex", threadId });
       }),
     );
     ports.unsubscribers.push(
