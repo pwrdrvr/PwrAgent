@@ -35,6 +35,9 @@ export const FEDERATION_BACKEND_METHODS = {
   inspectTokenMiserOutput: "backend.inspectTokenMiserOutput",
   analyzeThreadToolHistory: "backend.analyzeThreadToolHistory",
   readTranscriptImage: "backend.readTranscriptImage",
+  // Separate so an owner that predates covers answers method_not_found and
+  // the viewer keeps the plain file chip.
+  renderTranscriptPdfCover: "backend.renderTranscriptPdfCover",
   listSkills: "backend.listSkills",
   supportsMessagingPdfTools: "backend.supportsMessagingPdfTools",
   listBackends: "backend.listBackends",
@@ -221,6 +224,7 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.inspectTokenMiserOutput]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.analyzeThreadToolHistory]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.readTranscriptImage]: "thread_detail",
+  [FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.listSkills]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.supportsMessagingPdfTools]: "messaging_route",
   [FEDERATION_BACKEND_METHODS.listBackends]: "thread_detail",
@@ -430,6 +434,7 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.inspectTokenMiserOutput]: "deny",
   [FEDERATION_BACKEND_METHODS.analyzeThreadToolHistory]: "deny",
   [FEDERATION_BACKEND_METHODS.readTranscriptImage]: "deny",
+  [FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover]: "deny",
   [FEDERATION_BACKEND_METHODS.listSkills]: "deny",
   [FEDERATION_BACKEND_METHODS.supportsMessagingPdfTools]: "deny",
   [FEDERATION_BACKEND_METHODS.listBackends]: "deny",

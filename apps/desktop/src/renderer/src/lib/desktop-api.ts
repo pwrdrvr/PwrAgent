@@ -291,6 +291,10 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  RenderTranscriptPdfCoverRequest,
+  RenderTranscriptPdfCoverResponse,
+  OpenTranscriptPdfRequest,
+  OpenTranscriptPdfResponse,
   ListModelSettingsRecentsRequest,
   ListModelSettingsRecentsResponse,
   ListRecentFileReferencesRequest,
@@ -2313,6 +2317,14 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   renderComposerPdfPreview?: (
     request: RenderComposerPdfPreviewRequest,
   ) => Promise<RenderComposerPdfPreviewResponse>;
+  /** Render page one of a PDF the owner retained when it was sent. */
+  renderTranscriptPdfCover?: (
+    request: RenderTranscriptPdfCoverRequest,
+  ) => Promise<RenderTranscriptPdfCoverResponse>;
+  /** Open a sent PDF's retained copy in the default app. */
+  openTranscriptPdf?: (
+    request: OpenTranscriptPdfRequest,
+  ) => Promise<OpenTranscriptPdfResponse>;
   /** Recently referenced files for the reference picker's Files tab. */
   listRecentFileReferences?: (
     request?: ListRecentFileReferencesRequest,

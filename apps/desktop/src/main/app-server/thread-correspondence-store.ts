@@ -346,9 +346,17 @@ export class ThreadCorrespondenceStore {
           if (item.type === "image") return [{ type: "image" as const, url: item.url, alt: item.name }];
           return [];
         }),
-        ...record.input.flatMap((item) => item.type === "file" || item.type === "localFile"
-          ? [{ type: "file" as const, name: item.name ?? (item.type === "file" ? "Attachment" : item.path) }]
-          : []),
+        ...record.input.flatMap((item) => {
+          if (item.type === "file") return [{ type: "file" as const, name: item.name ?? "Attachment" }];
+          if (item.type === "localFile") return [{
+            type: "file" as const,
+            name: item.name ?? item.path,
+            ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+            ...(item.sizeBytes !== undefined ? { sizeBytes: item.sizeBytes } : {}),
+            path: item.path,
+          }];
+          return [];
+        }),
       ],
     };
   }

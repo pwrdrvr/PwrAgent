@@ -2,6 +2,11 @@ import { recordTranscriptAppend } from "./transcript-append";
 import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
 import {
+  codexFileReferenceMimeTypes,
+  codexMentionFilePart,
+  isCodexFileReferencePreamble,
+} from "@pwragent/shared/attached-file-references";
+import {
   hydrationLifecycleChanged,
   isAutoCompactionActive,
   isCurrentHydration,
@@ -6243,12 +6248,26 @@ function readTrimmedString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function messageContentFromUserItem(item: Record<string, unknown>): {
+/** Exported for its live-message test. */
+export function messageContentFromUserItem(item: Record<string, unknown>): {
   parts?: AppServerThreadMessageEntry["parts"];
   text: string;
 } {
   type MessagePart = NonNullable<AppServerThreadMessageEntry["parts"]>[number];
   const content = Array.isArray(item.content) ? item.content : [];
+  // Codex echoes PwrAgent's generated file list; keep its declared types for
+  // the mention parts and leave its text out of the operator's message.
+  const fileReferenceMimeTypes = new Map<string, string>();
+  for (const part of content) {
+    const record = part && typeof part === "object" && !Array.isArray(part)
+      ? part as Record<string, unknown> : undefined;
+    if (record?.type === "text" && typeof record.text === "string"
+      && isCodexFileReferencePreamble(record.text)) {
+      for (const [filePath, mimeType] of codexFileReferenceMimeTypes(record.text)) {
+        fileReferenceMimeTypes.set(filePath, mimeType);
+      }
+    }
+  }
   const parts: MessagePart[] = content
     .map((part): MessagePart | undefined => {
       if (!part || typeof part !== "object" || Array.isArray(part)) {
@@ -6257,7 +6276,23 @@ function messageContentFromUserItem(item: Record<string, unknown>): {
 
       const record = part as Record<string, unknown>;
       if (record.type === "text" && typeof record.text === "string") {
-        return { type: "text", text: record.text };
+        return isCodexFileReferencePreamble(record.text)
+          ? undefined
+          : { type: "text", text: record.text };
+      }
+      if (record.type === "mention") {
+        return codexMentionFilePart(record, fileReferenceMimeTypes);
+      }
+      if (record.type === "file" && typeof record.name === "string" && record.name) {
+        return {
+          type: "file",
+          name: record.name,
+          ...(typeof record.mimeType === "string" && record.mimeType
+            ? { mimeType: record.mimeType } : {}),
+          ...(typeof record.sizeBytes === "number" && Number.isFinite(record.sizeBytes)
+            ? { sizeBytes: record.sizeBytes } : {}),
+          ...(typeof record.path === "string" && record.path ? { path: record.path } : {}),
+        };
       }
 
       const imageUrl =

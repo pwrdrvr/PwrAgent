@@ -1,0 +1,164 @@
+import "@testing-library/jest-dom/vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  clearTranscriptPdfCoverCache,
+  TranscriptFileAttachment,
+} from "../TranscriptFileAttachment";
+import { TranscriptMessage } from "../TranscriptMessage";
+import { messageContentFromUserItem } from "../../../lib/useThreadSessionState";
+
+const retainedPdf = "/profiles/test/state/thread-assets/claude/t1/abc/Resume.pdf";
+const pdfPart = {
+  type: "file" as const,
+  name: "Resume.pdf",
+  mimeType: "application/pdf",
+  sizeBytes: 270 * 1024,
+  path: retainedPdf,
+};
+const cover = { dataUrl: "data:image/png;base64,AQID", width: 371, height: 480, pageCount: 3 };
+
+afterEach(() => {
+  clearTranscriptPdfCoverCache();
+});
+
+describe("TranscriptFileAttachment", () => {
+  it("shows a retained PDF's cover and page count, and opens the retained copy", async () => {
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    const { container } = render(
+      <TranscriptFileAttachment
+        desktopApi={{ openTranscriptPdf, renderTranscriptPdfCover }}
+        filePart={pdfPart}
+      />,
+    );
+
+    expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
+    expect(container.querySelector("img")).toHaveAttribute("src", cover.dataUrl);
+    expect(screen.getByText("Resume.pdf")).toHaveAttribute("data-tooltip", "Resume.pdf");
+    expect(renderTranscriptPdfCover).toHaveBeenCalledWith({ path: retainedPdf });
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Resume.pdf" }));
+    expect(openTranscriptPdf).toHaveBeenCalledWith({ path: retainedPdf });
+  });
+
+  it("does not offer to open a PDF before its cover proves the copy is local", () => {
+    const renderTranscriptPdfCover = vi.fn(() => new Promise<typeof cover>(() => undefined));
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    render(
+      <TranscriptFileAttachment
+        desktopApi={{ openTranscriptPdf, renderTranscriptPdfCover }}
+        filePart={pdfPart}
+      />,
+    );
+
+    expect(screen.getByText("Resume.pdf")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("draws a cached cover on the first render after a remount, without asking main again", async () => {
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const first = render(
+      <TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />,
+    );
+    await screen.findByText("PDF · 3 pages · 270 KB");
+    first.unmount();
+
+    const second = render(
+      <TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />,
+    );
+    expect(second.container.querySelector("img")).toHaveAttribute("src", cover.dataUrl);
+    expect(renderTranscriptPdfCover).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to a static chip on failure, and asks again on the next mount", async () => {
+    const renderTranscriptPdfCover = vi.fn()
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValueOnce(cover);
+    const first = render(
+      <TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />,
+    );
+    expect(await screen.findByText("application/pdf | 270 KB")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    first.unmount();
+
+    render(<TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
+    expect(renderTranscriptPdfCover).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["a file sent before paths were retained", { type: "file" as const, name: "notes.pdf" }],
+    ["a retained file that is not a PDF", {
+      type: "file" as const,
+      name: "deploy.command",
+      mimeType: "text/plain",
+      path: "/profiles/test/state/thread-assets/claude/t1/def/deploy.command",
+    }],
+  ])("keeps a static chip for %s", (_label, filePart) => {
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    render(
+      <TranscriptFileAttachment
+        desktopApi={{ openTranscriptPdf, renderTranscriptPdfCover }}
+        filePart={filePart}
+      />,
+    );
+
+    expect(screen.getByText(filePart.name)).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(renderTranscriptPdfCover).not.toHaveBeenCalled();
+  });
+});
+
+describe("sent files echoed by the backend", () => {
+  it("shows an ACP agent's replayed file reference as the file's cover card", async () => {
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    render(
+      <TranscriptMessage
+        parentThreadId="thread-1"
+        skills={[]}
+        desktopApi={{ renderTranscriptPdfCover } as never}
+        message={{
+          type: "message",
+          id: "acp-user",
+          role: "user",
+          text: "Tighten this",
+          parts: [{
+            type: "text",
+            text: `Tighten this\n[Local file reference: Resume.pdf (${retainedPdf}) | Type: application/pdf | Size: 270.0 KB]`,
+          }],
+        }}
+      />,
+    );
+
+    expect(await screen.findByText("PDF · 3 pages")).toBeInTheDocument();
+    expect(screen.queryByText(/Local file reference/)).not.toBeInTheDocument();
+    expect(screen.getByText("Tighten this")).toBeInTheDocument();
+    expect(renderTranscriptPdfCover).toHaveBeenCalledWith({ path: retainedPdf });
+  });
+
+  it("reads a live Codex echo as the operator's words and the sent file", () => {
+    expect(messageContentFromUserItem({
+      type: "userMessage",
+      content: [
+        {
+          type: "text",
+          text: [
+            "Files attached or referenced from PwrAgent are available locally for this turn:",
+            `- Resume.pdf: ${retainedPdf} (Type: application/pdf | Size: 270.0 KB)`,
+            "PwrAgent provided local path references rather than raw file payloads. Small validated text previews may appear above; use local tools to inspect files as needed.",
+          ].join("\n"),
+        },
+        { type: "text", text: "Tighten this" },
+        { type: "mention", name: "Resume.pdf", path: retainedPdf },
+      ],
+    })).toEqual({
+      text: "Tighten this",
+      parts: [
+        { type: "text", text: "Tighten this" },
+        { type: "file", name: "Resume.pdf", path: retainedPdf, mimeType: "application/pdf" },
+      ],
+    });
+  });
+});

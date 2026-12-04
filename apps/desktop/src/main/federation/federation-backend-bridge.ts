@@ -30,7 +30,12 @@ import {
   federationReviewRoute,
   type FederationBackendMethod,
 } from "@pwragent/federation/federation-backend-methods";
-import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
+import type {
+  LaunchpadCreationRequest,
+  LaunchpadCreationResponse,
+  RenderTranscriptPdfCoverRequest,
+  RenderTranscriptPdfCoverResponse,
+} from "@pwragent/shared/contracts/agent";
 export { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { ForgeReadError, type ForgeReadRequest } from "../pr-status/forge-tool-contract";
 import { THREAD_PR_WATCHES_UNSUPPORTED_MESSAGE } from "../pr-status/thread-pr-watches-federation";
@@ -893,6 +898,9 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   readTranscriptImage(
     request: FederationReadTranscriptImageRequest,
   ): Promise<FederatedTranscriptImageResponse>;
+  renderTranscriptPdfCover?(
+    request: RenderTranscriptPdfCoverRequest,
+  ): Promise<RenderTranscriptPdfCoverResponse>;
   supportsMessagingPdfTools?(request: { backend: AppServerBackendKind; threadId: string }): Promise<boolean>;
   listSkills(
     request?: AppServerListSkillsRequest,
@@ -1508,6 +1516,20 @@ export function registerFederationBackendHandlers(params: {
       await params.backend.readTranscriptImage(
         envelope.params as FederationReadTranscriptImageRequest,
       ),
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover,
+    async (envelope) => {
+      // A peer names only the path; the owner renders it only if it is one
+      // of its own threads' retained PDFs.
+      const request = envelope.params as Partial<RenderTranscriptPdfCoverRequest> | undefined;
+      if (!params.backend.renderTranscriptPdfCover) {
+        throw new Error("This instance cannot render attachment covers.");
+      }
+      return await params.backend.renderTranscriptPdfCover({
+        path: typeof request?.path === "string" ? request.path : "",
+      });
+    },
   );
   params.router.registerHandler(FEDERATION_BACKEND_METHODS.supportsMessagingPdfTools, async (envelope) =>
     await params.backend.supportsMessagingPdfTools?.(envelope.params as { backend: AppServerBackendKind; threadId: string }) ?? false);
@@ -2917,6 +2939,15 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<FederatedTranscriptImageResponse>({
       method: FEDERATION_BACKEND_METHODS.readTranscriptImage,
       params: request,
+    });
+  }
+
+  async renderTranscriptPdfCover(
+    request: RenderTranscriptPdfCoverRequest,
+  ): Promise<RenderTranscriptPdfCoverResponse> {
+    return await this.rpc.request<RenderTranscriptPdfCoverResponse>({
+      method: FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover,
+      params: { path: request.path },
     });
   }
 

@@ -466,6 +466,7 @@ import {
   rewriteFederatedTranscriptImageUrlsForRenderer,
   toFederatedTranscriptImageProtocolUrl,
 } from "../transcript-images";
+import { renderRetainedTranscriptPdfCover } from "../pdf/transcript-pdf-cover";
 import {
   readThreadForPeer,
   readTurnAssistantReplyForPeer,
@@ -8588,6 +8589,9 @@ function localBackendOperations(
     },
     async readTranscriptImage(request) {
       return await readTranscriptImageProtocolRequest(request.url);
+    },
+    async renderTranscriptPdfCover(request) {
+      return await renderRetainedTranscriptPdfCover(request);
     },
     async listSkills(
       request: AppServerListSkillsRequest = {},
