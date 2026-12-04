@@ -396,17 +396,33 @@ async function replayOperations(ops: readonly Op[]): Promise<{
 
 describe("auto-updater federation isolation & broadcast scaling model", () => {
   const originalNodeEnv = process.env.NODE_ENV;
+  const originalE2e = process.env.PWRAGENT_E2E;
+  const originalPlatform = process.platform;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    Object.defineProperty(process, "platform", {
+      configurable: true,
+      value: "darwin",
+    });
     process.env.NODE_ENV = "production";
+    delete process.env.PWRAGENT_E2E;
   });
 
   afterEach(() => {
+    Object.defineProperty(process, "platform", {
+      configurable: true,
+      value: originalPlatform,
+    });
     if (originalNodeEnv === undefined) {
       delete process.env.NODE_ENV;
     } else {
       process.env.NODE_ENV = originalNodeEnv;
+    }
+    if (originalE2e === undefined) {
+      delete process.env.PWRAGENT_E2E;
+    } else {
+      process.env.PWRAGENT_E2E = originalE2e;
     }
     allWindowsRef.current = [];
     _resetWindowChannelsForTests();
