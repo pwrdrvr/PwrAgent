@@ -104,8 +104,9 @@ Things to know when extending the audit:
   them read as one word: the Updated lens's section headers read "Pinned1"
   until `{" "}` went between their pieces. Whitespace-only text renders
   nothing inside a flex or grid container. Open the `aria-label` with that
-  run, then spell out what it means. `pinned-group.test.tsx` holds the
-  oracle, and the `updated-pinned-group` block gates it.
+  run, then spell out what it means. `pinned-group.test.tsx` and the
+  Directories header case in `sidebar.test.tsx` hold the oracle; the
+  `updated-pinned-group` and `directories-header-counts` blocks gate it.
 - **Keep runner state out of the audit.** A fixture with PRs reads a token
   from the runner's `gh`: at once when its thread is selected, and on the
   status poller's 15s ticks. Launch it with the forges off

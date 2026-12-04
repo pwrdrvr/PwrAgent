@@ -1201,6 +1201,26 @@ registerSharedAudit({
   },
 });
 
+// A Directories project header with activity counts. The Directories block's
+// fixture has no active or unread thread, so its headers carry no count, and
+// the counted header shipped failing `label-content-name-mismatch` there too.
+// The Star Map fixture's active threads link PwrAgent and PwrSnap, one each.
+registerSharedAudit({
+  key: "directories-header-counts",
+  title: "Directories project header with activity counts has no violations",
+  launch: (appearance) => launchAuditApp({ ...appearance, fixturePath: STAR_MAP_FIXTURE }),
+  exercise: async ({ window }, scan) => {
+    await window.getByRole("tab", { name: "directories" }).click();
+    // Anchored: a count adds ", 1, 1 active thread" after the project name.
+    const header = window.getByRole("button", { name: /^PwrAgent(,|$)/ });
+    // Precondition: with no drawn count this scan would gate nothing new.
+    await expect(header.locator("[data-active-thread-count]")).toHaveAttribute("data-active-thread-count", "1");
+    await expect(header).toHaveAccessibleName(/^PwrAgent, 1, 1 active thread\b/);
+    await window.mouse.move(0, 0);
+    await scan(window, "Directories project header with activity counts");
+  },
+});
+
 for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
   // Tangerine keeps its original titles so its results stay comparable.
   const colorThemeLabel = colorTheme ? `, ${colorTheme}` : "";
@@ -1760,8 +1780,8 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
         // substring by default and "Open new thread launchpad for PwrAgent"
         // is a sibling control on the same row. Anchored rather than `exact`
         // because the header's label is built by joining the directory name
-        // with its state (`[label, "not configured on this instance",
-        // activeCount, reviewCount].filter(Boolean).join(", ")`). `(,|$)`
+        // with what it shows and then its state (`[label, "Paused 1 2",
+        // "not configured on this instance", ...].filter(Boolean).join(", ")`). `(,|$)`
         // rather than `\b`, which only stops a WORD character — `^PwrAgent\b`
         // also matches a sibling checkout called "PwrAgent-docs".
         const directory = app.window.getByRole("button", {
