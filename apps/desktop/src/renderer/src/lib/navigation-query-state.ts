@@ -30,6 +30,8 @@ export type NavigationPageState = {
   request: NavigationQueryRequest;
   page?: NavigationQueryPage;
   pendingSequence: number;
+  /** Sequence of the read that produced `page` (preserved across cursor continuations of the same generation). */
+  acceptedSequence?: number;
   stale: boolean;
   error?: string;
   /** Exact ancestry cannot supply presentation after a failed authority read. */
@@ -129,7 +131,7 @@ export function navigationIdentityFromThreadKey(key: string, target?: Federation
 }
 
 export function createNavigationPageState(request: NavigationQueryRequest): NavigationPageState {
-  return { request, pendingSequence: 0, stale: false };
+  return { request, pendingSequence: 0, acceptedSequence: 0, stale: false };
 }
 
 export function beginNavigationPageRead(state: NavigationPageState): NavigationPageState {
@@ -189,7 +191,7 @@ export function applyNavigationPage(params: {
       || page.entries.length || page.directories?.length || page.modelGroups?.length) {
       throw new Error("Navigation range acknowledgment has no matching retained range.");
     }
-    return { ...state, stale: false, error: undefined, rebaselineRequired: false,
+    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, rebaselineRequired: false,
       page: { ...page, entries: previous.entries, directories: previous.directories,
         modelGroups: previous.modelGroups, rangeUnchanged: undefined } };
   }
@@ -198,7 +200,7 @@ export function applyNavigationPage(params: {
       || page.countsRevision !== previous.countsRevision || page.ownerEpoch !== previous.ownerEpoch) {
       throw new Error("Navigation unchanged response has no complete matching baseline.");
     }
-    return { ...state, stale: false, error: undefined };
+    return { ...state, acceptedSequence: sequence, stale: false, error: undefined };
   }
   if (cursor) {
     if (!previous || previous.nextCursor !== cursor || previous.queryKey !== page.queryKey
@@ -224,7 +226,7 @@ export function applyNavigationPage(params: {
       },
     };
   }
-  return { ...state, page, stale: false, error: undefined, rebaselineRequired: false, ancestryWithdrawn: undefined };
+  return { ...state, page, acceptedSequence: sequence, stale: false, error: undefined, rebaselineRequired: false, ancestryWithdrawn: undefined };
 }
 
 export function isNavigationCursorExpired(error: unknown): boolean {

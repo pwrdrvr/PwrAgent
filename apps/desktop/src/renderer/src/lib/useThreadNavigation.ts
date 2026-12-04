@@ -59,6 +59,12 @@ import {
 } from "../features/composer/launchpad-composer-scope";
 import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { loadedThreadRows, loadedDirectoryRows, indexLoadedThreadRows, indexLoadedDirectoryRows, type NavigationLoadedRows, type NavigationPresentedThread, type NavigationDirectoryView as NavigationDirectorySummary } from "./navigation-loaded-rows";
+import {
+  NavigationOptimisticOverlay,
+  buildNavigationThreadOverlayKey,
+  patchLoadedThreadFields,
+  type NavigationThreadFieldPatch,
+} from "./navigation-optimistic-overlay";
 import { readNavigationUnlinkPlan } from "./navigation-unlink-plan";
 import { readNavigationActionDetail, readNavigationActionThread } from "./navigation-action-authority";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "./launchpad-setup-progress";
@@ -4310,6 +4316,7 @@ export function useThreadNavigation(
     void setPinnedGroupCollapsedRequest?.({ collapsed }).catch(() => undefined);
   }, [setPinnedGroupCollapsedRequest, setPinnedGroupCollapsedState]);
 
+  const snapshotReadSequencesRef = useRef<() => Map<string, { request: unknown; sequence: number }>>(() => new Map());
   const releaseRetainedUnreadThread = useCallback((nextSelectionKey?: string): void => {
     const retainedThread = retainedUnreadThreadRef.current;
     if (!retainedThread) {
@@ -4321,6 +4328,11 @@ export function useThreadNavigation(
       return;
     }
 
+    optimisticOverlayRef.current?.recordEventPatch(
+      retainedThreadKey,
+      { field: "seen", inInbox: false, seenUpdatedAt: retainedThread.updatedAt },
+      snapshotReadSequencesRef.current(),
+    );
     setState((current) => ({
       ...current,
       rows: markThreadSeenInLoadedRows(current.rows, {
@@ -4409,7 +4421,9 @@ export function useThreadNavigation(
     selectedRef: selectedIdentity, selectedDirectoryKeys, removedDirectoryKeys, disclosedParents,
     draftRefs, startingAttentionRefs,
   });
-  const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation } = boundedNavigation;
+  const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation, snapshotReadSequences: boundedReadSequences } = boundedNavigation;
+  const snapshotReadSequences = useCallback(() => boundedReadSequences?.() ?? new Map(), [boundedReadSequences]);
+  snapshotReadSequencesRef.current = snapshotReadSequences;
   const snoozeWakeTimestamps = useMemo(() => {
     const timestamps: number[] = [];
     for (const directory of boundedNavigation.directories) {
@@ -4449,12 +4463,12 @@ export function useThreadNavigation(
   // Each resource's read when a command or event last patched a directory
   // row. A page from a read that began no later predates that patch.
   const directoryPatchReadsRef = useRef(new Map<string, ReadonlyMap<string, { request: unknown; sequence: number }>>());
-  // Each resource's read when a command or event last patched a thread's
-  // reactions. A page from a read that began no later predates that patch and
-  // must not roll reactions back after a completed write leaves the pending queue.
-  const threadReactionPatchReadsRef = useRef(
-    new Map<string, ReadonlyMap<string, { request: unknown; sequence: number }>>(),
-  );
+  // Causal sequence-watermark fence for optimistic and canonical thread field
+  // patches. Replaces ad-hoc reaction patch maps and covers pin, parent,
+  // subthreadsCollapsed, settled, snooze, and seen mutations across all resources.
+  const optimisticOverlayRef = useRef<NavigationOptimisticOverlay | undefined>(undefined);
+  optimisticOverlayRef.current ??= new NavigationOptimisticOverlay();
+  const optimisticOverlayOwnerRef = useRef<string | undefined>(undefined);
   // A read started after an optimistic patch can still precede the owner's
   // write. Keep that field until every in-flight pin command has answered.
   const pendingDirectoryPinsRef = useRef(new Map<string, number>());
@@ -4469,31 +4483,33 @@ export function useThreadNavigation(
     const byKey = new Map(rows.map((row) => [threadSummaryIdentityKey(row), row]));
     if (!rows.some((row) => resolveThreadParentKey(row, byKey) === key)) return false;
     const parentKey = resolveThreadParentKey(thread, byKey);
+    const liveReads = snapshotReadSequences();
     const resource = [...navigationResourcesRef.current.values()].find(({ state }) =>
       state.request.query.kind === "children"
       && navigationThreadSelectionKey(state.request.query.parent) === parentKey);
     if (!resource) return false;
+    const liveEntry = liveReads.get(resource.id);
     // Keep this row as the tray's bridge until its owning child page can
     // publish the replacement rows together. An eager removal loses the
     // grandchildren even after their durable relationships have been fixed.
     deferredArchiveRemovalsRef.current.set(key, { resourceId: resource.id,
-      request: resource.state.request, sequence: resource.state.pendingSequence });
+      request: liveEntry?.request ?? resource.state.request,
+      sequence: liveEntry?.sequence ?? resource.state.pendingSequence });
     return true;
-  }, []);
+  }, [snapshotReadSequences]);
   const noteDirectoryPatch = useCallback((directoryKeys: Iterable<string>): void => {
-    const reads = new Map([...navigationResourcesRef.current].map(([id, resource]) =>
-      [id, { request: resource.state.request, sequence: resource.state.pendingSequence }]));
+    const reads = snapshotReadSequences();
     for (const key of directoryKeys) directoryPatchReadsRef.current.set(key, reads);
-  }, []);
-  const noteThreadReactionPatch = useCallback((mutationKey: string): void => {
-    const reads = new Map([...navigationResourcesRef.current].map(([id, resource]) =>
-      [id, { request: resource.state.request, sequence: resource.state.pendingSequence }]));
-    threadReactionPatchReadsRef.current.set(mutationKey, reads);
-  }, []);
+  }, [snapshotReadSequences]);
   const [contextWindows] = useState(() => new NavigationContextWindows());
   const acceptedDefaultsRef = useRef<unknown>(undefined);
   const acceptedDraftHydrationRef = useRef<number | undefined>(undefined);
   useLayoutEffect(() => {
+    const currentOverlayOwner = rendererFederationTarget?.scope === "remote" ? rendererFederationTarget.instanceId : undefined;
+    if (optimisticOverlayOwnerRef.current !== currentOverlayOwner) {
+      optimisticOverlayOwnerRef.current = currentOverlayOwner;
+      optimisticOverlayRef.current?.clear();
+    }
     const pages = new Map([...boundedNavigation.resources].flatMap(([id, resource]) => resource.state.page ? [[id, resource.state.page] as const] : []));
     const changed = pages.size !== acceptedPages.size
       || [...pages].some(([id, page]) => acceptedPages.get(id) !== page)
@@ -4522,7 +4538,8 @@ export function useThreadNavigation(
         const page = resource?.state.page;
         if (!resource || !page || resource.state.stale || page.coverage.state !== "complete"
           || acceptedPages.get(pending.resourceId) === page
-          || (resource.state.request === pending.request && resource.state.pendingSequence <= pending.sequence)
+          || (resource.state.request === pending.request
+            && (resource.state.acceptedSequence ?? resource.state.pendingSequence) <= pending.sequence)
           || page.entries.some(({ row }) => threadSummaryIdentityKey(row) === key)) continue;
         suppressedArchivedThreadKeysRef.current.add(key);
         deferredArchiveRemovalsRef.current.delete(key);
@@ -4536,13 +4553,30 @@ export function useThreadNavigation(
         return [...page.directories ?? [], ...page.selectionDirectory ? [page.selectionDirectory] : []]
           .filter((directory) => {
             const patched = directoryPatchReadsRef.current.get(directory.key)?.get(id);
-            return !patched || patched.request !== state.request || state.pendingSequence > patched.sequence;
+            return !patched || patched.request !== state.request
+              || (state.acceptedSequence ?? state.pendingSequence) > patched.sequence;
           })
           .map((directory) => [directory.key, directory] as const);
       }));
       const pendingDirectoryPins = new Set(pendingDirectoryPinsRef.current.keys());
-      const retainedKeys = new Set([...pages.values(), ...boundedNavigation.selectionAncestry ? [boundedNavigation.selectionAncestry] : []]
-        .flatMap((page) => page.entries.map(({ row }) => threadSummaryIdentityKey(row))));
+      const retainedKeys = new Set([
+        ...[...pages.values(), ...boundedNavigation.selectionAncestry ? [boundedNavigation.selectionAncestry] : []]
+          .flatMap((page) => page.entries.map(({ row }) => threadSummaryIdentityKey(row))),
+        // An active exact selection read that has not delivered its first page
+        // yet (for example right after a lens switch) must not let an unrelated
+        // collection refresh drop the selected row for one frame before the
+        // exact page lands and restores it.
+        ...[...boundedNavigation.resources.values()]
+          .filter((resource) => !resource.state.page && !resource.state.error && resource.state.request.query.kind === "exact")
+          .flatMap((resource) => resource.state.request.query.kind === "exact"
+            ? resource.state.request.query.identities.map((ref) => navigationThreadSelectionKey(ref)) : []),
+      ]);
+      const hasLoadingCollection = resources.some((resource) =>
+        (!resource.state.page || resource.restoredFromCache)
+        && !resource.state.error
+        && (resource.state.request.query.kind === "lens"
+          || resource.state.request.query.kind === "directory"
+          || resource.state.request.query.kind === "children"));
       // Acceptance must publish even when reconciliation retains every row
       // and the loading flags are unchanged after a batched refresh.
       setAcceptedPages(pages);
@@ -4561,29 +4595,36 @@ export function useThreadNavigation(
       for (const key of directoryPatchReadsRef.current.keys()) {
         if (!directoryRows.has(key)) directoryPatchReadsRef.current.delete(key);
       }
-      if (threadReactionPatchReadsRef.current.size > 0) {
-        const retainedReactionKeys = new Set(
-          [...pages.values(), ...boundedNavigation.selectionAncestry ? [boundedNavigation.selectionAncestry] : []]
-            .flatMap((page) =>
-              page.entries.map(({ row }) =>
-                buildThreadReactionMutationKey(
-                  row.source,
-                  row.id,
-                  row.federation?.ref.target ?? rendererFederationTarget,
-                ),
-              ),
-            ),
-        );
-        for (const key of threadReactionPatchReadsRef.current.keys()) {
-          if (!retainedReactionKeys.has(key)) {
-            threadReactionPatchReadsRef.current.delete(key);
-          }
-        }
-      }
+      const changedResourceIdSet = new Set(changedPages.map(([id]) => id));
+      const acceptedResourceIdSet = new Set(pages.keys());
+      const applyOptimisticOverlay = optimisticOverlayRef.current?.captureFoldApplier(
+        boundedNavigation.resources,
+        changedResourceIdSet,
+      );
+      optimisticOverlayRef.current?.reconcileAcceptedResources(
+        boundedNavigation.resources,
+        changedResourceIdSet,
+        acceptedResourceIdSet,
+      );
+      const retainedMoveFencedKeys = optimisticOverlayRef.current?.retainedMoveFencedKeys();
       setState((current) => {
+        const previousOwner = current.rows?.federationTarget?.scope === "remote" ? current.rows.federationTarget.instanceId : undefined;
+        const currentOwner = rendererFederationTarget?.scope === "remote" ? rendererFederationTarget.instanceId : undefined;
+        const sameOwner = previousOwner === currentOwner;
         // Unchanged resource pages must not roll back canonical row events or
-        // resurrect tombstones when another resource finishes loading.
-        const threadRows = new Map([...current.rows?.threadRows ?? []].filter(([key]) => retainedKeys.has(key)));
+        // resurrect tombstones when another resource finishes loading. While a
+        // newly demanded collection on the same owner has not delivered its
+        // first page yet, defer pruning so shared rows never drop for a frame
+        // before that collection lands and restores them.
+        const threadRows = new Map(
+          [...current.rows?.threadRows ?? []].filter(
+            ([key]) =>
+              !suppressedArchivedThreadKeysRef.current.has(key)
+              && ((sameOwner && hasLoadingCollection)
+                || retainedKeys.has(key)
+                || Boolean(retainedMoveFencedKeys?.has(key))),
+          ),
+        );
         // Local query resources own viewer pin ranks. Remote exact context
         // supplies thread metadata but cannot import the owner's pin order.
         const orderedPages = [...changedPages].sort(([left], [right]) =>
@@ -4637,52 +4678,15 @@ export function useThreadNavigation(
               presentedRow = { ...presentedRow, title: observedName.threadName, titleSource: observedName.titleSource };
             }
           }
-          if (
-            pendingThreadReactionsRef.current.size > 0
-            || threadReactionPatchReadsRef.current.size > 0
-          ) {
-            const mutationKey = buildThreadReactionMutationKey(
-              presentedRow.source,
-              presentedRow.id,
-              presentedRow.federation?.ref.target ?? rendererFederationTarget,
-            );
-            const pendingReactions =
-              pendingThreadReactionsRef.current.get(mutationKey)?.pending;
-            const resourceState = boundedNavigation.resources.get(id)?.state;
-            const patchedRead =
-              threadReactionPatchReadsRef.current.get(mutationKey)?.get(id);
-            const pagePredatesReactionPatch = Boolean(
-              patchedRead
-              && resourceState
-              && patchedRead.request === resourceState.request
-              && resourceState.pendingSequence <= patchedRead.sequence,
-            );
-            const hasPendingReactions = Boolean(
-              pendingReactions && pendingReactions.length > 0,
-            );
-            if (previous !== undefined && (pagePredatesReactionPatch || hasPendingReactions)) {
-              presentedRow = {
-                ...presentedRow,
-                reactions: previous.reactions,
-              };
-            } else if (hasPendingReactions && pendingReactions) {
-              presentedRow = {
-                ...presentedRow,
-                reactions: applyPendingThreadReactions(
-                  presentedRow.reactions ?? [],
-                  pendingReactions,
-                ),
-              };
-            }
+          if (applyOptimisticOverlay) {
+            presentedRow = applyOptimisticOverlay(key, presentedRow, id);
           }
           if (!suppressedArchivedThreadKeysRef.current.has(key)) threadRows.set(key, presentedRow);
         }
         for (const key of suppressedArchivedThreadKeysRef.current) threadRows.delete(key);
         const nextDirectoryRows = new Map(directoryRows);
         const selectedDirectoryKey = getLaunchpadSelectionDirectoryKey(selectedItemKeyRef.current);
-        const previousOwner = current.rows?.federationTarget?.scope === "remote" ? current.rows.federationTarget.instanceId : undefined;
-        const currentOwner = rendererFederationTarget?.scope === "remote" ? rendererFederationTarget.instanceId : undefined;
-        if (selectedDirectoryKey && previousOwner === currentOwner && !removedDirectoryKeysRef.current.has(selectedDirectoryKey)) {
+        if (selectedDirectoryKey && sameOwner && !removedDirectoryKeysRef.current.has(selectedDirectoryKey)) {
           const previous = current.rows?.directoryRows.get(selectedDirectoryKey);
           const descriptor = nextDirectoryRows.get(selectedDirectoryKey);
           if (previous) nextDirectoryRows.set(selectedDirectoryKey, descriptor
@@ -5126,6 +5130,16 @@ export function useThreadNavigation(
       }
       if (method === "navigation/thread/seen" && federationTargetsEqual(event.federationTarget, windowTarget)) {
         const params = event.notification.params as { threadId: string; seenUpdatedAt?: number };
+        const threadKey = buildNavigationThreadOverlayKey({
+          backend: event.backend,
+          federationTarget: event.federationTarget,
+          threadId: params.threadId,
+        });
+        optimisticOverlayRef.current?.recordEventPatch(
+          threadKey,
+          { field: "seen", inInbox: false, seenUpdatedAt: params.seenUpdatedAt },
+          snapshotReadSequences(),
+        );
         setState((current) => {
           const rows = markThreadSeenInLoadedRows(current.rows, {
             backend: event.backend, federationTarget: event.federationTarget, ...params,
@@ -5183,7 +5197,9 @@ export function useThreadNavigation(
           || method === "thread/parent/set"
           || method === "thread/parent/cleared"
           || method === "thread/subthreadOrder/updated"
-          || method === "thread/subthreadsCollapsed/updated");
+          || method === "thread/subthreadsCollapsed/updated"
+          || method === "thread/settled/updated"
+          || method === "thread/snooze/updated");
       if (remoteThreadStatePassthrough && navigationQueryEventRequiresRefresh(method, event.notification.params)) {
         // Viewer pages also contain mounted remote identities. A peer event
         // invalidates their in-flight baseline before its canonical patch lands.
@@ -5383,13 +5399,22 @@ export function useThreadNavigation(
           threadId,
           event.federationTarget,
         );
-        noteThreadReactionPatch(mutationKey);
         const pendingReactions =
           pendingThreadReactionsRef.current.get(mutationKey)?.pending;
         const effectiveReactions =
           pendingReactions && pendingReactions.length > 0
             ? applyPendingThreadReactions(reactions, pendingReactions)
             : reactions;
+        const threadKey = buildNavigationThreadOverlayKey({
+          backend: event.backend,
+          federationTarget: event.federationTarget,
+          threadId,
+        });
+        optimisticOverlayRef.current?.recordEventPatch(
+          threadKey,
+          { field: "reactions", reactions: effectiveReactions },
+          snapshotReadSequences(),
+        );
         setState((current) => ({
           ...current,
           rows: updateThreadReactionsInLoadedRows(current.rows, {
@@ -5953,15 +5978,22 @@ export function useThreadNavigation(
           threadId: string;
           pinnedRank: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadPinInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            pinnedRank,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "pin", pinnedRank },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadPinInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              pinnedRank,
+            }),
+          }));
+        }
         return;
       }
 
@@ -5969,15 +6001,22 @@ export function useThreadNavigation(
         const { threadId } = event.notification.params as {
           threadId: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadPinInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            pinnedRank: undefined,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "pin", pinnedRank: undefined },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadPinInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              pinnedRank: undefined,
+            }),
+          }));
+        }
         return;
       }
 
@@ -5985,12 +6024,21 @@ export function useThreadNavigation(
         const { pinnedRanks } = event.notification.params as {
           pinnedRanks: Record<string, string>;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadPinsInLoadedRows(current.rows, {
-            pinnedRanksByThreadKey: pinnedRanks,
-          }),
-        }));
+        const reads = snapshotReadSequences();
+        const admittedRanks: Record<string, string> = {};
+        for (const [key, pinnedRank] of Object.entries(pinnedRanks)) {
+          if (optimisticOverlayRef.current?.recordEventPatch(key, { field: "pin", pinnedRank }, reads) ?? true) {
+            admittedRanks[key] = pinnedRank;
+          }
+        }
+        if (Object.keys(admittedRanks).length > 0) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadPinsInLoadedRows(current.rows, {
+              pinnedRanksByThreadKey: admittedRanks,
+            }),
+          }));
+        }
         return;
       }
 
@@ -6006,17 +6054,24 @@ export function useThreadNavigation(
           parentThreadBackend?: AppServerBackendKind;
           parentThreadInstanceId?: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadParentInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            parentThreadId,
-            parentThreadBackend,
-            parentThreadInstanceId,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "parent", parentThreadId, parentThreadBackend, parentThreadInstanceId },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadParentInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              parentThreadId,
+              parentThreadBackend,
+              parentThreadInstanceId,
+            }),
+          }));
+        }
         scheduleEventRefresh();
         return;
       }
@@ -6025,16 +6080,23 @@ export function useThreadNavigation(
         const { threadId } = event.notification.params as {
           threadId: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadParentInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            parentThreadId: undefined,
-            parentThreadBackend: undefined,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadParentInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              parentThreadId: undefined,
+              parentThreadBackend: undefined,
+            }),
+          }));
+        }
         scheduleEventRefresh();
         return;
       }
@@ -6051,15 +6113,90 @@ export function useThreadNavigation(
           parentThreadId: string;
           collapsed: boolean;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId: parentThreadId }),
+          { field: "subthreadsCollapsed", collapsed },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              parentThreadId,
+              collapsed,
+            }),
+          }));
+        }
+        return;
+      }
+
+      if (method === "thread/settled/updated") {
+        const params = event.notification.params as {
+          threadId: string;
+          settledAt?: number;
+          threadIds?: string[];
+        };
+        const ids = params.threadIds?.length ? params.threadIds : [params.threadId];
+        const reads = snapshotReadSequences();
+        const patchesByKey = new Map<string, NavigationThreadFieldPatch[]>();
+        for (const id of ids) {
+          const threadKey = buildNavigationThreadOverlayKey({
             backend: event.backend,
             federationTarget: event.federationTarget,
-            parentThreadId,
-            collapsed,
-          }),
-        }));
+            threadId: id,
+          });
+          const patches: NavigationThreadFieldPatch[] = [{ field: "settled", settledAt: params.settledAt }];
+          if (params.settledAt !== undefined) {
+            patches.push(
+              { field: "pin", pinnedRank: undefined },
+              { field: "snooze", snoozedUntil: undefined, snoozedAt: undefined },
+            );
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          patchesByKey.set(threadKey, patches);
+        }
+        setState((current) => {
+          const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+          return rows === current.rows ? current : { ...current, rows };
+        });
+        return;
+      }
+
+      if (method === "thread/snooze/updated") {
+        const params = event.notification.params as {
+          threadId: string;
+          snoozedUntil?: number;
+          snoozedAt?: number;
+          threadIds?: string[];
+        };
+        const ids = params.threadIds?.length ? params.threadIds : [params.threadId];
+        const reads = snapshotReadSequences();
+        const patchesByKey = new Map<string, NavigationThreadFieldPatch[]>();
+        for (const id of ids) {
+          const threadKey = buildNavigationThreadOverlayKey({
+            backend: event.backend,
+            federationTarget: event.federationTarget,
+            threadId: id,
+          });
+          const patches: NavigationThreadFieldPatch[] = [
+            { field: "snooze", snoozedUntil: params.snoozedUntil, snoozedAt: params.snoozedAt },
+          ];
+          if (params.snoozedUntil !== undefined) {
+            patches.push({ field: "settled", settledAt: undefined });
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          patchesByKey.set(threadKey, patches);
+        }
+        setState((current) => {
+          const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+          return rows === current.rows ? current : { ...current, rows };
+        });
         return;
       }
 
@@ -6184,7 +6321,7 @@ export function useThreadNavigation(
     contextWindows,
     updateArchivedThreadKey,
     noteDirectoryPatch,
-    noteThreadReactionPatch,
+    snapshotReadSequences,
     setSelectedItemKey,
     backgroundCleanupReport,
     presentArchiveCleanup,
@@ -7007,6 +7144,14 @@ export function useThreadNavigation(
         threadId: thread.id,
         seenUpdatedAt: thread.updatedAt,
       }));
+      const seenReads = snapshotReadSequences();
+      for (const thread of markedThreads) {
+        optimisticOverlayRef.current?.recordEventPatch(
+          threadSummaryIdentityKey(thread),
+          { field: "seen", inInbox: false, seenUpdatedAt: thread.updatedAt },
+          seenReads,
+        );
+      }
       setState((current) => ({
         ...current,
         rows: markThreadsSeenInLoadedRows(current.rows, seenThreads),
@@ -7026,7 +7171,7 @@ export function useThreadNavigation(
         current && markedThreadKeys.has(current) ? undefined : current,
       );
     },
-    [markThreadSeen, snoozeClockNow, submittedSeenUpdatedAtByThreadKeyRef],
+    [markThreadSeen, snapshotReadSequences, snoozeClockNow, submittedSeenUpdatedAtByThreadKeyRef],
   );
 
   const markThreadUnread = useCallback(
@@ -7059,6 +7204,11 @@ export function useThreadNavigation(
           ? undefined
           : current,
       );
+      optimisticOverlayRef.current?.recordEventPatch(
+        threadKey,
+        { field: "seen", inInbox: true, seenUpdatedAt },
+        snapshotReadSequences(),
+      );
       setState((current) => ({
         ...current,
         rows: markThreadUnreadInLoadedRows(current.rows, {
@@ -7069,7 +7219,7 @@ export function useThreadNavigation(
         }),
       }));
     },
-    [markThreadSeen, manuallySelectedThreadKeysRef, submittedSeenUpdatedAtByThreadKeyRef],
+    [markThreadSeen, manuallySelectedThreadKeysRef, snapshotReadSequences, submittedSeenUpdatedAtByThreadKeyRef],
   );
 
   const showThread = useCallback(
@@ -9845,6 +9995,23 @@ export function useThreadNavigation(
         ? threadSummaryIdentityKey(optimisticThreadRef.current)
         : undefined;
       const rowsAtRemoval = stateRef.current.rows;
+      const ungroupedChildKeys: string[] = [];
+      if (!options?.includeSubthreads && !deferRemoval && rowsAtRemoval) {
+        const rows = loadedThreadRows(rowsAtRemoval);
+        const byKey = new Map(rows.map((row) => [threadSummaryIdentityKey(row), row]));
+        const reads = snapshotReadSequences();
+        for (const row of rows) {
+          if (resolveThreadParentKey(row, byKey) !== threadKey) continue;
+          const childKey = threadSummaryIdentityKey(row);
+          if (targetThreadKeys.has(childKey)) continue;
+          ungroupedChildKeys.push(childKey);
+          optimisticOverlayRef.current?.beginOptimistic(
+            childKey,
+            { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+            reads,
+          );
+        }
+      }
 
       for (const targetKey of targetThreadKeys) {
         updateArchivedThreadKey(targetKey, true);
@@ -9986,8 +10153,34 @@ export function useThreadNavigation(
           throw failures.length === 1 ? error : new Error(`${failures.length} archive operations failed. ${error instanceof Error ? error.message : String(error)}`);
         }
         archiveTarget = undefined;
+        if (ungroupedChildKeys.length > 0) {
+          const settledReads = snapshotReadSequences();
+          for (const childKey of ungroupedChildKeys) {
+            optimisticOverlayRef.current?.settleOptimistic(
+              childKey,
+              { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+              settledReads,
+            );
+          }
+        }
         await refreshAfterArchive(undefined, undefined, false, refreshOptions);
       } catch (error) {
+        if (ungroupedChildKeys.length > 0) {
+          if (archivedKeys.has(threadKey)) {
+            const settledReads = snapshotReadSequences();
+            for (const childKey of ungroupedChildKeys) {
+              optimisticOverlayRef.current?.settleOptimistic(
+                childKey,
+                { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+                settledReads,
+              );
+            }
+          } else {
+            for (const childKey of ungroupedChildKeys) {
+              optimisticOverlayRef.current?.abortOptimistic(childKey, "parent");
+            }
+          }
+        }
         for (const targetKey of targetThreadKeys) {
           if (!archivedKeys.has(targetKey)) {
             updateArchivedThreadKey(targetKey, false);
@@ -10012,6 +10205,7 @@ export function useThreadNavigation(
       removeRemoteThreadPinRequest,
       resetLockedArchiveWorktrees,
       setSelectedItemKey,
+      snapshotReadSequences,
     ]
   );
 
@@ -10409,6 +10603,11 @@ export function useThreadNavigation(
         thread.id,
         federationTarget,
       );
+      const threadKey = buildNavigationThreadOverlayKey({
+        backend: thread.source,
+        federationTarget,
+        threadId: thread.id,
+      });
       const mutationId = nextReactionMutationIdRef.current++;
       let queue = pendingThreadReactionsRef.current.get(mutationKey);
       if (!queue) {
@@ -10416,7 +10615,16 @@ export function useThreadNavigation(
         pendingThreadReactionsRef.current.set(mutationKey, queue);
       }
       queue.pending.push({ id: mutationId, emoji, present });
-      noteThreadReactionPatch(mutationKey);
+      const baseReactions = optimisticOverlayRef.current?.getInFlightReactions(threadKey)
+        ?? stateRef.current.rows?.threadRows.get(threadKey)?.reactions
+        ?? thread.reactions
+        ?? [];
+      const optimisticReactions = applyPendingThreadReactions(baseReactions, [{ emoji, present }]);
+      optimisticOverlayRef.current?.beginOptimistic(
+        threadKey,
+        { field: "reactions", reactions: optimisticReactions },
+        snapshotReadSequences(),
+      );
 
       // Optimistic update computed from live loaded rows so rapid multi-select
       // toggles compose cleanly even within the same render tick.
@@ -10462,12 +10670,16 @@ export function useThreadNavigation(
           if (!mountedRef.current) {
             return;
           }
-          noteThreadReactionPatch(mutationKey);
           // Reconcile with the authoritative server response while preserving
           // any newer toggles still queued behind this mutation.
           const reconciled = remaining.length > 0
             ? applyPendingThreadReactions(result.reactions, remaining)
             : result.reactions;
+          optimisticOverlayRef.current?.settleOptimistic(
+            threadKey,
+            { field: "reactions", reactions: reconciled },
+            snapshotReadSequences(),
+          );
           setState((current) => ({
             ...current,
             rows: updateThreadReactionsInLoadedRows(current.rows, {
@@ -10479,6 +10691,7 @@ export function useThreadNavigation(
           }));
         } catch {
           removePending();
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "reactions");
           // On failure, fall back to the next snapshot poll.
         }
       };
@@ -10491,7 +10704,7 @@ export function useThreadNavigation(
       );
       await task;
     },
-    [noteThreadReactionPatch, setThreadReactionRequest],
+    [setThreadReactionRequest, snapshotReadSequences],
   );
 
   const setThreadLock = useCallback(
@@ -10582,6 +10795,14 @@ export function useThreadNavigation(
           }),
         }));
       };
+      const optimisticUnpin = !pinned;
+      const pinToken = optimisticUnpin
+        ? optimisticOverlayRef.current?.beginOptimistic(
+            threadKey,
+            { field: "pin", pinnedRank: undefined },
+            snapshotReadSequences(),
+          )
+        : undefined;
       applyPinRank(pinned ? thread.pinnedRank : undefined);
 
       try {
@@ -10601,7 +10822,19 @@ export function useThreadNavigation(
             pinned,
           });
           invalidateNavigation();
-          applyPinRank(result.pinnedRank);
+          const isLatest = optimisticUnpin
+            ? (optimisticOverlayRef.current?.settleOptimistic(
+                threadKey,
+                { field: "pin", pinnedRank: result.pinnedRank },
+                snapshotReadSequences(),
+                pinToken,
+              ) ?? true)
+            : (optimisticOverlayRef.current?.recordEventPatch(
+                threadKey,
+                { field: "pin", pinnedRank: result.pinnedRank },
+                snapshotReadSequences(),
+              ) ?? true);
+          if (isLatest) applyPinRank(result.pinnedRank);
           return;
         }
         const result = await setThreadPinRequest({
@@ -10611,8 +10844,23 @@ export function useThreadNavigation(
           pinned,
         });
         invalidateNavigation();
-        applyPinRank(result.pinnedRank);
+        const isLatest = optimisticUnpin
+          ? (optimisticOverlayRef.current?.settleOptimistic(
+              threadKey,
+              { field: "pin", pinnedRank: result.pinnedRank },
+              snapshotReadSequences(),
+              pinToken,
+            ) ?? true)
+          : (optimisticOverlayRef.current?.recordEventPatch(
+              threadKey,
+              { field: "pin", pinnedRank: result.pinnedRank },
+              snapshotReadSequences(),
+            ) ?? true);
+        if (isLatest) applyPinRank(result.pinnedRank);
       } catch (error) {
+        if (optimisticUnpin) {
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "pin");
+        }
         // Never cleared at the start of a pin: the sidebar pins a selection
         // one call per thread, and a later success must not hide an earlier
         // failure. A new failure replaces it; the operator dismisses it.
@@ -10626,6 +10874,7 @@ export function useThreadNavigation(
       setRemoteThreadLocalPinRequest,
       setThreadPinRequest,
       invalidateNavigation,
+      snapshotReadSequences,
     ],
   );
 
@@ -10648,6 +10897,10 @@ export function useThreadNavigation(
           move,
         });
         invalidateNavigation();
+        const reads = snapshotReadSequences();
+        for (const [key, pinnedRank] of Object.entries(result.pinnedRanks)) {
+          optimisticOverlayRef.current?.recordEventPatch(key, { field: "pin", pinnedRank }, reads);
+        }
         setState((current) => ({
           ...current,
           rows: updateThreadPinsInLoadedRows(current.rows, {
@@ -10659,7 +10912,7 @@ export function useThreadNavigation(
         await refresh();
       }
     },
-    [refresh, publishThreadActionError, reorderThreadPinsRequest, invalidateNavigation],
+    [refresh, publishThreadActionError, reorderThreadPinsRequest, invalidateNavigation, snapshotReadSequences],
   );
 
   const setThreadParent = useCallback(
@@ -10674,6 +10927,7 @@ export function useThreadNavigation(
       }
       const federationTarget = thread.federation?.ref.target
         ?? readRendererFederationTarget();
+      const threadKey = threadSummaryIdentityKey(thread);
 
       let parentThreadInstanceId: string | undefined;
       if (
@@ -10692,6 +10946,11 @@ export function useThreadNavigation(
         }
       }
 
+      const parentToken = optimisticOverlayRef.current?.beginOptimistic(
+        threadKey,
+        { field: "parent", parentThreadId, parentThreadBackend, parentThreadInstanceId },
+        snapshotReadSequences(),
+      );
       setState((current) => ({
         ...current,
         rows: updateThreadParentInLoadedRows(current.rows, {
@@ -10713,19 +10972,33 @@ export function useThreadNavigation(
           parentThreadBackend,
           ...(parentThreadInstanceId ? { parentThreadInstanceId } : {}),
         });
-        setState((current) => ({
-          ...current,
-          rows: updateThreadParentInLoadedRows(current.rows, {
-            backend: result.backend,
-            federationTarget,
-            threadId: result.threadId,
+        const isLatest = optimisticOverlayRef.current?.settleOptimistic(
+          threadKey,
+          {
+            field: "parent",
             parentThreadId: result.parentThreadId,
             parentThreadBackend: result.parentThreadBackend,
             parentThreadInstanceId: result.parentThreadInstanceId,
-          }),
-        }));
+          },
+          snapshotReadSequences(),
+          parentToken,
+        ) ?? true;
+        if (isLatest) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadParentInLoadedRows(current.rows, {
+              backend: result.backend,
+              federationTarget,
+              threadId: result.threadId,
+              parentThreadId: result.parentThreadId,
+              parentThreadBackend: result.parentThreadBackend,
+              parentThreadInstanceId: result.parentThreadInstanceId,
+            }),
+          }));
+        }
         return true;
       } catch (error) {
+        optimisticOverlayRef.current?.abortOptimistic(threadKey, "parent");
         // Not cleared at the start: the sidebar's fallback unlinks a
         // selection one call per thread, like a bulk pin.
         publishThreadActionError(
@@ -10736,7 +11009,7 @@ export function useThreadNavigation(
         return false;
       }
     },
-    [desktopApi, refresh, publishThreadActionError, setThreadParentRequest],
+    [desktopApi, refresh, publishThreadActionError, setThreadParentRequest, snapshotReadSequences],
   );
 
   const unlinkThreads = useCallback(
@@ -10761,6 +11034,11 @@ export function useThreadNavigation(
           await setThreadParentRequest({ backend: thread.source, threadId: thread.id,
             federationTarget: target, expectedParent });
           invalidateNavigation();
+          optimisticOverlayRef.current?.recordEventPatch(
+            threadSummaryIdentityKey(thread),
+            { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+            snapshotReadSequences(),
+          );
           setState((current) => ({ ...current, rows: updateThreadParentInLoadedRows(current.rows, {
             backend: thread.source, threadId: thread.id, federationTarget: target,
           }) }));
@@ -10776,6 +11054,10 @@ export function useThreadNavigation(
           const result = await reorderThreadPinsRequest!({ federationTarget: windowTarget ?? { scope: "local" },
             move: { key: threadSummaryIdentityKey(thread), anchorKey: pinBefore, placement: "before" } });
           invalidateNavigation();
+          const pinReads = snapshotReadSequences();
+          for (const [key, pinnedRank] of Object.entries(result.pinnedRanks)) {
+            optimisticOverlayRef.current?.recordEventPatch(key, { field: "pin", pinnedRank }, pinReads);
+          }
           setState((current) => ({ ...current, rows: updateThreadPinsInLoadedRows(current.rows, {
             pinnedRanksByThreadKey: result.pinnedRanks,
           }) }));
@@ -10786,7 +11068,7 @@ export function useThreadNavigation(
       await refresh();
     },
     [desktopApi, refresh, invalidateNavigation, publishThreadActionError, reorderThreadPinsRequest,
-      setThreadParentRequest, setThreadPinRequest, setRemoteThreadLocalPinRequest],
+      setThreadParentRequest, setThreadPinRequest, setRemoteThreadLocalPinRequest, snapshotReadSequences],
   );
 
   const updateSubthreadOrder = useCallback(
@@ -10833,7 +11115,13 @@ export function useThreadNavigation(
       }
       const federationTarget = parent.federation?.ref.target
         ?? readRendererFederationTarget();
+      const parentKey = threadSummaryIdentityKey(parent);
 
+      const collapsedToken = optimisticOverlayRef.current?.beginOptimistic(
+        parentKey,
+        { field: "subthreadsCollapsed", collapsed },
+        snapshotReadSequences(),
+      );
       setState((current) => ({
         ...current,
         rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
@@ -10852,21 +11140,30 @@ export function useThreadNavigation(
           parentThreadId: parent.id,
           collapsed,
         });
-        setState((current) => ({
-          ...current,
-          rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
-            backend: result.backend,
-            federationTarget,
-            parentThreadId: result.parentThreadId,
-            collapsed: result.collapsed,
-          }),
-        }));
+        const isLatest = optimisticOverlayRef.current?.settleOptimistic(
+          parentKey,
+          { field: "subthreadsCollapsed", collapsed: result.collapsed },
+          snapshotReadSequences(),
+          collapsedToken,
+        ) ?? true;
+        if (isLatest) {
+          setState((current) => ({
+            ...current,
+            rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
+              backend: result.backend,
+              federationTarget,
+              parentThreadId: result.parentThreadId,
+              collapsed: result.collapsed,
+            }),
+          }));
+        }
       } catch (error) {
+        optimisticOverlayRef.current?.abortOptimistic(parentKey, "subthreadsCollapsed");
         publishThreadActionError("save-collapsed", error);
         await refresh(threadSummaryIdentityKey(parent));
       }
     },
-    [refresh, publishThreadActionError, setSubthreadsCollapsedRequest],
+    [refresh, publishThreadActionError, setSubthreadsCollapsedRequest, snapshotReadSequences],
   );
 
   const setThreadAgent = useCallback(
@@ -11120,13 +11417,33 @@ export function useThreadNavigation(
           }
         }
         invalidateNavigation();
+        if (!response.refusal) {
+          const threadKey = threadSummaryIdentityKey(thread);
+          const reads = snapshotReadSequences();
+          const patches: NavigationThreadFieldPatch[] = [{ field: "settled", settledAt: response.settledAt }];
+          if (response.settledAt !== undefined) {
+            patches.push(
+              { field: "pin", pinnedRank: undefined },
+              { field: "snooze", snoozedUntil: undefined, snoozedAt: undefined },
+              { field: "seen", inInbox: false, seenUpdatedAt: thread.updatedAt },
+            );
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          const patchesByKey = new Map([[threadKey, patches]]);
+          setState((current) => {
+            const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+            return rows === current.rows ? current : { ...current, rows };
+          });
+        }
         return response;
       } catch (error) {
         publishThreadActionError("settle-thread", error);
         return undefined;
       }
     },
-    [invalidateNavigation, publishThreadActionError, removeRemoteThreadPinRequest, setThreadSettledRequest],
+    [invalidateNavigation, publishThreadActionError, removeRemoteThreadPinRequest, setThreadSettledRequest, snapshotReadSequences],
   );
 
   const setThreadSnooze = useCallback(
@@ -11152,13 +11469,31 @@ export function useThreadNavigation(
           publishThreadActionError("snooze-thread", new Error(message));
         }
         invalidateNavigation();
+        if (!response.refusal) {
+          const threadKey = threadSummaryIdentityKey(thread);
+          const reads = snapshotReadSequences();
+          const patches: NavigationThreadFieldPatch[] = [
+            { field: "snooze", snoozedUntil: response.snoozedUntil, snoozedAt: response.snoozedAt },
+          ];
+          if (response.snoozedUntil !== undefined) {
+            patches.push({ field: "settled", settledAt: undefined });
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          const patchesByKey = new Map([[threadKey, patches]]);
+          setState((current) => {
+            const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+            return rows === current.rows ? current : { ...current, rows };
+          });
+        }
         return response;
       } catch (error) {
         publishThreadActionError("snooze-thread", error);
         return undefined;
       }
     },
-    [invalidateNavigation, publishThreadActionError, setThreadSnoozeRequest],
+    [invalidateNavigation, publishThreadActionError, setThreadSnoozeRequest, snapshotReadSequences],
   );
 
   const settleDirectoryUnpinned = useCallback(
