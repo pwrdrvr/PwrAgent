@@ -23,7 +23,7 @@ export type NavigationThreadFieldPatch =
   | { field: "subthreadsCollapsed"; collapsed: boolean }
   | { field: "settled"; settledAt: number | undefined }
   | { field: "snooze"; snoozedUntil: number | undefined; snoozedAt: number | undefined }
-  | { field: "seen"; inInbox: boolean; seenUpdatedAt: number | undefined };
+  | { field: "seen"; inInbox: boolean; seenUpdatedAt: number | undefined; lastSeenAt?: number };
 
 export type NavigationThreadFieldName = NavigationThreadFieldPatch["field"];
 
@@ -133,7 +133,16 @@ function applyThreadFieldPatch(
         if (patch.seenUpdatedAt !== undefined && (row.updatedAt ?? 0) > patch.seenUpdatedAt) {
           return row;
         }
-        if (!row.inbox.inInbox && row.inbox.lastSeenUpdatedAt === patch.seenUpdatedAt) {
+        // Keep lastSeenAt at or past snoozedUntil so a stale page cannot
+        // resurrect woken snooze state (`now >= snoozedUntil && lastSeenAt < snoozedUntil`).
+        const nextLastSeenAt = patch.lastSeenAt !== undefined || row.snoozedUntil !== undefined
+          ? Math.max(row.inbox.lastSeenAt ?? 0, patch.lastSeenAt ?? 0, row.snoozedUntil ?? 0)
+          : row.inbox.lastSeenAt;
+        if (
+          !row.inbox.inInbox
+          && row.inbox.lastSeenUpdatedAt === patch.seenUpdatedAt
+          && row.inbox.lastSeenAt === nextLastSeenAt
+        ) {
           return row;
         }
         return {
@@ -142,6 +151,7 @@ function applyThreadFieldPatch(
             ...row.inbox,
             inInbox: false,
             reason: undefined,
+            ...(nextLastSeenAt !== undefined ? { lastSeenAt: nextLastSeenAt } : {}),
             lastSeenUpdatedAt: patch.seenUpdatedAt ?? row.inbox.lastSeenUpdatedAt,
           },
         };
@@ -220,6 +230,17 @@ export class NavigationOptimisticOverlay {
     const fence = this.fences.get(threadKey)?.get("reactions");
     if (!fence || fence.inFlight <= 0 || fence.patch.field !== "reactions") return undefined;
     return fence.patch.reactions;
+  }
+
+  /**
+   * True when an active `"seen"` fence already marks `threadKey` unread for
+   * `seenUpdatedAt` (so an echoing `navigation/thread/seen` broadcast does not
+   * overwrite an unread fence with `inInbox: false`, including when `updatedAt === 0`).
+   */
+  hasUnreadSeenFence(threadKey: string, seenUpdatedAt: number | undefined): boolean {
+    const fence = this.fences.get(threadKey)?.get("seen");
+    if (!fence || fence.patch.field !== "seen" || !fence.patch.inInbox) return false;
+    return seenUpdatedAt === undefined || fence.patch.seenUpdatedAt === seenUpdatedAt;
   }
 
   /** Start an in-flight optimistic mutation; returns a token identifying this write. */
@@ -405,10 +426,12 @@ export class NavigationOptimisticOverlay {
             continue;
           }
           const pageSeq = resourcePageSequence(resource);
+          const accepted = acceptedResourceIds ? acceptedResourceIds.has(resourceId) : true;
           if (
-            changedResourceIds.has(resourceId)
-            && !resource.restoredFromCache
+            !resource.restoredFromCache
             && !resource.state.stale
+            && Boolean(resource.state.page)
+            && (changedResourceIds.has(resourceId) || accepted)
             && pageSeq > watermark.sequence
           ) {
             fence.reads.delete(resourceId);
@@ -419,9 +442,8 @@ export class NavigationOptimisticOverlay {
             && !resource.restoredFromCache
             && !resource.state.stale
             && Boolean(resource.state.page)
-            && (acceptedResourceIds ? acceptedResourceIds.has(resourceId) : true)
+            && accepted
             && resource.state.pendingSequence === watermark.sequence
-            && pageSeq === watermark.sequence
           ) {
             fence.reads.delete(resourceId);
           }

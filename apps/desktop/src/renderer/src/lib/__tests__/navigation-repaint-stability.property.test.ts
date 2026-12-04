@@ -11,6 +11,7 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { passesNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
+import { isThreadWoken } from "@pwragent/shared/contracts/thread-snooze";
 import type { NavigationLoadedRows, NavigationPresentedThread } from "../navigation-loaded-rows";
 import {
   NavigationOptimisticOverlay,
@@ -1320,5 +1321,183 @@ describe("Navigation repaint stability MBT (Tier A)", () => {
     await harness.settleAndVerifyEndState();
     expect(harness.rows?.threadRows.has(keyFor("t4"))).toBe(true);
     expect(harness.tripwire.snapshot().total).toBe(0);
+  });
+
+  it("pinned review finding #2: reconcileAcceptedResources retires fences on page.unchanged replies and loadMore-expanded idle resources", () => {
+    const overlay = new NavigationOptimisticOverlay();
+    const lensRequest: NavigationQueryRequest = {
+      protocol: 2,
+      consumer: "main-sidebar",
+      inventory: "viewer",
+      query: { kind: "lens", lens: "recents" },
+    };
+    const pagedDirRequest: NavigationQueryRequest = {
+      protocol: 2,
+      consumer: "main-sidebar",
+      inventory: "viewer",
+      query: { kind: "directory", directoryKey: DIR_KEY, roots: "unpinned" },
+    };
+    const unchangedPage = { queryKey: "lens" };
+    const loadMorePage = { queryKey: "directory" };
+
+    // Record a pin move-fence when `lens` is at sequence 3 and `directory` was
+    // previously expanded via `loadMore` (`pendingSequence: 5`, `acceptedSequence: 2`).
+    overlay.recordEventPatch(
+      keyFor("t1"),
+      { field: "pin", pinnedRank: "0001" },
+      new Map([
+        ["lens", { request: lensRequest, sequence: 3 }],
+        ["directory:d1", { request: pagedDirRequest, sequence: 5 }],
+      ]),
+    );
+    expect(overlay.activeFenceCount()).toBe(1);
+    expect(overlay.retainedMoveFencedKeys().has(keyFor("t1"))).toBe(true);
+
+    // `lens` receives a `page.unchanged` reply (same page reference, bumped
+    // acceptedSequence = 4, so changedResourceIds is empty), while `directory:d1`
+    // remains idle after its earlier loadMore (pendingSequence = 5, acceptedSequence = 2).
+    const activeResources = new Map([
+      ["lens", {
+        loading: false,
+        restoredFromCache: false,
+        state: {
+          request: lensRequest,
+          page: unchangedPage,
+          pendingSequence: 4,
+          acceptedSequence: 4,
+          stale: false,
+        },
+      }],
+      ["directory:d1", {
+        loading: false,
+        restoredFromCache: false,
+        state: {
+          request: pagedDirRequest,
+          page: loadMorePage,
+          pendingSequence: 5,
+          acceptedSequence: 2,
+          stale: false,
+        },
+      }],
+    ]);
+
+    overlay.reconcileAcceptedResources(activeResources, new Set(), new Set(["lens", "directory:d1"]));
+    expect(overlay.activeFenceCount()).toBe(0);
+    expect(overlay.retainedMoveFencedKeys().size).toBe(0);
+  });
+
+  it("pinned review finding #4: seen overlay patch preserves lastSeenAt so stale pages do not resurrect woken snooze state", () => {
+    const overlay = new NavigationOptimisticOverlay();
+    const lensRequest: NavigationQueryRequest = {
+      protocol: 2,
+      consumer: "main-sidebar",
+      inventory: "viewer",
+      query: { kind: "lens", lens: "recents" },
+    };
+    const nowMs = 20_000;
+    const snoozedUntil = 15_000; // expired -> woken when lastSeenAt < 15_000
+    overlay.recordEventPatch(
+      keyFor("t1"),
+      { field: "seen", inInbox: false, seenUpdatedAt: 5_000, lastSeenAt: nowMs },
+      new Map([["lens", { request: lensRequest, sequence: 2 }]]),
+    );
+
+    const staleRow: NavigationPresentedThread = {
+      ...makeServerRow(
+        {
+          id: "t1",
+          title: "Woken thread",
+          updatedAt: 5_000,
+          reactions: [],
+          pinnedRank: undefined,
+          parentThreadId: undefined,
+          subthreadsCollapsed: false,
+          settledAt: undefined,
+          snoozedUntil,
+          snoozedAt: 10_000,
+          inInbox: false,
+          lastSeenUpdatedAt: 4_000,
+          nativeSubAgentCount: 0,
+          archived: false,
+        },
+        new Map(),
+      ),
+      inbox: { inInbox: false, lastSeenAt: 12_000, lastSeenUpdatedAt: 4_000 },
+    };
+    expect(isThreadWoken(staleRow, nowMs)).toBe(true);
+
+    const patched = overlay.applyToIncomingRow(
+      keyFor("t1"),
+      staleRow,
+      "lens",
+      {
+        loading: false,
+        restoredFromCache: false,
+        state: { request: lensRequest, page: {}, pendingSequence: 2, acceptedSequence: 2, stale: false },
+      },
+    );
+    expect(patched.inbox.inInbox).toBe(false);
+    expect(patched.inbox.lastSeenAt).toBeGreaterThanOrEqual(nowMs);
+    expect(isThreadWoken(patched, nowMs)).toBe(false);
+  });
+
+  it("pinned review finding #1: hasUnreadSeenFence preserves markThreadUnread fence across echoing navigation/thread/seen (including updatedAt === 0)", () => {
+    const overlay = new NavigationOptimisticOverlay();
+    const lensRequest: NavigationQueryRequest = {
+      protocol: 2,
+      consumer: "main-sidebar",
+      inventory: "viewer",
+      query: { kind: "lens", lens: "recents" },
+    };
+    const reads = new Map([["lens", { request: lensRequest, sequence: 2 }]]);
+
+    // Simulate markThreadUnread on a thread with updatedAt === 0 (seenUpdatedAt = Math.max(0, 0 - 1) = 0).
+    overlay.recordEventPatch(keyFor("t1"), { field: "seen", inInbox: true, seenUpdatedAt: 0 }, reads);
+    expect(overlay.hasUnreadSeenFence(keyFor("t1"), 0)).toBe(true);
+    expect(overlay.hasUnreadSeenFence(keyFor("t1"), 5_000)).toBe(false);
+
+    // Echoing navigation/thread/seen with seenUpdatedAt === 0 preserves inInbox: true
+    // instead of overwriting the fence with inInbox: false.
+    const marksUnread = overlay.hasUnreadSeenFence(keyFor("t1"), 0);
+    overlay.recordEventPatch(
+      keyFor("t1"),
+      marksUnread
+        ? { field: "seen", inInbox: true, seenUpdatedAt: 0 }
+        : { field: "seen", inInbox: false, seenUpdatedAt: 0 },
+      reads,
+    );
+
+    const staleReadRow: NavigationPresentedThread = {
+      ...makeServerRow(
+        {
+          id: "t1",
+          title: "Zero timestamp thread",
+          updatedAt: 0,
+          reactions: [],
+          pinnedRank: undefined,
+          parentThreadId: undefined,
+          subthreadsCollapsed: false,
+          settledAt: undefined,
+          snoozedUntil: undefined,
+          snoozedAt: undefined,
+          inInbox: false,
+          lastSeenUpdatedAt: 0,
+          nativeSubAgentCount: 0,
+          archived: false,
+        },
+        new Map(),
+      ),
+    };
+    const patched = overlay.applyToIncomingRow(
+      keyFor("t1"),
+      staleReadRow,
+      "lens",
+      {
+        loading: false,
+        restoredFromCache: false,
+        state: { request: lensRequest, page: {}, pendingSequence: 2, acceptedSequence: 2, stale: false },
+      },
+    );
+    expect(patched.inbox.inInbox).toBe(true);
   });
 });

@@ -457,11 +457,19 @@ function createControllableNavigationHarness(initial: {
     markThreadSeen: async (params) => {
       await waitActionGate(`seen:${params.threadId}`);
       revisionCounter += 1;
-      threads = threads.map((thread) =>
-        thread.source === params.backend && thread.id === params.threadId
-          ? { ...thread, inbox: { ...thread.inbox, inInbox: false, lastSeenUpdatedAt: params.seenUpdatedAt } }
-          : thread,
-      );
+      threads = threads.map((thread) => {
+        if (thread.source !== params.backend || thread.id !== params.threadId) return thread;
+        const unread = params.seenUpdatedAt !== undefined && (thread.updatedAt ?? 0) > params.seenUpdatedAt;
+        return {
+          ...thread,
+          inbox: {
+            ...thread.inbox,
+            inInbox: unread,
+            reason: unread ? "updated-since-seen" : undefined,
+            lastSeenUpdatedAt: params.seenUpdatedAt,
+          },
+        };
+      });
     },
     archiveThread: async (params) => {
       await waitActionGate(`archive:${params.threadId}`);
@@ -1358,6 +1366,120 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
         expect(frame.subagentGroups[key]?.count).toBe(1);
       }
     }
+    expect(navigationWiggleTripwire.snapshot().total).toBe(0);
+    view.unmount();
+  });
+
+  it("marking a thread unread stays unread when echoing navigation/thread/seen and a stale pre-unread page arrive", async () => {
+    const t1 = makeThread("t1", {
+      title: "Read thread",
+      updatedAt: 5_000,
+      inbox: { inInbox: false, lastSeenUpdatedAt: 5_000 },
+    });
+    const t2 = makeThread("t2", {
+      title: "Selected sibling",
+      updatedAt: 4_000,
+      inbox: { inInbox: false, lastSeenUpdatedAt: 4_000 },
+    });
+    const harness = createControllableNavigationHarness({ threads: [t1, t2] });
+    const view = mountObservedSidebar({ api: harness.api, initialBrowseMode: "inbox" });
+    await view.init();
+    await screen.findByText("Read thread");
+    const key = threadSummaryIdentityKey(t1);
+    const liveT2 = view.nav.threads.find((row) => row.id === "t2")!;
+    act(() => {
+      view.nav.selectThread(liveT2);
+    });
+    view.resetFrames();
+
+    // Hold a pre-unread lens read (`inInbox: false`) in flight.
+    harness.holdPages((request) => request.query.kind === "lens");
+    let bgRefresh!: Promise<void>;
+    act(() => {
+      bgRefresh = view.nav.refresh();
+    });
+    await waitFor(() => expect(harness.heldPages.length).toBeGreaterThan(0));
+
+    // Mark t1 unread (`seenUpdatedAt = 4_999`), then receive the owner's echoing
+    // `navigation/thread/seen` broadcast before the stale pre-unread page lands!
+    const liveT1 = view.nav.threads.find((row) => row.id === "t1")!;
+    await act(async () => {
+      await view.nav.markThreadUnread(liveT1);
+    });
+    await act(async () => {
+      harness.emitEvent({
+        backend: "codex",
+        notification: {
+          method: "navigation/thread/seen",
+          params: { threadId: "t1", seenUpdatedAt: 4_999 },
+        },
+      });
+    });
+
+    // Release the stale pre-unread lens page (`inInbox: false`).
+    harness.unholdPages();
+    await act(async () => {
+      harness.releaseAllPages();
+      await bgRefresh;
+    });
+    // Must remain unread immediately after the stale page lands (never reverted to read).
+    expect(view.nav.threads.find((row) => row.id === "t1")?.inbox.inInbox).toBe(true);
+
+    // Final refresh settles with post-unread server state (`inInbox: true`).
+    await act(async () => {
+      await view.nav.refresh();
+    });
+
+    const unreadRuns = expectMonotonicTransitions(
+      view.frames,
+      (frame) => frame.unreadThreadKeys.includes(key),
+      "t1 unread cookie after markThreadUnread + navigation/thread/seen echo",
+    );
+    expect(unreadRuns).toEqual([false, true]);
+    expect(navigationWiggleTripwire.snapshot().total).toBe(0);
+    view.unmount();
+  });
+
+  it("setThreadParent invalidates navigation before settling so a sibling page cannot retire an idle destination tray move-fence", async () => {
+    const parent = makeThread("p1", { title: "Target parent", subthreadsCollapsed: false });
+    const existingChild = makeThread("c0", {
+      title: "Existing child",
+      parentThreadId: "p1",
+      parentThreadBackend: "codex",
+    });
+    const movable = makeThread("t2", { title: "Move under p1" });
+    const harness = createControllableNavigationHarness({ threads: [parent, existingChild, movable] });
+    const view = mountObservedSidebar({ api: harness.api, initialBrowseMode: "directories" });
+    await view.init();
+    const dirHeader = await screen.findByText("Repo");
+    fireEvent.click(dirHeader);
+    await screen.findByText("Move under p1");
+    await screen.findByText("Existing child");
+    view.resetFrames();
+
+    // Reparent t2 under p1; IPC resolves WITHOUT emitting `thread/parent/set` yet.
+    const liveMovable = view.nav.threads.find((row) => row.id === "t2")!;
+    await act(async () => {
+      await view.nav.setThreadParent(liveMovable, "p1", "codex");
+    });
+
+    // Refresh ONLY the source `directory` resource while the destination
+    // `children:p1` tray has not refreshed yet. Without `invalidateNavigation()`
+    // before `settleOptimistic`, `children:p1` stays idle (`!loading && !stale`),
+    // causing `reconcileAcceptedResources` to retire its watermark early and
+    // drop `t2` from `nav.threads` until `children:p1` later refreshes.
+    await act(async () => {
+      await view.nav.pagedNavigation.restart("directory:directory:/tmp/repo");
+    });
+
+    expect(view.nav.threads.find((row) => row.id === "t2")?.parentThreadId).toBe("p1");
+
+    // Now refresh all resources so `children:p1` picks up `t2` cleanly.
+    await act(async () => {
+      await view.nav.refresh();
+    });
+
+    expect(view.nav.threads.find((row) => row.id === "t2")?.parentThreadId).toBe("p1");
     expect(navigationWiggleTripwire.snapshot().total).toBe(0);
     view.unmount();
   });

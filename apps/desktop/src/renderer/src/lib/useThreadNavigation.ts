@@ -4330,7 +4330,12 @@ export function useThreadNavigation(
 
     optimisticOverlayRef.current?.recordEventPatch(
       retainedThreadKey,
-      { field: "seen", inInbox: false, seenUpdatedAt: retainedThread.updatedAt },
+      {
+        field: "seen",
+        inInbox: false,
+        seenUpdatedAt: retainedThread.updatedAt,
+        lastSeenAt: Math.max(Date.now(), retainedThread.snoozedUntil ?? 0),
+      },
       snapshotReadSequencesRef.current(),
     );
     setState((current) => ({
@@ -4721,6 +4726,14 @@ export function useThreadNavigation(
         return { loading, refreshing, error, rows: reconciled, startupSelectionSettled };
       });
     } else {
+      if (optimisticOverlayRef.current?.hasActiveFences()) {
+        const acceptedResourceIdSet = new Set(pages.keys());
+        optimisticOverlayRef.current.reconcileAcceptedResources(
+          boundedNavigation.resources,
+          new Set(),
+          acceptedResourceIdSet,
+        );
+      }
       setState((current) => current.loading === loading && current.refreshing === refreshing && current.error === error
         ? current : { ...current, loading, refreshing, error });
     }
@@ -5135,9 +5148,23 @@ export function useThreadNavigation(
           federationTarget: event.federationTarget,
           threadId: params.threadId,
         });
+        const existingThread = stateRef.current.rows?.threadRows.get(threadKey);
+        const marksUnread = Boolean(
+          optimisticOverlayRef.current?.hasUnreadSeenFence(threadKey, params.seenUpdatedAt)
+          || (params.seenUpdatedAt !== undefined
+            && existingThread?.updatedAt !== undefined
+            && existingThread.updatedAt > params.seenUpdatedAt),
+        );
         optimisticOverlayRef.current?.recordEventPatch(
           threadKey,
-          { field: "seen", inInbox: false, seenUpdatedAt: params.seenUpdatedAt },
+          marksUnread
+            ? { field: "seen", inInbox: true, seenUpdatedAt: params.seenUpdatedAt }
+            : {
+                field: "seen",
+                inInbox: false,
+                seenUpdatedAt: params.seenUpdatedAt,
+                lastSeenAt: Math.max(Date.now(), existingThread?.snoozedUntil ?? 0),
+              },
           snapshotReadSequences(),
         );
         setState((current) => {
@@ -7145,10 +7172,16 @@ export function useThreadNavigation(
         seenUpdatedAt: thread.updatedAt,
       }));
       const seenReads = snapshotReadSequences();
+      const seenAt = Date.now();
       for (const thread of markedThreads) {
         optimisticOverlayRef.current?.recordEventPatch(
           threadSummaryIdentityKey(thread),
-          { field: "seen", inInbox: false, seenUpdatedAt: thread.updatedAt },
+          {
+            field: "seen",
+            inInbox: false,
+            seenUpdatedAt: thread.updatedAt,
+            lastSeenAt: Math.max(seenAt, thread.snoozedUntil ?? 0),
+          },
           seenReads,
         );
       }
@@ -10972,6 +11005,7 @@ export function useThreadNavigation(
           parentThreadBackend,
           ...(parentThreadInstanceId ? { parentThreadInstanceId } : {}),
         });
+        invalidateNavigation();
         const isLatest = optimisticOverlayRef.current?.settleOptimistic(
           threadKey,
           {
@@ -11009,7 +11043,7 @@ export function useThreadNavigation(
         return false;
       }
     },
-    [desktopApi, refresh, publishThreadActionError, setThreadParentRequest, snapshotReadSequences],
+    [desktopApi, invalidateNavigation, refresh, publishThreadActionError, setThreadParentRequest, snapshotReadSequences],
   );
 
   const unlinkThreads = useCallback(
@@ -11425,7 +11459,12 @@ export function useThreadNavigation(
             patches.push(
               { field: "pin", pinnedRank: undefined },
               { field: "snooze", snoozedUntil: undefined, snoozedAt: undefined },
-              { field: "seen", inInbox: false, seenUpdatedAt: thread.updatedAt },
+              {
+                field: "seen",
+                inInbox: false,
+                seenUpdatedAt: thread.updatedAt,
+                lastSeenAt: Math.max(Date.now(), thread.snoozedUntil ?? 0),
+              },
             );
           }
           for (const patch of patches) {
