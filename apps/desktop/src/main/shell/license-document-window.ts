@@ -25,6 +25,7 @@ import {
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -115,7 +116,7 @@ function showLicenseDocumentWindow(options: {
     void window.loadFile(rendererEntry.value, { hash: options.hash });
   }
 
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(options.source));
 
   window.on("closed", () => {
     options.setWindowRef(undefined);

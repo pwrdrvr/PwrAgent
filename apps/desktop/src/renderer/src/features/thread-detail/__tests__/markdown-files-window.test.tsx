@@ -144,7 +144,8 @@ describe("MarkdownFilesWindow", () => {
     ]);
     unmount();
 
-    projectPath = "/repo/PwrAgent";
+    // A project path with a trailing separator is the same folder.
+    projectPath = "/repo/PwrAgent/";
     render(<MarkdownFilesWindow />);
     const posixList = await screen.findByRole("complementary", { name: "Open files" });
     await waitFor(() => expect(within(posixList).getAllByRole("button")[1]).toHaveTextContent("docs/brief.md"));

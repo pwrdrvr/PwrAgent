@@ -4123,6 +4123,12 @@ textarea,
   padding-left: 14px;
 }
 
+/* A full-screen macOS window has no stoplights to clear. An auxiliary window
+   goes full screen when it is opened from a full-screen window. */
+:root[data-platform="darwin"][data-fullscreen="true"] .activity-titlebar {
+  padding-left: 14px;
+}
+
 /* On Windows the aux windows (Changelog / License / Logs / Activity) are
    frameless with the OS caption buttons at the top-right, so the
    .activity-titlebar header IS the title strip: drop the macOS stoplight

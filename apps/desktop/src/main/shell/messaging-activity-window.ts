@@ -25,6 +25,7 @@ import {
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -109,7 +110,7 @@ export function showMessagingActivityWindow(
     void window.loadFile(rendererEntry.value, { hash: ACTIVITY_HASH });
   }
 
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
 
   window.on("closed", () => {
     // The top-of-function "already-open" guard prevents two activity

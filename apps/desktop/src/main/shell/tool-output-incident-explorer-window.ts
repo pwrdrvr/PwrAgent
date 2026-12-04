@@ -34,6 +34,7 @@ import { requestShowThread } from "./window-show-thread";
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -130,7 +131,7 @@ export function showToolOutputIncidentExplorerWindow(
   } else {
     void window.loadFile(rendererEntry.value, { hash });
   }
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
   incidentWindows.set(windowKey, window);
   const webContentsId = window.webContents.id;
   if (source.sourceWindow && !source.sourceWindow.isDestroyed()) {

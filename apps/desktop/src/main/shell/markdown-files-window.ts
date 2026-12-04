@@ -1,6 +1,5 @@
 import { BrowserWindow } from "electron";
 import type {
-  MarkdownFileViewerFile,
   MarkdownFileViewerSnapshot,
   OpenMarkdownFileViewerRequest,
   ReadMarkdownFileViewerSnapshotResponse,
@@ -30,10 +29,13 @@ import {
   registerAuxiliaryWindowTitle,
   showAndFocusAuxiliaryWindow,
   showAuxiliaryWindowWhenReady,
+  updateAuxiliaryWindowTitle,
 } from "./auxiliary-window-chrome";
+import { upsertMarkdownFileViewerSnapshot } from "./markdown-file-viewer-snapshot";
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -65,16 +67,7 @@ export function showMarkdownFileViewerWindow(
   }
 
   const current = fileViewerWindows.get(contextKey);
-  const snapshot = upsertSnapshotFile(
-    current?.snapshot ?? {
-      context: request.context,
-      files: [],
-      selectedPath: request.file.path,
-      editorApplication: request.editorApplication,
-    },
-    request.file,
-    request.editorApplication,
-  );
+  const snapshot = upsertMarkdownFileViewerSnapshot(current?.snapshot, request);
   fileViewerWindows.set(contextKey, {
     snapshot,
     window: current?.window,
@@ -85,6 +78,7 @@ export function showMarkdownFileViewerWindow(
       MARKDOWN_FILE_VIEWER_SNAPSHOT_CHANGED_CHANNEL,
       { snapshot },
     );
+    updateAuxiliaryWindowTitle(current.window, snapshot.context.title || "Files");
     positionWindowForSourceDisplay(current.window, source);
     showAndFocusAuxiliaryWindow(current.window);
     return;
@@ -130,7 +124,7 @@ export function showMarkdownFileViewerWindow(
     void window.loadFile(rendererEntry.value, { hash });
   }
 
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
 
   window.on("closed", () => {
     const latest = fileViewerWindows.get(contextKey);
@@ -142,24 +136,4 @@ export function showMarkdownFileViewerWindow(
 
   fileViewerWindows.set(contextKey, { snapshot, window });
   log.debug("markdown files window created", { contextKey });
-}
-
-function upsertSnapshotFile(
-  snapshot: MarkdownFileViewerSnapshot,
-  file: MarkdownFileViewerFile,
-  editorApplication: OpenMarkdownFileViewerRequest["editorApplication"],
-): MarkdownFileViewerSnapshot {
-  const existingIndex = snapshot.files.findIndex((candidate) => candidate.path === file.path);
-  const files =
-    existingIndex >= 0
-      ? snapshot.files.map((candidate, index) => index === existingIndex ? file : candidate)
-      : [...snapshot.files, file];
-
-  return {
-    ...snapshot,
-    files,
-    selectedPath: file.path,
-    openSequence: (snapshot.openSequence ?? 0) + 1,
-    ...(editorApplication ? { editorApplication } : {}),
-  };
 }

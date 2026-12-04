@@ -33,7 +33,7 @@ vi.mock("../shell/auxiliary-window-chrome", () => ({
   setAuxiliaryWindowAlwaysOnTop: (window: { setAlwaysOnTop: (enabled: boolean) => void }, enabled: boolean) => window.setAlwaysOnTop(enabled),
   showAndFocusAuxiliaryWindow: vi.fn(), showAuxiliaryWindowWhenReady: vi.fn(),
 }));
-vi.mock("../shell/window-placement", () => ({ placementForSourceDisplay: () => ({}), positionWindowForSourceDisplay: vi.fn() }));
+vi.mock("../shell/window-placement", () => ({ placementForSourceDisplay: () => ({}), positionWindowForSourceDisplay: vi.fn(), sourceWindowForPlacement: () => undefined }));
 
 beforeEach(() => { state.windows.length = 0; vi.resetModules(); });
 

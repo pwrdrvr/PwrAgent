@@ -357,9 +357,11 @@ function markdownFilesContextKeyFromHash(): string | undefined {
 
 /** Relative to the project when inside it; otherwise home reads as "~". */
 function relativeFilePath(filePath: string, projectPath: string | undefined): string {
-  // Either separator follows the project, so a Windows path matches too.
-  const rest = projectPath && filePath.startsWith(projectPath)
-    ? filePath.slice(projectPath.length)
+  // Either separator follows the project, so a Windows path matches too. A
+  // project given with a trailing separator ("/work/app/") is the same folder.
+  const root = projectPath?.replace(/(?<=.)[\\/]+$/, "");
+  const rest = root && filePath.startsWith(root)
+    ? filePath.slice(root.length)
     : undefined;
   if (rest !== undefined && (rest === "" || rest.startsWith("/") || rest.startsWith("\\"))) {
     return rest.replace(/^[\\/]/, "") || filePath;

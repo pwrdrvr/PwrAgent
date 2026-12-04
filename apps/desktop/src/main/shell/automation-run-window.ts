@@ -26,6 +26,7 @@ import {
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -106,7 +107,7 @@ export function showAutomationRunWindow(
     void window.loadFile(rendererEntry.value, { hash });
   }
 
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
   runWindows.set(runId, window);
   window.on("closed", () => {
     if (runWindows.get(runId) === window) {
