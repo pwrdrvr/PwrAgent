@@ -3013,8 +3013,11 @@ describe("Tangerine Terminal theme contract", () => {
     // instead of reserving a row, so the gap before a table matches the gap
     // between paragraphs. It must stay outside the table (bottom: 100%),
     // opaque, and inert while hidden so it never blocks the prose under it.
-    // A table that opens its container keeps the in-flow row.
-    const overlayFrameSelector = ":is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child)";
+    // A table that opens its container keeps the in-flow row, and so does a
+    // table after only a quote's Copy button (the quote's scroll box clips a
+    // floated toolbar) or after a rule (too short to float over). Dropping an
+    // exclusion changes this selector, so the lookup below fails.
+    const overlayFrameSelector = ":is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child, .transcript-copy-button--section:first-child + *, .transcript-message__rule + *)";
     const overlayRuleBody = (selector: string) => {
       const start = css.indexOf(`${selector} {`);
       expect(start).toBeGreaterThan(-1);
