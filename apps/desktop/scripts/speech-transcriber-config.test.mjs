@@ -46,6 +46,40 @@ describe("macOS Apple speech transcriber packaging", () => {
     expect(hasExactSlices("/fixture/bin", "x64", fakeX64)).toBe(true);
   });
 
+  it.each(["15.5", "25.9"])("skips the helper only for unpackaged builds on macOS SDK %s", (sdkVersion) => {
+    const dir = mkdtempSync(join(tmpdir(), "pwragent-speech-sdk-"));
+    const sourcePath = join(dir, "main.swift");
+    const outputPath = join(dir, "speech-transcriber");
+    const warnings = [];
+    const commands = [];
+    writeFileSync(sourcePath, "// fixture\n");
+    writeFileSync(outputPath, "cached helper");
+    const options = {
+      platform: "darwin",
+      macArch: "arm64",
+      sourcePath,
+      outputPath,
+      spawnSync: (cmd, args) => {
+        commands.push([cmd, ...args]);
+        if (args.includes("--show-sdk-version")) return { status: 0, stdout: `${sdkVersion}\n` };
+        return { status: 0, stdout: "arm64\n" };
+      },
+      warn: (message) => warnings.push(message),
+    };
+    const sdkProbe = ["xcrun", "--sdk", "macosx", "--show-sdk-version"];
+    const requirement = `requires the macOS 26 SDK or later (selected SDK: ${sdkVersion})`;
+    try {
+      expect(() => buildSpeechTranscriber(options)).toThrow(requirement);
+      expect(existsSync(outputPath)).toBe(true);
+      expect(buildSpeechTranscriber({ ...options, allowOldSdk: true })).toBe(0);
+      expect(existsSync(outputPath)).toBe(false);
+      expect(warnings).toEqual([expect.stringContaining(`${requirement}; skipping helper build`)]);
+      expect(commands).toEqual([sdkProbe, sdkProbe]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("does not leave an unsigned output binary behind when ad-hoc codesign fails", () => {
     const dir = mkdtempSync(join(tmpdir(), "pwragent-speech-build-"));
     const sourcePath = join(dir, "main.swift");
@@ -55,7 +89,10 @@ describe("macOS Apple speech transcriber packaging", () => {
       let signShouldFail = true;
       let compileCalls = 0;
       const fakeSpawn = (cmd, args) => {
-        if (cmd === "xcrun" && args[0] === "swiftc") {
+        if (cmd === "xcrun" && args[2] === "--show-sdk-version") {
+          return { status: 0, stdout: "26.0\n" };
+        }
+        if (cmd === "xcrun" && args[2] === "swiftc") {
           compileCalls++;
           const outIdx = args.indexOf("-o");
           writeFileSync(args[outIdx + 1], "fake-macho");
@@ -80,6 +117,7 @@ describe("macOS Apple speech transcriber packaging", () => {
           sourcePath,
           outputPath,
           spawnSync: fakeSpawn,
+          allowOldSdk: true,
         }),
       ).toThrow("ad-hoc signing failed");
       expect(existsSync(outputPath)).toBe(false);

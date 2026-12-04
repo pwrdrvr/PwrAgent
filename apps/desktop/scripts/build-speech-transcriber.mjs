@@ -16,6 +16,8 @@ const desktopRoot = resolve(dirname(scriptPath), "..");
 const sourcePath = join(desktopRoot, "native", "speech-transcriber", "main.swift");
 const outputDir = join(desktopRoot, "build", "native");
 const outputPath = join(outputDir, "speech-transcriber");
+const macSdkArgs = ["--sdk", "macosx"];
+const minimumSdkMajor = 26;
 
 export function expectedSlicesForMacArch(macArch) {
   if (macArch === "universal") return ["arm64", "x86_64"];
@@ -61,6 +63,23 @@ export function buildSpeechTranscriber(options = {}) {
   const targetOutput = options.outputPath ?? outputPath;
   const targetSource = options.sourcePath ?? sourcePath;
 
+  const sdk = run("xcrun", [...macSdkArgs, "--show-sdk-version"], { encoding: "utf8" });
+  const sdkVersion = sdk.stdout?.trim() ?? "";
+  const sdkMajor = /^(\d+)(?:\.\d+)*$/.exec(sdkVersion)?.[1];
+  if (sdk.status !== 0 || sdkMajor === undefined) {
+    const detail = sdk.error?.message || sdk.stderr?.trim() || "no valid SDK version returned";
+    throw new Error(`[build-speech-transcriber] could not determine the macOS SDK version: ${detail}`);
+  }
+  if (Number(sdkMajor) < minimumSdkMajor) {
+    const requirement = `Apple on-device Speech requires the macOS ${minimumSdkMajor} SDK or later (selected SDK: ${sdkVersion})`;
+    if (!options.allowOldSdk) throw new Error(`[build-speech-transcriber] ${requirement}`);
+    // Clear any previous helper so the unpackaged app reports Speech as unavailable.
+    rmSync(targetOutput, { force: true });
+    const warn = options.warn ?? console.warn;
+    warn(`[build-speech-transcriber] ${requirement}; skipping helper build`);
+    return 0;
+  }
+
   mkdirSync(dirname(targetOutput), { recursive: true });
 
   const sourceMtime = statSync(targetSource).mtimeMs;
@@ -83,6 +102,7 @@ export function buildSpeechTranscriber(options = {}) {
       const compile = run(
         "xcrun",
         [
+          ...macSdkArgs,
           "swiftc",
           "-O",
           "-target",
@@ -105,6 +125,7 @@ export function buildSpeechTranscriber(options = {}) {
         const compile = run(
           "xcrun",
           [
+            ...macSdkArgs,
             "swiftc",
             "-O",
             "-target",
@@ -160,10 +181,11 @@ export function buildSpeechTranscriber(options = {}) {
 }
 
 export function runSpeechTranscriberCli(argv, build = buildSpeechTranscriber, warn = console.warn) {
+  const optional = argv.includes("--optional");
   try {
-    return build();
+    return build({ allowOldSdk: optional, warn });
   } catch (error) {
-    if (!argv.includes("--optional")) throw error;
+    if (!optional) throw error;
     // Settings reports Apple on-device Speech as unavailable without the
     // helper; a missing Swift toolchain must not block development.
     warn(`Apple on-device Speech is unavailable: ${error.message}`);
