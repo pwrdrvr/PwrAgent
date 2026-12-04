@@ -77,10 +77,12 @@ import { landingRisk, RISK_LABELS, type RiskBand } from "./factory-landing-risk"
 import type { factoryTaskStarter } from "./factory-start-task";
 import { FactoryDispatchAction } from "./FactoryDispatchAction";
 import {
+  backendCanStartReview,
   factoryPrActionPrompt,
   factoryPrNextAction,
   factoryRowPrGates,
   isFactoryPromptAction,
+  type FactoryBackendReviewCatalogs,
   type FactoryPrActionKind,
   type FactoryPrNextAction,
   type FactoryPrState,
@@ -133,6 +135,8 @@ export function FactoryDecisionDrawer(props: {
   submitPreparation?: SubmitPreparation;
   /** PwrAgent's native review start, for a PR whose checks passed without a review. */
   startReview?: StartFactoryReview;
+  /** Loaded backend capabilities per owning instance, shared with Prepare. */
+  backendCatalogs?: FactoryBackendReviewCatalogs;
   taskStarter?: () => ReturnType<typeof factoryTaskStarter>;
 }) {
   const { row, evidence, expected } = props;
@@ -221,7 +225,8 @@ export function FactoryDecisionDrawer(props: {
         offline: false,
         ...(remoteHost ? { hostLabel: remoteHost } : {}),
         canMessage: Boolean(props.submitPreparation),
-        canStartReview: Boolean(props.startReview),
+        canStartReview: Boolean(props.startReview)
+          && backendCanStartReview(effectiveTarget, props.backendCatalogs),
       }
       : prThreads.length > 0
         // Several threads own the PR and none is linked: act from the chosen thread.

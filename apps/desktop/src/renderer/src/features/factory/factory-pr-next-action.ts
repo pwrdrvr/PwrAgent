@@ -15,8 +15,46 @@
  *   checks that already passed, and never asks for a Decisions assessment.
  */
 
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
 import { factoryKanbanColumn, rollupPassedAtHead, type FactoryRow } from "./factory-board";
+
+export interface FactoryBackendReviewCatalogs {
+  /** Backend summaries read for the local instance, once loaded. */
+  local?: readonly BackendSummary[];
+  /** Backend summaries read per remote Federation `instanceId`, once loaded. */
+  remote?: ReadonlyMap<string, readonly BackendSummary[]>;
+  /** Local instance ID so a remote ref to this machine reads `local`. */
+  localInstanceId?: string;
+}
+
+export interface FactoryBackendReviewTarget {
+  backend: AppServerBackendKind;
+  federationTarget?: FederationTarget;
+}
+
+/**
+ * True when the owning thread's backend can start PwrAgent's native managed
+ * review on its owning instance. Codex always can; every other backend needs
+ * `capabilities.startReview === true` from that instance's loaded summary.
+ */
+export function backendCanStartReview(
+  target: FactoryBackendReviewTarget | undefined,
+  catalogs?: FactoryBackendReviewCatalogs,
+): boolean {
+  if (!target) return false;
+  if (target.backend === "codex") return true;
+  if (!catalogs) return false;
+  const remoteId = target.federationTarget?.scope === "remote"
+    ? target.federationTarget.instanceId
+    : undefined;
+  const summaries = remoteId && remoteId !== catalogs.localInstanceId
+    ? catalogs.remote?.get(remoteId)
+    : catalogs.local;
+  return summaries?.find((entry) => entry.kind === target.backend)?.capabilities.startReview === true;
+}
 
 export type FactoryPrCiState = "passed" | "failed" | "pending" | "unknown";
 /**

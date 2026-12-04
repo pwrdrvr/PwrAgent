@@ -3,6 +3,8 @@ import "@testing-library/jest-dom/vitest";
 import { createRef } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FactoryPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
 import type { FactoryRow } from "../factory-board";
@@ -769,5 +771,120 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     fireEvent.click(chip);
     expect(open).toHaveBeenCalledWith(makeFixtureRow().pr!.url, "_blank", "noopener,noreferrer");
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  function makeBackendSummary(kind: AppServerBackendKind, startReview?: boolean): BackendSummary {
+    return {
+      kind,
+      label: kind,
+      available: true,
+      methods: [],
+      executionModes: [],
+      capabilities: {
+        listThreads: true,
+        createThread: true,
+        resumeThread: true,
+        renameThread: true,
+        readThread: true,
+        startTurn: true,
+        ...(startReview === undefined ? {} : { startReview }),
+        interruptTurn: true,
+        steerTurn: true,
+        transcriptPagination: true,
+        toolUse: true,
+        approvalRequests: true,
+        multiDirectoryThreads: true,
+      },
+    };
+  }
+
+  function rowWithBackend(backend: AppServerBackendKind, instanceId?: string): FactoryRow {
+    const row = idleRow();
+    const ref = instanceId
+      ? `pwragent://thread/${UUID_OWNER}?backend=${backend}&instanceId=${instanceId}`
+      : `pwragent://thread/${UUID_OWNER}?backend=${backend}`;
+    return {
+      ...row,
+      linkedThread: { ...row.linkedThread!, threadRef: ref },
+      pr: {
+        ...row.pr!,
+        localState: {
+          ...row.pr!.localState!,
+          threads: [{
+            threadRef: ref,
+            running: false,
+            snoozed: false,
+            settled: false,
+            ...(instanceId ? { instanceId, instanceLabel: "Mac Studio", peerStatus: "connected" as const } : {}),
+            title: "Fix streaming queue deadlock",
+          }],
+        },
+      },
+    };
+  }
+
+  it("offers no managed review button for an ACP backend without review support", () => {
+    const startReview = vi.fn();
+    renderDrawer(rowWithBackend("acp:kimi"), {
+      evidence: greenEvidence(),
+      submitPreparation: vi.fn() as never,
+      startReview: startReview as never,
+      backendCatalogs: { local: [makeBackendSummary("acp:kimi", false)] },
+    });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.queryByRole("button", { name: "Start managed review" })).toBeNull();
+    expect(drawer.getByText("Start managed review from its thread", { selector: ".factory-next-step span" })).toBeVisible();
+    expect(startReview).not.toHaveBeenCalled();
+  });
+
+  it("offers no managed review button while non-Codex capabilities are loading, then enables it once loaded", () => {
+    const startReview = vi.fn(async () => ({ backend: "claude" as const, threadId: UUID_OWNER, reviewThreadId: "r1", turnId: "t1" }));
+    const row = rowWithBackend("claude");
+    const view = renderDrawer(row, {
+      evidence: greenEvidence(),
+      submitPreparation: vi.fn() as never,
+      startReview,
+      backendCatalogs: { local: undefined, remote: new Map() },
+    });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.queryByRole("button", { name: "Start managed review" })).toBeNull();
+    expect(drawer.getByText("Start managed review from its thread", { selector: ".factory-next-step span" })).toBeVisible();
+
+    view.rerender(
+      <FactoryDecisionDrawer
+        row={row}
+        evidence={greenEvidence()}
+        observedAt={Date.now() - 40_000}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={vi.fn(async () => {})}
+        submitPreparation={vi.fn() as never}
+        startReview={startReview}
+        backendCatalogs={{ local: [makeBackendSummary("claude", true)], remote: new Map() }}
+      />,
+    );
+    expect(drawer.getByRole("button", { name: "Start managed review" })).toBeVisible();
+  });
+
+  it("checks the owning remote peer's backend capability rather than the local machine's", () => {
+    const row = rowWithBackend("acp:antigravity", "peer-studio");
+    renderDrawer(row, {
+      evidence: greenEvidence(),
+      submitPreparation: vi.fn() as never,
+      startReview: vi.fn() as never,
+      backendCatalogs: {
+        local: [makeBackendSummary("acp:antigravity", true)],
+        remote: new Map([["peer-studio", [makeBackendSummary("acp:antigravity", false)]]]),
+      },
+    });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.queryByRole("button", { name: "Start managed review" })).toBeNull();
+    expect(drawer.getByText("Start managed review from its thread", { selector: ".factory-next-step span" })).toBeVisible();
   });
 });
