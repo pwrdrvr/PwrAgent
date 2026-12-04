@@ -13,9 +13,11 @@ import { FactoryTimelineView } from "../FactoryTimelineView";
  * The PR chip sits inside selectable Factory rows and cards that have their
  * own pointer and click behavior. The promises:
  *
- * - Timeline: the row's hover card shows exactly while the pointer rests on
- *   a row (or its lane) but not on its chip; the PR card shows only after the
- *   hover delay on the chip; the two never show together. While the pointer
+ * - Timeline: the window shows one card, for the most recent of the pointer
+ *   and keyboard focus. On a row (or lane) that is the row's card; on a PR
+ *   chip it is the PR card, after the hover delay for the pointer, and never
+ *   that input's row card. When one input ends, the row card falls back to
+ *   the other's row. While the pointer
  *   stays on the rows, moving straight from one row or lane to another
  *   included, a background refresh never reorders them. Keyboard focus on a
  *   row holds them the same way, across moves between rows, and stays on the
@@ -117,7 +119,20 @@ function replayTimeline(steps: Step[]) {
   try {
     let pos: Position = { kind: "out" };
     let focused: { row: number; on: "row" | "chip" } | undefined;
+    // Which input the card follows: the most recent, or what is left.
+    let cardOwner: "pointer" | "focus" | undefined;
     let usedFocus = false;
+    // The pointer's chip card is still due: the chip's own blur handler hides
+    // its card and drops a pending hover show when focus leaves it.
+    let chipCardDue = false;
+    const focusLeaves = (next: { row: number; on: "row" | "chip" } | undefined) => {
+      if (
+        focused?.on === "chip" && pos.kind === "row" && pos.part === "chip" && pos.row === focused.row
+        && (next?.row !== focused.row || next.on !== "chip")
+      ) {
+        chipCardDue = false;
+      }
+    };
     let chipDwellMs = 0;
     let dwellOrder: string[] | undefined;
     const holding = () => pos.kind === "row" || focused !== undefined;
@@ -152,21 +167,22 @@ function replayTimeline(steps: Step[]) {
       }
       if (dwellOrder) expect({ label, order: renderedOrder(root) }).toEqual({ label, order: dwellOrder });
       if (!holding()) expect({ label, order: renderedOrder(root) }).toEqual({ label, order: freshOrder(data()) });
-      // Keyboard focus and the pointer share one card, so card checks cover
-      // pointer-only paths: they stop at the first focus step.
-      if (usedFocus) return;
       const rowCard = document.body.querySelector(":scope > .factory-timeline__hovercard");
+      const cardRow = rowCard ? Number(/Fixture PR (\d+)/.exec(rowCard.textContent ?? "")?.[1]) - 400 : null;
+      const expectedRow = cardOwner === "pointer"
+        ? (pos.kind === "row" && pos.part !== "chip" ? pos.row : null)
+        : cardOwner === "focus"
+          ? (focused?.on === "row" ? focused.row : null)
+          : null;
+      expect({ label, rowCard: cardRow }).toEqual({ label, rowCard: expectedRow });
+      // The PR chip runs its own card, which the Timeline cannot bring back
+      // as a fallback, so the PR card is checked on pointer-only paths here
+      // and as keyboard focus lands on a chip below.
+      if (usedFocus) return;
       const prCard = document.body.querySelector(":scope > .pr-status-card");
-      const onBody = pos.kind === "row" && pos.part !== "chip";
-      const onChip = pos.kind === "row" && pos.part === "chip";
-      expect({
+      expect({ label, prCard: Boolean(prCard) }).toEqual({
         label,
-        rowCard: Boolean(rowCard),
-        prCard: Boolean(prCard),
-      }).toEqual({
-        label,
-        rowCard: onBody,
-        prCard: onChip && chipDwellMs >= TOOLTIP_HOVER_DELAY_MS,
+        prCard: pos.kind === "row" && pos.part === "chip" && chipDwellMs >= TOOLTIP_HOVER_DELAY_MS,
       });
     };
 
@@ -185,11 +201,19 @@ function replayTimeline(steps: Step[]) {
           if (from.kind === "out") fireEvent.mouseOver(target(to), { relatedTarget: outside });
           else fireEvent.mouseOut(target(from), { relatedTarget: target(to) });
         });
+        // Moving within a row's body fires no enter or leave, so the card keeps
+        // its owner; any other move makes the pointer the most recent input.
+        const quiet = sameRow(from, to)
+          && ![from, to].some((at) => at.kind === "row" && (at.part === "chip" || at.part === "lane"));
+        if (!quiet) cardOwner = to.kind === "row" ? "pointer" : focused ? "focus" : undefined;
+        chipCardDue = to.kind === "row" && to.part === "chip";
         chipDwellMs = 0;
         pos = to;
         afterStep(before);
       } else if (current.kind === "wait") {
         act(() => { vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS + 50); });
+        // The chip's PR card arriving makes the pointer the most recent input.
+        if (chipCardDue && chipDwellMs < TOOLTIP_HOVER_DELAY_MS) cardOwner = "pointer";
         chipDwellMs += TOOLTIP_HOVER_DELAY_MS + 50;
       } else if (current.kind === "refresh") {
         failing[current.row] = !failing[current.row];
@@ -197,19 +221,28 @@ function replayTimeline(steps: Step[]) {
       } else if (current.kind === "focus") {
         // Arrow-key navigation: a key press, then focus moves to the row.
         const before = beforeStep();
+        const moves = focused?.row !== current.row || focused.on !== current.on;
+        focusLeaves(current);
         act(() => {
           fireEvent.keyDown(document.activeElement ?? document.body, { key: "ArrowDown" });
           focusTarget(current).focus();
         });
         focused = { row: current.row, on: current.on };
+        if (moves) cardOwner = "focus";
         usedFocus = true;
         afterStep(before);
+        if (moves && current.on === "chip") {
+          expect({ label, prCard: Boolean(document.body.querySelector(":scope > .pr-status-card")) })
+            .toEqual({ label, prCard: true });
+        }
       } else {
         // Tab out of the rows.
         act(() => {
           fireEvent.keyDown(document.activeElement ?? document.body, { key: "Tab" });
           outsideButton.focus();
         });
+        focusLeaves(undefined);
+        if (focused) cardOwner = pos.kind === "row" ? "pointer" : undefined;
         focused = undefined;
         usedFocus = true;
         afterStep(undefined);
@@ -338,6 +371,28 @@ describe("Timeline row hover card and PR chip", () => {
       { kind: "refresh", row: 0 },
       { kind: "move", to: { kind: "out" } },
       { kind: "focus", row: 2, on: "row" },
+      { kind: "blur" },
+    ]);
+  });
+
+  // Pinned: keyboard focus leaving one row hid the card of the row the pointer
+  // still rested on; it now falls back to the pointer's row.
+  it("brings back the pointer's row card when keyboard focus leaves another row", () => {
+    replayTimeline([
+      { kind: "move", to: { kind: "row", row: 1, part: "status" } },
+      { kind: "focus", row: 0, on: "row" },
+      { kind: "blur" },
+      { kind: "move", to: { kind: "row", row: 1, part: "title" } },
+    ]);
+  });
+
+  // Pinned (shrunk counterexample): the pointer leaving the rows hid the card
+  // of the row keyboard focus still rested on; it now falls back to it.
+  it("falls back to the keyboard-focused row's card when the pointer leaves", () => {
+    replayTimeline([
+      { kind: "focus", row: 0, on: "row" },
+      { kind: "move", to: { kind: "row", row: 0, part: "title" } },
+      { kind: "move", to: { kind: "out" } },
       { kind: "blur" },
     ]);
   });

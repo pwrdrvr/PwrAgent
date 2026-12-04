@@ -521,6 +521,29 @@ describe("FactoryTimelineView", () => {
     expect(screen.getByRole("button", { name: /^Failing \/ Conflicts\b/ })).toBeInTheDocument();
   });
 
+  // Keyboard focus is a fallback for the hover card; focus a click leaves on
+  // a row is not, so the card does not linger once the pointer moves away.
+  it("hides the hover card when the pointer leaves a row it clicked", () => {
+    render(
+      <FactoryTimelineView
+        rows={makeRichBoardRows()}
+        observedAt={ANCHOR_MS}
+        onSelect={vi.fn()}
+        onOpenThread={vi.fn()}
+      />,
+    );
+    const readyRow = screen.getByRole("button", { name: /Cache resolved feature flags per request/ });
+    const row = readyRow.closest<HTMLElement>(".factory-timeline__row")!;
+    fireEvent.mouseEnter(row);
+    fireEvent.pointerDown(readyRow);
+    act(() => { readyRow.focus(); });
+    expect(document.body.querySelector(".factory-timeline__hovercard")).not.toBeNull();
+
+    fireEvent.mouseLeave(row);
+    expect(readyRow).toHaveFocus();
+    expect(document.body.querySelector(".factory-timeline__hovercard")).toBeNull();
+  });
+
   it("displays the active estimate CI bar in the hover card when an earlier running check lacks 5 runs", () => {
     const row = makeRow(428, {
       title: "Multi-check PR",
