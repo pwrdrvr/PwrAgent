@@ -11,6 +11,8 @@
  *
  * HTML renders in a sandboxed frame with no network access and, unless the
  * operator turns them on, no scripts.
+ *
+ * A PDF is not a preview kind: see `FileViewerKind`.
  */
 export type FilePreviewKind =
   | "markdown"
@@ -24,9 +26,19 @@ export type FilePreviewKind =
   | "html"
   | "code";
 
+/**
+ * What the Files window can show: every preview kind, plus a PDF. A PDF is
+ * kept out of `filePreviewKind` because the text read, the federation file
+ * pull, and transcript link routing all gate on that, and none of them may
+ * serve one. The viewer reads a PDF only from a thread's retained
+ * attachments, through its own owner-side read.
+ */
+export type FileViewerKind = FilePreviewKind | "pdf";
+
 export const MAX_TEXT_FILE_PREVIEW_BYTES = 2 * 1024 * 1024;
 
-const FILE_PREVIEW_KINDS_BY_EXTENSION: Record<string, FilePreviewKind> = {
+const FILE_VIEWER_KINDS_BY_EXTENSION: Record<string, FileViewerKind> = {
+  pdf: "pdf",
   md: "markdown",
   markdown: "markdown",
   json: "json",
@@ -182,7 +194,8 @@ const DENIED_SECRET_DIRECTORIES = new Set([
   ".kube",
 ]);
 
-const FILE_PREVIEW_KIND_LABELS: Record<FilePreviewKind, string> = {
+const FILE_VIEWER_KIND_LABELS: Record<FileViewerKind, string> = {
+  pdf: "PDF",
   markdown: "Markdown",
   json: "JSON",
   jsonl: "JSON Lines",
@@ -224,6 +237,12 @@ function normalizePreviewPathSegments(rawSegments: readonly string[]): string[] 
 }
 
 export function filePreviewKind(filePath: string): FilePreviewKind | undefined {
+  const kind = fileViewerKind(filePath);
+  return kind === "pdf" ? undefined : kind;
+}
+
+/** `filePreviewKind`, plus "pdf"; the same secret and Codex denylist applies. */
+export function fileViewerKind(filePath: string): FileViewerKind | undefined {
   if (!filePath || filePath.includes("\0") || /[\\/]$/.test(filePath)) {
     return undefined;
   }
@@ -257,7 +276,7 @@ export function filePreviewKind(filePath: string): FilePreviewKind | undefined {
   const dotIndex = baseName.lastIndexOf(".");
   if (dotIndex > 0 && dotIndex < baseName.length - 1) {
     const extension = baseName.slice(dotIndex + 1);
-    const byExtension = ownLookup(FILE_PREVIEW_KINDS_BY_EXTENSION, extension);
+    const byExtension = ownLookup(FILE_VIEWER_KINDS_BY_EXTENSION, extension);
     if (byExtension) {
       return byExtension;
     }
@@ -369,6 +388,6 @@ export function isFilePreviewPath(filePath: string): boolean {
 }
 
 /** A short name for the kind, as used in "Copy JSON" or "Copy text". */
-export function filePreviewKindLabel(kind: FilePreviewKind): string {
-  return FILE_PREVIEW_KIND_LABELS[kind];
+export function filePreviewKindLabel(kind: FileViewerKind): string {
+  return FILE_VIEWER_KIND_LABELS[kind];
 }

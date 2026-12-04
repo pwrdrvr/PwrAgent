@@ -910,6 +910,19 @@ describe("Tangerine Terminal theme contract", () => {
       // the list's start and item count so 2- and 3-digit markers do not clip.
       // Geometry, not theme.
       "list-gutter",
+      // The PDF viewer's page and text-run geometry. pdf.js sets these inline
+      // on the viewer, each page, and each text run as it lays them out, and
+      // `.pdf-preview` gives each its pdf.js default. Geometry, not theme.
+      "scale-factor",
+      "user-unit",
+      "total-scale-factor",
+      "viewer-container-height",
+      "min-font-size",
+      "min-font-size-inv",
+      "text-scale-factor",
+      "font-height",
+      "rotate",
+      "scale-x",
     ]);
     const tokenReferences = [...css.matchAll(/var\(--([a-z0-9-]+)\)/g)].map(
       ([, token]) => token

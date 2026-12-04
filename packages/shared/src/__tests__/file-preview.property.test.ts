@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { filePreviewKind, isFilePreviewPath } from "../file-preview";
+import { filePreviewKind, fileViewerKind, isFilePreviewPath } from "../file-preview";
 import { splitFileLineSuffix, transcriptFileReference } from "../transcript-file-reference";
 
 const safeSegment = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/).filter(
@@ -22,6 +22,42 @@ function randomizeCase(value: string, mask: number): string {
 }
 
 describe("file preview security and classification properties", () => {
+  it("opens a PDF only in the viewer, never through a text-preview gate", () => {
+    fc.assert(
+      fc.property(
+        pathPrefix,
+        safeSegment,
+        fc.integer({ min: 0, max: 65535 }),
+        fc.option(fc.constantFrom(".ssh", ".aws", ".gnupg", ".kube"), { nil: undefined }),
+        ({ prefix, sep }, stem, mask, secretDirectory) => {
+          const leaf = `${stem}.${randomizeCase("pdf", mask)}`;
+          const fullPath = `${prefix}${secretDirectory ? `${secretDirectory}${sep}` : ""}${leaf}`;
+          // The text read, the federation file pull, and transcript link
+          // routing gate on these, and none of them may serve a PDF.
+          expect(filePreviewKind(fullPath)).toBeUndefined();
+          expect(isFilePreviewPath(fullPath)).toBe(false);
+          // The denylist still runs before the viewer's PDF kind.
+          expect(fileViewerKind(fullPath)).toBe(secretDirectory ? undefined : "pdf");
+        },
+      ),
+    );
+  });
+
+  it("agrees with the text-preview kind on every path that is not a PDF", () => {
+    fc.assert(
+      fc.property(
+        pathPrefix,
+        safeSegment,
+        fc.constantFrom("md", "json", "html", "ts", "csv", "txt", "pdf", "png", "env", "key", ""),
+        ({ prefix }, stem, ext) => {
+          const fullPath = `${prefix}${stem}${ext ? `.${ext}` : ""}`;
+          const viewer = fileViewerKind(fullPath);
+          expect(filePreviewKind(fullPath)).toBe(viewer === "pdf" ? undefined : viewer);
+        },
+      ),
+    );
+  });
+
   it("never marks .env* or *.env* files as previewable across separators, suffixes, and casing", () => {
     fc.assert(
       fc.property(

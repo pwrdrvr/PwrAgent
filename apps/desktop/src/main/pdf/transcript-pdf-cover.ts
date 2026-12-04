@@ -1,6 +1,8 @@
 import { open, realpath } from "node:fs/promises";
 import path from "node:path";
 import type {
+  ReadTranscriptPdfRequest,
+  ReadTranscriptPdfResponse,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
 } from "@pwragent/shared/contracts/agent";
@@ -10,6 +12,11 @@ import { renderComposerPdfPreview } from "./composer-pdf-preview";
 const PDF_MAGIC = Buffer.from("%PDF-");
 /** Matches the Composer preview's ceiling; larger PDFs keep the plain chip. */
 export const MAX_TRANSCRIPT_PDF_COVER_FILE_BYTES = 64 * 1024 * 1024;
+/**
+ * The Files window's ceiling. A larger PDF still opens in the default app,
+ * and the bytes cross IPC in one message.
+ */
+export const MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES = 64 * 1024 * 1024;
 /** Finished covers kept in main, so another window or a remount reuses them. */
 export const MAX_CACHED_TRANSCRIPT_PDF_COVERS = 32;
 
@@ -46,9 +53,20 @@ async function resolveRetainedPdf(candidatePath: unknown): Promise<RetainedPdf> 
   }
 }
 
-/** The checked location of a retained PDF, for opening it in the default app. */
+/**
+ * The checked location of a retained PDF, for opening it in the default app.
+ * The default app is chosen by the file's name, not its bytes: a retained
+ * `run.command` or `tool.sh` that merely starts with "%PDF-" would run as a
+ * script. So opening also requires the resolved file to be named `.pdf`. A
+ * PDF retained under another name still renders its cover and opens in the
+ * Files window, which reads its bytes instead.
+ */
 export async function resolveRetainedTranscriptPdf(request: { path?: unknown }): Promise<string> {
-  return (await resolveRetainedPdf(request?.path)).resolvedPath;
+  const { resolvedPath } = await resolveRetainedPdf(request?.path);
+  if (path.extname(resolvedPath).toLowerCase() !== ".pdf") {
+    throw new Error("Only a retained file named .pdf opens in the default app.");
+  }
+  return resolvedPath;
 }
 
 // Retained copies are immutable, so a resolved path names one cover forever.
@@ -114,4 +132,28 @@ export async function renderRetainedTranscriptPdfCover(
 /** Test seam: drop finished covers so a test observes a fresh render. */
 export function clearRetainedTranscriptPdfCoverCache(): void {
   finishedCovers.clear();
+}
+
+/**
+ * The whole document, for the Files window's PDF viewer. The renderer parses
+ * it with pdf.js, so main does no pdf.js work here, and the window never
+ * receives a file URL it could navigate to.
+ */
+export async function readRetainedTranscriptPdf(
+  request: ReadTranscriptPdfRequest,
+): Promise<ReadTranscriptPdfResponse> {
+  const { resolvedPath, size } = await resolveRetainedPdf(request?.path);
+  if (size > MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES) {
+    throw new Error("This PDF is too large to preview.");
+  }
+  const file = await open(resolvedPath, "r");
+  let data: Buffer;
+  try {
+    data = await file.readFile();
+  } finally {
+    await file.close();
+  }
+  return {
+    data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+  };
 }

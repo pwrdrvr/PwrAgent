@@ -141,6 +141,9 @@ export function scopeDesktopApiToFederationTarget(
       ? async (request) => await renderTranscriptPdfCover({ ...request, federationTarget })
       : undefined,
     openTranscriptPdf: undefined,
+    // The Files window's PDF viewer is local-only: nothing on the federation
+    // wire serves a peer's attachment bytes, so a peer's card stays static.
+    readTranscriptPdf: undefined,
     readMarkdownFile: readMarkdownFile
       ? async (request) => await readMarkdownFile({ ...request, federationTarget })
       : undefined,

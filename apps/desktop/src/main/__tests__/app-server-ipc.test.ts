@@ -2046,6 +2046,27 @@ describe("app server ipc", () => {
     }
   });
 
+  it("reads a sent PDF only for a local window, and only from the thread's retained copies", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-read-transcript-pdf-ipc-"));
+    const outside = path.join(root, "outside.pdf");
+    await writeFile(outside, "%PDF-1.7\n");
+    try {
+      const { NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL } = await import("../../shared/ipc");
+      registerAppServerIpcHandlers();
+      const handler = handlers.get(NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL);
+      expect(handler).toBeDefined();
+
+      // A federation window's thread is retained on its owner, never here.
+      await expect(handler!({ sender: { id: 999 } }, { path: outside }))
+        .rejects.toThrow("Remote attachments cannot be read on the viewing instance.");
+      // A local window still gets only a retained copy, never an arbitrary PDF.
+      await expect(handler!({ sender: { id: 1 } }, { path: outside }))
+        .rejects.toThrow("Only attachments retained with a thread");
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it("pushes Codex restart status to local windows and restarts only for them", async () => {
     const {
       APP_SERVER_RESTART_CODEX_CHANNEL,
