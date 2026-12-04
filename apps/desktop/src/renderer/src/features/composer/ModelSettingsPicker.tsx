@@ -49,6 +49,11 @@ export type ModelSettingsChoice = {
     standardValue: string;
     oneMillionValue: string;
     oneMillionLabel: string;
+    /**
+     * The variant the Default context window runs. Clicking the model name
+     * on a row that is not chosen picks it.
+     */
+    defaultValue: string;
   };
 };
 
@@ -571,28 +576,49 @@ function ChoiceOption(props: {
   const descriptionId = useId();
   const pair = props.choice.contextPair;
   if (pair) {
-    const standardSelected = props.selectedValue === pair.standardValue;
-    const oneMillionSelected = props.selectedValue === pair.oneMillionValue;
-    const isSelected = standardSelected || oneMillionSelected;
+    const isSelected = props.selectedValue === pair.standardValue || props.selectedValue === pair.oneMillionValue;
+    // The name picks the lit chip's window: the thread's own on the chosen
+    // row, the Default context window's on the others.
+    const litValue = isSelected ? props.selectedValue : pair.defaultValue;
+    const pick = (value: string) => {
+      if (props.choice.disabled) return;
+      props.onActivate?.();
+      if (value === props.selectedValue) return;
+      props.onPick(value);
+    };
+    const chip = (value: string, text: string, label: string) => {
+      const active = value === props.selectedValue;
+      const lit = !isSelected && value === litValue;
+      return (
+        <button
+          aria-disabled={props.choice.disabled ? true : undefined}
+          aria-label={label}
+          aria-selected={active}
+          className={`model-settings__context-chip${active ? " is-active" : ""}${lit ? " is-lit" : ""}`}
+          role="option"
+          tabIndex={-1}
+          type="button"
+          onClick={() => pick(value)}
+        >
+          {text}
+        </button>
+      );
+    };
     return (
       <div
         className={`model-settings__option-pair${isSelected ? " is-selected" : ""}`}
         role="presentation"
       >
         <button
+          aria-description={`Uses ${isOneMillionModelId(litValue) ? "1M" : "200k"} context`}
           aria-disabled={props.choice.disabled ? true : undefined}
-          aria-label={`${props.choice.label} (200k context)`}
-          aria-selected={standardSelected}
+          aria-label={props.choice.label}
+          aria-selected={isSelected}
           className="model-settings__option model-settings__option--paired-main"
           role="option"
-          tabIndex={pair.standardValue === props.tabbableValue ? 0 : -1}
+          tabIndex={isSelected || pair.standardValue === props.tabbableValue ? 0 : -1}
           type="button"
-          onClick={() => {
-            if (props.choice.disabled) return;
-            props.onActivate?.();
-            if (standardSelected) return;
-            props.onPick(pair.standardValue);
-          }}
+          onClick={() => pick(litValue)}
         >
           <span aria-hidden="true" className="model-settings__check">
             {isSelected ? <CheckIcon size={12} /> : null}
@@ -600,30 +626,9 @@ function ChoiceOption(props: {
           <span className="model-settings__option-body">
             <span className="model-settings__option-label">{props.choice.label}</span>
           </span>
-          <span
-            aria-hidden="true"
-            className={`model-settings__context-chip${standardSelected ? " is-active" : ""}`}
-          >
-            200k
-          </span>
         </button>
-        <button
-          aria-disabled={props.choice.disabled ? true : undefined}
-          aria-label={`${pair.oneMillionLabel} (1M context)`}
-          aria-selected={oneMillionSelected}
-          className={`model-settings__context-chip model-settings__context-chip--1m${oneMillionSelected ? " is-active" : ""}`}
-          role="option"
-          tabIndex={pair.oneMillionValue === props.tabbableValue ? 0 : -1}
-          type="button"
-          onClick={() => {
-            if (props.choice.disabled) return;
-            props.onActivate?.();
-            if (oneMillionSelected) return;
-            props.onPick(pair.oneMillionValue);
-          }}
-        >
-          1M
-        </button>
+        {chip(pair.standardValue, "200k", `${props.choice.label} (200k context)`)}
+        {chip(pair.oneMillionValue, "1M", `${pair.oneMillionLabel} (1M context)`)}
       </div>
     );
   }
@@ -823,6 +828,8 @@ function toModelChoices(
         standardValue: option.id,
         oneMillionValue: paired1m.id,
         oneMillionLabel: paired1m.label ?? `${option.label ?? option.id} 1M`,
+        // A catalog that marks neither row, such as an older peer's, runs 200k.
+        defaultValue: paired1m.defaultContextVariant ? paired1m.id : option.id,
       },
     });
   }
