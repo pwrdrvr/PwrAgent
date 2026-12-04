@@ -13,6 +13,7 @@ import { ACP_AGENT_ELICITATION_META_KEY } from "@pwragent/shared/mcp-elicitation
 import { buildAcpAgentInstructionBlock } from "../../shared/agent-instruction-delivery.js";
 import { isAcpCompactPromptBlocks, isAcpSlashCommandPrompt } from "./acp-compact";
 import { extractAcpContentImageParts } from "./acp-tool-images.js";
+import { resolveAntigravitySandboxGitDirectories } from "./antigravity-sandbox-git-dirs.js";
 import type {
   AcpBackendId,
   AppServerAvailableCommandSummary,
@@ -1067,12 +1068,16 @@ export class AcpAgentClient {
         cwd,
       });
       const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+      const wireAdditionalDirectories = await this.wireAdditionalDirectories(
+        cwd,
+        additionalDirectories,
+      );
       const result = await this.options.transport.request("session/fork", {
         sessionId: protocolSessionId,
         cwd,
         mcpServers: mcpServerWireConfigs,
-        ...(additionalDirectories?.length && this.supportsAdditionalDirectories()
-          ? { additionalDirectories }
+        ...(wireAdditionalDirectories
+          ? { additionalDirectories: wireAdditionalDirectories }
           : {}),
       });
       const record = asRecord(result);
@@ -2176,11 +2181,15 @@ export class AcpAgentClient {
       ? await mcpRegistration.readCapabilityOrientation?.()
       : undefined;
     const sessionMeta = orientation ? withAntigravitySystemPrompt(params.sessionMeta, orientation) : params.sessionMeta;
+    const wireAdditionalDirectories = await this.wireAdditionalDirectories(
+      cwd,
+      params.additionalDirectories,
+    );
     let result = await this.options.transport.request("session/new", {
       cwd,
       mcpServers: mcpServerWireConfigs,
-      ...(params.additionalDirectories?.length && this.supportsAdditionalDirectories()
-        ? { additionalDirectories: params.additionalDirectories }
+      ...(wireAdditionalDirectories
+        ? { additionalDirectories: wireAdditionalDirectories }
         : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
@@ -5143,12 +5152,16 @@ export class AcpAgentClient {
     } else {
       this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
+    const wireAdditionalDirectories = await this.wireAdditionalDirectories(
+      cwd,
+      additionalDirectories,
+    );
     const baseSessionParams: Record<string, unknown> = {
       cwd,
       mcpServers: mcpServerWireConfigs,
       sessionId: protocolSessionId,
-      ...(additionalDirectories?.length && this.supportsAdditionalDirectories()
-        ? { additionalDirectories }
+      ...(wireAdditionalDirectories
+        ? { additionalDirectories: wireAdditionalDirectories }
         : {}),
     };
     this.loadingSessions.set(protocolSessionId, loadState);
@@ -5346,6 +5359,26 @@ export class AcpAgentClient {
     if (scope && (path.resolve(cwd) !== scope || additionalDirectories?.length)) {
       throw new Error("The Antigravity process cannot open a session outside its workspace.");
     }
+  }
+
+  /**
+   * Merges user-attached `additionalDirectories` with any verified external Git
+   * metadata directories (such as a linked worktree's shared `<repo>/.git`
+   * common directory) for Antigravity wire requests only. These Git directories
+   * are never persisted as user workspace folders or exposed to client FS
+   * handlers, and identical worktree sessions still share workspace fronts.
+   */
+  private async wireAdditionalDirectories(
+    cwd: string,
+    additionalDirectories: readonly string[] | undefined,
+  ): Promise<string[] | undefined> {
+    if (!this.supportsAdditionalDirectories()) return undefined;
+    const userDirs = additionalDirectories ? [...additionalDirectories] : [];
+    const gitDirs = this.options.backendId === "acp:antigravity"
+      ? await resolveAntigravitySandboxGitDirectories([cwd, ...userDirs])
+      : [];
+    const merged = [...userDirs, ...gitDirs];
+    return merged.length > 0 ? merged : undefined;
   }
 
   private sessionMcpWireConfigs(registration: AcpMcpServerRegistration): ReturnType<typeof toAcpMcpServerWireConfigs> {
