@@ -7,7 +7,7 @@ import {
   type SubthreadWorktreeBase,
   type ThreadWorktreeAvailability,
 } from "../../lib/subthread-launchpads";
-import { readNavigationPresentationOrder } from "./navigation-presentation-order";
+import { readNavigationPresentationOrder, type NavigationPresentationOrder } from "./navigation-presentation-order";
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import { stackMembershipForPr } from "../stacks/stack-pr-data";
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
@@ -1508,13 +1508,17 @@ function SidebarContent(props: SidebarProps) {
     // the index page every lens reads. An owner that predates them sends
     // none; on Attention itself, count what is loaded instead.
     const ownerFacets = resources?.get("directory-index")?.state.page?.attentionReactionFacets;
+    // An owner that predates the emoji filter answers with the whole lens.
+    const visibleKeys = reactionFilter
+      ? scopedKeys.filter((key) => truncatedReactionKeys.has(key)
+        || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter))
+      : scopedKeys;
+    const order = readNavigationPresentationOrder(resources ?? new Map());
+    const kept = visibleKeys === scopedKeys ? undefined : new Set(visibleKeys);
     const result = {
-      // An owner that predates the emoji filter answers with the whole lens.
-      visibleKeys: reactionFilter
-        ? scopedKeys.filter((key) => truncatedReactionKeys.has(key)
-          || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter))
-        : scopedKeys,
-      order: readNavigationPresentationOrder(resources ?? new Map()),
+      visibleKeys,
+      order: kept ? promoteChildrenOfFilteredParents(order, new Set(scopedKeys.filter((key) => !kept.has(key))),
+        scopedResources.map((resource) => resource.id)) : order,
       attentionReactionFacets: ownerFacets ?? (lensFiltersByReaction(props.browseMode)
         ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
     };
@@ -6364,6 +6368,31 @@ function useLingeringRemoteActiveSignal(count: number): boolean {
 }
 
 const NO_REACTION_FACETS: readonly NavigationReactionFacet[] = [];
+
+/**
+ * An older owner files a sub-thread under its parent even when the viewer's
+ * emoji filter then drops that parent, and a child filed under a parent that
+ * is not drawn never renders. Draw it as its own row instead, as a current
+ * owner places it. Only rows this window's own filter removed count: a parent
+ * that is simply on a later page keeps its children.
+ */
+function promoteChildrenOfFilteredParents(
+  order: NavigationPresentationOrder,
+  removed: ReadonlySet<string>,
+  resourceIds: readonly string[],
+): NavigationPresentationOrder {
+  if (!removed.size) return order;
+  const result = new Map(order);
+  for (const id of resourceIds) {
+    const entries = order.get(id);
+    if (!entries?.some((entry) => entry.placement.kind === "child"
+      && removed.has(navigationThreadSelectionKey(entry.placement.parent)))) continue;
+    result.set(id, entries.map((entry) => entry.placement.kind === "child"
+      && removed.has(navigationThreadSelectionKey(entry.placement.parent))
+      ? { ...entry, placement: { kind: "root" } } : entry));
+  }
+  return result;
+}
 
 /** The card's number for `scope`: what the narrowed list holds. */
 function attentionScopeCount(

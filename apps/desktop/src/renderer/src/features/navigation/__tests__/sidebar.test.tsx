@@ -5827,6 +5827,61 @@ describe("Sidebar", () => {
       expect(within(browseSection).queryByText(fire.title)).toBeNull();
     });
 
+    // The promise, whatever the older owner's page holds: every Attention
+    // thread the chips admit is drawn, and nothing else is drawn except the
+    // subtree of an admitted thread, which its tray carries as context (as the
+    // tray's own unfiltered children read does on a current owner). A
+    // sub-thread whose parent the viewer filters away must still be drawn:
+    // filed under that parent's tray it would never render. Rendered, so few
+    // runs; widen locally.
+    it("draws every admitted thread, and others only inside an admitted thread's tray", () => {
+      const EMOJI = ["👀", "🔥"] as const;
+      const node = fc.record({
+        reactions: fc.uniqueArray(fc.constantFrom(...EMOJI), { maxLength: 2 }),
+        parent: fc.option(fc.nat({ max: 3 }), { nil: undefined }),
+      });
+      const selection = fc.constantFrom<NavigationReactionFilter>({ include: ["👀"] }, { exclude: ["👀"] }, { include: ["👀", "🔥"] });
+      fc.assert(fc.property(fc.array(node, { minLength: 1, maxLength: 5 }), selection, (nodes, filter) => {
+        cleanup();
+        const threads = nodes.map((spec, index) => ({
+          ...updatedSinceSeenThread, id: `thread-m${index}`, title: `Model thread ${index}`,
+          ...(spec.reactions.length ? { reactions: spec.reactions } : {}),
+          ...(spec.parent !== undefined && spec.parent < index
+            ? { parentThreadId: `thread-m${spec.parent}`, parentThreadBackend: "codex" as const } : {}),
+        }));
+        renderFiltered({ threads, filter });
+        const browseSection = screen.getByRole("region", { name: "Thread browser" });
+        const admits = (carried: readonly string[]) => !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
+          && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
+        const shown = new Set(threads.filter((thread) => within(browseSection).queryByText(thread.title) !== null)
+          .map((thread) => thread.id));
+        const byId = new Map(threads.map((thread) => [thread.id, thread]));
+        const admittedAncestor = (thread: (typeof threads)[number]): boolean => {
+          const parent = "parentThreadId" in thread ? byId.get(thread.parentThreadId as string) : undefined;
+          return Boolean(parent && (admits(parent.reactions ?? []) || admittedAncestor(parent)));
+        };
+        expect({
+          hidden: threads.filter((thread) => admits(thread.reactions ?? []) && !shown.has(thread.id)).map((thread) => thread.id),
+          stray: threads.filter((thread) => shown.has(thread.id) && !admits(thread.reactions ?? []) && !admittedAncestor(thread))
+            .map((thread) => thread.id),
+        }).toEqual({ hidden: [], stray: [] });
+      }), { numRuns: 5 });
+    });
+
+    it("draws a sub-thread whose parent the viewer's filter hides", () => {
+      // Shrunk counterexample: with "hide 👀", an older owner's page files the
+      // emoji-less child under its 👀 parent; once the viewer dropped the
+      // parent, the child had no tray to render in and vanished.
+      const parent = { ...updatedSinceSeenThread, id: "thread-p", title: "Tagged parent", reactions: ["👀"] };
+      const child = { ...updatedSinceSeenThread, id: "thread-c", title: "Untagged child",
+        parentThreadId: parent.id, parentThreadBackend: "codex" as const };
+      renderFiltered({ threads: [parent, child, plain], filter: { exclude: ["👀"] } });
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).queryByText(parent.title)).toBeNull();
+      expect(within(browseSection).getByText(child.title)).toBeInTheDocument();
+      expect(within(browseSection).getByText(plain.title)).toBeInTheDocument();
+    });
+
     it("adds no emoji section to the card while no Attention thread has an emoji", () => {
       renderFiltered({ threads: [plain] });
       expect(within(openCard()).queryByRole("group", { name: "Filter by emoji" })).toBeNull();

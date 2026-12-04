@@ -501,6 +501,24 @@ export function describeAttentionCounts(
  * element in on every render would set state on every render that very
  * update caused.
  */
+/**
+ * The emoji counts, kept as the same array while their values hold. They
+ * arrive fresh with every index page, which is read again on each turn start,
+ * finish and unread change; a new array would rebuild the card and push it
+ * into an open portal on every one of those reads.
+ */
+function useStableReactionFacets(
+  facets: readonly NavigationReactionFacet[] | undefined,
+): readonly NavigationReactionFacet[] | undefined {
+  const ref = useRef(facets);
+  const previous = ref.current;
+  const same = previous === facets || (previous !== undefined && facets !== undefined
+    && previous.length === facets.length
+    && previous.every((facet, index) => facet.emoji === facets[index]!.emoji && facet.count === facets[index]!.count));
+  if (!same) ref.current = facets;
+  return same ? previous : facets;
+}
+
 export function useAttentionHoverCard(
   props: AttentionCardCounts & AttentionCardOptions & {
     /**
@@ -543,7 +561,7 @@ export function useAttentionHoverCard(
   // rebuild the card (and push it into an open portal) on every render.
   const onSelectScopeRef = useRef(props.scopes?.onSelect);
   onSelectScopeRef.current = props.scopes?.onSelect;
-  const reactionFacets = props.reactions?.facets;
+  const reactionFacets = useStableReactionFacets(props.reactions?.facets);
   const reactionFilter = props.reactions?.filter;
   const onReactionChangeRef = useRef(props.reactions?.onChange);
   onReactionChangeRef.current = props.reactions?.onChange;
