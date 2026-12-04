@@ -992,6 +992,15 @@ export type AppServerThreadImagePart = {
    */
   sourceUrl?: string;
   /**
+   * The image's pixel size as a browser reports it (`naturalWidth` and
+   * `naturalHeight`, JPEG EXIF orientation applied), read by the owner from
+   * the cached file's header. Renderers size the image's frame from it before
+   * the bytes load, so the transcript does not shift when they arrive.
+   * Absent when the owner could not read it or predates these fields.
+   */
+  width?: number;
+  height?: number;
+  /**
    * Set when the owner could not obtain the image's bytes, such as a PwrSnap
    * resource whose MCP session has ended. Renderers show this text in place
    * of the image and never load `url`.

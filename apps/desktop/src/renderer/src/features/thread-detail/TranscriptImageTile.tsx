@@ -192,6 +192,29 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
     metadataState.src === props.imagePart.url
       ? metadataState.metadata
       : getCachedTranscriptImageMetadata(props.imagePart.url);
+  // Until the bytes load, the owner's header read sizes the frame, so it does
+  // not change size when they arrive. Alpha and loaded state wait for the image.
+  const partWidth = props.imagePart.width;
+  const partHeight = props.imagePart.height;
+  const layoutMetadata = useMemo(
+    () => metadata
+      ?? (partWidth && partHeight ? { naturalWidth: partWidth, naturalHeight: partHeight } : undefined),
+    [metadata, partHeight, partWidth],
+  );
+  // A fluid tile's width comes from its container, and a table sizes its
+  // columns from what the image reports as its own size: nothing until it
+  // decodes. Declaring the natural size keeps the columns, and so the frame,
+  // the same before and after the bytes arrive.
+  const fluid = props.fluid === true;
+  const imageStyle = useMemo<CSSProperties | undefined>(
+    () => fluid && layoutMetadata
+      ? {
+          contain: "size",
+          containIntrinsicSize: `${layoutMetadata.naturalWidth}px ${layoutMetadata.naturalHeight}px`,
+        }
+      : undefined,
+    [fluid, layoutMetadata],
+  );
   const failed = failedSrc === props.imagePart.url;
   const sourceLabel = useMemo(
     () => formatTranscriptImageSourceLabel(props.imagePart.url),
@@ -256,13 +279,13 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
   const squareTileSize = tileSizeForSquareLayout(layoutMode);
   const singleFrame =
     layoutMode === "single"
-      ? computeSingleImageFrameLayout(metadata)
+      ? computeSingleImageFrameLayout(layoutMetadata)
       : undefined;
   const imageFit = singleFrame
     ? singleFrame.intrinsicCentered
       ? "intrinsic"
       : singleFrame.objectFit
-    : isSquareTileImageIntrinsic(metadata, squareTileSize ?? 0)
+    : isSquareTileImageIntrinsic(layoutMetadata, squareTileSize ?? 0)
       ? "intrinsic"
       : "cover";
   const hasAlpha =
@@ -272,15 +295,15 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
   const aspectClass = singleFrame?.aspectClass;
   const strip = aspectClass === "ultra-tall" || aspectClass === "ultra-wide";
   const dimensionsLabel =
-    metadata && strip
-      ? formatImageDimensionsLabel(metadata.naturalWidth, metadata.naturalHeight)
+    layoutMetadata && strip
+      ? formatImageDimensionsLabel(layoutMetadata.naturalWidth, layoutMetadata.naturalHeight)
       : undefined;
   // A portrait capture cropped into a mosaic tile keeps its top (a phone's
   // status bar and title) rather than an arbitrary middle slice.
   const cropAnchor = singleFrame
     ? singleFrame.cropAnchor
-    : metadata && imageFit === "cover"
-        && metadata.naturalHeight > metadata.naturalWidth * MOSAIC_TOP_CROP_MIN_HEIGHT_RATIO
+    : layoutMetadata && imageFit === "cover"
+        && layoutMetadata.naturalHeight > layoutMetadata.naturalWidth * MOSAIC_TOP_CROP_MIN_HEIGHT_RATIO
       ? "top"
       : "center";
   // A percentage width does not count toward a table cell's minimum, so a
@@ -362,6 +385,7 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
         src={props.imagePart.url}
         alt={props.alt ?? props.imagePart.alt ?? "Transcript image"}
         loading="lazy"
+        style={imageStyle}
         onError={handleImageError}
         onImageMetadata={handleImageMetadata}
       />

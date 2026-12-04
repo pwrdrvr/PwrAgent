@@ -30,6 +30,7 @@ import { resolveActiveProfilePath, resolvePwragentRoot } from "./profile";
 import type { PwrSnapMediaRead } from "./mcp-connections/pwrsnap-media-links";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { existingThreadAssetAlias, isThreadAssetPath, storeThreadAsset, type ThreadAssetOwner } from "./app-server/thread-assets";
+import { createCachedImageDimensionReader, type ImageDimensionReader, type ImageDimensions } from "./image-dimensions";
 
 export const TRANSCRIPT_IMAGE_PROTOCOL_SCHEME = "pwragent-image";
 
@@ -152,6 +153,11 @@ export type TranscriptImageMaterializerDependencies = {
     options?: TranscriptImageProtocolOptions,
   ) => Promise<TranscriptImageFileResolution>;
   writeFile: (filePath: string, data: Buffer) => Promise<unknown>;
+  /**
+   * The pixel size of an image file in this thread's own storage, from its
+   * header. Renderers reserve the frame with it before the bytes load.
+   */
+  readImageDimensions?: ImageDimensionReader;
 };
 
 export type TranscriptImageFileResolution =
@@ -221,6 +227,7 @@ const defaultMaterializerDependencies: TranscriptImageMaterializerDependencies =
   mkdir,
   resolveLocalImageLink: resolveTranscriptImageFile,
   writeFile: writeCachedTranscriptImage,
+  readImageDimensions: createCachedImageDimensionReader(),
 };
 
 // Shared by history appends, store instances, and renderer materialization.
@@ -495,7 +502,7 @@ export async function materializeTranscriptImageUrlsForRenderer(
     Promise<MaterializedMarkdownLinkedImage | undefined>
   >();
 
-  return {
+  const materialized: AppServerReadThreadResponse = {
     ...response,
     replay: {
       ...response.replay,
@@ -527,6 +534,70 @@ export async function materializeTranscriptImageUrlsForRenderer(
           ),
         ),
       ),
+    },
+  };
+  return await withOwnedImageDimensions(materialized, deps);
+}
+
+/**
+ * Adds each owned image's pixel size, so a renderer can reserve its frame
+ * before the bytes arrive. Only files in this thread's own image storage are
+ * read: the cache copies every materialized image there, and nothing outside
+ * it is opened.
+ */
+async function withOwnedImageDimensions(
+  response: AppServerReadThreadResponse,
+  deps: TranscriptImageMaterializerDependencies,
+): Promise<AppServerReadThreadResponse> {
+  const readDimensions = deps.readImageDimensions;
+  if (!readDimensions) return response;
+  const owner = { backend: response.backend, threadId: response.threadId };
+  const imageRoot = deps.resolveRoot(owner);
+  // A reply appears in both `entries` and `messages`: one read per URL.
+  const dimensionsByUrl = new Map<string, Promise<ImageDimensions | undefined>>();
+  const dimensionsFor = (url: string): Promise<ImageDimensions | undefined> => {
+    let pending = dimensionsByUrl.get(url);
+    if (!pending) {
+      let filePath: string | undefined;
+      try {
+        filePath = decodeTranscriptImageProtocolRequest(url);
+      } catch {
+        filePath = undefined;
+      }
+      pending = filePath && (isPathInsideRoot(filePath, imageRoot) || isThreadAssetPath(filePath, owner))
+        ? readDimensions(filePath).catch(() => undefined)
+        : Promise.resolve(undefined);
+      dimensionsByUrl.set(url, pending);
+    }
+    return pending;
+  };
+  const sized = async (image: AppServerThreadImagePart): Promise<AppServerThreadImagePart> => {
+    if (image.width !== undefined || image.unavailableReason) return image;
+    const dimensions = await dimensionsFor(image.url);
+    return dimensions ? { ...image, width: dimensions.width, height: dimensions.height } : image;
+  };
+  const sizedParts = async <T extends AppServerThreadMessage>(message: T): Promise<T> =>
+    message.parts?.some((part) => part.type === "image")
+      ? {
+          ...message,
+          parts: await Promise.all(message.parts.map((part) => part.type === "image" ? sized(part) : part)),
+        }
+      : message;
+  return {
+    ...response,
+    replay: {
+      ...response.replay,
+      entries: await Promise.all(response.replay.entries.map(async (entry) => {
+        if (entry.type === "message") return await sizedParts(entry);
+        if (entry.type !== "activity" || !entry.details.some((detail) => detail.images?.length)) return entry;
+        return {
+          ...entry,
+          details: await Promise.all(entry.details.map(async (detail) => detail.images?.length
+            ? { ...detail, images: await Promise.all(detail.images.map(sized)) }
+            : detail)),
+        };
+      })),
+      messages: await Promise.all(response.replay.messages.map(sizedParts)),
     },
   };
 }
