@@ -6,8 +6,7 @@ description: >-
   when MCP is unavailable.
   Use when a user mentions Tart, a local macOS VM, self-hosted macOS runners,
   E2E windows stealing focus, PwrAgent visual goldens, or screenshot capture
-  in the lab VM. Do not use for
-  Windows VM probes or Windows E2E.
+  in the lab VM. Do not use for Windows VM probes or Windows E2E.
 ---
 
 # PwrAgent macOS VM E2E lab
@@ -97,8 +96,9 @@ For `lab_e2e_acquire`, use the same top-level target and attribution but omit
    1. Call `lab_e2e_acquire` with the target and caller attribution (no
       `job`). Poll `lab_request_status` until the request completes.
    2. Call `lab_status` and require `roles.e2e.vm_state: running` and
-      `vnc_metadata_available: true`. If either does not hold, report the
-      status instead of continuing.
+      `vnc_metadata_available: true`. Refresh it while the VM is still
+      starting. If the role settles in any other state, report that status
+      instead of continuing.
    3. Call `lab_e2e_open` with `{"target": "<exact roles.e2e.target>"}`. Poll
       `lab_request_status` until the request completes and require
       `desktop_view.viewer_connected: true`. The call is idempotent: an
@@ -110,7 +110,11 @@ For `lab_e2e_acquire`, use the same top-level target and attribution but omit
    If `desktop_view.viewer_state` is `opened_not_connected`, ask the operator
    to check the Screen Sharing window on the Control Mac, then call
    `lab_e2e_open` again. Do not submit the run until `viewer_connected` is
-   true. Non-visual jobs skip this step.
+   true. If the viewer is still not connected after that retry, stop and
+   report it. Whenever you leave this order before `lab_e2e_run`, call
+   `lab_e2e_release` for this connection's reservation so the role is not
+   left held. Non-visual jobs, which open no window (for example unit, CLI,
+   or headless checks), skip this step.
 4. Call `lab_e2e_run` with top-level `target`, `agent_name`, `project_name`,
    `thread_name`, and `job`. Both run and `lab_e2e_acquire` require those three
    attribution fields, including a run consuming an existing reservation.
@@ -143,7 +147,10 @@ produces a window:
 
 1. Collect the failed run's artifacts with `lab_e2e_collect`.
 2. Call `lab_e2e_open` again and read `desktop_view.viewer_state` from its
-   completed request.
+   completed request. The failed run already consumed the reservation; if
+   the VM has stopped or Control refuses the open, the viewer state cannot
+   be read. Resubmit once through the full visual order above, starting
+   with `lab_e2e_acquire`.
 3. If the viewer was not connected (`connected`: this call connected it),
    resubmit the run once through the visual order above. For
    `opened_not_connected`, follow the Screen Sharing guidance above first.
@@ -173,8 +180,8 @@ Read the E2E role's `lock_state`, `owner_kind`, `session_active`, and
 `lock_age_seconds`, not the chart window or Control uptime. Preserve unknown
 or not-collected values; age is not an expiry or proof that recovery is safe.
 
-A run claims the display before staging or setup, so a non-visual job needs
-no preliminary acquire. A visual run acquires first so the viewer is open
+A run claims the display before staging or setup, so a non-visual job (one
+that opens no window) needs no preliminary acquire. A visual run acquires first so the viewer is open
 before the job starts (see the visual order above). A run can consume this
 OAuth connection's reservation atomically, and the
 guest releases its own workload lock on completion. Do not call
