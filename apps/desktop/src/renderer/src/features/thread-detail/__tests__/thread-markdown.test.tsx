@@ -2086,16 +2086,31 @@ describe("ThreadMarkdown", () => {
     );
   });
 
-  it("hides materialized image markup while keeping missing references and code examples readable", () => {
+  it("renders a materialized image where it is placed while keeping missing references and code examples readable", () => {
+    const onOpenImage = vi.fn();
+    const imagePart = {
+      type: "image" as const,
+      url: "pwragent-image://file/cached",
+      sourceUrl: "file:///tmp/mockup.png",
+      alt: "Preview",
+    };
     const { container } = render(<ThreadMarkdown
       text={"Here: ![Preview](/tmp/mockup.png)\n\n![Missing](/tmp/missing.png)\n\n`![Example](/tmp/mockup.png)`"}
-      imageParts={[{ type: "image", url: "pwragent-image://file/cached", sourceUrl: "file:///tmp/mockup.png" }]}
+      imageParts={[imagePart]}
+      onOpenImage={onOpenImage}
     />);
     expect(container.textContent).toContain("Here:");
     expect(container.textContent).not.toContain("![Preview]");
     expect(container.textContent).toContain("![Missing](/tmp/missing.png)");
     expect(container.textContent).toContain("![Example](/tmp/mockup.png)");
-    expect(container.querySelector("img")).toBeNull();
+
+    const images = container.querySelectorAll("img");
+    expect(images).toHaveLength(1);
+    expect(images[0].closest("p")?.textContent).toContain("Here:");
+    expect(images[0]).toHaveAttribute("alt", "Preview");
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand image Preview" }));
+    expect(onOpenImage).toHaveBeenCalledWith(imagePart);
   });
 
   it.each([

@@ -34988,6 +34988,42 @@ a.transcript-message__messaging-origin:focus-visible {
   word-break: break-word;
 }
 
+/* An image placed in the Markdown renders where it was written, one frame per
+   line. The tile is fluid: it shrinks to a table cell or a narrow column and
+   never grows past its single-image frame. */
+.thread-markdown__inline-image {
+  display: block;
+  margin-block: 6px;
+}
+
+.thread-markdown__inline-image:first-child {
+  margin-block-start: 0;
+}
+
+.thread-markdown__inline-image:last-child {
+  margin-block-end: 0;
+}
+
+/* Inside a link the image is the link's content, not a lightbox button. */
+.thread-markdown__linked-image {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(100%, 520px);
+  max-height: 280px;
+  border-radius: 8px;
+}
+
+/* A table that holds images fills the column, so a before/after pair shares
+   its width instead of scrolling sideways at full image size. */
+.thread-markdown__table[data-images="true"] {
+  width: 100%;
+}
+
+.thread-markdown__table[data-images="true"] :is(td, th) {
+  vertical-align: top;
+}
+
 .transcript-message__text > * {
   margin: 0;
 }

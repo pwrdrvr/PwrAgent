@@ -35,6 +35,10 @@ function markdownImagePath(filePath: string): string {
 
 async function expectLoaded(image: Locator): Promise<void> {
   await expect(image).toBeVisible();
+  // Transcript images load lazily near the viewport. A placed image renders
+  // inside its reply, so after a reload scrolls to the bottom it can sit above
+  // the viewport until something brings it into view.
+  await image.scrollIntoViewIfNeeded();
   await expect.poll(() => image.evaluate((element) => {
     const img = element as HTMLImageElement;
     return img.complete && img.naturalWidth > 0;
@@ -96,7 +100,14 @@ test("previews replies and native image views live, then reopens retained images
     await app.advance({ stepId: "started" });
     await app.advance({ stepId: "reply" });
     await expectLoaded(app.window.getByAltText("Mockup", { exact: true }));
-    await expect(app.window.locator(".transcript-message__image-preview")).toHaveCount(2);
+    // Each placement renders where it is written, with its own alt, even when
+    // two placements name the same file; none of them falls into a strip.
+    const placed = app.window.locator(".thread-markdown__inline-image .transcript-message__image-preview");
+    await expect(placed).toHaveCount(3);
+    await expect(placed.nth(0)).toHaveAttribute("alt", "Mockup");
+    await expect(placed.nth(1)).toHaveAttribute("alt", "Repeated mockup");
+    await expect(placed.nth(2)).toHaveAttribute("alt", "Screenshot");
+    await expect(app.window.locator(".transcript-message__image-grid .transcript-message__image-preview")).toHaveCount(0);
     await expect(app.window.locator(".thread-markdown__image-literal")).toHaveText([`![Missing](${markdownImagePath(path.join(root, "missing.png"))})`]);
     await expectLoaded(app.window.getByAltText("Screenshot", { exact: true }));
     await app.advance({ stepId: "native-view" });
@@ -114,7 +125,7 @@ test("previews replies and native image views live, then reopens retained images
     await expectLoaded(app.window.getByAltText("Screenshot", { exact: true }));
     await expectLoaded(app.window.getByAltText("native.png", { exact: true }));
     await expect(app.window.getByAltText("native.png")).toHaveAttribute("src", nativeSource!);
-    await app.window.getByRole("button", { name: /^Expand transcript image/ }).first().click();
+    await app.window.getByRole("button", { name: "Expand image Mockup", exact: true }).click();
     const gallery = app.window.getByRole("dialog", { name: "Expanded image", exact: true });
     await expect(gallery).toBeVisible();
     await expect(gallery).toContainText("Image 1 of 3");
