@@ -21,6 +21,7 @@ type Command =
   | { kind: "keyboardPageUp"; distance: number; settledPercent: number }
   | { kind: "clickJump" }
   | { kind: "residualTick"; percent: number }
+  | { kind: "readerInput" }
   | { kind: "viewportResize"; nextClientHeight: number; notifyResize: boolean }
   | { kind: "toggleLoading" };
 
@@ -68,6 +69,7 @@ const commandArb: fc.Arbitrary<Command> = fc.oneof(
     kind: fc.constant("residualTick" as const),
     percent: fc.integer({ min: 1, max: 100 }),
   }),
+  fc.constant({ kind: "readerInput" as const }),
 );
 
 type Scenario = {
@@ -175,15 +177,28 @@ function replay(scenario: Scenario): void {
     let lastKnownScrollTop = scrollTop;
     let geometryUnobserved = false;
     // An explicit request for the latest message holds the bottom until the
-    // reader's next input. Chromium does not cancel a keyboard smooth scroll
-    // when scrollTop is assigned: it shifts the animation by the jump and
-    // keeps delivering the gesture's remaining upward movement afterwards.
+    // reader's next input, or until two frames pass without a re-pin.
+    // Chromium does not cancel a keyboard smooth scroll when scrollTop is
+    // assigned: it shifts the animation by the jump and keeps delivering the
+    // gesture's remaining upward movement afterwards, once per frame.
     let heldAtLatest = false;
+    let holdQuietFrames = 0;
+    let repinnedSinceFrame = false;
+    const holdLatest = () => {
+      heldAtLatest = true;
+      holdQuietFrames = 0;
+      repinnedSinceFrame = false;
+    };
     let gestureResidual = 0;
     const jumpButton = () =>
       view.container.querySelector<HTMLElement>("button[aria-label='Jump to latest message']");
 
     const flushRaf = () => {
+      if (heldAtLatest) {
+        holdQuietFrames = repinnedSinceFrame ? 0 : holdQuietFrames + 1;
+        repinnedSinceFrame = false;
+        if (holdQuietFrames >= 2) heldAtLatest = false;
+      }
       const pending = [...frames.entries()];
       frames.clear();
       act(() => {
@@ -243,6 +258,9 @@ function replay(scenario: Scenario): void {
             if (expectedGlued) {
               scrollTop = maxScroll();
             }
+            // The list measured itself before this geometry was attached, so
+            // its next scroll event sees a resize.
+            geometryUnobserved = true;
             lastKnownScrollTop = scrollTop;
           }
           break;
@@ -374,7 +392,7 @@ function replay(scenario: Scenario): void {
           pendingDelayedJumpTop = undefined;
           fireEvent.keyDown(list, { key: "End" });
           expectedGlued = true;
-          heldAtLatest = true;
+          holdLatest();
           geometryUnobserved = false;
           expect(scrollTop, `step ${step}: End scrolls to bottom`).toBe(maxScroll());
           lastKnownScrollTop = scrollTop;
@@ -385,7 +403,7 @@ function replay(scenario: Scenario): void {
           reglueRequestKey += 1;
           view.rerender(renderTree());
           expectedGlued = true;
-          heldAtLatest = true;
+          holdLatest();
           geometryUnobserved = false;
           expect(scrollTop, `step ${step}: reglue scrolls to bottom`).toBe(maxScroll());
           lastKnownScrollTop = scrollTop;
@@ -417,7 +435,7 @@ function replay(scenario: Scenario): void {
           fireEvent.pointerDown(button);
           fireEvent.click(button);
           expectedGlued = true;
-          heldAtLatest = true;
+          holdLatest();
           geometryUnobserved = false;
           expect(scrollTop, `step ${step}: jump reaches the bottom`).toBe(maxScroll());
           lastKnownScrollTop = scrollTop;
@@ -435,16 +453,31 @@ function replay(scenario: Scenario): void {
           if (scrollTop === before) {
             continue;
           }
+          // Judge from the position the browser moved to, not from what the
+          // scroll handler left behind.
+          const residualTop = scrollTop;
           fireEvent.scroll(list);
           if (heldAtLatest) {
+            repinnedSinceFrame = true;
             expect(scrollTop, `step ${step}: a held jump stays at the bottom`).toBe(maxScroll());
             expect(jumpButton(), `step ${step}: a held jump hides Jump to latest`).toBeNull();
-          } else if (expectedGlued && !geometryUnobserved) {
-            // Unrequested upward movement releases ordinary glue once it
-            // leaves the bottom-rounding band.
-            expectedGlued = maxScroll() - scrollTop <= 1;
+          } else if (!geometryUnobserved) {
+            expect(scrollTop, `step ${step}: an unheld transcript keeps the residual scroll`)
+              .toBe(residualTop);
+            if (expectedGlued) {
+              // Unrequested upward movement releases ordinary glue once it
+              // leaves the bottom-rounding band.
+              expectedGlued = maxScroll() - residualTop <= 1;
+            }
           }
+          geometryUnobserved = false;
           lastKnownScrollTop = scrollTop;
+          break;
+        }
+        case "readerInput": {
+          // A keystroke outside the transcript ends the hold, not the glue.
+          fireEvent.keyDown(panel, { key: "Shift" });
+          heldAtLatest = false;
           break;
         }
         case "viewportResize": {
@@ -571,6 +604,24 @@ describe("TranscriptList bottom-glue state machine model", () => {
         { kind: "keyboardPageUp", distance: 40, settledPercent: 0 },
         { kind: "reglue" },
         { kind: "residualTick", percent: 1 },
+      ],
+    });
+  });
+
+  // Scrolls that arrive without DOM input (assistive technology, for one)
+  // must take effect once the jump has settled or the reader has acted.
+  it.each([
+    ["two quiet frames", { kind: "flushRaf" as const }, { kind: "flushRaf" as const }],
+    ["reader input", { kind: "readerInput" as const }, { kind: "flushResizeObserver" as const }],
+  ])("ends the jump hold after %s", (_label, first, second) => {
+    replay({
+      commands: [
+        { kind: "keyboardPageUp", distance: 200, settledPercent: 50 },
+        { kind: "clickJump" },
+        first,
+        second,
+        { kind: "residualTick", percent: 100 },
+        { kind: "streamAppend", delta: 60 },
       ],
     });
   });

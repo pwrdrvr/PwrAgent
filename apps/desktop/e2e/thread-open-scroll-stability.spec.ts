@@ -526,13 +526,15 @@ test("jump-to-latest reaches the bottom on one click and stays pinned as content
       const button = () => element.parentElement?.querySelector<HTMLButtonElement>(
         "button[aria-label='Jump to latest message']"
       );
-      while (!button()) {
+      for (let frame = 0; !button(); frame += 1) {
+        if (frame >= 120) throw new Error("PageUp never showed Jump to latest");
         await new Promise(requestAnimationFrame);
       }
       button()!.click();
       let stableFrames = 0;
       let scrollTop = element.scrollTop;
-      while (stableFrames < 10) {
+      for (let frame = 0; stableFrames < 10; frame += 1) {
+        if (frame >= 240) throw new Error("Transcript scrolling never settled");
         await new Promise(requestAnimationFrame);
         stableFrames = element.scrollTop === scrollTop ? stableFrames + 1 : 0;
         scrollTop = element.scrollTop;
