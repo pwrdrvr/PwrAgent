@@ -2225,6 +2225,146 @@ describe("auto updater", () => {
     });
     expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
   });
+
+  describe("federation viewer window isolation", () => {
+    it("never pushes local app-update events to federation viewer windows across arbitrary window layouts", async () => {
+      const { BrowserWindow } = await import("electron");
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const updater = await importAutoUpdater();
+
+      updater.initAutoUpdater();
+      await updater.checkForAppUpdatesNow("startup");
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc.record({
+              federation: fc.boolean(),
+              destroyed: fc.boolean(),
+            }),
+            { minLength: 1, maxLength: 8 },
+          ),
+          async (specs) => {
+            const unregisters: Array<() => void> = [];
+            const mockedWindows = specs.map((spec, index) => {
+              const id = 500 + index;
+              const send = vi.fn();
+              if (spec.federation) {
+                unregisters.push(
+                  registerFederationWindowWebContents(id, {
+                    scope: "remote",
+                    instanceId: `pwr_peer_${index}`,
+                  }),
+                );
+              }
+              return {
+                spec,
+                send,
+                window: {
+                  isDestroyed: () => spec.destroyed,
+                  webContents: { id, send },
+                },
+              };
+            });
+
+            vi.mocked(BrowserWindow.getAllWindows).mockReturnValue(
+              mockedWindows.map((entry) => entry.window) as unknown as ReturnType<
+                typeof BrowserWindow.getAllWindows
+              >,
+            );
+
+            try {
+              updateEventHandlers.get("download-progress")?.({
+                version: "1.6.3",
+                percent: 42,
+                transferred: 420,
+                total: 1000,
+              });
+              await updater.checkForAppUpdatesNow("menu");
+
+              for (const entry of mockedWindows) {
+                const channels = entry.send.mock.calls.map(([channel]) => channel);
+                if (entry.spec.federation || entry.spec.destroyed) {
+                  expect(channels).toEqual([]);
+                } else {
+                  expect(channels).toContain("app:update-status-event");
+                  expect(channels).toContain("app:update-check-result-event");
+                }
+              }
+            } finally {
+              for (const unregister of unregisters) unregister();
+            }
+          },
+        ),
+        { numRuns: 25 },
+      );
+    });
+
+    it("hides local update status and refuses update IPC actions from a federation viewer window", async () => {
+      const { BrowserWindow } = await import("electron");
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const updater = await importAutoUpdater();
+      const requestQuit = vi.fn(async () => true);
+
+      const localSend = vi.fn();
+      const remoteSend = vi.fn();
+      const localSender = { id: 701, send: localSend };
+      const remoteSender = { id: 702, send: remoteSend };
+      const unregisterRemote = registerFederationWindowWebContents(remoteSender.id, {
+        scope: "remote",
+        instanceId: "pwr_m2_max",
+      });
+
+      vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([
+        { isDestroyed: () => false, webContents: localSender },
+        { isDestroyed: () => false, webContents: remoteSender },
+      ] as unknown as ReturnType<typeof BrowserWindow.getAllWindows>);
+
+      try {
+        updater.initAutoUpdater();
+        await updater.checkForAppUpdatesNow("startup");
+        updater.registerAppUpdateIpcHandlers({ requestQuit });
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.6.3" });
+
+        expect(localSend).toHaveBeenCalledWith(
+          "app:update-status-event",
+          expect.objectContaining({ status: "downloaded", version: "1.6.3" }),
+        );
+        expect(remoteSend).not.toHaveBeenCalled();
+
+        const readStatus = ipcHandlers.get("app:read-update-status");
+        const installUpdate = ipcHandlers.get("app:install-update");
+        const checkUpdates = ipcHandlers.get("app:check-for-updates");
+        const cancelDownload = ipcHandlers.get("app:cancel-update-download");
+
+        await expect(readStatus?.({ sender: remoteSender })).resolves.toEqual({
+          status: "idle",
+        });
+        await expect(readStatus?.({ sender: localSender })).resolves.toEqual(
+          expect.objectContaining({ status: "downloaded", version: "1.6.3" }),
+        );
+
+        checkForUpdatesMock.mockClear();
+        await expect(checkUpdates?.({ sender: remoteSender })).resolves.toEqual(
+          expect.objectContaining({ status: "skipped" }),
+        );
+        expect(checkForUpdatesMock).not.toHaveBeenCalled();
+
+        await expect(cancelDownload?.({ sender: remoteSender })).resolves.toEqual({
+          canceled: false,
+        });
+
+        await expect(installUpdate?.({ sender: remoteSender })).resolves.toEqual({
+          status: "error",
+          message: "A remote window cannot update this instance.",
+        });
+        expect(requestQuit).not.toHaveBeenCalled();
+        expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
+      } finally {
+        unregisterRemote();
+      }
+    });
+  });
 });
 
 describe("compareSemver", () => {

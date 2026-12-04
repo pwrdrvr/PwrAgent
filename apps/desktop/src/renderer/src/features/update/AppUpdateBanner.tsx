@@ -27,6 +27,7 @@ import type {
   AppUpdateStatus,
 } from "../../../../shared/app-metadata";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { ProgressStrip } from "../../components/ProgressStrip";
 import { openReleaseNotes, ReleaseNotesLink } from "./ReleaseNotesLink";
@@ -98,6 +99,9 @@ export function AppUpdateBanner(props: {
   const [watching, setWatching] = useState(false);
   const [canceling, setCanceling] = useState(false);
   const desktopApi = props.desktopApi;
+  // App updates act on this local Electron instance only — never the peer a
+  // federation viewer window fronts.
+  const isViewerWindow = isFederationViewerWindow();
 
   // Read inside the subscriptions without making them depend on the values -
   // resubscribing on every progress tick would drop events between the
@@ -138,6 +142,9 @@ export function AppUpdateBanner(props: {
   }, []);
 
   useEffect(() => {
+    if (isViewerWindow) {
+      return;
+    }
     let cancelled = false;
     let receivedEvent = false;
     const unsubscribe = desktopApi?.onAppUpdateStatus?.((status) => {
@@ -159,9 +166,12 @@ export function AppUpdateBanner(props: {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [desktopApi, settle]);
+  }, [desktopApi, isViewerWindow, settle]);
 
   useEffect(() => {
+    if (isViewerWindow) {
+      return;
+    }
     const unsubscribe = desktopApi?.onAppUpdateCheckResult?.(
       (result: AppUpdateCheckResult) => {
         if (result.status === "checking") {
@@ -213,7 +223,7 @@ export function AppUpdateBanner(props: {
     return () => {
       unsubscribe?.();
     };
-  }, [desktopApi, settle]);
+  }, [desktopApi, isViewerWindow, settle]);
 
   const version =
     updateStatus.status === "downloaded" ? updateStatus.version : undefined;
@@ -275,7 +285,7 @@ export function AppUpdateBanner(props: {
       : undefined;
   const offered = version !== undefined && dismissedVersion !== version;
 
-  if (!progress && !offered) {
+  if (isViewerWindow || (!progress && !offered)) {
     return null;
   }
 

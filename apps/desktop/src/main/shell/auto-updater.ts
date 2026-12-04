@@ -37,6 +37,7 @@ import {
   markUpdateInstallUpdaterQuitReady,
   prepareForUpdateInstall,
 } from "./update-install-state";
+import { isFederationWindowWebContents } from "./federation-window-registry";
 
 import { fetchGitHubReleaseMetadata, reserveAppReleaseCheck, ReleaseCheckDeferredError } from "../github-release-cache";
 
@@ -224,7 +225,7 @@ function setUpdateStatus(nextStatus: AppUpdateStatus): void {
   nextStatus = withLinuxUpdateHelp(nextStatus, activeDownload?.releaseTag ?? lastDownloadReleaseTag);
   updateStatus = nextStatus;
   for (const window of BrowserWindow.getAllWindows()) {
-    if (window.isDestroyed()) {
+    if (window.isDestroyed() || isFederationWindowWebContents(window.webContents)) {
       continue;
     }
     window.webContents.send(APP_UPDATE_STATUS_EVENT_CHANNEL, nextStatus);
@@ -295,7 +296,7 @@ export function readMessagingInstallTarget(): { version: string; selection: stri
  */
 function emitUpdateCheckResult(result: AppUpdateCheckResult): void {
   for (const window of BrowserWindow.getAllWindows()) {
-    if (window.isDestroyed()) {
+    if (window.isDestroyed() || isFederationWindowWebContents(window.webContents)) {
       continue;
     }
     window.webContents.send(APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL, result);
@@ -2331,11 +2332,19 @@ export function registerAppUpdateIpcHandlers(options?: {
   ipcMain.removeHandler(APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL);
   ipcMain.handle(
     APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL,
-    async (): Promise<AppUpdateCancelResult> => cancelAppUpdateDownload(),
+    async (event): Promise<AppUpdateCancelResult> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return { canceled: false };
+      }
+      return cancelAppUpdateDownload();
+    },
   );
   ipcMain.handle(
     APP_UPDATE_STATUS_READ_CHANNEL,
-    async (): Promise<AppUpdateStatus> => {
+    async (event): Promise<AppUpdateStatus> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return { status: "idle" };
+      }
       reconcileDownloadedUpdateEligibility();
       return updateStatus;
     },
@@ -2347,13 +2356,25 @@ export function registerAppUpdateIpcHandlers(options?: {
   );
   ipcMain.handle(
     APP_UPDATE_INSTALL_CHANNEL,
-    async (): Promise<AppUpdateInstallResult> => {
+    async (event): Promise<AppUpdateInstallResult> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return {
+          status: "error",
+          message: "A remote window cannot update this instance.",
+        };
+      }
       return await installDownloadedAppUpdate(options);
     },
   );
   ipcMain.handle(
     APP_UPDATE_CHECK_CHANNEL,
-    async (): Promise<AppUpdateCheckResult> => {
+    async (event): Promise<AppUpdateCheckResult> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return {
+          status: "skipped",
+          reason: "A remote window cannot check for updates on this instance.",
+        };
+      }
       return await checkForAppUpdatesNow("manual");
     },
   );

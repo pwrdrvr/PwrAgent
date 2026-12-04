@@ -5296,11 +5296,13 @@ function DesktopAppShell(props: {
             <QuitBlockerQueueToast desktopApi={desktopApi} />
             <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} />
             <AgentThreadRenameNotice desktopApi={desktopApi} onOpenThread={showThreadFromLink} />
-            <AppUpdateBanner
-              desktopApi={desktopApi}
-              showNotice={showAppNotice}
-              dismissNotice={dismissAppNotice}
-            />
+            {!windowFederationTarget ? (
+              <AppUpdateBanner
+                desktopApi={desktopApi}
+                showNotice={showAppNotice}
+                dismissNotice={dismissAppNotice}
+              />
+            ) : null}
             {Object.values(handoffTransfers)
               .filter((transfer) => transfer.status === "running" && !isHandoffInDialog(transfer))
               .sort((a, b) => a.startedAt - b.startedAt)

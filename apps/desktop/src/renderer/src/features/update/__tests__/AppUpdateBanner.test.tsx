@@ -608,3 +608,33 @@ describe("the release page every card names a version to", () => {
     expect(notices[0]?.actions).toBeUndefined();
   });
 });
+
+describe("AppUpdateBanner federation viewer isolation", () => {
+  it("stays silent and renders nothing in a federation viewer window", () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m2_max" };
+    try {
+      const { desktopApi, emit, emitResult, notices } = renderBanner({
+        status: "downloaded",
+        version: "1.6.3",
+      });
+
+      expect(desktopApi.readAppUpdateStatus).not.toHaveBeenCalled();
+      expect(desktopApi.onAppUpdateStatus).not.toHaveBeenCalled();
+      expect(desktopApi.onAppUpdateCheckResult).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Restart to update/i)).toBeNull();
+
+      act(() => {
+        emitResult({ status: "checking" });
+        emit({ status: "downloaded", version: "1.6.3" });
+      });
+
+      expect(screen.queryByText(/Restart to update/i)).toBeNull();
+      expect(notices).toEqual([]);
+    } finally {
+      delete win.__pwragentFederationTarget;
+    }
+  });
+});
