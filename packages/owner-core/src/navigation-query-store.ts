@@ -541,6 +541,8 @@ function pageBase(params: {
     ...(generation.materialization.facets ? { facets: generation.materialization.facets } : {}),
     ...(generation.materialization.attentionReactionFacets
       ? { attentionReactionFacets: generation.materialization.attentionReactionFacets } : {}),
+    ...(generation.materialization.lensReactionFacets
+      ? { lensReactionFacets: generation.materialization.lensReactionFacets } : {}),
   };
 }
 

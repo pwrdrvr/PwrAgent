@@ -2,6 +2,7 @@ import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import type {
   NavigationAttentionScope,
+  NavigationQueryPage,
   NavigationQueryRequest,
   NavigationReactionFacet,
   NavigationReactionFilter,
@@ -47,6 +48,8 @@ import type {
 import { HOVER_TRANSITION_GRACE_MS } from "../../../lib/useHoverTransitionGrace";
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import { HOVER_CARD_SWAP_REST_MS } from "../../../lib/hover-card-bridge";
+import { LENS_CARD_HOVER_DELAY_MS } from "../LensCard";
+import { DRAFT_REACTIONS_RESOURCE_PREFIX, PINNED_GROUP_RESOURCE_ID } from "../../../lib/navigation-window-demand";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 import { TOP_DOCK_CLASS, TOP_DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
@@ -1064,7 +1067,7 @@ describe("Sidebar", () => {
     expect(onCreateThread).toHaveBeenCalledTimes(1);
   });
 
-  it("describes each thread lens with a custom tooltip and preserves selection", async () => {
+  it("opens each thread lens's card under the switch and preserves selection", async () => {
     stubMacPlatform();
     const onBrowseModeChange = vi.fn();
 
@@ -1088,22 +1091,36 @@ describe("Sidebar", () => {
     const updatedTab = screen.getByRole("tab", { name: "Updated" });
     expect(updatedTab).toHaveAttribute("aria-keyshortcuts", "Meta+Alt+3");
     fireEvent.mouseEnter(updatedTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Updated — all threads, most recently updated first  (⌥⌘3)"
-    );
-    fireEvent.mouseLeave(updatedTab);
+    // The same card as Attention's: the name, what the lens lists, and the
+    // way to it. No line of text over the pickers.
+    const updatedCard = await screen.findByRole("tooltip");
+    expect(updatedCard).toHaveClass("attention-card", "lens-card");
+    expect(updatedCard.querySelector(".attention-card__eyebrow")).toHaveTextContent("Updated");
+    expect(updatedCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, most recently updated first");
+    expect(updatedTab).toHaveAttribute("aria-describedby", updatedCard.id);
+    fireEvent.click(within(updatedCard).getByRole("button", { name: "Show Updated (⌥⌘3)" }));
+    expect(onBrowseModeChange).toHaveBeenLastCalledWith("inbox");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 
     const createdTab = screen.getByRole("tab", { name: "Created" });
     fireEvent.focus(createdTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Created — all threads, newest created first  (⌥⌘4)"
-    );
+    const createdCard = await screen.findByRole("tooltip");
+    expect(createdCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, newest created first");
+    expect(createdCard.querySelector(".attention-card__footer")).toHaveTextContent("Show Created (⌥⌘4)");
 
-    // Selecting a lens still works and the tooltip dismisses on click.
+    // Selecting a lens still works and the card dismisses on click.
     fireEvent.click(createdTab);
     expect(onBrowseModeChange).toHaveBeenCalledWith("recents");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    // Directories has the card with its description and no Emoji section.
+    fireEvent.focus(screen.getByRole("tab", { name: "Directories" }));
+    const directoriesCard = await screen.findByRole("tooltip");
+    expect(directoriesCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("Threads grouped by linked Git directory");
+    expect(within(directoriesCard).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
   });
 
   it("disables the thread lenses, but keeps them explainable, when there are no threads", async () => {
@@ -1141,15 +1158,17 @@ describe("Sidebar", () => {
     expect(directoriesTab).not.toHaveAttribute("aria-disabled");
     expect(directoriesTab).toHaveAttribute("aria-selected", "true");
 
+    // Each card keeps its description and says why the lens is off, where
+    // its way to the lens would be.
     const updatedTab = within(tablist).getByRole("tab", { name: "Updated" });
     fireEvent.focus(updatedTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Updated — all threads, most recently updated first  (Ctrl+Alt+3)\nNo threads yet"
-    );
+    const updatedCard = await screen.findByRole("tooltip");
+    expect(updatedCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, most recently updated first");
+    expect(updatedCard.querySelector(".attention-card__footer")).toHaveTextContent("No threads yet");
+    expect(within(updatedCard).queryByRole("button")).toBeNull();
     fireEvent.blur(updatedTab);
 
-    // Attention hovers a card, not a line of text, so it carries the reason
-    // as the card's footer.
     const attentionTab = within(tablist).getByRole("tab", { name: /^Attention/ });
     fireEvent.focus(attentionTab);
     expect((await screen.findByRole("tooltip")).querySelector(".attention-card__footer"))
@@ -5269,6 +5288,9 @@ describe("Sidebar", () => {
         );
         const tab = screen.getByRole("tab", { name: /^Attention,/ });
         fireEvent.mouseEnter(tab);
+        // The first card waits out the lens cards' open delay.
+        expect(screen.queryByRole("tooltip")).toBeNull();
+        act(() => vi.advanceTimersByTime(LENS_CARD_HOVER_DELAY_MS));
         const card = screen.getByRole("tooltip");
         // The gap under the tab is part of the card, so the pointer never
         // crosses the project index or thread rows (both card triggers) on
@@ -5324,7 +5346,7 @@ describe("Sidebar", () => {
       expect(within(browseSection).getByText(unreadThread.title)).toBeInTheDocument();
       expect(within(browseSection).queryByText(activeThread.title)).toBeNull();
 
-      fireEvent.mouseEnter(tab);
+      fireEvent.focus(tab);
       const card = screen.getByRole("tooltip");
       expect(within(card).getByRole("button", { name: /To review/ })).toHaveAttribute("aria-current", "true");
       expect(within(card).getByRole("button", { name: /In progress/ })).not.toHaveAttribute("aria-current");
@@ -5396,7 +5418,7 @@ describe("Sidebar", () => {
       const tab = screen.getByRole("tab", {
         name: "Attention, 1 active thread, 1 thread to review",
       });
-      fireEvent.mouseEnter(tab);
+      fireEvent.focus(tab);
       const emptyCard = screen.getByRole("tooltip");
       expect(within(emptyCard).queryByText("Approval needed")).toBeNull();
       expect(within(emptyCard).queryByText("Input needed")).toBeNull();
@@ -5689,29 +5711,54 @@ describe("Sidebar", () => {
       inbox: { inInbox: false }, reactions: ["🔥"] };
     const plain = { ...updatedSinceSeenThread, id: "thread-plain", title: "Plain thread" };
     const tagged = [eyes, fire, plain];
+    type FilterLens = "attention" | "drafts" | "inbox" | "recents";
     // An owner that predates the filter ignores `reactions` and answers with
-    // the whole queue and no counts, which is what the fixture does.
-    const lensRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
-      query: { kind: "lens", lens: "attention" } };
-    const indexRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
-      query: { kind: "directory-index" } };
+    // the whole lens and no counts, which is what the fixture does.
     const renderFiltered = (props: {
-      browseMode?: "attention" | "inbox";
+      browseMode?: FilterLens | "directories";
       threads?: NavigationThreadSummary[];
       filter?: NavigationReactionFilter;
-      onChange?: (filter: NavigationReactionFilter | undefined) => void;
+      onChange?: (lens: FilterLens, filter: NavigationReactionFilter | undefined) => void;
       onAttentionScopeChange?: (scope: NavigationAttentionScope | undefined) => void;
       attentionReactionFacets?: NavigationReactionFacet[];
+      lensReactionFacets?: NavigationReactionFacet[];
       truncatedIds?: string[];
+      /** Threads holding an unsent draft: read as Drafts' rows, on its lens or off it. */
+      draftIds?: string[];
     }) => {
+      const browseMode = props.browseMode ?? "attention";
       const threads = props.threads ?? tagged;
       const population = { directories, threads };
-      const page = (query: NavigationQueryRequest) => navigationQueryFixture(query, population);
+      const resources = new Map<string, NavigationWindowResource>();
+      const add = (id: string, query: NavigationQueryRequest["query"], extra: Partial<NavigationQueryPage> = {}) => {
+        const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query };
+        const page = navigationQueryFixture(request, population);
+        resources.set(id, { id, loading: false, state: { ...createNavigationPageState(request), stale: false, page: {
+          ...page, ...extra,
+          entries: page.entries.map((entry) => props.truncatedIds?.includes(entry.row.ref.threadId)
+            ? { ...entry, row: { ...entry.row, reactionsTruncated: true } } : entry),
+        } } });
+      };
+      add("directory-index", { kind: "directory-index" }, {
+        ...(props.attentionReactionFacets ? { attentionReactionFacets: props.attentionReactionFacets } : {}),
+        ...(props.lensReactionFacets ? { lensReactionFacets: props.lensReactionFacets } : {}),
+      });
+      if (browseMode === "attention") add("lens", { kind: "lens", lens: "attention" });
+      if (browseMode === "inbox" || browseMode === "recents") {
+        add(PINNED_GROUP_RESOURCE_ID, { kind: "lens", lens: browseMode, roots: "pinned" });
+        add("lens", { kind: "lens", lens: browseMode, roots: "unpinned" });
+      }
+      const draftIds = props.draftIds ?? [];
+      if (draftIds.length) {
+        add(browseMode === "drafts" ? "drafts:0" : `${DRAFT_REACTIONS_RESOURCE_PREFIX}0`, { kind: "exact",
+          identities: draftIds.map((threadId) => ({ backend: "codex" as const, threadId })), includeAncestry: true, settled: "exclude" });
+      }
       return render(
         <Sidebar
           backends={backends}
-          browseMode={props.browseMode ?? "attention"}
+          browseMode={browseMode}
           directories={directories}
+          draftThreadKeys={Object.fromEntries(draftIds.map((id) => [`codex:${id}`, true]))}
           inboxThreads={threads}
           loading={false}
           creatingThread={undefined}
@@ -5724,36 +5771,32 @@ describe("Sidebar", () => {
           onCreateThread={async () => undefined}
           onOpenLaunchpad={async () => undefined}
           onSelectThread={() => undefined}
-          pagedNavigation={{ presentationReady: true, resources: new Map([
-            ["directory-index", { id: "directory-index", loading: false,
-              state: { ...createNavigationPageState(indexRequest), page: { ...page(indexRequest),
-                ...(props.attentionReactionFacets ? { attentionReactionFacets: props.attentionReactionFacets } : {}) },
-              stale: false } }],
-            ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest),
-              page: (() => {
-                const lensPage = page(lensRequest);
-                return { ...lensPage, entries: lensPage.entries.map((entry) => props.truncatedIds?.includes(entry.row.ref.threadId)
-                  ? { ...entry, row: { ...entry.row, reactionsTruncated: true } } : entry) };
-              })(),
-              stale: false } }],
-          ]), directories: [], selectedDirectoryKeys: undefined, connected: true,
+          pagedNavigation={{ presentationReady: true, resources, directories: [], selectedDirectoryKeys: undefined, connected: true,
             invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
             rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }}
         />,
       );
     };
-    const openCard = () => {
-      fireEvent.mouseEnter(screen.getByRole("tab", { name: /^Attention,/ }));
+    // Focus opens a lens card at once; the pointer waits out its delay
+    // (`lens-card-hover.test.tsx`).
+    const openCard = (tab: RegExp = /^Attention,/) => {
+      fireEvent.focus(screen.getByRole("tab", { name: tab }));
       return screen.getByRole("tooltip");
     };
+    const emojiSection = (card: HTMLElement) => within(card).getByRole("group", { name: "Filter by emoji" });
     const chipIn = (container: HTMLElement, emoji: string) => within(container)
       .getByRole("button", { name: new RegExp(`^${emoji}:`) });
+    const chipFaces = (card: HTMLElement) => within(emojiSection(card)).getAllByRole("button")
+      .map((button) => button.textContent);
+    const browseSection = () => screen.getByRole("region", { name: "Thread browser" });
+    const shownTitles = (threads: readonly { title: string }[]) => threads
+      .filter((thread) => within(browseSection()).queryByText(thread.title) !== null).map((thread) => thread.title);
 
     it("offers the emoji on the Attention card and nowhere else while nothing is selected", () => {
       renderFiltered({});
       // No strip in the list: the filter lives on the card.
       expect(screen.queryByTestId("emoji-filter")).toBeNull();
-      const card = within(openCard()).getByRole("group", { name: "Filter by emoji" });
+      const card = emojiSection(openCard());
       expect(chipIn(card, "👀")).toHaveAccessibleName("👀: 1 thread, not filtered. Click to show only these.");
       expect(chipIn(card, "🔥")).toHaveAttribute("tabindex", "-1");
     });
@@ -5763,23 +5806,20 @@ describe("Sidebar", () => {
       renderFiltered({ filter: { include: ["👀"] }, onChange });
       const card = openCard();
       fireEvent.click(chipIn(card, "🔥"));
-      expect(onChange).toHaveBeenLastCalledWith({ include: ["👀", "🔥"] });
+      expect(onChange).toHaveBeenLastCalledWith("attention", { include: ["👀", "🔥"] });
       // A chip press keeps focus on the tab, and the card stays up.
       expect(fireEvent.mouseDown(chipIn(card, "👀"))).toBe(false);
       fireEvent.click(chipIn(card, "👀"));
-      expect(onChange).toHaveBeenLastCalledWith({ exclude: ["👀"] });
+      expect(onChange).toHaveBeenLastCalledWith("attention", { exclude: ["👀"] });
       expect(screen.getByRole("tooltip")).toBe(card);
       fireEvent.click(within(card).getByRole("button", { name: "Clear" }));
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
     });
 
     it("lists only the selection, re-applied to an older owner's page, with the line over the list", () => {
       const onChange = vi.fn();
       renderFiltered({ filter: { include: ["👀"] }, onChange });
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
-      expect(within(browseSection).queryByText(fire.title)).toBeNull();
-      expect(within(browseSection).queryByText(plain.title)).toBeNull();
+      expect(shownTitles(tagged)).toEqual([eyes.title]);
       expect(screen.getByRole("tab", { name: /^Attention,/ })).toHaveAccessibleName(/filtered by emoji$/);
       // The line over the list is the keyboard's way to the filter.
       const line = screen.getByRole("group", { name: "Emoji filter" });
@@ -5787,7 +5827,7 @@ describe("Sidebar", () => {
       expect(chipIn(line, "👀")).not.toHaveAttribute("tabindex");
       expect(within(line).queryByRole("button", { name: /^🔥:/ })).toBeNull();
       fireEvent.click(within(line).getByRole("button", { name: "Clear" }));
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
     });
 
     it("shows the owner's counts on the card from any lens, and Show All Attention drops the selection", () => {
@@ -5796,14 +5836,13 @@ describe("Sidebar", () => {
       renderFiltered({ browseMode: "inbox", attentionReactionFacets: [{ emoji: "🔥", count: 9 }, { emoji: "👀", count: 4 }],
         onChange, onAttentionScopeChange });
       const card = openCard();
-      const chips = within(within(card).getByRole("group", { name: "Filter by emoji" })).getAllByRole("button");
-      expect(chips.map((button) => button.textContent)).toEqual(["🔥9", "👀4"]);
+      expect(chipFaces(card)).toEqual(["🔥9", "👀4"]);
       fireEvent.click(chipIn(card, "🔥"));
-      expect(onChange).toHaveBeenLastCalledWith({ include: ["🔥"] });
+      expect(onChange).toHaveBeenLastCalledWith("attention", { include: ["🔥"] });
       cleanup();
       renderFiltered({ filter: { include: ["🔥"] }, onChange, onAttentionScopeChange });
       fireEvent.click(within(openCard()).getByRole("button", { name: /Show All Attention/ }));
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
       expect(onAttentionScopeChange).toHaveBeenLastCalledWith(undefined);
     });
 
@@ -5811,20 +5850,17 @@ describe("Sidebar", () => {
       const onChange = vi.fn();
       renderFiltered({ filter: { include: ["🧊"] }, onChange });
       expect(chipIn(screen.getByRole("group", { name: "Emoji filter" }), "🧊")).toHaveTextContent("🧊0");
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).getByText("No threads here match these emoji.")).toBeInTheDocument();
-      const clears = within(browseSection).getAllByRole("button", { name: "Clear" });
+      expect(within(browseSection()).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      const clears = within(browseSection()).getAllByRole("button", { name: "Clear" });
       fireEvent.click(clears.at(-1)!);
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
     });
 
     it("keeps a row the owner matched when its reaction list was cut short", () => {
       // The owner saw all of this thread's emoji; the row carries only the
       // first ones, so the viewer cannot overrule the owner on it.
       renderFiltered({ filter: { include: ["🧊"] }, truncatedIds: [eyes.id] });
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
-      expect(within(browseSection).queryByText(fire.title)).toBeNull();
+      expect(shownTitles(tagged)).toEqual([eyes.title]);
     });
 
     // The promise, whatever the older owner's page holds: every Attention
@@ -5850,10 +5886,9 @@ describe("Sidebar", () => {
             ? { parentThreadId: `thread-m${spec.parent}`, parentThreadBackend: "codex" as const } : {}),
         }));
         renderFiltered({ threads, filter });
-        const browseSection = screen.getByRole("region", { name: "Thread browser" });
         const admits = (carried: readonly string[]) => !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
           && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
-        const shown = new Set(threads.filter((thread) => within(browseSection).queryByText(thread.title) !== null)
+        const shown = new Set(threads.filter((thread) => within(browseSection()).queryByText(thread.title) !== null)
           .map((thread) => thread.id));
         const byId = new Map(threads.map((thread) => [thread.id, thread]));
         const admittedAncestor = (thread: (typeof threads)[number]): boolean => {
@@ -5876,15 +5911,114 @@ describe("Sidebar", () => {
       const child = { ...updatedSinceSeenThread, id: "thread-c", title: "Untagged child",
         parentThreadId: parent.id, parentThreadBackend: "codex" as const };
       renderFiltered({ threads: [parent, child, plain], filter: { exclude: ["👀"] } });
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).queryByText(parent.title)).toBeNull();
-      expect(within(browseSection).getByText(child.title)).toBeInTheDocument();
-      expect(within(browseSection).getByText(plain.title)).toBeInTheDocument();
+      expect(shownTitles([parent, child, plain])).toEqual([child.title, plain.title]);
     });
 
     it("adds no emoji section to the card while no Attention thread has an emoji", () => {
       renderFiltered({ threads: [plain] });
       expect(within(openCard()).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
+    });
+
+    describe("Updated and Created", () => {
+      it("offer the owner's shared counts on both cards, from any lens", () => {
+        renderFiltered({ attentionReactionFacets: [{ emoji: "🔥", count: 1 }],
+          lensReactionFacets: [{ emoji: "👀", count: 7 }, { emoji: "🔥", count: 3 }] });
+        expect(chipFaces(openCard(/^Updated/))).toEqual(["👀7", "🔥3"]);
+        expect(chipFaces(openCard(/^Created/))).toEqual(["👀7", "🔥3"]);
+        // Attention's card keeps its own counts.
+        expect(chipFaces(openCard())).toEqual(["🔥1"]);
+      });
+
+      it("count the loaded list when the owner sends no counts", () => {
+        renderFiltered({ browseMode: "inbox" });
+        expect(chipFaces(openCard(/^Updated/))).toEqual(["👀1", "🔥1"]);
+        expect(chipFaces(openCard(/^Created/))).toEqual(["👀1", "🔥1"]);
+      });
+
+      it("open their own lens from a chip on another lens, leaving the card up", () => {
+        const onChange = vi.fn();
+        renderFiltered({ browseMode: "inbox", filter: { include: ["👀"] }, onChange,
+          lensReactionFacets: [{ emoji: "👀", count: 1 }, { emoji: "🔥", count: 1 }] });
+        // The selection is Updated's: Created's card shows it on no chip.
+        const created = openCard(/^Created/);
+        expect(chipIn(created, "👀")).toHaveAttribute("data-emoji-filter-state", "neutral");
+        expect(within(created).queryByRole("button", { name: "Clear" })).toBeNull();
+        fireEvent.click(chipIn(created, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("recents", { include: ["🔥"] });
+        expect(screen.getByRole("tooltip")).toBe(created);
+        // On its own card, the chips cycle the selection in place.
+        const updated = openCard(/^Updated/);
+        expect(chipIn(updated, "👀")).toHaveAttribute("data-emoji-filter-state", "include");
+        fireEvent.click(chipIn(updated, "👀"));
+        expect(onChange).toHaveBeenLastCalledWith("inbox", { exclude: ["👀"] });
+        fireEvent.click(chipIn(updated, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("inbox", { include: ["👀", "🔥"] });
+      });
+
+      it("filter the Pinned group and the list, with the line over the list", () => {
+        const onChange = vi.fn();
+        const pinnedEyes = { ...eyes, id: "thread-pin-eyes", title: "Pinned eyes", pinnedRank: "a" };
+        const pinnedPlain = { ...plain, id: "thread-pin-plain", title: "Pinned plain", pinnedRank: "b" };
+        const threads = [pinnedEyes, pinnedPlain, ...tagged];
+        renderFiltered({ browseMode: "recents", threads, filter: { include: ["👀"] }, onChange });
+        expect(shownTitles(threads)).toEqual([pinnedEyes.title, eyes.title]);
+        expect(screen.getByRole("tab", { name: /^Created/ })).toHaveAccessibleName("Created, filtered by emoji");
+        const line = screen.getByRole("group", { name: "Emoji filter" });
+        expect(chipIn(line, "👀")).toHaveTextContent("👀2");
+        fireEvent.click(chipIn(line, "👀"));
+        expect(onChange).toHaveBeenLastCalledWith("recents", { exclude: ["👀"] });
+        fireEvent.click(within(line).getByRole("button", { name: "Clear" }));
+        expect(onChange).toHaveBeenLastCalledWith("recents", undefined);
+        cleanup();
+        renderFiltered({ browseMode: "recents", threads, filter: { exclude: ["👀"] } });
+        expect(shownTitles(threads)).toEqual([pinnedPlain.title, fire.title, plain.title]);
+      });
+    });
+
+    describe("Drafts", () => {
+      // A drafted sub-thread under a parent with no draft of its own: the
+      // Drafts lens draws the parent for context.
+      const parent = { ...sharedThread, id: "thread-draft-parent", title: "Context parent", inbox: { inInbox: false },
+        reactions: ["👀"] };
+      const drafted = { ...sharedThread, id: "thread-draft-child", title: "Drafted child", inbox: { inInbox: false },
+        reactions: ["🔥"], parentThreadId: parent.id, parentThreadBackend: "codex" as const };
+      const draftedPlain = { ...plain, id: "thread-draft-plain", title: "Drafted plain", inbox: { inInbox: false } };
+      const threads = [parent, drafted, draftedPlain, eyes];
+      const draftIds = [drafted.id, draftedPlain.id];
+
+      it("count the drafted threads and their emoji on the card, from any lens", () => {
+        renderFiltered({ browseMode: "inbox", threads, draftIds });
+        const card = openCard(/^Drafts/);
+        expect(card.querySelector(".attention-card__caption"))
+          .toHaveTextContent("Threads with a reply you started and never sent");
+        expect(within(card).getByText("Threads with unsent drafts").closest(".attention-card__row"))
+          .toHaveTextContent("Threads with unsent drafts2");
+        // Only drafts count: not the parent drawn for context, nor any other thread.
+        expect(chipFaces(card)).toEqual(["🔥1"]);
+      });
+
+      it("open Drafts from a chip on its card", () => {
+        const onChange = vi.fn();
+        renderFiltered({ browseMode: "inbox", threads, draftIds, onChange });
+        const card = openCard(/^Drafts/);
+        fireEvent.click(chipIn(card, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("drafts", { include: ["🔥"] });
+        expect(screen.getByRole("tooltip")).toBe(card);
+      });
+
+      it("list only the drafts the selection admits, each as its own row", () => {
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { include: ["🔥"] } });
+        expect(shownTitles(threads)).toEqual([drafted.title]);
+        expect(screen.getByRole("group", { name: "Emoji filter" })).toBeInTheDocument();
+        cleanup();
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { exclude: ["🔥"] } });
+        expect(shownTitles(threads)).toEqual([draftedPlain.title]);
+        cleanup();
+        // The parent's emoji is no draft's, so it matches nothing here.
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { include: ["👀"] } });
+        expect(shownTitles(threads)).toEqual([]);
+        expect(within(browseSection()).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      });
     });
   });
 
@@ -5993,13 +6127,13 @@ describe("Sidebar", () => {
       expect(onBrowseModeChange).toHaveBeenCalledWith("drafts");
     });
 
-    it("explains the lens in its tooltip, including the count", async () => {
+    it("explains the lens in its card, including the count", async () => {
       renderDrafts();
 
       fireEvent.mouseEnter(screen.getByRole("tab", { name: /^Drafts,/ }));
       expect((await screen.findByRole("tooltip")).textContent).toBe(
-        "Drafts — threads with a reply you started and never sent  (Ctrl+Alt+2)"
-          + "\n1 thread with an unsent draft",
+        "DraftsThreads with a reply you started and never sent"
+          + "Threads with unsent drafts1Show Drafts  (Ctrl+Alt+2)",
       );
     });
 

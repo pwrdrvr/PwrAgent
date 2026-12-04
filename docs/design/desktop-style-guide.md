@@ -179,7 +179,15 @@ The sidebar is a structured queue. It should contain:
 Rules:
 
 - lens tabs are icon-only and 26px tall; the lens name lives in `aria-label`
-  and the tooltip, never as visible text
+  and the tab's lens card, never as visible text
+- every lens tab opens the same lens card (`LensCard.tsx`) under the switch,
+  never a line of text above it, where it would cover the masthead's pickers.
+  The card lines up under its own tab, slid back inside the lens row: the
+  lens name as eyebrow, one line on what it lists, the lens's own rows
+  (Attention's scopes, Drafts' count), an Emoji section on Attention, Drafts,
+  Updated and Created, and a closing "Show <Lens>" line. A lens with no
+  threads says "No threads yet" there instead. The first card waits 300 ms,
+  so a pointer passing over the switch opens nothing
 - Attention leads the switch and is the only tab that reports state: two
   indicators with counts, both grey at zero, zeros always shown
 - once a peer's turn is visible, the turn readout splits into a stacked

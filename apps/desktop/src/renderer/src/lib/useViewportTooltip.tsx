@@ -22,6 +22,7 @@ import { anchorRectsMatch, observeTooltipAnchor } from "./observe-tooltip-anchor
 import { PathWrappingText } from "./path-wrapping-text";
 import {
   anchoredTooltipPosition,
+  belowTooltipPosition,
   besideTooltipPosition,
   TOOLTIP_GAP,
   tooltipBridgeRect,
@@ -474,8 +475,12 @@ export function useViewportTooltip(options: {
   className: string;
   /** Release an owner that mounts this controller only for an active anchor. */
   onDismiss?: (target: HTMLElement) => void;
-  /** Beside the anchor, level with the target: right, left, below, above. */
-  placement?: "above-below" | "beside";
+  /**
+   * `beside`: beside the anchor, level with the target: right, left, below,
+   * above. `below`: under the target, lined up with its left edge, for a
+   * card opening under one of a row of tabs.
+   */
+  placement?: "above-below" | "beside" | "below";
   /**
    * Rectangle to keep clear in beside placement (for example, a row's list).
    * Defaults to the target. Re-read after content updates and anchor settling.
@@ -860,6 +865,8 @@ export function useViewportTooltip(options: {
           height: rect.height,
           bounds,
         });
+      } else if (placement === "below") {
+        position = belowTooltipPosition({ target, width: rect.width, height: rect.height, bounds });
       } else {
         position = anchoredTooltipPosition({ target, width: rect.width, height: rect.height, bounds });
       }

@@ -5,7 +5,14 @@ import type {
   NavigationIdentity,
   NavigationQueryPage,
 } from "@pwragent/shared/contracts/navigation";
-import { addVisibleMountedOwnerDemand, buildNavigationWindowDemand, projectDisclosedNavigationParents, visibleDisclosedNavigationParents } from "../navigation-window-demand";
+import {
+  addVisibleMountedOwnerDemand,
+  buildNavigationWindowDemand,
+  DRAFT_REACTIONS_RESOURCE_PREFIX,
+  PINNED_GROUP_RESOURCE_ID,
+  projectDisclosedNavigationParents,
+  visibleDisclosedNavigationParents,
+} from "../navigation-window-demand";
 import { navigationIdentityKey } from "../navigation-query-state";
 import type { NavigationPresentedThread } from "../navigation-loaded-rows";
 
@@ -260,19 +267,47 @@ it("asks the owner for a narrowed Attention queue, and only on Attention", () =>
     .toEqual({ kind: "lens", lens: "recents" });
 });
 
-it("narrows Attention by emoji, and nothing else", () => {
+it("narrows Attention, Updated and Created by emoji, and never Directories", () => {
   const demand = (params: Partial<Parameters<typeof buildNavigationWindowDemand>[0]>) =>
     buildNavigationWindowDemand({ ...base, ...params });
   const reactionFilter = { include: ["🔥", "👀"], exclude: [] };
+  const reactions = { include: ["👀", "🔥"] };
   expect(demand({ browseMode: "attention", attentionScope: "review", reactionFilter }).get("lens")?.query)
-    .toEqual({ kind: "lens", lens: "attention", attention: "review", reactions: { include: ["👀", "🔥"] } });
+    .toEqual({ kind: "lens", lens: "attention", attention: "review", reactions });
   // An empty selection is no filter, and shares the unfiltered query.
   expect(demand({ browseMode: "attention", reactionFilter: { include: [] } }).get("lens")?.query)
     .toEqual({ kind: "lens", lens: "attention" });
-  // A stale selection never narrows another lens.
-  for (const browseMode of ["inbox", "recents", "directories"] as const) {
-    for (const [id, request] of demand({ browseMode, reactionFilter })) {
+  // Updated and Created send it on both the Pinned group and the list, and
+  // on the list alone with pins off.
+  for (const lens of ["inbox", "recents"] as const) {
+    const split = demand({ browseMode: lens, reactionFilter });
+    expect(split.get(PINNED_GROUP_RESOURCE_ID)?.query).toEqual({ kind: "lens", lens, roots: "pinned", reactions });
+    expect(split.get("lens")?.query).toEqual({ kind: "lens", lens, roots: "unpinned", reactions });
+    expect(demand({ browseMode: lens, reactionFilter, pinnedThreadsOnTop: false }).get("lens")?.query)
+      .toEqual({ kind: "lens", lens, reactions });
+  }
+  // Drafts reads exact rows and filters them itself; Directories has no
+  // filter. Neither query carries one.
+  for (const browseMode of ["drafts", "directories"] as const) {
+    for (const [id, request] of demand({ browseMode, reactionFilter, draftRefs: [{ backend: "codex", threadId: "t" }] })) {
       expect(JSON.stringify(request.query), `${browseMode} ${id}`).not.toContain("reactions");
     }
   }
+});
+
+it("reads draft rows on every lens, as the list on Drafts and for the Drafts card elsewhere", () => {
+  const draftRefs = [{ backend: "codex" as const, threadId: "drafted" }];
+  const demand = (browseMode: Parameters<typeof buildNavigationWindowDemand>[0]["browseMode"]) =>
+    buildNavigationWindowDemand({ ...base, browseMode, draftRefs });
+  const draftIds = (map: Map<string, unknown>) => [...map.keys()]
+    .filter((id) => id.startsWith("drafts:") || id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX));
+  expect(draftIds(demand("drafts"))).toEqual(["drafts:0"]);
+  for (const browseMode of ["attention", "inbox", "recents", "directories"] as const) {
+    const map = demand(browseMode);
+    expect(draftIds(map), browseMode).toEqual([`${DRAFT_REACTIONS_RESOURCE_PREFIX}0`]);
+    // The same read as the Drafts lens's, so the rows mean the same thing.
+    expect(map.get(`${DRAFT_REACTIONS_RESOURCE_PREFIX}0`)?.query).toEqual(demand("drafts").get("drafts:0")?.query);
+  }
+  // No drafts, no read.
+  expect(draftIds(buildNavigationWindowDemand({ ...base, browseMode: "inbox" }))).toEqual([]);
 });

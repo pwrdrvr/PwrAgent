@@ -7079,6 +7079,22 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   color: var(--accent-bright);
 }
 
+/* Every lens tab's card (LensCard.tsx): the Attention card's layout, opened
+   under its own tab and held inside the lens switch's row, so it never
+   reaches past the sidebar. At the sidebar's narrowest the row is a little
+   narrower than the card, and the card gives way rather than overhang. */
+.lens-card {
+  max-width: min(calc(100vw - 32px), var(--viewport-tooltip-bounds-width, 100vw));
+}
+
+/* A readout row's icon cell (Drafts' count), centred in the indicator column
+   the Attention rows use. */
+.lens-card__row-icon {
+  display: inline-flex;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
 /* A narrowed Attention, read off the tab: the readouts outside the scope
    take the zero treatment's grey. Colour rather than opacity, so the
    digits keep the muted token's contrast, and the count stays — it is

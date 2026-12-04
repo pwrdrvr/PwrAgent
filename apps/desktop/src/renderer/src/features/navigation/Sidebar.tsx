@@ -12,7 +12,13 @@ import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-statu
 import { stackMembershipForPr } from "../stacks/stack-pr-data";
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
 import { isNavigationPeerUnavailable, navigationThreadSelectionKey } from "../../lib/navigation-query-state";
-import { PINNED_GROUP_RESOURCE_ID, lensFiltersByReaction, lensHasPinnedGroup } from "../../lib/navigation-window-demand";
+import {
+  DRAFT_REACTIONS_RESOURCE_PREFIX,
+  PINNED_GROUP_RESOURCE_ID,
+  lensFiltersByReaction,
+  lensHasPinnedGroup,
+  type ReactionFilterLens,
+} from "../../lib/navigation-window-demand";
 import {
   countNavigationReactionFacets,
   isNavigationReactionFilterActive,
@@ -265,7 +271,6 @@ import {
 import { SelectedThreadDock } from "./SelectedThreadDock";
 import { isSettledThread } from "./paged-directory-presentation";
 import { completedStartInAttention } from "./pending-thread-starts";
-import { type BridgedHoverCard, sidebarPrCardBridge } from "../../lib/hover-card-bridge";
 import {
   ATTENTION_SCOPE_LABELS,
   AttentionIndicator,
@@ -273,8 +278,9 @@ import {
   AttentionTurnReadouts,
   attentionScopeIndicator,
   describeAttentionCounts,
-  useAttentionHoverCard,
+  useAttentionCardElement,
 } from "./AttentionSignals";
+import { LensCardBody, type LensCardReactions, useLensTabCard, useStableReactionFacets } from "./LensCard";
 
 type ThreadCardOpenIn = {
   targets: readonly ThreadCardOpenTarget[];
@@ -587,10 +593,13 @@ type SidebarProps = {
    * rows. Absent, the card stays a plain readout.
    */
   onAttentionScopeChange?: (scope: NavigationAttentionScope | undefined) => void;
-  /** Attention's emoji selection, from the Attention card's chips. */
+  /** The shown lens's emoji selection, from its card's chips. */
   reactionFilter?: NavigationReactionFilter;
-  /** Absent, the Attention card offers no emoji chips. */
-  onReactionFilterChange?: (filter: NavigationReactionFilter | undefined) => void;
+  /**
+   * Opens `lens` narrowed by `filter`, from a chip on that lens's card or the
+   * line over its list. Absent, no lens card offers emoji chips.
+   */
+  onReactionFilterChange?: (lens: ReactionFilterLens, filter: NavigationReactionFilter | undefined) => void;
   onCreateThread: () => Promise<void>;
   onCreateThreadWithoutDirectory?: () => Promise<void>;
   /**
@@ -935,15 +944,13 @@ const browseModeIcons = {
 } satisfies Record<Exclude<BrowseMode, "attention">, ComponentType<IconProps>>;
 
 // Nothing on the tab spells out what the lens shows now that the labels are
-// gone, so the viewport tooltip carries both the name and the explanation.
-// Attention is absent for the same reason it is absent from `browseModeIcons`:
-// it reports state rather than just naming a lens, so it hovers a structured
-// card (`AttentionLensTab`) instead of a line of text.
-const browseModeTooltips = {
-  drafts: "Drafts — threads with a reply you started and never sent",
-  inbox: "Updated — all threads, most recently updated first",
-  recents: "Created — all threads, newest created first",
-  directories: "Directories — threads grouped by linked Git directory",
+// gone, so its lens card carries the name (the eyebrow) and this line under
+// it. Attention's caption lives with its counts in `AttentionLensTab`.
+const browseModeCaptions = {
+  drafts: "Threads with a reply you started and never sent",
+  inbox: "All threads, most recently updated first",
+  recents: "All threads, newest created first",
+  directories: "Threads grouped by linked Git directory",
 } satisfies Record<Exclude<BrowseMode, "attention">, string>;
 
 /**
@@ -1400,7 +1407,9 @@ function SidebarContent(props: SidebarProps) {
     profileTooltip,
   } = useSidebarProfileIdentity(props, federationLabel);
   const attentionScope = props.browseMode === "attention" ? props.attentionScope : undefined;
-  const reactionFilter = lensFiltersByReaction(props.browseMode) && isNavigationReactionFilterActive(props.reactionFilter)
+  // The shown lens, when its card has emoji chips; the selection, when one is active.
+  const reactionLens = lensFiltersByReaction(props.browseMode) ? props.browseMode : undefined;
+  const reactionFilter = reactionLens && isNavigationReactionFilterActive(props.reactionFilter)
     ? props.reactionFilter : undefined;
   const lensResources = [...props.pagedNavigation?.resources.values() ?? []]
     .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
@@ -1426,10 +1435,12 @@ function SidebarContent(props: SidebarProps) {
     snoozeClockNow: SidebarProps["snoozeClockNow"];
     approvalRequestThreadKeys: SidebarProps["approvalRequestThreadKeys"];
     inputRequestThreadKeys: SidebarProps["inputRequestThreadKeys"];
+    draftThreadKeys: SidebarProps["draftThreadKeys"];
     result: {
       visibleKeys: string[];
       order: ReturnType<typeof readNavigationPresentationOrder>;
       attentionReactionFacets: readonly NavigationReactionFacet[];
+      lensReactionFacets: readonly NavigationReactionFacet[];
     };
   } | undefined>(undefined);
   const sidebarPageState = useMemo(() => {
@@ -1445,6 +1456,7 @@ function SidebarContent(props: SidebarProps) {
       && prev.snoozeClockNow === props.snoozeClockNow
       && prev.approvalRequestThreadKeys === props.approvalRequestThreadKeys
       && prev.inputRequestThreadKeys === props.inputRequestThreadKeys
+      && prev.draftThreadKeys === props.draftThreadKeys
       && prev.pagesById.size === (resources?.size ?? 0),
     );
     if (pagesSame && prev && resources) {
@@ -1479,7 +1491,8 @@ function SidebarContent(props: SidebarProps) {
         keys.add(key);
         if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
         if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
-        if (entry.row.reactionsTruncated === true) truncatedReactionKeys.add(key);
+        // Drafts reads exact rows, which no owner filtered by emoji.
+        if (entry.row.reactionsTruncated === true && props.browseMode !== "drafts") truncatedReactionKeys.add(key);
       }
     }
     // An owner that predates the scope answers with the whole queue. Its
@@ -1507,11 +1520,17 @@ function SidebarContent(props: SidebarProps) {
     // The card's counts cover all of Attention, off-page rows included, from
     // the index page every lens reads. An owner that predates them sends
     // none; on Attention itself, count what is loaded instead.
-    const ownerFacets = resources?.get("directory-index")?.state.page?.attentionReactionFacets;
+    const indexPage = resources?.get("directory-index")?.state.page;
+    const ownerFacets = indexPage?.attentionReactionFacets;
+    const ownerLensFacets = indexPage?.lensReactionFacets;
     // An owner that predates the emoji filter answers with the whole lens.
+    // Drafts' rows are exact reads, which the viewer filters itself; a row
+    // there that is only a draft's ancestor, drawn for context, carries no
+    // draft and so never matches: a kept draft is drawn as its own row.
     const visibleKeys = reactionFilter
-      ? scopedKeys.filter((key) => truncatedReactionKeys.has(key)
-        || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter))
+      ? scopedKeys.filter((key) => (props.browseMode !== "drafts" || props.draftThreadKeys?.[key] === true)
+        && (truncatedReactionKeys.has(key)
+          || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter)))
       : scopedKeys;
     const order = readNavigationPresentationOrder(resources ?? new Map());
     const kept = visibleKeys === scopedKeys ? undefined : new Set(visibleKeys);
@@ -1519,7 +1538,11 @@ function SidebarContent(props: SidebarProps) {
       visibleKeys,
       order: kept ? promoteChildrenOfFilteredParents(order, new Set(scopedKeys.filter((key) => !kept.has(key))),
         scopedResources.map((resource) => resource.id)) : order,
-      attentionReactionFacets: ownerFacets ?? (lensFiltersByReaction(props.browseMode)
+      attentionReactionFacets: ownerFacets ?? (props.browseMode === "attention"
+        ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
+      // Updated and Created list the same threads. An owner that predates
+      // their counts sends none; on either lens, count what is loaded.
+      lensReactionFacets: ownerLensFacets ?? (props.browseMode === "inbox" || props.browseMode === "recents"
         ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
     };
     resourcePagesRef.current = {
@@ -1532,6 +1555,7 @@ function SidebarContent(props: SidebarProps) {
       snoozeClockNow: props.snoozeClockNow,
       approvalRequestThreadKeys: props.approvalRequestThreadKeys,
       inputRequestThreadKeys: props.inputRequestThreadKeys,
+      draftThreadKeys: props.draftThreadKeys,
       result,
     };
     return result;
@@ -1545,7 +1569,26 @@ function SidebarContent(props: SidebarProps) {
     props.snoozeClockNow,
     props.approvalRequestThreadKeys,
     props.inputRequestThreadKeys,
+    props.draftThreadKeys,
   ]);
+  // The Drafts card's emoji: a viewer's drafts are its own, so it counts
+  // them, from the draft rows it reads on the Drafts lens and off it alike.
+  // Only the drafts themselves count, not an ancestor drawn for context.
+  const draftReactionFacets = useMemo(() => {
+    const reactionLists: (readonly string[] | undefined)[] = [];
+    const seen = new Set<string>();
+    for (const [id, resource] of props.pagedNavigation?.resources ?? []) {
+      if (!id.startsWith("drafts:") && !id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) continue;
+      for (const entry of resource.state.page?.entries ?? []) {
+        const key = navigationThreadSelectionKey(entry.row.ref);
+        if (seen.has(key) || props.draftThreadKeys?.[key] !== true) continue;
+        seen.add(key);
+        const row = rowsByKey.get(key);
+        if (row && !isSettledThread(row)) reactionLists.push(row.reactions);
+      }
+    }
+    return countNavigationReactionFacets(reactionLists);
+  }, [props.pagedNavigation?.resources, props.draftThreadKeys, rowsByKey]);
   const sidebarSnapshot = useMemo(
     () => ({
       directories: props.directories,
@@ -1588,8 +1631,10 @@ function SidebarContent(props: SidebarProps) {
     // A read has landed only once the rows carry it. Freezing in the render
     // where its page arrives would hold the rows from before that page.
     outstandingReads: [
+      // The Drafts card's off-lens counts are no part of the list.
       ...[...props.pagedNavigation?.resources.values() ?? []]
-        .filter((resource) => resource.state.stale && !resource.state.error)
+        .filter((resource) => resource.state.stale && !resource.state.error
+          && !resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX))
         .map((resource) => resource.id),
       ...props.pagesAwaitingRows ?? [],
     ],
@@ -1666,11 +1711,21 @@ function SidebarContent(props: SidebarProps) {
     && Boolean(onCreateThreadWithoutDirectory || onAddProjectDirectory);
   const draftCount = Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length;
   const onReactionFilterChange = props.onReactionFilterChange;
+  const reactionFacetsByLens = useMemo((): Record<ReactionFilterLens, readonly NavigationReactionFacet[]> => ({
+    attention: sidebarPageState.attentionReactionFacets,
+    drafts: draftReactionFacets,
+    inbox: sidebarPageState.lensReactionFacets,
+    recents: sidebarPageState.lensReactionFacets,
+  }), [draftReactionFacets, sidebarPageState]);
   const lensEmptyMessage = useMemo(
-    () => reactionFilter && onReactionFilterChange ? (
+    () => reactionFilter && onReactionFilterChange && reactionLens ? (
       <p className="sidebar-empty">
         No threads here match these emoji.{" "}
-        <button type="button" className="sidebar-empty__action" onClick={() => onReactionFilterChange(undefined)}>
+        <button
+          type="button"
+          className="sidebar-empty__action"
+          onClick={() => onReactionFilterChange(reactionLens, undefined)}
+        >
           Clear
         </button>
       </p>
@@ -1689,7 +1744,7 @@ function SidebarContent(props: SidebarProps) {
             : "No threads yet."}
       </p>
     ),
-    [props.browseMode, attentionScope, props.unassignedThreadDraftCount, draftCount, reactionFilter, onReactionFilterChange],
+    [props.browseMode, attentionScope, props.unassignedThreadDraftCount, draftCount, reactionFilter, reactionLens, onReactionFilterChange],
   );
   // Handed to whichever list renders, which places it after its last row,
   // inside the scrolling lane; an empty lens shows it under its empty line.
@@ -4594,8 +4649,9 @@ function SidebarContent(props: SidebarProps) {
                     scope={attentionScope}
                     onSelectScope={props.onAttentionScopeChange}
                     reactionFacets={sidebarPageState.attentionReactionFacets}
-                    reactionFilter={reactionFilter}
-                    onReactionFilterChange={onReactionFilterChange}
+                    reactionFilter={props.browseMode === mode ? reactionFilter : undefined}
+                    onReactionFilterChange={onReactionFilterChange
+                      ? (filter) => onReactionFilterChange(mode, filter) : undefined}
                   />
                 ) : (
                   <LensTab
@@ -4612,9 +4668,16 @@ function SidebarContent(props: SidebarProps) {
                         ? formatDraftThreadCount(draftCount)
                         : undefined
                     }
-                    tooltipText={browseModeTooltips[mode]}
+                    caption={browseModeCaptions[mode]}
                     disabled={props.threadLensesEmpty && mode !== "directories"}
                     onSelect={() => props.onBrowseModeChange(mode)}
+                    // Directories has no Emoji section until projects, trays
+                    // and their counts have rules for a filter.
+                    reactions={onReactionFilterChange && lensFiltersByReaction(mode) ? {
+                      facets: reactionFacetsByLens[mode],
+                      filter: props.browseMode === mode ? reactionFilter : undefined,
+                      onChange: (filter) => onReactionFilterChange(mode, filter),
+                    } : undefined}
                   />
                 ),
               )}
@@ -4670,11 +4733,11 @@ function SidebarContent(props: SidebarProps) {
                 onShowAll={() => props.onAttentionScopeChange?.(undefined)}
               />
             ) : null}
-            {reactionFilter && onReactionFilterChange ? (
+            {reactionFilter && onReactionFilterChange && reactionLens ? (
               <EmojiFilterActiveStrip
-                facets={sidebarPageState.attentionReactionFacets}
+                facets={reactionFacetsByLens[reactionLens]}
                 filter={reactionFilter}
-                onChange={onReactionFilterChange}
+                onChange={(filter) => onReactionFilterChange(reactionLens, filter)}
               />
             ) : null}
             {props.browseMode === "drafts" && renderedThreads.length > 0 && Boolean(props.unassignedThreadDraftCount) ? (
@@ -6521,9 +6584,8 @@ function AttentionLensTab(props: {
   };
   const pickable = Boolean(props.onSelectScope) && !props.disabled;
   const onSelectScope = props.onSelectScope;
-  const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
   const hideRef = useRef<() => void>(() => undefined);
-  const { card, tooltip } = useAttentionHoverCard({
+  const card = useAttentionCardElement({
     ...counts,
     title: browseModeLabels.attention,
     caption: "Threads in progress or waiting to be reviewed",
@@ -6545,28 +6607,9 @@ function AttentionLensTab(props: {
       filter: props.active ? props.reactionFilter : undefined,
       onChange: props.onReactionFilterChange,
     } : undefined,
-    interactive: pickable ? {
-      onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
-      onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
-      // The card opens over the project index and thread rows, which are
-      // card triggers on the same bridge: crossing one on the way down
-      // would close this card at once.
-      bridge: true,
-    } : undefined,
   });
+  const { tooltip, handlers } = useLensTabCard(card);
   hideRef.current = tooltip.hide;
-  bridgeCardRef.current.hide = tooltip.hide;
-  const tooltipVisible = tooltip.visible;
-  useEffect(() => {
-    if (!pickable) return;
-    const bridged = bridgeCardRef.current;
-    if (tooltipVisible) sidebarPrCardBridge.shown(bridged);
-    else sidebarPrCardBridge.hidden(bridged);
-  }, [pickable, tooltipVisible]);
-  useEffect(() => {
-    const bridged = bridgeCardRef.current;
-    return () => sidebarPrCardBridge.hidden(bridged);
-  }, []);
   const scope = props.active ? props.scope : undefined;
   const accessibleName = `${browseModeLabels.attention}, ${describeAttentionCounts(
     counts,
@@ -6591,25 +6634,11 @@ function AttentionLensTab(props: {
         }`}
         data-attention-scope={scope}
         type="button"
-        onBlur={tooltip.hide}
+        {...handlers}
         onClick={() => {
           if (props.disabled) return;
           tooltip.hide();
           props.onSelect();
-        }}
-        onFocus={(event) => tooltip.show(event.currentTarget, card)}
-        onMouseEnter={(event) => {
-          if (pickable) sidebarPrCardBridge.enterTrigger(bridgeCardRef.current, event.currentTarget, 0);
-          tooltip.show(event.currentTarget, card);
-        }}
-        onMouseLeave={() => {
-          // The card opens right under the tab, so the pointer can always
-          // reach it across the bridge without crossing another row.
-          if (pickable && tooltip.visible) {
-            sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current);
-            return;
-          }
-          tooltip.hide();
         }}
       >
         <span
@@ -6639,6 +6668,11 @@ function AttentionLensTab(props: {
  * answer it exists to give and has to stay legible. These lenses just hold a
  * list: an empty one has nothing to say, and a lens row of zeros is noise you
  * learn to stop reading. Absence is the signal — no number means none.
+ *
+ * Hovering or focusing it opens its lens card under the switch, as the
+ * Attention tab does: the lens's name, what it lists, Drafts' count, the
+ * emoji its threads carry (Drafts, Updated and Created), and a closing line
+ * that opens the lens.
  */
 function LensTab(props: {
   mode: Exclude<BrowseMode, "attention">;
@@ -6647,31 +6681,84 @@ function LensTab(props: {
   count?: number;
   /**
    * The count spelled out ("2 threads with unsent drafts"), for the accessible
-   * name and the tooltip. Given even when `count` is 0 — the badge vanishing
-   * is only readable if you can see the row, so the zero still gets announced.
+   * name. Given even when `count` is 0 — the badge vanishing is only readable
+   * if you can see the row, so the zero still gets announced.
    */
   countLabel?: string;
-  tooltipText: string;
+  /** The card's line under the lens name: what the lens lists. */
+  caption: string;
   /**
    * No threads exist, so the lens would be empty. `aria-disabled` rather than
    * `disabled`: a disabled button takes no focus, so a keyboard user could
-   * never reach the tooltip that says why the tab is off.
+   * never reach the card that says why the tab is off.
    */
   disabled?: boolean;
   onSelect: () => void;
+  /**
+   * The emoji the lens's threads carry, for the card's chips. A chip opens
+   * the lens with the selection; `filter` is the selection while this is the
+   * active lens. Absent (Directories), the card has no Emoji section.
+   */
+  reactions?: LensCardReactions;
 }) {
   const keybindings = useKeybindings();
   const actionId = LENS_KEYBINDING_ACTIONS[props.mode];
-  const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const Icon = browseModeIcons[props.mode];
-  const label = props.countLabel
-    ? `${browseModeLabels[props.mode]}, ${props.countLabel}`
-    : browseModeLabels[props.mode];
-  const tooltipText = [
-    withChordHint(props.tooltipText, chordLabelFor(keybindings, actionId)),
+  // Named as the Attention tab names its own: the active lens says it is
+  // filtered, since the selection sits in the line over the list, not here.
+  const label = [
+    browseModeLabels[props.mode],
     props.countLabel,
-    props.disabled ? NO_THREADS_TOOLTIP_LINE : undefined,
-  ].filter(Boolean).join("\n");
+    props.active && isNavigationReactionFilterActive(props.reactions?.filter) ? "filtered by emoji" : undefined,
+  ].filter(Boolean).join(", ");
+  const title = browseModeLabels[props.mode];
+  const footer = props.disabled
+    ? NO_THREADS_TOOLTIP_LINE
+    : withChordHint(`Show ${title}`, chordLabelFor(keybindings, actionId));
+  const { caption, disabled, mode } = props;
+  const count = props.count ?? 0;
+  // Held by ref so the tab's per-render callbacks do not rebuild the card
+  // (and push it into an open portal) on every render.
+  const onSelectRef = useRef(props.onSelect);
+  onSelectRef.current = props.onSelect;
+  const onReactionChangeRef = useRef(props.reactions?.onChange);
+  onReactionChangeRef.current = props.reactions?.onChange;
+  const hideRef = useRef<() => void>(() => undefined);
+  const reactionFacets = useStableReactionFacets(props.reactions?.facets);
+  const reactionFilter = props.reactions?.filter;
+  const hasReactions = props.reactions !== undefined && !disabled;
+  const card = useMemo(() => (
+    <LensCardBody
+      title={title}
+      caption={caption}
+      footer={footer}
+      onFooter={disabled ? undefined : () => {
+        hideRef.current();
+        onSelectRef.current();
+      }}
+      // The card stays open through chip clicks, as Attention's does: a
+      // selection is often several clicks.
+      reactions={hasReactions ? {
+        facets: reactionFacets ?? NO_REACTION_FACETS,
+        filter: reactionFilter,
+        onChange: (filter) => onReactionChangeRef.current?.(filter),
+      } : undefined}
+    >
+      {mode === "drafts" ? (
+        <div className="attention-card__section">
+          <div className="attention-card__row" data-zero={count === 0 ? "true" : undefined}>
+            <span className="lens-card__row-icon" aria-hidden="true"><DraftIcon size={14} /></span>
+            <span className="attention-card__row-text">
+              <span className="attention-card__row-label">Threads with unsent drafts</span>
+            </span>
+            <span className="attention-card__row-value">{count}</span>
+          </div>
+        </div>
+      ) : null}
+    </LensCardBody>
+  ), [caption, count, disabled, footer, hasReactions, mode, reactionFacets, reactionFilter, title]);
+  const { tooltip, handlers } = useLensTabCard(card);
+  hideRef.current = tooltip.hide;
 
   return (
     <>
@@ -6684,20 +6771,20 @@ function LensTab(props: {
         // The tab renders an icon and no visible text, so aria-label is the
         // whole accessible name.
         aria-label={label}
+        // The card's description and closing line exist nowhere else. Gated
+        // on `visible`: naming an absent element is a dangling reference.
+        aria-describedby={tooltip.visible ? tooltip.tooltipId : undefined}
         aria-selected={props.active}
         aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, actionId)}
         aria-disabled={props.disabled || undefined}
         className={`lens-switch__button${props.active ? " is-active" : ""}`}
         type="button"
-        onBlur={tooltip.hide}
+        {...handlers}
         onClick={() => {
           if (props.disabled) return;
           tooltip.hide();
           props.onSelect();
         }}
-        onFocus={(event) => tooltip.show(event.currentTarget, tooltipText)}
-        onMouseEnter={(event) => tooltip.show(event.currentTarget, tooltipText)}
-        onMouseLeave={tooltip.hide}
       >
         <Icon size={16} />
         {props.count !== undefined && props.count > 0 ? (

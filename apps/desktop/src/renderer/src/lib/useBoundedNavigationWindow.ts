@@ -12,7 +12,12 @@ import type {
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "./desktop-api";
 import { federationTargetsEqual } from "./federated-thread-events";
-import { addVisibleMountedOwnerDemand, buildNavigationWindowDemand, visibleDisclosedNavigationParents } from "./navigation-window-demand";
+import {
+  addVisibleMountedOwnerDemand,
+  buildNavigationWindowDemand,
+  DRAFT_REACTIONS_RESOURCE_PREFIX,
+  visibleDisclosedNavigationParents,
+} from "./navigation-window-demand";
 import { navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity } from "./navigation-query-state";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { prepareNavigationDemand, NavigationWindowQueries, type NavigationWindowQueriesState } from "./navigation-window-queries";
@@ -195,6 +200,9 @@ export function useBoundedNavigationWindow(params: Demand & {
   const presentationReady = useMemo(() => {
     if (!controllerRef.current?.matchesDemand(demand, state)) return false;
     for (const resource of state.resources.values()) {
+      // The Drafts card's counts, read off the Drafts lens, are no part of
+      // the list being presented.
+      if (resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) continue;
       if (!(resource.state.page || resource.state.error)) return false;
     }
     return true;

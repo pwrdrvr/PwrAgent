@@ -1,15 +1,17 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
-import type {
-  NavigationAttentionScope,
-  NavigationReactionFacet,
-  NavigationReactionFilter,
-} from "@pwragent/shared/contracts/navigation";
+import { useMemo, useRef, type ReactNode } from "react";
+import type { NavigationAttentionScope } from "@pwragent/shared/contracts/navigation";
 import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
 import { SignalCount } from "../../components/SignalCount";
 import { BanIcon, HelpCircleIcon, PlanIcon, ShieldIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
-import { EmojiFilterCardSection } from "./EmojiFilterChips";
+import {
+  keepFocusOnTrigger,
+  LensCardBody,
+  type LensCardReactions,
+  usePushOpenCard,
+  useStableReactionFacets,
+} from "./LensCard";
 import {
   formatActiveThreadCount,
   formatLocalActiveThreadCount,
@@ -331,21 +333,8 @@ export type AttentionCardOptions = {
    * the section is drawn only when some member carries an emoji or a selection
    * is active.
    */
-  reactions?: {
-    facets: readonly NavigationReactionFacet[];
-    filter?: NavigationReactionFilter;
-    onChange: (filter: NavigationReactionFilter | undefined) => void;
-  };
+  reactions?: LensCardReactions;
 };
-
-/**
- * A press on one of the card's controls leaves focus where it was. Chromium
- * focuses a button on mousedown, and the card closes once a row is picked,
- * so focus moved into it would be dropped on <body> along with the card.
- */
-function keepFocusOnTrigger(event: { preventDefault: () => void }): void {
-  event.preventDefault();
-}
 
 /**
  * The scope a turn row narrows to. "In progress" without the split is every
@@ -379,9 +368,17 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
   if (props.question && props.question > 0) conditionalRows.push({ scope: "question", count: props.question });
   if (props.failed && props.failed > 0) conditionalRows.push({ scope: "failed", count: props.failed });
   return (
-    <>
-      <div className="attention-card__eyebrow">{props.title}</div>
-      <div className="attention-card__caption">{props.caption}</div>
+    <LensCardBody
+      title={props.title}
+      caption={props.caption}
+      reactions={props.reactions}
+      footer={props.footer}
+      onFooter={scopes ? () => {
+        // All of Attention: no scope and no emoji selection.
+        if (isNavigationReactionFilterActive(props.reactions?.filter)) props.reactions?.onChange(undefined);
+        scopes.onSelect(undefined);
+      } : undefined}
+    >
       <div className={`attention-card__section${scopes ? " attention-card__section--pick" : ""}`}>
         <AttentionCardRow
           count={props.activeLocal}
@@ -430,33 +427,7 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
           ))}
         </div>
       ) : null}
-      {props.reactions ? (
-        <EmojiFilterCardSection
-          facets={props.reactions.facets}
-          filter={props.reactions.filter}
-          onChange={props.reactions.onChange}
-        />
-      ) : null}
-      {props.footer && scopes ? (
-        <div className="attention-card__footer attention-card__footer--pick">
-          <button
-            type="button"
-            tabIndex={-1}
-            className="attention-card__show-all"
-            onMouseDown={keepFocusOnTrigger}
-            onClick={() => {
-              // All of Attention: no scope and no emoji selection.
-              if (isNavigationReactionFilterActive(props.reactions?.filter)) props.reactions?.onChange(undefined);
-              scopes.onSelect(undefined);
-            }}
-          >
-            {props.footer}
-          </button>
-        </div>
-      ) : props.footer ? (
-        <div className="attention-card__footer">{props.footer}</div>
-      ) : null}
-    </>
+    </LensCardBody>
   );
 }
 
@@ -483,64 +454,12 @@ export function describeAttentionCounts(
 }
 
 /**
- * The Attention hover card, wired to a trigger.
- *
- * Returns the tooltip handle (show/hide/node/id) and the card element to hand
- * `show`. Creating the element is not rendering it: it stays an inert object
- * until `show` hands it to the portal on hover or focus.
- *
- * Turns start and end while the pointer rests on the trigger, so fresh
- * numbers are pushed into an already-open card rather than freezing it at
- * hover-time values — the same thing `PrChip` does for a live PR status.
- * Freezing is not cosmetic here: the card would keep claiming there is no
- * peer work after a peer starts a turn, on the one surface that exists to
- * answer "can I quit now?".
- *
- * The push is keyed on the card's DATA, not its identity per render: the
- * element is memoized on its counts and labels, so a new element means the
- * numbers moved, and only then is an open card updated — feeding a fresh
- * element in on every render would set state on every render that very
- * update caused.
+ * The Attention card's element, built only when its data moves: not on every
+ * render of a host that re-renders per streamed item (the tab) or per pan
+ * frame (the map chip). The element is inert until hover, and its identity is
+ * what decides whether an open card is pushed fresh content.
  */
-/**
- * The emoji counts, kept as the same array while their values hold. They
- * arrive fresh with every index page, which is read again on each turn start,
- * finish and unread change; a new array would rebuild the card and push it
- * into an open portal on every one of those reads.
- */
-function useStableReactionFacets(
-  facets: readonly NavigationReactionFacet[] | undefined,
-): readonly NavigationReactionFacet[] | undefined {
-  const ref = useRef(facets);
-  const previous = ref.current;
-  const same = previous === facets || (previous !== undefined && facets !== undefined
-    && previous.length === facets.length
-    && previous.every((facet, index) => facet.emoji === facets[index]!.emoji && facet.count === facets[index]!.count));
-  if (!same) ref.current = facets;
-  return same ? previous : facets;
-}
-
-export function useAttentionHoverCard(
-  props: AttentionCardCounts & AttentionCardOptions & {
-    /**
-     * The portal element's class. `attention-card` at the sidebar's layer;
-     * a surface inside a window that opens its own stacking context appends
-     * that window's escape class to lift the card above it — the Star Map's
-     * chip passes `attention-card star-map-card__tooltip`, the same escape
-     * its thread-card tooltips use.
-     */
-    className?: string;
-    /** An enterable card: see `useViewportTooltip`'s `interactive`. */
-    interactive?: Parameters<typeof useViewportTooltip>[0]["interactive"];
-  },
-): {
-  card: ReactNode;
-  tooltip: ReturnType<typeof useViewportTooltip>;
-} {
-  const tooltip = useViewportTooltip({
-    className: props.className ?? "attention-card",
-    interactive: props.interactive,
-  });
+export function useAttentionCardElement(props: AttentionCardCounts & AttentionCardOptions): ReactNode {
   const {
     activeLocal,
     activeRemote,
@@ -568,11 +487,7 @@ export function useAttentionHoverCard(
   onReactionChangeRef.current = props.reactions?.onChange;
   const hasReactions = props.reactions !== undefined;
   const pickable = props.scopes !== undefined;
-  // Built only when its data moves, not on every render of a host that
-  // re-renders per streamed item (the tab) or per pan frame (the map chip):
-  // the element is inert until hover, and the memo key below is also what
-  // decides whether an open card is pushed fresh content.
-  const card = useMemo(
+  return useMemo(
     () => (
       <AttentionCard
         activeLocal={activeLocal}
@@ -622,16 +537,45 @@ export function useAttentionHoverCard(
       reactionFilter,
     ],
   );
-  const pushedCardRef = useRef<ReactNode>(undefined);
-  const tooltipVisible = tooltip.visible;
-  const updateTooltip = tooltip.update;
-  useEffect(() => {
-    const moved = pushedCardRef.current !== card;
-    pushedCardRef.current = card;
-    if (!moved || !tooltipVisible) {
-      return;
-    }
-    updateTooltip(card);
-  }, [card, tooltipVisible, updateTooltip]);
+}
+
+/**
+ * The Attention hover card, wired to a trigger: the Star Map's Attention
+ * chip. (The sidebar's tab opens it as a lens card, `useLensTabCard`.)
+ *
+ * Returns the tooltip handle (show/hide/node/id) and the card element to hand
+ * `show`. Creating the element is not rendering it: it stays an inert object
+ * until `show` hands it to the portal on hover or focus.
+ *
+ * Turns start and end while the pointer rests on the trigger, so fresh
+ * numbers are pushed into an already-open card rather than freezing it at
+ * hover-time values — the same thing `PrChip` does for a live PR status.
+ * Freezing is not cosmetic here: the card would keep claiming there is no
+ * peer work after a peer starts a turn, on the one surface that exists to
+ * answer "can I quit now?".
+ */
+export function useAttentionHoverCard(
+  props: AttentionCardCounts & AttentionCardOptions & {
+    /**
+     * The portal element's class. `attention-card` at the sidebar's layer;
+     * a surface inside a window that opens its own stacking context appends
+     * that window's escape class to lift the card above it — the Star Map's
+     * chip passes `attention-card star-map-card__tooltip`, the same escape
+     * its thread-card tooltips use.
+     */
+    className?: string;
+    /** An enterable card: see `useViewportTooltip`'s `interactive`. */
+    interactive?: Parameters<typeof useViewportTooltip>[0]["interactive"];
+  },
+): {
+  card: ReactNode;
+  tooltip: ReturnType<typeof useViewportTooltip>;
+} {
+  const tooltip = useViewportTooltip({
+    className: props.className ?? "attention-card",
+    interactive: props.interactive,
+  });
+  const card = useAttentionCardElement(props);
+  usePushOpenCard(tooltip, card);
   return { card, tooltip };
 }
