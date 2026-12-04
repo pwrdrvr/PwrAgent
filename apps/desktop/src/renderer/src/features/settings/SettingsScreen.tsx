@@ -37,6 +37,7 @@ import { ExperimentalSettings } from "./ExperimentalSettings";
 import { FederationSettings } from "./FederationSettings";
 import { GeneralSettings } from "./GeneralSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
+import { FactorySettings } from "./FactorySettings";
 import { GitSettings } from "./GitSettings";
 import {
   MESSAGING_SETTINGS_PLATFORMS,
@@ -111,6 +112,7 @@ export type SettingsSection =
   | "agent-presets"
   | "worktrees"
   | "environments"
+  | "factory"
   | "thread-management"
   | "archived"
   | "troubleshooting"
@@ -132,6 +134,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "federation", label: "Federation" },
   { id: "worktrees", label: "Worktrees" },
   { id: "environments", label: "Environments" },
+  { id: "factory", label: "Factory" },
   { id: "thread-management", label: "Thread Management" },
   { id: "archived", label: "Archived Threads" },
   { id: "experimental", label: "Experimental" },
@@ -164,7 +167,7 @@ const SETTINGS_NAV_CATEGORIES = [
   {
     id: "projects",
     label: "Projects",
-    sections: ["git", "worktrees", "environments"],
+    sections: ["git", "worktrees", "environments", "factory"],
   },
   {
     id: "threads",
@@ -1570,6 +1573,18 @@ function SettingsSectionBody(props: {
 
   if (props.section === "thread-management") {
     return <ThreadManagementSettings desktopApi={props.desktopApi} />;
+  }
+
+  if (props.section === "factory") {
+    return (
+      <FactorySettings
+        saving={props.settings.saving}
+        snapshot={props.snapshot}
+        onRequireExactHeadReviewChange={async (enabled) => {
+          await props.settings.writeConfig({ factory: { requireExactHeadReview: enabled } });
+        }}
+      />
+    );
   }
 
   if (props.section === "applications") {

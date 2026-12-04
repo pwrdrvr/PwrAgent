@@ -3241,6 +3241,15 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         revision INTEGER NOT NULL,
         state_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS factory_review_coverage_verdicts (
+        pr_key TEXT PRIMARY KEY NOT NULL,
+        head_oid TEXT NOT NULL,
+        cache_key TEXT NOT NULL,
+        verdict TEXT NOT NULL CHECK (verdict IN ('covered', 'needs_review')),
+        reason_code TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        judged_at INTEGER NOT NULL
+      );
     `);
     if (!tableColumnExists(db, "factory_publications", "creation_state")) {
       db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'

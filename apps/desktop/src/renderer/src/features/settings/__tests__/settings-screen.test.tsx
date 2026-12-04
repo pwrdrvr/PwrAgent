@@ -2141,7 +2141,7 @@ describe("SettingsScreen", () => {
     expect(categories).toEqual([
       ["App", ["General", "Keyboard", "Updates", "Applications", "Profiles"]],
       ["Agents", ["AI Providers", "Plugins", "Agent Presets", "Usage & Pricing"]],
-      ["Projects", ["Git", "Worktrees", "Environments"]],
+      ["Projects", ["Git", "Worktrees", "Environments", "Factory"]],
       ["Threads", ["Thread Management", "Archived Threads"]],
       ["Remote Access", ["Messaging", "Access Control", "Federation"]],
       ["Support", ["Experimental", "Troubleshooting", "About"]],
@@ -10674,6 +10674,7 @@ describe("SettingsScreen", () => {
       "Git",
       "Worktrees",
       "Environments",
+      "Factory",
       "Thread Management",
       "Archived Threads",
       "Messaging",

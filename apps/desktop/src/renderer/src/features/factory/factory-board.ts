@@ -7,6 +7,7 @@ import type {
   FactoryRun,
   FactoryRunRole,
 } from "@pwragent/shared/factory-autopilot";
+import type { FactoryReviewCoverageReasonCode } from "@pwragent/shared/factory-review-coverage";
 import {
   normalizeFactoryPrUrl,
   type FactoryWalkthroughCandidate,
@@ -65,6 +66,32 @@ function openFindingsReason(count?: number): string {
   return "Open managed review findings";
 }
 
+/**
+ * Review-coverage verdicts that need the operator: the head moved in a way
+ * no settled review covers. Pending, agent-running, and no-review verdicts
+ * wait instead; open findings have their own reason.
+ */
+const COVERAGE_NEEDS_YOU = new Set<FactoryReviewCoverageReasonCode>([
+  "strict_head_moved",
+  "diff_unavailable",
+  "policy_path",
+  "sensitive_change",
+  "outside_reviewed_scope",
+  "delta_too_large",
+  "decision_model_rejected",
+  "decision_model_unavailable",
+]);
+
+function coverageNeedsYou(localState?: FactoryLocalPullRequestState): FactoryStatus | undefined {
+  const coverage = localState?.reviewCoverage;
+  if (coverage?.verdict !== "needs_review" || !COVERAGE_NEEDS_YOU.has(coverage.reasonCode)) return undefined;
+  return { lane: "Needs you", reason: coverage.reason };
+}
+
+function reviewCovered(localState?: FactoryLocalPullRequestState): boolean {
+  return localState?.reviewCoverage?.verdict === "covered";
+}
+
 function isQueuedInMergeQueue(localState?: FactoryLocalPullRequestState): boolean {
   return localState?.mergeQueueState === "queued"
     || localState?.mergeQueueState === "group_checks_running"
@@ -121,6 +148,8 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
   }
   if (evidence.ci === "pending") return { lane: "Agents working", reason: "Checks in progress" };
   if (isQueuedInMergeQueue(pr.localState)) return { lane: "Waiting", reason: "Queued in GitHub merge queue" };
+  const uncovered = coverageNeedsYou(pr.localState);
+  if (uncovered) return uncovered;
   return { lane: "Waiting", reason: "Landing evidence incomplete" };
 }
 
@@ -150,6 +179,11 @@ function activityStatus(
   if (activity?.checks === "pending") return { lane: "Agents working", reason: "Checks in progress" };
   if (isQueuedInMergeQueue(localState)) return { lane: "Waiting", reason: "Queued in GitHub merge queue" };
   if (activity?.checks === "passed") {
+    const uncovered = coverageNeedsYou(localState);
+    if (uncovered) return uncovered;
+    if (reviewCovered(localState) && localState?.reviewCoverage?.reasonCode !== "exact_head") {
+      return { lane: "Waiting", reason: `Checks passed · ${localState!.reviewCoverage!.reason}` };
+    }
     if (localState?.managedReview === "settled") return { lane: "Waiting", reason: "Checks passed · Managed review settled" };
     if (activity.review === "approved") return { lane: "Waiting", reason: "Checks passed · Approved on GitHub" };
     if (localState?.mergeable === "mergeable" && activity.review === undefined) {
@@ -484,6 +518,8 @@ export function factoryTrack(row: FactoryRow): FactoryTrack {
     if (pr.localState?.managedReview === "open_findings") review = "blocked";
     else if (pr.localState?.managedReview === "settled") review = "done";
     else if (pr.localState?.managedReview === "running") review = "active";
+    // The lane sends an uncovered moved head to the operator; the track agrees.
+    else if (row.lane === "Needs you" && coverageNeedsYou(pr.localState)) review = "blocked";
   }
 
   let land: FactoryStageState = pr.localState?.mergeable === "conflicting" || isMergeQueueBlocked(pr.localState)
@@ -619,7 +655,7 @@ function prReviewReadyToLand(row: FactoryRow): boolean {
     evidence && evidence.review === "absent" && evidence.reviewCoverage === "complete",
   );
   if (!reviewDismissedInEvidence && pr.activity?.review === "approved") return true;
-  if (pr.localState?.managedReview === "settled") return true;
+  if (pr.localState?.managedReview === "settled" || reviewCovered(pr.localState)) return true;
   if (run?.review.settled && !run.review.openBlockers && pr.revision?.headOid && run.review.lastReviewedHeadOid === pr.revision.headOid) {
     return true;
   }
@@ -782,6 +818,7 @@ export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
     }
     if (run?.blockerKind === "spec_approval") return { label: "Spec approval", tone: "warning" };
     if (run?.blockerKind === "seats_needed") return { label: "Needs approval", tone: "warning" };
+    if (coverageNeedsYou(pr?.localState)) return { label: "Needs re-review", tone: "warning" };
     return { label: "Needs you", tone: "warning" };
   }
   if (pr?.draft) {

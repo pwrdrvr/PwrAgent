@@ -1,4 +1,5 @@
 import type { FederationConnectionState } from "./contracts/federation";
+import type { FactoryReviewCoverageSummary } from "./factory-review-coverage";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 /** Read-only inventory and evidence for one operator-selected local project. */
@@ -146,6 +147,12 @@ export interface FactoryLocalPullRequestState {
   managedReview?: "running" | "settled" | "open_findings";
   /** Open finding count when managedReview is "open_findings". */
   openReviewFindings?: number;
+  /**
+   * Whether the latest settled managed review still covers the current head,
+   * and why. Present when a review of this PR exists and no live review runs.
+   * `managedReview` is "settled" exactly when this verdict is "covered".
+   */
+  reviewCoverage?: FactoryReviewCoverageSummary;
   /** Cached mergeability from the owner's PR status registry (zero extra GraphQL). */
   mergeable?: "mergeable" | "conflicting" | "unknown";
   /** Cached merge queue status from the owner's PR status registry. */

@@ -570,15 +570,38 @@ async function verifyBoardAgainstOracle(
         (sum, review) => sum + review.items.filter((item) => item.status === "open").length,
         0,
       );
-      const expectedCompletedReview = expectedOpenCount > 0
+      let expectedCompletedReview = expectedOpenCount > 0
         ? "open_findings"
         : covering.some((review) => review.status === "handled")
           ? "settled"
           : undefined;
+      let expectedFindings = expectedOpenCount;
+      if (expectedCompletedReview === undefined) {
+        // No review settled this exact head. Commits pushed while the PR's
+        // newest review has open findings are its fixes, so those findings
+        // block, as thread PR review readiness says. (A handled review of
+        // an older head reports no verdict here: this world has no coverage
+        // runtime, so only the exact head counts.)
+        const ofPr = world.completedReviews.filter((review) =>
+          top8Keys.has(buildThreadIdentityKey(review.backend, review.threadId))
+          && review.context?.pullRequest?.number === worldPr.number
+          && review.context?.headCommit
+          && !review.couldNotRun,
+        );
+        const newestOf = (status: ThreadReview["status"]) => ofPr
+          .filter((review) => review.status === status)
+          .reduce<ThreadReview | undefined>((best, review) => !best || review.createdAt > best.createdAt ? review : best, undefined);
+        const newestOpen = newestOf("open");
+        const newestHandled = newestOf("handled");
+        if (newestOpen && (!newestHandled || newestOpen.createdAt > newestHandled.createdAt)) {
+          expectedCompletedReview = "open_findings";
+          expectedFindings = Math.max(1, newestOpen.items.filter((item) => item.status === "open").length);
+        }
+      }
       expect(projectedPr.localState?.managedReview, `managedReview for PR #${worldPr.number}`)
         .toBe(expectedCompletedReview);
       expect(projectedPr.localState?.openReviewFindings, `openReviewFindings for PR #${worldPr.number}`)
-        .toBe(expectedCompletedReview === "open_findings" ? expectedOpenCount : undefined);
+        .toBe(expectedCompletedReview === "open_findings" ? expectedFindings : undefined);
     }
 
     // Oracle 4: Closed cached PR status never pollutes reopened open PR's mergeability or mergeQueueState.

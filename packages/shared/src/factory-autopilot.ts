@@ -1,3 +1,4 @@
+import type { FactoryReviewCoverageMode } from "./factory-review-coverage";
 import type {
   FactoryReviewTier1ProviderPreference,
   FactoryReviewTriageSnapshot,
@@ -112,6 +113,13 @@ export interface FactoryPolicy {
     concernThreshold?: number;
     driftThreshold?: number;
     tier1Provider?: FactoryReviewTier1ProviderPreference;
+    /**
+     * `[review] coverage`: whether a settled review still covers a moved head
+     * when the change keeps coverage (`substantial`, the default) or only
+     * the exact reviewed commit (`exact_head`). The operator's Settings value
+     * can only make this stricter.
+     */
+    coverage?: FactoryReviewCoverageMode;
   };
   seats: {
     byBand: Record<FactoryRiskBand, FactorySeatCount>;
