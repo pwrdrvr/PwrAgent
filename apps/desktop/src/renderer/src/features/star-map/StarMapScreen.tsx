@@ -2331,7 +2331,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     return () => observer.disconnect();
     // Counts and selection change chip widths and what may be dropped, so
     // both have to re-measure.
-  }, [droppableFilters, filterCounts, hasFilterSelection]);
+  }, [droppableFilters, filterCounts, hasFilterSelection, reactionFilter]);
 
   const lanes = useMemo(() => {
     const result = new Map<

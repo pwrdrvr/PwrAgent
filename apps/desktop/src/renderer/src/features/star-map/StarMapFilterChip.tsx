@@ -1,5 +1,11 @@
 import { useEffect, useRef } from "react";
-import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
+import type { NavigationReactionFilter } from "@pwragent/shared/contracts/navigation";
+import {
+  isNavigationReactionFilterActive,
+  navigationReactionFilterEmoji,
+  navigationReactionFilterState,
+  navigationReactionKey,
+} from "@pwragent/shared/navigation-reaction-filter";
 import {
   type BridgedHoverCard,
   elementRect,
@@ -152,7 +158,9 @@ function StarMapAttentionFilterChip(
     <>
       <button
         type="button"
-        className={`${chrome.className} star-map__filter-chip--attention`}
+        className={`${chrome.className} star-map__filter-chip--attention${
+          reactionFilterActive ? " is-reaction-filtered" : ""
+        }`}
         tabIndex={chrome.tabIndex}
         aria-hidden={chrome.ariaHidden}
         // The card's consequence lines exist nowhere else — without this
@@ -188,7 +196,7 @@ function StarMapAttentionFilterChip(
             counts,
             formatUnreadThreadCount,
             "Unread count unavailable",
-          )}${reactionFilterActive ? ", filtered by emoji" : ""}`}
+          )}${describeReactionFilter(props.reactions?.filter)}`}
           className="star-map__filter-signals"
         >
           <AttentionTurnReadouts
@@ -199,6 +207,7 @@ function StarMapAttentionFilterChip(
           />
           <AttentionReviewReadout count={counts.review} unknown={counts.unknownReview} />
         </span>
+        <ActiveReactionBadges filter={props.reactions?.filter} />
       </button>
       {tooltip.tooltipNode}
     </>
@@ -254,4 +263,38 @@ function ExcludeMark(props: { state: StarMapFilterState }) {
 /** "3 unread" — the chip's third count, as the old label read it out. */
 function formatUnreadThreadCount(count: number): string {
   return `${count} unread`;
+}
+
+function describeReactionFilter(filter: NavigationReactionFilter | undefined): string {
+  if (!isNavigationReactionFilterActive(filter)) return "";
+  const parts: string[] = [];
+  if (filter?.include?.length) parts.push(`showing ${filter.include.join(" ")}`);
+  if (filter?.exclude?.length) parts.push(`hiding ${filter.exclude.join(" ")}`);
+  return `, filtered by emoji (${parts.join(", ")})`;
+}
+
+/** Compact inline summary of active emoji filters on the Attention chip. */
+function ActiveReactionBadges(props: { filter: NavigationReactionFilter | undefined }) {
+  const emojis = navigationReactionFilterEmoji(props.filter);
+  if (!emojis.length) return null;
+  const shown = emojis.slice(0, 2);
+  const overflow = emojis.length - shown.length;
+  return (
+    <span className="star-map__filter-reactions" aria-hidden="true">
+      {shown.map((emoji) => {
+        const excluded = navigationReactionFilterState(props.filter, emoji) === "exclude";
+        return (
+          <span
+            key={navigationReactionKey(emoji)}
+            className={`star-map__filter-reaction${excluded ? " star-map__filter-reaction--exclude" : ""}`}
+            data-emoji-badge-state={excluded ? "exclude" : "include"}
+          >
+            {excluded ? <span className="star-map__filter-mark">−</span> : null}
+            <span className="star-map__filter-reaction-glyph">{emoji}</span>
+          </span>
+        );
+      })}
+      {overflow > 0 ? <span className="star-map__filter-reaction-more">+{overflow}</span> : null}
+    </span>
+  );
 }

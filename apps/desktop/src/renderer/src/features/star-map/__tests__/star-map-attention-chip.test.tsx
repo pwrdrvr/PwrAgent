@@ -499,4 +499,158 @@ describe("star map attention filter", () => {
     expect(screen.getByText("Peer Heart")).toBeInTheDocument();
     expect(screen.getByText("Local Heart")).toBeInTheDocument();
   });
+
+  it("keeps local attentionReactions and known counts steady in the open hover card while reactionFilter reloads", async () => {
+    const fireWorking = thread("fire-working", {
+      title: "Fire Working",
+      threadStatus: "active",
+      reactions: ["🔥"],
+    } as never);
+    const eyesUnread = thread("eyes-unread", {
+      title: "Eyes Unread",
+      inbox: { inInbox: true, reason: "updated-since-seen" },
+      reactions: ["👀"],
+    } as never);
+
+    let starMapReads = 0;
+    let resolveReload!: (page: NavigationQueryPage) => void;
+    const baseFacets = {
+      ...countNavigationStarMapFacets([], {}),
+      active: 1,
+      unread: 1,
+      attentionReactions: [{ emoji: "👀", count: 1 }, { emoji: "🔥", count: 1 }],
+    };
+    const makePage = (
+      queryKey: string,
+      rows: NavigationThreadSummary[],
+      facets: NavigationQueryPage["facets"],
+    ): NavigationQueryPage => ({
+      protocol: 2,
+      queryKey,
+      generation: "g1",
+      ownerEpoch: "e1",
+      countsRevision: `r${starMapReads}`,
+      coverage: { state: "complete" },
+      counts: { total: rows.length, active: 1, review: 1, unread: 1 },
+      facets,
+      entries: rows.map((row, index) => ({
+        row: { ...row, ref: { backend: row.source, threadId: row.id } } as never,
+        orderKey: String(index),
+        placement: { kind: "root" as const },
+      })),
+      directories: [],
+      complete: true,
+    });
+
+    const api: DesktopApi = {
+      readFederationHealth: vi.fn(async () => ({
+        health: {
+          enabled: false,
+          role: "client" as const,
+          status: "disabled" as const,
+          instanceId: "pwr_local",
+          localCelestialIcon: "sun" as const,
+          localLabel: "Atlas-Dev",
+          localProfileName: "default",
+          peers: [],
+        },
+      })),
+      getNavigationQueryPage: vi.fn(async (request) => {
+        if (request.query.kind !== "star-map") {
+          return makePage("geo", [], undefined);
+        }
+        starMapReads += 1;
+        if (starMapReads === 1) {
+          return makePage("initial", [fireWorking, eyesUnread], baseFacets);
+        }
+        return await new Promise<NavigationQueryPage>((resolve) => {
+          resolveReload = resolve;
+        });
+      }),
+      onAgentEvent: vi.fn(() => () => undefined),
+    } as unknown as DesktopApi;
+
+    render(
+      <StarMapScreen
+        desktopApi={api}
+        sessionKeys={{}}
+        localInstanceLabel="Atlas-Dev"
+        onOpenLocalThread={() => undefined}
+        onFocusLocalInstance={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText("Fire Working")).toBeInTheDocument());
+    fireEvent.mouseEnter(chip());
+    const card = await screen.findByRole("tooltip");
+    expect(screen.getByRole("button", { name: /^🔥: 1 thread, not filtered/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^👀: 1 thread, not filtered/ })).toBeInTheDocument();
+
+    // Click 🔥 while the replacement IPC read stays pending: card must keep
+    // all emoji chips and counts steady without flashing "Unavailable".
+    fireEvent.click(screen.getByRole("button", { name: /^🔥: 1 thread, not filtered/ }));
+    await waitFor(() => expect(starMapReads).toBe(2));
+    expect(screen.getByRole("tooltip")).toBe(card);
+    expect(card.textContent).not.toContain("Unavailable");
+    expect(screen.getByRole("button", { name: /^🔥: 1 thread, showing only these/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^👀: 1 thread, not filtered/ })).toBeInTheDocument();
+
+    await act(async () => {
+      resolveReload(makePage("fire", [fireWorking], { ...baseFacets, unread: 0 }));
+    });
+    await waitFor(() => expect(screen.queryByText("Eyes Unread")).not.toBeInTheDocument());
+
+    // Clicking Clear while the next IPC read is pending must not collapse the Emoji section.
+    const cardClear = card.querySelector<HTMLButtonElement>(".emoji-filter__clear")!;
+    fireEvent.click(cardClear);
+    await waitFor(() => expect(starMapReads).toBe(3));
+    expect(card.textContent).not.toContain("Unavailable");
+    expect(screen.getByRole("button", { name: /^🔥: 1 thread, not filtered/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^👀: 1 thread, not filtered/ })).toBeInTheDocument();
+
+    await act(async () => {
+      resolveReload(makePage("cleared", [fireWorking, eyesUnread], baseFacets));
+    });
+    await waitFor(() => expect(screen.getByText("Eyes Unread")).toBeInTheDocument());
+  });
+
+  it("marks the Attention chip visually active with inline emoji badges when filtering by emoji alone", () => {
+    const { rerender } = render(
+      <StarMapFilterChip
+        definition={attentionDefinition}
+        selection={{}}
+        count={2}
+        attention={{ activeLocal: 1, activeRemote: 0, unread: 1 }}
+        reactions={{
+          facets: [{ emoji: "🔥", count: 1 }, { emoji: "👀", count: 1 }, { emoji: "🧊", count: 1 }],
+          filter: { include: ["🔥"] },
+          onChange: () => undefined,
+        }}
+        onCycle={() => undefined}
+      />,
+    );
+    const button = chip();
+    expect(button).toHaveClass("star-map__filter-chip--neutral");
+    expect(button).toHaveClass("is-reaction-filtered");
+    expect(button).toHaveAccessibleName(/filtered by emoji \(showing 🔥\)/);
+    expect(button.querySelector(".star-map__filter-reactions")).toHaveTextContent("🔥");
+    expect(button.querySelector('[data-emoji-badge-state="include"]')).not.toBeNull();
+
+    rerender(
+      <StarMapFilterChip
+        definition={attentionDefinition}
+        selection={{}}
+        count={2}
+        attention={{ activeLocal: 1, activeRemote: 0, unread: 1 }}
+        reactions={{
+          facets: [{ emoji: "🔥", count: 1 }, { emoji: "👀", count: 1 }, { emoji: "🧊", count: 1 }],
+          filter: { include: ["🔥", "👀"], exclude: ["🧊"] },
+          onChange: () => undefined,
+        }}
+        onCycle={() => undefined}
+      />,
+    );
+    expect(button).toHaveAccessibleName(/filtered by emoji \(showing 🔥 👀, hiding 🧊\)/);
+    expect(button.querySelector(".star-map__filter-reactions")).toHaveTextContent("🔥👀+1");
+  });
 });

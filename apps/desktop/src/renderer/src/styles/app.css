@@ -28752,6 +28752,42 @@ button.stack-display__thread,
   text-decoration: none;
 }
 
+/* An active emoji filter lives inside the Attention chip's hover card, so
+   keep the chip visibly marked even while the Attention facet itself is
+   neutral — using the accent border without `--include`'s fill so the two
+   states stay distinguishable at a glance. */
+.star-map__filter-chip--attention.is-reaction-filtered.star-map__filter-chip--neutral {
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.star-map__filter-reactions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 5px;
+  border-left: 1px solid var(--border-subtle);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.star-map__filter-reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.star-map__filter-reaction--exclude .star-map__filter-reaction-glyph {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
+
+.star-map__filter-reaction-more {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
 .star-map__filter-mark {
   color: var(--danger-text);
   font-weight: 700;

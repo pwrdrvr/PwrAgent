@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
+  NavigationCounts,
   NavigationDirectoryRow,
   NavigationIdentity,
   NavigationQueryRequest,
   NavigationReactionFilter,
   NavigationRow,
+  NavigationStarMapFacetCounts,
   NavigationStarMapFilterSelection,
 } from "@pwragent/shared/contracts/navigation";
 import { normalizeNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
@@ -156,9 +158,34 @@ export function useLocalStarMapThreads(params: {
     for (const row of exactRows) result.set(navigationIdentityKey(row.ref), row);
     return [...result.values()];
   }, [rows.state?.page, exactRows]);
+  // `useNavigationQueryResource` resets `page` to `undefined` synchronously
+  // whenever `request` changes (e.g. clicking an emoji chip inside the open
+  // Attention hover card). Retain the last complete counts and facets while
+  // the replacement page is in flight so the open card neither flashes
+  // "Unavailable" nor drops its emoji chips mid-click; clear immediately on
+  // disable, error, or a live non-complete (`checking`) response.
+  const retainedCompleteRef = useRef<{
+    counts?: NavigationCounts;
+    facets?: NavigationStarMapFacetCounts;
+  }>({});
+  if (!params.enabled) {
+    retainedCompleteRef.current = {};
+  } else if (rows.state?.page) {
+    retainedCompleteRef.current = rows.state.page.coverage.state === "complete"
+      ? { counts: rows.state.page.counts, facets: rows.state.page.facets }
+      : {};
+  } else if (rows.state?.error) {
+    retainedCompleteRef.current = {};
+  }
+  const counts = rows.state?.page
+    ? (rows.state.page.coverage.state === "complete" ? rows.state.page.counts : undefined)
+    : retainedCompleteRef.current.counts;
+  const facets = rows.state?.page
+    ? (rows.state.page.coverage.state === "complete" ? rows.state.page.facets : undefined)
+    : retainedCompleteRef.current.facets;
   return { threads, directories, geometryReady, refresh, loadMore: rows.loadMore,
     hasMore: Boolean(rows.state?.page?.nextCursor),
-    counts: rows.state?.page?.coverage.state === "complete" ? rows.state.page.counts : undefined,
-    facets: rows.state?.page?.coverage.state === "complete" ? rows.state.page.facets : undefined,
+    counts,
+    facets,
     stale: rows.state?.stale ?? false, error: rows.state?.error ?? metadataError };
 }
