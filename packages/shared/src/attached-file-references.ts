@@ -29,11 +29,13 @@ export function isCodexFileReferencePreamble(text: string): boolean {
 /**
  * The declared type of each file the preamble lists, by path. A mention has
  * only a name and a path. Lines read `- <name>: <path> (Type: <mime> | ...)`.
+ * A name can itself contain `: ` or a line break; a retained path cannot
+ * contain `: `, so the path is what follows the line's last `: `.
  */
 export function codexFileReferenceMimeTypes(preamble: string): Map<string, string> {
   const mimeTypes = new Map<string, string>();
   for (const line of preamble.split("\n")) {
-    const reference = /^- .*?: (.+?) \((.*)\)$/u.exec(line);
+    const reference = /^.*: ((?:\/|[A-Za-z]:[\\/]|\\\\).*?) \(((?:Type|Size): [^()]*)\)$/u.exec(line);
     const mimeType = reference?.[2]
       ? /(?:^|\| )Type: ([^|]+?)(?: \||$)/u.exec(reference[2])?.[1]?.trim()
       : undefined;
@@ -69,14 +71,59 @@ export function codexMentionFilePart(
   return { type: "file", name, path: filePath, ...(mimeType ? { mimeType } : {}) };
 }
 
-const ACP_LOCAL_FILE_REFERENCE =
-  /^\[Local file reference: (.*?) \(((?:\/|[A-Za-z]:[\\/]|\\\\).*?)\)(?: \| (.*))?\]$/u;
-const ACP_PREVIEW_LABELS = new Set([
-  "Validated text preview:",
-  "Validated text preview (truncated):",
-]);
-const ACP_PREVIEW_OPEN = "<pwragent-local-file-preview>";
-const ACP_PREVIEW_CLOSE = "</pwragent-local-file-preview>";
+const ACP_REFERENCE_PREFIX = "[Local file reference: ";
+/**
+ * A reference is one line: a name, an absolute path, and short metadata.
+ * Bounding how far one candidate is read keeps a long line of unclosed
+ * prefixes linear instead of rescanning the rest of the line each time.
+ */
+const ACP_REFERENCE_MAX_LENGTH = 8192;
+const ACP_PREVIEW_OPENERS = [
+  "\nValidated text preview:\n<pwragent-local-file-preview>\n",
+  "\nValidated text preview (truncated):\n<pwragent-local-file-preview>\n",
+];
+const ACP_PREVIEW_CLOSE = "\n</pwragent-local-file-preview>";
+
+function startsAbsolutePath(text: string, index: number): boolean {
+  return text[index] === "/"
+    || (text[index] === "\\" && text[index + 1] === "\\")
+    || (/[A-Za-z]/u.test(text[index] ?? "") && text[index + 1] === ":"
+      && (text[index + 2] === "\\" || text[index + 2] === "/"));
+}
+
+/**
+ * Parse `[Local file reference: <name> (<path>)]` or
+ * `[Local file reference: <name> (<path>) | <metadata>]` at `start`. A replay
+ * can join the prompt's blocks with a newline or with nothing at all
+ * (several blocks streamed into one message), so a block can start and end
+ * mid-line.
+ */
+function parseAcpLocalFileReference(text: string, start: number): {
+  end: number;
+  file: AppServerThreadFilePart;
+} | undefined {
+  const window = text.slice(start, start + ACP_REFERENCE_MAX_LENGTH);
+  const lineEnd = window.indexOf("\n");
+  const close = window.indexOf("]", ACP_REFERENCE_PREFIX.length);
+  if (close === -1 || (lineEnd !== -1 && close > lineEnd)) return undefined;
+  const inner = window.slice(ACP_REFERENCE_PREFIX.length, close);
+  const metadataAt = inner.endsWith(")") ? -1 : inner.lastIndexOf(") | ");
+  const head = metadataAt === -1 ? inner : inner.slice(0, metadataAt + 1);
+  if (!head.endsWith(")")) return undefined;
+  let open = head.indexOf(" (");
+  while (open !== -1 && !startsAbsolutePath(head, open + 2)) open = head.indexOf(" (", open + 1);
+  if (open <= 0) return undefined;
+  const name = head.slice(0, open);
+  const filePath = head.slice(open + 2, -1);
+  const metadata = metadataAt === -1 ? undefined : inner.slice(metadataAt + 4);
+  const mimeType = metadata
+    ? /(?:^|\| )Type: ([^|]+?)(?: \||$)/u.exec(metadata)?.[1]?.trim()
+    : undefined;
+  return {
+    end: start + close + 1,
+    file: { type: "file", name, path: filePath, ...(mimeType ? { mimeType } : {}) },
+  };
+}
 
 /**
  * Split ACP local-file reference blocks out of one text: the remaining text,
@@ -87,32 +134,31 @@ export function extractAcpLocalFileReferences(text: string): {
   files: AppServerThreadFilePart[];
   text: string;
 } {
-  const lines = text.split("\n");
-  const kept: string[] = [];
   const files: AppServerThreadFilePart[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const reference = ACP_LOCAL_FILE_REFERENCE.exec(lines[index]!);
-    if (!reference?.[1] || !reference[2]) {
-      kept.push(lines[index]!);
+  let output = "";
+  let cursor = 0;
+  for (let start = text.indexOf(ACP_REFERENCE_PREFIX); start !== -1;) {
+    const reference = parseAcpLocalFileReference(text, start);
+    if (!reference) {
+      start = text.indexOf(ACP_REFERENCE_PREFIX, start + 1);
       continue;
     }
-    const mimeType = reference[3]
-      ? /(?:^|\| )Type: ([^|]+?)(?: \||$)/u.exec(reference[3])?.[1]?.trim()
-      : undefined;
-    files.push({
-      type: "file",
-      name: reference[1],
-      path: reference[2],
-      ...(mimeType ? { mimeType } : {}),
-    });
-    const close = ACP_PREVIEW_LABELS.has(lines[index + 1] ?? "")
-      && lines[index + 2] === ACP_PREVIEW_OPEN
-      ? lines.indexOf(ACP_PREVIEW_CLOSE, index + 3)
-      : -1;
-    if (close !== -1) index = close;
+    files.push(reference.file);
+    output += text.slice(cursor, start);
+    let end = reference.end;
+    const opener = ACP_PREVIEW_OPENERS.find((candidate) => text.startsWith(candidate, end));
+    if (opener) {
+      const previewClose = text.indexOf(ACP_PREVIEW_CLOSE, end + opener.length - 1);
+      if (previewClose !== -1) end = previewClose + ACP_PREVIEW_CLOSE.length;
+    }
+    // A block that filled whole lines takes its line break with it.
+    if ((output === "" || output.endsWith("\n")) && text[end] === "\n") end += 1;
+    cursor = end;
+    start = text.indexOf(ACP_REFERENCE_PREFIX, end);
   }
   if (files.length === 0) return { files, text };
-  return { files, text: kept.join("\n").replace(/\n{3,}/gu, "\n\n").trim() };
+  output += text.slice(cursor);
+  return { files, text: output.replace(/\n{3,}/gu, "\n\n").trim() };
 }
 
 /**
