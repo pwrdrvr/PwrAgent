@@ -284,7 +284,18 @@ export function projectThreadDisplay(
             && /(?:^|[/.])(?:read_thread|send_message_to_thread)$/i.test(detail.command?.rawCommand ?? "")))
         && Buffer.byteLength(JSON.stringify(entry.details.map((detail) => [detail.markdown,
           detail.command?.displayCommand, detail.command?.rawCommand, detail.command?.output]))) > 2_048) {
+        const collapsedArtifacts = entry.artifacts?.length
+          ? entry.artifacts
+          : entry.details.flatMap((detail) =>
+              detail.artifact && detail.status !== "failed"
+                ? [{
+                    ...detail.artifact,
+                    ...(typeof entry.createdAt === "number" ? { touchedAt: entry.createdAt } : {}),
+                  }]
+                : [],
+            );
         return { ...projected,
+          ...(collapsedArtifacts.length > 0 ? { artifacts: collapsedArtifacts } : {}),
           detailsRef: { backend: response.backend, threadId: response.threadId,
             turnId: entry.turn.id, entryId: entry.id,
             revision: createHash("sha256").update(JSON.stringify(entry.details)).digest("hex"),

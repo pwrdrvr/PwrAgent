@@ -151,6 +151,7 @@ export function StarMapContextCard(props: {
           backends={backendSummaries.backends}
           desktopApi={props.desktopApi}
           providerHost={providerHost}
+          artifacts={cardContext.artifacts}
           editedFileGroups={cardContext.editedFileGroups}
           // The rail is the only edits surface a chat card has: the card
           // composes through CompactComposer and renders no above-composer

@@ -23,6 +23,7 @@ import {
   type AppServerThreadImagePart,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { collectThreadArtifacts } from "@pwragent/shared/thread-artifacts";
 import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
 import {
@@ -757,15 +758,20 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       thread.forkSourceThreadId,
     ],
   );
+  const artifacts = useMemo(
+    () => (contextDemand ? collectThreadArtifacts(session.entries) : undefined),
+    [contextDemand, session.entries],
+  );
   const pricing = session.response?.pricing;
   useEffect(() => {
     if (!contextDemand) return;
     publishStarMapCardContext(cardKey, {
       activeTurnId: session.activeTurnId,
+      artifacts,
       editedFileGroups,
       pricing,
     });
-  }, [cardKey, contextDemand, editedFileGroups, pricing, session.activeTurnId]);
+  }, [artifacts, cardKey, contextDemand, editedFileGroups, pricing, session.activeTurnId]);
   useEffect(() => () => clearStarMapCardContext(cardKey), [cardKey]);
 
   /**

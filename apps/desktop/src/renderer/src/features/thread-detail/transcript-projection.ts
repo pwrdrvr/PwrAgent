@@ -72,6 +72,8 @@ function incrementalProjection(input: Input, prior: TranscriptProjection): Trans
   for (const entry of suffix) {
     // A standalone browser completion can claim a preceding unbound activity.
     if (!entry.turn?.id && entry.type === "message" && parseCodexBrowserCompletionTitle(entry, input.backend)) return;
+    // An appended artifact entry can borrow title/canonical URL from earlier turns.
+    if (entry.type === "activity" && (entry.artifacts?.length || entry.details.some(detail => detail.artifact))) return;
     const turn = entry.turn?.id;
     if (turn && (turns.first.get(turn) ?? Infinity) < boundary.entry
       && (entry.type !== "message" || turns.complexTurns.has(turn))) return;
@@ -142,7 +144,13 @@ export function projectTranscriptAppend(input: Input, prior?: TranscriptProjecti
       let row = items.length;
       while (row > 0) {
         const item = items[row - 1]!;
-        if ((item.type === "entry" ? item.entry : item.entries[0])?.turn?.id !== turn) break;
+        const itemTurnId =
+          item.type === "entry"
+            ? item.entry.turn?.id
+            : item.type === "workPhaseGroup"
+              ? item.entries[0]?.turn?.id
+              : item.turnId;
+        if (itemTurnId !== turn) break;
         row--;
       }
       tail = { entry: start, row };

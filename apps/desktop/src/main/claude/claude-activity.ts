@@ -1,5 +1,6 @@
 import type {
   AppServerThreadActivityEntry,
+  AppServerThreadArtifactRef,
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { summarizeToolActivityItems } from "../app-server/thread-activity";
@@ -103,6 +104,20 @@ function isShellCommand(detail: AppServerThreadActivityEntry["details"][number])
   return Boolean(command && command.source !== "tool");
 }
 
+function entryArtifactRefs(entry: AppServerThreadActivityEntry): AppServerThreadArtifactRef[] {
+  if (entry.artifacts?.length) return entry.artifacts;
+  const refs: AppServerThreadArtifactRef[] = [];
+  for (const detail of entry.details) {
+    if (detail.artifact && detail.status !== "failed") {
+      refs.push({
+        ...detail.artifact,
+        ...(typeof entry.createdAt === "number" ? { touchedAt: entry.createdAt } : {}),
+      });
+    }
+  }
+  return refs;
+}
+
 /** Fold consecutive calls, retaining every detail and each conversation boundary. */
 export function groupClaudeActivities(entries: AppServerThreadEntry[]): AppServerThreadEntry[] {
   const grouped: AppServerThreadEntry[] = [];
@@ -122,6 +137,11 @@ export function groupClaudeActivities(entries: AppServerThreadEntry[]): AppServe
     const details = callCount === 1 ? [...previous.details] : previous.details;
     if (callCount === 1) allCommands = previous.details.every(isShellCommand);
     for (const detail of entry.details) details.push(detail);
+    const previousArtifacts = callCount === 1 ? entryArtifactRefs(previous) : previous.artifacts;
+    const incomingArtifacts = entryArtifactRefs(entry);
+    const artifacts = previousArtifacts?.length || incomingArtifacts.length
+      ? [...(previousArtifacts ?? []), ...incomingArtifacts]
+      : undefined;
     allCommands &&= entry.details.every(isShellCommand);
     callCount += 1;
     const statuses = [previous.status, entry.status];
@@ -130,6 +150,7 @@ export function groupClaudeActivities(entries: AppServerThreadEntry[]): AppServe
       : statuses.includes("cancelled") ? "cancelled" : entry.status;
     grouped[grouped.length - 1] = {
       ...previous, details, status,
+      ...(artifacts ? { artifacts } : {}),
       summary: allCommands ? `Ran ${callCount} commands` : `Used ${callCount} tools`,
     };
   }

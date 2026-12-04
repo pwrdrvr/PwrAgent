@@ -7,6 +7,10 @@ import type {
   AppServerThreadReasoningEntry,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  collectTurnArtifactsByTurn,
+  type TurnArtifactItem,
+} from "@pwragent/shared/thread-artifacts";
 import { formatElapsedMs } from "../../lib/format-duration";
 import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
 import { isAutoReviewActivityEntry, isHookActivityEntry } from "./protocol-activity-entries";
@@ -34,6 +38,13 @@ export type TranscriptRenderItem =
       defaultExpanded?: boolean;
       entries: AppServerThreadEntry[];
       label: string;
+    }
+  | {
+      type: "turnArtifacts";
+      id: string;
+      turnId: string;
+      turn?: AppServerThreadTurnMetadata;
+      artifacts: TurnArtifactItem[];
     };
 
 export const ACTIVE_WORK_GROUP_THRESHOLD_MS = 60_000;
@@ -64,7 +75,11 @@ export function buildTranscriptRenderItems(params: {
     entries.find((entry) => entry.id === params.activeMessageId)?.turn?.id;
 
   if (params.activeMessageId && !activeTurnId) {
-    return entries.map((entry) => ({ type: "entry", entry }));
+    return attachTurnArtifactCards(
+      entries.map((entry) => ({ type: "entry", entry })),
+      entries,
+      undefined,
+    );
   }
 
   const reviewTurnIds = collectReviewTurnIds(entries);
@@ -109,10 +124,18 @@ export function buildTranscriptRenderItems(params: {
         );
     groups.push(...activeGroups);
     if (groups.length > 0) {
-      return renderWithGroups(entries, groups);
+      return attachTurnArtifactCards(
+        renderWithGroups(entries, groups),
+        entries,
+        activeTurnId,
+      );
     }
 
-    return entries.map((entry) => ({ type: "entry", entry }));
+    return attachTurnArtifactCards(
+      entries.map((entry) => ({ type: "entry", entry })),
+      entries,
+      activeTurnId,
+    );
   }
 
   const completedGroups = buildCompletedGroups(
@@ -124,20 +147,38 @@ export function buildTranscriptRenderItems(params: {
     params.backend,
   );
   if (completedGroups.length > 0) {
-    return renderWithGroups(entries, completedGroups);
+    return attachTurnArtifactCards(
+      renderWithGroups(entries, completedGroups),
+      entries,
+      undefined,
+    );
   }
 
-  if (prefix?.hasTurnGroups) return entries.map(entry => ({ type: "entry", entry }));
+  if (prefix?.hasTurnGroups) {
+    return attachTurnArtifactCards(
+      entries.map(entry => ({ type: "entry", entry })),
+      entries,
+      undefined,
+    );
+  }
   const fallbackGroups = buildCommentaryOnlyGroups(
     entries,
     params.alwaysVisibleEntryIds,
   );
   if (fallbackGroups.length === 0) {
-    return entries.map((entry) => ({ type: "entry", entry }));
+    return attachTurnArtifactCards(
+      entries.map((entry) => ({ type: "entry", entry })),
+      entries,
+      undefined,
+    );
   }
 
   prefix?.onCommentaryFallback();
-  return renderWithGroups(entries, fallbackGroups);
+  return attachTurnArtifactCards(
+    renderWithGroups(entries, fallbackGroups),
+    entries,
+    undefined,
+  );
 }
 
 const antigravityEditGroupCache = new WeakMap<
@@ -875,6 +916,113 @@ function renderWithGroups(
   }
 
   return items;
+}
+
+/**
+ * Inserts a turn-end artifact card for each finished turn that published,
+ * updated, or opened an artifact. Sits immediately after the turn's answer and
+ * any trailing file diffs (or the last work row when a turn has no answer),
+ * and before usage or terminal failure rows. Running turns show nothing until
+ * the turn ends.
+ */
+function attachTurnArtifactCards(
+  items: TranscriptRenderItem[],
+  entries: AppServerThreadEntry[],
+  activeTurnId: string | undefined,
+): TranscriptRenderItem[] {
+  const byTurn = collectTurnArtifactsByTurn(entries);
+  if (byTurn.size === 0) {
+    return items;
+  }
+
+  const completedTurnIds = new Set<string>();
+  const turnMetadataById = new Map<string, AppServerThreadTurnMetadata>();
+  for (const entry of entries) {
+    const turn = entry.turn;
+    if (!turn?.id) {
+      continue;
+    }
+    if (isCompletedTurnMetadata(turn)) {
+      completedTurnIds.add(turn.id);
+      turnMetadataById.set(turn.id, turn);
+    } else if (!turnMetadataById.has(turn.id)) {
+      turnMetadataById.set(turn.id, turn);
+    }
+  }
+
+  const eligibleTurns = new Map<string, TurnArtifactItem[]>();
+  for (const [turnId, artifacts] of byTurn) {
+    if (turnId === activeTurnId) {
+      continue;
+    }
+    const turn = turnMetadataById.get(turnId);
+    if (isLiveInProgressTurn(turn, completedTurnIds)) {
+      continue;
+    }
+    eligibleTurns.set(turnId, artifacts);
+  }
+  if (eligibleTurns.size === 0) {
+    return items;
+  }
+
+  const anchorIndexByTurn = new Map<string, number>();
+  const fallbackIndexByTurn = new Map<string, number>();
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (item.type === "turnArtifacts") {
+      continue;
+    }
+    const turnId = item.type === "workPhaseGroup"
+      ? item.entries[0]?.turn?.id
+      : item.entry.turn?.id;
+    if (!turnId || !eligibleTurns.has(turnId)) {
+      continue;
+    }
+    fallbackIndexByTurn.set(turnId, index);
+    if (
+      item.type === "entry"
+      && item.entry.type === "activity"
+      && (
+        isTokenUsageActivity(item.entry)
+        || isTerminalTurnFailureActivity(item.entry)
+        || isStandaloneOverlayActivity(item.entry)
+      )
+    ) {
+      continue;
+    }
+    anchorIndexByTurn.set(turnId, index);
+  }
+
+  const insertAfterIndex = new Map<number, Extract<TranscriptRenderItem, { type: "turnArtifacts" }>[]>();
+  for (const [turnId, artifacts] of eligibleTurns) {
+    const anchor = anchorIndexByTurn.get(turnId) ?? fallbackIndexByTurn.get(turnId);
+    if (anchor === undefined) {
+      continue;
+    }
+    const list = insertAfterIndex.get(anchor) ?? [];
+    list.push({
+      type: "turnArtifacts",
+      id: `turn-artifacts:${turnId}`,
+      turnId,
+      turn: turnMetadataById.get(turnId),
+      artifacts,
+    });
+    insertAfterIndex.set(anchor, list);
+  }
+
+  if (insertAfterIndex.size === 0) {
+    return items;
+  }
+
+  const result: TranscriptRenderItem[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    result.push(items[index]!);
+    const cards = insertAfterIndex.get(index);
+    if (cards) {
+      result.push(...cards);
+    }
+  }
+  return result;
 }
 
 /**

@@ -18,6 +18,7 @@ import {
   readProviderResponseBlockNotification,
 } from "@pwragent/shared/provider-response-block";
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
+import { collectThreadArtifacts } from "@pwragent/shared/thread-artifacts";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
@@ -2491,6 +2492,21 @@ export function ThreadView(props: ThreadViewProps) {
     ],
   );
 
+  const threadArtifacts = useMemo(() => {
+    const entries = pendingRailActivityEntry
+      ? [...props.transcriptEntries, pendingRailActivityEntry]
+      : props.transcriptEntries;
+    return collectThreadArtifacts(entries);
+  }, [pendingRailActivityEntry, props.transcriptEntries]);
+  const [artifactsRevealKey, setArtifactsRevealKey] = useState(0);
+  const showArtifactsInDetails = useCallback(() => {
+    onActiveContextTabChange("edits");
+    if (!contextRailPinned) {
+      onContextRailPinnedChange(true);
+    }
+    setArtifactsRevealKey((current) => current + 1);
+  }, [contextRailPinned, onActiveContextTabChange, onContextRailPinnedChange]);
+
   // Git commit lifecycle per group, resolved against the live worktree.
   // Re-resolves when the thread's working state shifts (a commit/push), so the
   // per-group badges stay accurate without re-reading the transcript.
@@ -3624,6 +3640,7 @@ export function ThreadView(props: ThreadViewProps) {
             >
             <TranscriptList
               entries={visibleTranscriptEntries}
+              onOpenArtifactsInDetails={showArtifactsInDetails}
               prContextThread={selectedThread}
               rewind={
                 rewindableMessageIds && threadRewindSupport
@@ -3812,6 +3829,8 @@ export function ThreadView(props: ThreadViewProps) {
     threadView
       ? {
           activeTurnId: props.activeTurnId,
+          artifacts: threadArtifacts,
+          artifactsRevealKey,
           editedFileGroups,
           editedFileCommitStates,
           editedFilesWorktreeRoot,

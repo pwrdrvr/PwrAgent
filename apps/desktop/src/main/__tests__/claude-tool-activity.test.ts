@@ -1,5 +1,6 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { groupClaudeActivities } from "../claude/claude-activity";
 import {
   claudeArtifactResult, claudeArtifactShowsOutput, claudeFileDiff, claudeTodoSteps, claudeToolDetail, claudeTurnDiff,
 } from "../claude/claude-tool-activity";
@@ -50,10 +51,16 @@ describe("Claude tool activity", () => {
     expect(detail("Artifact", { file_path: "/w/settings.html", title: "Settings screen" }))
       .toEqual({ id: "1", kind: "write", label: "Published Settings screen", status: "in_progress" });
     expect(detail("Artifact", { file_path: "/w/settings.html" })).toMatchObject({ label: "Published settings.html" });
+    // Non-HTML basenames like compat.json are never titles.
+    expect(detail("Artifact", { file_path: "/w/compat.json" })).toMatchObject({ label: "Published an artifact" });
     expect(detail("Artifact", { action: "publish", type: "design" })).toMatchObject({ label: "Published an artifact" });
     expect(detail("Artifact", { action: "quickstart", intent: "design" })).toMatchObject({ kind: "read", label: "Read how to start an artifact" });
     expect(detail("Artifact", { action: "list", limit: 3 })).toEqual({ id: "1", kind: "read", label: "Listed artifacts", status: "in_progress" });
     expect(detail("Artifact", { action: "read", url: page })).toMatchObject({ kind: "read", label: "Read an artifact", url: page });
+    expect(detail("Artifact", { action: "open", url: page })).toMatchObject({ kind: "read", label: "Opened an artifact", url: page });
+    expect(detail("Artifact", { action: "watch", url: page })).toMatchObject({ kind: "read", label: "Watched an artifact", url: page });
+    expect(detail("Artifact", { action: "unwatch", url: page })).toMatchObject({ kind: "read", label: "Unwatched an artifact", url: page });
+    expect(detail("Artifact", { action: "status", url: page })).toMatchObject({ kind: "read", label: "Checked artifact watches", url: page });
     // A deleted artifact's link no longer opens.
     expect(detail("Artifact", { action: "delete", url: page })).toEqual({
       id: "1", kind: "write", label: "Deleted an artifact", status: "in_progress",
@@ -64,7 +71,7 @@ describe("Claude tool activity", () => {
     expect(detail("ArtifactData", { action: "delete", url: page, collection: "notes" })).toMatchObject({ kind: "write", label: "Wrote artifact data" });
     // Only an https link is offered, and an unlisted action keeps the generic row.
     expect(detail("Artifact", { action: "read", url: "javascript:alert(1)" })).not.toHaveProperty("url");
-    expect(detail("Artifact", { action: "watch", url: page })).toBeUndefined();
+    expect(detail("Artifact", { action: "unlisted_future_action", url: page })).toBeUndefined();
   });
 
   it("shows the operator only the artifact results written for them", () => {
@@ -73,32 +80,164 @@ describe("Claude tool activity", () => {
     expect(claudeArtifactShowsOutput("quickstart", {})).toBe(false);
     expect(claudeArtifactShowsOutput("publish", page)).toBe(false);
     expect(claudeArtifactShowsOutput("read", { read: page })).toBe(false);
+    expect(claudeArtifactShowsOutput("open", page)).toBe(false);
     expect(claudeArtifactShowsOutput("delete", { artifact_delete: { url: page.url, deleted: true } })).toBe(false);
     // A result that does not confirm the row keeps the text that explains it.
     expect(claudeArtifactShowsOutput("publish", undefined)).toBe(true);
     expect(claudeArtifactShowsOutput("read", { read: {} })).toBe(true);
+    expect(claudeArtifactShowsOutput("open", {})).toBe(true);
     expect(claudeArtifactShowsOutput("delete", { artifact_delete: { url: page.url, deleted: false } })).toBe(true);
   });
 
-  it("names the page a publish or read returned", () => {
+  it("names the page and structures metadata from ArtifactOutput results", () => {
     const published = { id: "1", kind: "write" as const, label: "Published settings.html", status: "in_progress" as const };
     // Captured from Claude Code 2.1.303's publish result.
     expect(claudeArtifactResult(published, "publish", {
       url: "https://claude.ai/artifact/DEUQW4g8qq7csZHvDLZKyt", path: "/w/settings.html",
       artifact_id: "630f38d3-9e88-4301-bf28-0d6e5f81bd5b", title: "Settings screen", owned: true, audience: "owner",
-    })).toEqual({ ...published, label: "Published Settings screen", url: "https://claude.ai/artifact/DEUQW4g8qq7csZHvDLZKyt" });
+    }, { file_path: "/w/settings.html" })).toEqual({
+      ...published,
+      label: "Published Settings screen",
+      url: "https://claude.ai/artifact/DEUQW4g8qq7csZHvDLZKyt",
+      artifact: {
+        id: "630f38d3-9e88-4301-bf28-0d6e5f81bd5b",
+        url: "https://claude.ai/artifact/DEUQW4g8qq7csZHvDLZKyt",
+        title: "Settings screen",
+        change: "created",
+      },
+    });
+    // Canvas publish whose file_path is compat.json gets title from result and pageName from single .dc.html.
+    expect(claudeArtifactResult(published, "publish", {
+      url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+      path: "/w/compat.json",
+      artifact_id: "483c1a30-1111-4222-8333-444444444444",
+      title: "PwrGit",
+      version: "49",
+      updated: true,
+    }, {
+      file_path: "/w/compat.json",
+      files: { "Upstream Tags After Moving On – UX Review.dc.html": "<html/>" },
+    })).toEqual({
+      ...published,
+      label: "Updated PwrGit · v49 · Upstream Tags After Moving On – UX Review",
+      url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+      artifact: {
+        id: "483c1a30-1111-4222-8333-444444444444",
+        url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+        title: "PwrGit",
+        version: "v49",
+        pageName: "Upstream Tags After Moving On – UX Review",
+        change: "updated",
+      },
+    });
+    // Unchanged publish marks change: "unchanged" and appends "no changes" on the work row.
+    expect(claudeArtifactResult(published, "publish", {
+      url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+      title: "PwrGit",
+      unchanged: true,
+    })).toMatchObject({
+      label: "Published PwrGit · no changes",
+      artifact: { change: "unchanged", title: "PwrGit" },
+    });
     // A publish that creates the artifact from a type names no source file.
     expect(claudeArtifactResult(published, "publish", { url: "https://claude.ai/artifact/UJ29qnGYNBbYgJY1TAEkoW" }))
-      .toEqual({ ...published, url: "https://claude.ai/artifact/UJ29qnGYNBbYgJY1TAEkoW" });
+      .toEqual({
+        ...published,
+        url: "https://claude.ai/artifact/UJ29qnGYNBbYgJY1TAEkoW",
+        artifact: { url: "https://claude.ai/artifact/UJ29qnGYNBbYgJY1TAEkoW", change: "created" },
+      });
     const read = { id: "2", kind: "read" as const, label: "Read an artifact" };
     expect(claudeArtifactResult(read, "read", { read: { url: "https://claude.ai/artifact/x", title: "Deck", code: 200, result: "<html>" } }))
-      .toEqual({ ...read, label: "Read Deck", url: "https://claude.ai/artifact/x" });
+      .toEqual({
+        ...read,
+        label: "Read Deck",
+        url: "https://claude.ai/artifact/x",
+        artifact: { url: "https://claude.ai/artifact/x", title: "Deck", change: "read" },
+      });
+    // Open creates an opened artifact ref and labels Opened <title>.
+    const opened = { id: "3", kind: "read" as const, label: "Opened an artifact" };
+    expect(claudeArtifactResult(opened, "open", { url: "https://claude.ai/artifact/x", title: "Deck" }))
+      .toEqual({
+        ...opened,
+        label: "Opened Deck",
+        url: "https://claude.ai/artifact/x",
+        artifact: { url: "https://claude.ai/artifact/x", title: "Deck", change: "opened" },
+      });
+    // Delete strips detail.url and emits change: "deleted".
+    const del = { id: "4", kind: "write" as const, label: "Deleted an artifact", url: "https://claude.ai/artifact/x" };
+    expect(claudeArtifactResult(del, "delete", { artifact_delete: { url: "https://claude.ai/artifact/x", title: "Draft", deleted: true } }))
+      .toEqual({
+        id: "4",
+        kind: "write",
+        label: "Deleted Draft",
+        artifact: { url: "https://claude.ai/artifact/x", title: "Draft", change: "deleted" },
+      });
+    // Pin and upload_asset keep their work-row label as today and emit a touched artifact ref.
+    const pin = { id: "5", kind: "write" as const, label: "Pinned an artifact" };
+    expect(claudeArtifactResult(pin, "pin", { pin: { action: "pin", url: "https://claude.ai/artifact/x", pinned: true, title: "Deck" } }))
+      .toEqual({
+        ...pin,
+        artifact: { url: "https://claude.ai/artifact/x", title: "Deck", change: "touched" },
+      });
+    const upload = { id: "6", kind: "write" as const, label: "Uploaded a file to an artifact" };
+    expect(claudeArtifactResult(upload, "upload_asset", {
+      written: { url: "https://claude.ai/artifact/x" },
+      asset_upload: { id: "a1", url: "https://cdn.claude.ai/asset/a1", size_bytes: 10, content_type: "image/png", file_name: "a.png" },
+    })).toEqual({
+      ...upload,
+      artifact: { url: "https://claude.ai/artifact/x", change: "touched" },
+    });
     expect(claudeArtifactResult(read, "list", { artifacts: [], total: 0 })).toBeUndefined();
-    expect(claudeArtifactResult(read, "delete", { artifact_delete: { url: "https://claude.ai/artifact/x", deleted: true } })).toBeUndefined();
-    expect(claudeArtifactResult(read, "pin", { url: "https://claude.ai/artifact/x" })).toBeUndefined();
     expect(claudeArtifactResult(published, "publish", "Published")).toBeUndefined();
     expect(claudeArtifactResult(published, "publish", { url: "http://claude.ai/artifact/x" })).toBeUndefined();
     expect(claudeArtifactResult(published, "publish", { url: "https://user:secret@claude.ai/artifact/x" })).toBeUndefined();
+  });
+
+  it("preserves entry-level artifact refs when grouping consecutive Claude activities", () => {
+    const grouped = groupClaudeActivities([
+      {
+        type: "activity",
+        id: "t1",
+        summary: "Read PwrGit",
+        createdAt: 1000,
+        status: "completed",
+        details: [{
+          id: "t1",
+          kind: "read",
+          label: "Read PwrGit",
+          url: "https://claude.ai/artifact/x",
+          status: "completed",
+          artifact: { url: "https://claude.ai/artifact/x", title: "PwrGit", change: "read" },
+        }],
+        artifacts: [{ url: "https://claude.ai/artifact/x", title: "PwrGit", change: "read", touchedAt: 1000 }],
+        turn: { id: "turn-1", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "t2",
+        summary: "Updated PwrGit · v49",
+        createdAt: 2000,
+        status: "completed",
+        details: [{
+          id: "t2",
+          kind: "write",
+          label: "Updated PwrGit · v49",
+          url: "https://claude.ai/artifact/x",
+          status: "completed",
+          artifact: { url: "https://claude.ai/artifact/x", title: "PwrGit", version: "v49", change: "updated" },
+        }],
+        artifacts: [{ url: "https://claude.ai/artifact/x", title: "PwrGit", version: "v49", change: "updated", touchedAt: 2000 }],
+        turn: { id: "turn-1", status: "completed" },
+      },
+    ]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]).toMatchObject({
+      summary: "Used 2 tools",
+      artifacts: [
+        { url: "https://claude.ai/artifact/x", title: "PwrGit", change: "read", touchedAt: 1000 },
+        { url: "https://claude.ai/artifact/x", title: "PwrGit", version: "v49", change: "updated", touchedAt: 2000 },
+      ],
+    });
   });
 
   it("keeps one section per file in a turn diff, in first-edit order", () => {
