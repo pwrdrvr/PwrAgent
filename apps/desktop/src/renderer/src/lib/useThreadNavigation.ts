@@ -45,7 +45,12 @@ import { useBoundedNavigationWindow } from "./useBoundedNavigationWindow";
 import { readNavigationArchiveGroup, type NavigationArchiveMember } from "./navigation-archive-group";
 import { useNavigationLaunchpadConfiguration } from "./useNavigationLaunchpadConfiguration";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
-import { isLensCollectionId, lensFiltersByReaction, projectDisclosedNavigationParents } from "./navigation-window-demand";
+import {
+  isLensCollectionId,
+  lensFiltersByReaction,
+  projectDisclosedNavigationParents,
+  type ReactionFilterLens,
+} from "./navigation-window-demand";
 import { buildThreadComposerScopeKey, type ComposerDraftStore } from "../features/composer/useComposerDraftStore";
 import { useRecoverableRef, useRecoverableState } from "./RendererRecoveryState";
 import {
@@ -188,6 +193,8 @@ import {
 } from "./subthread-launchpads";
 
 export type BrowseMode = NavigationBrowseMode;
+/** The one emoji selection a window holds, with the lens it narrows. */
+type ReactionSelection = { lens: ReactionFilterLens; filter: NavigationReactionFilter };
 export type { ThreadWorkspaceMode } from "./subthread-launchpads";
 
 export type ArchiveThreadOptions = {
@@ -3627,10 +3634,10 @@ export function useThreadNavigation(
   attentionScope?: NavigationAttentionScope;
   /** Opens Attention narrowed to `scope`, or the whole queue when undefined. */
   setAttentionScope: (scope: NavigationAttentionScope | undefined) => void;
-  /** Attention's emoji selection, from the Attention card; undefined on other lenses. */
+  /** The shown lens's emoji selection, from its card; undefined on Directories. */
   reactionFilter?: NavigationReactionFilter;
-  /** Opens Attention narrowed by `filter`, or clears the selection when undefined. */
-  setReactionFilter: (filter: NavigationReactionFilter | undefined) => void;
+  /** Opens `lens` narrowed by `filter`, or clears the selection when undefined. */
+  setReactionFilter: (lens: ReactionFilterLens, filter: NavigationReactionFilter | undefined) => void;
   selectThread: (thread: NavigationThreadSummary) => void;
   markThreadsSeen: (threads: NavigationThreadSummary[]) => Promise<void>;
   markThreadUnread: (thread: NavigationThreadSummary) => Promise<void>;
@@ -3859,11 +3866,14 @@ export function useThreadNavigation(
   // operator did not ask to hide.
   const [attentionScope, setAttentionScopeState] = useRecoverableState<NavigationAttentionScope | undefined>(
     "navigation.attentionScope", undefined);
-  // Attention's emoji selection, from the Attention card's chips. Window-local
-  // and never persisted for the same reason, and like the scope it is cleared
-  // by choosing a lens.
-  const [reactionFilter, setReactionFilterState] = useRecoverableState<NavigationReactionFilter | undefined>(
-    "navigation.reactionFilter", undefined);
+  // The emoji selection, from a lens card's chips. Window-local and never
+  // persisted for the same reason, and like the scope it is cleared by
+  // choosing a lens. One selection, for one lens: it carries that lens, so a
+  // list still showing the previous lens mid-switch never takes it.
+  const [reactionSelection, setReactionSelection] = useRecoverableState<ReactionSelection | undefined>(
+    "navigation.reactionSelection", undefined);
+  const reactionFilterFor = (lens: BrowseMode): NavigationReactionFilter | undefined =>
+    reactionSelection?.lens === lens ? reactionSelection.filter : undefined;
   const [pinnedGroupCollapsed, setPinnedGroupCollapsedState] = useRecoverableState<boolean>(
     "navigation.pinnedGroupCollapsed", readBridgedPinnedGroupCollapsed);
   const [bridgedPinnedThreadsOnTop] = useState(readBridgedPinnedThreadsOnTop);
@@ -4266,11 +4276,11 @@ export function useThreadNavigation(
     const normalized = normalizeBrowseMode(nextBrowseMode);
     setBrowseMode(normalized);
     setAttentionScopeState(undefined);
-    setReactionFilterState(undefined);
+    setReactionSelection(undefined);
     void setNavigationBrowseModeRequestRef.current?.({
       browseMode: normalized,
     }).catch(() => undefined);
-  }, [setAttentionScopeState, setBrowseMode, setReactionFilterState]);
+  }, [setAttentionScopeState, setBrowseMode, setReactionSelection]);
 
   // Already on Attention, only the scope moves: the lens is persisted
   // (a state.db meta write), and re-sending the same lens on every pick
@@ -4280,13 +4290,13 @@ export function useThreadNavigation(
     setAttentionScopeState(scope);
   }, [browseMode, setAttentionScopeState, updateBrowseMode]);
 
-  // A chip on the card works from any lens, like the card's scope rows: it
-  // opens Attention with the selection. The lens switch clears any previous
-  // selection first, so the new one lands on a clean lens.
-  const selectReactionFilter = useCallback((filter: NavigationReactionFilter | undefined): void => {
-    if (browseMode !== "attention") updateBrowseMode("attention");
-    setReactionFilterState(filter);
-  }, [browseMode, setReactionFilterState, updateBrowseMode]);
+  // A chip on a lens card works from any lens, like Attention's scope rows:
+  // it opens that card's lens with the selection. The lens switch clears any
+  // previous selection first, so the new one lands on a clean lens.
+  const selectReactionFilter = useCallback((lens: ReactionFilterLens, filter: NavigationReactionFilter | undefined): void => {
+    if (browseMode !== lens) updateBrowseMode(lens);
+    setReactionSelection(filter ? { lens, filter } : undefined);
+  }, [browseMode, setReactionSelection, updateBrowseMode]);
 
   // One write per change: a reveal that finds the group already open, or a
   // repeated toggle to the same value, must not commit.
@@ -4390,7 +4400,7 @@ export function useThreadNavigation(
     loadedRowsByQuery, onLoadMore: rememberLoadedRows, onRangeReset: forgetLoadedRows,
     browseMode, target: rendererFederationTarget, attentionView,
     attentionScope: browseMode === "attention" ? attentionScope : undefined,
-    reactionFilter: lensFiltersByReaction(browseMode) ? reactionFilter : undefined,
+    reactionFilter: lensFiltersByReaction(browseMode) ? reactionFilterFor(browseMode) : undefined,
     pinnedThreadsOnTop,
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
     settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
@@ -11623,7 +11633,7 @@ export function useThreadNavigation(
     browseMode: shownBrowseMode,
     attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
     setAttentionScope: selectAttentionScope,
-    reactionFilter: lensFiltersByReaction(shownBrowseMode) ? reactionFilter : undefined,
+    reactionFilter: lensFiltersByReaction(shownBrowseMode) ? reactionFilterFor(shownBrowseMode) : undefined,
     setReactionFilter: selectReactionFilter,
     pinnedThreadsOnTop,
     pinnedGroupCollapsed,

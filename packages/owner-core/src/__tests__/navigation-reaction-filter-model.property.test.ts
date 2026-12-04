@@ -26,7 +26,8 @@ import { NavigationQueryStore } from "../navigation-query-store";
 // The oracle is written from the rule, not from the filter code: the
 // unfiltered lens (a fresh projection over a plain copy of the threads, with
 // none of those caches) filtered by the chips' rule by hand, and the card's
-// counts tallied by hand over the unfiltered Attention lens. A child row must
+// counts tallied by hand over the unfiltered Attention lens (and the Updated
+// and Created cards' shared counts over each unfiltered lens). A child row must
 // be filed under a parent the lens also lists, or it never renders.
 
 const EMOJI = ["👀", "🔥", "🧊"] as const;
@@ -179,12 +180,23 @@ async function replay(commands: Command[]): Promise<void> {
       case "readIndex": {
         const live = await store.readPage({ incremental: true, scopeKey: "viewer",
           loadIndex: async () => index, request: request({ kind: "directory-index" }) });
-        const counts = new Map<string, number>();
-        for (const id of ids(fresh({ kind: "lens", lens: "attention" }))) {
-          for (const emoji of carried(id)) counts.set(emoji, (counts.get(emoji) ?? 0) + 1);
-        }
-        expect({ label, facets: new Map(live.attentionReactionFacets?.map((facet) => [facet.emoji, facet.count])) })
-          .toEqual({ label, facets: counts });
+        const tally = (query: NavigationQuery) => {
+          const counts = new Map<string, number>();
+          for (const id of ids(fresh(query))) {
+            for (const emoji of carried(id)) counts.set(emoji, (counts.get(emoji) ?? 0) + 1);
+          }
+          return counts;
+        };
+        const asMap = (facets: NavigationQueryPage["attentionReactionFacets"]) =>
+          new Map(facets?.map((facet) => [facet.emoji, facet.count]));
+        expect({ label, facets: asMap(live.attentionReactionFacets) })
+          .toEqual({ label, facets: tally({ kind: "lens", lens: "attention" }) });
+        // Updated and Created share one set of counts: both list every
+        // thread, so each lens counted by hand must give the same answer.
+        expect({ label, facets: asMap(live.lensReactionFacets) })
+          .toEqual({ label, facets: tally({ kind: "lens", lens: "inbox" }) });
+        expect({ label, facets: asMap(live.lensReactionFacets) })
+          .toEqual({ label, facets: tally({ kind: "lens", lens: "recents" }) });
         break;
       }
     }
@@ -212,4 +224,11 @@ it("drops a thread from a filtered list once it gains the excluded emoji", () =>
 it("files no listed child under a parent the filter left out", () => replay([
   { kind: "parent", at: 3, parent: 1 },
   { kind: "read", lens: "recents", filter: { include: ["👀"] } },
+]));
+
+// With Updated's counts taken over every thread, Settled included, a thread
+// settled away still counted on the Updated and Created cards.
+it("leaves a settled thread out of the Updated and Created emoji counts", () => replay([
+  { kind: "settle", at: 6, settled: true },
+  { kind: "readIndex" },
 ]));

@@ -46,10 +46,24 @@ export function lensHasPinnedGroup(browseMode: string, pinnedThreadsOnTop: boole
   return pinnedThreadsOnTop && (browseMode === "inbox" || browseMode === "recents");
 }
 
-/** The emoji filter lives on the Attention card and narrows Attention alone. */
-export function lensFiltersByReaction(browseMode: string): browseMode is "attention" {
-  return browseMode === "attention";
+/** The lenses whose cards carry emoji chips. */
+export type ReactionFilterLens = "attention" | "drafts" | "inbox" | "recents";
+
+/**
+ * The lenses an emoji selection narrows: each has an Emoji section on its
+ * lens card. Directories has none until projects, trays and their counts
+ * have rules for a filter.
+ */
+export function lensFiltersByReaction(browseMode: string): browseMode is ReactionFilterLens {
+  return browseMode === "attention" || browseMode === "drafts" || browseMode === "inbox" || browseMode === "recents";
 }
+
+/**
+ * Draft rows read off the Drafts lens, for the Drafts card's emoji counts
+ * only. Their own id, so nothing that pages, reveals or discloses a lens
+ * list treats them as one, and the list waits for none of them.
+ */
+export const DRAFT_REACTIONS_RESOURCE_PREFIX = "draft-reactions:";
 
 /** The Settled section starts folded: open only by an explicit choice, here or saved on the owner. */
 export function directorySettledOpen(
@@ -98,7 +112,11 @@ export function buildNavigationWindowDemand(params: {
   pinnedThreadsOnTop?: boolean;
   /** Attention narrowed to one kind of member; ignored by every other lens. */
   attentionScope?: NavigationAttentionScope;
-  /** The Attention card's emoji selection; ignored by every other lens. */
+  /**
+   * The shown lens's emoji selection, from its card. Sent with Attention,
+   * Updated and Created queries; Drafts reads exact rows and filters them
+   * itself; Directories ignores it.
+   */
   reactionFilter?: NavigationReactionFilter;
 }): Map<string, NavigationQueryRequest> {
   const demand = new Map<string, NavigationQueryRequest>();
@@ -173,17 +191,20 @@ export function buildNavigationWindowDemand(params: {
       }
     }
 
-  } else if (params.browseMode === "drafts") {
-    // One read names every instance's threads, as the other lenses do. Main
-    // serves peer rows from what it already holds for each owner, including
-    // an offline owner's last rows. A remote window's drafts all belong to
-    // its one owner.
-    const refs = params.draftRefs ?? [];
-    for (let offset = 0; offset < refs.length; offset += 100) {
-      demand.set(`drafts:${offset}`, request({ kind: "exact", identities: refs.slice(offset, offset + 100), includeAncestry: true, settled: "exclude",
-        ...(params.target?.scope === "remote" ? {} : { resolveFromOwners: true }) }));
-    }
-  } else if ((params.browseMode === "inbox" || params.browseMode === "recents") && params.pinnedThreadsOnTop !== false) {
+  }
+  // One read names every instance's threads, as the other lenses do. Main
+  // serves peer rows from what it already holds for each owner, including
+  // an offline owner's last rows. A remote window's drafts all belong to
+  // its one owner. Off the Drafts lens the same rows are read for the
+  // Drafts card's emoji counts: a viewer's drafts are its own, so no owner
+  // can count them.
+  const draftRefs = params.draftRefs ?? [];
+  const draftPrefix = params.browseMode === "drafts" ? "drafts:" : DRAFT_REACTIONS_RESOURCE_PREFIX;
+  for (let offset = 0; offset < draftRefs.length; offset += 100) {
+    demand.set(`${draftPrefix}${offset}`, request({ kind: "exact", identities: draftRefs.slice(offset, offset + 100), includeAncestry: true, settled: "exclude",
+      ...(params.target?.scope === "remote" ? {} : { resolveFromOwners: true }) }));
+  }
+  if ((params.browseMode === "inbox" || params.browseMode === "recents") && params.pinnedThreadsOnTop !== false) {
     // Split like a project: the Pinned group pages on its own, so a pin never
     // waits behind ten newer threads, and the time-sorted list below it
     // keeps its ordinary first page. The group stays demanded while
@@ -191,7 +212,7 @@ export function buildNavigationWindowDemand(params: {
     const lens = params.browseMode;
     demand.set(PINNED_GROUP_RESOURCE_ID, request({ kind: "lens", lens, roots: "pinned", ...reactions }, NAVIGATION_QUERY_MAX_PAGE_ROWS));
     demand.set("lens", request({ kind: "lens", lens, roots: "unpinned", ...reactions }));
-  } else {
+  } else if (params.browseMode !== "directories" && params.browseMode !== "drafts") {
     // Attention is a work queue and its tab badge counts every member, so its
     // first page asks for the whole queue up to one protocol page. At the
     // browsing lenses' 10 rows, an 11th running or review thread sat behind

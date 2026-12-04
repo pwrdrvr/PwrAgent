@@ -2940,10 +2940,11 @@ export type NavigationQuery =
        */
       attention?: NavigationAttentionScope;
       /**
-       * Narrow the lens by emoji. The sidebar sends it on Attention, from the
-       * Attention card's emoji chips; the owner filters before paging. An
-       * older owner ignores the field; the viewer then filters the page
-       * itself, as it does for `attention`.
+       * Narrow the lens by emoji. The sidebar sends it on Attention, Updated
+       * and Created (both the Pinned group and the list), from those lens
+       * cards' emoji chips; the owner filters before paging. An older owner
+       * ignores the field; the viewer then filters the page itself, as it
+       * does for `attention`.
        */
       reactions?: NavigationReactionFilter;
     }
@@ -3142,6 +3143,13 @@ export type NavigationQueryPage = {
    * page is always read, so the card has them from any lens. Most-used first.
    */
   attentionReactionFacets?: NavigationReactionFacet[];
+  /**
+   * Main-sidebar `directory-index` pages: the emoji Updated's threads carry,
+   * which are Created's too (every ordinary thread outside Settled), for those
+   * two lens cards' chips. Counted before any emoji filter, like
+   * `attentionReactionFacets`. Most-used first.
+   */
+  lensReactionFacets?: NavigationReactionFacet[];
   entries: NavigationQueryEntry[];
   /** Local window transport, expanded before applying owner paging semantics.
    * Negative slots consume the next changed entry. Others copy a baseline slot. */
