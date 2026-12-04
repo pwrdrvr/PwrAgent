@@ -56,6 +56,7 @@ import {
   selectReviewCoverageAnchor,
   summarizePostReviewTurns,
 } from "../factory/factory-review-coverage-runtime";
+import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import { createFactoryReviewCoverageStorage } from "../storage/factory-admission-storage";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
@@ -4334,7 +4335,10 @@ class DesktopAppServerService {
           alwaysHuman: policy.seats.alwaysHuman,
         };
       },
-      resolveDecisionPort: () => resolveReviewCoverageDecisionPort({ settings: getDesktopSettingsService() }),
+      resolveDecisionPort: () => resolveReviewCoverageDecisionPort({
+        settings: getDesktopSettingsService(),
+        recordUsage: recordOpenAIDecisionsAttemptsUsage,
+      }),
       readPostReviewTurns: async ({ threads, since, limit }) => {
         const registry = getDesktopBackendRegistry();
         const turns = await Promise.all(threads.slice(0, 4).map(async (thread) => {

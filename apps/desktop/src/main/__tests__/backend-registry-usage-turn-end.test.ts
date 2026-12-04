@@ -591,6 +591,51 @@ describe("DesktopBackendRegistry usage turn ends", () => {
     expect(hydration).not.toHaveBeenCalled();
   });
 
+  it("batches multi-turn replay usage persistence into a single upsertThreadUsageLines call", async () => {
+    const registry = createRegistry();
+    const bulkSpy = vi.spyOn(store, "upsertThreadUsageLines");
+    const singleSpy = vi.spyOn(store, "upsertThreadUsageLine");
+    const entries = Array.from({ length: 12 }, (_, index) => {
+      const line = {
+        usageLineId: `codex:thread-1:turn-${index}:hydration`,
+        provider: "openai",
+        backend: "codex" as const,
+        threadId: "thread-1",
+        turnId: `turn-${index}`,
+        scope: "turn" as const,
+        source: "hydration" as const,
+        status: "finalized" as const,
+        turnUsageAttributed: true,
+        createdAt: 1_700_000_000_000 + index * 1_000,
+        completedAt: 1_700_000_000_500 + index * 1_000,
+        model: "gpt-5.4",
+        inputTokens: 1_000,
+        cachedInputTokens: 500,
+        uncachedInputTokens: 500,
+        outputTokens: 100,
+        reasoningOutputTokens: 0,
+        totalTokens: 1_100,
+        currency: "USD",
+        priceStatus: "priced" as const,
+        uncachedInputCostMicros: 100,
+        cachedInputCostMicros: 50,
+        outputCostMicros: 20,
+        totalCostMicros: 170,
+      };
+      const entry = buildTurnUsageActivityEntryFromLine({ line, turn: { id: `turn-${index}`, status: "completed" } })!;
+      return { ...entry, usageLine: line };
+    });
+    await registryModules(registry).threadUsageLedger.persistReplayUsageLines({
+      entries,
+      messages: [],
+      pagination: { supportsPagination: false, hasPreviousPage: false },
+    });
+    expect(bulkSpy).toHaveBeenCalledTimes(1);
+    expect(bulkSpy.mock.calls[0]?.[0]?.lines).toHaveLength(12);
+    expect(bulkSpy.mock.calls[0]?.[0]?.fromReplay).toBe(true);
+    expect(singleSpy).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("returns the transcript before optional metadata repairs and drains them on close (directory failure: %s)", async (directoryFails) => {
     const registry = createRegistry([], { codexClient: { readThread: async () => ({ entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } }) } });
     let release!: () => void;

@@ -113,7 +113,13 @@ import { removeRetiredCiArtifactStore } from "./pr-status/forge-artifact-downloa
 import { hadExistingAppStateDatabase, initializeDesktopState } from "./storage/desktop-state-lifecycle";
 import { getDesktopStorageMaintenanceStorage } from "./storage/desktop-storage-maintenance";
 import { getDesktopOverlayStore } from "./storage/desktop-overlay-store";
-import { createOpenAIDecisionsAgentToolsHandler, disposeOpenAIDecisionsRuntime, flushOpenAIDecisionsUsage, getOpenAIDecisionsRail } from "./openai-decisions/openai-decisions-runtime";
+import {
+  createOpenAIDecisionsAgentToolsHandler,
+  disposeOpenAIDecisionsRuntime,
+  flushOpenAIDecisionsUsage,
+  getOpenAIDecisionsRail,
+  recordOpenAIDecisionsAttemptsUsage,
+} from "./openai-decisions/openai-decisions-runtime";
 import { readDecisionProvidersReadiness } from "./openai-decisions/decision-provider-targets";
 import { readyDecisionProviders } from "@pwragent/shared/decision-models";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -1222,6 +1228,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         const decision = await resolveTier1DecisionPort({
           settings,
           preference: run.policy.review.tier1Provider,
+          recordUsage: recordOpenAIDecisionsAttemptsUsage,
         });
         return await runTwoTierReviewTriage({
           engine: factoryAutopilot.engine,

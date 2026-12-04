@@ -29,12 +29,14 @@ import {
   type DecisionSettingsReader,
 } from "../openai-decisions/decision-provider-targets";
 import { postOpenAIDecision } from "../openai-decisions/openai-decisions-client";
+import type { OpenAIDecisionsUsageRecorder } from "../openai-decisions/openai-decisions-service";
 import {
   buildSystemOneDecisionRequest,
   postSystemOneDecision,
   type RegisteredDecisionAnswer,
 } from "../openai-decisions/system-one-decisions";
 import type { FactoryReviewCoverageVerdictRow } from "../storage/factory-admission-storage";
+import type { OpenAIDecisionCaller } from "../storage/openai-decision-store";
 import {
   buildReviewCoverageInterdiffExcerpt,
   readReviewCoverageDelta,
@@ -591,6 +593,13 @@ export function readReviewCoverageAnswers(answers: readonly unknown[]): ReviewCo
   return out;
 }
 
+/** System caller identity for Factory's internal Decision Model usage lines. */
+export const FACTORY_DECISIONS_USAGE_CALLER: OpenAIDecisionCaller = {
+  backend: "system",
+  threadId: "Factory",
+};
+export const FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID = "system:factory-review-coverage";
+
 /**
  * The configured Decision Model for coverage questions: the operator's
  * active model first, then other credentialed providers. Never a heuristic:
@@ -599,6 +608,7 @@ export function readReviewCoverageAnswers(answers: readonly unknown[]): ReviewCo
 export async function resolveReviewCoverageDecisionPort(options: {
   settings: DecisionSettingsReader;
   fetchImpl?: typeof globalThis.fetch;
+  recordUsage?: OpenAIDecisionsUsageRecorder;
 }): Promise<ReviewCoverageDecisionPort | undefined> {
   const questions = questionsForProviders();
   const prefix = `${FACTORY_REVIEW_COVERAGE_DECISION_V1.instructions}`;
@@ -650,6 +660,13 @@ export async function resolveReviewCoverageDecisionPort(options: {
           signal,
           timeoutMs: MODEL_TIMEOUT_MS,
           maxRetries: 0,
+        });
+        options.recordUsage?.({
+          caller: FACTORY_DECISIONS_USAGE_CALLER,
+          decisionId: FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID,
+          version: FACTORY_REVIEW_COVERAGE_DECISION_V1.version,
+          apiKey,
+          attempts: result.attempts,
         });
         if (!result.ok) throw new Error(`OpenAI Decisions failed (${result.code}).`);
         const answers = result.body.answers;

@@ -3552,9 +3552,10 @@ export class DesktopBackendRegistry {
     await this.overlayStore.upsertThreadUsageLines({ lines });
     const threads = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
     for (const line of lines) {
+      if (!isAppServerBackendKind(line.backend)) continue;
       const threadId = line.parentThreadId ?? line.threadId;
       threads.set(JSON.stringify([line.backend, threadId]), {
-        backend: line.backend as AppServerBackendKind,
+        backend: line.backend,
         threadId,
       });
     }
@@ -9654,9 +9655,11 @@ export class DesktopBackendRegistry {
       // still name historical threads this process has never observed.
       rows: activity.rows.map((row) => ({
         ...row,
-        title: this.getThreadInfo({
-          backend: row.line.backend as AppServerBackendKind, threadId: row.line.threadId,
-        })?.title ?? row.title,
+        title: isAppServerBackendKind(row.line.backend)
+          ? this.getThreadInfo({
+              backend: row.line.backend, threadId: row.line.threadId,
+            })?.title ?? row.title
+          : row.title,
       })),
       readAt: Date.now(),
       rateLimits: this.planLimits.limits("codex") ?? [],
@@ -9784,6 +9787,9 @@ export class DesktopBackendRegistry {
 
   async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
     this.assertNotBootstrap("analyzeUsageActivity");
+    if (typeof request.backend !== "string" || !isAppServerBackendKind(request.backend)) {
+      throw new Error("Usage analysis is only available for agent threads.");
+    }
     const modelBackend = usageAnalysisModelBackend(request);
     const read = (params: AppServerReadThreadRequest) => this.readThread(params);
     if (modelBackend === "codex") {

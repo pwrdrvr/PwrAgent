@@ -331,6 +331,39 @@ describe("UsagePaceCard", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps cached pace per accountKey so sibling surfaces do not evict each other", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const readUsageActivity = reader({ limitObservation: reading(41) });
+      const desktopApi = { openUsageActivity: vi.fn(), readUsageActivity };
+      const codexAccountA = [{
+        kind: "codex", label: "OpenAI", available: true, methods: [], executionModes: [],
+        capabilities: {} as never, rateLimitsAccountKey: "acct-a", rateLimits: [WEEKLY],
+      }] as never;
+      const codexAccountB = [{
+        kind: "codex", label: "OpenAI", available: true, methods: [], executionModes: [],
+        capabilities: {} as never, rateLimitsAccountKey: "acct-b", rateLimits: [WEEKLY],
+      }] as never;
+
+      const first = render(<UsagePaceCard backends={codexAccountA} desktopApi={desktopApi} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(readUsageActivity).toHaveBeenCalledTimes(1);
+
+      const second = render(<UsagePaceCard backends={codexAccountB} desktopApi={desktopApi} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(readUsageActivity).toHaveBeenCalledTimes(2);
+
+      // Unmount and remount account A within MIN_REREAD: must hit cache without a 3rd read.
+      first.unmount();
+      render(<UsagePaceCard backends={codexAccountA} desktopApi={desktopApi} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(readUsageActivity).toHaveBeenCalledTimes(2);
+      second.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("ClaudeUsageLimits", () => {

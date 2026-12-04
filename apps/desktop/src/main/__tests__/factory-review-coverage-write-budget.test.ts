@@ -3,7 +3,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { SqliteFactoryReviewCoverageStore } from "@pwragent/sqlite-storage/factory-review-coverage-store";
-import { FactoryReviewCoverageRuntime } from "../factory/factory-review-coverage-runtime";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
+import {
+  FactoryReviewCoverageRuntime,
+  resolveReviewCoverageDecisionPort,
+} from "../factory/factory-review-coverage-runtime";
+import { createOpenAIDecisionsReviewPort } from "../factory/factory-review-triage-runtime";
+import { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
+import { OpenAIDecisionStore } from "../storage/openai-decision-store";
+import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import type { ReviewCoverageGitDelta } from "../factory/factory-review-staleness";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
@@ -91,6 +99,87 @@ it("stores one Decision Model coverage verdict per (PR, head) and nothing for ca
   expectSqliteWriteBudget({
     scenario: "factory-review-coverage-verdicts",
     note: "One commit per Decision Model coverage verdict per (PR, head); zero commits for repeat board reads, exact-head and rebase-only fast passes, and a restarted owner reusing the stored verdict.",
+    writes,
+  });
+});
+
+it("batches Factory OpenAI Decisions coverage and triage usage writes instead of committing per call", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-factory-decisions-usage-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const overlay = new SqliteOverlayStore(db);
+  const service = new OpenAIDecisionsService({
+    store: new OpenAIDecisionStore(db),
+    readApiKey: async () => "sk-test-factory-budget-key",
+    readAccountSettings: () => ({}),
+    profileId: () => "test-profile",
+    recordUsageLines: async (lines) => { await overlay.upsertThreadUsageLines({ lines }); },
+  });
+  const recordUsage = (entry: Parameters<OpenAIDecisionsService["recordAttemptsUsage"]>[0]) =>
+    service.recordAttemptsUsage(entry);
+  const fetchImpl: typeof globalThis.fetch = async () => new Response(JSON.stringify({
+    model: OPENAI_DECISIONS_MODEL,
+    answers: [
+      { type: "choice", name: "coverage", choice: "covered" },
+      { type: "choice", name: "category", choice: "logic" },
+    ],
+    usage: {
+      input_tokens: 1_000,
+      input_tokens_details: { cached_tokens: 400, cache_write_tokens: 0 },
+      output_tokens: 5,
+    },
+  }), { status: 200, headers: { "content-type": "application/json", "x-request-id": "req_factory_budget" } });
+
+  const coveragePort = await resolveReviewCoverageDecisionPort({
+    settings: {
+      resolveDecisionModelSettings: () => ({ model: "off", local: { enabled: false }, jev: { enabled: false } }),
+      resolveOpenAIDecisionsSettings: () => ({ enabled: true }),
+      resolveOpenAIDecisionsApiKey: async () => "sk-test-factory-budget-key",
+      resolveDecisionApiKey: async () => undefined,
+      hasOpenAIDecisionsApiKey: async () => true,
+      hasDecisionApiKey: async () => false,
+    },
+    fetchImpl,
+    recordUsage,
+  });
+  const triagePort = createOpenAIDecisionsReviewPort({
+    apiKey: "sk-test-factory-budget-key",
+    fetchImpl,
+    recordUsage,
+  });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // 60 triage calls + 4 coverage calls = 64 OpenAI Decisions HTTP calls:
+    // coalesced by the 50-request batcher into 2 SQLite commits (at 50 and on flush), never 64.
+    for (let index = 0; index < 60; index += 1) {
+      await triagePort.tagUnit({
+        id: `u-${index}`,
+        path: `src/file-${index}.ts`,
+        header: "@@ -1,1 +1,2 @@",
+        diff: `+export const v = ${index};`,
+        additions: 1,
+        deletions: 0,
+        kind: "hunk",
+      });
+    }
+    for (let index = 0; index < 4; index += 1) {
+      await coveragePort!.ask({ pr: index }, AbortSignal.timeout(5_000));
+    }
+    await service.flushUsage();
+  });
+
+  expect(writes.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-decisions-usage-batched",
+    note: "60 review-triage calls plus 4 review-coverage calls through the shared OpenAI Decisions batcher: 2 SQLite commits (at 50 calls and on flush) instead of 64, without dummy turn rows. ~113 KB WAL per large PR triage (~5.8 MB/day at 50 large triages/day); 0 commits idle.",
     writes,
   });
 });

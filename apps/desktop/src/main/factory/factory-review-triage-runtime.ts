@@ -48,6 +48,10 @@ import {
   type DecisionSettingsReader,
 } from "../openai-decisions/decision-provider-targets";
 import { postOpenAIDecision } from "../openai-decisions/openai-decisions-client";
+import type { OpenAIDecisionsUsageRecorder } from "../openai-decisions/openai-decisions-service";
+import { FACTORY_DECISIONS_USAGE_CALLER } from "./factory-review-coverage-runtime";
+
+export const FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID = "system:factory-review-triage";
 
 const DEFAULT_GIT_TIMEOUT_MS = 5_000;
 const MAX_DIFF_BYTES = 1_048_576; // 1 MiB cap on read diff
@@ -228,6 +232,7 @@ export async function resolveTier1DecisionPort(options: {
   preference?: FactoryReviewTier1ProviderPreference;
   fetchImpl?: typeof globalThis.fetch;
   openAIEndpoint?: string;
+  recordUsage?: OpenAIDecisionsUsageRecorder;
 }): Promise<ReviewTriageDecisionPort> {
   const preference = options.preference ?? "auto";
   const resolvedModels = resolveDecisionModelSettings(options.settings.resolveDecisionModelSettings());
@@ -270,6 +275,7 @@ export async function resolveTier1DecisionPort(options: {
       ...(openAISettings.projectId ? { projectId: openAISettings.projectId } : {}),
       ...(options.openAIEndpoint ? { endpoint: options.openAIEndpoint } : {}),
       fetchImpl: options.fetchImpl,
+      ...(options.recordUsage ? { recordUsage: options.recordUsage } : {}),
     });
   };
 
@@ -305,6 +311,7 @@ export function createOpenAIDecisionsReviewPort(options: {
   projectId?: string;
   endpoint?: string;
   fetchImpl?: typeof globalThis.fetch;
+  recordUsage?: OpenAIDecisionsUsageRecorder;
 }): ReviewTriageDecisionPort {
   let lastObservedCallUsd = ESTIMATED_USD_PER_OPENAI_CALL;
 
@@ -328,6 +335,13 @@ export function createOpenAIDecisionsReviewPort(options: {
       ...(options.endpoint ? { endpoint: options.endpoint } : {}),
       ...(options.fetchImpl ? { fetch: options.fetchImpl } : {}),
       timeoutMs: 20_000,
+    });
+    options.recordUsage?.({
+      caller: FACTORY_DECISIONS_USAGE_CALLER,
+      decisionId: FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID,
+      version: 1,
+      apiKey: options.apiKey,
+      attempts: result.attempts,
     });
     if (!result.ok) {
       throw new Error(`OpenAI Decisions failed (${result.code}${result.status ? ` HTTP ${result.status}` : ""}).`);
