@@ -613,6 +613,8 @@ export type AcpAgentClientOptions = {
   clientTerminalHost?: AcpClientTerminalHost;
   /** Base environment for default client-hosted `terminal/create` processes. */
   terminalBaseEnv?: NodeJS.ProcessEnv;
+  /** Resolve the base environment for client-hosted `terminal/create` processes asynchronously. */
+  resolveTerminalBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   /** Optional MCP-over-ACP bridge for `mcp/{connect,message,disconnect}`. */
   mcpBridge?: AcpMcpBridge;
   /** Invoked when an agent sends `elicitation/complete` (or a dialect equivalent). */
@@ -764,6 +766,7 @@ export class AcpAgentClient {
     this.clientTerminals = options.clientTerminalHost ?? new AcpClientTerminalHost({
       now: this.now,
       ...(options.terminalBaseEnv ? { baseEnv: options.terminalBaseEnv } : {}),
+      ...(options.resolveTerminalBaseEnv ? { resolveBaseEnv: options.resolveTerminalBaseEnv } : {}),
     });
     this.clientTerminals.setOnTerminalChange((event) => {
       if (event.kind === "evict") {

@@ -18,6 +18,7 @@ import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-ser
 import { describe, expect, it, vi } from "vitest";
 import {
   AcpStdioJsonRpcTransport,
+  buildAcpChildProcessEnv,
   type AcpStdioSpawn,
 } from "../acp/acp-stdio-transport";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
@@ -362,6 +363,168 @@ describe("AcpStdioJsonRpcTransport", () => {
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    });
+
+    it("inherits hydrated macOS login-shell PATH via resolveBaseEnv while stripping bundled Git for Antigravity", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-hydrated-path-"));
+      const home = path.join(root, "home");
+      const cargoBin = path.join(home, ".cargo", "bin");
+      const operatorConfig = path.join(root, "operator-gitconfig");
+      const executable = path.join(root, "agy");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(operatorConfig, "[core]\n\tautocrlf = input\n");
+      writeFileSync(executable, "", { mode: 0o700 });
+
+      const launchdPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+      const hydratedLoginEnv = bundledGitEnvironment({
+        HOME: home,
+        PATH: [cargoBin, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+        CARGO_HOME: path.join(home, ".cargo"),
+        GIT_CONFIG_SYSTEM: operatorConfig,
+      });
+
+      const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+      const resolveBaseEnv = vi.fn(async () => hydratedLoginEnv);
+      vi.stubEnv("PATH", launchdPath);
+      const transport = new AcpStdioJsonRpcTransport({
+        launchDescriptor: createDescriptor({
+          backendId: "acp:antigravity",
+          registryId: "antigravity",
+          distributionKind: "local",
+          command: executable,
+          cwd: root,
+          args: ["acp"],
+          env: {},
+        }),
+        resolveBaseEnv,
+        platform: "darwin",
+        spawn,
+      });
+      try {
+        await transport.connect();
+        expect(resolveBaseEnv).toHaveBeenCalledOnce();
+        const env = spawn.mock.calls[0]?.[2].env ?? {};
+        const entries = (env.PATH ?? "").split(":").filter(Boolean);
+        expect(env.CARGO_HOME).toBe(path.join(home, ".cargo"));
+        expect(entries).toContain(cargoBin);
+        expect(entries.indexOf(cargoBin)).toBeLessThan(entries.indexOf("/usr/bin"));
+        expect(entries.indexOf("/opt/homebrew/bin")).toBeGreaterThanOrEqual(0);
+        expect(entries.indexOf("/opt/homebrew/bin")).toBeLessThan(entries.indexOf("/usr/bin"));
+        expect(entries.indexOf(`${home}/.local/bin`)).toBeGreaterThan(entries.indexOf("/sbin"));
+        expect(entries.indexOf(`${home}/bin`)).toBeGreaterThan(entries.indexOf("/sbin"));
+        expect(env.GIT_CONFIG_SYSTEM).toBe(operatorConfig);
+        expect(pwragentGitPaths(env)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+        await transport.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("inherits hydrated macOS login-shell PATH via resolveBaseEnv and keeps bundled Git for non-Antigravity ACP agents", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-acp-hydrated-path-"));
+      const home = path.join(root, "home");
+      const cargoBin = path.join(home, ".cargo", "bin");
+      const executable = path.join(root, "gemini");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(executable, "", { mode: 0o700 });
+
+      const hydratedLoginEnv = bundledGitEnvironment({
+        HOME: home,
+        PATH: [cargoBin, "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+      });
+
+      const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+      vi.stubEnv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+      const transport = new AcpStdioJsonRpcTransport({
+        launchDescriptor: createDescriptor({
+          backendId: "acp:gemini",
+          registryId: "gemini",
+          distributionKind: "local",
+          command: executable,
+          cwd: root,
+          args: ["--acp"],
+          env: {},
+        }),
+        resolveBaseEnv: async () => hydratedLoginEnv,
+        platform: "darwin",
+        spawn,
+      });
+      try {
+        await transport.connect();
+        const env = spawn.mock.calls[0]?.[2].env ?? {};
+        const entries = (env.PATH ?? "").split(":").filter(Boolean);
+        expect(entries).toContain(cargoBin);
+        expect(entries.indexOf("/opt/homebrew/bin")).toBeLessThan(entries.indexOf("/usr/bin"));
+        expect(env.GIT_CONFIG_SYSTEM && isInsideDirectory(resolvePwragentRoot(), env.GIT_CONFIG_SYSTEM)).toBe(true);
+        expect(env.GIT_EXEC_PATH && isPwrAgentGitPath(env.GIT_EXEC_PATH)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+        await transport.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps appendExecutableSearchPaths as a fallback without overriding login-shell PATH precedence", () => {
+      const home = "/Users/alice";
+      const hydrated = buildAcpChildProcessEnv(
+        {
+          HOME: home,
+          PATH: `${home}/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin`,
+        },
+        undefined,
+        { platform: "darwin" },
+      );
+      const hydratedEntries = (hydrated.PATH ?? "").split(":").filter(Boolean);
+      expect(hydratedEntries.indexOf(`${home}/.cargo/bin`)).toBeLessThan(
+        hydratedEntries.indexOf("/opt/homebrew/bin"),
+      );
+      expect(hydratedEntries.indexOf("/opt/homebrew/bin")).toBeLessThan(
+        hydratedEntries.indexOf("/usr/bin"),
+      );
+      expect(hydratedEntries.indexOf("/usr/local/bin")).toBeGreaterThan(
+        hydratedEntries.indexOf("/bin"),
+      );
+      expect(hydratedEntries.indexOf(`${home}/.local/bin`)).toBeGreaterThan(
+        hydratedEntries.indexOf("/bin"),
+      );
+      expect(hydratedEntries.indexOf(`${home}/bin`)).toBeGreaterThan(
+        hydratedEntries.indexOf("/bin"),
+      );
+
+      const fallbackOnly = buildAcpChildProcessEnv(
+        {
+          HOME: home,
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        undefined,
+        { platform: "darwin" },
+      );
+      expect((fallbackOnly.PATH ?? "").split(":").filter(Boolean)).toEqual(
+        expect.arrayContaining([
+          "/usr/bin",
+          "/bin",
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+          `${home}/.local/bin`,
+          `${home}/bin`,
+        ]),
+      );
+
+      const withoutHome = buildAcpChildProcessEnv(
+        { PATH: "/usr/bin:/bin" },
+        undefined,
+        { platform: "darwin" },
+      );
+      expect((withoutHome.PATH ?? "").split(":")).not.toContain("/.local/bin");
+
+      const windowsEnv = buildAcpChildProcessEnv(
+        { PATH: "C:\\Windows\\System32" },
+        undefined,
+        { platform: "win32" },
+      );
+      expect(windowsEnv.PATH).not.toContain("/opt/homebrew/bin");
+      expect(windowsEnv.PATH).not.toContain("/usr/local/bin");
     });
   });
 

@@ -33,6 +33,10 @@ import * as antigravityUsageCooldown from "../acp/antigravity-usage-cooldown";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import { isInsideDirectory, isPwrAgentGitPath } from "../bundled-git";
+import { resolvePwragentRoot } from "../profile";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { threadAssetRoot } from "../app-server/thread-assets";
@@ -7278,6 +7282,159 @@ describe("AcpBackendAdapter", () => {
     await expect(pendingClient).rejects.toThrow("ACP backend adapter is closed");
     expect(createAcpClient).not.toHaveBeenCalled();
   });
+
+  it.skipIf(process.platform === "win32")(
+    "passes DesktopSettingsService hydrated login-shell PATH to spawned ACP transports while stripping bundled Git for Antigravity",
+    async () => {
+      const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-acp-adapter-hydrated-env-"));
+      const home = path.join(tempRoot, "home");
+      const cargoBin = path.join(home, ".cargo", "bin");
+      const configPath = path.join(tempRoot, "config.toml");
+      const envCapturePath = path.join(tempRoot, "captured-env.jsonl");
+      const fixtureScriptPath = path.join(tempRoot, "acp-env-fixture.cjs");
+      await mkdir(home, { recursive: true });
+      await writeFile(
+        fixtureScriptPath,
+        [
+          "const fs = require('node:fs');",
+          "const readline = require('node:readline');",
+          `const capturePath = ${JSON.stringify(envCapturePath)};`,
+          "const label = process.argv[2] || 'unknown';",
+          "fs.appendFileSync(capturePath, JSON.stringify({ label, env: process.env }) + '\\n');",
+          "const lines = readline.createInterface({ input: process.stdin });",
+          "lines.on('line', (line) => {",
+          "  const msg = JSON.parse(line);",
+          "  if (msg.id === undefined) return;",
+          "  if (msg.method === 'initialize') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + '\\n');",
+          "  } else if (msg.method === 'session/new') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-1' } }) + '\\n');",
+          "  } else if (msg.method === 'session/prompt') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } }) + '\\n');",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+          "  } else {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');",
+          "  }",
+          "});",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const settingsService = new DesktopSettingsService({
+        configPath,
+        env: {
+          HOME: home,
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+        } as NodeJS.ProcessEnv,
+        secretStore: new MemoryDesktopSecretStore(),
+        resolveCodexShellEnv: () => ({
+          HOME: home,
+          CARGO_HOME: path.join(home, ".cargo"),
+          PATH: [cargoBin, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+        }),
+      });
+
+      const antigravityAgent: AcpInstalledAgentRecord = {
+        ...buildAntigravityQuotaAgent(process.execPath),
+        launchDescriptor: {
+          backendId: "acp:antigravity",
+          registryId: "antigravity",
+          distributionKind: "local",
+          command: process.execPath,
+          args: [fixtureScriptPath, "antigravity"],
+          env: {},
+          cwd: tempRoot,
+        },
+      };
+      const geminiAgent: AcpInstalledAgentRecord = {
+        ...buildInstalledAgent(),
+        launchDescriptor: {
+          backendId: "acp:gemini",
+          registryId: "gemini",
+          distributionKind: "local",
+          command: process.execPath,
+          args: [fixtureScriptPath, "gemini"],
+          env: {},
+          cwd: tempRoot,
+        },
+      };
+
+      const sessions = new Map<string, AcpSessionMetadata>();
+      const agents = new Map<AcpBackendId, AcpInstalledAgentRecord>([
+        ["acp:antigravity", antigravityAgent],
+        ["acp:gemini", geminiAgent],
+      ]);
+      const adapter = createTestAcpBackendAdapter({
+        acpAgentStore: {
+          getInstalledAgent: (backendId) => agents.get(backendId),
+          listInstalledAgents: () => [...agents.values()],
+          upsertInstalledAgent: vi.fn(),
+        },
+        acpSessionStore: {
+          listSessions: () => [...sessions.values()],
+          getSession: (_backend, id) => sessions.get(id),
+          upsertSession: (session) => { sessions.set(session.sessionId, session); },
+        },
+        acpRolloutStore: null,
+        captureStores: [],
+        resolveBaseEnv: () => settingsService.resolveTerminalSpawnEnvAsync(),
+        emit: async () => {},
+        handleServerRequest: async () => ({}),
+      });
+
+      vi.stubEnv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+      try {
+        await adapter.getClient("acp:antigravity");
+        await adapter.runEphemeralPrompt("acp:antigravity", {
+          cwd: tempRoot,
+          prompt: "hello",
+          maxOutputChars: 1_000,
+          timeoutMs: 10_000,
+        });
+        await adapter.getClient("acp:gemini");
+
+        const records = readFileSync(envCapturePath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { label: string; env: Record<string, string | undefined> });
+        const antigravityRecords = records.filter((record) => record.label === "antigravity");
+        const geminiRecord = records.find((record) => record.label === "gemini");
+
+        expect(antigravityRecords).toHaveLength(2);
+        for (const record of antigravityRecords) {
+          const entries = (record.env.PATH ?? "").split(":").filter(Boolean);
+          expect(record.env.CARGO_HOME).toBe(path.join(home, ".cargo"));
+          expect(entries).toContain(cargoBin);
+          expect(entries.indexOf("/opt/homebrew/bin")).toBeGreaterThanOrEqual(0);
+          expect(entries.indexOf("/opt/homebrew/bin")).toBeLessThan(entries.indexOf("/usr/bin"));
+          expect(entries.filter((entry) => isPwrAgentGitPath(entry))).toEqual([]);
+          for (const key of ["GIT_CONFIG_SYSTEM", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "LOCAL_GIT_DIRECTORY"]) {
+            const value = record.env[key];
+            if (value) {
+              expect(
+                isInsideDirectory(resolvePwragentRoot(), path.resolve(value))
+                  || isPwrAgentGitPath(value),
+              ).toBe(false);
+            }
+          }
+        }
+
+        expect(geminiRecord).toBeDefined();
+        const geminiEntries = (geminiRecord!.env.PATH ?? "").split(":").filter(Boolean);
+        expect(geminiRecord!.env.CARGO_HOME).toBe(path.join(home, ".cargo"));
+        expect(geminiEntries).toContain(cargoBin);
+        expect(geminiEntries.indexOf("/opt/homebrew/bin")).toBeGreaterThanOrEqual(0);
+        expect(geminiEntries.indexOf("/opt/homebrew/bin")).toBeLessThan(geminiEntries.indexOf("/usr/bin"));
+        expect(
+          geminiRecord!.env.GIT_EXEC_PATH && isPwrAgentGitPath(geminiRecord!.env.GIT_EXEC_PATH),
+        ).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+        await adapter.close();
+        await rm(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 /**

@@ -288,6 +288,7 @@ export type AcpClientTerminalHostOptions = {
   maxGlobalRetainedBytes?: number;
   now?: () => number;
   baseEnv?: NodeJS.ProcessEnv;
+  resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
 };
 
@@ -300,6 +301,7 @@ export class AcpClientTerminalHost {
   private readonly maxGlobalRetainedBytes: number;
   private readonly now: () => number;
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly resolveBaseEnv?: AcpClientTerminalHostOptions["resolveBaseEnv"];
   private onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
   private globalRetainedBytes = 0;
 
@@ -311,6 +313,7 @@ export class AcpClientTerminalHost {
     this.maxGlobalRetainedBytes = options.maxGlobalRetainedBytes ?? MAX_GLOBAL_RETAINED_ACP_TERMINAL_BYTES;
     this.now = options.now ?? Date.now;
     this.baseEnv = options.baseEnv ?? process.env;
+    this.resolveBaseEnv = options.resolveBaseEnv;
     this.onTerminalChange = options.onTerminalChange;
   }
 
@@ -370,7 +373,8 @@ export class AcpClientTerminalHost {
 
     const byteLimit = clampOutputByteLimit(request.outputByteLimit);
     const terminalId = `acp-term-${randomUUID()}`;
-    const env = buildTerminalChildEnv(this.baseEnv, request.env);
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? this.baseEnv;
+    const env = buildTerminalChildEnv(baseEnv, request.env);
     const args = request.args ?? [];
     const child = this.spawnProcess(request.command, args, {
       cwd: resolved.canonicalPath,

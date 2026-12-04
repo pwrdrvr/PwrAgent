@@ -1278,6 +1278,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   } : undefined);
   const grokHelperEnabled = () => (isAcpAgentEnabled?.("grok") ?? true)
     && (getOwnerHostServices().runtimePolicy?.enabledBackends.includes("acp:grok") ?? true);
+  const resolveAcpBaseEnv = settingsService
+    ? async () =>
+        typeof settingsService.resolveTerminalSpawnEnvAsync === "function"
+          ? await settingsService.resolveTerminalSpawnEnvAsync()
+          : await settingsService.resolveCodexSpawnEnvAsync()
+    : undefined;
   const acpBackend = new AcpBackendAdapter({
     assertOwnerAdmission: () => ports.assertThreadOwnership(),
     planLimits: planLimits,
@@ -1313,6 +1319,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     managedMcpGatewayAvailable: mcpGatewayTools !== undefined,
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
+    ...(resolveAcpBaseEnv ? { resolveBaseEnv: resolveAcpBaseEnv } : {}),
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
           antigravityTokenMiserHook: {
@@ -1331,12 +1338,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         ? createLocalAcpAgentDiscovery(
             {
               configStore: options?.configStore ?? getDesktopConfigStore(),
-              ...(settingsService
-                ? {
-                    resolveEnv: async () =>
-                      await settingsService.resolveTerminalSpawnEnvAsync(),
-                  }
-                : {}),
+              ...(resolveAcpBaseEnv ? { resolveEnv: resolveAcpBaseEnv } : {}),
             },
           )
         : noLocalAcpAgentDiscovery),

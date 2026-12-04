@@ -794,6 +794,7 @@ type AcpProbeOutcome = {
 async function probeInstalledAcpAgent(
   record: AcpInstalledAgentRecord,
   options: {
+    baseEnv?: NodeJS.ProcessEnv;
     cwd: string;
     probeTimeoutMs?: number;
     report: (
@@ -818,6 +819,7 @@ async function probeInstalledAcpAgent(
       options.cwd,
       options.probeTimeoutMs,
       {
+        ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onStage: (stage) =>
           options.report(registryId, { status: "running", detail: stage }),
@@ -1022,6 +1024,7 @@ async function listInstalledAndLocalAcpAgents(
           superseded(record)
             ? { record, update: { status: "cancelled" as const } }
             : probeInstalledAcpAgent(record, {
+              ...(options.env ? { baseEnv: options.env } : {}),
               cwd: discoveryCwd,
               report,
               ...(probeTimeoutMs !== undefined ? { probeTimeoutMs } : {}),
