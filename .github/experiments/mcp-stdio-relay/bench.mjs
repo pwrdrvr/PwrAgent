@@ -17,7 +17,8 @@ const runner = {
   image: process.env.ImageVersion,
   node: process.version,
   order: process.env.ORDER,
-  commit: git("rev-parse", "HEAD^"),
+  baselineCommit: "4db4e9e27759375bb19ec6e95227fc9dd84dfe8c",
+  experimentCommit: git("rev-parse", "HEAD"),
 };
 mkdirSync(root, { recursive: true });
 if (process.argv[2] === "metadata") {
