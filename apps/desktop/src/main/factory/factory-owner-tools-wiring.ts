@@ -175,6 +175,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   } = options;
 
   const hasServiceCoverageEvaluator = typeof service.evaluateFactoryReviewCoverage === "function";
+  const usingServiceCoverageEvaluator = !options.evaluateReviewCoverage && hasServiceCoverageEvaluator;
   const evaluateReviewCoverage: EvaluateFactoryReviewCoverage | undefined = options.evaluateReviewCoverage
     ?? (hasServiceCoverageEvaluator
       ? (request) => service.evaluateFactoryReviewCoverage(request)
@@ -193,7 +194,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const resolveProjectDirForCoverage = async (projectKey: string): Promise<string | undefined> => {
     const cached = projectDirByKey.get(projectKey);
     if (cached) return cached;
-    if (hasServiceCoverageEvaluator || !evaluateReviewCoverage) return undefined;
+    if (usingServiceCoverageEvaluator || !evaluateReviewCoverage) return undefined;
     const projects = await service.listFactoryProjects().catch(() => []);
     for (const project of projects) rememberProjectDir(project.key, project.path);
     return projectDirByKey.get(projectKey);
@@ -363,6 +364,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             linkedThreads,
           });
           const turnDone = gate.status === "waiting_review_and_ci" || turnOutcomeOverride === "completed";
+          const liveReviewRunning = prRow?.localState?.managedReview === "running";
           const baseOid = (live?.baseOid ?? prRow?.revision?.baseOid ?? selectedEvidence?.revision?.baseOid)?.toLowerCase();
           const projectDir = await resolveProjectDirForCoverage(gate.projectKey);
           const coverageResolution = await resolveFactoryPrReviewCoverage({
@@ -379,7 +381,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
               commitOid: approval.commitOid,
             })),
             linkedThreads,
-            agentRunning: !turnDone,
+            agentRunning: !turnDone || Boolean(prRow?.localState?.agentRunning),
             boardLocalState: prRow?.localState
               ? {
                   headOid: prRowHead,
@@ -391,7 +393,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             waitForModel: true,
             evaluateReviewCoverage,
           });
-          const coversHead = coverageResolution.coversCurrentHead;
+          const coversHead = !liveReviewRunning && coverageResolution.coversCurrentHead;
           const openBlockers = coverageResolution.openBlockers;
 
           const lifecycle = live?.lifecycle ?? prRow?.lifecycle ?? selectedEvidence?.pullRequest.lifecycle;
@@ -495,6 +497,22 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         },
         triggerIndependentReview: async (gate) => {
           if (!isAppServerBackendKind(gate.threadBackend)) return;
+          if (typeof registry.reviewsInProgress === "function") {
+            const [owner = "", repo = ""] = gate.repository.split("/");
+            for (const live of registry.reviewsInProgress()) {
+              const named = live.context?.pullRequests?.length
+                ? live.context.pullRequests
+                : live.context?.pullRequest ? [live.context.pullRequest] : [];
+              if (named.some((candidate) =>
+                candidate.provider === "github.com"
+                && candidate.org.toLowerCase() === owner.toLowerCase()
+                && candidate.repo.toLowerCase() === repo.toLowerCase()
+                && candidate.number === gate.prNumber
+              )) {
+                return;
+              }
+            }
+          }
           if (gate.threadInstanceId) {
             await federationRuntime
               .remoteBackend({ scope: "remote", instanceId: gate.threadInstanceId })

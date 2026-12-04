@@ -374,18 +374,19 @@ export async function resolveFactoryPrReviewCoverage(
   }
 
   const runReviewedHead = input.run?.review.lastReviewedHeadOid?.toLowerCase();
+  const runOpenBlockers = input.run?.review.openBlockers ?? 0;
   const runAnchor: ReviewCoverageAnchorDetail | undefined = runReviewedHead
     ? {
         reviewId: input.run!.review.lastReviewId ?? `autopilot-review:${input.run!.id}:${runReviewedHead}`,
         reviewedHead: runReviewedHead,
-        settled: input.run!.review.settled && input.run!.review.openBlockers === 0,
-        openFindings: input.run!.review.openBlockers,
+        settled: input.run!.review.settled && runOpenBlockers === 0,
+        openFindings: runOpenBlockers,
         createdAt: input.run!.updatedAt ?? 0,
         findings: [],
       }
     : undefined;
-  if (runReviewedHead && current && runReviewedHead === current) {
-    openBlockers = Math.max(openBlockers, input.run!.review.openBlockers);
+  if (runOpenBlockers > 0) {
+    openBlockers = Math.max(openBlockers, runOpenBlockers);
   }
 
   const boardMatchesHead = Boolean(
@@ -410,6 +411,8 @@ export async function resolveFactoryPrReviewCoverage(
   let anchor: ReviewCoverageAnchorDetail | undefined;
   if (exactOpenReview) {
     anchor = anchorWithOpenItemGuard(exactOpenReview);
+  } else if (runAnchor && runAnchor.openFindings > 0) {
+    anchor = runAnchor;
   } else if (exactHandledReview) {
     anchor = anchorWithOpenItemGuard(exactHandledReview);
   } else if (newestLocalAnchor && newestLocalAnchor.openFindings > 0) {
@@ -419,10 +422,11 @@ export async function resolveFactoryPrReviewCoverage(
     anchor = runAnchor;
   } else {
     anchor = newestLocalAnchor ?? runAnchor;
-    if (anchor === runAnchor && runAnchor && runAnchor.openFindings > 0) {
-      openBlockers = Math.max(openBlockers, runAnchor.openFindings);
-    }
   }
+
+  const evaluatedAnchor = openBlockers > 0 && anchor && anchor.openFindings === 0
+    ? { ...anchor, settled: false, openFindings: openBlockers }
+    : anchor;
 
   const [owner = "", repo = ""] = input.repository.split("/");
   const prKey = buildPullRequestStatusKey({
@@ -442,14 +446,14 @@ export async function resolveFactoryPrReviewCoverage(
           ...(input.projectDir ? { projectDir: input.projectDir } : {}),
           currentHead: current,
           ...(baseSha ? { baseSha } : {}),
-          ...(anchor ? { anchor } : {}),
+          ...(evaluatedAnchor ? { anchor: evaluatedAnchor } : {}),
           agentRunning: Boolean(input.agentRunning),
           threads,
           ...(input.waitForModel !== undefined ? { waitForModel: input.waitForModel } : {}),
           ...(input.waitUntil !== undefined ? { waitUntil: input.waitUntil } : {}),
-        }).catch(() => evaluateExactHeadFallback(current, anchor))
-      : evaluateExactHeadFallback(current, anchor);
-    if (openBlockers > 0 && coverage.verdict === "covered") {
+        }).catch(() => evaluateExactHeadFallback(current, evaluatedAnchor))
+      : evaluateExactHeadFallback(current, evaluatedAnchor);
+    if (openBlockers > 0 && coverage.reasonCode !== "open_findings") {
       coverage = toReviewCoverageSummary({
         mode: coverage.mode,
         verdict: "needs_review",
@@ -620,6 +624,14 @@ export function createFactoryAgentToolsHandler(
       githubApprovals: githubReviewCommits,
       linkedThreads,
       agentRunning: pr?.localState?.agentRunning ?? false,
+      boardLocalState: pr?.localState
+        ? {
+            headOid: pr.revision?.headOid?.toLowerCase(),
+            managedReview: pr.localState.managedReview,
+            openReviewFindings: pr.localState.openReviewFindings,
+            reviewCoverage: pr.localState.reviewCoverage,
+          }
+        : undefined,
       evaluateReviewCoverage: deps.evaluateReviewCoverage,
     });
 

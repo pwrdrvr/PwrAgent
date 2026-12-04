@@ -1487,7 +1487,6 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     decisionHandler,
     factoryAutopilot,
     factoryAutopilotLanding: factoryAutopilotLandingRef,
-    evaluateReviewCoverage: (request) => service.evaluateFactoryReviewCoverage(request),
     recordTerminalPrLifecycle,
     ownerSubscriptions,
   }).conditionalMerge;
