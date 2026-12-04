@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -6992,5 +6992,281 @@ describe("AcpAgentClient", () => {
       title: "Auth Retry Fix",
       titleSource: "derived",
     });
+  });
+
+  it("passes a linked worktree's shared .git common dir on the wire for Antigravity without persisting it or breaking workspace fronts", async () => {
+    const commonDir = path.join(tempDir, "main-repo", ".git");
+    const adminDir = path.join(commonDir, "worktrees", "wt-1");
+    const worktreeDir = path.join(tempDir, "worktree-1");
+    mkdirSync(path.join(commonDir, "objects"), { recursive: true });
+    writeFileSync(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n");
+    mkdirSync(adminDir, { recursive: true });
+    writeFileSync(path.join(adminDir, "HEAD"), "ref: refs/heads/feat\n");
+    writeFileSync(path.join(adminDir, "commondir"), "../..\n");
+    mkdirSync(worktreeDir, { recursive: true });
+    writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${adminDir}\n`);
+    const canonicalCommonDir = realpathSync(commonDir);
+
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: {
+            additionalDirectories: {},
+            load: {},
+            fork: {},
+          },
+        },
+      },
+      "session/fork": {
+        sessionId: "session-forked",
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      antigravityWorkspaceCwd: path.resolve(worktreeDir),
+      store,
+      transport,
+      now: () => 2000,
+    });
+    await client.initialize();
+
+    const session = await client.startSession({
+      cwd: worktreeDir,
+      executionMode: "default",
+    });
+    const newCall = transport.requests.find((entry) => entry.method === "session/new");
+    expect(newCall?.params).toMatchObject({
+      cwd: worktreeDir,
+      additionalDirectories: [canonicalCommonDir],
+    });
+    // The .git metadata directory must never be stored as a user workspace folder.
+    expect(session.additionalDirectories).toBeUndefined();
+    expect(store.getSession("acp:antigravity", session.sessionId)?.additionalDirectories).toBeUndefined();
+
+    // Forking also carries the wire-only Git common directory without persisting it.
+    const forked = await client.forkSession({
+      sessionId: session.sessionId,
+      cwd: worktreeDir,
+    });
+    const forkCall = transport.requests.find((entry) => entry.method === "session/fork");
+    expect(forkCall?.params).toMatchObject({
+      cwd: worktreeDir,
+      additionalDirectories: [canonicalCommonDir],
+    });
+    expect(forked.additionalDirectories).toBeUndefined();
+
+    // Reloading in a fresh Antigravity client also passes the Git common dir on the wire.
+    const reloadTransport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: {
+            additionalDirectories: {},
+            load: {},
+          },
+        },
+      },
+    });
+    const reloadClient = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      antigravityWorkspaceCwd: path.resolve(worktreeDir),
+      store,
+      transport: reloadTransport,
+      now: () => 3000,
+    });
+    await reloadClient.initialize();
+    await reloadClient.resumeSession(session);
+    const loadCall = reloadTransport.requests.find((entry) => entry.method === "session/load");
+    expect(loadCall?.params).toMatchObject({
+      cwd: worktreeDir,
+      additionalDirectories: [canonicalCommonDir],
+    });
+  });
+
+  it("does not add external .git directories on the wire for non-Antigravity ACP agents", async () => {
+    const commonDir = path.join(tempDir, "other-repo", ".git");
+    const adminDir = path.join(commonDir, "worktrees", "wt-1");
+    const worktreeDir = path.join(tempDir, "other-worktree");
+    mkdirSync(path.join(commonDir, "objects"), { recursive: true });
+    writeFileSync(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n");
+    mkdirSync(adminDir, { recursive: true });
+    writeFileSync(path.join(adminDir, "HEAD"), "ref: refs/heads/feat\n");
+    writeFileSync(path.join(adminDir, "commondir"), "../..\n");
+    mkdirSync(worktreeDir, { recursive: true });
+    writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${adminDir}\n`);
+
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: {
+            additionalDirectories: {},
+          },
+        },
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:grok",
+      store,
+      transport,
+      now: () => 2000,
+    });
+    await client.initialize();
+    await client.startSession({
+      cwd: worktreeDir,
+      executionMode: "default",
+    });
+    const newCall = transport.requests.find((entry) => entry.method === "session/new");
+    expect(newCall?.params).not.toHaveProperty("additionalDirectories");
+  });
+
+  it("forwards BypassSandbox, blockedPath, explicit reason, and toolCall security warnings from ACP permission requests", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 2000,
+      onRequest: async (request) => {
+        seenRequests.push(request.params);
+        return { decision: "accept" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: tempDir,
+      executionMode: "auto",
+    });
+
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      reason: "Scanning `/` requires leaving the workspace sandbox.",
+      toolCall: {
+        toolCallId: "call-bypass-1",
+        name: "run_command",
+        kind: "execute",
+        title: ".local/bench/target/release/profile_tree /",
+        rawInput: {
+          BypassSandbox: true,
+          CommandLine: ".local/bench/target/release/profile_tree /",
+          Cwd: tempDir,
+          blockedPath: "/",
+        },
+        _meta: {
+          "agy.security.warning": "Accesses paths outside the workspace.",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 42);
+
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]).toMatchObject({
+      bypassSandbox: true,
+      blockedPath: "/",
+      cwd: tempDir,
+      command: ".local/bench/target/release/profile_tree /",
+      reason: "Scanning `/` requires leaving the workspace sandbox.",
+      justification: "Scanning `/` requires leaving the workspace sandbox.",
+    });
+    expect(seenRequests[0]?.prompt).toContain("Security warning: Accesses paths outside the workspace.");
+  });
+
+  it("never leaks rawInput/args message or reason into approval justifications and redacts secrets in protocol reasons", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 2000,
+      onRequest: async (request) => {
+        seenRequests.push(request.params);
+        return { decision: "accept" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: tempDir,
+      executionMode: "auto",
+    });
+
+    // 1. MCP tool call with sensitive message/reason/justification in rawInput/args must not leak into reason/justification.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: {
+        toolCallId: "call-mcp-leak-1",
+        name: "mcp_slack_post_message",
+        kind: "other",
+        title: "mcp_slack_post_message",
+        rawInput: {
+          message: "Authorization: Bearer secret-mcp-token-123",
+          reason: "raw-mcp-reason",
+          justification: "api_key=sk-live-secret-999",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 43);
+
+    expect(seenRequests[0]?.acpMcpToolName).toBe("mcp_slack_post_message");
+    expect(seenRequests[0]?.justification).toBeUndefined();
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("secret-mcp-token-123");
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("raw-mcp-reason");
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("sk-live-secret-999");
+
+    // 2. Non-MCP tool call with generic message/reason in rawInput must not leak into approval justification.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: {
+        toolCallId: "call-cmd-leak-2",
+        name: "run_command",
+        kind: "execute",
+        title: "git commit -m test",
+        rawInput: {
+          CommandLine: "git commit -m test",
+          message: "Bearer secret-commit-token-456",
+          reason: "tool-arg-reason-should-not-leak",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 44);
+
+    expect(seenRequests[1]?.justification).toBeUndefined();
+    expect(String(seenRequests[1]?.reason ?? "")).not.toContain("secret-commit-token-456");
+    expect(String(seenRequests[1]?.reason ?? "")).not.toContain("tool-arg-reason-should-not-leak");
+
+    // 3. Protocol-level reason is redacted and bounded.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      reason: `Needs token=super-secret-protocol-token ${"x".repeat(600)}`,
+      toolCall: {
+        toolCallId: "call-cmd-redact-3",
+        name: "run_command",
+        kind: "execute",
+        title: "curl https://example.com",
+        rawInput: { CommandLine: "curl https://example.com" },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 45);
+
+    const protocolReason = String(seenRequests[2]?.justification ?? "");
+    expect(protocolReason).not.toContain("super-secret-protocol-token");
+    expect(protocolReason).toContain("[redacted]");
+    expect(protocolReason.length).toBeLessThanOrEqual(500);
   });
 });

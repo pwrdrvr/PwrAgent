@@ -5,6 +5,10 @@ import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
   buildPendingRequestResponse,
+  extractPendingRequestApprovalWarnings,
+  readPendingRequestBypassSandbox,
+  readPendingRequestDistinctReason,
+  SANDBOX_BYPASS_APPROVAL_WARNING,
   type PendingRequestDecision,
 } from "../pending-request-response";
 
@@ -130,5 +134,107 @@ describe("item/permissions/requestApproval wire contract (property)", () => {
         expect(context?.macosPermissions?.length).toBeGreaterThan(0);
       }),
     );
+  });
+
+  it("surfaces the outside-sandbox warning for every sandbox-bypass wire shape without duplicating an existing sandbox warning", () => {
+    const bypassVariantArb = fc.constantFrom(
+      { bypassSandbox: true },
+      { BypassSandbox: true },
+      { bypass_sandbox: "true" },
+      { dangerouslyDisableSandbox: true },
+      { with_escalated_permissions: true },
+      { sandboxPermissions: "require_escalated" },
+      { arguments: { dangerouslyDisableSandbox: true } },
+      { rawInput: { BypassSandbox: true } },
+    );
+
+    fc.assert(
+      fc.property(bypassVariantArb, fc.boolean(), (bypassFields, hasExplicitSandboxWarning) => {
+        const params: Record<string, unknown> = {
+          threadId: "thread-1",
+          requestId: "req-sandbox",
+          command: ".local/bench/target/release/profile_tree /",
+          ...bypassFields,
+          ...(hasExplicitSandboxWarning
+            ? { securityWarning: "Runs outside the sandbox with full filesystem access." }
+            : {}),
+        };
+        expect(readPendingRequestBypassSandbox(params)).toBe(true);
+        const warnings = extractPendingRequestApprovalWarnings(params);
+        if (hasExplicitSandboxWarning) {
+          expect(warnings).toEqual(["Runs outside the sandbox with full filesystem access."]);
+        } else {
+          expect(warnings).toContain(SANDBOX_BYPASS_APPROVAL_WARNING);
+        }
+        const context = buildPendingRequestApprovalContext({
+          method: "item/commandExecution/requestApproval",
+          params: params as AppServerPendingRequestNotification["params"],
+        });
+        expect(context?.bypassSandbox).toBe(true);
+      }),
+    );
+  });
+
+  it("distinguishes real approval reasons from boilerplate command lead-ins", () => {
+    const reasonArb = fc
+      .stringMatching(/^[A-Z][a-z]{3,12}(?: [a-z]{2,10}){2,5}\.$/)
+      .filter((value) => !/^(?:Claude|Antigravity)/i.test(value));
+
+    fc.assert(
+      fc.property(reasonArb, (reason) => {
+        const command = "npm view pwragent version";
+        expect(
+          readPendingRequestDistinctReason(
+            {
+              prompt: "Antigravity wants to run a command",
+              reason: "Antigravity wants to run a command",
+            },
+            command,
+          ),
+        ).toBeUndefined();
+        expect(
+          readPendingRequestDistinctReason(
+            {
+              prompt: "Antigravity wants to run a command",
+              reason,
+            },
+            command,
+          ),
+        ).toBe(reason);
+      }),
+    );
+  });
+
+  it("extracts blockedPath and additional filesystem and network permissions into approval context", () => {
+    const request: AppServerPendingRequestNotification = {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "req-fs",
+        blockedPath: "/Users/operator/.ssh/config",
+        additionalPermissions: {
+          fileSystem: {
+            read: ["/repo/docs", "/etc/hosts"],
+            write: ["/repo/out"],
+          },
+          network: { enabled: true },
+        },
+      },
+    };
+    const context = buildPendingRequestApprovalContext(request, {
+      directoryPaths: ["/repo"],
+    });
+    expect(context).toMatchObject({
+      blockedPath: "/Users/operator/.ssh/config",
+      displayBlockedPath: "/Users/operator/.ssh/config",
+      additionalNetwork: true,
+      additionalFileSystem: {
+        read: [
+          { path: "/repo/docs", displayPath: "docs" },
+          { path: "/etc/hosts", displayPath: "/etc/hosts" },
+        ],
+        write: [{ path: "/repo/out", displayPath: "out" }],
+      },
+    });
   });
 });

@@ -59,4 +59,39 @@ describe("Claude plan gateway approval properties", () => {
       expect(result).toMatchObject({ behavior: "deny" });
     }));
   });
+
+  it("forwards dangerouslyDisableSandbox, blockedPath, and decisionReason or description on Bash approvals", async () => {
+    const request = vi.fn().mockResolvedValue({ decision: "accept" });
+    const handler = createClaudePermissionHandler({
+      threadId: "thread",
+      turnId: () => "turn",
+      request,
+      cancelRequest: async () => {},
+    });
+
+    await handler(
+      "Bash",
+      { command: "cat /etc/hosts", dangerouslyDisableSandbox: true },
+      {
+        signal: new AbortController().signal,
+        toolUseID: "tool-bash-1",
+        requestId: "sdk-req-bash-1",
+        blockedPath: "/etc/hosts",
+        description: "Reads host entries outside the workspace.",
+      },
+    );
+
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "item/commandExecution/requestApproval",
+        params: expect.objectContaining({
+          command: "cat /etc/hosts",
+          bypassSandbox: true,
+          blockedPath: "/etc/hosts",
+          reason: "Reads host entries outside the workspace.",
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+  });
 });

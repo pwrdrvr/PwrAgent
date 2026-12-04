@@ -799,4 +799,37 @@ describe("DesktopNotificationService", () => {
     shownNotifications[0]?.instance.emitAction(0);
     expect(onDecision).not.toHaveBeenCalled();
   });
+
+  it("surfaces outside-sandbox warnings and reasons in native desktop approval notifications", () => {
+    const service = new DesktopNotificationService();
+    getAllWindows.mockReturnValue([
+      { isDestroyed: () => false, isFocused: () => false, isMinimized: () => false },
+    ]);
+
+    const intent = buildApprovalIntent({
+      id: "acp:antigravity:thread-1:req-bypass",
+      createdAt: 1000,
+      request: {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "req-bypass",
+          prompt: "Antigravity wants to run a command",
+          reason: "Antigravity wants to run a command",
+          command: ".local/bench/target/release/profile_tree /",
+          bypassSandbox: true,
+        },
+      },
+    });
+
+    service.notifyApproval({
+      enabled: true,
+      key: "acp:antigravity:thread-1:req-bypass",
+      intent,
+    });
+
+    expect(shownNotifications).toHaveLength(1);
+    expect(shownNotifications[0]?.body).toContain("Requested to run outside the sandbox.");
+    expect(shownNotifications[0]?.body).toContain(".local/bench/target/release/profile_tree /");
+  });
 });

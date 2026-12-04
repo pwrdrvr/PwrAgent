@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
+  extractPendingRequestApprovalWarnings,
+  SANDBOX_BYPASS_APPROVAL_WARNING,
+  splitPendingRequestWarnings,
   type PendingRequestAction,
 } from "@pwragent/shared/pending-request-response";
 import { isSecretFieldLabel, isSecretFieldName } from "@pwragent/shared/secret-field-names";
@@ -33,10 +36,33 @@ export function buildApprovalIntent(params: {
   id: string;
   request: AppServerPendingRequestNotification;
 }): MessagingApprovalIntent {
-  const prompt =
-    stringField(params.request.params.prompt)
-    ?? stringField(params.request.params.message)
+  const rawPrompt = stringField(params.request.params.prompt);
+  const rawReason = stringField(params.request.params.reason);
+  const rawJustification =
+    stringField(params.request.params.justification)
+    ?? stringField(params.request.params.decisionReason)
+    ?? stringField(params.request.params.decision_reason);
+  const rawMessage = stringField(params.request.params.message);
+  const primaryPrompt =
+    rawPrompt
+    ?? rawReason
+    ?? rawJustification
+    ?? rawMessage
     ?? "Approve this action?";
+  const primaryBody = splitPendingRequestWarnings(primaryPrompt).body;
+  const secondaryReason = [rawReason, rawJustification]
+    .map((value) => splitPendingRequestWarnings(value).body)
+    .filter((value): value is string => Boolean(value))
+    .find((value) => !textContainsNormalized(primaryBody || primaryPrompt, value));
+  const prompt = secondaryReason ? `${primaryPrompt}\n\n${secondaryReason}` : primaryPrompt;
+  const extraWarnings = extractPendingRequestApprovalWarnings(params.request.params)
+    .filter((warning) => !textContainsNormalized(prompt, warning))
+    .map((warning) =>
+      warning === SANDBOX_BYPASS_APPROVAL_WARNING
+        ? warning
+        : `Security warning: ${warning}`,
+    );
+  const warningsBlock = extraWarnings.length > 0 ? extraWarnings.join("\n") : undefined;
   const mcpToolName = params.request.params.acpMcpToolName;
   const mcpToolDetail = mcpToolName
     ? formatMessagingMcpDetail(stringField(params.request.params.acpMcpToolDetail))
@@ -71,6 +97,7 @@ export function buildApprovalIntent(params: {
         ? markdownCodeBlock(mcpToolDetail ? `${mcpToolName}\n${mcpToolDetail}` : mcpToolName)
         : undefined,
       prompt,
+      warningsBlock,
       command
         ? ["Command:", "```shell", stripDisplayShellWrapper(command), "```"].join("\n")
         : undefined,
@@ -593,8 +620,27 @@ function approvalContextMarkdown(
   } else if (context.displayPath) {
     lines.push(`File: ${context.displayPath}`);
   }
+  if (context.displayBlockedPath && !fileContexts.some((file) => file.path === context.blockedPath)) {
+    lines.push(`Path: ${context.displayBlockedPath}`);
+  }
   if (context.displayGrantRoot) {
     lines.push(`Write root: ${context.displayGrantRoot}`);
+  }
+  if (context.additionalFileSystem?.read?.length) {
+    lines.push(`Read access: ${context.additionalFileSystem.read.map((entry) => entry.displayPath).join(", ")}`);
+  }
+  if (context.additionalFileSystem?.write?.length) {
+    lines.push(`Write access: ${context.additionalFileSystem.write.map((entry) => entry.displayPath).join(", ")}`);
+  }
+  if (context.networkTarget) {
+    lines.push(`Network: ${context.networkTarget}`);
+  } else if (context.additionalNetwork) {
+    lines.push("Network: allowed");
+  }
+  if (context.macosPermissions?.length) {
+    lines.push(
+      `macOS: ${context.macosPermissions.map((permission) => `${permission.label}: ${permission.access}`).join(", ")}`,
+    );
   }
   const diffSummary = summarizeApprovalDiffs(fileContexts, context.diff);
   if (diffSummary) {
@@ -602,6 +648,14 @@ function approvalContextMarkdown(
   }
 
   return lines.join("\n") || undefined;
+}
+
+function textContainsNormalized(haystack: string, needle: string): boolean {
+  const normalizedNeedle = needle.trim().replace(/\s+/g, " ");
+  if (!normalizedNeedle) {
+    return true;
+  }
+  return haystack.trim().replace(/\s+/g, " ").includes(normalizedNeedle);
 }
 
 function summarizeApprovalDiffs(

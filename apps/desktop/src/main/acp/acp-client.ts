@@ -13,6 +13,8 @@ import { ACP_AGENT_ELICITATION_META_KEY } from "@pwragent/shared/mcp-elicitation
 import { buildAcpAgentInstructionBlock } from "../../shared/agent-instruction-delivery.js";
 import { isAcpCompactPromptBlocks, isAcpSlashCommandPrompt } from "./acp-compact";
 import { extractAcpContentImageParts } from "./acp-tool-images.js";
+import { resolveAntigravitySandboxGitDirectories } from "./antigravity-sandbox-git-dirs.js";
+import { redactSecretStringValue } from "../util/redact-mcp-tool-args.js";
 import type {
   AcpBackendId,
   AppServerAvailableCommandSummary,
@@ -1067,12 +1069,16 @@ export class AcpAgentClient {
         cwd,
       });
       const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+      const wireAdditionalDirectories = await this.wireAdditionalDirectories(
+        cwd,
+        additionalDirectories,
+      );
       const result = await this.options.transport.request("session/fork", {
         sessionId: protocolSessionId,
         cwd,
         mcpServers: mcpServerWireConfigs,
-        ...(additionalDirectories?.length && this.supportsAdditionalDirectories()
-          ? { additionalDirectories }
+        ...(wireAdditionalDirectories
+          ? { additionalDirectories: wireAdditionalDirectories }
           : {}),
       });
       const record = asRecord(result);
@@ -2176,11 +2182,15 @@ export class AcpAgentClient {
       ? await mcpRegistration.readCapabilityOrientation?.()
       : undefined;
     const sessionMeta = orientation ? withAntigravitySystemPrompt(params.sessionMeta, orientation) : params.sessionMeta;
+    const wireAdditionalDirectories = await this.wireAdditionalDirectories(
+      cwd,
+      params.additionalDirectories,
+    );
     let result = await this.options.transport.request("session/new", {
       cwd,
       mcpServers: mcpServerWireConfigs,
-      ...(params.additionalDirectories?.length && this.supportsAdditionalDirectories()
-        ? { additionalDirectories: params.additionalDirectories }
+      ...(wireAdditionalDirectories
+        ? { additionalDirectories: wireAdditionalDirectories }
         : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
@@ -4689,13 +4699,23 @@ export class AcpAgentClient {
     const acpMcpToolDetail = mcpInspection?.displayDetail;
     const command = mcpInspection ? undefined : permissionCommand(title, toolCall);
     const cwd = readPermissionCwd(toolCall);
+    const bypassSandbox = readPermissionBypassSandbox(params, toolCall);
+    const blockedPath = readPermissionBlockedPath(params, toolCall);
+    const justification = readPermissionReason(params, toolCall, {
+      isMcpTool: Boolean(mcpInspection),
+    });
     const basePrompt = mcpInspection
       ? mcpInspection.prompt
       : permissionPrompt(this.approvalRequesterName, title, toolCall, command);
     const securityWarnings = [
       ...new Set(
-        permissionOptions
-          .map((option) => option.securityWarning?.trim())
+        [
+          ...permissionOptions.map((option) => option.securityWarning),
+          this.dialect.extractPermissionOptionWarning?.(toolCall),
+          this.dialect.extractPermissionOptionWarning?.(params),
+          readPermissionDirectWarning(params, toolCall),
+        ]
+          .map((warning) => warning?.trim())
           .filter((warning): warning is string => Boolean(warning)),
       ),
     ];
@@ -4710,7 +4730,10 @@ export class AcpAgentClient {
         ...(activeTurn?.turnId ? { turnId: activeTurn.turnId } : {}),
         requestId,
         prompt,
-        reason: prompt,
+        reason: justification ?? prompt,
+        ...(justification ? { justification } : {}),
+        ...(bypassSandbox ? { bypassSandbox: true } : {}),
+        ...(blockedPath ? { blockedPath } : {}),
         ...(cwd ? { cwd } : {}),
         ...(acpMcpToolName
           ? {
@@ -5143,12 +5166,16 @@ export class AcpAgentClient {
     } else {
       this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
+    const wireAdditionalDirectories = await this.wireAdditionalDirectories(
+      cwd,
+      additionalDirectories,
+    );
     const baseSessionParams: Record<string, unknown> = {
       cwd,
       mcpServers: mcpServerWireConfigs,
       sessionId: protocolSessionId,
-      ...(additionalDirectories?.length && this.supportsAdditionalDirectories()
-        ? { additionalDirectories }
+      ...(wireAdditionalDirectories
+        ? { additionalDirectories: wireAdditionalDirectories }
         : {}),
     };
     this.loadingSessions.set(protocolSessionId, loadState);
@@ -5346,6 +5373,26 @@ export class AcpAgentClient {
     if (scope && (path.resolve(cwd) !== scope || additionalDirectories?.length)) {
       throw new Error("The Antigravity process cannot open a session outside its workspace.");
     }
+  }
+
+  /**
+   * Merges user-attached `additionalDirectories` with any verified external Git
+   * metadata directories (such as a linked worktree's shared `<repo>/.git`
+   * common directory) for Antigravity wire requests only. These Git directories
+   * are never persisted as user workspace folders or exposed to client FS
+   * handlers, and identical worktree sessions still share workspace fronts.
+   */
+  private async wireAdditionalDirectories(
+    cwd: string,
+    additionalDirectories: readonly string[] | undefined,
+  ): Promise<string[] | undefined> {
+    if (!this.supportsAdditionalDirectories()) return undefined;
+    const userDirs = additionalDirectories ? [...additionalDirectories] : [];
+    const gitDirs = this.options.backendId === "acp:antigravity"
+      ? await resolveAntigravitySandboxGitDirectories([cwd, ...userDirs])
+      : [];
+    const merged = [...userDirs, ...gitDirs];
+    return merged.length > 0 ? merged : undefined;
   }
 
   private sessionMcpWireConfigs(registration: AcpMcpServerRegistration): ReturnType<typeof toAcpMcpServerWireConfigs> {
@@ -6390,9 +6437,148 @@ function normalizeWhitespace(value: string): string {
 
 function readPermissionCwd(toolCall: Record<string, unknown>): string | undefined {
   const rawInput = asRecord(toolCall.rawInput);
-  for (const source of [toolCall, rawInput]) {
+  const args = asRecord(toolCall.args);
+  for (const source of [toolCall, rawInput, args]) {
     if (!source) continue;
     for (const key of ["cwd", "Cwd", "workingDirectory", "working_directory"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function readPermissionBypassSandbox(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): boolean {
+  const sources = [
+    asRecord(toolCall.rawInput),
+    asRecord(toolCall.args),
+    toolCall,
+    params,
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of [
+      "BypassSandbox",
+      "bypassSandbox",
+      "bypass_sandbox",
+      "dangerouslyDisableSandbox",
+      "dangerously_disable_sandbox",
+      "withEscalatedPermissions",
+      "with_escalated_permissions",
+    ]) {
+      const value = source[key];
+      if (value === true || (typeof value === "string" && value.trim().toLowerCase() === "true")) {
+        return true;
+      }
+    }
+    for (const key of ["sandboxPermissions", "sandbox_permissions"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim().toLowerCase() === "require_escalated") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function readPermissionBlockedPath(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): string | undefined {
+  const sources = [
+    params,
+    toolCall,
+    asRecord(toolCall.rawInput),
+    asRecord(toolCall.args),
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of ["blockedPath", "blocked_path"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+const MAX_PERMISSION_REASON_CHARS = 500;
+
+function readPermissionReason(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+  options: { isMcpTool: boolean },
+): string | undefined {
+  const protocolSources = [
+    params,
+    toolCall,
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  const protocolKeys = ["reason", "justification", "decisionReason", "decision_reason", "message"];
+  for (const source of protocolSources) {
+    if (!source) continue;
+    for (const key of protocolKeys) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return formatPermissionReason(value);
+      }
+    }
+  }
+  if (options.isMcpTool) {
+    return undefined;
+  }
+  // Never read generic tool arguments such as `message` or `reason` from
+  // rawInput/args (e.g. send_message, git_commit, close_issue); only explicit
+  // escalation-justification keys belong in approval prose.
+  const toolInputSources = [
+    asRecord(toolCall.rawInput),
+    asRecord(toolCall.args),
+  ];
+  const toolInputKeys = ["justification", "decisionReason", "decision_reason"];
+  for (const source of toolInputSources) {
+    if (!source) continue;
+    for (const key of toolInputKeys) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return formatPermissionReason(value);
+      }
+    }
+  }
+  return undefined;
+}
+
+function formatPermissionReason(value: string): string {
+  const redacted = redactSecretStringValue(value.trim());
+  if (redacted.length <= MAX_PERMISSION_REASON_CHARS) {
+    return redacted;
+  }
+  return `${redacted.slice(0, MAX_PERMISSION_REASON_CHARS - 1).trimEnd()}…`;
+}
+
+function readPermissionDirectWarning(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): string | undefined {
+  const sources = [
+    params,
+    toolCall,
+    asRecord(toolCall._meta),
+    asRecord(params._meta),
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of ["securityWarning", "security_warning", "riskWarning", "warning"]) {
       const value = source[key];
       if (typeof value === "string" && value.trim()) {
         return value.trim();

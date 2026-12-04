@@ -654,4 +654,69 @@ describe("buildApprovalIntent", () => {
     expect(intent.body).not.toContain("```diff");
     expect(intent.body).not.toContain("Draft PR body");
   });
+
+  it("includes Codex/Claude reasons, sandbox bypass warnings, blocked paths, and network targets in approval intents", () => {
+    const intent = buildApprovalIntent({
+      id: "approval-reason-bypass",
+      createdAt: 1000,
+      directoryPaths: ["/repo/pwragent"],
+      request: {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "request-reason-bypass",
+          reason: "Needs access outside the workspace sandbox.",
+          command: ".local/bench/target/release/profile_tree /",
+          bypassSandbox: true,
+          blockedPath: "/",
+          networkApprovalContext: { protocol: "https", host: "registry.npmjs.org" },
+        },
+      },
+    });
+
+    expect(intent.body).toContain("Needs access outside the workspace sandbox.");
+    expect(intent.body).toContain("Requested to run outside the sandbox.");
+    expect(intent.body).toContain("Path: /");
+    expect(intent.body).toContain("Network: https://registry.npmjs.org");
+    expect(intent.body).not.toContain("Approve this action?");
+  });
+
+  it("reads snake_case decision_reason when building approval intents", () => {
+    const intent = buildApprovalIntent({
+      id: "approval-decision-reason-snake",
+      createdAt: 1000,
+      request: {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "request-decision-reason-snake",
+          decision_reason: "Touches paths outside the workspace.",
+          command: "ls /etc",
+        },
+      },
+    });
+
+    expect(intent.body).toContain("Touches paths outside the workspace.");
+    expect(intent.body).not.toContain("Approve this action?");
+  });
+
+  it("does not duplicate the lead-in prompt when reason repeats prompt with a security warning", () => {
+    const intent = buildApprovalIntent({
+      id: "approval-dedup-warning",
+      createdAt: 1000,
+      request: {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "request-dedup-warning",
+          prompt: "Antigravity wants to run a command",
+          reason: "Antigravity wants to run a command\n\nSecurity warning: Destructive delete.",
+          command: "rm -rf dist",
+        },
+      },
+    });
+
+    expect(intent.body.split("Antigravity wants to run a command")).toHaveLength(2);
+    expect(intent.body).toContain("Security warning: Destructive delete.");
+  });
 });

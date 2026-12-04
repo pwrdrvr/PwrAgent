@@ -25,6 +25,7 @@ import { customGitEnvironment } from "../git-runtime.js";
 import { getMainLogger } from "../log.js";
 import { AcpQuotaRpcError, readAcpRetryDelayMs } from "./acp-quota-holds.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
+import { stageAntigravitySandboxGitConfig } from "./antigravity-sandbox-git-config.js";
 import {
   isOwnedProcessTreeAlive,
   terminateOwnedProcessTree,
@@ -467,6 +468,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   antigravityPlain = false;
   private childProcess: AcpStdioChildProcess | null = null;
   private launchDirectory?: Promise<string>;
+  private sandboxGitConfigDirectory?: Promise<string | undefined>;
   private messageHandler: (message: string) => void = () => undefined;
   private closeHandler: (error?: Error) => void = () => undefined;
   private failure?: Error;
@@ -536,6 +538,27 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     // sandbox. agy uses the operator's Git; their own system config survives.
     // Windows has no such sandbox, and the bundled Git may be its only Git.
     let antigravityEnv = effectivePlatform === "win32" ? env : antigravityGitEnvironment(env);
+    if (effectivePlatform !== "win32" && !this.options.isolatedLaunchDirectory) {
+      // Antigravity's Auto-mode sandbox reads ~/.gitconfig only, denying included
+      // files (such as ~/.gitconfig-work), XDG git config, and symlink targets.
+      // Stage a self-contained copy in OS temp space so Git keeps working inside
+      // the sandbox without modifying the operator's ~/.gitconfig.
+      const staging = stageAntigravitySandboxGitConfig(antigravityEnv).catch((error: unknown) => {
+        acpTransportLog.warn("could not stage Antigravity sandbox Git config", {
+          error: asError(error).message,
+        });
+        return undefined;
+      });
+      this.sandboxGitConfigDirectory = staging.then((staged) => staged?.directory);
+      const stagedGitConfig = await staging;
+      this.assertOpen();
+      if (stagedGitConfig) {
+        antigravityEnv = {
+          ...antigravityEnv,
+          GIT_CONFIG_GLOBAL: stagedGitConfig.configPath,
+        };
+      }
+    }
     if (
       effectivePlatform !== "win32"
       && !this.options.isolatedLaunchDirectory
@@ -783,11 +806,16 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   }
 
   private async removeLaunchDirectory(): Promise<void> {
-    const cwd = await this.launchDirectory?.catch(() => undefined);
-    if (cwd) {
-      await rm(cwd, { recursive: true, force: true }).catch((error: unknown) => {
-        acpTransportLog.warn("failed to remove ACP launch directory", { error: asError(error).message });
-      });
+    const [cwd, stagedGitConfigDir] = await Promise.all([
+      this.launchDirectory?.catch(() => undefined),
+      this.sandboxGitConfigDirectory?.catch(() => undefined),
+    ]);
+    for (const directory of [cwd, stagedGitConfigDir]) {
+      if (directory) {
+        await rm(directory, { recursive: true, force: true }).catch((error: unknown) => {
+          acpTransportLog.warn("failed to remove ACP launch directory", { error: asError(error).message });
+        });
+      }
     }
   }
 

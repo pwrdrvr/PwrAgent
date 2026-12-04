@@ -2390,6 +2390,14 @@ export type AppServerPendingRequestNotification = {
     turnId?: string | null;
     requestId: string;
     prompt?: string;
+    /** True when the agent explicitly requested execution outside its sandbox. */
+    bypassSandbox?: boolean;
+    /** File or directory path outside allowed roots that triggered the permission request. */
+    blockedPath?: string;
+    /** Explicit security or risk warning surfaced alongside the request. */
+    securityWarning?: string;
+    /** Explicit reason or justification separate from a generic lead-in prompt. */
+    justification?: string;
     /** Display name of an MCP tool approval target. Display metadata only, never a grant key. */
     acpMcpToolName?: string;
     /** Redacted, bounded invocation detail (such as formatted arguments) for an MCP tool approval. */

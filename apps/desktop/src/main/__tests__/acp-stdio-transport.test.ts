@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -283,6 +284,84 @@ describe("AcpStdioJsonRpcTransport", () => {
       const env = await spawnedEnv("acp:test-agent" as AcpBackendId, bundledGitEnvironment(inherited));
       expect(env.GIT_CONFIG_SYSTEM && isInsideDirectory(resolvePwragentRoot(), env.GIT_CONFIG_SYSTEM)).toBe(true);
       expect(env.GIT_EXEC_PATH && isPwrAgentGitPath(env.GIT_EXEC_PATH)).toBe(true);
+    });
+
+    it("stages a sandbox-readable GIT_CONFIG_GLOBAL for Antigravity when ~/.gitconfig includes other files and removes it on close", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-global-cfg-"));
+      const home = path.join(root, "home");
+      const executable = path.join(root, "agy");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(executable, "", { mode: 0o700 });
+      writeFileSync(
+        path.join(home, ".gitconfig"),
+        '[includeIf "hasconfig:remote.*.url:git@github.com:org/**"]\n\tpath = ~/.gitconfig-org\n',
+      );
+      writeFileSync(path.join(home, ".gitconfig-org"), "[user]\n\temail = org@example.com\n");
+      const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+      const transport = new AcpStdioJsonRpcTransport({
+        launchDescriptor: createDescriptor({
+          backendId: "acp:antigravity",
+          registryId: "antigravity",
+          distributionKind: "local",
+          command: executable,
+          cwd: root,
+          args: ["acp"],
+          env: {},
+        }),
+        baseEnv: { HOME: home, XDG_CONFIG_HOME: path.join(root, "xdg"), PATH: "/usr/bin:/bin" },
+        spawn,
+      });
+      try {
+        await transport.connect();
+        const env = spawn.mock.calls[0]?.[2].env ?? {};
+        expect(env.GIT_CONFIG_GLOBAL).toBeDefined();
+        expect(existsSync(env.GIT_CONFIG_GLOBAL!)).toBe(true);
+        const stagedDir = path.dirname(env.GIT_CONFIG_GLOBAL!);
+        const stagedContent = readFileSync(env.GIT_CONFIG_GLOBAL!, "utf8");
+        expect(stagedContent).not.toContain("~/.gitconfig-org");
+        expect(stagedContent).toContain(stagedDir);
+
+        await transport.close();
+        expect(existsSync(stagedDir)).toBe(false);
+      } finally {
+        await transport.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("leaves GIT_CONFIG_GLOBAL unset when Antigravity's ~/.gitconfig has no includes", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-plain-cfg-"));
+      const home = path.join(root, "home");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, ".gitconfig"), "[user]\n\tname = Plain\n");
+      try {
+        const env = await spawnedEnv("acp:antigravity", {
+          HOME: home,
+          XDG_CONFIG_HOME: path.join(root, "xdg"),
+          PATH: "/usr/bin:/bin",
+        });
+        expect(env.GIT_CONFIG_GLOBAL).toBeUndefined();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("does not stage GIT_CONFIG_GLOBAL for non-Antigravity ACP agents", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-other-acp-cfg-"));
+      const home = path.join(root, "home");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, ".gitconfig"), "[include]\n\tpath = ~/.gitconfig-org\n");
+      writeFileSync(path.join(home, ".gitconfig-org"), "[user]\n\temail = org@example.com\n");
+      try {
+        const env = await spawnedEnv("acp:test-agent" as AcpBackendId, {
+          HOME: home,
+          XDG_CONFIG_HOME: path.join(root, "xdg"),
+          PATH: "/usr/bin:/bin",
+        });
+        expect(env.GIT_CONFIG_GLOBAL).toBeUndefined();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     });
   });
 
