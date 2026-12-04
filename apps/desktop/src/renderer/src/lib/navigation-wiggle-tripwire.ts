@@ -1,3 +1,4 @@
+import { NAVIGATION_BROWSE_MODES } from "@pwragent/shared/contracts/navigation";
 import type { NavigationLoadedRows, NavigationPresentedThread } from "./navigation-loaded-rows";
 import { safeNavigationDiagnosticTrigger } from "../../../shared/navigation-diagnostic-cause";
 
@@ -57,7 +58,7 @@ type PendingDrop = {
   dropTrigger?: string;
 };
 
-const SAFE_SCOPES = new Set(["inbox", "recents", "directories", "attention", "snoozed", "settled"]);
+const SAFE_SCOPES = new Set<string>([...NAVIGATION_BROWSE_MODES, "snoozed", "settled"]);
 
 function safeScopeLabel(scope: string | undefined): string | undefined {
   return scope && SAFE_SCOPES.has(scope) ? scope : undefined;
@@ -141,6 +142,7 @@ export class NavigationWiggleTripwire {
   private nextSlot = 0;
   private ringSize = 0;
   private total = 0;
+  private hasObserved = false;
   private lastOwnerKey: string | undefined;
   private lastScope: string | undefined;
 
@@ -301,14 +303,15 @@ export class NavigationWiggleTripwire {
     if (
       !previous
       || ownerKey(previous) !== nextOwner
-      || (this.lastOwnerKey !== undefined && this.lastOwnerKey !== nextOwner)
-      || (this.lastScope !== undefined && scope !== this.lastScope)
+      || (this.hasObserved && (this.lastOwnerKey !== nextOwner || this.lastScope !== scope))
     ) {
       this.pending.clear();
+      this.hasObserved = true;
       this.lastOwnerKey = nextOwner;
       this.lastScope = scope;
       return;
     }
+    this.hasObserved = true;
     this.lastOwnerKey = nextOwner;
     this.lastScope = scope;
     if (previous === next) return;
@@ -405,6 +408,9 @@ export class NavigationWiggleTripwire {
     this.nextSlot = 0;
     this.ringSize = 0;
     this.total = 0;
+    this.hasObserved = false;
+    this.lastOwnerKey = undefined;
+    this.lastScope = undefined;
   }
 
   warnIfDev(event: NavigationWiggleEvent): void {

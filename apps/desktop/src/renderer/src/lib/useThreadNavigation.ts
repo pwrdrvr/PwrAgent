@@ -4698,9 +4698,6 @@ export function useThreadNavigation(
         const next: NavigationLoadedRows = { threadRows, directoryRows: nextDirectoryRows,
           launchpadDefaults: launchpadConfiguration.value?.defaults, federationTarget: rendererFederationTarget };
         const reconciled = reconcileLoadedNavigationRows(current.rows, next);
-        if (current.rows && current.rows !== reconciled && previousOwner === currentOwner) {
-          observeNavigationLoadedRowWiggles(current.rows, reconciled, undefined, browseMode);
-        }
         if (!prChipLocationIndexRef.current || !samePrChipMembership(prChipLocationIndexRef.current.snapshot, reconciled)) {
           prChipLocationIndexRef.current = buildPrChipLocationIndex(reconciled);
         }
@@ -4714,6 +4711,20 @@ export function useThreadNavigation(
         ? current : { ...current, loading, refreshing, error });
     }
   }, [acceptedPages, contextWindows, boundedNavigation.resources, boundedNavigation.selectionAncestry, boundedNavigation.directories, boundedNavigation.admissionError, boundedNavigation.connectionError, launchpadConfiguration.value, rendererFederationTarget, enabled, browseMode, draftStore, getLaunchpadSelectionDirectoryKey]);
+  // Observe wiggle transitions on committed renders only (never inside the
+  // setState updater, which React StrictMode invokes twice) and include
+  // owner-switch frames so pending drops reset across owner boundaries.
+  const previousWiggleRowsRef = useRef<NavigationLoadedRows | undefined>(undefined);
+  useEffect(() => {
+    const nextRows = state.rows;
+    if (!nextRows) {
+      previousWiggleRowsRef.current = undefined;
+      return;
+    }
+    const previousRows = previousWiggleRowsRef.current;
+    previousWiggleRowsRef.current = nextRows;
+    observeNavigationLoadedRowWiggles(previousRows, nextRows, undefined, browseMode);
+  }, [state.rows, browseMode]);
   // The effect above folds a landed page into the rows, so a render in which
   // a page lands still shows the rows from before it. In that render the page
   // is not stale, yet nothing built from the rows reflects it. A selection's

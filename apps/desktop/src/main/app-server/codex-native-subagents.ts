@@ -512,9 +512,15 @@ export function codexNativeSubAgentOutcome(
   return undefined;
 }
 
+const persistedNativeSubAgentRows = new WeakSet<CodexNativeSubAgentSummary>();
+
+export function isPersistedNativeSubAgentRow(row: CodexNativeSubAgentSummary): boolean {
+  return persistedNativeSubAgentRows.has(row);
+}
+
 /** The thread list's tray row for a stored native sub-agent card. */
 export function nativeSubAgentRowFromCard(card: ThreadSubAgentSummary, threadId: string): CodexNativeSubAgentSummary {
-  return {
+  const row: CodexNativeSubAgentSummary = {
     threadId,
     title: card.displayTitle ?? card.task,
     createdAt: card.createdAt,
@@ -523,6 +529,8 @@ export function nativeSubAgentRowFromCard(card: ThreadSubAgentSummary, threadId:
     ...(card.agentName ? { agentNickname: card.agentName } : {}),
     ...(card.agentRole ? { agentRole: card.agentRole } : {}),
   };
+  persistedNativeSubAgentRows.add(row);
+  return row;
 }
 
 export function codexNativeSubAgentIsTerminal(status: ThreadSubAgentSummary["status"]): boolean {

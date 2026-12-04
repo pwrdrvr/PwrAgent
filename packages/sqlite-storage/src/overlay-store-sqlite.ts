@@ -116,6 +116,7 @@ import type {
   AppServerThreadMessageOrigin,
   AppServerThreadSummary,
   AppServerThreadTurnMetadata,
+  CodexNativeSubAgentSummary,
   LinkedDirectorySummary,
   ThreadExecutionMode,
   ThreadGitWorkingState,
@@ -981,11 +982,15 @@ function stripFederationStamp(
 }
 
 const NAVIGATION_UNREAD_BASELINE_KEY = "navigation-unread-baseline-v2";
+type NavigationLiveNativeSubAgent = Pick<CodexNativeSubAgentSummary, "threadId" | "threadStatus" | "createdAt" | "updatedAt">;
 type NavigationThreadInputs = {
   measureRow?: (key: string, bytes: number) => void;
   measureDirectories?: (bytes: number) => void;
   backend: AppServerBackendScope;
-  threads: (AppServerThreadSummary & { nativeSubAgentCount?: number; nativeSubAgentIds?: readonly string[] })[];
+  threads: (AppServerThreadSummary & {
+    nativeSubAgentCount?: number;
+    liveNativeSubAgents?: readonly NavigationLiveNativeSubAgent[];
+  })[];
   workspaceRoots?: string[];
   /** Physical checkout identity to verified primary for separate Git dirs. */
   worktreeRepositoryAliases?: ReadonlyMap<string, { adminPath: string; path: string; label: string }>;
@@ -1355,7 +1360,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     let inputBytes = 0;
     const now = params.inboxClock?.now ?? Date.now();
     const visibleNativeSubAgentSince = now - CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS;
-    const rawThreadsByKey = new Map<string, AppServerThreadSummary & { nativeSubAgentCount?: number; nativeSubAgentIds?: readonly string[] }>();
+    const rawThreadsByKey = new Map<string, AppServerThreadSummary & {
+      nativeSubAgentCount?: number;
+      liveNativeSubAgents?: readonly NavigationLiveNativeSubAgent[];
+    }>();
     const providerRows: AppServerThreadSummary[] = [];
     const keys: string[] = [];
     for (const thread of params.threads) {
@@ -1391,20 +1399,35 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       else persistedNativeSubAgentIds.set(key, new Set([workerId]));
     }
     const nativeCounts = new Map<string, number>();
+    const addVisibleLiveAgents = (
+      union: Set<string>,
+      agents: readonly NavigationLiveNativeSubAgent[],
+    ) => {
+      for (const agent of agents) {
+        if (!isCodexNativeSubAgentVisibleInNavigation(agent, now)) continue;
+        union.add(agent.threadId);
+        if (agent.threadStatus !== "active") {
+          const activityAt = agent.updatedAt ?? agent.createdAt;
+          if (activityAt !== undefined) {
+            params.inboxClock?.observeSnooze(activityAt + CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS);
+          }
+        }
+      }
+    };
     for (const [key, thread] of rawThreadsByKey) {
       const persisted = persistedNativeSubAgentIds.get(key);
       if (thread.codexNativeSubAgents !== undefined) {
         const union = new Set<string>(persisted);
-        for (const agent of thread.codexNativeSubAgents) {
-          if (isCodexNativeSubAgentVisibleInNavigation(agent, now)) union.add(agent.threadId);
-        }
+        addVisibleLiveAgents(union, thread.codexNativeSubAgents);
         nativeCounts.set(key, union.size);
-      } else if (thread.nativeSubAgentIds !== undefined) {
+      } else if (thread.liveNativeSubAgents !== undefined) {
         const union = new Set<string>(persisted);
-        for (const workerId of thread.nativeSubAgentIds) union.add(workerId);
+        addVisibleLiveAgents(union, thread.liveNativeSubAgents);
         nativeCounts.set(key, union.size);
+      } else if (thread.source === "codex" && thread.nativeSubAgentCount !== undefined) {
+        nativeCounts.set(key, Math.max(persisted?.size ?? 0, thread.nativeSubAgentCount));
       } else {
-        nativeCounts.set(key, Math.max(persisted?.size ?? 0, thread.nativeSubAgentCount ?? 0));
+        nativeCounts.set(key, persisted?.size ?? 0);
       }
     }
     const overlays: Record<string, ThreadOverlayState | undefined> = {};

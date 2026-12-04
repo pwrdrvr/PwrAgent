@@ -176,6 +176,56 @@ describe("NavigationWiggleTripwire", () => {
     expect(tripwire.snapshot().total).toBe(0);
   });
 
+  it("resets pending drops when switching away from drafts or an unknown scope", () => {
+    let clock = 1_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const draftsRows = makeRows([makeThread("t1")], [makeDirectory("dir-a")]);
+    const inboxRows = makeRows([], [makeDirectory("dir-a")]);
+
+    tripwire.observeLoadedRows(undefined, draftsRows, undefined, "drafts");
+    clock += 100;
+    tripwire.observeLoadedRows(draftsRows, inboxRows, undefined, "inbox");
+    clock += 100;
+    tripwire.observeLoadedRows(inboxRows, draftsRows, undefined, "drafts");
+    expect(tripwire.snapshot().total).toBe(0);
+
+    // Switching from an unallowlisted scope (safeScopeLabel -> undefined) to an
+    // allowlisted scope after initialization must also reset instead of diffing.
+    tripwire.clear();
+    tripwire.observeLoadedRows(undefined, draftsRows, undefined, "unknown-lens");
+    clock += 100;
+    tripwire.observeLoadedRows(draftsRows, inboxRows, undefined, "inbox");
+    clock += 100;
+    tripwire.observeLoadedRows(inboxRows, draftsRows, undefined, "inbox");
+    expect(tripwire.snapshot().total).toBe(0);
+  });
+
+  it("resets on owner switch and immediately detects real wiggles on the new owner", () => {
+    let clock = 1_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const localWith = makeRows([makeThread("t1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })]);
+    const localDropped = makeRows([makeThread("t1", { nativeSubAgentCount: 0, nativeSubAgentGroupPresent: false })]);
+    const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+    const remoteWith = makeRows([makeThread("r1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })], [], remoteTarget);
+    const remoteDropped = makeRows([makeThread("r1", { nativeSubAgentCount: 0, nativeSubAgentGroupPresent: false })], [], remoteTarget);
+
+    tripwire.observeLoadedRows(undefined, localWith, undefined, "inbox");
+    clock += 100;
+    tripwire.observeLoadedRows(localWith, localDropped, undefined, "inbox");
+    // Owner-switch frame resets pending drops and establishes the remote owner.
+    clock += 100;
+    tripwire.observeLoadedRows(localDropped, remoteWith, undefined, "inbox");
+    // The very first drop/restore on the remote owner must be detected.
+    clock += 100;
+    tripwire.observeLoadedRows(remoteWith, remoteDropped, undefined, "inbox");
+    clock += 100;
+    tripwire.observeLoadedRows(remoteDropped, remoteWith, undefined, "inbox");
+
+    const snap = tripwire.snapshot();
+    expect(snap.total).toBe(1);
+    expect(snap.countsByKind.subagents).toBe(1);
+  });
+
   it("installs a read-only __pwragentNavigationWiggles global handle", () => {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__pwragentNavigationWiggles");
     expect(descriptor?.writable).toBe(false);

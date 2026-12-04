@@ -616,6 +616,80 @@ describe("Native sub-agents navigation disclosure (cross-layer MBT)", () => {
     }
   });
 
+  it("pinned: deleting or expiring persisted workers clears LiveNavigationIndex sidebar counts immediately via SQLite re-projection", async () => {
+    const f = await createFixture();
+    try {
+      await f.recordClaudeWorker("agent-del", "running");
+      await f.recordAcpWorker("acp-del", "running");
+      await f.persistCodexWorker("codex-del", "running");
+
+      const claudeKey = buildThreadIdentityKey("claude", f.claudeThreadId);
+      const acpKey = buildThreadIdentityKey("acp:antigravity", f.acpThreadId);
+      const codexKey = buildThreadIdentityKey("codex", f.codexThreadId);
+
+      const initial = await f.readSidebarRows();
+      expect(initial.get(claudeKey)?.nativeSubAgentCount).toBe(1);
+      expect(initial.get(acpKey)?.nativeSubAgentCount).toBe(1);
+      expect(initial.get(codexKey)?.nativeSubAgentCount).toBe(1);
+
+      // Delete Claude and Codex cards directly in SQLite (triggering observeVersion ->
+      // refreshRows -> projectRows without a full provider listing or change.workers),
+      // and age the ACP card past the 1-hour retention window.
+      const expiredAt = Date.now() - CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS - 60_000;
+      const raw = (f.store as unknown as { stateDb: { raw: Database.Database } }).stateDb.raw;
+      raw.prepare("DELETE FROM thread_sub_agents WHERE monitor_id IN (?, ?)")
+        .run(`${CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX}agent-del`, `${CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX}codex-del`);
+      raw.prepare(`UPDATE thread_sub_agents
+        SET status = 'success', updated_at = ?, completed_at = ?,
+            card = json_set(card, '$.status', 'success', '$.updatedAt', ?, '$.completedAt', ?)
+        WHERE monitor_id = ?`)
+        .run(expiredAt, expiredAt, expiredAt, expiredAt, `${ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX}acp-del`);
+
+      const after = await f.readSidebarRows();
+      expect(after.get(claudeKey)?.nativeSubAgentCount).toBe(0);
+      expect(after.get(claudeKey)?.nativeSubAgentGroupPresent).toBe(false);
+      expect(after.get(codexKey)?.nativeSubAgentCount).toBe(0);
+      expect(after.get(codexKey)?.nativeSubAgentGroupPresent).toBe(false);
+      expect(after.get(acpKey)?.nativeSubAgentCount).toBe(0);
+      expect(after.get(acpKey)?.nativeSubAgentGroupPresent).toBe(false);
+
+      expect((await f.readDetailSubAgents("claude", f.claudeThreadId)).manifestCount).toBe(0);
+      expect((await f.readDetailSubAgents("codex", f.codexThreadId)).manifestCount).toBe(0);
+      expect((await f.readDetailSubAgents("acp:antigravity", f.acpThreadId)).manifestCount).toBe(0);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("pinned: persistedCodexNativeSubAgentDisclosure and resolveNativeSubAgentsForThread prune expired cached Codex workers", async () => {
+    const f = await createFixture();
+    try {
+      const expiredAt = Date.now() - CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS - 60_000;
+      const staleCodexSummary: AppServerThreadSummary = {
+        id: f.codexThreadId,
+        source: "codex",
+        title: "Codex parent thread",
+        titleSource: "explicit",
+        linkedDirectories: [],
+        codexNativeSubAgents: [{
+          threadId: "expired-cached-worker",
+          title: "Old cached worker",
+          createdAt: expiredAt - 5_000,
+          updatedAt: expiredAt,
+          threadStatus: "idle",
+        }],
+      };
+
+      const [hydrated] = await registryModules(f.registry).subAgentMonitorService.withPersistedNativeSubAgents([staleCodexSummary]);
+      expect(hydrated?.codexNativeSubAgents).toBeUndefined();
+
+      const resolved = await f.registry.resolveNativeSubAgentsForThread(staleCodexSummary);
+      expect(resolved).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
   it("property: sidebar count and detail collection never wiggle across interleaved worker, cache, and SQLite events", async () => {
     type Op =
       | { kind: "worker"; backend: TargetBackend; worker: string; status: "running" | "success" }

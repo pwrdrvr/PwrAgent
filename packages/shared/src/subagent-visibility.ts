@@ -20,7 +20,7 @@ function latestActivityAt(
  * established safely.
  */
 export function isCodexNativeSubAgentVisibleInNavigation(
-  subAgent: CodexNativeSubAgentSummary,
+  subAgent: Pick<CodexNativeSubAgentSummary, "threadStatus" | "createdAt" | "updatedAt">,
   now: number,
 ): boolean {
   if (subAgent.threadStatus === "active") {

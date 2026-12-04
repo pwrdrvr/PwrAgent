@@ -187,6 +187,7 @@ import {
   groupCodexNativeSubAgents,
   isCodexNativeSubAgentPlaceholderTask,
   isCodexNativeSubAgentTool,
+  isPersistedNativeSubAgentRow,
   mapCodexNativeSubAgentStatus,
   nativeSubAgentRowFromCard,
   readCodexNativeAgentState,
@@ -1172,8 +1173,11 @@ export class SubAgentMonitorService {
     thread: AppServerThreadSummary,
     nativeCards: readonly ThreadSubAgentSummary[] | undefined,
   ): Pick<AppServerThreadSummary, "codexNativeSubAgents"> {
+    const now = Date.now();
     const agents = new Map(
-      (thread.codexNativeSubAgents ?? []).map((agent) => [agent.threadId, agent]),
+      (thread.codexNativeSubAgents ?? [])
+        .filter((agent) => !isPersistedNativeSubAgentRow(agent) && isCodexNativeSubAgentVisibleInNavigation(agent, now))
+        .map((agent) => [agent.threadId, agent]),
     );
     for (const card of nativeCards ?? []) {
       if (
@@ -1184,7 +1188,7 @@ export class SubAgentMonitorService {
         continue;
       }
       const agent = nativeSubAgentRowFromCard(card, card.monitorThreadId);
-      if (isCodexNativeSubAgentVisibleInNavigation(agent, Date.now())) {
+      if (isCodexNativeSubAgentVisibleInNavigation(agent, now)) {
         agents.set(agent.threadId, agent);
       }
     }
