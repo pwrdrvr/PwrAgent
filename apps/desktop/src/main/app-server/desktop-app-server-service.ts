@@ -5783,8 +5783,15 @@ class DesktopAppServerService {
    * `marked_done` prerequisite is marked done, which may wake its thread.
    * Undo Settle does not bring the stopped wakes back.
    */
-  async releaseSettledThreads(threads: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
-    if (!threads.length || !getAppStateMode()) return;
+  async releaseSettledThreads(requested: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
+    if (!requested.length || !getAppStateMode()) return;
+    // The release runs after Settle answers. An Undo, Unsettle or turn start
+    // since then un-settled the tray, and that tray keeps everything.
+    const threads: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+    for (const thread of requested) {
+      if (await this.isFiledAway(thread)) threads.push(thread);
+    }
+    if (!threads.length) return;
     const readers = this.pendingWakeReaders();
     const stoppers = this.pendingWakeStoppers();
     for (const thread of threads) {
@@ -5808,6 +5815,25 @@ class DesktopAppServerService {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  /**
+   * The thread or a local ancestor is settled. Follows this owner's parent
+   * links, as un-settling a working tray does, up to the 32-level budget.
+   */
+  private async isFiledAway(thread: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
+    const store = this.getOverlayStore();
+    const seen = new Set<string>();
+    let current: { backend: AppServerBackendKind; threadId: string } | undefined = thread;
+    while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+      seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+      const overlay = await store.getThreadOverlayState(current);
+      if (overlay?.settledAt !== undefined) return true;
+      current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
+        ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
+        : undefined;
+    }
+    return false;
   }
 
   /** Each wake source's own stop, for a thread this instance owns. */

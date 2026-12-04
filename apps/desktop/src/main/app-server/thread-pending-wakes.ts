@@ -569,18 +569,31 @@ const SETTLE_STOPPED_WAKE_KINDS: ReadonlySet<ThreadPendingWakeKind> = new Set(["
 
 /**
  * Settle files the thread away, so every wake that would start a turn on it
- * and un-settle it stops through its own source's cancel path. Returns the
- * stops that failed; one already gone is not a failure.
+ * and un-settle it stops through its own source's cancel path. A
+ * compaction-recovery hook stays: it fires only after a compaction, which
+ * needs a turn that already un-settled the thread. Returns the stops that
+ * failed; one already gone is not a failure.
  */
 export async function stopSettledThreadWakes(
   readers: ThreadPendingWakeReaders,
   stoppers: ThreadPendingWakeStoppers,
   thread: PendingWakeThread,
 ): Promise<Array<{ key: string; message: string }>> {
-  const { wakes } = await buildThreadPendingWakes(readers, thread, { endedLimit: 0 });
+  // Only the sources Settle stops are read; Settle Unpinned… runs this for
+  // up to a thousand trays.
+  const { wakes } = await buildThreadPendingWakes({
+    ...readers,
+    autoFix: async () => [],
+    monitorWakesTripped: () => false,
+    backendTasks: async () => [],
+    backendWakes: () => [],
+    hold: async () => undefined,
+    heldEntries: () => [],
+  }, thread, { endedLimit: 0 });
   const failed: Array<{ key: string; message: string }> = [];
   for (const wake of wakes) {
     if (!SETTLE_STOPPED_WAKE_KINDS.has(wake.kind)) continue;
+    if (wake.kind === "dependency" && wake.dependency.conditions.every(({ when }) => when === "compaction_completed")) continue;
     const result = await stopThreadPendingWake(stoppers, thread, wake.key);
     if (!result.ok && result.error.code !== "not_found") failed.push({ key: wake.key, message: result.error.message });
   }

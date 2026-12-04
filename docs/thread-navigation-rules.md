@@ -215,9 +215,14 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     milestone on that thread, such as its PR merging, keeps watching.
     Settle Unpinned… and Undo of an Unsettle release the same way.
   - A settled thread's checkout skips Hibernate idle checkouts' idle window
-    ten minutes after Settle, so the next sweep can hibernate it. Every other
-    hibernation protection still applies, and the restore-on-send setting
-    brings it back.
+    ten minutes after Settle, so the next sweep can hibernate it. Only the
+    thread that holds `settledAt` skips it; a sub-thread in its tray with its
+    own checkout keeps the idle window. Every other hibernation protection
+    still applies, and the restore-on-send setting brings it back.
+  - The release runs after Settle answers. A thread an Undo, Unsettle or
+    turn start has un-settled by then keeps its wakes and its dependents'
+    waits. Settle keeps a compaction-recovery hook: it fires only after a
+    compaction, which needs a turn that already un-settled the thread.
   - Settle releases the harness's live session when it is safe to do so.
     Codex uses `thread/unsubscribe` on idle threads. ACP uses `session/close`
     when the runtime can reload the session, one close at a time per worker

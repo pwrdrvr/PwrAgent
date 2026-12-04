@@ -5142,6 +5142,52 @@ describe("app server ipc", () => {
     }
   });
 
+  it("releases only the threads still filed away when Settle's release runs", async () => {
+    const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const appState = await import("../state/app-state");
+    const { openInMemoryStateDb } = await import("./sqlite-test-utils");
+    const db = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(db);
+    const root = { backend: "codex" as const, threadId: "settled-root" };
+    const child = { backend: "codex" as const, threadId: "settled-child" };
+    store.setThreadsSettled({ threads: [root], settled: true, at: 1 });
+    await store.setThreadParent({ ...child, parentThreadId: root.threadId, parentThreadBackend: "codex" });
+    const empty = async () => [];
+    const service = appServerService as unknown as {
+      getOverlayStore: () => typeof store;
+      pendingWakeReaders: () => unknown;
+      pendingWakeStoppers: () => unknown;
+      threadDependencyCoordinator?: unknown;
+    };
+    const overlay = vi.spyOn(service, "getOverlayStore").mockReturnValue(store);
+    const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+    const readers = vi.spyOn(service, "pendingWakeReaders").mockReturnValue({
+      prWatches: empty, prWatchHistory: empty, autoFix: empty, dependencies: empty,
+      scheduledActions: () => ({ actions: [] }), monitors: () => [], monitorWakesTripped: () => false,
+      recentSubAgents: empty, backendTasks: empty, backendWakes: () => [], hold: async () => undefined, heldEntries: () => [],
+    });
+    const stoppers = vi.spyOn(service, "pendingWakeStoppers").mockReturnValue({});
+    const previous = service.threadDependencyCoordinator;
+    const markSettledPrerequisitesDone = vi.fn(async () => undefined);
+    service.threadDependencyCoordinator = { markSettledPrerequisitesDone };
+    try {
+      // A sub-thread is filed away with its settled parent; an unsettled thread is not.
+      await appServerService.releaseSettledThreads([root, child, { backend: "codex", threadId: "never-settled" }]);
+      expect(markSettledPrerequisitesDone).toHaveBeenCalledExactlyOnceWith([root, child]);
+      // An Undo or turn start before the release ran un-settled the tray: it keeps everything.
+      store.setThreadsSettled({ threads: [root], settled: false, at: 2 });
+      markSettledPrerequisitesDone.mockClear();
+      readers.mockClear();
+      await appServerService.releaseSettledThreads([root, child]);
+      expect(markSettledPrerequisitesDone).not.toHaveBeenCalled();
+      expect(readers).not.toHaveBeenCalled();
+    } finally {
+      service.threadDependencyCoordinator = previous;
+      stoppers.mockRestore(); readers.mockRestore(); mode.mockRestore(); overlay.mockRestore(); db.close();
+    }
+  });
+
   it("lists, explains, and stops PR watches over thread:prWatches, and sends a peer's to its owner", async () => {
     const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
     const { appServerService } = await import("../shell/ipc/app-server");
