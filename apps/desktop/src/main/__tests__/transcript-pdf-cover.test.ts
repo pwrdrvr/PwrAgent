@@ -87,6 +87,43 @@ describe("transcript PDF covers", () => {
   });
 });
 
+// The default app picks its handler by name: a retained file that only starts
+// with "%PDF-" must not open unless it is named .pdf, even through a link.
+// Model-based search found `tool.sh` with a "%PDF-" prefix resolving for
+// opening; covers and the Files window's byte read still accept any name.
+describe("opening a retained PDF in the default app", () => {
+  const signed = Buffer.from("%PDF-1.7\necho hi\n");
+
+  it.each([
+    ["sticker.pdf", true],
+    ["SCAN.PDF", true],
+    ["tool.sh", false],
+    ["run.command", false],
+    ["Jeep", false],
+    ["report.pdf.command", false],
+    ["page.html", false],
+  ])("%s opens: %s", async (name, opens) => {
+    const retained = await storeThreadAsset(owner, signed, name);
+    const resolved = resolveRetainedTranscriptPdf({ path: retained });
+    if (opens) {
+      // Resolved through realpath, so compare the name the default app sees.
+      await expect(resolved.then((opened) => path.basename(opened))).resolves.toBe(name);
+    } else {
+      await expect(resolved).rejects.toThrow("Only a retained file named .pdf opens in the default app.");
+    }
+    // The viewer's byte read does not depend on the name.
+    await expect(readRetainedTranscriptPdf({ path: retained })).resolves.toBeDefined();
+  });
+
+  it("judges a link by the file it resolves to", async () => {
+    const script = await storeThreadAsset(owner, signed, "run.command");
+    const alias = path.join(path.dirname(script), "alias.pdf");
+    await symlink(script, alias);
+    await expect(resolveRetainedTranscriptPdf({ path: alias }))
+      .rejects.toThrow("Only a retained file named .pdf opens in the default app.");
+  });
+});
+
 describe("retained transcript PDF reads", () => {
   it("returns the retained copy's exact bytes", async () => {
     const bytes = await readFile(jeepStickerPageFixture);

@@ -174,7 +174,8 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
       ? () => {
           void openFileViewer({
             context: fileViewerContext ?? FALLBACK_FILE_VIEWER_CONTEXT,
-            file: { path: filePath, label: filePart.name },
+            // A cover proved the bytes are a PDF, whatever the retained name.
+            file: { path: filePath, label: filePart.name, viewerKind: "pdf" },
           }).catch((error: unknown) => {
             console.error("Failed to open the PDF in the Files window", error);
           });

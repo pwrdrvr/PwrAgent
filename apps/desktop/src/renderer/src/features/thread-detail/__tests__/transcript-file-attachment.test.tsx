@@ -71,7 +71,7 @@ describe("TranscriptFileAttachment", () => {
 
     expect(openMarkdownFileViewer).toHaveBeenCalledWith({
       context: fileViewerContext,
-      file: { path: retainedPdf, label: "Resume.pdf" },
+      file: { path: retainedPdf, label: "Resume.pdf", viewerKind: "pdf" },
     });
     expect(openTranscriptPdf).not.toHaveBeenCalled();
     // The viewer reads the bytes itself; the card only names the file.

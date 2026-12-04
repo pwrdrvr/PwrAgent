@@ -277,6 +277,41 @@ describe("MarkdownFilesWindow with a PDF", () => {
     expect(openTranscriptPdf).toHaveBeenCalledWith({ path: retainedPdf });
   });
 
+  it("shows a sent PDF retained without a .pdf name, which the card marks as a PDF", async () => {
+    // Model-based search: the card opened an extensionless retained PDF (a
+    // Composer-sent "Jeep"), and the window sent it to the text read, which
+    // refuses it. The card's kind hint now routes it to the PDF read.
+    const pdf = fakePdfRuntime(1);
+    fake.load = async () => pdf.runtime;
+    const jeep = "/profiles/test/state/thread-assets/claude/t1/abc/Jeep";
+    const readMarkdownFile = vi.fn(async () => ({ path: jeep, content: "" }));
+    const readTranscriptPdf = vi.fn(async () => ({ data: new Uint8Array() }));
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    window.location.hash = "#files/claude%3At1";
+    (window as Window & { pwragent?: DesktopApi }).pwragent = {
+      onMarkdownFileViewerSnapshotChanged: () => () => undefined,
+      openTranscriptPdf,
+      readMarkdownFile,
+      readTranscriptPdf,
+      readMarkdownFileViewerSnapshot: async () => ({
+        snapshot: {
+          context: { key: "claude:t1", title: "Files" },
+          files: [{ path: jeep, label: "Jeep", viewerKind: "pdf" }],
+          selectedPath: jeep,
+        },
+      }),
+    };
+
+    const { container } = render(<MarkdownFilesWindow />);
+
+    expect(await screen.findByText("Page 1 of 1")).toBeInTheDocument();
+    expect(readTranscriptPdf).toHaveBeenCalledWith({ path: jeep });
+    expect(readMarkdownFile).not.toHaveBeenCalled();
+    expect(container.querySelector(".file-viewer-header__kind")).toHaveTextContent("PDF");
+    // The default app opens only a file named .pdf, so the window does not offer it.
+    expect(screen.queryByRole("button", { name: /Open in default app/ })).not.toBeInTheDocument();
+  });
+
   it("does not read a peer's PDF from the viewing instance", async () => {
     const pdf = fakePdfRuntime();
     fake.load = async () => pdf.runtime;

@@ -3235,6 +3235,12 @@ export type ResolveTranscriptFilesResponse = {
 export type MarkdownFileViewerFile = {
   path: string;
   label: string;
+  /**
+   * Set when the opener already knows the file is a PDF, such as a sent PDF
+   * retained under a name without `.pdf`. The viewer still reads it only
+   * through the retained-PDF read, which checks the bytes.
+   */
+  viewerKind?: "pdf";
   line?: number;
   endLine?: number;
   column?: number;

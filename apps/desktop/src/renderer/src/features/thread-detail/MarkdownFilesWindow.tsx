@@ -33,7 +33,7 @@ export function MarkdownFilesWindow() {
     (file) => file.path === snapshot.selectedPath,
   ) ?? snapshot?.files[0];
   const selectedPath = selectedFile?.path;
-  const viewerKind = fileViewerKind(selectedPath ?? "") ?? "markdown";
+  const viewerKind = selectedFile?.viewerKind ?? fileViewerKind(selectedPath ?? "") ?? "markdown";
   // A PDF has its own owner-side read; it never goes through the text read.
   const pdfSelected = viewerKind === "pdf";
   const previewKind: FilePreviewKind = pdfSelected ? "markdown" : viewerKind;
@@ -235,7 +235,8 @@ export function MarkdownFilesWindow() {
                       kind={previewKind}
                     />
                   ) : null}
-                  {pdfSelected && selectedFile && openTranscriptPdf ? (
+                  {/* The default app opens only a file named .pdf. */}
+                  {pdfSelected && selectedFile && openTranscriptPdf && /\.pdf$/i.test(selectedFile.path) ? (
                     <button
                       type="button"
                       className="markdown-files-window__icon-button tooltip-target"

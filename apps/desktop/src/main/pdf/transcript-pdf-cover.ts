@@ -53,9 +53,20 @@ async function resolveRetainedPdf(candidatePath: unknown): Promise<RetainedPdf> 
   }
 }
 
-/** The checked location of a retained PDF, for opening it in the default app. */
+/**
+ * The checked location of a retained PDF, for opening it in the default app.
+ * The default app is chosen by the file's name, not its bytes: a retained
+ * `run.command` or `tool.sh` that merely starts with "%PDF-" would run as a
+ * script. So opening also requires the resolved file to be named `.pdf`. A
+ * PDF retained under another name still renders its cover and opens in the
+ * Files window, which reads its bytes instead.
+ */
 export async function resolveRetainedTranscriptPdf(request: { path?: unknown }): Promise<string> {
-  return (await resolveRetainedPdf(request?.path)).resolvedPath;
+  const { resolvedPath } = await resolveRetainedPdf(request?.path);
+  if (path.extname(resolvedPath).toLowerCase() !== ".pdf") {
+    throw new Error("Only a retained file named .pdf opens in the default app.");
+  }
+  return resolvedPath;
 }
 
 // Retained copies are immutable, so a resolved path names one cover forever.
