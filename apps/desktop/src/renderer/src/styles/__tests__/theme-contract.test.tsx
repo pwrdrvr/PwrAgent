@@ -3009,6 +3009,24 @@ describe("Tangerine Terminal theme contract", () => {
     expect(tableActionsRule).not.toContain("position: absolute;");
     expect(tableActionsRule).not.toContain("right:");
 
+    // After other prose, the toolbar floats above the table's top edge
+    // instead of reserving a row, so the gap before a table matches the gap
+    // between paragraphs. It must stay outside the table (bottom: 100%),
+    // opaque, and inert while hidden so it never blocks the prose under it.
+    const overlaySelector =
+      ".thread-markdown > .thread-markdown__table-frame:not(:first-child) > .thread-markdown__table-actions {";
+    const overlayStart = css.indexOf(overlaySelector);
+    expect(overlayStart).toBeGreaterThan(-1);
+    const overlayRule = css.slice(overlayStart, css.indexOf("\n  }", overlayStart));
+    const overlayMedia = css.slice(css.lastIndexOf("@media", overlayStart), overlayStart);
+    expect(overlayMedia).toMatch(/^@media \(hover: hover\) \{/);
+    expect(overlayRule).toContain("position: absolute;");
+    expect(overlayRule).toContain("bottom: 100%;");
+    expect(overlayRule).toContain("inset-inline-end: 0;");
+    expect(overlayRule).toContain("background: var(--bg-panel-elevated);");
+    expect(overlayRule).toContain("pointer-events: none;");
+    expect(overlayRule).not.toMatch(/\n\s*top:/);
+
     const pinActionVisibleRule = extractRuleBody(
       css,
       ".thread-markdown__table-frame:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"])\n  .thread-markdown__table-action--pin",

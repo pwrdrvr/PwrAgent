@@ -36073,9 +36073,10 @@ ul.transcript-message__list > li::marker {
   max-width: 100%;
 }
 
-/* A row above the table, at its inline end. It used to float over the
-   table's top corner, where it covered the last column's header. The row
-   keeps its height while hidden, so revealing it moves nothing. */
+/* A row above the table, at its inline end, never over the header row. This
+   in-flow row is the fallback: it keeps its height while hidden, so revealing
+   it moves nothing. A table that follows other prose floats it instead (see
+   the overlay rule below). */
 .thread-markdown__table-actions {
   display: flex;
   align-items: center;
@@ -36090,6 +36091,38 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__table-frame:focus-within > .thread-markdown__table-actions,
 .thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
   opacity: 1;
+}
+
+/* After other prose, the reserved row tripled the gap before every table.
+   Float the toolbar instead: opaque, flush against the table's top edge, over
+   the end of the block above. The table keeps the normal block gap. A table
+   that opens its container keeps the row, because nothing above it is
+   prose (a message header or a dialog edge), and so do touch devices, where
+   the toolbar is always shown. */
+@media (hover: hover) {
+  .thread-markdown > .thread-markdown__table-frame:not(:first-child) {
+    position: relative;
+  }
+
+  .thread-markdown > .thread-markdown__table-frame:not(:first-child) > .thread-markdown__table-actions {
+    position: absolute;
+    bottom: 100%;
+    inset-inline-end: 0;
+    z-index: 4;
+    margin-bottom: 0;
+    padding: 2px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-panel-elevated);
+    pointer-events: none;
+  }
+
+  .thread-markdown > .thread-markdown__table-frame:not(:first-child):is(:hover, :focus-within)
+    > .thread-markdown__table-actions,
+  .thread-markdown > .thread-markdown__table-frame:not(:first-child)
+    > .thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
+    pointer-events: auto;
+  }
 }
 
 .thread-markdown__table-action {
