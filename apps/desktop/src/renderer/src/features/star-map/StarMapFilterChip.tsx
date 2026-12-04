@@ -1,4 +1,18 @@
+import { useEffect, useRef } from "react";
+import type { NavigationReactionFilter } from "@pwragent/shared/contracts/navigation";
 import {
+  isNavigationReactionFilterActive,
+  navigationReactionFilterEmoji,
+  navigationReactionFilterState,
+  navigationReactionKey,
+} from "@pwragent/shared/navigation-reaction-filter";
+import {
+  type BridgedHoverCard,
+  elementRect,
+  sidebarPrCardBridge,
+} from "../../lib/hover-card-bridge";
+import {
+  type AttentionCardOptions,
   AttentionReviewReadout,
   AttentionTurnReadouts,
   describeAttentionCounts,
@@ -29,6 +43,8 @@ type StarMapFilterChipProps = {
   attention?: StarMapAttentionCounts;
   /** Whether this map fronts any peer at all; see the indicators below. */
   showRemoteTurns?: boolean;
+  /** Emoji chips rendered on the Attention chip's hover card. */
+  reactions?: AttentionCardOptions["reactions"];
   onCycle: () => void;
   /**
    * Dropped from the strip because the band ran out of room for it. The
@@ -103,22 +119,48 @@ function StarMapAttentionFilterChip(
     unknownRemote: props.attentionKnown?.remote === false,
     unknownReview: props.attentionKnown?.unread === false,
   };
+  const enterable = props.reactions !== undefined;
+  const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
   const { card, tooltip } = useAttentionHoverCard({
     ...counts,
     title: props.definition.label,
     caption: "Threads in progress or unread",
     reviewLabel: "Unread",
     footer: `Click to ${chrome.next}`,
+    reactions: props.reactions,
+    interactive: enterable ? {
+      onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
+      onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
+      // Fill the gap between the chip and its card so moving the pointer
+      // down into the emoji chips crosses straight in.
+      bridge: true,
+    } : undefined,
     // Inside `.star-map-window`: the same explicit layer the map's other
     // body-portaled tooltips carry (see `.star-map-card__tooltip`).
     className: "attention-card star-map-card__tooltip",
   });
+  bridgeCardRef.current.hide = tooltip.hide;
+  bridgeCardRef.current.getRect = () => elementRect(tooltip.getElement());
+  const tooltipVisible = tooltip.visible;
+  useEffect(() => {
+    if (!enterable) return;
+    const bridged = bridgeCardRef.current;
+    if (tooltipVisible) sidebarPrCardBridge.shown(bridged);
+    else sidebarPrCardBridge.hidden(bridged);
+  }, [enterable, tooltipVisible]);
+  useEffect(() => {
+    const bridged = bridgeCardRef.current;
+    return () => sidebarPrCardBridge.hidden(bridged);
+  }, []);
+  const reactionFilterActive = isNavigationReactionFilterActive(props.reactions?.filter);
 
   return (
     <>
       <button
         type="button"
-        className={`${chrome.className} star-map__filter-chip--attention`}
+        className={`${chrome.className} star-map__filter-chip--attention${
+          reactionFilterActive ? " is-reaction-filtered" : ""
+        }`}
         tabIndex={chrome.tabIndex}
         aria-hidden={chrome.ariaHidden}
         // The card's consequence lines exist nowhere else — without this
@@ -132,8 +174,17 @@ function StarMapAttentionFilterChip(
           props.onCycle();
         }}
         onFocus={(event) => tooltip.show(event.currentTarget, card)}
-        onMouseEnter={(event) => tooltip.show(event.currentTarget, card)}
-        onMouseLeave={tooltip.hide}
+        onMouseEnter={(event) => {
+          if (enterable) sidebarPrCardBridge.enterTrigger(bridgeCardRef.current, event.currentTarget, 0);
+          tooltip.show(event.currentTarget, card);
+        }}
+        onMouseLeave={() => {
+          if (enterable && tooltip.visible) {
+            sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current);
+            return;
+          }
+          tooltip.hide();
+        }}
       >
         <ExcludeMark state={chrome.state} />
         {/* The tab's own layout: turns stacked in one column, the cookie
@@ -145,7 +196,7 @@ function StarMapAttentionFilterChip(
             counts,
             formatUnreadThreadCount,
             "Unread count unavailable",
-          )}`}
+          )}${describeReactionFilter(props.reactions?.filter)}`}
           className="star-map__filter-signals"
         >
           <AttentionTurnReadouts
@@ -156,6 +207,7 @@ function StarMapAttentionFilterChip(
           />
           <AttentionReviewReadout count={counts.review} unknown={counts.unknownReview} />
         </span>
+        <ActiveReactionBadges filter={props.reactions?.filter} />
       </button>
       {tooltip.tooltipNode}
     </>
@@ -211,4 +263,38 @@ function ExcludeMark(props: { state: StarMapFilterState }) {
 /** "3 unread" — the chip's third count, as the old label read it out. */
 function formatUnreadThreadCount(count: number): string {
   return `${count} unread`;
+}
+
+function describeReactionFilter(filter: NavigationReactionFilter | undefined): string {
+  if (!isNavigationReactionFilterActive(filter)) return "";
+  const parts: string[] = [];
+  if (filter?.include?.length) parts.push(`showing ${filter.include.join(" ")}`);
+  if (filter?.exclude?.length) parts.push(`hiding ${filter.exclude.join(" ")}`);
+  return `, filtered by emoji (${parts.join(", ")})`;
+}
+
+/** Compact inline summary of active emoji filters on the Attention chip. */
+function ActiveReactionBadges(props: { filter: NavigationReactionFilter | undefined }) {
+  const emojis = navigationReactionFilterEmoji(props.filter);
+  if (!emojis.length) return null;
+  const shown = emojis.slice(0, 2);
+  const overflow = emojis.length - shown.length;
+  return (
+    <span className="star-map__filter-reactions" aria-hidden="true">
+      {shown.map((emoji) => {
+        const excluded = navigationReactionFilterState(props.filter, emoji) === "exclude";
+        return (
+          <span
+            key={navigationReactionKey(emoji)}
+            className={`star-map__filter-reaction${excluded ? " star-map__filter-reaction--exclude" : ""}`}
+            data-emoji-badge-state={excluded ? "exclude" : "include"}
+          >
+            {excluded ? <span className="star-map__filter-mark">−</span> : null}
+            <span className="star-map__filter-reaction-glyph">{emoji}</span>
+          </span>
+        );
+      })}
+      {overflow > 0 ? <span className="star-map__filter-reaction-more">+{overflow}</span> : null}
+    </span>
+  );
 }

@@ -4,8 +4,10 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   NavigationDirectoryRow,
   NavigationQueryRequest,
+  NavigationReactionFilter,
   NavigationStarMapFilterSelection,
 } from "@pwragent/shared/contracts/navigation";
+import { normalizeNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { NavigationWindowQueries, type NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
 import { threadProjectKey } from "./star-map-projects";
@@ -26,6 +28,7 @@ export function useStarMapProjectPages(params: {
   localInstanceId: string;
   descriptors: ReadonlyMap<string, readonly NavigationDirectoryRow[]>;
   filters: NavigationStarMapFilterSelection;
+  reactions?: NavigationReactionFilter;
 }) {
   const api = params.desktopApi;
   const active = params.active ?? true;
@@ -72,23 +75,26 @@ export function useStarMapProjectPages(params: {
   const demandKey = JSON.stringify(params.enabled ? [...params.descriptors].flatMap(([owner, projects]) =>
     projects.map((project) => [owner, project.key])) : []);
   const filterKey = JSON.stringify(params.filters);
+  const reactionsKey = JSON.stringify(normalizeNavigationReactionFilter(params.reactions) ?? null);
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller) return;
     const demand = new Map<string, NavigationQueryRequest>();
+    const filters = JSON.parse(filterKey) as NavigationStarMapFilterSelection;
+    const reactions = JSON.parse(reactionsKey) as NavigationReactionFilter | null;
     for (const [owner, projectKey] of JSON.parse(demandKey) as [string, string][]) {
       owners.current.add(owner === params.localInstanceId ? "" : owner);
       demand.set(starMapProjectResource(owner, projectKey), {
         protocol: 2, consumer: "star-map", pageSize: 10,
         attentionView: { id: viewId, promoteOnTurnEnd: true },
         ...(owner !== params.localInstanceId ? { federationTarget: { scope: "remote" as const, instanceId: owner } } : {}),
-        query: { kind: "star-map", projectKey, filters: JSON.parse(filterKey) as NavigationStarMapFilterSelection },
+        query: { kind: "star-map", projectKey, filters, ...(reactions ? { reactions } : {}) },
       });
     }
     if (!active) controller.setVisible(false);
     controller.setDemand(demand);
     controller.setVisible(active);
-  }, [active, api, demandKey, filterKey, params.localInstanceId, viewId]);
+  }, [active, api, demandKey, filterKey, reactionsKey, params.localInstanceId, viewId]);
   useEffect(() => {
     const controller = controllerRef.current;
     if (!active || !controller) return;

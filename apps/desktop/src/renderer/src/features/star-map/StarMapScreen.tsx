@@ -23,8 +23,15 @@ import {
 import {
   buildThreadIdentityKey,
   type NavigationIdentity,
+  type NavigationReactionFacet,
+  type NavigationReactionFilter,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import {
+  isNavigationReactionFilterActive,
+  mergeNavigationReactionFacets,
+  normalizeNavigationReactionFilter,
+} from "@pwragent/shared/navigation-reaction-filter";
 import {
   formatFederationPeerDisplayLabel,
   formatFederationPeerDisplayLabelParts,
@@ -100,6 +107,7 @@ import {
 import {
   addAttentionCounts,
   addFilterMatchCounts,
+  countAttentionReactionFacets,
   countAttentionSignals,
   countFilterMatches,
   cycleFilterState,
@@ -624,6 +632,14 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const celestialIcons = useCelestialIcons({ desktopApi: props.desktopApi });
   const [filterSelection, setFilterSelection] =
     useState<StarMapFilterSelection>(() => readStoredFilterSelection());
+  const [reactionFilter, setReactionFilter] =
+    useState<NavigationReactionFilter | undefined>(undefined);
+  const handleReactionFilterChange = useCallback(
+    (next: NavigationReactionFilter | undefined) => {
+      setReactionFilter(normalizeNavigationReactionFilter(next));
+    },
+    [],
+  );
   const [viewportSize, setViewportSize] = useState<{
     width: number;
     height: number;
@@ -1368,6 +1384,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     enabled: localRowsAreOwnerMatched,
     active,
     filters: filterSelection,
+    reactions: reactionFilter,
     demandedIdentities: demandedLocalIdentities,
   });
   const localThreads = props.localThreads ?? localFeed.threads;
@@ -1378,6 +1395,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     enabled: active,
     demandedIdentitiesByInstance,
     filters: filterSelection,
+    reactions: reactionFilter,
     refreshNonce: remoteRefreshNonce,
   });
   const projectDescriptorsByInstance = useMemo(() => {
@@ -1388,6 +1406,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const projectPages = useStarMapProjectPages({
     desktopApi: props.desktopApi, enabled: orbitMode || projectsMode, active,
     localInstanceId, descriptors: projectDescriptorsByInstance, filters: filterSelection,
+    reactions: reactionFilter,
   });
   useEffect(() => {
     const pageError = [...projectPages.state.resources.values()]
@@ -1589,6 +1608,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
               || !isRemoteFederationTarget(thread.federation.ref.target),
           ),
           selection: filterSelection,
+          reactions: reactionFilter,
           sessionKeys: props.sessionKeys,
           summonedKeys,
         }),
@@ -1603,6 +1623,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
               .map((thread) => [buildThreadIdentityKey(thread.source, thread.id), thread])).values()],
             ownerMatched: true,
             selection: filterSelection,
+            reactions: reactionFilter,
             // Peers get the session keys too. Withholding them dropped
             // half of `isThreadActive` for every remote thread — a peer's
             // turn could only register through `threadStatus`, so the
@@ -1652,6 +1673,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     localThreads,
     localRowsAreOwnerMatched,
     props.sessionKeys,
+    reactionFilter,
     remote,
     renamedTitles,
     summonedKeys,
@@ -2094,10 +2116,12 @@ export function StarMapScreen(props: StarMapScreenProps) {
       ),
     [attentionByInstance],
   );
-  const hasFilterSelection = Object.keys(filterSelection).length > 0;
+  const reactionFilterActive = isNavigationReactionFilterActive(reactionFilter);
+  const hasFilterSelection = Object.keys(filterSelection).length > 0 || reactionFilterActive;
 
   const clearFilters = useCallback(() => {
     setFilterSelection({});
+    setReactionFilter(undefined);
     writeStoredFilterSelection({});
   }, []);
 
@@ -2121,6 +2145,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const filterCounts = useMemo(() => {
     let counts = localFeed.facets?.matches ?? countFilterMatches({
       selection: filterSelection,
+      reactions: reactionFilter,
       sessionKeys: props.sessionKeys,
       threads: (localRowsAreOwnerMatched ? [] : localThreads).filter(
         (thread) =>
@@ -2132,7 +2157,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
       counts = addFilterMatchCounts(counts, facets.matches);
     }
     return counts;
-  }, [filterSelection, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
+  }, [filterSelection, reactionFilter, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
 
   /**
    * The Attention chip's two indicators.
@@ -2145,6 +2170,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const attentionCounts = useMemo(() => {
     let counts = localFeed.facets ? { activeLocal: localFeed.facets.active, activeRemote: 0, unread: localFeed.facets.unread } : countAttentionSignals({
       selection: filterSelection,
+      reactions: reactionFilter,
       sessionKeys: props.sessionKeys,
       threads: (localRowsAreOwnerMatched ? [] : localThreads).filter(
         (thread) =>
@@ -2156,7 +2182,42 @@ export function StarMapScreen(props: StarMapScreenProps) {
       counts = addAttentionCounts(counts, { activeLocal: 0, activeRemote: facets.active, unread: facets.unread });
     }
     return counts;
+  }, [filterSelection, reactionFilter, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
+
+  // Sum per-instance emoji counts over the map's Attention population, matching
+  // `facetsByInstance`. Peers on older builds omit `attentionReactions`, so
+  // fall back to counting their loaded Attention rows.
+  const attentionReactionFacets = useMemo(() => {
+    const localFacets = localFeed.facets?.attentionReactions ?? countAttentionReactionFacets({
+      selection: filterSelection,
+      sessionKeys: props.sessionKeys,
+      threads: (localRowsAreOwnerMatched && localFeed.facets === undefined ? [] : localThreads).filter(
+        (thread) =>
+          !thread.federation
+          || !isRemoteFederationTarget(thread.federation.ref.target),
+      ),
+    });
+    const lists: Array<readonly NavigationReactionFacet[] | undefined> = [localFacets];
+    for (const [instanceId, facets] of remote.facetsByInstance) {
+      lists.push(
+        facets.attentionReactions ?? countAttentionReactionFacets({
+          selection: filterSelection,
+          sessionKeys: props.sessionKeys,
+          threads: remote.threadsByInstance.get(instanceId) ?? [],
+        }),
+      );
+    }
+    return mergeNavigationReactionFacets(lists);
   }, [filterSelection, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
+
+  const attentionReactions = useMemo(
+    () => ({
+      facets: attentionReactionFacets,
+      filter: reactionFilter,
+      onChange: handleReactionFilterChange,
+    }),
+    [attentionReactionFacets, handleReactionFilterChange, reactionFilter],
+  );
 
   /**
    * Whether the Attention chip draws its remote-turn readout.
@@ -2194,12 +2255,13 @@ export function StarMapScreen(props: StarMapScreenProps) {
       if (
         filterCounts[definition.key] === 0
         && filterSelection[definition.key] === undefined
+        && !(definition.key === "attention" && reactionFilterActive)
       ) {
         droppable.add(index);
       }
     });
     return droppable;
-  }, [filterCounts, filterSelection, facetCountsKnown]);
+  }, [filterCounts, filterSelection, facetCountsKnown, reactionFilterActive]);
 
   useLayoutEffect(() => {
     const band = bandRef.current;
@@ -2269,7 +2331,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     return () => observer.disconnect();
     // Counts and selection change chip widths and what may be dropped, so
     // both have to re-measure.
-  }, [droppableFilters, filterCounts, hasFilterSelection]);
+  }, [droppableFilters, filterCounts, hasFilterSelection, reactionFilter]);
 
   const lanes = useMemo(() => {
     const result = new Map<
@@ -4979,6 +5041,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
       }
       if (changes.clearFilters || changes.filters) {
         setFilterSelection(nextFilters);
+        if (changes.clearFilters) setReactionFilter(undefined);
         writeStoredFilterSelection(nextFilters);
       }
       agentViewBaseRef.current = {
@@ -7015,6 +7078,9 @@ export function StarMapScreen(props: StarMapScreenProps) {
                   definition.key === "attention" ? attentionCounts : undefined
                 }
                 showRemoteTurns={showRemoteTurns}
+                reactions={
+                  definition.key === "attention" ? attentionReactions : undefined
+                }
                 dropped={filterFit === "reduced" && droppableFilters.has(index)}
                 onCycle={() => cycleFilter(definition.key)}
               />
@@ -7036,6 +7102,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
             attentionKnown={attentionCountsKnown}
             attention={attentionCounts}
             showRemoteTurns={showRemoteTurns}
+            reactions={attentionReactions}
             onCycle={cycleFilter}
             onClear={clearFilters}
           />

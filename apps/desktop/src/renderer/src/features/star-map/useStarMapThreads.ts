@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import {
   NAVIGATION_QUERY_PROTOCOL_VERSION,
   type NavigationCounts,
+  type NavigationReactionFilter,
   type NavigationStarMapFacetCounts,
   type NavigationStarMapFilterSelection,
   type NavigationDirectoryRow,
@@ -11,6 +12,7 @@ import {
   type NavigationQueryRequest,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { normalizeNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
 import { type FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { navigationGeometryBudget, navigationExactRowsBudget, navigationAttentionRowsBudget } from "../../lib/navigation-metadata-budget";
@@ -71,13 +73,17 @@ function attentionRequest(params: {
   cursor?: string;
   instanceId: string;
   filters?: NavigationStarMapFilterSelection;
+  reactions?: NavigationReactionFilter;
   attentionView?: NavigationQueryRequest["attentionView"];
 }): NavigationQueryRequest {
+  const reactions = normalizeNavigationReactionFilter(params.reactions);
   return {
     protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
     consumer: "star-map",
     federationTarget: { scope: "remote", instanceId: params.instanceId },
-    query: params.filters ? { kind: "star-map", filters: params.filters } : { kind: "lens", lens: "attention" },
+    query: params.filters
+      ? { kind: "star-map", filters: params.filters, ...(reactions ? { reactions } : {}) }
+      : { kind: "lens", lens: "attention", ...(reactions ? { reactions } : {}) },
     attentionView: params.attentionView,
     pageSize: STAR_MAP_FIRST_PAGE_ROWS,
     cursor: params.cursor,
@@ -151,6 +157,7 @@ export function useStarMapThreads(params: {
   peers: readonly FederationPeerSummary[];
   enabled: boolean;
   filters?: NavigationStarMapFilterSelection;
+  reactions?: NavigationReactionFilter;
   attentionPromoteOnTurnEnd?: boolean;
   demandedIdentitiesByInstance?: ReadonlyMap<
     string,
@@ -187,7 +194,16 @@ export function useStarMapThreads(params: {
   }, [viewId]);
   const attentionView = useMemo(() => ({ id: viewId, promoteOnTurnEnd: params.attentionPromoteOnTurnEnd ?? true }),
     [viewId, params.attentionPromoteOnTurnEnd]);
-  const filters = params.filters;
+  const filtersKey = params.filters === undefined ? undefined : JSON.stringify(params.filters);
+  const filters = useMemo(
+    () => (filtersKey === undefined ? undefined : JSON.parse(filtersKey) as NavigationStarMapFilterSelection),
+    [filtersKey],
+  );
+  const reactionsKey = JSON.stringify(normalizeNavigationReactionFilter(params.reactions) ?? null);
+  const reactions = useMemo(
+    () => (JSON.parse(reactionsKey) as NavigationReactionFilter | null) ?? undefined,
+    [reactionsKey],
+  );
   const [state, setState] = useState<StarMapRemoteThreadState>({
     queriesByInstance: new Map(),
     geometryByInstance: new Map(),
@@ -234,7 +250,7 @@ export function useStarMapThreads(params: {
       await Promise.resolve();
       if (!isCurrent()) return;
       attentionOwnersRef.current.add(instanceId);
-      const request = attentionRequest({ instanceId, filters, attentionView });
+      const request = attentionRequest({ instanceId, filters, reactions, attentionView });
       const selectionKey = JSON.stringify(request.query);
       const cached = stateRef.current.queriesByInstance.get(instanceId);
       const previous = cached?.selectionKey === selectionKey ? cached : undefined;
@@ -329,7 +345,7 @@ export function useStarMapThreads(params: {
       const results = await Promise.allSettled([rows, geometry]);
       for (const result of results) if (result.status === "rejected") throw result.reason;
     },
-    [desktopApi, filters, attentionView, viewId, withQueryConsumer, retainAttentionRows],
+    [desktopApi, filters, reactions, attentionView, viewId, withQueryConsumer, retainAttentionRows],
   );
 
   const fetchFirstPageForGeneration = useCallback((instanceId: string, generation: number, deadlineAt = Date.now() + 10_000): Promise<void> => {
@@ -379,7 +395,7 @@ export function useStarMapThreads(params: {
       let rebaseline = false;
       try {
         page = await withQueryConsumer(instanceId, (consumerId) => desktopApi.getNavigationQueryPage!({
-          ...attentionRequest({ cursor: retained.nextCursor, instanceId, filters, attentionView }), deadlineAt,
+          ...attentionRequest({ cursor: retained.nextCursor, instanceId, filters, reactions, attentionView }), deadlineAt,
         }, consumerId));
       } catch (error) {
         if (!isNavigationCursorExpired(error)) throw error;
@@ -387,7 +403,7 @@ export function useStarMapThreads(params: {
         const anchor = retained.attentionThreads.at(-1);
         rebaseline = true;
         page = await withQueryConsumer(instanceId, (consumerId) => desktopApi.getNavigationQueryPage!({
-          ...attentionRequest({ instanceId, filters, attentionView }), deadlineAt,
+          ...attentionRequest({ instanceId, filters, reactions, attentionView }), deadlineAt,
           ...(anchor ? { anchor: { kind: "thread" as const, ref: {
             backend: anchor.source, threadId: anchor.id, ownerInstanceId: instanceId,
           } } } : {}),
@@ -421,7 +437,7 @@ export function useStarMapThreads(params: {
         return { ...current, queriesByInstance };
       });
     },
-    [desktopApi, filters, attentionView, withQueryConsumer, retainAttentionRows],
+    [desktopApi, filters, reactions, attentionView, withQueryConsumer, retainAttentionRows],
   );
 
   const loadMoreInstance = useCallback((instanceId: string): Promise<void> => {

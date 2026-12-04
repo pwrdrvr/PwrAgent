@@ -2061,8 +2061,14 @@ function normalizeQuery(query: NavigationQuery): NavigationQuery {
   }
 
   if (query.kind === "star-map") {
-    return { kind: "star-map", ...(query.projectKey !== undefined ? { projectKey: query.projectKey } : {}), filters: Object.fromEntries(Object.entries(query.filters)
-      .filter(([, value]) => value !== "neutral").sort(([left], [right]) => left.localeCompare(right))) };
+    const reactions = normalizeNavigationReactionFilter(query.reactions);
+    return {
+      kind: "star-map",
+      ...(query.projectKey !== undefined ? { projectKey: query.projectKey } : {}),
+      filters: Object.fromEntries(Object.entries(query.filters)
+        .filter(([, value]) => value !== "neutral").sort(([left], [right]) => left.localeCompare(right))),
+      ...(reactions ? { reactions } : {}),
+    };
   }
   if (query.kind === "lens" || query.kind === "directory-index") {
     const reactions = query.kind === "lens" ? normalizeNavigationReactionFilter(query.reactions) : undefined;
@@ -2211,6 +2217,7 @@ function starMapSignals(thread: NavigationThreadSummary, index: NavigationQueryI
     unpushed: (thread.gitWorkingState?.unpushedCommits ?? 0) > 0,
     pinned: thread.pinnedRank !== undefined,
     agent: thread.agent !== undefined,
+    ...(thread.reactions?.length ? { reactions: thread.reactions } : {}),
   };
 }
 
@@ -2286,10 +2293,12 @@ function selectQueryThreads(params: {
   }
   if (query.kind === "star-map") {
     const projectKey = query.projectKey ? findDirectory(params.index, query.projectKey)?.key ?? query.projectKey : undefined;
+    const reactions = normalizeNavigationReactionFilter(query.reactions);
     return ordinaryThreads.filter(isStarMapOwnerThread)
       .filter((thread) => projectKey === undefined || starMapProjectKey(thread, params) === projectKey)
-      .filter((thread) => (thread.pinnedRank !== undefined && query.filters.pinned !== "exclude")
+      .filter((thread) => ((thread.pinnedRank !== undefined && query.filters.pinned !== "exclude")
         || passesNavigationStarMapFilters(starMapSignals(thread, params.index), query.filters))
+        && passesNavigationReactionFilter(thread.reactions, reactions))
       .sort((left, right) => {
         if ((left.pinnedRank !== undefined) !== (right.pinnedRank !== undefined)) return left.pinnedRank !== undefined ? -1 : 1;
         return left.pinnedRank !== undefined && right.pinnedRank !== undefined
@@ -3329,6 +3338,7 @@ export function projectNavigationQuery(params: {
         [...new Map(params.index.threads.filter(isStarMapOwnerThread).map((thread) => [threadKey(thread), thread])).values()]
           .map((thread) => starMapSignals(thread, params.index)),
         query.filters,
+        normalizeNavigationReactionFilter(query.reactions),
       ),
     } : {}),
     ...(includeDirectories ? { collectionKind: "directories" as const } : {}),

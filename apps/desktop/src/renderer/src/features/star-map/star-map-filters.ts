@@ -1,4 +1,13 @@
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  buildThreadIdentityKey,
+  type NavigationReactionFacet,
+  type NavigationReactionFilter,
+  type NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  countNavigationReactionFacets,
+  passesNavigationReactionFilter,
+} from "@pwragent/shared/navigation-reaction-filter";
 import { comparePinnedThreads } from "@pwragent/shared/thread-pins";
 import { type StarMapViewFilter, type StarMapViewFilterKey } from "@pwragent/shared/contracts/star-map-tools";
 import { isThreadRemoteWork } from "../navigation/ThreadRowStatus";
@@ -157,6 +166,7 @@ const EMPTY_ATTENTION_COUNTS: StarMapAttentionCounts = Object.freeze({
 
 export function countAttentionSignals(params: {
   selection: StarMapFilterSelection;
+  reactions?: NavigationReactionFilter;
   sessionKeys?: StarMapSessionKeys;
   threads: readonly NavigationThreadSummary[];
 }): StarMapAttentionCounts {
@@ -164,6 +174,7 @@ export function countAttentionSignals(params: {
   const otherFacets = FACETS.filter((facet) => facet !== "attention");
   for (const thread of params.threads) {
     if (thread.archivedAt !== undefined) continue;
+    if (!passesNavigationReactionFilter(thread.reactions, params.reactions)) continue;
     const passesOthers = otherFacets.every((facet) =>
       passesFacet({
         facet,
@@ -181,6 +192,36 @@ export function countAttentionSignals(params: {
     }
   }
   return counts;
+}
+
+/**
+ * Emoji counts over the map's Attention population, counted before the emoji
+ * filter so a chip click never changes a count. Used for local-thread props
+ * and as a fallback for peers on builds that predate `facets.attentionReactions`.
+ */
+export function countAttentionReactionFacets(params: {
+  selection: StarMapFilterSelection;
+  sessionKeys?: StarMapSessionKeys;
+  threads: readonly NavigationThreadSummary[];
+}): NavigationReactionFacet[] {
+  const otherFacets = FACETS.filter((facet) => facet !== "attention");
+  const lists: Array<readonly string[]> = [];
+  for (const thread of params.threads) {
+    if (thread.archivedAt !== undefined || !thread.reactions?.length) continue;
+    const passesOthers = otherFacets.every((facet) =>
+      passesFacet({
+        facet,
+        selection: params.selection,
+        sessionKeys: params.sessionKeys,
+        thread,
+      }),
+    );
+    if (!passesOthers) continue;
+    if (threadMatchesFilter(thread, "attention", params.sessionKeys)) {
+      lists.push(thread.reactions);
+    }
+  }
+  return countNavigationReactionFacets(lists);
 }
 
 export function addAttentionCounts(
@@ -297,6 +338,7 @@ function pinOverridesFilters(
  */
 export function selectFilteredThreads(params: {
   selection: StarMapFilterSelection;
+  reactions?: NavigationReactionFilter;
   /** The owner already matched the complete metadata and assigned order. */
   ownerMatched?: boolean;
   sessionKeys?: StarMapSessionKeys;
@@ -316,18 +358,28 @@ export function selectFilteredThreads(params: {
   const summoned = (thread: NavigationThreadSummary): boolean =>
     summonedKeys !== undefined
     && summonedKeys.has(buildThreadIdentityKey(thread.source, thread.id));
+  // An older owner ignores `query.reactions` and returns the unfiltered map,
+  // so re-apply the emoji rule here even when `ownerMatched` is true. A row
+  // whose reaction list was truncated by the owner keeps the owner's answer.
+  const matchesReactions = (thread: NavigationThreadSummary): boolean =>
+    !params.reactions
+    || (Boolean(params.ownerMatched) && "reactionsTruncated" in thread && thread.reactionsTruncated === true)
+    || passesNavigationReactionFilter(thread.reactions, params.reactions);
   return params.threads
     .filter((thread) => thread.archivedAt === undefined)
     .filter(
       (thread) =>
-        params.ownerMatched
-        || summoned(thread)
-        || pinOverridesFilters(params.selection, thread)
-        || threadPassesFilters({
-          selection: params.selection,
-          sessionKeys: params.sessionKeys,
-          thread,
-        }),
+        summoned(thread)
+        || (
+          (params.ownerMatched
+            || pinOverridesFilters(params.selection, thread)
+            || threadPassesFilters({
+              selection: params.selection,
+              sessionKeys: params.sessionKeys,
+              thread,
+            }))
+          && matchesReactions(thread)
+        ),
     )
     .sort((left, right) => {
       const leftSummoned = summoned(left);
@@ -350,6 +402,7 @@ export function selectFilteredThreads(params: {
  */
 export function countFilterMatches(params: {
   selection: StarMapFilterSelection;
+  reactions?: NavigationReactionFilter;
   sessionKeys?: StarMapSessionKeys;
   threads: readonly NavigationThreadSummary[];
 }): Record<StarMapFilterKey, number> {
@@ -361,6 +414,7 @@ export function countFilterMatches(params: {
     const otherFacets = FACETS.filter((facet) => facet !== definition.facet);
     for (const thread of params.threads) {
       if (thread.archivedAt !== undefined) continue;
+      if (!passesNavigationReactionFilter(thread.reactions, params.reactions)) continue;
       const passesOthers = otherFacets.every((facet) =>
         passesFacet({
           facet,

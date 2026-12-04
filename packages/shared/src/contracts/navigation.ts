@@ -2882,6 +2882,11 @@ export type NavigationStarMapFacetCounts = {
   matches: Record<NavigationStarMapFilterKey, number>;
   active: number;
   unread: number;
+  /**
+   * Emoji carried by the map's Attention population, counted before the
+   * emoji filter so a click never changes a count. Most-used first.
+   */
+  attentionReactions?: NavigationReactionFacet[];
 };
 
 export type NavigationModelInventoryRow = {
@@ -3014,6 +3019,13 @@ export type NavigationQuery =
       /** Primary project geometry key; scopes card continuation to this project. */
       projectKey?: string;
       filters: NavigationStarMapFilterSelection;
+      /**
+       * Narrow the map by emoji, ANDed with the existing facets. The Star Map
+       * sends it from the Attention chip's hover card; the owner filters before
+       * paging. An older owner ignores the field; the viewer then filters the
+       * page itself.
+       */
+      reactions?: NavigationReactionFilter;
     }
   | {
       kind: "star-map-geometry";

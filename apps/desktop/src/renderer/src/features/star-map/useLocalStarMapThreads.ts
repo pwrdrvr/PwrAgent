@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
+  NavigationCounts,
   NavigationDirectoryRow,
   NavigationIdentity,
   NavigationQueryRequest,
+  NavigationReactionFilter,
   NavigationRow,
+  NavigationStarMapFacetCounts,
   NavigationStarMapFilterSelection,
 } from "@pwragent/shared/contracts/navigation";
+import { normalizeNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { navigationGeometryBudget, navigationExactRowsBudget } from "../../lib/navigation-metadata-budget";
 import { navigationQueryEventRequiresRefresh } from "../../lib/navigation-query-events";
@@ -21,19 +25,25 @@ export function useLocalStarMapThreads(params: {
   enabled: boolean;
   active?: boolean;
   filters: NavigationStarMapFilterSelection;
+  reactions?: NavigationReactionFilter;
   demandedIdentities: readonly NavigationIdentity[];
   promoteOnTurnEnd?: boolean;
 }) {
   const active = params.active !== false && params.enabled;
   const id = useId();
   const api = params.desktopApi;
-  const request = useMemo<NavigationQueryRequest | undefined>(() => params.enabled ? {
-    protocol: 2,
-    consumer: "star-map",
-    query: { kind: "star-map", filters: params.filters },
-    attentionView: { id, promoteOnTurnEnd: params.promoteOnTurnEnd ?? true },
-    pageSize: 10,
-  } : undefined, [id, params.enabled, params.filters, params.promoteOnTurnEnd]);
+  const reactionsKey = JSON.stringify(normalizeNavigationReactionFilter(params.reactions) ?? null);
+  const request = useMemo<NavigationQueryRequest | undefined>(() => {
+    if (!params.enabled) return undefined;
+    const reactions = JSON.parse(reactionsKey) as NavigationReactionFilter | null;
+    return {
+      protocol: 2,
+      consumer: "star-map",
+      query: { kind: "star-map", filters: params.filters, ...(reactions ? { reactions } : {}) },
+      attentionView: { id, promoteOnTurnEnd: params.promoteOnTurnEnd ?? true },
+      pageSize: 10,
+    };
+  }, [id, params.enabled, params.filters, params.promoteOnTurnEnd, reactionsKey]);
   const rows = useNavigationQueryResource({ desktopApi: api, request, active });
   useEffect(() => () => {
     void api?.releaseNavigationAttentionView?.({ viewId: id }).catch(() => undefined);
@@ -148,9 +158,34 @@ export function useLocalStarMapThreads(params: {
     for (const row of exactRows) result.set(navigationIdentityKey(row.ref), row);
     return [...result.values()];
   }, [rows.state?.page, exactRows]);
+  // `useNavigationQueryResource` resets `page` to `undefined` synchronously
+  // whenever `request` changes (e.g. clicking an emoji chip inside the open
+  // Attention hover card). Retain the last complete counts and facets while
+  // the replacement page is in flight so the open card neither flashes
+  // "Unavailable" nor drops its emoji chips mid-click; clear immediately on
+  // disable, error, or a live non-complete (`checking`) response.
+  const retainedCompleteRef = useRef<{
+    counts?: NavigationCounts;
+    facets?: NavigationStarMapFacetCounts;
+  }>({});
+  if (!params.enabled) {
+    retainedCompleteRef.current = {};
+  } else if (rows.state?.page) {
+    retainedCompleteRef.current = rows.state.page.coverage.state === "complete"
+      ? { counts: rows.state.page.counts, facets: rows.state.page.facets }
+      : {};
+  } else if (rows.state?.error) {
+    retainedCompleteRef.current = {};
+  }
+  const counts = rows.state?.page
+    ? (rows.state.page.coverage.state === "complete" ? rows.state.page.counts : undefined)
+    : retainedCompleteRef.current.counts;
+  const facets = rows.state?.page
+    ? (rows.state.page.coverage.state === "complete" ? rows.state.page.facets : undefined)
+    : retainedCompleteRef.current.facets;
   return { threads, directories, geometryReady, refresh, loadMore: rows.loadMore,
     hasMore: Boolean(rows.state?.page?.nextCursor),
-    counts: rows.state?.page?.coverage.state === "complete" ? rows.state.page.counts : undefined,
-    facets: rows.state?.page?.coverage.state === "complete" ? rows.state.page.facets : undefined,
+    counts,
+    facets,
     stale: rows.state?.stale ?? false, error: rows.state?.error ?? metadataError };
 }

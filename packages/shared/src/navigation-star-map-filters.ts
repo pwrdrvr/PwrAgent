@@ -1,8 +1,13 @@
 import type {
+  NavigationReactionFilter,
   NavigationStarMapFacetCounts,
   NavigationStarMapFilterKey,
   NavigationStarMapFilterSelection,
 } from "./contracts/navigation";
+import {
+  countNavigationReactionFacets,
+  passesNavigationReactionFilter,
+} from "./navigation-reaction-filter";
 
 export const NAVIGATION_STAR_MAP_FACETS = {
   attention: ["attention", "approval", "pr", "unpushed"],
@@ -12,6 +17,7 @@ export const NAVIGATION_STAR_MAP_FACETS = {
 export type NavigationStarMapSignals = Record<NavigationStarMapFilterKey, boolean> & {
   active: boolean;
   unread: boolean;
+  reactions?: readonly string[];
 };
 
 /** Includes OR within a facet and AND across facets; exclusions always veto. */
@@ -40,13 +46,22 @@ export function passesNavigationStarMapFilters(
 export function countNavigationStarMapFacets(
   signals: Iterable<NavigationStarMapSignals>,
   selection: NavigationStarMapFilterSelection,
+  reactions?: NavigationReactionFilter,
 ): NavigationStarMapFacetCounts {
   const counts: NavigationStarMapFacetCounts = {
     matches: { attention: 0, approval: 0, pr: 0, unpushed: 0, pinned: 0, agent: 0 },
     active: 0,
     unread: 0,
   };
+  const attentionReactionLists: Array<readonly string[]> = [];
   for (const signal of signals) {
+    // Emoji counts cover the map's Attention population before the emoji filter
+    // itself, so clicking an emoji chip never shifts its own counts.
+    if (signal.attention && signal.reactions?.length
+      && passesNavigationStarMapFilters(signal, selection, "attention")) {
+      attentionReactionLists.push(signal.reactions);
+    }
+    if (!passesNavigationReactionFilter(signal.reactions, reactions)) continue;
     for (const [facet, keys] of Object.entries(NAVIGATION_STAR_MAP_FACETS)) {
       if (!passesNavigationStarMapFilters(signal, selection, facet as keyof typeof NAVIGATION_STAR_MAP_FACETS)) continue;
       for (const key of keys) if (signal[key]) counts.matches[key] += 1;
@@ -56,5 +71,6 @@ export function countNavigationStarMapFacets(
       }
     }
   }
+  counts.attentionReactions = countNavigationReactionFacets(attentionReactionLists);
   return counts;
 }

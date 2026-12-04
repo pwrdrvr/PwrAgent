@@ -4,6 +4,7 @@ import type { NavigationReactionFilter } from "../contracts/navigation";
 import {
   countNavigationReactionFacets,
   cycleNavigationReactionFilter,
+  mergeNavigationReactionFacets,
   navigationReactionFilterState,
   normalizeNavigationReactionFilter,
   passesNavigationReactionFilter,
@@ -93,5 +94,17 @@ describe("navigation reaction filter", () => {
     // clears it, and an include keeps its own form when it becomes an exclude.
     expect(cycleNavigationReactionFilter({ exclude: ["❤"] }, "❤️")).toBeUndefined();
     expect(cycleNavigationReactionFilter({ include: ["❤"] }, "❤️")).toEqual({ exclude: ["❤"] });
+  });
+
+  it("sums per-owner reaction facets identically to counting all threads together", () => {
+    fc.assert(fc.property(
+      fc.array(fc.array(reactions, { maxLength: 6 }), { maxLength: 4 }),
+      (owners) => {
+        const merged = mergeNavigationReactionFacets(owners.map((threads) => countNavigationReactionFacets(threads)));
+        const combined = countNavigationReactionFacets(owners.flat());
+        expect(merged.map((facet) => [facet.emoji.replace(/️/g, ""), facet.count]))
+          .toEqual(combined.map((facet) => [facet.emoji.replace(/️/g, ""), facet.count]));
+      },
+    ));
   });
 });
