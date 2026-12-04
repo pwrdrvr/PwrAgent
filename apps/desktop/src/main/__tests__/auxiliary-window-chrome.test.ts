@@ -15,7 +15,7 @@ function setPlatform(platform: NodeJS.Platform): void {
   });
 }
 
-function createWindow(): TestBrowserWindow {
+function createWindow(state: { fullScreen?: boolean; fullScreenable?: boolean } = {}): TestBrowserWindow {
   const windowListeners = new Map<string, Array<() => void>>();
   const webContentsListeners = new Map<string, Array<() => void>>();
   const window = {
@@ -33,8 +33,16 @@ function createWindow(): TestBrowserWindow {
     focus: vi.fn(),
     isAlwaysOnTop: vi.fn(() => false),
     isDestroyed: vi.fn(() => false),
+    isFullScreen: vi.fn(() => state.fullScreen ?? false),
+    isFullScreenable: vi.fn(() => state.fullScreenable ?? false),
     isMinimized: vi.fn(() => false),
     moveTop: vi.fn(),
+    on: vi.fn((event: string, listener: () => void) => {
+      windowListeners.set(event, [
+        ...(windowListeners.get(event) ?? []),
+        listener,
+      ]);
+    }),
     once: vi.fn((event: string, listener: () => void) => {
       windowListeners.set(event, [
         ...(windowListeners.get(event) ?? []),
@@ -43,8 +51,12 @@ function createWindow(): TestBrowserWindow {
     }),
     restore: vi.fn(),
     setAlwaysOnTop: vi.fn(),
+    setFullScreen: vi.fn((value: boolean) => { state.fullScreen = value; }),
+    setFullScreenable: vi.fn((value: boolean) => { state.fullScreenable = value; }),
     show: vi.fn(),
     webContents: {
+      on: vi.fn(),
+      send: vi.fn(),
       once: vi.fn((event: string, listener: () => void) => {
         webContentsListeners.set(event, [
           ...(webContentsListeners.get(event) ?? []),
@@ -253,4 +265,68 @@ it("keeps an explicit topmost choice after a pending Linux raise pulse", async (
   expect(window.setAlwaysOnTop).not.toHaveBeenCalledWith(false);
   setAuxiliaryWindowAlwaysOnTop(window, false);
   expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(false);
+});
+
+// Measured on the macOS E2E VM: a window that cannot go full screen, shown
+// over a full-screen main window, stayed drawn above it after the main window
+// took focus again; a full-screenable one opened in its own Space instead.
+describe("following a full-screen source window on macOS", () => {
+  it("lets the new window go full screen, then makes it a windowed helper again", async () => {
+    setPlatform("darwin");
+    const { followSourceFullScreen } = await import("../shell/auxiliary-window-chrome");
+    const window = createWindow();
+    const source = createWindow({ fullScreen: true, fullScreenable: true });
+
+    followSourceFullScreen(window, source);
+
+    expect(window.setFullScreenable).toHaveBeenCalledWith(true);
+    window.emitWindowEvent("show");
+    expect(window.setFullScreen).toHaveBeenCalledWith(true);
+    window.emitWindowEvent("leave-full-screen");
+    expect(window.setFullScreenable).toHaveBeenLastCalledWith(false);
+  });
+
+  it("leaves the window as it is when the source is not full screen", async () => {
+    setPlatform("darwin");
+    const { followSourceFullScreen } = await import("../shell/auxiliary-window-chrome");
+    const window = createWindow();
+
+    followSourceFullScreen(window, createWindow({ fullScreenable: true }));
+    followSourceFullScreen(window, undefined);
+
+    expect(window.setFullScreenable).not.toHaveBeenCalled();
+  });
+
+  it("keeps the rules of a window that may already go full screen", async () => {
+    setPlatform("darwin");
+    const { followSourceFullScreen } = await import("../shell/auxiliary-window-chrome");
+    const starMap = createWindow({ fullScreenable: true });
+
+    followSourceFullScreen(starMap, createWindow({ fullScreen: true, fullScreenable: true }));
+    starMap.emitWindowEvent("leave-full-screen");
+
+    expect(starMap.setFullScreenable).not.toHaveBeenCalled();
+  });
+
+  it("does nothing outside macOS", async () => {
+    setPlatform("win32");
+    const { followSourceFullScreen } = await import("../shell/auxiliary-window-chrome");
+    const window = createWindow();
+
+    followSourceFullScreen(window, createWindow({ fullScreen: true, fullScreenable: true }));
+
+    expect(window.setFullScreenable).not.toHaveBeenCalled();
+  });
+
+  it("follows the source passed to showAuxiliaryWindowWhenReady before the window shows", async () => {
+    vi.useFakeTimers();
+    setPlatform("darwin");
+    const { showAuxiliaryWindowWhenReady } = await import("../shell/auxiliary-window-chrome");
+    const window = createWindow();
+
+    showAuxiliaryWindowWhenReady(window, createWindow({ fullScreen: true, fullScreenable: true }));
+
+    expect(window.setFullScreenable).toHaveBeenCalledWith(true);
+    expect(window.show).not.toHaveBeenCalled();
+  });
 });

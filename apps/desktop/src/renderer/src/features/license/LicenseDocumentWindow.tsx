@@ -56,7 +56,7 @@ export function LicenseDocumentWindow() {
 
   return (
     <div className="document-window">
-      <section aria-label={`PwrAgent ${title}`} className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
@@ -81,7 +81,7 @@ export function LicenseDocumentWindow() {
             )}
           </article>
         </main>
-      </section>
+      </div>
     </div>
   );
 }

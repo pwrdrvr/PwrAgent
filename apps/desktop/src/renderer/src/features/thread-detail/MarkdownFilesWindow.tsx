@@ -10,6 +10,7 @@ import type {
 import { AppIcon } from "../../components/AppIcon";
 import { CloseIcon, PopoutIcon } from "../../icons";
 import { useDesktopApi } from "../../lib/desktop-api";
+import { tildifyPath } from "../../lib/tildify-path";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
@@ -169,7 +170,9 @@ export function MarkdownFilesWindow() {
 
   return (
     <div className="document-window markdown-files-window">
-      <section aria-label="Files" className="activity-screen">
+      {/* Not a landmark: the window is the Files view, and a named section
+          would hold <main> inside another landmark. */}
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div
@@ -208,13 +211,14 @@ export function MarkdownFilesWindow() {
                   type="button"
                   className={[
                     "markdown-files-window__file-button",
+                    "tooltip-target",
                     file.path === selectedFile?.path
                       ? "markdown-files-window__file-button--active"
                       : undefined,
                   ]
                     .filter(Boolean)
                     .join(" ")}
-                  title={file.path}
+                  data-tooltip={tildifyPath(file.path)}
                   onClick={() => selectFile(file)}
                 >
                   <span>{file.label}</span>
@@ -337,7 +341,7 @@ export function MarkdownFilesWindow() {
             </div>
           </article>
         </main>
-      </section>
+      </div>
     </div>
   );
 }
@@ -351,14 +355,18 @@ function markdownFilesContextKeyFromHash(): string | undefined {
   return decodeURIComponent(hash.slice("files/".length));
 }
 
+/** Relative to the project when inside it; otherwise home reads as "~". */
 function relativeFilePath(filePath: string, projectPath: string | undefined): string {
-  if (!projectPath) {
-    return filePath;
+  // Either separator follows the project, so a Windows path matches too. A
+  // project given with a trailing separator ("/work/app/") is the same folder.
+  const root = projectPath?.replace(/(?<=.)[\\/]+$/, "");
+  const rest = root && filePath.startsWith(root)
+    ? filePath.slice(root.length)
+    : undefined;
+  if (rest !== undefined && (rest === "" || rest.startsWith("/") || rest.startsWith("\\"))) {
+    return rest.replace(/^[\\/]/, "") || filePath;
   }
-
-  return filePath === projectPath || filePath.startsWith(`${projectPath}/`)
-    ? filePath.slice(projectPath.length).replace(/^\//, "") || filePath
-    : filePath;
+  return tildifyPath(filePath);
 }
 
 function markdownFilesBreadcrumbParts(

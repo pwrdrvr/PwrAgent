@@ -25,6 +25,7 @@ import {
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -81,7 +82,7 @@ export function showChangelogWindow(source: WindowPlacementSource = {}): void {
     void window.loadFile(rendererEntry.value, { hash: CHANGELOG_HASH });
   }
 
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
 
   window.on("closed", () => {
     changelogWindow = undefined;

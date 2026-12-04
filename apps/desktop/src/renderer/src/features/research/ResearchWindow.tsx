@@ -68,7 +68,7 @@ export function ResearchWindow({ desktopApi }: { desktopApi?: DesktopApi }) {
   const openThread = useCallback((thread: ResearchThread) => { void api?.openThreadInMainWindow?.({ backend: thread.backend, threadId: thread.threadId }); }, [api]);
   const filtered = source !== "all" || Boolean(text);
 
-  return <div className="messaging-activity-window research-window"><section aria-label="Research" className="activity-screen">
+  return <div className="messaging-activity-window research-window"><div className="activity-screen">
     <header className="activity-titlebar">
       <BrandLockup variant="activity-titlebar" />
       <div className="activity-titlebar__breadcrumb"><span className="activity-titlebar__eyebrow">Research</span>
@@ -109,7 +109,7 @@ export function ResearchWindow({ desktopApi }: { desktopApi?: DesktopApi }) {
           </main>}
       </div>
     </ResearchThreadOpener.Provider>
-  </section></div>;
+  </div></div>;
 }
 
 function RunRow({ run, now, selected, onSelect }: { run: ResearchProfileRun; now: number; selected: boolean; onSelect: () => void }) {

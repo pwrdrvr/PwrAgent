@@ -4123,6 +4123,12 @@ textarea,
   padding-left: 14px;
 }
 
+/* A full-screen macOS window has no stoplights to clear. An auxiliary window
+   goes full screen when it is opened from a full-screen window. */
+:root[data-platform="darwin"][data-fullscreen="true"] .activity-titlebar {
+  padding-left: 14px;
+}
+
 /* On Windows the aux windows (Changelog / License / Logs / Activity) are
    frameless with the OS caption buttons at the top-right, so the
    .activity-titlebar header IS the title strip: drop the macOS stoplight
@@ -36530,10 +36536,11 @@ ul.transcript-message__list > li::marker {
   letter-spacing: 0.04em;
 }
 
+/* The name keeps its full width while the folder can still give way: it
+   shrinks only once the folder is down to its icon. */
 .file-viewer-header__name {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 45%;
   margin: 0;
   overflow: hidden;
   color: var(--text-primary);
@@ -36544,12 +36551,17 @@ ul.transcript-message__list > li::marker {
   white-space: nowrap;
 }
 
+/* Sized from zero, the folder takes only the room the name leaves, up to its
+   own width. It never shrinks below its icon: 6px padding, the 4px gap and
+   the 12px glyph, 28px. */
 .file-viewer-header__folder {
   display: inline-flex;
-  flex: 0 1 auto;
+  flex: 1 1 0;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  min-width: 26px;
+  min-width: 28px;
+  max-width: max-content;
   padding: 3px 6px;
   border: 0;
   border-radius: 5px;
@@ -36561,8 +36573,9 @@ ul.transcript-message__list > li::marker {
   cursor: pointer;
 }
 
-/* Cut from the left so the end of the path stays visible. The left-to-right
-   mark keeps a leading "~" or "/" at the start of the right-to-left run. */
+/* Cut from the left so the end of the path stays visible. Left-to-right
+   marks at both ends keep a leading "/" and a trailing "~" in place
+   inside the right-to-left run. */
 .file-viewer-header__folder-text {
   min-width: 0;
   overflow: hidden;
@@ -36572,7 +36585,8 @@ ul.transcript-message__list > li::marker {
   white-space: nowrap;
 }
 
-.file-viewer-header__folder-text::before {
+.file-viewer-header__folder-text::before,
+.file-viewer-header__folder-text::after {
   content: "\200E";
 }
 
@@ -36581,15 +36595,20 @@ ul.transcript-message__list > li::marker {
   opacity: 0;
 }
 
-/* With no folder to show, the glyph is the whole control. */
-.file-viewer-header__folder--bare > svg {
+/* With no folder to show, or none of it left beside a long name, the glyph
+   is the whole control. */
+.file-viewer-header__folder--bare > svg,
+.file-viewer-header__folder[data-collapsed="true"] > svg {
   opacity: 1;
 }
 
-/* Keeps the controls and actions at the right edge, with or without a file. */
+/* Keeps the controls and actions at the right edge, with or without a file.
+   An auto margin takes only the room the folder leaves; growing, the spring
+   would split that room with the folder and cut a path that fits. */
 .file-viewer-header__spring {
-  flex: 1 1 0;
+  flex: 0 0 0;
   min-width: 0;
+  margin-left: auto;
 }
 
 .file-viewer-header__folder:hover,
@@ -37160,12 +37179,23 @@ ul.transcript-message__list > li::marker {
   overflow-wrap: anywhere;
 }
 
+/* One line, cut from the left like the header's folder, so the end of a long
+   path stays in view instead of wrapping the row to four lines. */
 .markdown-files-window__file-button span:last-child {
+  overflow: hidden;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
   line-height: 1.35;
-  overflow-wrap: anywhere;
+  direction: rtl;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.markdown-files-window__file-button span:last-child::before,
+.markdown-files-window__file-button span:last-child::after {
+  content: "\200E";
 }
 
 .markdown-files-window__content {

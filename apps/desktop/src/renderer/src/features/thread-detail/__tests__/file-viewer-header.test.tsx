@@ -18,7 +18,9 @@ describe("FileViewerHeader", () => {
 
     expect(screen.getByRole("heading", { level: 2, name: "Atlas Launch Plan.html" })).toBeInTheDocument();
     expect(screen.getByText("HTML")).toHaveAttribute("aria-hidden", "true");
-    const folder = screen.getByRole("button", { name: "Copy path" });
+    // The name starts with the folder it shows (WCAG 2.5.3, axe
+    // label-content-name-mismatch), then says what a click does.
+    const folder = screen.getByRole("button", { name: "/work/atlas/docs, copy path" });
     expect(folder).toHaveTextContent(/^\/work\/atlas\/docs$/);
     expect(folder).toHaveAttribute("data-tooltip", "/work/atlas/docs/Atlas Launch Plan.html");
 
@@ -34,14 +36,14 @@ describe("FileViewerHeader", () => {
       <FileViewerHeader actions={null} desktopApi={{ copyText }} headingLevel={1} path={path} />
     );
     const { rerender } = render(header("/work/a.md"));
-    fireEvent.click(screen.getByRole("button", { name: "Copy path" }));
+    fireEvent.click(screen.getByRole("button", { name: "/work, copy path" }));
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Copy path" })).toHaveAttribute("data-copied", "true");
+      expect(screen.getByRole("button", { name: "/work, copy path" })).toHaveAttribute("data-copied", "true");
     });
 
     rerender(header("/work/b.md"));
-    expect(screen.getByRole("button", { name: "Copy path" })).not.toHaveAttribute("data-copied");
-    expect(screen.getByRole("button", { name: "Copy path" })).toHaveAttribute("data-tooltip", "/work/b.md");
+    expect(screen.getByRole("button", { name: "/work, copy path" })).not.toHaveAttribute("data-copied");
+    expect(screen.getByRole("button", { name: "/work, copy path" })).toHaveAttribute("data-tooltip", "/work/b.md");
   });
 
   it("marks a Copy path with no folder to show, so its glyph stays visible", () => {
@@ -58,7 +60,7 @@ describe("FileViewerHeader", () => {
     );
 
     expect(screen.getByRole("heading", { level: 1, name: "No file selected" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Copy path" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /copy path/i })).toBeNull();
   });
 
   it("splits POSIX and Windows paths at the last separator", () => {

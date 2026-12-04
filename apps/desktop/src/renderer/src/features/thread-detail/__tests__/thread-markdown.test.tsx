@@ -194,7 +194,7 @@ describe("ThreadMarkdown", () => {
       fireEvent.click(screen.getByRole("link", { name: "AGENTS.md" }));
 
       // The folder is shown home-relative, and copies the full path.
-      const folder = await screen.findByRole("button", { name: "Copy path" });
+      const folder = await screen.findByRole("button", { name: "~/PwrAgent, copy path" });
       expect(folder).toHaveTextContent(/^~\/PwrAgent$/);
       expect(folder).toHaveAttribute("data-tooltip", "~/PwrAgent/AGENTS.md");
     } finally {
@@ -814,7 +814,7 @@ describe("ThreadMarkdown", () => {
     await waitFor(() => expect(copyPath).toHaveBeenCalledWith(content));
     expect(openApplication).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy path" }));
+    fireEvent.click(screen.getByRole("button", { name: "/repo/PwrAgent, copy path" }));
     await waitFor(() => {
       expect(copyPath).toHaveBeenCalledWith(`/repo/PwrAgent/${fileName}`);
     });

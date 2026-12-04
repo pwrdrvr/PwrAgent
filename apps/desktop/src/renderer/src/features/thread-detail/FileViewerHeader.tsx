@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { filePreviewKindLabel, type FileViewerKind } from "@pwragent/shared/file-preview";
 import { CheckIcon, CopyIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
@@ -37,7 +37,29 @@ export function FileViewerHeader(props: {
   }, [copiedPath]);
 
   const { folder, name } = path ? splitFilePath(path) : { folder: "", name: "" };
+  const folderText = folder ? tildifyPath(folder) : "";
   const kindBadge = path ? fileKindBadge(name, props.kind) : undefined;
+
+  // The folder gives way to the name, down to its icon. Once less than one
+  // character of folder text is left, the icon shows at rest, as it does with
+  // no folder; below that width the text paints at most a clipped ellipsis.
+  const folderTextRef = useRef<HTMLSpanElement>(null);
+  const [folderCollapsed, setFolderCollapsed] = useState(false);
+  useLayoutEffect(() => {
+    const text = folderTextRef.current;
+    if (!text || typeof ResizeObserver === "undefined") {
+      setFolderCollapsed(false);
+      return undefined;
+    }
+    const measure = () => setFolderCollapsed(
+      // Fractional width: clientWidth rounds 10.6px up to a whole glyph.
+      text.getBoundingClientRect().width < Number.parseFloat(getComputedStyle(text).fontSize),
+    );
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [folderText]);
 
   return (
     <header className="file-viewer-header">
@@ -53,18 +75,21 @@ export function FileViewerHeader(props: {
       {path ? (
         <button
           type="button"
-          className={folder
+          className={folderText
             ? "file-viewer-header__folder tooltip-target"
             : "file-viewer-header__folder file-viewer-header__folder--bare tooltip-target"}
-          aria-label="Copy path"
+          // The name starts with the folder it shows (WCAG 2.5.3), so a
+          // speech user can say what they see.
+          aria-label={folderText ? `${folderText}, copy path` : "Copy path"}
+          data-collapsed={folderText && folderCollapsed ? "true" : undefined}
           data-copied={copied ? "true" : undefined}
           data-tooltip={copied ? "Copied path" : tildifyPath(path)}
           onClick={() => {
             void copyText(path, props.desktopApi).then(() => setCopiedPath(path), () => undefined);
           }}
         >
-          {folder ? (
-            <span className="file-viewer-header__folder-text">{tildifyPath(folder)}</span>
+          {folderText ? (
+            <span ref={folderTextRef} className="file-viewer-header__folder-text">{folderText}</span>
           ) : null}
           {copied
             ? <CheckIcon size={12} aria-hidden="true" />

@@ -79,7 +79,7 @@ export function AutomationRunWindow() {
 
   return (
     <div className="automation-run-window">
-      <section aria-label="Automation run" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           {/* No aria-label: the Messaging Activity, License, and Changelog
@@ -157,7 +157,7 @@ export function AutomationRunWindow() {
             </div>
           )}
         </main>
-      </section>
+      </div>
     </div>
   );
 }

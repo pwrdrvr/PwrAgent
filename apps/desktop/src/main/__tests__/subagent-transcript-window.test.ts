@@ -58,6 +58,7 @@ vi.mock("../shell/auxiliary-window-chrome", () => ({
 vi.mock("../shell/window-placement", () => ({
   placementForSourceDisplay: () => ({ x: 10, y: 20 }),
   positionWindowForSourceDisplay: vi.fn(),
+  sourceWindowForPlacement: () => undefined,
 }));
 
 describe("sub-agent transcript window", () => {

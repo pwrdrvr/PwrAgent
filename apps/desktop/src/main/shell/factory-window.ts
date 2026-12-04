@@ -12,7 +12,7 @@ import { FACTORY_WINDOW_EVENT_CHANNELS } from "./main-window-channels";
 import { themedWindowBackgroundColor } from "./native-appearance";
 import { applyWindowSecurityHardening, getRendererEntry, rendererPreloadWebPreferences } from "./window";
 import { registerWindowChannels, WINDOW_KIND_FACTORY } from "./window-channels";
-import { placementForSourceDisplay, positionWindowForSourceDisplay, type WindowPlacementSource } from "./window-placement";
+import { placementForSourceDisplay, positionWindowForSourceDisplay, sourceWindowForPlacement, type WindowPlacementSource } from "./window-placement";
 
 let factoryWindow: BrowserWindow | undefined;
 
@@ -60,5 +60,5 @@ export function showFactoryWindow(source: WindowPlacementSource): void {
   const entry = getRendererEntry();
   if (entry.kind === "url") void window.loadURL(`${entry.value}#factory`);
   else void window.loadFile(entry.value, { hash: "factory" });
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
 }
