@@ -20551,6 +20551,15 @@ export class DesktopBackendRegistry {
           this.threadGoals.observe(notification.params.threadId, null);
           return;
         }
+        const codexStatusSequence = backend === "codex" && (
+          notification.method === "thread/status/changed"
+          || notification.method === "turn/started"
+          || notification.method === "turn/completed"
+          || notification.method === "turn/failed"
+          || notification.method === "turn/cancelled"
+        )
+          ? this.reserveCodexThreadStatusObservationSequence()
+          : undefined;
         const codexStartDelivery = backend === "codex" && notification.method === "turn/started"
           ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
           : undefined;
@@ -20691,7 +20700,7 @@ export class DesktopBackendRegistry {
             ...(headlessErrorNoticeContext
               ? { errorNoticeContext: headlessErrorNoticeContext }
               : {}),
-          }, undefined, codexStartDelivery);
+          }, codexStatusSequence, codexStartDelivery);
           if (
             (backend === "codex" || backend === "claude" || backend === "acp:antigravity")
             && (
@@ -26370,6 +26379,17 @@ export class DesktopBackendRegistry {
       ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
       : undefined;
     codexStartDelivery ??= ownedStartDelivery;
+    if (
+      codexStatusSequence === undefined
+      && event.backend === "codex"
+      && (
+        notification.method === "thread/status/changed"
+        || notification.method === "turn/started"
+        || isTerminal
+      )
+    ) {
+      codexStatusSequence = this.reserveCodexThreadStatusObservationSequence();
+    }
     try {
       if (releaseBoundedCommands) await releaseBoundedCommands;
       if (event.backend === "codex") {
@@ -26627,6 +26647,7 @@ export class DesktopBackendRegistry {
       this.reconcileBackendCodexThreadStatus(
         event.notification.params.threadId,
         readStatusType(event.notification.params.status),
+        delivery.codexStatusSequence,
       );
     }
 
@@ -27020,6 +27041,16 @@ export class DesktopBackendRegistry {
       readStatusType(event.notification.params.status) !== "active"
     ) {
       const threadId = event.notification.params.threadId;
+      // A delayed idle notification from an earlier turn cannot tear down a
+      // newer active turn whose status observation already advanced the watermark.
+      if (
+        event.backend === "codex"
+        && delivery.codexStatusSequence !== undefined
+        && delivery.codexStatusSequence < this.context.turnState.statusWatermark(threadId)
+        && this.context.turnState.codex(threadId).providerStatus === "active"
+      ) {
+        return;
+      }
       const hasActiveCodexReviewTurn =
         event.backend === "codex" &&
         this.threadHasActiveCodexReviewTurn(threadId);

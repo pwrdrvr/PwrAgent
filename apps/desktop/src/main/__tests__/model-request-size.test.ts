@@ -1382,9 +1382,16 @@ async function captureModelRequests(
     });
     if (workspaceIsolation) {
       const terminal = new Map<string, string[]>();
+      const seenTurns = new Map<string, Set<string>>();
       registry.onEvent(({ backend, notification }) => {
         if (backend !== provider || (notification.method !== "turn/completed" && notification.method !== "turn/failed")) return;
-        const { threadId } = notification.params;
+        const { threadId, turnId } = notification.params;
+        if (turnId) {
+          const seen = seenTurns.get(threadId) ?? new Set<string>();
+          if (seen.has(turnId)) return;
+          seen.add(turnId);
+          seenTurns.set(threadId, seen);
+        }
         const turns = terminal.get(threadId) ?? [];
         turns.push(notification.method);
         terminal.set(threadId, turns);
