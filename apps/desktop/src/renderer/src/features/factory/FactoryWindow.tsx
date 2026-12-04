@@ -69,6 +69,7 @@ import {
 } from "./factory-view-preferences";
 import { factoryPrSummaries, factoryPrSummary } from "./factory-pr-summary";
 import { FactoryPrChip, FactoryPrSummariesContext, isFactoryCardControlClick } from "./FactoryPrChip";
+import { useFactoryBackendCatalogs } from "./useFactoryBackendCatalogs";
 import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryReads } from "./useFactoryReads";
 import "./factory.css";
@@ -714,6 +715,12 @@ function FactoryBoard(props: {
     sharedTodos,
     startHostOptions,
   } = federationTodos;
+  const backendCatalogs = useFactoryBackendCatalogs({
+    api: api ?? undefined,
+    enabled: Boolean(api?.startReview),
+    rows,
+    localInstanceId,
+  });
   const promoteBacklogToBrief = useCallback((card: ThreadTodo) => {
     setBriefDraft((prev) => ({
       text: formatBacklogBriefDraft(card),
@@ -1113,6 +1120,7 @@ function FactoryBoard(props: {
               projectKey={projectKey}
               submitPreparation={props.submit}
               startReview={api?.startReview}
+              backendCatalogs={backendCatalogs}
               taskStarter={canStart && api && project ? () => factoryTaskStarter(api, project) : undefined}
               onPauseRun={(runId) => void runAutopilotAction({ action: "pause", projectKey, runId })}
               onResumeRun={(runId) => void runAutopilotAction({ action: "resume", projectKey, runId })}
@@ -1224,6 +1232,7 @@ function FactoryBoard(props: {
                       items={preparationItems}
                       submit={props.submit}
                       startReview={api.startReview}
+                      backendCatalogs={backendCatalogs}
                       starter={canStart ? () => factoryTaskStarter(api, project) : undefined}
                       openThread={props.openThread}
                       onOpenDecisions={api.listThreadTodos ? () => setTask("decisions") : undefined}
@@ -1388,6 +1397,7 @@ function FactoryBoard(props: {
               projectKey={projectKey}
               submitPreparation={props.submit}
               startReview={api?.startReview}
+              backendCatalogs={backendCatalogs}
               taskStarter={canStart && api && project ? () => factoryTaskStarter(api, project) : undefined}
               onPauseRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "pause", projectKey, runId }) : undefined}
               onResumeRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "resume", projectKey, runId }) : undefined}

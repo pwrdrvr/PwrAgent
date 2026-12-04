@@ -15,8 +15,64 @@
  *   checks that already passed, and never asks for a Decisions assessment.
  */
 
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
 import { factoryKanbanColumn, rollupPassedAtHead, type FactoryRow } from "./factory-board";
+
+export interface FactoryBackendReviewCatalogs {
+  /** Backend summaries read for the local instance, once loaded. */
+  local?: readonly BackendSummary[];
+  /** Backend summaries read per remote Federation `instanceId`, once loaded. */
+  remote?: ReadonlyMap<string, readonly BackendSummary[]>;
+  /** Local instance ID so a remote ref to this machine reads `local`. */
+  localInstanceId?: string;
+}
+
+export interface FactoryBackendReviewTarget {
+  backend: AppServerBackendKind;
+  federationTarget?: FederationTarget;
+}
+
+const REVIEW_CAPABLE_BACKENDS = new WeakMap<
+  readonly BackendSummary[],
+  ReadonlySet<AppServerBackendKind>
+>();
+
+function reviewCapableBackendsFor(
+  summaries: readonly BackendSummary[],
+): ReadonlySet<AppServerBackendKind> {
+  const cached = REVIEW_CAPABLE_BACKENDS.get(summaries);
+  if (cached) return cached;
+  const capable = new Set<AppServerBackendKind>();
+  for (const entry of summaries) {
+    if (entry.capabilities.startReview === true) capable.add(entry.kind);
+  }
+  REVIEW_CAPABLE_BACKENDS.set(summaries, capable);
+  return capable;
+}
+
+/**
+ * True when the owning thread's backend can start PwrAgent's native managed
+ * review on its owning instance. Codex always can; every other backend needs
+ * `capabilities.startReview === true` from that instance's loaded summary.
+ */
+export function backendCanStartReview(
+  target: FactoryBackendReviewTarget | undefined,
+  catalogs?: FactoryBackendReviewCatalogs,
+): boolean {
+  if (!target) return false;
+  if (target.backend === "codex") return true;
+  if (!catalogs) return false;
+  const remoteId = target.federationTarget?.scope === "remote"
+    ? target.federationTarget.instanceId
+    : undefined;
+  const summaries = remoteId && remoteId !== catalogs.localInstanceId
+    ? catalogs.remote?.get(remoteId)
+    : catalogs.local;
+  return summaries ? reviewCapableBackendsFor(summaries).has(target.backend) : false;
+}
 
 export type FactoryPrCiState = "passed" | "failed" | "pending" | "unknown";
 /**

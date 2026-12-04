@@ -1,5 +1,8 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   factorySentStepIndex,
   readFactoryHandoffs,
@@ -7,8 +10,11 @@ import {
   rememberFactoryHandoff,
 } from "../factory-handoffs";
 import {
+  backendCanStartReview,
   factoryPrActionPrompt,
   factoryPrNextAction,
+  type FactoryBackendReviewCatalogs,
+  type FactoryBackendReviewTarget,
   type FactoryPrActionKind,
   type FactoryPrState,
   type FactoryPrThreadState,
@@ -133,6 +139,219 @@ describe("factoryPrNextAction", () => {
       expect(again.type).toBe("status");
       expect(again.type === "status" && again.status).toBe("sent");
     }));
+  });
+});
+
+function makeBackendSummary(kind: AppServerBackendKind, startReview?: boolean): BackendSummary {
+  return {
+    kind,
+    label: kind,
+    available: true,
+    methods: [],
+    executionModes: [],
+    capabilities: {
+      listThreads: true,
+      createThread: true,
+      resumeThread: true,
+      renameThread: true,
+      readThread: true,
+      startTurn: true,
+      ...(startReview === undefined ? {} : { startReview }),
+      interruptTurn: true,
+      steerTurn: true,
+      transcriptPagination: true,
+      toolUse: true,
+      approvalRequests: true,
+      multiDirectoryThreads: true,
+    },
+  };
+}
+
+const NON_CODEX_BACKENDS = ["claude", "acp:kimi", "acp:antigravity", "acp:grok"] as const;
+const FEDERATION_TARGETS: readonly (FederationTarget | undefined)[] = [
+  undefined,
+  { scope: "local" },
+  { scope: "remote", instanceId: "peer-studio" },
+  { scope: "remote", instanceId: "peer-linux" },
+];
+
+describe("backendCanStartReview", () => {
+  const nonCodexArb = fc.constantFrom<AppServerBackendKind>(...NON_CODEX_BACKENDS);
+  const targetScopeArb = fc.constantFrom(...FEDERATION_TARGETS);
+  const startReviewFlagArb = fc.constantFrom<boolean | undefined>(true, false, undefined);
+
+  it("never gives start_review to a backend without review support on its owning instance", () => {
+    fc.assert(fc.property(
+      stateArb,
+      nonCodexArb,
+      targetScopeArb,
+      fc.constantFrom<false | undefined>(false, undefined),
+      fc.boolean(),
+      fc.boolean(),
+      (state, backend, federationTarget, ownerFlag, ownerLoaded, otherInstanceSupports) => {
+        const target: FactoryBackendReviewTarget = {
+          backend,
+          ...(federationTarget ? { federationTarget } : {}),
+        };
+        const remoteId = federationTarget?.scope === "remote" ? federationTarget.instanceId : undefined;
+        const ownerSummaries = ownerLoaded ? [makeBackendSummary(backend, ownerFlag)] : undefined;
+        const otherSummaries = [makeBackendSummary(backend, otherInstanceSupports)];
+        const remote = new Map<string, readonly BackendSummary[]>();
+        if (remoteId) {
+          if (ownerSummaries) remote.set(remoteId, ownerSummaries);
+          remote.set(remoteId === "peer-studio" ? "peer-linux" : "peer-studio", otherSummaries);
+        } else {
+          remote.set("peer-studio", otherSummaries);
+        }
+        const catalogs: FactoryBackendReviewCatalogs = {
+          ...(remoteId ? { local: otherSummaries } : ownerSummaries ? { local: ownerSummaries } : {}),
+          remote,
+        };
+        const canStartReview = backendCanStartReview(target, catalogs);
+        expect(canStartReview).toBe(false);
+        const next = factoryPrNextAction({
+          ...state,
+          thread: state.thread.kind === "attached"
+            ? { ...state.thread, canStartReview }
+            : { kind: "attached", turnRunning: false, offline: false, canMessage: true, canStartReview },
+        });
+        expect(next.type === "dispatch" && next.action === "start_review").toBe(false);
+      },
+    ));
+  });
+
+  it("always gives Codex start_review on a green, unreviewed PR with an idle thread, even while loading", () => {
+    fc.assert(fc.property(
+      idleAttachedArb,
+      targetScopeArb,
+      fc.boolean(),
+      (idle, federationTarget, loaded) => {
+        const target: FactoryBackendReviewTarget = {
+          backend: "codex",
+          ...(federationTarget ? { federationTarget } : {}),
+        };
+        const catalogs: FactoryBackendReviewCatalogs | undefined = loaded
+          ? { local: [], remote: new Map() }
+          : undefined;
+        const canStartReview = backendCanStartReview(target, catalogs);
+        expect(canStartReview).toBe(true);
+        const state: FactoryPrState = {
+          ...idle,
+          ci: "passed",
+          failingChecks: [],
+          review: "missing",
+          conflicting: false,
+          readyToLand: false,
+          thread: { kind: "attached", turnRunning: false, offline: false, canMessage: true, canStartReview },
+        };
+        expect(factoryPrNextAction(state)).toEqual({
+          type: "dispatch",
+          action: "start_review",
+          label: "Start managed review",
+        });
+      },
+    ));
+  });
+
+  it("offers start_review for a non-Codex backend iff its owning instance loaded capabilities.startReview === true", () => {
+    fc.assert(fc.property(
+      idleAttachedArb,
+      nonCodexArb,
+      targetScopeArb,
+      fc.boolean(),
+      startReviewFlagArb,
+      startReviewFlagArb,
+      (idle, backend, federationTarget, ownerLoaded, localFlag, remoteFlag) => {
+        const target: FactoryBackendReviewTarget = {
+          backend,
+          ...(federationTarget ? { federationTarget } : {}),
+        };
+        const remoteId = federationTarget?.scope === "remote" ? federationTarget.instanceId : undefined;
+        const remote = new Map<string, readonly BackendSummary[]>();
+        if (remoteId && ownerLoaded) {
+          remote.set(remoteId, [makeBackendSummary(backend, remoteFlag)]);
+        }
+        const catalogs: FactoryBackendReviewCatalogs = {
+          ...(!remoteId && !ownerLoaded ? {} : { local: [makeBackendSummary(backend, localFlag)] }),
+          remote,
+        };
+        const expected = ownerLoaded && (remoteId ? remoteFlag === true : localFlag === true);
+        const canStartReview = backendCanStartReview(target, catalogs);
+        expect(canStartReview).toBe(expected);
+        const next = factoryPrNextAction({
+          ...idle,
+          ci: "passed",
+          failingChecks: [],
+          review: "missing",
+          conflicting: false,
+          readyToLand: false,
+          thread: { kind: "attached", turnRunning: false, offline: false, canMessage: true, canStartReview },
+        });
+        expect(next).toEqual(
+          expected
+            ? { type: "dispatch", action: "start_review", label: "Start managed review" }
+            : { type: "status", status: "unavailable", label: "Start managed review from its thread" },
+        );
+      },
+    ));
+  });
+
+  it("blocks Kimi ACP threads and still-loading catalogs while allowing Codex and review-capable peers", () => {
+    const greenUnreviewed: Omit<FactoryPrState, "thread"> = {
+      open: true,
+      headOid: "c".repeat(40),
+      ci: "passed",
+      failingChecks: [],
+      conflicting: false,
+      review: "missing",
+      inMergeQueue: false,
+      readyToLand: false,
+    };
+    const nextFor = (target: FactoryBackendReviewTarget, catalogs?: FactoryBackendReviewCatalogs) =>
+      factoryPrNextAction({
+        ...greenUnreviewed,
+        thread: {
+          kind: "attached",
+          turnRunning: false,
+          offline: false,
+          canMessage: true,
+          canStartReview: backendCanStartReview(target, catalogs),
+        },
+      });
+
+    // Kimi without review support: status only, no start_review.
+    expect(nextFor(
+      { backend: "acp:kimi" },
+      { local: [makeBackendSummary("acp:kimi", false)] },
+    )).toEqual({ type: "status", status: "unavailable", label: "Start managed review from its thread" });
+
+    // Non-Codex while capabilities are still loading: status only, no start_review.
+    expect(nextFor({ backend: "claude" }, { local: undefined, remote: new Map() }))
+      .toEqual({ type: "status", status: "unavailable", label: "Start managed review from its thread" });
+
+    // Remote peer capability does not inherit local machine's capability.
+    expect(nextFor(
+      { backend: "acp:kimi", federationTarget: { scope: "remote", instanceId: "peer-studio" } },
+      {
+        local: [makeBackendSummary("acp:kimi", true)],
+        remote: new Map([["peer-studio", [makeBackendSummary("acp:kimi", false)]]]),
+      },
+    )).toEqual({ type: "status", status: "unavailable", label: "Start managed review from its thread" });
+
+    // Remote peer with review support gets start_review even when local does not.
+    expect(nextFor(
+      { backend: "claude", federationTarget: { scope: "remote", instanceId: "peer-studio" } },
+      {
+        local: [makeBackendSummary("claude", false)],
+        remote: new Map([["peer-studio", [makeBackendSummary("claude", true)]]]),
+      },
+    )).toEqual({ type: "dispatch", action: "start_review", label: "Start managed review" });
+
+    // Codex gets start_review immediately, local or remote.
+    expect(nextFor({ backend: "codex" }))
+      .toEqual({ type: "dispatch", action: "start_review", label: "Start managed review" });
+    expect(nextFor({ backend: "codex", federationTarget: { scope: "remote", instanceId: "peer-studio" } }))
+      .toEqual({ type: "dispatch", action: "start_review", label: "Start managed review" });
   });
 });
 
