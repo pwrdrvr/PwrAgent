@@ -13425,10 +13425,14 @@ button.stack-display__thread,
 /* Start Chat and Add Project Folder, always the thread list's last item (see
    `SidebarStartActions`). As a footer below history it is a quiet pair under
    a hairline; with no thread yet it sits right under the empty state and the
-   chat action takes the accent, because it is the next step. */
+   chat action takes the accent, because it is the next step.
+
+   Side by side while both labels fit, stacked once they do not: a wrapping
+   flex row breaks on each button's full label width. Two fixed grid columns
+   squeezed the labels out past their borders in a narrow thread lane. */
 .sidebar-start-actions {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 14px;
   padding-top: 10px;
@@ -13445,6 +13449,7 @@ button.stack-display__thread,
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: 1 1 auto;
   gap: 7px;
   min-width: 0;
   min-height: 30px;
@@ -13463,6 +13468,13 @@ button.stack-display__thread,
 .sidebar-start-actions__icon {
   display: inline-flex;
   flex: none;
+}
+
+/* Alone on its row and still too wide: cut the label, never the border. */
+.sidebar-start-actions__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-start-actions--lead .sidebar-start-actions__button--chat {
