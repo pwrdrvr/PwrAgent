@@ -2699,9 +2699,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     let liveUsageLineTouch: BetterSqlite3.Statement | undefined;
     let anyMutation = false;
     const singleTurnMemoCandidates = new Map<string, { threadId: string; turnId: string } | null>();
+    const stagedBoundaryMemos = new Map<string, {
+      turnId: string;
+      baseline: number;
+      cumulativeTotalTokens: number;
+      totalTokensPositive: boolean;
+      ledgerVersion: number;
+      dataVersion: number;
+    }>();
     const upsertLine = (
       inputLine: ThreadUsageLineRecord,
-      skipPreBound: boolean,
     ): ThreadUsageLineRecord => {
       let line = inputLine;
       const finalized = this.readProtectedThreadUsageSync(line);
@@ -2718,10 +2725,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         // and finalized price fields still come from the authoritative row.
         line = enriched;
       }
-      if (!skipPreBound) {
-        if (this.boundPrecedingThreadUsageSync(line, ledgerVersions)) {
-          anyMutation = true;
-        }
+      if (this.boundPrecedingThreadUsageSync(line, ledgerVersions, stagedBoundaryMemos)) {
+        anyMutation = true;
       }
       const existingRow = this.selectThreadUsageLineSync(line.usageLineId);
       const existing = existingRow && threadUsageLineFromRow(existingRow);
@@ -3051,7 +3056,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
 
       if (existing?.totalTokens === 0 && line.totalTokens > 0) {
-        if (this.boundPrecedingThreadUsageSync(line, ledgerVersions)) {
+        if (this.boundPrecedingThreadUsageSync(line, ledgerVersions, stagedBoundaryMemos)) {
           anyMutation = true;
         }
       }
@@ -3126,16 +3131,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const upsert = this.stateDb.raw.transaction(() => {
       // Establish boundaries against the durable snapshots before a coalesced
       // stale update can overwrite its predecessor earlier in the same batch.
-      const preBounded = lines.length > 1;
-      if (preBounded) {
+      if (lines.length > 1) {
         for (const line of lines) {
-          if (this.boundPrecedingThreadUsageSync(line, ledgerVersions)) {
+          if (this.boundPrecedingThreadUsageSync(line, ledgerVersions, stagedBoundaryMemos)) {
             anyMutation = true;
           }
         }
       }
       for (let index = 0; index < lines.length; index += 1) {
-        lines[index] = upsertLine(lines[index]!, preBounded);
+        lines[index] = upsertLine(lines[index]!);
       }
       for (const completion of params.acpCompletions ?? []) {
         if (this.persistCompletedAcpContext(completion)) {
@@ -3154,9 +3158,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       if (ledgerVersions) {
         for (const [memoKey, candidate] of singleTurnMemoCandidates) {
           if (!candidate) continue;
-          const memo = this.codexUsageBoundaryMemo.get(memoKey);
+          const memo = stagedBoundaryMemos.get(memoKey) ?? this.codexUsageBoundaryMemo.get(memoKey);
           if (memo && memo.turnId === candidate.turnId) {
-            memo.ledgerVersion = ledgerVersions.get(candidate.threadId) ?? 0;
+            stagedBoundaryMemos.set(memoKey, {
+              ...memo,
+              ledgerVersion: ledgerVersions.get(candidate.threadId) ?? 0,
+            });
           }
         }
       }
@@ -3164,6 +3171,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     });
 
     const summaries = upsert();
+    // Apply staged boundary memos only after the SQLite transaction commits,
+    // and never inside a caller-owned outer transaction that could roll back.
+    if (!db.inTransaction && stagedBoundaryMemos.size > 0) {
+      for (const [memoKey, memo] of stagedBoundaryMemos) {
+        this.codexUsageBoundaryMemo.delete(memoKey);
+        this.codexUsageBoundaryMemo.set(memoKey, memo);
+      }
+      while (this.codexUsageBoundaryMemo.size > 512) {
+        this.codexUsageBoundaryMemo.delete(this.codexUsageBoundaryMemo.keys().next().value!);
+      }
+    }
     if (params.fromReplay && anyMutation && summaryTargets.size) this.pricingRepairGeneration++;
     return { lines, summaries };
   }
@@ -13605,6 +13623,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   private boundPrecedingThreadUsageSync(
     input: ThreadUsageLineRecord,
     ledgerVersions?: ReadonlyMap<string, number>,
+    stagedBoundaryMemos?: Map<string, {
+      turnId: string;
+      baseline: number;
+      cumulativeTotalTokens: number;
+      totalTokensPositive: boolean;
+      ledgerVersion: number;
+      dataVersion: number;
+    }>,
   ): boolean {
     if (this.readProtectedThreadUsageSync(input)) {
       return false;
@@ -13625,7 +13651,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ? (db.pragma("data_version", { simple: true }) as number)
         : undefined;
       if (currentLedgerVersion !== undefined && dataVersion !== undefined) {
-        const memo = this.codexUsageBoundaryMemo.get(memoKey);
+        const memo = stagedBoundaryMemos?.get(memoKey) ?? this.codexUsageBoundaryMemo.get(memoKey);
         if (
           memo
           && memo.turnId === line.turnId
@@ -13688,17 +13714,22 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         inserted = result.changes > 0;
       }
       if (currentLedgerVersion !== undefined && dataVersion !== undefined) {
-        this.codexUsageBoundaryMemo.delete(memoKey);
-        this.codexUsageBoundaryMemo.set(memoKey, {
+        const nextMemo = {
           turnId: line.turnId,
           baseline,
           cumulativeTotalTokens: line.cumulativeTotalTokens,
           totalTokensPositive,
           ledgerVersion: ledgerVersions!.get(line.threadId) ?? 0,
           dataVersion,
-        });
-        while (this.codexUsageBoundaryMemo.size > 512) {
-          this.codexUsageBoundaryMemo.delete(this.codexUsageBoundaryMemo.keys().next().value!);
+        };
+        if (stagedBoundaryMemos) {
+          stagedBoundaryMemos.set(memoKey, nextMemo);
+        } else if (!db.inTransaction) {
+          this.codexUsageBoundaryMemo.delete(memoKey);
+          this.codexUsageBoundaryMemo.set(memoKey, nextMemo);
+          while (this.codexUsageBoundaryMemo.size > 512) {
+            this.codexUsageBoundaryMemo.delete(this.codexUsageBoundaryMemo.keys().next().value!);
+          }
         }
       }
       return inserted;

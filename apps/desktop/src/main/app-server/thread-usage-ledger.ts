@@ -773,8 +773,8 @@ export class ThreadUsageLedger {
     ThreadToolInvocationRecord
   >();
 
-  /** Invocation ids currently being written by an in-flight delta flush. */
-  private readonly inFlightToolInvocationDeltaIds = new Set<string>();
+  /** Ref-counted invocation ids queued or running on `toolInvocationDeltaFlushChain`. */
+  private readonly inFlightToolInvocationDeltaIds = new Map<string, number>();
 
   /**
    * Full in-memory output totals for active commands. Flush windows clear the
@@ -2870,11 +2870,11 @@ export class ThreadUsageLedger {
         ? "large-output"
         : undefined;
 
-    // Wait only if an earlier delta flush for THIS invocation is currently in
-    // flight, and absorb any still-buffered delta for THIS invocation into the
-    // lifecycle write below rather than draining unrelated threads' 250ms
-    // coalescing windows.
-    if (this.inFlightToolInvocationDeltaIds.has(invocation.invocationId)) {
+    // Wait only if an earlier delta flush or alert-boundary write for THIS
+    // invocation is queued or in flight, and absorb any still-buffered delta
+    // for THIS invocation into the lifecycle write below rather than draining
+    // unrelated threads' 250ms coalescing windows.
+    while ((this.inFlightToolInvocationDeltaIds.get(invocation.invocationId) ?? 0) > 0) {
       await this.toolInvocationDeltaFlushChain;
     }
 
@@ -3082,6 +3082,7 @@ export class ThreadUsageLedger {
       );
     }
     this.pendingToolInvocationDeltas.delete(params.invocationId);
+    this.markToolInvocationDeltaInFlight(params.invocationId);
     const invocation = {
       ...pending,
       noisy: true,
@@ -3114,6 +3115,8 @@ export class ThreadUsageLedger {
       } catch (error) {
         this.requeueFailedToolInvocationDelta(invocation);
         throw error;
+      } finally {
+        this.unmarkToolInvocationDeltaInFlight(params.invocationId);
       }
     });
     this.toolInvocationDeltaFlushChain = persisted.then(
@@ -3188,7 +3191,7 @@ export class ThreadUsageLedger {
     const pending = [...this.pendingToolInvocationDeltas.values()];
     this.pendingToolInvocationDeltas.clear();
     for (const invocation of pending) {
-      this.inFlightToolInvocationDeltaIds.add(invocation.invocationId);
+      this.markToolInvocationDeltaInFlight(invocation.invocationId);
     }
     try {
       if (
@@ -3231,8 +3234,24 @@ export class ThreadUsageLedger {
       }
     } finally {
       for (const invocation of pending) {
-        this.inFlightToolInvocationDeltaIds.delete(invocation.invocationId);
+        this.unmarkToolInvocationDeltaInFlight(invocation.invocationId);
       }
+    }
+  }
+
+  private markToolInvocationDeltaInFlight(invocationId: string): void {
+    this.inFlightToolInvocationDeltaIds.set(
+      invocationId,
+      (this.inFlightToolInvocationDeltaIds.get(invocationId) ?? 0) + 1,
+    );
+  }
+
+  private unmarkToolInvocationDeltaInFlight(invocationId: string): void {
+    const remaining = (this.inFlightToolInvocationDeltaIds.get(invocationId) ?? 0) - 1;
+    if (remaining > 0) {
+      this.inFlightToolInvocationDeltaIds.set(invocationId, remaining);
+    } else {
+      this.inFlightToolInvocationDeltaIds.delete(invocationId);
     }
   }
 

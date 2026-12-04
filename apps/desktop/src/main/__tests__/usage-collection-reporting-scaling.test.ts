@@ -711,4 +711,222 @@ describe("usage collection, storage, and reporting scaling and disk-thrashing pr
     expect(pricingSpy).not.toHaveBeenCalled();
     expect(toolAccountingSpy).not.toHaveBeenCalled();
   });
+
+  it("Review #1: multi-line Codex batch bounds predecessors inserted earlier in the same batch", async () => {
+    const stateDb = openInMemoryStateDb();
+    dbs.push(stateDb);
+    const store = new SqliteOverlayStore(stateDb);
+
+    const makeCodexTurn = (turnId: string, createdAt: number, totalTokens: number, cumulativeTotalTokens: number): ThreadUsageLineRecord => ({
+      usageLineId: `codex:thread-batch-bound:${turnId}:live-token-usage`,
+      provider: "openai",
+      backend: "codex",
+      threadId: "thread-batch-bound",
+      turnId,
+      scope: "turn",
+      source: "live",
+      status: "pending",
+      model: "gpt-5.4",
+      currency: "USD",
+      priceStatus: "priced",
+      pricingBasis: "provider-reported",
+      createdAt,
+      inputTokens: totalTokens,
+      uncachedInputTokens: totalTokens,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens,
+      cumulativeTotalTokens,
+      uncachedInputCostMicros: totalTokens,
+      cachedInputCostMicros: 0,
+      outputCostMicros: 0,
+      totalCostMicros: totalTokens,
+    });
+
+    await store.upsertThreadUsageLines({
+      lines: [
+        makeCodexTurn("turn-1", EPOCH, 100, 100),
+        makeCodexTurn("turn-2", EPOCH + 1_000, 150, 250),
+      ],
+    });
+
+    const boundaries = stateDb.raw
+      .prepare("SELECT turn_id, cumulative_total_tokens FROM thread_usage_boundaries WHERE thread_id = ?")
+      .all("thread-batch-bound") as Array<{ turn_id: string; cumulative_total_tokens: number }>;
+    expect(boundaries).toEqual([{ turn_id: "turn-1", cumulative_total_tokens: 100 }]);
+  });
+
+  it("Review #3: rolled-back upsert transaction does not poison codexUsageBoundaryMemo", async () => {
+    const stateDb = openInMemoryStateDb();
+    dbs.push(stateDb);
+    const store = new SqliteOverlayStore(stateDb);
+
+    const turn1: ThreadUsageLineRecord = {
+      usageLineId: "codex:thread-rollback:turn-1:live-token-usage",
+      provider: "openai",
+      backend: "codex",
+      threadId: "thread-rollback",
+      turnId: "turn-1",
+      scope: "turn",
+      source: "live",
+      status: "pending",
+      model: "gpt-5.4",
+      currency: "USD",
+      priceStatus: "priced",
+      pricingBasis: "provider-reported",
+      createdAt: EPOCH,
+      inputTokens: 100,
+      uncachedInputTokens: 100,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 100,
+      cumulativeTotalTokens: 100,
+      uncachedInputCostMicros: 100,
+      cachedInputCostMicros: 0,
+      outputCostMicros: 0,
+      totalCostMicros: 100,
+    };
+    const turn2: ThreadUsageLineRecord = {
+      ...turn1,
+      usageLineId: "codex:thread-rollback:turn-2:live-token-usage",
+      turnId: "turn-2",
+      createdAt: EPOCH + 1_000,
+      inputTokens: 150,
+      uncachedInputTokens: 150,
+      totalTokens: 150,
+      cumulativeTotalTokens: 250,
+      uncachedInputCostMicros: 150,
+      totalCostMicros: 150,
+    };
+    await store.upsertThreadUsageLines({ lines: [turn1] });
+
+    // Force the transaction inserting turn-2 to abort AFTER boundPrecedingThreadUsageSync runs
+    // and BEFORE any table tracked by sqliteUsageLedgerVersions is modified.
+    stateDb.raw.exec(`
+      CREATE TEMP TRIGGER fail_turn2_insert
+      BEFORE INSERT ON thread_usage_turns
+      WHEN NEW.turn_id = 'turn-2'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated rollback');
+      END;
+    `);
+    await expect(store.upsertThreadUsageLines({ lines: [turn2] })).rejects.toThrow("simulated rollback");
+    stateDb.raw.exec("DROP TRIGGER fail_turn2_insert;");
+
+    const afterRollback = stateDb.raw
+      .prepare("SELECT turn_id FROM thread_usage_boundaries WHERE thread_id = ?")
+      .all("thread-rollback");
+    expect(afterRollback).toEqual([]);
+
+    // Retrying turn-2 must still create turn-1's boundary (not hit a stale pre-commit memo).
+    await store.upsertThreadUsageLines({ lines: [turn2] });
+    const afterRetry = stateDb.raw
+      .prepare("SELECT turn_id, cumulative_total_tokens FROM thread_usage_boundaries WHERE thread_id = ?")
+      .all("thread-rollback") as Array<{ turn_id: string; cumulative_total_tokens: number }>;
+    expect(afterRetry).toEqual([{ turn_id: "turn-1", cumulative_total_tokens: 100 }]);
+  });
+
+  it("Review #4: item/completed waits for an in-flight alert-boundary write for the same invocation", async () => {
+    const stateDb = openInMemoryStateDb();
+    dbs.push(stateDb);
+    const store = new SqliteOverlayStore(stateDb);
+    const registry = createDesktopBackendRegistry({
+      codexClient: {
+        close: async () => {},
+        getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [],
+        onNotification: () => () => {},
+        onPendingRequest: () => () => {},
+      } as never,
+      overlayStore: store,
+      runtimeInstanceId: "runtime-self",
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: true,
+        repeatedLargeOutputsEnabled: true,
+        repeatedLargeOutputMinimumCalls: 1,
+        repeatedLargeOutputMinimumPercent: 10,
+        repeatedQueuedChecksEnabled: true,
+      }),
+    });
+    registries.push(registry);
+
+    const origPersist = store.persistThreadToolInvocationBoundary.bind(store);
+    const callOrder: string[] = [];
+    let releaseAlertBoundary!: () => void;
+    let alertBoundaryStarted!: () => void;
+    const alertBoundaryStartedPromise = new Promise<void>((resolve) => {
+      alertBoundaryStarted = resolve;
+    });
+    vi.spyOn(store, "persistThreadToolInvocationBoundary").mockImplementation(async (params) => {
+      const label = params.invocation.status;
+      callOrder.push(`start:${label}`);
+      if (label === "in_progress") {
+        alertBoundaryStarted();
+        await new Promise<void>((resolve) => {
+          releaseAlertBoundary = resolve;
+        });
+      }
+      const result = await origPersist(params);
+      callOrder.push(`end:${label}`);
+      return result;
+    });
+
+    // Cross the large-output alert threshold so persistStreamedToolInvocationAlertBoundary runs.
+    const alertEmit = registry.publishLocalEvent({
+      backend: "codex",
+      notification: {
+        method: "item/commandExecution/outputDelta",
+        params: {
+          threadId: "thread-alert-order",
+          turnId: "turn-1",
+          itemId: "cmd-alert",
+          delta: "x".repeat(40_000),
+        },
+      } as unknown as AgentEvent["notification"],
+    });
+    await alertBoundaryStartedPromise;
+
+    // While the alert boundary write is still in flight, emit item/completed for the same invocation.
+    const completedEmit = registry.publishLocalEvent({
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-alert-order",
+          turnId: "turn-1",
+          item: {
+            id: "cmd-alert",
+            type: "commandExecution",
+            command: "cat big.log",
+            status: "completed",
+            exitCode: 0,
+            aggregatedOutput: "",
+          },
+        },
+      } as unknown as AgentEvent["notification"],
+    });
+
+    try {
+      // Yield a macrotask so an unguarded item/completed would overtake the in-flight alert boundary.
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      expect(callOrder).toEqual(["start:in_progress"]);
+    } finally {
+      releaseAlertBoundary?.();
+    }
+    await Promise.all([alertEmit, completedEmit]);
+
+    expect(callOrder).toEqual([
+      "start:in_progress",
+      "end:in_progress",
+      "start:completed",
+      "end:completed",
+    ]);
+    const accounting = await store.readThreadToolAccounting({
+      backend: "codex",
+      threadId: "thread-alert-order",
+    });
+    expect(accounting.invocations[0]?.status).toBe("completed");
+  });
 });
