@@ -1470,12 +1470,16 @@ function SidebarContent(props: SidebarProps) {
     const keys = new Set<string>();
     const entryNeedsInputByKey = new Map<string, boolean>();
     const entryHasOpenQuestionByKey = new Map<string, boolean>();
+    // A row lists at most a bounded number of reactions. Only the owner saw
+    // the rest, so its answer stands for a row whose list was cut short.
+    const truncatedReactionKeys = new Set<string>();
     for (const resource of scopedResources) {
       for (const entry of resource.state.page?.entries ?? []) {
         const key = navigationThreadSelectionKey(entry.row.ref);
         keys.add(key);
         if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
         if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
+        if (entry.row.reactionsTruncated === true) truncatedReactionKeys.add(key);
       }
     }
     // An owner that predates the scope answers with the whole queue. Its
@@ -1506,7 +1510,8 @@ function SidebarContent(props: SidebarProps) {
     const result = {
       // An owner that predates the emoji filter answers with the whole lens.
       visibleKeys: reactionFilter
-        ? scopedKeys.filter((key) => passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter))
+        ? scopedKeys.filter((key) => truncatedReactionKeys.has(key)
+          || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter))
         : scopedKeys,
       order: readNavigationPresentationOrder(resources ?? new Map()),
       reactionFacets: ownerFacets ?? (lensFiltersByReaction(props.browseMode)
@@ -1632,10 +1637,20 @@ function SidebarContent(props: SidebarProps) {
       });
       if (eligible.length !== creations.length) creations = eligible;
     }
+    // A start this window did not submit (an agent's, an automation's) keeps
+    // the emoji filter, so once its row is known and the filter excludes it,
+    // it is hidden like any other excluded thread rather than left starting.
+    if (reactionFilter && creations.length) {
+      const eligible = creations.filter((creation) => {
+        const thread = creation.awaitingCollection && creation.threadKey ? rowsByKey.get(creation.threadKey) : undefined;
+        return !thread || passesNavigationReactionFilter(thread.reactions, reactionFilter);
+      });
+      if (eligible.length !== creations.length) creations = eligible;
+    }
     return props.subthreadLaunchpadDrafts?.length
       ? [...creations, ...props.subthreadLaunchpadDrafts]
       : creations;
-  }, [attentionScope, props.browseMode, props.pendingLaunchpadCreations, props.pendingThreadStartRows, props.subthreadLaunchpadDrafts, rowsByKey]);
+  }, [attentionScope, props.browseMode, props.pendingLaunchpadCreations, props.pendingThreadStartRows, props.subthreadLaunchpadDrafts, reactionFilter, rowsByKey]);
   const onCreateThreadWithoutDirectory = props.onCreateThreadWithoutDirectory;
   const onAddProjectDirectory = props.onAddProjectDirectory;
   // The list's own way to begin. Not while it loads, and not without a

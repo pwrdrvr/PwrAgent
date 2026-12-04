@@ -2299,9 +2299,10 @@ function selectQueryThreads(params: {
   if (query.kind === "lens") {
     const rootOf = params.lensRootOf;
     const reactions = normalizeNavigationReactionFilter(query.reactions);
+    const filter = lensTextFilter(query);
     const threads = ordinaryThreads
       .filter((thread) => {
-        if (!inLensBeforeReactions(thread, query, params.index, inSettled)) return false;
+        if (!inLensBeforeReactions(thread, query, params.index, inSettled, filter)) return false;
         if (!passesNavigationReactionFilter(thread.reactions, reactions)) return false;
         // A subtree follows its root, so a pinned thread's children render
         // in its tray in the Pinned group and never orphaned in the list.
@@ -2410,6 +2411,10 @@ function selectQueryThreads(params: {
   return [...selected.values()];
 }
 
+function lensTextFilter(query: Extract<NavigationQuery, { kind: "lens" }>): string | undefined {
+  return query.filter?.trim().toLowerCase() || undefined;
+}
+
 /**
  * Lens membership as everything but the emoji filter decides it: not
  * filed in Settled, inside the Attention scope, and matching the text
@@ -2421,10 +2426,11 @@ function inLensBeforeReactions(
   query: Extract<NavigationQuery, { kind: "lens" }>,
   index: NavigationQueryIndex,
   inSettled: (thread: NavigationThreadSummary) => boolean,
+  /** `lensTextFilter(query)`, computed once per pass. */
+  filter: string | undefined,
 ): boolean {
   if (inSettled(thread)) return false;
   if (query.lens === "attention" && !matchesAttentionScope(thread, query, index)) return false;
-  const filter = query.filter?.trim().toLowerCase();
   if (!filter) return true;
   return thread.title.toLowerCase().includes(filter)
     || thread.linkedDirectories.some((directory) => directory.path.toLowerCase().includes(filter));
@@ -2448,14 +2454,15 @@ function lensReactionFacets(
   // An observation is immutable, so its counts are too: every lens read of
   // one observation (each emoji selection, Attention's retained page) shares
   // one scan.
-  const key = JSON.stringify([query.lens, query.attention ?? null, query.filter?.trim().toLowerCase() || null]);
+  const filter = lensTextFilter(query);
+  const key = JSON.stringify([query.lens, query.attention ?? null, filter ?? null]);
   let cached = lensReactionFacetCache.get(index);
   const hit = cached?.get(key);
   if (hit) return hit;
   const lists: string[][] = [];
   for (const thread of index.threads) {
     if (!thread.reactions?.length || !isOrdinaryThread(thread)) continue;
-    if (inLensBeforeReactions(thread, query, index, inSettled)) lists.push(thread.reactions);
+    if (inLensBeforeReactions(thread, query, index, inSettled, filter)) lists.push(thread.reactions);
   }
   const facets = countNavigationReactionFacets(lists);
   if (!cached) lensReactionFacetCache.set(index, cached = new Map());
@@ -2954,11 +2961,12 @@ export function projectRetainedAttention(params: {
   const initial: AttentionPageRow[] = [];
   const inSettled = sidebarSettledResolver(projection);
   const reactions = normalizeNavigationReactionFilter(query.reactions);
+  const filter = lensTextFilter(query);
   const inputs = previous ? previous.changed.values() : attentionRowInputs(index.threads);
   params.onMembership?.(previous?.changed.size ?? index.threads.length);
   for (const { row: thread, position: inputOrder } of inputs) {
     const key = threadKey(thread);
-    if (!isOrdinaryThread(thread) || !inLensBeforeReactions(thread, query, index, inSettled)
+    if (!isOrdinaryThread(thread) || !inLensBeforeReactions(thread, query, index, inSettled, filter)
       || !passesNavigationReactionFilter(thread.reactions, reactions)) {
       retained?.set(key, undefined);
       continue;
@@ -3137,7 +3145,10 @@ export function projectNavigationQuery(params: {
   // its group. Incomplete provider discovery must not hide known active/unread
   // children while their missing or idle parents cannot render. A later index
   // can regroup them. Preserve the actual relationship in row metadata for actions.
-  const attentionMemberKeys = query.kind === "lens" && query.lens === "attention"
+  // An emoji-filtered lens is the same: a child can carry the emoji while its
+  // parent does not, and filed under that parent it would never render.
+  const attentionMemberKeys = query.kind === "lens"
+    && (query.lens === "attention" || normalizeNavigationReactionFilter(query.reactions))
     ? new Set(selectedThreads.map(threadKey)) : undefined;
   // A query that splits out Settled / Snoozed draws a thread filed apart from
   // its tray as its own row, and tells its parent how many children left.

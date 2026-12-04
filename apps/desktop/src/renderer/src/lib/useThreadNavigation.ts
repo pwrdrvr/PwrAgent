@@ -4347,12 +4347,13 @@ export function useThreadNavigation(
     [localFederationInstanceId, pendingThreadStarts],
   );
   // A thread starts with no emoji, so a filter that names any would hide it
-  // as soon as it lands, and its starting row would never find a page to
-  // land on. Starting a thread clears the filter, the way choosing a lens
-  // clears an Attention scope. Starts already pending when the window
-  // mounts do not count.
-  const startingOperationIdsKey = [...sidebarLaunchpadCreations, ...pendingThreadStartRowList]
-    .map((row) => row.operationId).join("\0");
+  // as soon as it lands. Starting a thread from this window's composer clears
+  // the filter, the way choosing a lens clears an Attention scope. Only this
+  // window's own creations count: the machine-wide start reports also carry
+  // every thread an agent or automation starts, and those must not wipe the
+  // operator's filter. The sidebar hides such a start while the filter
+  // excludes it. Creations already pending when the window mounts do not count.
+  const startingOperationIdsKey = sidebarLaunchpadCreations.map((row) => row.operationId).join("\0");
   const seenStartingOperationIdsRef = useRef<Set<string> | undefined>(undefined);
   useEffect(() => {
     const ids = startingOperationIdsKey ? startingOperationIdsKey.split("\0") : [];

@@ -41,3 +41,17 @@ it("never moves a chip that was already shown while the operator clicks through 
     }
   }));
 });
+
+it("keeps every chip in its slot while the strip is expanded, folded emoji included", () => {
+  // Shrunk case: expanded, click the 6th chip (🧊). Built from shown + folded,
+  // 🧊 moved to 5th and 📌 took its slot, so the second click hit 📌.
+  fc.assert(fc.property(fc.array(fc.constantFrom(...emoji(facets)), { maxLength: 12 }), (clicks) => {
+    let filter = undefined as ReturnType<typeof cycleNavigationReactionFilter>;
+    for (const clicked of clicks) {
+      filter = cycleNavigationReactionFilter(filter, clicked);
+      expect(emoji(emojiFilterStripModel(facets, filter).all)).toEqual(emoji(facets));
+    }
+  }));
+  expect(emoji(emojiFilterStripModel(facets, { include: ["🧊"] }).all)).toEqual(emoji(facets));
+  expect(emoji(emojiFilterStripModel(facets, { include: ["🦄"] }).all)).toEqual([...emoji(facets), "🦄"]);
+});

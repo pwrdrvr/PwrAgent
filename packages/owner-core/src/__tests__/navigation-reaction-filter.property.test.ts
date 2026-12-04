@@ -136,3 +136,24 @@ it("refuses a malformed emoji filter", async () => {
     .rejects.toMatchObject({ code: "navigation_invalid_request" });
   await expect(readPage({ include: ["👀"], exclude: ["🧊"] })).resolves.toBeDefined();
 });
+
+it("draws a matching child as its own row when the emoji filter leaves out its parent", () => {
+  // Filed under a parent that is not on the page, the child would never
+  // render while its chip still counted it.
+  const parent = thread({ reactions: [], pinned: false, unread: false, turn: false, updatedAt: 2, createdAt: 1 }, 0);
+  const child = { ...thread({ reactions: ["👀"], pinned: false, unread: false, turn: false, updatedAt: 3, createdAt: 2 }, 1),
+    parentThreadId: parent.id, parentThreadBackend: "codex" as const };
+  const index: NavigationQueryIndex = { threads: [parent, child], directories: [] };
+  const queries: NavigationQuery[] = [
+    { kind: "lens", lens: "inbox", reactions: { include: ["👀"] } },
+    { kind: "lens", lens: "recents", roots: "unpinned", reactions: { include: ["👀"] } },
+  ];
+  for (const query of queries) {
+    const page = read(index, query);
+    expect(ids(page), JSON.stringify(query)).toEqual(["thread-1"]);
+    expect(page.entries[0]!.placement, JSON.stringify(query)).toEqual({ kind: "root" });
+  }
+  // Unfiltered, the child stays in its parent's tray.
+  expect(read(index, { kind: "lens", lens: "inbox" }).entries.find(({ row }) => row.id === "thread-1")?.placement.kind)
+    .toBe("child");
+});

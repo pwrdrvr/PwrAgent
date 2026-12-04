@@ -5699,6 +5699,7 @@ describe("Sidebar", () => {
       filter?: NavigationReactionFilter;
       onChange?: (filter: NavigationReactionFilter | undefined) => void;
       reactionFacets?: NavigationReactionFacet[];
+      truncatedIds?: string[];
     }) => {
       const threads = props.threads ?? tagged;
       const population = { directories, threads };
@@ -5723,7 +5724,12 @@ describe("Sidebar", () => {
             ["directory-index", { id: "directory-index", loading: false,
               state: { ...createNavigationPageState(indexRequest), page: page(indexRequest), stale: false } }],
             ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest),
-              page: { ...page(lensRequest), ...(props.reactionFacets ? { reactionFacets: props.reactionFacets } : {}) },
+              page: (() => {
+                const lensPage = page(lensRequest);
+                return { ...lensPage, ...(props.reactionFacets ? { reactionFacets: props.reactionFacets } : {}),
+                  entries: lensPage.entries.map((entry) => props.truncatedIds?.includes(entry.row.ref.threadId)
+                    ? { ...entry, row: { ...entry.row, reactionsTruncated: true } } : entry) };
+              })(),
               stale: false } }],
           ]), directories: [], selectedDirectoryKeys: undefined, connected: true,
             invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
@@ -5777,6 +5783,15 @@ describe("Sidebar", () => {
       const clears = within(browseSection).getAllByRole("button", { name: "Clear" });
       fireEvent.click(clears.at(-1)!);
       expect(onChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("keeps a row the owner matched when its reaction list was cut short", () => {
+      // The owner saw all of this thread's emoji; the row carries only the
+      // first ones, so the viewer cannot overrule the owner on it.
+      renderFiltered({ filter: { include: ["🧊"] }, truncatedIds: [eyes.id] });
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
+      expect(within(browseSection).queryByText(fire.title)).toBeNull();
     });
 
     it("draws no strip while no thread in the lens has an emoji", () => {

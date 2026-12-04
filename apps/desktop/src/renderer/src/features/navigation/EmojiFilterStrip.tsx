@@ -18,6 +18,14 @@ export const EMOJI_FILTER_STRIP_LIMIT = 4;
 export type EmojiFilterStripModel = {
   shown: NavigationReactionFacet[];
   folded: NavigationReactionFacet[];
+  /**
+   * Every chip, for the expanded strip: all facets in the owner's order, then
+   * any selected emoji no thread carries. Selecting a folded emoji moves it
+   * from `folded` to `shown`, so the expanded strip must not be built from
+   * those two lists, or the clicked chip would jump left from under the
+   * pointer.
+   */
+  all: NavigationReactionFacet[];
 };
 
 /**
@@ -41,7 +49,12 @@ export function emojiFilterStripModel(
     shownKeys.add(key);
     shown.push(facets.find((facet) => navigationReactionKey(facet.emoji) === key) ?? { emoji, count: 0 });
   }
-  return { shown, folded: facets.filter((facet) => !shownKeys.has(navigationReactionKey(facet.emoji))) };
+  const facetKeys = new Set(facets.map((facet) => navigationReactionKey(facet.emoji)));
+  return {
+    shown,
+    folded: facets.filter((facet) => !shownKeys.has(navigationReactionKey(facet.emoji))),
+    all: [...facets, ...shown.filter((facet) => !facetKeys.has(navigationReactionKey(facet.emoji)))],
+  };
 }
 
 /** Whether the strip has anything to offer: an emoji in the lens, or a filter to clear. */
@@ -65,7 +78,7 @@ export function EmojiFilterStrip(props: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const model = emojiFilterStripModel(props.facets, props.filter);
-  const chips = expanded ? [...model.shown, ...model.folded] : model.shown;
+  const chips = expanded ? model.all : model.shown;
   const active = isNavigationReactionFilterActive(props.filter);
   return (
     <div className="emoji-filter" role="group" aria-label="Filter by emoji" data-testid="emoji-filter">
