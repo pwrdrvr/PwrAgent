@@ -150,6 +150,7 @@ import type { DesktopApi } from "./desktop-api";
 import { useNavigationDirectoryDisclosure, type NavigationDirectoryDisclosure } from "./useNavigationDirectoryDisclosure";
 import { type ComposerConfigurationPreview, useComposerConfigurationPreview } from "./useComposerConfigurationPreview";
 import { useNavigationSelectedDetail } from "./useNavigationSelectedDetail";
+import { observeNavigationLoadedRowWiggles } from "./navigation-wiggle-tripwire";
 import {
   navigationIdentityFromThreadKey,
   navigationIdentityKey,
@@ -4697,6 +4698,9 @@ export function useThreadNavigation(
         const next: NavigationLoadedRows = { threadRows, directoryRows: nextDirectoryRows,
           launchpadDefaults: launchpadConfiguration.value?.defaults, federationTarget: rendererFederationTarget };
         const reconciled = reconcileLoadedNavigationRows(current.rows, next);
+        if (current.rows && current.rows !== reconciled && previousOwner === currentOwner) {
+          observeNavigationLoadedRowWiggles(current.rows, reconciled, undefined, browseMode);
+        }
         if (!prChipLocationIndexRef.current || !samePrChipMembership(prChipLocationIndexRef.current.snapshot, reconciled)) {
           prChipLocationIndexRef.current = buildPrChipLocationIndex(reconciled);
         }

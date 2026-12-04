@@ -705,6 +705,60 @@ export class ThreadSubAgentTable {
   }
 
   /**
+   * Visible harness-native sub-agent rows for navigation disclosure, read
+   * directly from the lens index in one batched query. Skips Token Miser and
+   * PwrAgent monitor cards completely and never parses full card JSON.
+   */
+  listVisibleHarnessNavigationWorkers(
+    storageKeys: readonly string[],
+    visibleSince: number,
+  ): Array<{
+    threadId: string;
+    monitorId: string;
+    monitorThreadId: string | null;
+    terminal: boolean;
+    activityAt: number | null;
+  }> {
+    const uniqueKeys = [...new Set(storageKeys)];
+    if (uniqueKeys.length === 0) return [];
+    const rows = prepareSqliteRead(this.db, `SELECT
+        cards.thread_id AS thread_id,
+        cards.monitor_id AS monitor_id,
+        cards.monitor_thread_id AS monitor_thread_id,
+        (cards.status IN ('success', 'failure', 'cancelled')) AS terminal,
+        coalesce(json_extract(cards.card, '$.updatedAt'), json_extract(cards.card, '$.createdAt')) AS activity_at
+      FROM json_each(?) AS requested
+      JOIN thread_sub_agents AS cards INDEXED BY thread_sub_agents_by_lens_v3
+        ON cards.thread_id = requested.value
+        AND (CASE
+          WHEN substr(cards.monitor_id, 1, 19) = 'system:token-miser:' THEN 'token-miser'
+          WHEN substr(cards.monitor_id, 1, 13) = 'codex-native:' THEN 'harness'
+          WHEN substr(cards.monitor_id, 1, 14) = 'claude-native:' THEN 'harness'
+          WHEN substr(cards.monitor_id, 1, 11) = 'acp-native:' THEN 'harness'
+          ELSE 'pwragent' END) = 'harness'
+      WHERE json_valid(cards.card)
+        AND (
+          cards.status NOT IN ('success', 'failure', 'cancelled')
+          OR coalesce(json_extract(cards.card, '$.updatedAt'), json_extract(cards.card, '$.createdAt')) IS NULL
+          OR coalesce(json_extract(cards.card, '$.updatedAt'), json_extract(cards.card, '$.createdAt')) >= ?
+        )`)
+      .all(JSON.stringify(uniqueKeys), visibleSince) as Array<{
+        thread_id: string;
+        monitor_id: string;
+        monitor_thread_id: string | null;
+        terminal: number;
+        activity_at: number | null;
+      }>;
+    return rows.map((row) => ({
+      threadId: row.thread_id,
+      monitorId: row.monitor_id,
+      monitorThreadId: row.monitor_thread_id,
+      terminal: row.terminal === 1,
+      activityAt: typeof row.activity_at === "number" && Number.isFinite(row.activity_at) ? row.activity_at : null,
+    }));
+  }
+
+  /**
    * Cards whose `monitorId` starts with `prefix`, per thread, from the
    * primary-key range in a single batched query. When `visibleSince` is set,
    * terminal cards whose latest activity predates `visibleSince` are filtered

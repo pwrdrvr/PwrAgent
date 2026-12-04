@@ -13,7 +13,7 @@ import { nextNavigationObservation } from "./navigation-observation-clock";
 import { NavigationDirectoryMembership, type DirectoryLifecycleEdit } from "./navigation-directory-membership";
 import { isDeepStrictEqual } from "node:util";
 
-type ProviderRow = AppServerThreadSummary & { nativeSubAgentCount?: number };
+type ProviderRow = AppServerThreadSummary & { nativeSubAgentCount?: number; nativeSubAgentIds?: string[] };
 type ApplyViewer = (index: NavigationQueryIndex) => NavigationQueryIndex;
 export type NavigationViewerProjection = {
   source: object;
@@ -115,7 +115,16 @@ function directoryActivityBytes({ latestUpdatedAt, needsAttentionCount }: Naviga
 }
 
 function compact(row: ProviderRow): ProviderRow {
-  return structuredClone({ ...compactNavigationProviderRow(row), nativeSubAgentCount: row.codexNativeSubAgents?.length ?? row.nativeSubAgentCount ?? 0 });
+  const nativeSubAgentIds = row.codexNativeSubAgents?.length
+    ? row.codexNativeSubAgents.map((agent) => agent.threadId)
+    : row.nativeSubAgentIds?.length
+      ? [...row.nativeSubAgentIds]
+      : undefined;
+  return structuredClone({
+    ...compactNavigationProviderRow(row),
+    nativeSubAgentCount: nativeSubAgentIds?.length ?? row.nativeSubAgentCount ?? 0,
+    ...(nativeSubAgentIds ? { nativeSubAgentIds } : {}),
+  });
 }
 
 function key(row: AppServerThreadSummary): string {
@@ -900,7 +909,14 @@ export class LiveNavigationIndex {
         provider.title = fresh.title;
         provider.titleSource = fresh.titleSource;
       }
-      if (fresh && change.workers) provider.nativeSubAgentCount = fresh.codexNativeSubAgents?.length ?? 0;
+      if (fresh && change.workers) {
+        const ids = fresh.codexNativeSubAgents?.length
+          ? fresh.codexNativeSubAgents.map((agent) => agent.threadId)
+          : undefined;
+        provider.nativeSubAgentCount = ids?.length ?? 0;
+        if (ids) provider.nativeSubAgentIds = ids;
+        else delete provider.nativeSubAgentIds;
+      }
       if (change.directoriesChanged && cached) {
         provider.projectKey = cached.projectKey;
         provider.linkedDirectories = structuredClone(cached.linkedDirectories);

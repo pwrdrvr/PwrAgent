@@ -4747,6 +4747,7 @@ export class DesktopBackendRegistry {
       result.push(projected);
     }
     checkDeadline();
+    const hydratedResult = await this.subAgentMonitorService.withPersistedNativeSubAgents(result);
     if (this.threadListCache.get(cacheKey) === pending) {
       if (providerFailed) {
         // Do not hide a recovered provider behind a cached partial inventory.
@@ -4755,13 +4756,13 @@ export class DesktopBackendRegistry {
         this.threadListCache.set(cacheKey, {
           archived: params.archived === true,
           ...(params.backend ? { backend: params.backend } : {}),
-          threads: result,
+          threads: hydratedResult,
           observationSequence: pending.observationSequence,
           expiresAt: Date.now() + THREAD_SEARCH_REUSE_WINDOW_MS,
         });
       }
     }
-    return result;
+    return hydratedResult;
   }
 
   /** Service revocation needs complete inventory, never navigation's cached
@@ -5258,9 +5259,14 @@ export class DesktopBackendRegistry {
     return pending && cached ? retainPendingStartedThreadWorkspace(cached, pending) : pending ?? cached;
   }
 
+  async resolveNativeSubAgentsForThread(summary: AppServerThreadSummary) {
+    return await this.subAgentMonitorService.resolveNativeSubAgentsForThread(summary);
+  }
+
   async refreshNavigationThread(ref: { backend: AppServerBackendKind; threadId: string }, activity: boolean, workers: boolean) {
     const observation = this.reserveThreadInfoObservation();
-    let summary = this.getCachedNavigationThread(ref);
+    const hadCached = this.getCachedNavigationThread(ref);
+    let summary = hadCached;
     if (activity) {
       let native: AppServerThreadSummary | undefined;
       if (ref.backend === "codex") {
@@ -5286,11 +5292,9 @@ export class DesktopBackendRegistry {
       }
     }
     if (!summary) return undefined;
-    if (workers && ref.backend === "codex") {
-      const cards = await this.overlayStore.listThreadSubAgentsByMonitorIdPrefix({
-        backend: "codex", threadIds: [ref.threadId], monitorIdPrefix: CODEX_NATIVE_MONITOR_ID_PREFIX,
-      });
-      summary = { ...summary, ...this.subAgentMonitorService.persistedCodexNativeSubAgentDisclosure(summary, cards[ref.threadId]) };
+    if (workers || !hadCached) {
+      const [hydrated] = await this.subAgentMonitorService.withPersistedNativeSubAgents([summary]);
+      if (hydrated) summary = hydrated;
     }
     this.threadInfoStore.observeSummary({ identity: ref, observationSequence: observation, enriched: false, summary });
     return summary;
@@ -6117,7 +6121,9 @@ export class DesktopBackendRegistry {
     if (this.closed || this.isBootstrapModeFn()) return [];
     const [codex, claude, acp] = await Promise.all([
       this.applySavedCodexOverlays(threads.filter((row) => row.source === "codex")),
-      backend === "all" || backend === "claude" ? this.claudeBackend.listThreads() : [],
+      backend === "all" || backend === "claude"
+        ? this.subAgentMonitorService.withPersistedNativeSubAgents(await this.claudeBackend.listThreads())
+        : [],
       backend === "all" || isAcpBackendId(backend) ? this.readAcpThreadsForCache(true) : [],
     ]);
     return [...codex, ...claude, ...acp.filter((row) => backend === "all" || row.source === backend)];
@@ -6178,7 +6184,10 @@ export class DesktopBackendRegistry {
     const snapshots = this.providerThreadSnapshotStore!.list();
     // Claude and ACP own their session metadata locally. Read it directly
     // so a retained snapshot cannot resurrect a deleted session.
-    const [claudeThreads, acpThreads] = await Promise.all([this.claudeBackend.listThreads(), this.readAcpThreadsForCache(true)]);
+    const [claudeThreads, acpThreads] = await Promise.all([
+      this.subAgentMonitorService.withPersistedNativeSubAgents(await this.claudeBackend.listThreads()),
+      this.readAcpThreadsForCache(true),
+    ]);
     const savedCodex = snapshots.flatMap((snapshot) => snapshot.backend === "codex" ? snapshot.threads : []);
     if (this.closed) return [];
     if (!this.savedStartupThreadMetadataHydrated) this.confirmRetainedNativeOwners(savedCodex);
@@ -6215,7 +6224,7 @@ export class DesktopBackendRegistry {
     if (!codexIds.length) return threads;
     const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
     const overlays = await readOverlays.call(this.overlayStore, { backend: "codex", threadIds: codexIds });
-    return threads.flatMap((thread) => {
+    const projected = threads.flatMap((thread) => {
       if (thread.source !== "codex") return [thread];
       const overlay = overlays[thread.id];
       // An acknowledged archive can be newer than the saved provider row.
@@ -6223,6 +6232,7 @@ export class DesktopBackendRegistry {
         || overlay?.archiveTombstonedAt !== undefined) return [];
       return [{ ...thread, ...projectOverlayThreadTitle(thread, { title: overlay?.title, titleSource: overlay?.titleSource }) }];
     });
+    return await this.subAgentMonitorService.withPersistedNativeSubAgents(projected);
   }
 
   /**
@@ -6442,7 +6452,9 @@ export class DesktopBackendRegistry {
     const acpObservationSequence = this.reserveThreadInfoObservation();
     const [acpThreads, localClaudeThreads, codexIncomplete] = await Promise.all([
       this.readAcpThreadsForCache(),
-      refreshedBackends.has("claude") ? [] : this.claudeBackend.listThreads(),
+      refreshedBackends.has("claude")
+        ? []
+        : this.subAgentMonitorService.withPersistedNativeSubAgents(await this.claudeBackend.listThreads()),
       codexFailed ? this.hasCodexExecutable() : false,
     ]);
     if (this.closed) return;

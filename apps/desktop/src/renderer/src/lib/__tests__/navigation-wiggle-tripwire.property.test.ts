@@ -1,0 +1,257 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import type { NavigationLoadedRows, NavigationPresentedThread, NavigationDirectoryView } from "../navigation-loaded-rows";
+import {
+  NAVIGATION_WIGGLE_MAX_PENDING,
+  NAVIGATION_WIGGLE_RING_CAPACITY,
+  NAVIGATION_WIGGLE_WINDOW_MS,
+  NavigationWiggleTripwire,
+  navigationWiggleTripwire,
+} from "../navigation-wiggle-tripwire";
+
+function makeThread(
+  id: string,
+  overrides: Partial<NavigationPresentedThread> = {},
+): NavigationPresentedThread {
+  return {
+    id,
+    source: "claude",
+    title: `Secret title for ${id}`,
+    titleSource: "explicit",
+    linkedDirectories: [],
+    inbox: { inInbox: false },
+    ordinaryChildCount: 0,
+    nativeSubAgentGroupPresent: false,
+    nativeSubAgentCount: 0,
+    ...overrides,
+  };
+}
+
+function makeDirectory(key: string): NavigationDirectoryView {
+  return {
+    key,
+    kind: "directory",
+    label: `SecretDir ${key}`,
+    path: `/Users/operator/private/${key}`,
+  };
+}
+
+function makeRows(
+  threads: readonly NavigationPresentedThread[],
+  directories: readonly NavigationDirectoryView[] = [],
+  federationTarget?: NavigationLoadedRows["federationTarget"],
+): NavigationLoadedRows {
+  return {
+    threadRows: new Map(threads.map((row) => [`${row.source}:${row.id}`, row])),
+    directoryRows: new Map(directories.map((dir) => [dir.key, dir])),
+    ...(federationTarget ? { federationTarget } : {}),
+  };
+}
+
+describe("NavigationWiggleTripwire", () => {
+  it("detects sub-agents disclosure drop and restore within windowMs", () => {
+    let clock = 10_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const withWorker = makeRows([makeThread("t1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })]);
+    const dropped = makeRows([makeThread("t1", { nativeSubAgentCount: 0, nativeSubAgentGroupPresent: false })]);
+    const restored = makeRows([makeThread("t1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })]);
+
+    tripwire.observeLoadedRows(undefined, withWorker, "seed");
+    clock += 100;
+    tripwire.observeLoadedRows(withWorker, dropped, "thread/subAgents/updated");
+    expect(tripwire.snapshot().total).toBe(0);
+
+    clock += 450;
+    tripwire.observeLoadedRows(dropped, restored, "navigation/providerThreads/refreshed");
+    const snap = tripwire.snapshot();
+    expect(snap.total).toBe(1);
+    expect(snap.countsByKind.subagents).toBe(1);
+    expect(snap.events[0]).toMatchObject({
+      kind: "subagents",
+      backend: "claude",
+      elapsedMs: 450,
+      previousValue: 1,
+      droppedValue: 0,
+      restoredValue: 1,
+      dropTrigger: "thread/subAgents/updated",
+      restoreTrigger: "navigation/providerThreads/refreshed",
+    });
+  });
+
+  it("does not trigger when restoration happens outside windowMs", () => {
+    let clock = 10_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock, windowMs: 2_000 });
+    const withWorker = makeRows([makeThread("t1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })]);
+    const dropped = makeRows([makeThread("t1", { nativeSubAgentCount: 0, nativeSubAgentGroupPresent: false })]);
+    const restored = makeRows([makeThread("t1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })]);
+
+    tripwire.observeLoadedRows(undefined, withWorker);
+    clock += 100;
+    tripwire.observeLoadedRows(withWorker, dropped);
+    clock += 2_001;
+    tripwire.observeLoadedRows(dropped, restored);
+
+    expect(tripwire.snapshot().total).toBe(0);
+  });
+
+  it("detects row, children, pin, parent, title, prs, and directory wiggles", () => {
+    let clock = 1_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const baseThread = makeThread("t1", {
+      ordinaryChildCount: 2,
+      pinnedRank: "100",
+      parentThreadId: "parent-a",
+      title: "Explicit title",
+      titleSource: "explicit",
+      prCount: 1,
+    });
+    const baseDir = makeDirectory("dir-a");
+    const start = makeRows([baseThread, makeThread("t2")], [baseDir]);
+    const dropped = makeRows([
+      makeThread("t1", {
+        ordinaryChildCount: 0,
+        pinnedRank: undefined,
+        parentThreadId: undefined,
+        title: "Derived fallback",
+        titleSource: "derived",
+        prCount: 0,
+      }),
+    ], []);
+    const restored = makeRows([baseThread, makeThread("t2")], [baseDir]);
+
+    tripwire.observeLoadedRows(undefined, start);
+    clock += 50;
+    tripwire.observeLoadedRows(start, dropped);
+    clock += 200;
+    tripwire.observeLoadedRows(dropped, restored);
+
+    const snap = tripwire.snapshot();
+    expect(snap.countsByKind).toEqual({
+      subagents: 0,
+      row: 1,
+      children: 1,
+      pin: 1,
+      parent: 1,
+      title: 1,
+      prs: 1,
+      directory: 1,
+    });
+    expect(snap.total).toBe(7);
+  });
+
+  it("resets pending drops on owner switch without false positives", () => {
+    let clock = 1_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const localWith = makeRows([makeThread("t1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })]);
+    const localDropped = makeRows([makeThread("t1", { nativeSubAgentCount: 0, nativeSubAgentGroupPresent: false })]);
+    const remote = makeRows(
+      [makeThread("t1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })],
+      [],
+      { scope: "remote", instanceId: "peer-1" },
+    );
+
+    tripwire.observeLoadedRows(undefined, localWith);
+    clock += 100;
+    tripwire.observeLoadedRows(localWith, localDropped);
+    clock += 100;
+    tripwire.observeLoadedRows(localDropped, remote);
+    clock += 100;
+    tripwire.observeLoadedRows(remote, localWith);
+
+    expect(tripwire.snapshot().total).toBe(0);
+  });
+
+  it("resets pending drops on browse-mode lens switch without false positives", () => {
+    let clock = 1_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const inboxRows = makeRows([makeThread("t1")], [makeDirectory("dir-a")]);
+    const dirRows = makeRows([], [makeDirectory("dir-a")]);
+
+    tripwire.observeLoadedRows(undefined, inboxRows, undefined, "inbox");
+    clock += 100;
+    tripwire.observeLoadedRows(inboxRows, dirRows, undefined, "directories");
+    clock += 100;
+    tripwire.observeLoadedRows(dirRows, inboxRows, undefined, "inbox");
+
+    expect(tripwire.snapshot().total).toBe(0);
+  });
+
+  it("installs a read-only __pwragentNavigationWiggles global handle", () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__pwragentNavigationWiggles");
+    expect(descriptor?.writable).toBe(false);
+    expect(descriptor?.configurable).toBe(true);
+    const handle = (globalThis as unknown as {
+      __pwragentNavigationWiggles: {
+        snapshot: () => ReturnType<NavigationWiggleTripwire["snapshot"]>;
+        clear: () => void;
+      };
+    }).__pwragentNavigationWiggles;
+    handle.clear();
+    expect(handle.snapshot().total).toBe(0);
+    expect(navigationWiggleTripwire.snapshot().windowMs).toBe(NAVIGATION_WIGGLE_WINDOW_MS);
+  });
+
+  it("property: stays strictly content-free and bounded across arbitrary drop/restore bursts", () => {
+    const stepArb = fc.record({
+      id: fc.stringMatching(/^secret-thread-[a-z0-9]{6,12}$/),
+      title: fc.stringMatching(/^PRIVATE_PROMPT_[A-Za-z0-9]{6,12}$/),
+      dir: fc.stringMatching(/^secret_repo_[a-z0-9]{4,8}$/),
+      subAgents: fc.integer({ min: 0, max: 3 }),
+      children: fc.integer({ min: 0, max: 3 }),
+      pinned: fc.boolean(),
+      prs: fc.integer({ min: 0, max: 2 }),
+      dtMs: fc.integer({ min: 10, max: 600 }),
+    });
+
+    fc.assert(
+      fc.property(fc.array(stepArb, { minLength: 2, maxLength: 40 }), (steps) => {
+        let clock = 10_000;
+        const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+        const secrets: string[] = [];
+        let previous: NavigationLoadedRows | undefined;
+
+        for (const step of steps) {
+          secrets.push(step.id, step.title, step.dir);
+          const present = makeRows(
+            [makeThread(step.id, {
+              title: step.title,
+              nativeSubAgentCount: step.subAgents,
+              nativeSubAgentGroupPresent: step.subAgents > 0,
+              ordinaryChildCount: step.children,
+              pinnedRank: step.pinned ? "100" : undefined,
+              prCount: step.prs,
+            })],
+            [makeDirectory(step.dir)],
+          );
+          const cleared = makeRows(
+            [makeThread(step.id, {
+              title: "fallback",
+              titleSource: "derived",
+              nativeSubAgentCount: 0,
+              nativeSubAgentGroupPresent: false,
+              ordinaryChildCount: 0,
+              pinnedRank: undefined,
+              prCount: 0,
+            })],
+            [],
+          );
+          tripwire.observeLoadedRows(previous, present, "seed");
+          clock += step.dtMs;
+          tripwire.observeLoadedRows(present, cleared, "drop");
+          clock += step.dtMs;
+          tripwire.observeLoadedRows(cleared, present, "restore");
+          previous = present;
+        }
+
+        const snap = tripwire.snapshot();
+        expect(snap.events.length).toBeLessThanOrEqual(NAVIGATION_WIGGLE_RING_CAPACITY);
+        expect(tripwire.pendingCount()).toBeLessThanOrEqual(NAVIGATION_WIGGLE_MAX_PENDING);
+        const serialized = JSON.stringify(snap);
+        for (const secret of secrets) {
+          expect(serialized).not.toContain(secret);
+        }
+      }),
+      { numRuns: 20 },
+    );
+  });
+});

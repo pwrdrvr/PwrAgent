@@ -371,7 +371,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     const children = trays.subtree(parentKey);
     const directChildKeys = trays.directChildKeys(parentKey);
     const directChildKeySet = new Set(directChildKeys);
-    const nativeSubAgentCount = parent.nativeSubAgentCount ?? parent.codexNativeSubAgents?.length ?? 0;
+    const hasParentNativeSubAgents = hasNativeSubAgents(parent);
     const subthreadsCollapsed = isSubthreadSectionCollapsed(parent);
     const canManageSubthreads = threadSupportsFederationCapability(
       parent,
@@ -387,7 +387,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     // it lands, so the row is already where it will be.
     const startsSubthread = trayEntries.length > children.length;
     if (
-      (((parent.ordinaryChildCount ?? children.length) === 0 && nativeSubAgentCount === 0)
+      (((parent.ordinaryChildCount ?? children.length) === 0 && !hasParentNativeSubAgents)
         || subthreadsCollapsed)
       && !startsSubthread
     ) {
@@ -399,7 +399,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
         {/* The parent's own workers lead its tray. Trailing them after every
             child read as the last child's workers and buried them under a
             long child list. */}
-        {nativeSubAgentCount > 0 ? (
+        {hasParentNativeSubAgents ? (
           <NativeSubAgentsDisclosure thread={parent} />
         ) : null}
         {trayEntries.flatMap((entry) => {

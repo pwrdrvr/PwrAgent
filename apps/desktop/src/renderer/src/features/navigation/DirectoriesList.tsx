@@ -1557,7 +1557,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       const startingSubthreads = startingSubthreadsByTray.get(parentKey) ?? [];
       const children = subthreadsCollapsed && startingSubthreads.length === 0 ? [] : trays.subtree(parentKey);
       const directChildKeys = trays.directChildKeys(parentKey);
-      const nativeSubAgentCount = parent.nativeSubAgentCount ?? parent.codexNativeSubAgents?.length ?? 0;
+      const hasParentNativeSubAgents = hasNativeSubAgents(parent);
       const trayEntries = interleaveStartingSubthreads({
         trayKey: parentKey,
         subtree: children,
@@ -1568,7 +1568,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // it lands, so the row is already where it will be.
       const startsSubthread = trayEntries.length > children.length;
       if (
-        (((ordinaryChildCounts.get(parentKey) ?? parent.ordinaryChildCount ?? children.length) === 0 && nativeSubAgentCount === 0)
+        (((ordinaryChildCounts.get(parentKey) ?? parent.ordinaryChildCount ?? children.length) === 0 && !hasParentNativeSubAgents)
           || subthreadsCollapsed)
         && !startsSubthread
       ) {
@@ -1596,7 +1596,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             {/* The parent's own workers lead its tray. Trailing them after every
                 child read as the last child's workers and buried them under a
                 long child list. */}
-            {nativeSubAgentCount > 0 ? (
+            {hasParentNativeSubAgents ? (
               <NativeSubAgentsDisclosure compact thread={parent} />
             ) : null}
             {trayEntries.flatMap((entry) => {
