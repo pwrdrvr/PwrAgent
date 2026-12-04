@@ -20551,6 +20551,15 @@ export class DesktopBackendRegistry {
           this.threadGoals.observe(notification.params.threadId, null);
           return;
         }
+        const codexStatusSequence = backend === "codex" && (
+          notification.method === "thread/status/changed"
+          || notification.method === "turn/started"
+          || notification.method === "turn/completed"
+          || notification.method === "turn/failed"
+          || notification.method === "turn/cancelled"
+        )
+          ? this.reserveCodexThreadStatusObservationSequence()
+          : undefined;
         const codexStartDelivery = backend === "codex" && notification.method === "turn/started"
           ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
           : undefined;
@@ -20691,7 +20700,7 @@ export class DesktopBackendRegistry {
             ...(headlessErrorNoticeContext
               ? { errorNoticeContext: headlessErrorNoticeContext }
               : {}),
-          }, undefined, codexStartDelivery);
+          }, codexStatusSequence, codexStartDelivery);
           if (
             (backend === "codex" || backend === "claude" || backend === "acp:antigravity")
             && (
@@ -26251,6 +26260,20 @@ export class DesktopBackendRegistry {
 
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
+    if (
+      codexStatusSequence === undefined
+      && event.backend === "codex"
+      && event.federationTarget?.scope !== "remote"
+      && (
+        notification.method === "thread/status/changed"
+        || notification.method === "turn/started"
+        || notification.method === "turn/completed"
+        || notification.method === "turn/failed"
+        || notification.method === "turn/cancelled"
+      )
+    ) {
+      codexStatusSequence = this.reserveCodexThreadStatusObservationSequence();
+    }
     this.boundedCommandCapture.observeIntent(event, this.resolveTokenMiserBoundedCommands);
     if (!event.federationTarget && this.boundedCommandCapture.pending
       && (notification.method === "item/started" || notification.method === "item/completed")) {
@@ -26627,6 +26650,7 @@ export class DesktopBackendRegistry {
       this.reconcileBackendCodexThreadStatus(
         event.notification.params.threadId,
         readStatusType(event.notification.params.status),
+        delivery.codexStatusSequence,
       );
     }
 
@@ -27023,6 +27047,13 @@ export class DesktopBackendRegistry {
       const hasActiveCodexReviewTurn =
         event.backend === "codex" &&
         this.threadHasActiveCodexReviewTurn(threadId);
+      if (
+        event.backend === "codex"
+        && delivery.codexStatusSequence !== undefined
+        && delivery.codexStatusSequence < this.context.turnState.statusWatermark(threadId)
+      ) {
+        return hasActiveCodexReviewTurn ? false : undefined;
+      }
       const endedTurnIds = new Set<string>();
       const genericKeyPrefix = `${event.backend}:${event.notification.params.threadId}:`;
       let hadGenericActiveTurn = false;
