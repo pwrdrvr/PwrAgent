@@ -1,4 +1,4 @@
-import { open, realpath } from "node:fs/promises";
+import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type {
   ReadTranscriptPdfRequest,
@@ -17,17 +17,41 @@ export const MAX_TRANSCRIPT_PDF_COVER_FILE_BYTES = 64 * 1024 * 1024;
  * and the bytes cross IPC in one message.
  */
 export const MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES = 64 * 1024 * 1024;
+/**
+ * Maximum raw PDF bytes returned in one federated `backend.readTranscriptPdf`
+ * chunk. Base64-encoded inside a JSON envelope (~2.67 MiB), well under
+ * `FEDERATION_MAX_FRAME_BYTES` (16 MiB), so PDFs up to 2 MiB cross in one RPC
+ * and a 64 MiB PDF crosses in 32 chunks.
+ */
+export const MAX_TRANSCRIPT_PDF_CHUNK_BYTES = 2 * 1024 * 1024;
 /** Finished covers kept in main, so another window or a remount reuses them. */
 export const MAX_CACHED_TRANSCRIPT_PDF_COVERS = 32;
 
+export type ReadRetainedTranscriptPdfChunkRequest = {
+  path: string;
+  offset?: number;
+  maxBytes?: number;
+};
+
+export type ReadRetainedTranscriptPdfChunkResponse = {
+  dataBase64: string;
+  totalBytes: number;
+  offset: number;
+  bytesRead: number;
+};
+
 type RetainedPdf = { resolvedPath: string; size: number };
+type OpenRetainedPdf = RetainedPdf & { file: FileHandle };
 
 /**
  * A transcript path arrives from stored history (or a peer), not from the
  * operator's own choice, so only a thread's own retained copy of a real PDF
- * qualifies. Rendering and opening share this check.
+ * qualifies. Rendering, reading, and opening share this check.
  */
-async function resolveRetainedPdf(candidatePath: unknown): Promise<RetainedPdf> {
+async function withRetainedPdf<T>(
+  candidatePath: unknown,
+  run: (retained: OpenRetainedPdf) => Promise<T>,
+): Promise<T> {
   const candidate = typeof candidatePath === "string" ? candidatePath.trim() : "";
   if (!candidate || !path.isAbsolute(candidate)) {
     throw new Error("This attachment has no retained copy.");
@@ -47,10 +71,39 @@ async function resolveRetainedPdf(candidatePath: unknown): Promise<RetainedPdf> 
     if (bytesRead !== PDF_MAGIC.byteLength || !header.equals(PDF_MAGIC)) {
       throw new Error("The retained attachment is not a PDF.");
     }
-    return { resolvedPath, size: info.size };
+    return await run({ file, resolvedPath, size: info.size });
   } finally {
     await file.close();
   }
+}
+
+async function resolveRetainedPdf(candidatePath: unknown): Promise<RetainedPdf> {
+  return await withRetainedPdf(candidatePath, async ({ resolvedPath, size }) => ({
+    resolvedPath,
+    size,
+  }));
+}
+
+async function readExactRange(
+  file: FileHandle,
+  offset: number,
+  length: number,
+): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const { bytesRead } = await file.read(
+      buffer,
+      totalRead,
+      length - totalRead,
+      offset + totalRead,
+    );
+    if (bytesRead === 0) {
+      throw new Error("The retained PDF changed while it was being read.");
+    }
+    totalRead += bytesRead;
+  }
+  return buffer;
 }
 
 /**
@@ -142,18 +195,59 @@ export function clearRetainedTranscriptPdfCoverCache(): void {
 export async function readRetainedTranscriptPdf(
   request: ReadTranscriptPdfRequest,
 ): Promise<ReadTranscriptPdfResponse> {
-  const { resolvedPath, size } = await resolveRetainedPdf(request?.path);
-  if (size > MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES) {
-    throw new Error("This PDF is too large to preview.");
+  return await withRetainedPdf(request?.path, async ({ file, size }) => {
+    if (size > MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES) {
+      throw new Error("This PDF is too large to preview.");
+    }
+    const data = await readExactRange(file, 0, size);
+    if ((await file.stat()).size !== size) {
+      throw new Error("The retained PDF changed while it was being read.");
+    }
+    return {
+      data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+    };
+  });
+}
+
+/**
+ * One bounded byte slice of a retained PDF, for federated Files-window reads.
+ * Applies the same retained-PDF check and 64 MB ceiling as a local read while
+ * keeping every response frame well below `FEDERATION_MAX_FRAME_BYTES` and
+ * reading only the requested range from disk.
+ */
+export async function readRetainedTranscriptPdfChunk(
+  request: ReadRetainedTranscriptPdfChunkRequest,
+): Promise<ReadRetainedTranscriptPdfChunkResponse> {
+  const offset = request?.offset ?? 0;
+  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+    throw new Error("Invalid PDF read offset.");
   }
-  const file = await open(resolvedPath, "r");
-  let data: Buffer;
-  try {
-    data = await file.readFile();
-  } finally {
-    await file.close();
+  const requestedMaxBytes = request?.maxBytes ?? MAX_TRANSCRIPT_PDF_CHUNK_BYTES;
+  if (
+    typeof requestedMaxBytes !== "number"
+    || !Number.isSafeInteger(requestedMaxBytes)
+    || requestedMaxBytes <= 0
+  ) {
+    throw new Error("Invalid PDF read chunk size.");
   }
-  return {
-    data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-  };
+  const maxBytes = Math.min(requestedMaxBytes, MAX_TRANSCRIPT_PDF_CHUNK_BYTES);
+  return await withRetainedPdf(request?.path, async ({ file, size }) => {
+    if (size > MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES) {
+      throw new Error("This PDF is too large to preview.");
+    }
+    if (offset >= size) {
+      throw new Error("Invalid PDF read offset.");
+    }
+    const toRead = Math.min(size - offset, maxBytes);
+    const chunk = await readExactRange(file, offset, toRead);
+    if ((await file.stat()).size !== size) {
+      throw new Error("The retained PDF changed while it was being read.");
+    }
+    return {
+      dataBase64: chunk.toString("base64"),
+      totalBytes: size,
+      offset,
+      bytesRead: chunk.byteLength,
+    };
+  });
 }

@@ -166,8 +166,8 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
     );
   }
 
-  // Only a cover the owner rendered proves the path is a retained PDF on this
-  // machine, so only then does the card open it.
+  // Only a cover the owner rendered proves the path is a retained PDF on its
+  // owner, so only then does the card open it.
   const open = cover.status !== "ready" || !filePath
     ? undefined
     : viewsInFilesWindow && openFileViewer

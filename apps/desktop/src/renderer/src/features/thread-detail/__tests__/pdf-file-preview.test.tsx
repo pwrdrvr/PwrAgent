@@ -312,19 +312,37 @@ describe("MarkdownFilesWindow with a PDF", () => {
     expect(screen.queryByRole("button", { name: /Open in default app/ })).not.toBeInTheDocument();
   });
 
-  it("does not read a peer's PDF from the viewing instance", async () => {
+  it("routes a peer's PDF read to its owner in the Files window and hides Open in default app", async () => {
+    const pdf = fakePdfRuntime(4);
+    fake.load = async () => pdf.runtime;
+    const data = new Uint8Array([37, 80, 68, 70, 45]);
+    const readTranscriptPdf = vi.fn(async () => ({ data }));
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    const remoteTarget = { scope: "remote" as const, instanceId: "owner" };
+    installWindowApi({ openTranscriptPdf, readTranscriptPdf }, remoteTarget);
+
+    render(<MarkdownFilesWindow />);
+
+    expect(await screen.findByText("Page 1 of 4")).toBeInTheDocument();
+    expect(readTranscriptPdf).toHaveBeenCalledWith({
+      path: retainedPdf,
+      federationTarget: remoteTarget,
+    });
+    expect(pdf.getDocument).toHaveBeenCalledWith(expect.objectContaining({ data }));
+    // A peer's path never opens in the viewing machine's default app.
+    expect(screen.queryByRole("button", { name: /Open in default app/ })).not.toBeInTheDocument();
+    expect(openTranscriptPdf).not.toHaveBeenCalled();
+  });
+
+  it("shows an error in the Files window when no PDF reader is available", async () => {
     const pdf = fakePdfRuntime();
     fake.load = async () => pdf.runtime;
-    const readTranscriptPdf = vi.fn(async () => ({ data: new Uint8Array() }));
-    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
-    installWindowApi({ openTranscriptPdf, readTranscriptPdf }, { scope: "remote", instanceId: "owner" });
+    installWindowApi({ readTranscriptPdf: undefined }, { scope: "remote", instanceId: "owner" });
 
     render(<MarkdownFilesWindow />);
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "This PDF can be shown only on the instance that retained it.",
     );
-    expect(readTranscriptPdf).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: /Open in default app/ })).not.toBeInTheDocument();
   });
 });

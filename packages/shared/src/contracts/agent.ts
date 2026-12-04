@@ -1611,6 +1611,8 @@ export type OpenTranscriptPdfResponse = {
 /** The whole of a sent PDF that the owner retained in the thread's assets. */
 export type ReadTranscriptPdfRequest = {
   path: string;
+  /** The instance that owns the thread, and so the retained copy. */
+  federationTarget?: FederationTarget;
 };
 
 /**

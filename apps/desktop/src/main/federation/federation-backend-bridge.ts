@@ -33,9 +33,17 @@ import {
 import type {
   LaunchpadCreationRequest,
   LaunchpadCreationResponse,
+  ReadTranscriptPdfRequest,
+  ReadTranscriptPdfResponse,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
 } from "@pwragent/shared/contracts/agent";
+import {
+  MAX_TRANSCRIPT_PDF_CHUNK_BYTES,
+  MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES,
+  type ReadRetainedTranscriptPdfChunkRequest,
+  type ReadRetainedTranscriptPdfChunkResponse,
+} from "../pdf/transcript-pdf-cover";
 export { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { ForgeReadError, type ForgeReadRequest } from "../pr-status/forge-tool-contract";
 import { THREAD_PR_WATCHES_UNSUPPORTED_MESSAGE } from "../pr-status/thread-pr-watches-federation";
@@ -422,6 +430,139 @@ export type FederatedTranscriptImageResponse = {
   dataBase64: string;
   mimeType: string;
 };
+
+export type FederationReadTranscriptPdfRequest = ReadRetainedTranscriptPdfChunkRequest;
+export type FederationReadTranscriptPdfResponse = ReadRetainedTranscriptPdfChunkResponse;
+
+/** What a viewer hears when the owning instance predates federated PDF reads. */
+export const TRANSCRIPT_PDF_READ_UNSUPPORTED_MESSAGE =
+  "Update PwrAgent on the owning instance to view this PDF.";
+
+/**
+ * Maximum chunks accepted for one federated PDF read. With 2 MiB chunks a
+ * 64 MiB PDF takes 32 chunks; allowing up to 256 lets an owner cap chunks as
+ * low as 256 KiB while preventing a hostile peer from stalling with tiny chunks.
+ */
+export const MAX_TRANSCRIPT_PDF_READ_CHUNKS = 256;
+const TRANSCRIPT_PDF_HEADER_PREFIX = Buffer.from("%PDF-");
+
+/**
+ * Assemble a peer's retained PDF from bounded `backend.readTranscriptPdf`
+ * chunks. Single-chunk PDFs return in one round trip with no extra copy;
+ * multi-chunk PDFs pre-allocate once (`O(n)` total bytes copied) and enforce
+ * the 64 MB ceiling, PDF signature, exact chunk bounds, and chunk count cap.
+ */
+export async function readFederatedTranscriptPdf(
+  fetchChunk: (
+    request: FederationReadTranscriptPdfRequest,
+  ) => Promise<FederationReadTranscriptPdfResponse>,
+  request: { path: string },
+  options?: {
+    chunkBytes?: number;
+    maxTotalBytes?: number;
+    maxChunks?: number;
+  },
+): Promise<ReadTranscriptPdfResponse> {
+  const maxChunkBytes = options?.chunkBytes ?? MAX_TRANSCRIPT_PDF_CHUNK_BYTES;
+  const maxTotalBytes = options?.maxTotalBytes ?? MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES;
+  const maxChunks = options?.maxChunks ?? MAX_TRANSCRIPT_PDF_READ_CHUNKS;
+
+  let offset = 0;
+  let totalBytes: number | undefined;
+  let assembled: Uint8Array | undefined;
+  let chunks = 0;
+
+  while (totalBytes === undefined || offset < totalBytes) {
+    if (chunks >= maxChunks) {
+      throw new Error("The remote PDF exceeded the maximum number of transfer chunks.");
+    }
+    chunks += 1;
+    let chunk: FederationReadTranscriptPdfResponse;
+    try {
+      chunk = await fetchChunk({
+        path: request.path,
+        offset,
+        maxBytes: maxChunkBytes,
+      });
+    } catch (error) {
+      if (hasFederationErrorCode(error, "method_not_found")) {
+        throw new Error(TRANSCRIPT_PDF_READ_UNSUPPORTED_MESSAGE, { cause: error });
+      }
+      throw error;
+    }
+    if (!chunk || typeof chunk !== "object") {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    if (
+      typeof chunk.totalBytes !== "number"
+      || !Number.isSafeInteger(chunk.totalBytes)
+      || chunk.totalBytes < TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+    ) {
+      throw new Error("The remote attachment is not a PDF.");
+    }
+    if (chunk.totalBytes > maxTotalBytes) {
+      throw new Error("This PDF is too large to preview.");
+    }
+    if (totalBytes === undefined) {
+      totalBytes = chunk.totalBytes;
+    } else if (chunk.totalBytes !== totalBytes) {
+      throw new Error("The remote PDF changed while it was being read.");
+    }
+    if (
+      typeof chunk.offset !== "number"
+      || chunk.offset !== offset
+      || typeof chunk.bytesRead !== "number"
+      || !Number.isSafeInteger(chunk.bytesRead)
+      || chunk.bytesRead <= 0
+      || chunk.bytesRead > maxChunkBytes
+      || offset + chunk.bytesRead > totalBytes
+    ) {
+      throw new Error("The remote PDF returned out-of-bounds data.");
+    }
+    const expectedBase64Length = Math.ceil(chunk.bytesRead / 3) * 4;
+    if (
+      typeof chunk.dataBase64 !== "string"
+      || chunk.dataBase64.length !== expectedBase64Length
+    ) {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    const decoded = Buffer.from(chunk.dataBase64, "base64");
+    if (decoded.byteLength !== chunk.bytesRead) {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    if (
+      offset === 0
+      && chunk.bytesRead >= TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+      && !decoded.subarray(0, TRANSCRIPT_PDF_HEADER_PREFIX.byteLength)
+        .equals(TRANSCRIPT_PDF_HEADER_PREFIX)
+    ) {
+      throw new Error("The remote attachment is not a PDF.");
+    }
+    if (offset === 0 && chunk.bytesRead === totalBytes) {
+      return {
+        data: new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength),
+      };
+    }
+    assembled ??= new Uint8Array(totalBytes);
+    assembled.set(decoded, offset);
+    offset += chunk.bytesRead;
+    if (
+      offset >= TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+      && offset - chunk.bytesRead < TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+      && !Buffer.from(
+        assembled.buffer,
+        assembled.byteOffset,
+        TRANSCRIPT_PDF_HEADER_PREFIX.byteLength,
+      ).equals(TRANSCRIPT_PDF_HEADER_PREFIX)
+    ) {
+      throw new Error("The remote attachment is not a PDF.");
+    }
+  }
+  if (!assembled || offset !== totalBytes) {
+    throw new Error("The remote PDF transfer ended before all bytes arrived.");
+  }
+  return { data: assembled };
+}
 
 /**
  * `backend.readTurnAssistantReply`: the reply one finished turn wrote, for a
@@ -901,6 +1042,9 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   renderTranscriptPdfCover?(
     request: RenderTranscriptPdfCoverRequest,
   ): Promise<RenderTranscriptPdfCoverResponse>;
+  readTranscriptPdf?(
+    request: FederationReadTranscriptPdfRequest,
+  ): Promise<FederationReadTranscriptPdfResponse>;
   supportsMessagingPdfTools?(request: { backend: AppServerBackendKind; threadId: string }): Promise<boolean>;
   listSkills(
     request?: AppServerListSkillsRequest,
@@ -1528,6 +1672,22 @@ export function registerFederationBackendHandlers(params: {
       }
       return await params.backend.renderTranscriptPdfCover({
         path: typeof request?.path === "string" ? request.path : "",
+      });
+    },
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.readTranscriptPdf,
+    async (envelope) => {
+      // A peer names only the path and optional byte range; the owner reads it
+      // only if it is one of its own threads' retained PDFs.
+      const request = envelope.params as Partial<FederationReadTranscriptPdfRequest> | undefined;
+      if (!params.backend.readTranscriptPdf) {
+        throw new Error("This instance cannot read attachment PDFs.");
+      }
+      return await params.backend.readTranscriptPdf({
+        path: typeof request?.path === "string" ? request.path : "",
+        ...(request?.offset !== undefined ? { offset: request.offset } : {}),
+        ...(request?.maxBytes !== undefined ? { maxBytes: request.maxBytes } : {}),
       });
     },
   );
@@ -2949,6 +3109,28 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       method: FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover,
       params: { path: request.path },
     });
+  }
+
+  async readTranscriptPdf(
+    request: FederationReadTranscriptPdfRequest,
+  ): Promise<FederationReadTranscriptPdfResponse> {
+    return await this.rpc.request<FederationReadTranscriptPdfResponse>({
+      method: FEDERATION_BACKEND_METHODS.readTranscriptPdf,
+      params: {
+        path: request.path,
+        ...(request.offset !== undefined ? { offset: request.offset } : {}),
+        ...(request.maxBytes !== undefined ? { maxBytes: request.maxBytes } : {}),
+      },
+    });
+  }
+
+  async readTranscriptPdfBytes(
+    request: ReadTranscriptPdfRequest,
+  ): Promise<ReadTranscriptPdfResponse> {
+    return await readFederatedTranscriptPdf(
+      async (chunkRequest) => await this.readTranscriptPdf(chunkRequest),
+      { path: request.path },
+    );
   }
 
   async supportsMessagingPdfTools(request: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {

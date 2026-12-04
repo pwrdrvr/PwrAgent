@@ -4398,6 +4398,84 @@ describe("federation backend bridge", () => {
     expect(replies[0]).toMatchObject({ kind: "response", requestId: "request-cover", result: cover });
   });
 
+  it("reads a peer's retained PDF on the owner in bounded chunks behind thread-detail", async () => {
+    const pdfBytes = Buffer.from("%PDF-1.7\nfederated-pdf-content");
+    const backend = {
+      readTranscriptPdf: vi.fn(async (req: { path: string; offset?: number; maxBytes?: number }) => {
+        const offset = req.offset ?? 0;
+        const maxBytes = Math.min(req.maxBytes ?? 16, 16);
+        const slice = pdfBytes.subarray(offset, Math.min(pdfBytes.byteLength, offset + maxBytes));
+        return {
+          dataBase64: slice.toString("base64"),
+          totalBytes: pdfBytes.byteLength,
+          offset,
+          bytesRead: slice.byteLength,
+        };
+      }),
+    } as unknown as FederationBackendOperations;
+    const replies: FederationProtocolEnvelope[] = [];
+    const router = new FederationRouter({
+      localInstanceId: "owner_one",
+      methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      now: () => 2_000,
+    });
+    let rpc!: FederationRpcEndpoint;
+    router.registerConnection({
+      peerId: "viewer_one",
+      capabilities: ["thread_detail"],
+      sendEnvelope: (envelope) => {
+        replies.push(envelope);
+        rpc.receiveEnvelope(envelope);
+      },
+    });
+    router.registerConnection({
+      peerId: "viewer_two",
+      capabilities: ["thread_navigation"],
+      sendEnvelope: (envelope) => replies.push(envelope),
+    });
+    registerFederationBackendHandlers({ router, backend });
+    rpc = new FederationRpcEndpoint({
+      localInstanceId: "viewer_one",
+      remoteInstanceId: "owner_one",
+      sendEnvelope: (envelope) => {
+        void router.routeEnvelope({ sourcePeerId: "viewer_one", envelope });
+      },
+    });
+    const path = "/owner/state/thread-assets/claude/t1/abc/Resume.pdf";
+    const client = new FederationRemoteBackendClient(rpc);
+    const assembled = await client.readTranscriptPdfBytes({ path });
+
+    expect(Buffer.from(assembled.data).equals(pdfBytes)).toBe(true);
+    expect(backend.readTranscriptPdf).toHaveBeenCalledTimes(2);
+    expect(backend.readTranscriptPdf).toHaveBeenNthCalledWith(1, {
+      path,
+      offset: 0,
+      maxBytes: 2 * 1024 * 1024,
+    });
+    expect(backend.readTranscriptPdf).toHaveBeenNthCalledWith(2, {
+      path,
+      offset: 16,
+      maxBytes: 2 * 1024 * 1024,
+    });
+
+    await expect(router.routeEnvelope({
+      sourcePeerId: "viewer_two",
+      envelope: {
+        id: "request-pdf-denied",
+        kind: "request",
+        method: FEDERATION_BACKEND_METHODS.readTranscriptPdf,
+        params: { path },
+        protocolVersion: 1,
+        sourceInstanceId: "viewer_two",
+        targetInstanceId: "owner_one",
+        createdAt: 1_000,
+      },
+    })).resolves.toMatchObject({
+      status: "rejected",
+      code: "capability_denied",
+    });
+  });
+
   it("maps remote turn submission to a turn-control guarded handler", async () => {
     const backend: FederationBackendOperations = {
       listThreads: vi.fn(),

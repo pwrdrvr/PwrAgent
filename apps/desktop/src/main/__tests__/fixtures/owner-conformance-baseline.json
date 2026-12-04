@@ -85,6 +85,7 @@
     "backend.readThreadPullRequestMergeV1",
     "backend.readThreadWorktreeLock",
     "backend.readTranscriptImage",
+    "backend.readTranscriptPdf",
     "backend.readTurnAssistantReply",
     "backend.readUsageActivity",
     "backend.recordModelSettingsRecent",

@@ -111,6 +111,7 @@ const federationMock = vi.hoisted(() => {
     setThreadAgent: vi.fn(),
     setThreadTokenMiser: vi.fn(),
     inspectTokenMiserOutput: vi.fn(async () => ({ available: false })),
+    readTranscriptPdfBytes: vi.fn(async () => ({ data: new Uint8Array([37, 80, 68, 70, 45]) })),
     readThreadFamilyPricing: vi.fn(),
     archiveThread: vi.fn(async (request: ArchiveThreadRequest) => ({
       backend: request.backend,
@@ -2046,7 +2047,7 @@ describe("app server ipc", () => {
     }
   });
 
-  it("reads a sent PDF only for a local window, and only from the thread's retained copies", async () => {
+  it("routes remote PDF reads to the owning peer and guards local reads to retained copies", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-read-transcript-pdf-ipc-"));
     const outside = path.join(root, "outside.pdf");
     await writeFile(outside, "%PDF-1.7\n");
@@ -2056,7 +2057,18 @@ describe("app server ipc", () => {
       const handler = handlers.get(NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL);
       expect(handler).toBeDefined();
 
-      // A federation window's thread is retained on its owner, never here.
+      const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+      const remotePath = "/owner/state/thread-assets/claude/t1/abc/Resume.pdf";
+      const remoteResponse = await handler!(
+        { sender: { id: 1 } },
+        { path: remotePath, federationTarget: remoteTarget },
+      );
+      expect(remoteResponse).toEqual({ data: new Uint8Array([37, 80, 68, 70, 45]) });
+      expect(federationMock.remoteBackend.readTranscriptPdfBytes).toHaveBeenCalledWith({
+        path: remotePath,
+      });
+
+      // A federation window without a remote target is never served local disk.
       await expect(handler!({ sender: { id: 999 } }, { path: outside }))
         .rejects.toThrow("Remote attachments cannot be read on the viewing instance.");
       // A local window still gets only a retained copy, never an arbitrary PDF.
