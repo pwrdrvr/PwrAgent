@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { filterAllowedCapturedShellEnvironment } from "@pwragent/owner-core/agent-setup-variables";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { stripParentPwrAgentDevAndElectronEnv } from "../child-process-env";
+import { resolveHostSpawnEnv } from "../host-spawn-env";
 import {
   acpRuntimeModeSelector,
   findAcpPermissionModeConfigOption,
@@ -1998,14 +1999,16 @@ export class AcpBackendAdapter {
     launch: AcpLaunchDescriptor,
     signal: AbortSignal,
   ): Promise<AcpProviderStatus | undefined> {
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
     const billingRevision = getAntigravityBillingDetector().getSessionRevision();
     const probe = withAntigravityUsageCooldown((onStarted) => (
       (this.options.readAntigravityUsage ?? readAntigravityUsage)(launch, signal, {
+        baseEnv,
         onStarted,
         onRawPayload: (payload) => {
           getAntigravityBillingDetector().observeUsagePayload(payload, {
             commandIdentity: launch.command,
-            env: { ...process.env, ...launch.env },
+            env: { ...baseEnv, ...launch.env },
             expectedSessionRevision: billingRevision,
           });
         },
@@ -2601,7 +2604,7 @@ export class AcpBackendAdapter {
     const previous = this.environmentClients.get(key);
     const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), session.executionMode);
     if (!agent.launchDescriptor) throw new Error(`ACP backend ${backend} has no launch descriptor`);
-    const baseEnv = (await this.resolveBaseEnv?.()) ?? process.env;
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
     const configuredAgent = {
       ...agent,
       launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, previous?.shellEnvironment, baseEnv),
@@ -3152,7 +3155,7 @@ export class AcpBackendAdapter {
     if (!agent.launchDescriptor) {
       throw new Error(`ACP backend ${backend} has no launch descriptor`);
     }
-    const baseEnv = (await this.resolveBaseEnv?.()) ?? process.env;
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
     const configuredAgent = {
       ...agent,
       launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment, baseEnv),
@@ -4182,9 +4185,10 @@ export class AcpBackendAdapter {
       return;
     }
     if (launch.command !== command) {
+      const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
       const [selected, installed] = await Promise.all([
-        resolveAntigravityCommandPath(launch.command, { cwd: launch.cwd, env: { ...process.env, ...launch.env } }),
-        resolveAntigravityCommandPath(command),
+        resolveAntigravityCommandPath(launch.command, { cwd: launch.cwd, env: { ...baseEnv, ...launch.env } }),
+        resolveAntigravityCommandPath(command, { env: baseEnv }),
       ]);
       if (!selected || selected !== installed) return;
     }
@@ -4879,17 +4883,13 @@ export class AcpBackendAdapter {
         stripParentPwrAgentDevAndElectronEnv(process.env),
         agent.launchDescriptor.env,
       ),
-      ...(this.resolveBaseEnv
-        ? {
-            resolveTerminalBaseEnv: async () =>
-              buildAcpChildProcessEnv(
-                stripParentPwrAgentDevAndElectronEnv(
-                  (await this.resolveBaseEnv?.()) ?? process.env,
-                ),
-                agent.launchDescriptor!.env,
-              ),
-          }
-        : {}),
+      resolveTerminalBaseEnv: async () =>
+        buildAcpChildProcessEnv(
+          stripParentPwrAgentDevAndElectronEnv(
+            (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv(),
+          ),
+          agent.launchDescriptor!.env,
+        ),
       ...(antigravity ? {
         antigravityFullAccess: fullAccess,
         antigravityWorkspaceCwd: workspaceCwd,

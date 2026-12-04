@@ -5,6 +5,7 @@ import path from "node:path";
 import type { Readable } from "node:stream";
 import { createCommandInvocation } from "@pwrdrvr/agent-transport";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
+import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 import { terminateOwnedProcessTree, type OwnedChildProcess } from "../process-tree.js";
 import type { AcpLaunchDescriptor } from "./acp-launch-descriptor.js";
 import { normalizeAntigravityUsageStatus, type AcpProviderStatus } from "./acp-provider-status.js";
@@ -29,6 +30,7 @@ const INTERACTIVE_AUTH_PROMPT_PATTERN =
 
 type UsageProcess = OwnedChildProcess & { stdout: Readable | null; stderr?: Readable | null };
 export type AntigravityHeadlessUsageProcessOptions = {
+  baseEnv?: NodeJS.ProcessEnv;
   onStarted?: () => void;
   onRawPayload?: (payload: unknown) => void;
   platform?: NodeJS.Platform;
@@ -45,7 +47,8 @@ export async function readAntigravityHeadlessUsageJson(
   // The companion CLI uses the same sign-in and installed binary as agy acp.
   // A scratch cwd keeps the read out of the project and its local configuration.
   const cwd = await mkdtemp(path.join(tmpdir(), "pwragent-agy-usage-"));
-  const env = buildPwrAgentChildProcessEnv(process.env, launch.env);
+  const baseEnv = processOptions.baseEnv ?? await resolveHostSpawnEnv();
+  const env = buildPwrAgentChildProcessEnv(baseEnv, launch.env);
   const platform = processOptions.platform ?? process.platform;
   try {
     const hold = platform === "win32"

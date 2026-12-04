@@ -22,6 +22,7 @@ import {
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { prependBundledToolsToPath } from "../bundled-tools.js";
 import { customGitEnvironment } from "../git-runtime.js";
+import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 import { getMainLogger } from "../log.js";
 import { AcpQuotaRpcError, readAcpRetryDelayMs } from "./acp-quota-holds.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
@@ -521,10 +522,10 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private async launchChild(): Promise<void> {
     const descriptor = normalizeAcpLaunchDescriptor(this.options.launchDescriptor);
     const resolvedBaseEnv = this.options.baseEnv
-      ?? await this.options.resolveBaseEnv?.();
+      ?? await this.options.resolveBaseEnv?.()
+      ?? await resolveHostSpawnEnv();
     this.assertOpen();
-    const baseEnv = resolvedBaseEnv ?? process.env;
-    const env = buildAcpChildProcessEnv(baseEnv, descriptor.env, {
+    const env = buildAcpChildProcessEnv(resolvedBaseEnv, descriptor.env, {
       bundledToolsDirectory: this.options.bundledToolsDirectory,
       platform: this.options.platform,
     });

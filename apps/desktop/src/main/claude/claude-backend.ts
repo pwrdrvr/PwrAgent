@@ -14,6 +14,7 @@ import type {
   SDKResultMessage, SDKUserMessage, SlashCommand, UserPromptSubmitHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 import { loadClaudeAgentSdk } from "./claude-sdk";
+import { resolveHostSpawnEnv } from "../host-spawn-env";
 import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
 import { isClaudeAuthenticationFailure } from "@pwragent/shared/claude-authentication";
 import { subAgentActivityChanges } from "@pwragent/shared/sub-agent-activity-lines";
@@ -1215,7 +1216,7 @@ export class ClaudeBackend {
 
   /** The environment every Claude Code launch outside a thread's turn uses. */
   private async launchEnvironment(options: { contextWindow?: ClaudeContextWindowPreference } = this.launchOptions()): Promise<NodeJS.ProcessEnv> {
-    return claudeEnvironment(await this.options.resolveEnv?.() ?? process.env, options);
+    return claudeEnvironment(await this.options.resolveEnv?.() ?? await resolveHostSpawnEnv(), options);
   }
 
   private async reportAuthStatus(): Promise<void> {
@@ -1718,7 +1719,7 @@ export class ClaudeBackend {
       // Claude runs, as it does for Codex and ACP threads. A host-managed
       // CLAUDE_ENV_FILE runs after Claude's shell snapshot so lazy version-manager
       // shell functions and login-shell PATH reordering cannot override it.
-      const providerEnv = await this.options.resolveEnv?.() ?? process.env;
+      const providerEnv = await this.options.resolveEnv?.() ?? await resolveHostSpawnEnv();
       const claudeEnvFile = createClaudeEnvFile(config.shellEnvironment, {
         inheritedEnvFile: providerEnv.CLAUDE_ENV_FILE,
       });

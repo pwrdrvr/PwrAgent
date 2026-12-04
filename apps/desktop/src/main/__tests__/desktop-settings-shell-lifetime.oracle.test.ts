@@ -58,8 +58,12 @@ it.skipIf(process.platform === "win32").each(["active-shell", "inherited-stdio",
   });
   const requests: Promise<NodeJS.ProcessEnv>[] = [];
   try {
-    requests.push(service.resolveCodexSpawnEnvAsync(), service.resolveTerminalSpawnEnvAsync());
-    expect(children).toHaveLength(2);
+    requests.push(
+      service.resolveCodexSpawnEnvAsync(),
+      service.resolveTerminalSpawnEnvAsync(),
+      service.resolveHostSpawnEnvAsync(),
+    );
+    expect(children).toHaveLength(1);
     await Promise.all(children.map(child => once(child.stdout!, "data")));
     let closed = false;
     const closing = service.closeCommandDiscovery().then(() => { closed = true; });
@@ -90,8 +94,12 @@ it.skipIf(process.platform === "win32").each(["active-shell", "inherited-stdio",
     }
     expect(children.every(child => child.stdout!.destroyed && child.stderr!.destroyed)).toBe(true);
     expect((await Promise.all(requests)).every(env => env.HYDRATED === (mode === "failed-shell" || mode === "timeout" ? undefined : "native"))).toBe(true);
-    await Promise.all([service.resolveCodexSpawnEnvAsync(), service.resolveTerminalSpawnEnvAsync()]);
-    expect(children).toHaveLength(2);
+    await Promise.all([
+      service.resolveCodexSpawnEnvAsync(),
+      service.resolveTerminalSpawnEnvAsync(),
+      service.resolveHostSpawnEnvAsync(),
+    ]);
+    expect(children).toHaveLength(1);
   } finally {
     // Release fixtures cooperatively even on a red pre-fix assertion. No tree
     // kill, unref, fake clock, timeout override or early callback can pass this.

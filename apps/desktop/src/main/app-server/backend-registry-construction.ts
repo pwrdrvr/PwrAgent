@@ -306,6 +306,7 @@ export interface RegistryDependencies {
     codexEnv: NodeJS.ProcessEnv;
   }>;
   codexEnvironmentCommandEnv?: NodeJS.ProcessEnv;
+  resolveCodexEnvironmentCommandEnv?: () => Promise<NodeJS.ProcessEnv>;
   localFilePrivateStorageRoots: readonly string[];
   codexClient: BackendClient;
   tokenMiserDiagnostics?: TokenMiserDiagnostics;

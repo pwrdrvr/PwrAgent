@@ -12,6 +12,7 @@ import { LaunchpadCreationOperations, type LaunchpadCreationOperation } from "./
 import type { LaunchpadCreationRequest, LaunchpadCreationResponse, ThreadStartupStageId } from "@pwragent/shared/contracts/agent";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { getOwnerHostServices } from "../owner-host";
+import { resolveHostSpawnEnv } from "../host-spawn-env";
 import { beginUpdateBlockingWork } from "../app-update-admission";
 import { assertOwnerCodexModelSelection } from "../owner-runtime-policy";
 import {
@@ -260,6 +261,7 @@ export interface ThreadDirectoryServiceHost extends Pick<RegistryHostPorts,
   | "resolveThreadEnvironmentCwd" | "startThread" | "startTurn" | "threadHasActiveTurn" | "withPendingThreadStart"
 > {
   readonly codexEnvironmentCommandEnv?: NodeJS.ProcessEnv;
+  readonly resolveCodexEnvironmentCommandEnv?: () => Promise<NodeJS.ProcessEnv>;
   readonly createScheduledThreadActionFn?: (
     request: CreateScheduledThreadActionRequest,
     options: { id: string },
@@ -423,10 +425,14 @@ export class ThreadDirectoryService {
       );
     }
 
+    const environmentCommandEnv =
+      (await this.host().resolveCodexEnvironmentCommandEnv?.())
+      ?? this.host().codexEnvironmentCommandEnv
+      ?? await resolveHostSpawnEnv();
     const runtime = await applyLocalCodexEnvironmentSelection({
       commandRunner: this.codexEnvironmentCommandRunner,
       cwd,
-      env: this.host().codexEnvironmentCommandEnv,
+      env: environmentCommandEnv,
       hydrationStore: this.codexEnvironmentHydrationStore,
       onSetupProgress,
       owner: params.owner,
@@ -940,6 +946,10 @@ export class ThreadDirectoryService {
         const runId = randomUUID();
         let nextRuntime: CodexThreadEnvironmentRuntime;
         try {
+          const environmentCommandEnv =
+            (await this.host().resolveCodexEnvironmentCommandEnv?.())
+            ?? this.host().codexEnvironmentCommandEnv
+            ?? await resolveHostSpawnEnv();
           nextRuntime = await startLocalCodexEnvironmentAction({
             actionId: request.actionId,
             runId,
@@ -948,7 +958,7 @@ export class ThreadDirectoryService {
               threadId: request.threadId,
             },
             commandRunner: this.codexEnvironmentCommandRunner,
-            env: this.host().codexEnvironmentCommandEnv,
+            env: environmentCommandEnv,
             runtime: runtimeForAction,
             onDetachedExit: (event) => {
               void this.handleCodexEnvironmentActionDetachedExit({
@@ -1205,10 +1215,14 @@ export class ThreadDirectoryService {
       || (environment.setupScript && !existingRuntime.setupStatus)
     ) {
       try {
+        const environmentCommandEnv =
+          (await this.host().resolveCodexEnvironmentCommandEnv?.())
+          ?? this.host().codexEnvironmentCommandEnv
+          ?? await resolveHostSpawnEnv();
         setupRuntime = await applyLocalCodexEnvironmentSelection({
           commandRunner: this.codexEnvironmentCommandRunner,
           cwd,
-          env: this.host().codexEnvironmentCommandEnv,
+          env: environmentCommandEnv,
           hydrationStore: this.codexEnvironmentHydrationStore,
           owner: { backend: request.backend, threadId: request.threadId },
           onSetupProgress: (event) => onSetupProgress?.({
@@ -1883,11 +1897,15 @@ export class ThreadDirectoryService {
       queuedActionDetachedOutputs.push(event);
     };
     try {
+      const environmentCommandEnv =
+        (await this.host().resolveCodexEnvironmentCommandEnv?.())
+        ?? this.host().codexEnvironmentCommandEnv
+        ?? await resolveHostSpawnEnv();
       codexEnvironmentRuntime = await listingDiagnostics.trace("workflow", { query: "environment-setup" }, () => applyLocalCodexEnvironmentSelection({
         signal: operation?.controller.signal,
         commandRunner: this.codexEnvironmentCommandRunner,
         cwd: workspace.cwd,
-        env: this.host().codexEnvironmentCommandEnv,
+        env: environmentCommandEnv,
         onSetupProgress: (event) => {
           pending?.setupProgress(event);
           operation?.setupProgress(event);

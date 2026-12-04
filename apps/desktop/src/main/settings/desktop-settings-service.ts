@@ -825,12 +825,10 @@ export class DesktopSettingsService {
     promise: ReturnType<typeof discoverGlabCommands>;
     result?: Awaited<ReturnType<typeof discoverGlabCommands>>;
   };
-  private codexSpawnEnv?: NodeJS.ProcessEnv;
-  private codexSpawnEnvHydratedAt?: number;
-  private codexSpawnEnvHydrationSucceeded = false;
-  private codexSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
-  private terminalSpawnEnv?: NodeJS.ProcessEnv;
-  private terminalSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
+  private hostSpawnEnv?: NodeJS.ProcessEnv;
+  private hostSpawnEnvHydratedAt?: number;
+  private hostSpawnEnvHydrationSucceeded = false;
+  private hostSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
   private managedCodexRuntime?: ManagedCodexRuntime;
   /** The PwrAgent-installed OpenAI Codex, while discovery selects it. */
   private openAiCodexRuntime?: OpenAiCodexRuntime;
@@ -3899,7 +3897,7 @@ export class DesktopSettingsService {
     const selectionChanged = () =>
       signal.aborted || selectionGeneration !== this.sessionCodexSelectionGeneration;
     if (selectionChanged()) return;
-    this.codexSpawnEnvHydratedAt = undefined;
+    this.hostSpawnEnvHydratedAt = undefined;
     const config = this.readConfig().config;
     const checkMode = permit.intent === "startup" ? "ttl" : "force";
     const previousManagedCommand =
@@ -4658,11 +4656,16 @@ export class DesktopSettingsService {
   }
 
   /** Registry construction needs the cached env, not an interactive shell.
-   * Actual provider launches await resolveCodexSpawnEnvAsync before spawning. */
-  readCodexSpawnEnvSnapshot(): NodeJS.ProcessEnv {
+   * Actual provider, ACP, terminal, and setup-script launches await
+   * resolveHostSpawnEnvAsync before spawning. */
+  readHostSpawnEnvSnapshot(): NodeJS.ProcessEnv {
     return this.options.resolveCodexShellEnv
       ? this.resolveCodexSpawnEnv()
-      : this.ensureBaseCodexSpawnEnv();
+      : this.ensureBaseHostSpawnEnv();
+  }
+
+  readCodexSpawnEnvSnapshot(): NodeJS.ProcessEnv {
+    return this.readHostSpawnEnvSnapshot();
   }
 
   resolveCodexSpawnEnv(): NodeJS.ProcessEnv {
@@ -4679,27 +4682,32 @@ export class DesktopSettingsService {
       );
     }
 
-    const targetEnv = this.ensureBaseCodexSpawnEnv();
-    void this.resolveCodexSpawnEnvAsync();
+    const targetEnv = this.ensureBaseHostSpawnEnv();
+    void this.resolveHostSpawnEnvAsync();
     return targetEnv;
   }
 
-  async resolveCodexSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+  /**
+   * Single hydrated interactive login-shell environment shared by every
+   * provider (Codex, Claude, ACP), integrated terminals, and workspace setup
+   * commands so no runtime can drift or miss the user's shell PATH.
+   */
+  async resolveHostSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
     if (this.options.resolveCodexShellEnv) {
       return this.resolveCodexSpawnEnv();
     }
 
-    if (this.codexSpawnEnvHydrationPromise) {
-      return this.applyGitRuntime(await this.codexSpawnEnvHydrationPromise);
+    if (this.hostSpawnEnvHydrationPromise) {
+      return this.applyGitRuntime(await this.hostSpawnEnvHydrationPromise);
     }
 
-    const targetEnv = this.ensureBaseCodexSpawnEnv();
-    const hydrationTtlMs = this.codexSpawnEnvHydrationSucceeded
+    const targetEnv = this.ensureBaseHostSpawnEnv();
+    const hydrationTtlMs = this.hostSpawnEnvHydrationSucceeded
       ? CODEX_DISCOVERY_SUCCESS_TTL_MS
       : CODEX_DISCOVERY_NOT_INSTALLED_TTL_MS;
     if (
-      this.codexSpawnEnvHydratedAt !== undefined
-      && this.now() - this.codexSpawnEnvHydratedAt < hydrationTtlMs
+      this.hostSpawnEnvHydratedAt !== undefined
+      && this.now() - this.hostSpawnEnvHydratedAt < hydrationTtlMs
     ) {
       return targetEnv;
     }
@@ -4709,8 +4717,8 @@ export class DesktopSettingsService {
         .then((shellEnv) => {
           const logger = getMainLogger("pwragent:shell-environment");
           if (!shellEnv || Object.keys(shellEnv).length === 0) {
-            this.codexSpawnEnvHydratedAt = this.now();
-            this.codexSpawnEnvHydrationSucceeded = false;
+            this.hostSpawnEnvHydratedAt = this.now();
+            this.hostSpawnEnvHydrationSucceeded = false;
             logger.warn("login-shell-env-merge-empty", {
               parentPathLength: this.env.PATH?.length ?? 0,
               parentShell: this.env.SHELL,
@@ -4733,81 +4741,35 @@ export class DesktopSettingsService {
           if (this.startupCodexHome) {
             targetEnv.CODEX_HOME = this.startupCodexHome;
           }
-          this.codexSpawnEnvHydratedAt = this.now();
-          this.codexSpawnEnvHydrationSucceeded = true;
+          this.hostSpawnEnvHydratedAt = this.now();
+          this.hostSpawnEnvHydrationSucceeded = true;
           return targetEnv;
         }),
       targetEnv,
     );
-    this.codexSpawnEnvHydrationPromise = hydrationPromise;
+    this.hostSpawnEnvHydrationPromise = hydrationPromise;
     try {
       return await hydrationPromise;
     } finally {
-      if (this.codexSpawnEnvHydrationPromise === hydrationPromise) {
-        this.codexSpawnEnvHydrationPromise = undefined;
+      if (this.hostSpawnEnvHydrationPromise === hydrationPromise) {
+        this.hostSpawnEnvHydrationPromise = undefined;
       }
     }
   }
 
-  async resolveTerminalSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
-    if (this.options.resolveCodexShellEnv) {
-      return this.withStartupCodexHome(
-        buildPwrAgentChildProcessEnv(
-          mergeLoginShellEnvIntoEnv(buildPwrAgentChildProcessEnv(this.env), {
-            resolveShellEnv: this.options.resolveCodexShellEnv,
-            logger: getMainLogger("pwragent:shell-environment"),
-          }),
-        ),
-      );
-    }
-
-    if (this.terminalSpawnEnvHydrationPromise) {
-      return this.applyGitRuntime(await this.terminalSpawnEnvHydrationPromise);
-    }
-
-    const targetEnv = this.ensureBaseTerminalSpawnEnv();
-    this.terminalSpawnEnvHydrationPromise = this.commandDiscoveryLifetime.run(
-      () => resolveInteractiveLoginShellEnvAsync(
-        this.env,
-        this.commandDiscoveryLifetime.signal,
-      ).then((shellEnv) => {
-        const logger = getMainLogger("pwragent:shell-environment");
-        if (!shellEnv || Object.keys(shellEnv).length === 0) {
-          logger.warn("terminal-login-shell-env-merge-empty", {
-            parentPathLength: this.env.PATH?.length ?? 0,
-            parentShell: this.env.SHELL,
-            shellCandidates: defaultLoginShellCandidates(this.env),
-          });
-          return targetEnv;
-        }
-
-        logger.info("terminal-login-shell-env-merged", {
-          keys: Object.keys(shellEnv).length,
-          parentPathLength: this.env.PATH?.length ?? 0,
-          hydratedPathLength: shellEnv.PATH?.length ?? 0,
-          hadNvmDir: Boolean(shellEnv.NVM_DIR),
-          hadHomebrewPrefix: Boolean(shellEnv.HOMEBREW_PREFIX),
-        });
-        mergePwrAgentChildProcessEnv(targetEnv, shellEnv);
-        const bundledEnv = gitRuntimeEnvironment(targetEnv, this.resolveGitCommandPreference());
-        for (const key of Object.keys(targetEnv)) delete targetEnv[key];
-        Object.assign(targetEnv, bundledEnv);
-        if (this.startupCodexHome) {
-          targetEnv.CODEX_HOME = this.startupCodexHome;
-        }
-        return targetEnv;
-      }),
-      targetEnv,
-    );
-
-    return this.applyGitRuntime(await this.terminalSpawnEnvHydrationPromise);
+  async resolveCodexSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+    return await this.resolveHostSpawnEnvAsync();
   }
 
-  private ensureBaseCodexSpawnEnv(): NodeJS.ProcessEnv {
-    this.codexSpawnEnv ??= this.withStartupCodexHome(
+  async resolveTerminalSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+    return await this.resolveHostSpawnEnvAsync();
+  }
+
+  private ensureBaseHostSpawnEnv(): NodeJS.ProcessEnv {
+    this.hostSpawnEnv ??= this.withStartupCodexHome(
       buildPwrAgentChildProcessEnv(this.env),
     );
-    return this.applyGitRuntime(this.codexSpawnEnv);
+    return this.applyGitRuntime(this.hostSpawnEnv);
   }
 
   /**
@@ -4875,13 +4837,6 @@ export class DesktopSettingsService {
   private abortManagedCodexUpdate(): void {
     this.managedCodexUpdateAbortController?.abort();
     this.managedCodexUpdateAbortController = undefined;
-  }
-
-  private ensureBaseTerminalSpawnEnv(): NodeJS.ProcessEnv {
-    this.terminalSpawnEnv ??= this.withStartupCodexHome(
-      buildPwrAgentChildProcessEnv(this.env),
-    );
-    return this.applyGitRuntime(this.terminalSpawnEnv);
   }
 
   private applyGitRuntime(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

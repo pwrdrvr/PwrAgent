@@ -7,6 +7,7 @@ import { ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS } from "@pwragent/shared/anti
 import { createCommandInvocation } from "@pwrdrvr/agent-transport";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { isSafeExternalOpenUrl } from "../external-url-policy.js";
+import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 import { terminateOwnedProcessTree } from "../process-tree.js";
 import type { AcpLaunchDescriptor } from "./acp-launch-descriptor.js";
 import { AcpStdioJsonRpcTransport, type AcpStdioSpawn } from "./acp-stdio-transport.js";
@@ -131,8 +132,10 @@ export class AntigravitySignIn {
     });
     try {
       signal.throwIfAborted();
+      const baseEnv = await resolveHostSpawnEnv();
+      signal.throwIfAborted();
       const hold = await holdAntigravityExecutable(
-        launch.command, { cwd, env: { ...process.env, ...launch.env } }, launch.managedAntigravityFallback,
+        launch.command, { cwd, env: { ...baseEnv, ...launch.env } }, launch.managedAntigravityFallback,
       );
       try {
         const exact = {
@@ -169,8 +172,9 @@ export class AntigravitySignIn {
     onReady: () => void,
   ): Promise<void> {
     const browserBin = process.platform === "darwin" ? await createMacBrowserShim(launch.cwd) : undefined;
+    const baseEnv = await resolveHostSpawnEnv();
     signal.throwIfAborted();
-    const child = this.spawnLogin(launch, browserBin);
+    const child = this.spawnLogin(launch, baseEnv, browserBin);
     const done = Promise.withResolvers<void>();
     const fail = (message: string) => done.reject(new Error(message));
     const abort = () => done.reject(signal.reason);
@@ -233,9 +237,13 @@ export class AntigravitySignIn {
     }
   }
 
-  private spawnLogin(launch: AcpLaunchDescriptor, browserBin?: string): ReturnType<AcpStdioSpawn> {
+  private spawnLogin(
+    launch: AcpLaunchDescriptor,
+    baseEnv: NodeJS.ProcessEnv,
+    browserBin?: string,
+  ): ReturnType<AcpStdioSpawn> {
     try {
-      const env = personalAuthEnv(buildPwrAgentChildProcessEnv(process.env, launch.env));
+      const env = personalAuthEnv(buildPwrAgentChildProcessEnv(baseEnv, launch.env));
       for (const key of Object.keys(env)) {
         if (["DISPLAY", "WAYLAND_DISPLAY", "BROWSER", "ELECTRON_RUN_AS_NODE"].includes(key.toUpperCase())) {
           delete env[key];
