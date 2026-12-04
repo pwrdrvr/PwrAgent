@@ -6,7 +6,9 @@ import type {
   NavigationDirectoryRow,
   NavigationIdentity,
   NavigationQueryRequest,
+  NavigationReactionFilter,
 } from "@pwragent/shared/contracts/navigation";
+import { normalizeNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
 import { navigationIdentityKey } from "./navigation-query-state";
 import type { NavigationPresentedThread } from "./navigation-loaded-rows";
 
@@ -42,6 +44,11 @@ export const PINNED_GROUP_RESOURCE_ID = "lens-pins";
 /** Updated and Created draw a Pinned group while `general.pinned_threads_on_top` is on. */
 export function lensHasPinnedGroup(browseMode: string, pinnedThreadsOnTop: boolean): boolean {
   return pinnedThreadsOnTop && (browseMode === "inbox" || browseMode === "recents");
+}
+
+/** The lenses the emoji strip narrows. Directories and Drafts keep their own shapes. */
+export function lensFiltersByReaction(browseMode: string): browseMode is "attention" | "inbox" | "recents" {
+  return browseMode === "attention" || browseMode === "inbox" || browseMode === "recents";
 }
 
 /** The Settled section starts folded: open only by an explicit choice, here or saved on the owner. */
@@ -91,6 +98,8 @@ export function buildNavigationWindowDemand(params: {
   pinnedThreadsOnTop?: boolean;
   /** Attention narrowed to one kind of member; ignored by every other lens. */
   attentionScope?: NavigationAttentionScope;
+  /** The emoji strip's selection; narrows Attention, Updated and Created only. */
+  reactionFilter?: NavigationReactionFilter;
 }): Map<string, NavigationQueryRequest> {
   const demand = new Map<string, NavigationQueryRequest>();
   const request = (query: NavigationQueryRequest["query"], pageSize = 10): NavigationQueryRequest => ({
@@ -98,6 +107,9 @@ export function buildNavigationWindowDemand(params: {
     consumer: "main-sidebar", federationTarget: params.target,
     attentionView: params.attentionView, pageSize, query,
   });
+  const reactionFilter = lensFiltersByReaction(params.browseMode)
+    ? normalizeNavigationReactionFilter(params.reactionFilter) : undefined;
+  const reactions = reactionFilter ? { reactions: reactionFilter } : {};
   // Descriptors provide authoritative counts for collapsed directories and all lenses.
   demand.set("directory-index", request({ kind: "directory-index" }, 100));
   if (params.selectedRef) {
@@ -177,16 +189,16 @@ export function buildNavigationWindowDemand(params: {
     // keeps its ordinary first page. The group stays demanded while
     // collapsed: its header counts running and unread work inside it.
     const lens = params.browseMode;
-    demand.set(PINNED_GROUP_RESOURCE_ID, request({ kind: "lens", lens, roots: "pinned" }, NAVIGATION_QUERY_MAX_PAGE_ROWS));
-    demand.set("lens", request({ kind: "lens", lens, roots: "unpinned" }));
+    demand.set(PINNED_GROUP_RESOURCE_ID, request({ kind: "lens", lens, roots: "pinned", ...reactions }, NAVIGATION_QUERY_MAX_PAGE_ROWS));
+    demand.set("lens", request({ kind: "lens", lens, roots: "unpinned", ...reactions }));
   } else {
     // Attention is a work queue and its tab badge counts every member, so its
     // first page asks for the whole queue up to one protocol page. At the
     // browsing lenses' 10 rows, an 11th running or review thread sat behind
     // "Load more threads" while the badge still counted it.
     demand.set("lens", request(params.browseMode === "attention" && params.attentionScope
-      ? { kind: "lens", lens: "attention", attention: params.attentionScope }
-      : { kind: "lens", lens: params.browseMode },
+      ? { kind: "lens", lens: "attention", attention: params.attentionScope, ...reactions }
+      : { kind: "lens", lens: params.browseMode, ...reactions },
     params.browseMode === "attention" ? NAVIGATION_QUERY_MAX_PAGE_ROWS : undefined));
     if (params.browseMode === "attention") {
       const refs = params.startingAttentionRefs ?? [];

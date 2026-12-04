@@ -6,6 +6,8 @@ import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
   NAVIGATION_QUERY_PROTOCOL_VERSION,
+  NAVIGATION_REACTION_FILTER_MAX_EMOJI,
+  NAVIGATION_REACTION_MAX_LENGTH,
 } from "@pwragent/shared/contracts/navigation";
 import { sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
@@ -336,6 +338,17 @@ function validateRequest(request: NavigationQueryRequest): void {
     && !["pinned", "unpinned"].includes(request.query.roots)) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid lens root split.");
   }
+  if (request.query.kind === "lens" && request.query.reactions !== undefined) {
+    const { reactions } = request.query;
+    const lists = [reactions?.include, reactions?.exclude];
+    if (typeof reactions !== "object" || reactions === null
+      || lists.some((list) => list !== undefined && !Array.isArray(list))
+      || lists.reduce((total, list) => total + (list?.length ?? 0), 0) > NAVIGATION_REACTION_FILTER_MAX_EMOJI
+      || lists.some((list) => list?.some((emoji) => typeof emoji !== "string" || !emoji
+        || emoji.length > NAVIGATION_REACTION_MAX_LENGTH))) {
+      throw new NavigationQueryError("navigation_invalid_request", "Invalid lens emoji filter.");
+    }
+  }
   if (request.query.kind === "lens" && request.query.attention !== undefined
     && (request.query.lens !== "attention"
       || !(NAVIGATION_ATTENTION_SCOPES as readonly string[]).includes(request.query.attention))) {
@@ -523,6 +536,7 @@ function pageBase(params: {
     ...(generation.materialization.directoryMatch ? { directoryMatch: generation.materialization.directoryMatch } : {}),
     ...(generation.materialization.selectionDirectory ? { selectionDirectory: generation.materialization.selectionDirectory } : {}),
     ...(generation.materialization.facets ? { facets: generation.materialization.facets } : {}),
+    ...(generation.materialization.reactionFacets ? { reactionFacets: generation.materialization.reactionFacets } : {}),
   };
 }
 

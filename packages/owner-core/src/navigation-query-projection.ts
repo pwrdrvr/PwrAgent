@@ -10,6 +10,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   NavigationCounts,
+  NavigationReactionFacet,
   NavigationStarMapFacetCounts,
   NavigationDirectorySummary,
   NavigationDirectoryRow,
@@ -68,6 +69,11 @@ import {
   countNavigationStarMapFacets,
   passesNavigationStarMapFilters,
 } from "@pwragent/shared/navigation-star-map-filters";
+import {
+  countNavigationReactionFacets,
+  normalizeNavigationReactionFilter,
+  passesNavigationReactionFilter,
+} from "@pwragent/shared/navigation-reaction-filter";
 import { rankDirectoryMentionMatches } from "@pwragent/shared/directory-mention-match";
 import { rankThreadJumpMatches } from "@pwragent/shared/thread-jump-match";
 import { textMatchesJumpQuery } from "@pwragent/shared/jump-search-text";
@@ -91,6 +97,7 @@ export type NavigationQueryMaterialization = {
   selectionDirectory?: NavigationDirectoryRow;
   metadataDependencies?: NavigationMetadataDependencies;
   facets?: NavigationStarMapFacetCounts;
+  reactionFacets?: NavigationReactionFacet[];
   directories: NavigationDirectoryRow[];
   collectionKind?: "directories";
   entries: NavigationQueryEntry[];
@@ -2058,8 +2065,10 @@ function normalizeQuery(query: NavigationQuery): NavigationQuery {
       .filter(([, value]) => value !== "neutral").sort(([left], [right]) => left.localeCompare(right))) };
   }
   if (query.kind === "lens" || query.kind === "directory-index") {
+    const reactions = query.kind === "lens" ? normalizeNavigationReactionFilter(query.reactions) : undefined;
     return {
       ...query,
+      ...(query.kind === "lens" ? { reactions } : {}),
       ...(query.kind === "directory-index" && query.keys ? { keys: [...new Set(query.keys)].sort() } : {}),
       ...(query.kind === "directory-index" && query.paths ? { paths: [...new Set(query.paths)].sort() } : {}),
       ...(query.filter?.trim().toLowerCase()
@@ -2288,12 +2297,12 @@ function selectQueryThreads(params: {
       });
   }
   if (query.kind === "lens") {
-    const filter = query.filter?.trim().toLowerCase();
     const rootOf = params.lensRootOf;
+    const reactions = normalizeNavigationReactionFilter(query.reactions);
     const threads = ordinaryThreads
       .filter((thread) => {
-        if (inSettled(thread)) return false;
-        if (query.lens === "attention" && !matchesAttentionScope(thread, query, params.index)) return false;
+        if (!inLensBeforeReactions(thread, query, params.index, inSettled)) return false;
+        if (!passesNavigationReactionFilter(thread.reactions, reactions)) return false;
         // A subtree follows its root, so a pinned thread's children render
         // in its tray in the Pinned group and never orphaned in the list.
         // An actively snoozed pinned root leaves the Pinned group until it wakes.
@@ -2302,10 +2311,7 @@ function selectQueryThreads(params: {
           const inPinnedGroup = root.pinnedRank !== undefined && !isThreadSnoozed(root, now);
           if (inPinnedGroup !== (query.roots === "pinned")) return false;
         }
-        if (!filter) return true;
-        return thread.title.toLowerCase().includes(filter)
-          || thread.linkedDirectories.some((directory) =>
-            directory.path.toLowerCase().includes(filter));
+        return true;
       });
     if (rootOf && query.roots === "pinned") {
       // One global pin order, the same rank Directories edits. A root's
@@ -2402,6 +2408,59 @@ function selectQueryThreads(params: {
     if (thread && !(query.settled === "exclude" && inSettled(thread))) addWithAncestry(thread);
   }
   return [...selected.values()];
+}
+
+/**
+ * Lens membership as everything but the emoji filter decides it: not
+ * filed in Settled, inside the Attention scope, and matching the text
+ * filter. The emoji facets count this population, so a chip's number is
+ * what clicking it can show.
+ */
+function inLensBeforeReactions(
+  thread: NavigationThreadSummary,
+  query: Extract<NavigationQuery, { kind: "lens" }>,
+  index: NavigationQueryIndex,
+  inSettled: (thread: NavigationThreadSummary) => boolean,
+): boolean {
+  if (inSettled(thread)) return false;
+  if (query.lens === "attention" && !matchesAttentionScope(thread, query, index)) return false;
+  const filter = query.filter?.trim().toLowerCase();
+  if (!filter) return true;
+  return thread.title.toLowerCase().includes(filter)
+    || thread.linkedDirectories.some((directory) => directory.path.toLowerCase().includes(filter));
+}
+
+/**
+ * The emoji a main-sidebar lens uses, Pinned group included, for the emoji
+ * strip. Only the page that owns the strip carries them: the Pinned split
+ * would repeat the same counts. Threads without reactions skip the
+ * membership test, so the pass stays one cheap scan on a large profile.
+ */
+const lensReactionFacetCache = new WeakMap<NavigationQueryIndex, Map<string, NavigationReactionFacet[]>>();
+
+function lensReactionFacets(
+  request: NavigationQueryRequest,
+  index: NavigationQueryIndex,
+  inSettled: (thread: NavigationThreadSummary) => boolean,
+): NavigationReactionFacet[] | undefined {
+  const query = request.query;
+  if (query.kind !== "lens" || query.roots === "pinned" || request.consumer !== "main-sidebar") return undefined;
+  // An observation is immutable, so its counts are too: every lens read of
+  // one observation (each emoji selection, Attention's retained page) shares
+  // one scan.
+  const key = JSON.stringify([query.lens, query.attention ?? null, query.filter?.trim().toLowerCase() || null]);
+  let cached = lensReactionFacetCache.get(index);
+  const hit = cached?.get(key);
+  if (hit) return hit;
+  const lists: string[][] = [];
+  for (const thread of index.threads) {
+    if (!thread.reactions?.length || !isOrdinaryThread(thread)) continue;
+    if (inLensBeforeReactions(thread, query, index, inSettled)) lists.push(thread.reactions);
+  }
+  const facets = countNavigationReactionFacets(lists);
+  if (!cached) lensReactionFacetCache.set(index, cached = new Map());
+  cached.set(key, facets);
+  return facets;
 }
 
 function matchesAttentionScope(
@@ -2893,15 +2952,14 @@ export function projectRetainedAttention(params: {
   if (projection.threadsByIdentity.size !== index.threads.length) return undefined;
   const retained = previous?.rows.fork();
   const initial: AttentionPageRow[] = [];
-  const filter = query.filter?.trim().toLowerCase();
   const inSettled = sidebarSettledResolver(projection);
+  const reactions = normalizeNavigationReactionFilter(query.reactions);
   const inputs = previous ? previous.changed.values() : attentionRowInputs(index.threads);
   params.onMembership?.(previous?.changed.size ?? index.threads.length);
   for (const { row: thread, position: inputOrder } of inputs) {
     const key = threadKey(thread);
-    if (!isOrdinaryThread(thread) || inSettled(thread) || !matchesAttentionScope(thread, query, index)
-      || (filter && !thread.title.toLowerCase().includes(filter)
-        && !thread.linkedDirectories.some((directory) => directory.path.toLowerCase().includes(filter)))) {
+    if (!isOrdinaryThread(thread) || !inLensBeforeReactions(thread, query, index, inSettled)
+      || !passesNavigationReactionFilter(thread.reactions, reactions)) {
       retained?.set(key, undefined);
       continue;
     }
@@ -2932,9 +2990,11 @@ export function projectRetainedAttention(params: {
   const directoryGitProof = git && finishDirectoryGitProof(index, new Map(), git.paths, git.checkouts);
   const counts = snapshot?.counts ?? countsForThreads(index.threads, { index, inSettled });
   if (snapshot) snapshot.counts = counts;
+  const reactionFacets = lensReactionFacets(request, index, inSettled);
   return { rows, directoryGitProof,
     materialization: { coverage: index.coverage ?? { state: "complete" },
       counts: { ...counts }, directories: [], entries: [],
+      ...(reactionFacets ? { reactionFacets } : {}),
       queryKey: navigationQueryKey(request) } };
 }
 
@@ -2992,7 +3052,10 @@ export function projectNavigationQuery(params: {
   const entrySources = snapshot?.acceleration.projection && params.entrySources;
   if (entrySources) entrySources.geometry = new WeakRef(prepared);
   const previousSources = entrySources && params.previousSources?.geometry?.deref() === prepared ? params.previousSources : undefined;
+  // A reaction edit keeps the lens order, so an emoji-filtered lens cannot
+  // reuse the previous membership.
   const previousOrder = query.kind === "lens" && (query.lens === "inbox" || query.lens === "recents")
+    && !normalizeNavigationReactionFilter(query.reactions)
     && previousSources && previousSources.lensOrder === snapshot?.lensOrder && threadsByIdentity.size === params.index.threads.length
     ? previousSources.orderedEntries : undefined;
   const now = indexNow(params.index);
@@ -3211,6 +3274,7 @@ export function projectNavigationQuery(params: {
       || (query.kind === "lens" && query.roots !== undefined)
       ? selectedThreads
       : params.index.threads;
+  const reactionFacets = lensReactionFacets(params.request, params.index, sidebarSettledResolver(prepared));
   const exactDescriptor = query.kind === "exact" && selectedThreads.length && !threadLink
     ? params.index.directories.find((directory) => directory.threadKeys.some((key) => selectedThreads[0] === threadsByLegacyKey.get(key))) : undefined;
   const descriptor = query.kind === "exact" ? exactDescriptor : scopedDirectory;
@@ -3253,6 +3317,7 @@ export function projectNavigationQuery(params: {
     // filter that page itself.
     ...(lensRootOf ? { collectionSize: selectedThreads.filter((thread) => lensRootOf(thread) === thread).length } : {}),
     ...(query.kind === "messaging-threads" ? { collectionSize: entries.length } : {}),
+    ...(reactionFacets ? { reactionFacets } : {}),
     ...(query.kind === "star-map" ? {
       facets: countNavigationStarMapFacets(
         [...new Map(params.index.threads.filter(isStarMapOwnerThread).map((thread) => [threadKey(thread), thread])).values()]

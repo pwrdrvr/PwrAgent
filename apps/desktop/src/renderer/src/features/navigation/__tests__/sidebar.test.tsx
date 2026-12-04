@@ -2,6 +2,8 @@ import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import type {
   NavigationQueryRequest,
+  NavigationReactionFacet,
+  NavigationReactionFilter,
   NavigationSelectedDetailRequest,
   NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
@@ -5677,6 +5679,109 @@ describe("Sidebar", () => {
       expect(card).toHaveTextContent(
         /In progress elsewhere.*Quitting leaves these running/,
       );
+    });
+  });
+
+  describe("Emoji filter", () => {
+    const eyes = { ...updatedSinceSeenThread, id: "thread-eyes", title: "Eyes thread", reactions: ["👀"] };
+    const fire = { ...sharedThread, id: "thread-fire", title: "Fire thread", threadStatus: "active" as const,
+      inbox: { inInbox: false }, reactions: ["🔥"] };
+    const plain = { ...updatedSinceSeenThread, id: "thread-plain", title: "Plain thread" };
+    const tagged = [eyes, fire, plain];
+    // An owner that predates the filter ignores `reactions` and answers with
+    // the whole queue and no counts, which is what the fixture does.
+    const lensRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
+      query: { kind: "lens", lens: "attention" } };
+    const indexRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
+      query: { kind: "directory-index" } };
+    const renderFiltered = (props: {
+      threads?: NavigationThreadSummary[];
+      filter?: NavigationReactionFilter;
+      onChange?: (filter: NavigationReactionFilter | undefined) => void;
+      reactionFacets?: NavigationReactionFacet[];
+    }) => {
+      const threads = props.threads ?? tagged;
+      const population = { directories, threads };
+      const page = (query: NavigationQueryRequest) => navigationQueryFixture(query, population);
+      return render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={threads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={threads}
+          reactionFilter={props.filter}
+          onReactionFilterChange={props.onChange ?? (() => undefined)}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={{ presentationReady: true, resources: new Map([
+            ["directory-index", { id: "directory-index", loading: false,
+              state: { ...createNavigationPageState(indexRequest), page: page(indexRequest), stale: false } }],
+            ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest),
+              page: { ...page(lensRequest), ...(props.reactionFacets ? { reactionFacets: props.reactionFacets } : {}) },
+              stale: false } }],
+          ]), directories: [], selectedDirectoryKeys: undefined, connected: true,
+            invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
+            rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }}
+        />,
+      );
+    };
+    const chip = (emoji: string) => within(screen.getByRole("group", { name: "Filter by emoji" }))
+      .getByRole("button", { name: new RegExp(`^${emoji}:`) });
+
+    it("re-applies the filter to an older owner's page and counts what is loaded", () => {
+      renderFiltered({ filter: { include: ["👀"] } });
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
+      expect(within(browseSection).queryByText(fire.title)).toBeNull();
+      expect(within(browseSection).queryByText(plain.title)).toBeNull();
+      expect(chip("👀")).toHaveAccessibleName("👀: 1 thread, showing only these. Click to hide these instead.");
+      expect(chip("🔥")).toHaveAccessibleName("🔥: 1 thread, not filtered. Click to show only these.");
+    });
+
+    it("cycles a chip from show-only to hidden to off, adds includes with OR, and clears", () => {
+      const onChange = vi.fn();
+      const { rerender } = renderFiltered({ filter: { include: ["👀"] }, onChange });
+      fireEvent.click(chip("🔥"));
+      expect(onChange).toHaveBeenLastCalledWith({ include: ["👀", "🔥"] });
+      fireEvent.click(chip("👀"));
+      expect(onChange).toHaveBeenLastCalledWith({ exclude: ["👀"] });
+      fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      rerender(<></>);
+      renderFiltered({ filter: { exclude: ["👀"] }, onChange });
+      const browseSection = screen.getAllByRole("region", { name: "Thread browser" }).at(-1)!;
+      expect(within(browseSection).queryByText(eyes.title)).toBeNull();
+      expect(within(browseSection).getByText(plain.title)).toBeInTheDocument();
+      fireEvent.click(chip("👀"));
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("shows the owner's whole-lens counts when the page carries them", () => {
+      renderFiltered({ reactionFacets: [{ emoji: "🔥", count: 9 }, { emoji: "👀", count: 4 }] });
+      const chips = within(screen.getByRole("group", { name: "Filter by emoji" })).getAllByRole("button");
+      expect(chips.map((button) => button.textContent)).toEqual(["🔥9", "👀4"]);
+    });
+
+    it("keeps a chip for a selected emoji no thread carries, and offers Clear when nothing matches", () => {
+      const onChange = vi.fn();
+      renderFiltered({ filter: { include: ["🧊"] }, onChange });
+      expect(chip("🧊")).toHaveTextContent("🧊0");
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      const clears = within(browseSection).getAllByRole("button", { name: "Clear" });
+      fireEvent.click(clears.at(-1)!);
+      expect(onChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("draws no strip while no thread in the lens has an emoji", () => {
+      renderFiltered({ threads: [plain] });
+      expect(screen.queryByRole("group", { name: "Filter by emoji" })).toBeNull();
     });
   });
 

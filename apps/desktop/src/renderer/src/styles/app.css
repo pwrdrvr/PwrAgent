@@ -7163,6 +7163,131 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   outline-offset: 1px;
 }
 
+/* The emoji filter under the lens switch. Its chips share the Star Map
+   filter chip's tri-state language: neutral at rest, the accent fill for
+   "show only these", and a dashed border with a struck count for "hidden",
+   because hidden is a different idea from chosen. The row wraps rather than
+   clipping, so a narrow sidebar keeps every chip reachable. */
+.emoji-filter {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 8px var(--sidebar-masthead-pull) 0;
+}
+
+.emoji-filter__chips {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.emoji-filter__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg-panel) 75%, transparent);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.emoji-filter__chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.emoji-filter__chip:focus-visible,
+.emoji-filter__clear:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.emoji-filter__emoji {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.emoji-filter__count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.emoji-filter__chip--include {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.emoji-filter__chip--exclude {
+  border-color: var(--border-strong);
+  border-style: dashed;
+}
+
+/* A greyed glyph reads as "not these" at a glance; the strike sits on the
+   count, since a struck emoji is hard to tell from a different emoji. */
+.emoji-filter__chip--exclude .emoji-filter__emoji {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
+
+.emoji-filter__chip--exclude .emoji-filter__count {
+  text-decoration: line-through;
+  text-decoration-color: var(--danger-text);
+}
+
+.emoji-filter__mark {
+  color: var(--danger-text);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.emoji-filter__more {
+  font-family: var(--font-mono);
+}
+
+.emoji-filter__clear {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.emoji-filter__clear:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.sidebar-empty__action {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.sidebar-empty__action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 /* The turn readouts, stacked. One row is the common case and reads exactly as
    it did when it was a bare child of the tab — a single-item column is its own
    content box, so nothing moves. The second row only exists while a peer has

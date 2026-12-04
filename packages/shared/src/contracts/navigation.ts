@@ -968,6 +968,32 @@ export const NAVIGATION_ATTENTION_SCOPES = [
 ] as const satisfies readonly NavigationAttentionScope[];
 
 /**
+ * The sidebar's emoji filter over a lens. With nothing listed every thread
+ * passes. `include` shows only threads carrying at least one of its emoji
+ * (OR), and `exclude` hides a thread carrying any of its emoji, winning over
+ * `include`. An emoji is listed at most once across both. Window-local view
+ * state: never persisted, never federated as a preference. Rules and
+ * normalization live in `navigation-reaction-filter.ts`.
+ */
+export type NavigationReactionFilter = {
+  include?: string[];
+  exclude?: string[];
+};
+
+/** How many lens threads carry `emoji`, counted without the emoji filter. */
+export type NavigationReactionFacet = {
+  emoji: string;
+  count: number;
+};
+
+/** At most this many emoji across `include` and `exclude`. */
+export const NAVIGATION_REACTION_FILTER_MAX_EMOJI = 32;
+/** One emoji, including skin tone and ZWJ sequences, fits in this many UTF-16 units. */
+export const NAVIGATION_REACTION_MAX_LENGTH = 32;
+/** A lens page reports at most this many facets, most-used first. */
+export const NAVIGATION_REACTION_FACET_LIMIT = 64;
+
+/**
  * Classifies a pending server request into the two grouped Attention wait
  * buckets: `"approval"` (command/file/review/MCP empty-form approvals) or
  * `"input"` (questionnaires and MCP form/URL elicitations). Matches
@@ -2908,6 +2934,13 @@ export type NavigationQuery =
        * ignores the field and answers with the whole queue.
        */
       attention?: NavigationAttentionScope;
+      /**
+       * Narrow the lens by emoji. The owner filters before paging, and a
+       * main-sidebar page that is not the Pinned split answers with
+       * `reactionFacets`. An older owner ignores the field; the viewer then
+       * filters the page itself, as it does for `attention`.
+       */
+      reactions?: NavigationReactionFilter;
     }
   | {
       kind: "directory";
@@ -3090,6 +3123,12 @@ export type NavigationQueryPage = {
   viewerRowOwners?: readonly string[];
   directoryGitProof?: NavigationDirectoryGitProof;
   facets?: NavigationStarMapFacetCounts;
+  /**
+   * Main-sidebar lens pages (not the Pinned split): emoji used by the whole
+   * lens, Pinned group included, counted before the emoji filter so clicking
+   * a chip never changes the counts. Most-used first.
+   */
+  reactionFacets?: NavigationReactionFacet[];
   entries: NavigationQueryEntry[];
   /** Local window transport, expanded before applying owner paging semantics.
    * Negative slots consume the next changed entry. Others copy a baseline slot. */

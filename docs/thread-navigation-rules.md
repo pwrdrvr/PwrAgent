@@ -36,6 +36,15 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - A narrowed lens lists exactly the threads its card row counted. The owner filters with the count's own predicate (`navigationThreadInAttentionScope` in the shared navigation contract), so paging is unchanged. The viewer applies the same predicate to a page from an older owner that ignores the scope. Ranks still come from the whole queue, so narrowing never moves a thread.
 - A narrowed lens is window-local and never persisted. Choosing any lens tab, or pressing its hotkey, shows the whole lens again, as does the strip's Show All.
 
+### Emoji filter
+
+- An emoji strip under the lens switch narrows Attention, Updated, and Created by thread reactions. Directories and Drafts ignore it, and the strip is hidden there.
+- Each chip cycles neutral → include → exclude → neutral, like the Star Map chips. Includes OR together; an exclude always hides; nothing selected shows every thread. Clear drops every selection. The rules live in `navigation-reaction-filter.ts` in the shared package; the owner, the viewer, and the chips all use them.
+- The filter is part of the lens query (`reactions`), so the owner filters before paging, Pinned group included. The viewer applies the same rule to a page from an older owner that ignores the field.
+- A chip's count is the number of lens threads carrying that emoji, counted before the emoji filter (`reactionFacets` on the list page). Clicking a chip never changes a count or moves a chip. The strip shows the four most-used emoji, then `+N`; a selected emoji always keeps a chip, at 0 if no thread carries it.
+- The filter is window-local and never persisted or federated. It survives a lens switch. Starting a thread clears it, because a new thread has no emoji and would never land in a filtered lens.
+- An emoji with and without the variation selector (U+FE0F) is one emoji.
+
 ### Attention order
 
 - Order Attention by turn, not by activity.

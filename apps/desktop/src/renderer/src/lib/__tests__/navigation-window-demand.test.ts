@@ -259,3 +259,20 @@ it("asks the owner for a narrowed Attention queue, and only on Attention", () =>
   expect(lens({ browseMode: "recents", pinnedThreadsOnTop: false, attentionScope: "review" }))
     .toEqual({ kind: "lens", lens: "recents" });
 });
+
+it("narrows Attention, Updated and Created by emoji, both Pinned and list pages, and nothing else", () => {
+  const demand = (params: Partial<Parameters<typeof buildNavigationWindowDemand>[0]>) =>
+    buildNavigationWindowDemand({ ...base, ...params });
+  const reactionFilter = { include: ["🔥", "👀"], exclude: [] };
+  expect(demand({ browseMode: "attention", attentionScope: "review", reactionFilter }).get("lens")?.query)
+    .toEqual({ kind: "lens", lens: "attention", attention: "review", reactions: { include: ["👀", "🔥"] } });
+  const updated = demand({ browseMode: "inbox", reactionFilter });
+  expect(updated.get("lens")?.query).toEqual({ kind: "lens", lens: "inbox", roots: "unpinned", reactions: { include: ["👀", "🔥"] } });
+  expect(updated.get("lens-pins")?.query).toEqual({ kind: "lens", lens: "inbox", roots: "pinned", reactions: { include: ["👀", "🔥"] } });
+  // An empty selection is no filter, and shares the unfiltered query.
+  expect(demand({ browseMode: "recents", pinnedThreadsOnTop: false, reactionFilter: { include: [] } }).get("lens")?.query)
+    .toEqual({ kind: "lens", lens: "recents" });
+  for (const [id, request] of demand({ browseMode: "directories", reactionFilter })) {
+    expect(JSON.stringify(request.query), id).not.toContain("reactions");
+  }
+});

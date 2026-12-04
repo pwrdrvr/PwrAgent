@@ -29,7 +29,8 @@ import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeTo
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
-import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import type { NavigationAttentionScope, NavigationReactionFilter, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
 import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
   formatDirectoryDisplayLabel,
@@ -45,7 +46,7 @@ import { useBoundedNavigationWindow } from "./useBoundedNavigationWindow";
 import { readNavigationArchiveGroup, type NavigationArchiveMember } from "./navigation-archive-group";
 import { useNavigationLaunchpadConfiguration } from "./useNavigationLaunchpadConfiguration";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
-import { isLensCollectionId, projectDisclosedNavigationParents } from "./navigation-window-demand";
+import { isLensCollectionId, lensFiltersByReaction, projectDisclosedNavigationParents } from "./navigation-window-demand";
 import { buildThreadComposerScopeKey, type ComposerDraftStore } from "../features/composer/useComposerDraftStore";
 import { useRecoverableRef, useRecoverableState } from "./RendererRecoveryState";
 import {
@@ -3627,6 +3628,10 @@ export function useThreadNavigation(
   attentionScope?: NavigationAttentionScope;
   /** Opens Attention narrowed to `scope`, or the whole queue when undefined. */
   setAttentionScope: (scope: NavigationAttentionScope | undefined) => void;
+  /** The emoji strip's selection, while the shown lens is one it narrows. */
+  reactionFilter?: NavigationReactionFilter;
+  /** Replaces the emoji selection; undefined clears it. */
+  setReactionFilter: (filter: NavigationReactionFilter | undefined) => void;
   selectThread: (thread: NavigationThreadSummary) => void;
   markThreadsSeen: (threads: NavigationThreadSummary[]) => Promise<void>;
   markThreadUnread: (thread: NavigationThreadSummary) => Promise<void>;
@@ -3855,6 +3860,11 @@ export function useThreadNavigation(
   // operator did not ask to hide.
   const [attentionScope, setAttentionScopeState] = useRecoverableState<NavigationAttentionScope | undefined>(
     "navigation.attentionScope", undefined);
+  // Window-local and never persisted, for the same reason. Unlike the scope
+  // it survives a lens switch: the strip is one filter over Attention,
+  // Updated and Created, and Directories and Drafts simply leave it unused.
+  const [reactionFilter, setReactionFilter] = useRecoverableState<NavigationReactionFilter | undefined>(
+    "navigation.reactionFilter", undefined);
   const [pinnedGroupCollapsed, setPinnedGroupCollapsedState] = useRecoverableState<boolean>(
     "navigation.pinnedGroupCollapsed", readBridgedPinnedGroupCollapsed);
   const [bridgedPinnedThreadsOnTop] = useState(readBridgedPinnedThreadsOnTop);
@@ -4336,6 +4346,21 @@ export function useThreadNavigation(
     () => pendingThreadStartRows(pendingThreadStarts, localFederationInstanceId),
     [localFederationInstanceId, pendingThreadStarts],
   );
+  // A thread starts with no emoji, so a filter that names any would hide it
+  // as soon as it lands, and its starting row would never find a page to
+  // land on. Starting a thread clears the filter, the way choosing a lens
+  // clears an Attention scope. Starts already pending when the window
+  // mounts do not count.
+  const startingOperationIdsKey = [...sidebarLaunchpadCreations, ...pendingThreadStartRowList]
+    .map((row) => row.operationId).join("\0");
+  const seenStartingOperationIdsRef = useRef<Set<string> | undefined>(undefined);
+  useEffect(() => {
+    const ids = startingOperationIdsKey ? startingOperationIdsKey.split("\0") : [];
+    const seen = seenStartingOperationIdsRef.current;
+    seenStartingOperationIdsRef.current = new Set(ids);
+    if (!seen || !ids.some((id) => !seen.has(id))) return;
+    if (isNavigationReactionFilterActive(reactionFilter)) setReactionFilter(undefined);
+  }, [reactionFilter, setReactionFilter, startingOperationIdsKey]);
   const startingAttentionRefs = useMemo(() => {
     if (browseMode !== "attention") return undefined;
     const keys = new Set<string>();
@@ -4372,6 +4397,7 @@ export function useThreadNavigation(
     loadedRowsByQuery, onLoadMore: rememberLoadedRows, onRangeReset: forgetLoadedRows,
     browseMode, target: rendererFederationTarget, attentionView,
     attentionScope: browseMode === "attention" ? attentionScope : undefined,
+    reactionFilter: lensFiltersByReaction(browseMode) ? reactionFilter : undefined,
     pinnedThreadsOnTop,
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
     settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
@@ -11604,6 +11630,8 @@ export function useThreadNavigation(
     browseMode: shownBrowseMode,
     attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
     setAttentionScope: selectAttentionScope,
+    reactionFilter: lensFiltersByReaction(shownBrowseMode) ? reactionFilter : undefined,
+    setReactionFilter,
     pinnedThreadsOnTop,
     pinnedGroupCollapsed,
     setPinnedGroupCollapsed,
