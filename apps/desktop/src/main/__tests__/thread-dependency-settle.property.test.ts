@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ThreadDependencyCondition } from "@pwragent/shared/contracts/thread-dependencies";
+import { THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, type ThreadDependencyCondition } from "@pwragent/shared/contracts/thread-dependencies";
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
 import {
@@ -9,6 +9,7 @@ import {
   ThreadDependencyCoordinator,
 } from "../app-server/thread-dependency-coordinator";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { markPeerWaitsOnSettledThreadsDone } from "../app-server/thread-dependencies-federation";
 import { measureSqliteWrites } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
@@ -151,4 +152,34 @@ describe("Settle and Continue After", () => {
       writes,
     });
   });
+
+  it("ends a peer's wait on a thread settled on its owner, as Mark Done from that owner", async () => {
+    // This store plays the peer that waits; "owner" settled "fan-out".
+    const peer = coordinator();
+    const { dependencies: [item] } = await peer.manage({
+      action: "create", backend: "codex", threadId: "cpu-analysis", continuation: "Verify the prerelease fan-out.",
+      conditions: [{ ...local("fan-out", "marked_done"), target: { scope: "remote", instanceId: "owner" } }],
+    });
+    const target = { scope: "remote" as const, instanceId: "peer" };
+    const result = await markPeerWaitsOnSettledThreadsDone({
+      localInstanceId: "owner", note: THREAD_DEPENDENCY_SETTLED_REASON,
+      isSettled: ({ threadId }) => threadId === "fan-out",
+      runtime: {
+        connectedPeerTargets: () => [{ target, capabilities: [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, "turn_control"] }],
+        remoteTargetSupportsCapability: () => true,
+        // The peer's own handler: `active` lists its waits; Mark Done comes from the owner.
+        remoteBackend: () => ({
+          manageThreadDependencies: async (request) => request.action === "active"
+            ? { dependencies: peer.active() }
+            : await peer.manage({ ...request, backend: "codex", threadId: request.threadId! }, undefined, "peer:owner"),
+        }),
+      },
+    });
+    expect(result).toEqual({ marked: 1, failed: 0 });
+    const delivered = store.get("codex", "cpu-analysis", item!.id)!;
+    expect(delivered.status).toBe("delivered");
+    expect(delivered.evidence[0]).toMatchObject({ state: "satisfied", markedDoneBy: "peer:owner", reason: THREAD_DEPENDENCY_SETTLED_REASON });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
 });
+

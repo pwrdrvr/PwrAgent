@@ -29,7 +29,8 @@ import { ThreadPendingWakesCache } from "../app-server/thread-pending-wakes-cach
 import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thread-archive-policy";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
-  appendPeerDependents, collectPeerActiveDependencies, manageRemoteThreadDependencies, readFederationThreadDependenciesRequest,
+  appendPeerDependents, collectPeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone,
+  readFederationThreadDependenciesRequest,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
 import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
@@ -112,7 +113,10 @@ import {
   type ThreadPendingWakeStoppers,
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
-import { evaluateCondition, isPrDependencyCondition, ThreadDependencyCoordinator, validateDependencyCreate, type DependencyThreadSnapshot } from "../app-server/thread-dependency-coordinator";
+import {
+  evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator, validateDependencyCreate,
+  type DependencyThreadSnapshot,
+} from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
 import { approveGithubCiDeployment, CiDeploymentReviewRefusal } from "../thread-todos/ci-deployment-review";
@@ -5812,6 +5816,37 @@ class DesktopAppServerService {
       await this.threadDependencyCoordinator?.markSettledPrerequisitesDone(threads);
     } catch (error) {
       appServerLog.warn("settle could not mark its prerequisites done", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    const settled = new Set(threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
+    await this.markPeerWaitsOnSettledThreadsDone((thread) =>
+      isAppServerBackendKind(thread.backend) && settled.has(buildThreadIdentityKey(thread.backend, thread.threadId)));
+  }
+
+  /**
+   * A peer that was offline at Settle catches up when it connects: its
+   * `marked_done` waits on a thread this owner has filed away are marked done.
+   */
+  async catchUpPeerWaitsOnSettledThreads(instanceId: string): Promise<void> {
+    if (!getAppStateMode()) return;
+    await this.markPeerWaitsOnSettledThreadsDone(async (thread) =>
+      isAppServerBackendKind(thread.backend) && await this.isFiledAway({ backend: thread.backend, threadId: thread.threadId }), instanceId);
+  }
+
+  private async markPeerWaitsOnSettledThreadsDone(
+    isSettled: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>,
+    onlyInstanceId?: string,
+  ): Promise<void> {
+    try {
+      const runtime = getDesktopFederationRuntime();
+      const { marked, failed } = await markPeerWaitsOnSettledThreadsDone({
+        runtime, localInstanceId: runtime.knownLocalInstanceId(), isSettled, note: THREAD_DEPENDENCY_SETTLED_REASON,
+        ...(onlyInstanceId !== undefined ? { onlyInstanceId } : {}),
+      });
+      if (marked || failed) appServerLog.info("settle marked peer waits done", { marked, failed, peer: onlyInstanceId ?? null });
+    } catch (error) {
+      appServerLog.warn("settle could not reach peer waits", {
         error: error instanceof Error ? error.message : String(error),
       });
     }

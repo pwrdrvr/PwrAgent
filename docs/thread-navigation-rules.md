@@ -214,6 +214,14 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     waiting thread is told it was settled rather than marked done. A
     milestone on that thread, such as its PR merging, keeps watching.
     Settle Unpinned… and Undo of an Unsettle release the same way.
+  - A connected peer's `marked_done` wait on a settled thread here ends the
+    same way, through the Mark Done that peer already takes from this owner
+    (`markedDoneBy: "peer:<owner>"`, with the settled reason). The owner
+    lists each capable peer's active waits once per Settle, then sends one
+    Mark Done per matching prerequisite. A peer that was offline catches up
+    when it reconnects: the owner asks that peer alone and marks done its
+    waits on threads that are still filed away. A peer that does not grant
+    this owner turn control keeps its wait until someone marks it done.
   - A settled thread's checkout skips Hibernate idle checkouts' idle window
     ten minutes after Settle, so the next sweep can hibernate it. Only the
     thread that holds `settledAt` skips it; a sub-thread in its tray with its

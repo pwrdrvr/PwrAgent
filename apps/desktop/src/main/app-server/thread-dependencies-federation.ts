@@ -150,12 +150,14 @@ export function createPeerActiveDependencyCollector(
       if (instanceId === undefined) entries.clear();
       else entries.delete(instanceId);
     },
-    async collect(): Promise<Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }>> {
+    /** `onlyInstanceId` asks that one peer alone, as a reconnect does. */
+    async collect(onlyInstanceId?: string): Promise<Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }>> {
       // Recheck connectivity and grants even when a snapshot is cached.
       const peers = runtime.connectedPeerTargets().filter((peer) => supports(runtime, peer.target));
       const connected = new Set(peers.map((peer) => peer.target.instanceId));
       for (const instanceId of entries.keys()) if (!connected.has(instanceId)) entries.delete(instanceId);
-      const results = await Promise.allSettled(peers.map(async ({ target }) => {
+      const asked = onlyInstanceId === undefined ? peers : peers.filter((peer) => peer.target.instanceId === onlyInstanceId);
+      const results = await Promise.allSettled(asked.map(async ({ target }) => {
         let entry = entries.get(target.instanceId);
         if (!entry || (entry.expiresAt !== undefined && now() >= entry.expiresAt)) {
           // Cache the promise before starting the RPC so all callers share
@@ -198,13 +200,14 @@ export function invalidatePeerActiveDependencies(runtime: ThreadDependenciesFede
  */
 export async function collectPeerActiveDependencies(
   runtime: ThreadDependenciesFederationRuntime,
+  onlyInstanceId?: string,
 ): Promise<Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }>> {
   let collector = peerActiveCollectors.get(runtime);
   if (!collector) {
     collector = createPeerActiveDependencyCollector(runtime);
     peerActiveCollectors.set(runtime, collector);
   }
-  return await collector.collect();
+  return await collector.collect(onlyInstanceId);
 }
 
 /** Adds the waits other machines keep on this machine's thread. */
@@ -221,4 +224,58 @@ export async function appendPeerDependents(
       condition.target?.instanceId === localInstanceId && condition.backend === thread.backend && condition.threadId === thread.threadId)),
   ];
   return peerDependents.length ? { ...response, peerDependents } : response;
+}
+
+/**
+ * Settle on this owner ends the `marked_done` waits other machines keep on
+ * its settled threads, through the Mark Done each peer already takes from
+ * this owner (recorded there as `peer:<this instance>`). One active listing
+ * per connected peer, shared with the windows' reads, then one Mark Done per
+ * open prerequisite: the work grows with the matching waits, never with the
+ * threads settled. `onlyInstanceId` catches up one peer that was offline.
+ * A peer that does not answer or refuses is left as it was.
+ */
+export async function markPeerWaitsOnSettledThreadsDone(params: {
+  runtime: ThreadDependenciesFederationRuntime;
+  localInstanceId: string | undefined;
+  isSettled: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>;
+  note: string;
+  onlyInstanceId?: string;
+}): Promise<{ marked: number; failed: number }> {
+  const { runtime, localInstanceId, isSettled, note, onlyInstanceId } = params;
+  let marked = 0;
+  let failed = 0;
+  if (!localInstanceId) return { marked, failed };
+  const settled = new Map<string, Promise<boolean>>();
+  const settledThread = (backend: string, threadId: string) => {
+    const key = JSON.stringify([backend, threadId]);
+    let answer = settled.get(key);
+    if (!answer) {
+      answer = Promise.resolve(isSettled({ backend, threadId })).catch(() => false);
+      settled.set(key, answer);
+    }
+    return answer;
+  };
+  // A reconnect asks only the peer that came back: a restart reconnects
+  // every peer, and asking all of them each time is peers² listings.
+  for (const { dependency, owner } of await collectPeerActiveDependencies(runtime, onlyInstanceId)) {
+    if (dependency.status !== "waiting" && dependency.status !== "ready") continue;
+    for (const [conditionIndex, condition] of dependency.conditions.entries()) {
+      if (condition.when !== "marked_done" || condition.target?.instanceId !== localInstanceId) continue;
+      const key = JSON.stringify(condition);
+      if (dependency.evidence.some((entry) => entry.state === "satisfied" && JSON.stringify(entry.condition) === key)) continue;
+      if (!await settledThread(condition.backend, condition.threadId)) continue;
+      try {
+        await manageRemoteThreadDependencies({
+          action: "mark_done", backend: dependency.backend, threadId: dependency.threadId,
+          dependencyId: dependency.id, conditionIndex, note,
+        }, owner, localInstanceId, runtime);
+        marked += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+  }
+  if (marked > 0) invalidatePeerActiveDependencies(runtime, onlyInstanceId);
+  return { marked, failed };
 }
