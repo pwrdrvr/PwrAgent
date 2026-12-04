@@ -208,6 +208,9 @@ test("renders a wide assistant markdown findings table without crushing the colu
     await expect(
       harnessTableMessage.getByRole("button", { name: "Copy table block" }),
     ).toHaveCount(0);
+    // The toolbar floats over the heading and ignores the pointer until the
+    // table is hovered, as a person reaching for it would.
+    await harnessTableMessage.locator(".thread-markdown__table-frame").hover();
     await harnessTableMessage
       .getByRole("button", { name: "Copy table", exact: true })
       .click();
@@ -289,8 +292,28 @@ test("renders a wide assistant markdown findings table without crushing the colu
       expect(stickyMetrics.firstThLeftDelta).toBeLessThan(6);
     }
 
-    // Open the popout table document viewer modal, filter rows, and close with Escape.
+    // A table after a heading reserves no toolbar row: the shown toolbar
+    // floats above the table's top edge, never over its header row.
     await gatewayFrame.hover();
+    await expect(gatewayFrame.locator(".thread-markdown__table-actions")).toHaveCSS("opacity", "1");
+    const toolbarGeometry = await gatewayFrame.evaluate((frame) => {
+      const actions = frame.querySelector(".thread-markdown__table-actions");
+      const wrap = frame.querySelector(".thread-markdown__table-wrap");
+      if (!actions || !wrap) {
+        return null;
+      }
+
+      return {
+        actionsBottom: actions.getBoundingClientRect().bottom,
+        frameTop: frame.getBoundingClientRect().top,
+        wrapTop: wrap.getBoundingClientRect().top,
+      };
+    });
+    expect(toolbarGeometry).not.toBeNull();
+    expect(Math.abs((toolbarGeometry?.wrapTop ?? 0) - (toolbarGeometry?.frameTop ?? 999))).toBeLessThan(1);
+    expect(toolbarGeometry?.actionsBottom).toBeLessThanOrEqual((toolbarGeometry?.wrapTop ?? 0) + 1);
+
+    // Open the popout table document viewer modal, filter rows, and close with Escape.
     await gatewayFrame.getByRole("button", { name: "Open table viewer" }).click();
     const viewerDialog = app.window.getByRole("dialog", {
       name: "Table viewer: Gateway Comparison Matrix",

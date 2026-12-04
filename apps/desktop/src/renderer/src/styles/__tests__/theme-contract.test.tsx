@@ -3009,6 +3009,34 @@ describe("Tangerine Terminal theme contract", () => {
     expect(tableActionsRule).not.toContain("position: absolute;");
     expect(tableActionsRule).not.toContain("right:");
 
+    // After other prose, the toolbar floats above the table's top edge
+    // instead of reserving a row, so the gap before a table matches the gap
+    // between paragraphs. It must stay outside the table (bottom: 100%),
+    // opaque, and inert while hidden so it never blocks the prose under it.
+    // A table that opens its container keeps the in-flow row, and so does a
+    // table after only a quote's Copy button (the quote's scroll box clips a
+    // floated toolbar) or after a rule (too short to float over). Dropping an
+    // exclusion changes this selector, so the lookup below fails.
+    const overlayFrameSelector = ":is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child, .transcript-copy-button--section:first-child + *, .transcript-message__rule + *)";
+    const overlayRuleBody = (selector: string) => {
+      const start = css.indexOf(`${selector} {`);
+      expect(start).toBeGreaterThan(-1);
+      expect(css.slice(css.lastIndexOf("@media", start), start)).toMatch(/^@media \(hover: hover\) \{/);
+      return css.slice(start, css.indexOf("\n  }", start));
+    };
+    // The frame anchors bottom: 100%; without it the toolbar lands on a
+    // distant positioned ancestor.
+    expect(overlayRuleBody(overlayFrameSelector)).toContain("position: relative;");
+    const overlayRule = overlayRuleBody(`${overlayFrameSelector} > .thread-markdown__table-actions`);
+    expect(overlayRule).toContain("position: absolute;");
+    expect(overlayRule).toContain("bottom: 100%;");
+    expect(overlayRule).toContain("inset-inline-end: 0;");
+    expect(overlayRule).toContain("background: var(--bg-panel-elevated);");
+    expect(overlayRule).toContain("pointer-events: none;");
+    expect(overlayRule).not.toMatch(/\n\s*top:/);
+    // Under the pinned transcript headers (z-index 4 and up).
+    expect(overlayRule).toContain("z-index: 3;");
+
     const pinActionVisibleRule = extractRuleBody(
       css,
       ".thread-markdown__table-frame:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"])\n  .thread-markdown__table-action--pin",
