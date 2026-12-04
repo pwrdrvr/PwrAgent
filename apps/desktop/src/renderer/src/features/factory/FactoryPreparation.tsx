@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
@@ -8,7 +8,7 @@ import { NewThreadIcon, ServerIcon, ThreadIcon } from "../../icons";
 import { factoryCardStatus, type FactoryCardTone, type FactoryRow } from "./factory-board";
 import type { factoryTaskStarter } from "./factory-start-task";
 import {
-  factoryActionSentForHead,
+  factorySentStepIndex,
   onFactoryHandoffsChanged,
   readFactoryHandoffs,
   rememberFactoryHandoffs,
@@ -237,12 +237,14 @@ export function FactoryPreparation(props: {
   // Persisted per PR and head, so a reopened panel never offers a step already sent.
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
   useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
+  // One pass over the history per change, not one per PR per render (a keystroke in a note re-renders).
+  const sentStep = useMemo(() => factorySentStepIndex(handoffs), [handoffs]);
   const nextFor = (
     item: PreparationItem,
     option?: PreparationThreadOption,
     createdTarget?: FactoryThreadTarget,
   ): FactoryPrNextAction => {
-    const sentForHead = factoryActionSentForHead(handoffs, item.pr.url, item.gates.headOid);
+    const sentForHead = sentStep(item.pr.url, item.gates.headOid);
     // A new thread whose first turn failed is retried with the same message.
     if (createdTarget && sentForHead !== "start_thread") {
       return { type: "dispatch", action: "start_thread", label: "Retry in its thread" };

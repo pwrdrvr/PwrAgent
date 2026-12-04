@@ -171,24 +171,27 @@ export async function rememberFactoryHandoff(
   await rememberFactoryHandoffs([{ projectKey, pr, threadRef, meta }]);
 }
 
+/** Looks up the step Factory already sent for a PR at a head. */
+export type FactorySentStepLookup = (prUrl: string, headOid: string | undefined) => FactoryPrActionKind | undefined;
+
 /**
- * The next step Factory already sent for this PR at this exact head, from the
- * persisted handoffs, so a drawer or panel that closes and reopens never
- * offers it again. A different head (a push, a rebase) clears it.
+ * Indexes the persisted handoffs once, so a panel of many PRs looks each one
+ * up without rescanning the history. The record that counts for a PR is its
+ * most recent write: storage keeps the newest first, whatever the clock said.
+ * A different head (a push, a rebase) clears the step.
  */
-export function factoryActionSentForHead(
-  handoffs: readonly FactoryHandoff[],
-  prUrl: string,
-  headOid: string | undefined,
-): FactoryPrActionKind | undefined {
-  if (!headOid) return undefined;
-  const key = normalizedPrKey(prUrl);
-  let latest: FactoryHandoff | undefined;
+export function factorySentStepIndex(handoffs: readonly FactoryHandoff[]): FactorySentStepLookup {
+  const latestByPr = new Map<string, FactoryHandoff>();
   for (const item of handoffs) {
-    if (item.kind === "brief" || item.kind === "policy" || normalizedPrKey(item.prUrl) !== key) continue;
-    if (!latest || item.acceptedAt > latest.acceptedAt) latest = item;
+    if (item.kind === "brief" || item.kind === "policy") continue;
+    const key = normalizedPrKey(item.prUrl);
+    if (!latestByPr.has(key)) latestByPr.set(key, item);
   }
-  return latest?.headOid === headOid ? latest.action : undefined;
+  return (prUrl, headOid) => {
+    if (!headOid) return undefined;
+    const latest = latestByPr.get(normalizedPrKey(prUrl));
+    return latest?.headOid === headOid ? latest.action : undefined;
+  };
 }
 
 export async function rememberFactoryBriefHandoff(

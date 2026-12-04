@@ -1,8 +1,9 @@
 import fc from "fast-check";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  factoryActionSentForHead,
+  factorySentStepIndex,
   readFactoryHandoffs,
+  rememberFactoryBriefHandoff,
   rememberFactoryHandoff,
 } from "../factory-handoffs";
 import {
@@ -204,6 +205,7 @@ describe("persisted handoffs", () => {
   const savedWindow = (globalThis as { window?: unknown }).window;
   afterEach(() => {
     (globalThis as { window?: unknown }).window = savedWindow;
+    vi.restoreAllMocks();
   });
 
   function installMemoryStorage() {
@@ -219,54 +221,105 @@ describe("persisted handoffs", () => {
     };
   }
 
-  type Op =
-    | { kind: "send"; action: FactoryPrActionKind; projectKey?: string }
-    | { kind: "send_failed"; projectKey?: string }
-    | { kind: "remount" }
-    | { kind: "push"; head: string };
+  // The same PR as GitHub, a pasted link or a check page spells it.
+  const PR_SPELLINGS = [
+    PR,
+    "https://github.com/Northwind-Labs/aster/pull/736/",
+    `${PR}#discussion_r1`,
+    `${PR}?tab=checks`,
+  ];
+  const PROJECT_KEYS = [undefined, "directory:/aster", "directory:/private/var/aster"];
+  const HEADS = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
 
+  type Op =
+    | { kind: "send"; action: FactoryPrActionKind; spelling: number; project: number; clockStep: number }
+    | { kind: "send_failed"; spelling: number; project: number; clockStep: number }
+    | { kind: "other_pr"; action: FactoryPrActionKind; clockStep: number }
+    | { kind: "brief"; clockStep: number }
+    | { kind: "push"; head: number };
+
+  // The wall clock can step back (an NTP correction), so each write moves it either way.
+  const clockStep = fc.integer({ min: -5, max: 5 });
   const opArb: fc.Arbitrary<Op> = fc.oneof(
     fc.record({
-      kind: fc.constant("send" as const),
-      action: fc.constantFrom(...ACTIONS),
-      projectKey: fc.option(fc.constantFrom("directory:/aster", "directory:/private/var/aster"), { nil: undefined }),
+      kind: fc.constant("send" as const), action: fc.constantFrom(...ACTIONS),
+      spelling: fc.nat(PR_SPELLINGS.length - 1), project: fc.nat(PROJECT_KEYS.length - 1), clockStep,
     }),
     fc.record({
       kind: fc.constant("send_failed" as const),
-      projectKey: fc.option(fc.constant("directory:/aster"), { nil: undefined }),
+      spelling: fc.nat(PR_SPELLINGS.length - 1), project: fc.nat(PROJECT_KEYS.length - 1), clockStep,
     }),
-    fc.constant({ kind: "remount" as const }),
-    fc.record({ kind: fc.constant("push" as const), head: fc.constantFrom("a".repeat(40), "b".repeat(40), "c".repeat(40)) }),
+    fc.record({ kind: fc.constant("other_pr" as const), action: fc.constantFrom(...ACTIONS), clockStep }),
+    fc.record({ kind: fc.constant("brief" as const), clockStep }),
+    fc.record({ kind: fc.constant("push" as const), head: fc.nat(HEADS.length - 1) }),
   );
 
-  it("survive a remount for the same head and reset when the head changes", async () => {
-    await fc.assert(fc.asyncProperty(fc.array(opArb, { minLength: 1, maxLength: 12 }), async (ops) => {
-      installMemoryStorage();
-      // Model: the last step sent for the PR, and the head it was sent for.
-      let model: { head: string; action?: FactoryPrActionKind } | undefined;
-      let head = "a".repeat(40);
-      // What a drawer that mounted now would read.
-      let mounted = readFactoryHandoffs();
-      const pr = { url: PR, number: 736, title: "Fix the thing" };
-      for (const op of ops) {
-        if (op.kind === "send") {
-          await rememberFactoryHandoff(op.projectKey, pr, "pwragent://thread/t1?backend=codex", {
-            delivery: "started", headOid: head, action: op.action,
-          });
-          model = { head, action: op.action };
-        } else if (op.kind === "send_failed") {
-          // A first turn that never started is not a sent step.
-          await rememberFactoryHandoff(op.projectKey, pr, "pwragent://thread/t1?backend=codex", { delivery: "attention" });
-          model = { head };
-        } else if (op.kind === "remount") {
-          mounted = readFactoryHandoffs();
-        } else {
-          head = op.head;
-        }
-        if (op.kind !== "push") mounted = readFactoryHandoffs();
-        const expected = model && model.head === head ? model.action : undefined;
-        expect(factoryActionSentForHead(mounted, PR, head)).toBe(expected);
+  /** Replays the operations; after each, every spelling of the PR reads the last step sent at the current head. */
+  async function replay(ops: readonly Op[]) {
+    installMemoryStorage();
+    let clock = 1_790_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    // Model: the last step written for the PR, and the head it was sent for.
+    let model: { head: string; action?: FactoryPrActionKind } | undefined;
+    let head = HEADS[0]!;
+    for (const [step, op] of ops.entries()) {
+      if ("clockStep" in op) clock += op.clockStep;
+      if (op.kind === "send") {
+        await rememberFactoryHandoff(PROJECT_KEYS[op.project], { url: PR_SPELLINGS[op.spelling]!, number: 736 },
+          "pwragent://thread/t1?backend=codex", { delivery: "started", headOid: head, action: op.action });
+        model = { head, action: op.action };
+      } else if (op.kind === "send_failed") {
+        // A first turn that never started is not a sent step.
+        await rememberFactoryHandoff(PROJECT_KEYS[op.project], { url: PR_SPELLINGS[op.spelling]!, number: 736 },
+          "pwragent://thread/t1?backend=codex", { delivery: "attention" });
+        model = { head };
+      } else if (op.kind === "other_pr") {
+        await rememberFactoryHandoff("directory:/aster", { url: `${PR.slice(0, -3)}737`, number: 737 },
+          "pwragent://thread/t2?backend=codex", { delivery: "started", headOid: head, action: op.action });
+      } else if (op.kind === "brief") {
+        await rememberFactoryBriefHandoff("directory:/aster", "Brief", "pwragent://thread/t3?backend=codex");
+      } else {
+        head = HEADS[op.head]!;
       }
+      // A drawer or panel mounting now reads the history fresh.
+      const lookup = factorySentStepIndex(readFactoryHandoffs());
+      const expected = model && model.head === head ? model.action : undefined;
+      for (const spelling of PR_SPELLINGS) {
+        expect({ step, spelling, sent: lookup(spelling, head) }).toEqual({ step, spelling, sent: expected });
+      }
+    }
+  }
+
+  // Shrunk from the model: the newest write lost to an older one stamped later by a clock that stepped back,
+  // so the drawer offered "Start managed review" again right after starting one.
+  it("trusts the newest write over a later timestamp", () => replay([
+    { kind: "send_failed", spelling: 0, project: 0, clockStep: 0 },
+    { kind: "send", action: "start_review", spelling: 0, project: 1, clockStep: -1 },
+  ]));
+
+  it("survive a remount for the same head and reset when the head changes", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(opArb, { minLength: 1, maxLength: 16, size: "max" }), replay), {
+      numRuns: Number(process.env.MBT_RUNS ?? 40),
+    });
+  });
+
+  it("an index serves every PR in a panel with one pass over the history", () => {
+    // Pre-fix, the Prepare panel rescanned the whole history once per PR on every render (P × H URL reads).
+    const H = 100;
+    const P = 200;
+    let reads = 0;
+    const handoffs = Array.from({ length: H }, (_, i) => new Proxy({
+      kind: "pr" as const, projectKey: "directory:/aster", prUrl: `${PR.slice(0, -3)}${i + 1}`, number: i + 1,
+      title: `PR ${i + 1}`, threadRef: "pwragent://thread/t?backend=codex", acceptedAt: 1, headOid: "a".repeat(40),
+      action: "fix_ci" as const,
+    }, {
+      get(target, prop, receiver) {
+        if (prop === "prUrl") reads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
     }));
+    const lookup = factorySentStepIndex(handoffs);
+    for (let i = 0; i < P; i += 1) lookup(`${PR.slice(0, -3)}${i + 1}`, "a".repeat(40));
+    expect(reads).toBeLessThanOrEqual(H);
   });
 });

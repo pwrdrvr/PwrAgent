@@ -68,7 +68,7 @@ import {
   type FactoryDrawerThreadItem,
 } from "./factory-drawer-model";
 import {
-  factoryActionSentForHead,
+  factorySentStepIndex,
   onFactoryHandoffsChanged,
   readFactoryHandoffs,
   rememberFactoryHandoff,
@@ -236,7 +236,8 @@ export function FactoryDecisionDrawer(props: {
         : { kind: "none", canStartThread: canCreateWorktree };
   // Keyed by the PR's own head, the same one the step's message and label name.
   const gates = factoryRowPrGates(row, evidence);
-  const sentForHead = (row.pr ? factoryActionSentForHead(handoffs, row.pr.url, gates.headOid) : undefined)
+  const sentStep = useMemo(() => factorySentStepIndex(handoffs), [handoffs]);
+  const sentForHead = (row.pr ? sentStep(row.pr.url, gates.headOid) : undefined)
     ?? (sentHere && sentHere.headOid === gates.headOid ? sentHere.action : undefined);
   const prState: FactoryPrState = { ...gates, thread: threadState, ...(sentForHead ? { sentForHead } : {}) };
   // A new thread whose first turn failed gets the same message again, not the next step for an attached PR.
