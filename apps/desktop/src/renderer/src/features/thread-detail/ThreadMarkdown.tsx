@@ -24,6 +24,7 @@ import {
   memo,
   useCallback,
   useContext,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -134,11 +135,7 @@ import {
   hasBlockDirectionChild,
   resolveMarkdownContainerDirection,
 } from "./markdown-direction";
-import {
-  markdownHtmlRehypePlugins,
-  markdownRemarkRehypeOptions,
-  remarkDetailsBlocks,
-} from "./markdown-html-sanitize";
+import { markdownRemarkRehypeOptions, rehypeMarkdownHtml, remarkDetailsBlocks } from "./markdown-html-sanitize";
 import { TranscriptDisclosureEntry, TranscriptDisclosures } from "./transcript-disclosure-state";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 import type { AssistantTextStream } from "../../lib/assistant-text-stream";
@@ -1218,6 +1215,7 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
   IncrementalRenderer: ReturnType<typeof useIncrementalMarkdownRenderer>;
 }) {
   const { IncrementalRenderer } = props;
+  const documentId = useId();
   const trackOrigin = Boolean(useContext(MarkdownStreamContext));
   const { catalog: emojiCatalog, requestCatalog: requestEmojiCatalog } =
     useDeferredEmojiShortcodeCatalog();
@@ -1239,10 +1237,10 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
     ...(props.allowHtml ? [remarkDetailsBlocks] : []),
   ], [emojiCatalog, props.allowHtml, props.mathRuntime, requestEmojiCatalog, trackOrigin]);
   const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => [
-    ...(props.allowHtml ? markdownHtmlRehypePlugins : []),
+    [rehypeMarkdownHtml, { allowHtml: props.allowHtml, documentId }],
     ...(props.mathRuntime?.rehypePlugins ?? []),
     ...(trackOrigin ? [rehypeTextOrigin] : []),
-  ], [props.allowHtml, props.mathRuntime, trackOrigin]);
+  ], [documentId, props.allowHtml, props.mathRuntime, trackOrigin]);
   const components = useMemo(() => ({
     ...markdownComponents, ...props.mathRuntime?.components,
   }), [props.mathRuntime]);

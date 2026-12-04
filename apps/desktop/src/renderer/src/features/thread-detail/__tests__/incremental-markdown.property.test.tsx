@@ -8,6 +8,7 @@ import { ThreadMarkdown as ProductionThreadMarkdown } from "../ThreadMarkdown";
 import { ensureSyntaxLanguage } from "../syntax-highlight";
 import { loadEmojiCatalog } from "../../../lib/emoji-shortcodes";
 import { MarkdownRenderingOptionsProvider, useIncrementalMarkdownRenderer } from "../../../lib/markdown-rendering-options";
+import { cloneMarkdownForComparison } from "./markdown-markup";
 
 const baseline = vi.hoisted(() => ({ enabled: false, incrementalRenders: 0 }));
 vi.mock("../IncrementalMarkdown", async (importOriginal) => {
@@ -54,7 +55,7 @@ afterEach(() => {
 // block that grew while mounted waits for the streaming debounce. Attribute
 // order only records when React set each attribute.
 function visibleMarkup(container: HTMLElement): string {
-  const clone = container.cloneNode(true) as HTMLElement;
+  const clone = cloneMarkdownForComparison(container);
   for (const token of clone.querySelectorAll("code span[style]")) token.replaceWith(...token.childNodes);
   clone.normalize();
   for (const element of clone.querySelectorAll("*")) {
@@ -113,12 +114,14 @@ const scenario: fc.Arbitrary<Scenario> = fc.tuple(
 );
 
 function expectFootnoteLabels(container: HTMLElement, label: string) {
+  const heading = container.querySelector("section[data-footnotes] > h2[id]");
   for (const reference of container.querySelectorAll("a[data-footnote-ref]")) {
     const descriptionId = reference.getAttribute("aria-describedby");
-    const heading = container.querySelector("section[data-footnotes] h2");
     expect(descriptionId, label).toBeTruthy();
     expect(heading, label).toHaveAttribute("id", descriptionId);
+    expect(container.ownerDocument.getElementById(descriptionId!), label).toBe(heading);
   }
+  return heading?.id;
 }
 
 function replay([blocks, steps]: Scenario) {
@@ -128,6 +131,7 @@ function replay([blocks, steps]: Scenario) {
   baseline.enabled = true;
   const original = render(<StrictMode><ThreadMarkdown text="" /></StrictMode>);
   let shown = "";
+  let streamedFootnoteLabelId: string | undefined;
   const show = (content: string, label: string) => {
     const changed = content !== shown;
     shown = content;
@@ -138,8 +142,13 @@ function replay([blocks, steps]: Scenario) {
     baseline.enabled = true;
     original.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
     // Same mount history, different renderer.
-    expect(actual.container.innerHTML, `${label}: original renderer`).toBe(original.container.innerHTML);
-    expectFootnoteLabels(actual.container, `${label}: incremental renderer`);
+    expect(cloneMarkdownForComparison(actual.container).innerHTML, `${label}: original renderer`)
+      .toBe(cloneMarkdownForComparison(original.container).innerHTML);
+    const footnoteLabelId = expectFootnoteLabels(actual.container, `${label}: incremental renderer`);
+    if (footnoteLabelId) {
+      streamedFootnoteLabelId ??= footnoteLabelId;
+      expect(footnoteLabelId, label).toBe(streamedFootnoteLabelId);
+    }
     expectFootnoteLabels(original.container, `${label}: original renderer`);
   };
   const reload = (label: string) => {
