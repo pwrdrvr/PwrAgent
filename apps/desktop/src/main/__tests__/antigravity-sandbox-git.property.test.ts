@@ -157,6 +157,41 @@ describe.skipIf(process.platform === "win32")("Antigravity sandbox global Git co
       { numRuns: 15 },
     );
   });
+
+  // Rule: an explicit GIT_CONFIG_GLOBAL inside tempRoot that references any
+  // $HOME include must still be staged with every include rewritten inside
+  // staged.directory (never returning undefined).
+  it("always stages an explicit temp-directory GIT_CONFIG_GLOBAL that includes $HOME files", async () => {
+    const nameArbitrary = fc.stringMatching(/^[a-z0-9_-]{1,10}$/u);
+    await fc.assert(
+      fc.asyncProperty(nameArbitrary, async (name) => {
+        const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-temp-prop-")));
+        const tempRoot = path.join(root, "tmp");
+        const home = path.join(root, "home");
+        mkdirSync(tempRoot, { recursive: true });
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, `.gitconfig-${name}`), `[section]\n\tkey = ${name}\n`);
+        const explicitConfig = path.join(tempRoot, "global.gitconfig");
+        writeFileSync(explicitConfig, `[include]\n\tpath = ~/.gitconfig-${name}\n`);
+        let stagedDir: string | undefined;
+        try {
+          const staged = await stageAntigravitySandboxGitConfig(
+            { HOME: home, GIT_CONFIG_GLOBAL: explicitConfig },
+            { tempRoot },
+          );
+          expect(staged).toBeDefined();
+          stagedDir = staged!.directory;
+          const content = readFileSync(staged!.configPath, "utf8");
+          expect(content).not.toContain("~/.gitconfig-");
+          expect(content).not.toContain(home);
+        } finally {
+          if (stagedDir) rmSync(stagedDir, { recursive: true, force: true });
+          rmSync(root, { recursive: true, force: true });
+        }
+      }),
+      { numRuns: 10 },
+    );
+  });
 });
 
 describe("Antigravity sandbox external Git directory resolution", () => {

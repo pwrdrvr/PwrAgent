@@ -14,6 +14,7 @@ import { buildAcpAgentInstructionBlock } from "../../shared/agent-instruction-de
 import { isAcpCompactPromptBlocks, isAcpSlashCommandPrompt } from "./acp-compact";
 import { extractAcpContentImageParts } from "./acp-tool-images.js";
 import { resolveAntigravitySandboxGitDirectories } from "./antigravity-sandbox-git-dirs.js";
+import { redactSecretStringValue } from "../util/redact-mcp-tool-args.js";
 import type {
   AcpBackendId,
   AppServerAvailableCommandSummary,
@@ -4700,7 +4701,9 @@ export class AcpAgentClient {
     const cwd = readPermissionCwd(toolCall);
     const bypassSandbox = readPermissionBypassSandbox(params, toolCall);
     const blockedPath = readPermissionBlockedPath(params, toolCall);
-    const justification = readPermissionReason(params, toolCall);
+    const justification = readPermissionReason(params, toolCall, {
+      isMcpTool: Boolean(mcpInspection),
+    });
     const basePrompt = mcpInspection
       ? mcpInspection.prompt
       : permissionPrompt(this.approvalRequesterName, title, toolCall, command);
@@ -6509,28 +6512,58 @@ function readPermissionBlockedPath(
   return undefined;
 }
 
+const MAX_PERMISSION_REASON_CHARS = 500;
+
 function readPermissionReason(
   params: Record<string, unknown>,
   toolCall: Record<string, unknown>,
+  options: { isMcpTool: boolean },
 ): string | undefined {
-  const sources = [
+  const protocolSources = [
     params,
     toolCall,
-    asRecord(toolCall.rawInput),
-    asRecord(toolCall.args),
     asRecord(toolCall._meta),
     asRecord(params._meta),
   ];
-  for (const source of sources) {
+  const protocolKeys = ["reason", "justification", "decisionReason", "decision_reason", "message"];
+  for (const source of protocolSources) {
     if (!source) continue;
-    for (const key of ["reason", "justification", "decisionReason", "decision_reason", "message"]) {
+    for (const key of protocolKeys) {
       const value = source[key];
       if (typeof value === "string" && value.trim()) {
-        return value.trim();
+        return formatPermissionReason(value);
+      }
+    }
+  }
+  if (options.isMcpTool) {
+    return undefined;
+  }
+  // Never read generic tool arguments such as `message` or `reason` from
+  // rawInput/args (e.g. send_message, git_commit, close_issue); only explicit
+  // escalation-justification keys belong in approval prose.
+  const toolInputSources = [
+    asRecord(toolCall.rawInput),
+    asRecord(toolCall.args),
+  ];
+  const toolInputKeys = ["justification", "decisionReason", "decision_reason"];
+  for (const source of toolInputSources) {
+    if (!source) continue;
+    for (const key of toolInputKeys) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return formatPermissionReason(value);
       }
     }
   }
   return undefined;
+}
+
+function formatPermissionReason(value: string): string {
+  const redacted = redactSecretStringValue(value.trim());
+  if (redacted.length <= MAX_PERMISSION_REASON_CHARS) {
+    return redacted;
+  }
+  return `${redacted.slice(0, MAX_PERMISSION_REASON_CHARS - 1).trimEnd()}…`;
 }
 
 function readPermissionDirectWarning(

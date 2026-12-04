@@ -680,4 +680,23 @@ describe("buildApprovalIntent", () => {
     expect(intent.body).toContain("Network: https://registry.npmjs.org");
     expect(intent.body).not.toContain("Approve this action?");
   });
+
+  it("reads snake_case decision_reason when building approval intents", () => {
+    const intent = buildApprovalIntent({
+      id: "approval-decision-reason-snake",
+      createdAt: 1000,
+      request: {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "request-decision-reason-snake",
+          decision_reason: "Touches paths outside the workspace.",
+          command: "ls /etc",
+        },
+      },
+    });
+
+    expect(intent.body).toContain("Touches paths outside the workspace.");
+    expect(intent.body).not.toContain("Approve this action?");
+  });
 });

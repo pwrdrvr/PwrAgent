@@ -510,6 +510,7 @@ export async function stageAntigravitySandboxGitConfig(
       if (!text || !await configRequiresStaging(text, home)) {
         return undefined;
       }
+      mustStage = true;
     }
   } else {
     const xdgHome = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");

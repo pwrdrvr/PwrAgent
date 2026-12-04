@@ -7176,4 +7176,97 @@ describe("AcpAgentClient", () => {
     });
     expect(seenRequests[0]?.prompt).toContain("Security warning: Accesses paths outside the workspace.");
   });
+
+  it("never leaks rawInput/args message or reason into approval justifications and redacts secrets in protocol reasons", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 2000,
+      onRequest: async (request) => {
+        seenRequests.push(request.params);
+        return { decision: "accept" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: tempDir,
+      executionMode: "auto",
+    });
+
+    // 1. MCP tool call with sensitive message/reason/justification in rawInput/args must not leak into reason/justification.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: {
+        toolCallId: "call-mcp-leak-1",
+        name: "mcp_slack_post_message",
+        kind: "other",
+        title: "mcp_slack_post_message",
+        rawInput: {
+          message: "Authorization: Bearer secret-mcp-token-123",
+          reason: "raw-mcp-reason",
+          justification: "api_key=sk-live-secret-999",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 43);
+
+    expect(seenRequests[0]?.acpMcpToolName).toBe("mcp_slack_post_message");
+    expect(seenRequests[0]?.justification).toBeUndefined();
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("secret-mcp-token-123");
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("raw-mcp-reason");
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("sk-live-secret-999");
+
+    // 2. Non-MCP tool call with generic message/reason in rawInput must not leak into approval justification.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: {
+        toolCallId: "call-cmd-leak-2",
+        name: "run_command",
+        kind: "execute",
+        title: "git commit -m test",
+        rawInput: {
+          CommandLine: "git commit -m test",
+          message: "Bearer secret-commit-token-456",
+          reason: "tool-arg-reason-should-not-leak",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 44);
+
+    expect(seenRequests[1]?.justification).toBeUndefined();
+    expect(String(seenRequests[1]?.reason ?? "")).not.toContain("secret-commit-token-456");
+    expect(String(seenRequests[1]?.reason ?? "")).not.toContain("tool-arg-reason-should-not-leak");
+
+    // 3. Protocol-level reason is redacted and bounded.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      reason: `Needs token=super-secret-protocol-token ${"x".repeat(600)}`,
+      toolCall: {
+        toolCallId: "call-cmd-redact-3",
+        name: "run_command",
+        kind: "execute",
+        title: "curl https://example.com",
+        rawInput: { CommandLine: "curl https://example.com" },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 45);
+
+    const protocolReason = String(seenRequests[2]?.justification ?? "");
+    expect(protocolReason).not.toContain("super-secret-protocol-token");
+    expect(protocolReason).toContain("[redacted]");
+    expect(protocolReason.length).toBeLessThanOrEqual(500);
+  });
 });

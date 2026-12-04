@@ -39,7 +39,8 @@ export function buildApprovalIntent(params: {
   const rawReason = stringField(params.request.params.reason);
   const rawJustification =
     stringField(params.request.params.justification)
-    ?? stringField(params.request.params.decisionReason);
+    ?? stringField(params.request.params.decisionReason)
+    ?? stringField(params.request.params.decision_reason);
   const rawMessage = stringField(params.request.params.message);
   const primaryPrompt =
     rawPrompt

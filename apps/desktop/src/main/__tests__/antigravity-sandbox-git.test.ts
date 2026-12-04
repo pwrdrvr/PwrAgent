@@ -110,6 +110,59 @@ describe("Antigravity sandbox Git real-Git oracles", () => {
     },
   );
 
+  // Regression: an explicit GIT_CONFIG_GLOBAL already located inside tempRoot
+  // still requires staging when it includes external $HOME configs, while a
+  // self-contained temp config with no external references is left unstaged.
+  it("stages an explicit temp-directory GIT_CONFIG_GLOBAL when it includes $HOME files", async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-temp-global-")));
+    const tempRoot = path.join(root, "tmp");
+    const home = path.join(root, "home");
+    const emptyHome = path.join(root, "empty-home");
+    const repo = path.join(root, "repo");
+    mkdirSync(tempRoot, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(emptyHome, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+
+    writeFileSync(path.join(home, ".gitconfig-extra"), "[user]\n\temail = extra@example.com\n");
+    const tempConfigWithInclude = path.join(tempRoot, "explicit-with-include.gitconfig");
+    writeFileSync(
+      tempConfigWithInclude,
+      ["[user]", "\tname = Temp User", "[include]", "\tpath = ~/.gitconfig-extra", ""].join("\n"),
+    );
+    const plainTempConfig = path.join(tempRoot, "explicit-plain.gitconfig");
+    writeFileSync(plainTempConfig, "[user]\n\tname = Plain Temp\n");
+
+    runTempGit(repo, ["init", "-b", "main"], { HOME: emptyHome, XDG_CONFIG_HOME: path.join(root, "empty-xdg") });
+
+    try {
+      expect(
+        await stageAntigravitySandboxGitConfig(
+          { HOME: home, GIT_CONFIG_GLOBAL: plainTempConfig },
+          { tempRoot },
+        ),
+      ).toBeUndefined();
+
+      const staged = await stageAntigravitySandboxGitConfig(
+        { HOME: home, GIT_CONFIG_GLOBAL: tempConfigWithInclude },
+        { tempRoot },
+      );
+      expect(staged).toBeDefined();
+      try {
+        const email = runTempGit(repo, ["config", "--get", "user.email"], {
+          HOME: emptyHome,
+          XDG_CONFIG_HOME: path.join(root, "empty-xdg"),
+          GIT_CONFIG_GLOBAL: staged!.configPath,
+        }).trim();
+        expect(email).toBe("extra@example.com");
+      } finally {
+        if (staged) rmSync(staged.directory, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   // Oracle: a real `git worktree add` linked worktree exposes its shared .git
   // common directory outside the worktree folder, which Antigravity's sandbox
   // must mount for any Git command to run inside the worktree.
