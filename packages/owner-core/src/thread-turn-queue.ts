@@ -672,7 +672,7 @@ export class ThreadTurnQueue {
       if (remaining) this.dispatchSuspensions.set(key, remaining);
       else {
         this.dispatchSuspensions.delete(key);
-        this.options.onDispatchAvailable?.({ backend: params.backend, threadId: params.threadId });
+        this.notifyDispatchAvailable({ backend: params.backend, threadId: params.threadId });
         if (!this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
       }
     };
@@ -1199,13 +1199,8 @@ export class ThreadTurnQueue {
       if (!options?.retainQueueHold) this.dropSpentHold(key);
       if (entry) {
         void this.emit({ type: "cancelled", entry, reason });
-        if (
-          entry.messageOrigin?.reviewAutoFix !== undefined
-          && !this.dispatchSuspensions.has(key)
-          && !this.admissions.has(key)
-          && !this.runningEntries.has(key)
-        ) {
-          this.options.onDispatchAvailable?.({ backend: entry.backend, threadId: entry.threadId });
+        if (entry.messageOrigin?.reviewAutoFix !== undefined) {
+          this.notifyDispatchAvailable({ backend: entry.backend, threadId: entry.threadId });
         }
       }
       if (index === 0 && queue.length > 0 && !this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
@@ -1498,7 +1493,7 @@ export class ThreadTurnQueue {
       if (remaining) this.dispatchSuspensions.set(key, remaining);
       else {
         this.dispatchSuspensions.delete(key);
-        this.options.onDispatchAvailable?.({ backend: params.backend, threadId: params.threadId });
+        this.notifyDispatchAvailable({ backend: params.backend, threadId: params.threadId });
         if (!this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
       }
     }
@@ -1711,13 +1706,8 @@ export class ThreadTurnQueue {
       startResult = await this.startNext(key);
     } finally {
       this.releasingKeys.delete(key);
-      if (
-        startResult === "none"
-        && !this.dispatchSuspensions.has(key)
-        && !this.admissions.has(key)
-        && !this.runningEntries.has(key)
-      ) {
-        this.options.onDispatchAvailable?.({ backend: params.backend, threadId: params.threadId });
+      if (startResult === "none") {
+        this.notifyDispatchAvailable({ backend: params.backend, threadId: params.threadId });
       }
       if (
         this.pendingReleaseKeys.delete(key)
@@ -2191,15 +2181,23 @@ export class ThreadTurnQueue {
       throw normalized;
     } finally {
       this.applyAdmission(key, { type: "settle", attempt });
-      if (
-        !this.admissions.has(key)
-        && !this.runningEntries.has(key)
-        && !this.dispatchSuspensions.has(key)
-      ) {
-        this.options.onDispatchAvailable?.({ backend: entry.backend, threadId: entry.threadId });
-      }
+      this.notifyDispatchAvailable({ backend: entry.backend, threadId: entry.threadId });
       if (!this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
     }
+  }
+
+  private notifyDispatchAvailable(thread: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): void {
+    if (this.closed) return;
+    const key = this.keyFor(thread);
+    if (
+      this.dispatchSuspensions.has(key)
+      || this.admissions.has(key)
+      || this.runningEntries.has(key)
+      || (this.options.isThreadActive?.(thread) ?? false)
+    ) {
+      return;
+    }
+    this.options.onDispatchAvailable?.(thread);
   }
 
   private applyAdmission(key: string, event: QueueAdmissionEvent): QueueAdmission {

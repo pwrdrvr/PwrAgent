@@ -1,19 +1,23 @@
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { StateDb } from "../state/state-db";
 import { resetReviewAutoFixArmingForTests } from "../thread-reviews/review-auto-fix";
 import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
-import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createDeferred, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 let db: StateDb;
+let tempStateDbDir: string | undefined;
+let runSequence = 0;
 vi.mock("../state/app-state", async (importOriginal) => ({
   ...await importOriginal<typeof import("../state/app-state")>(),
   getAppStateDb: () => db,
 }));
 
-const THREAD = { backend: "codex" as const, threadId: "queued-review-owner" };
+function nextThread() {
+  return { backend: "codex" as const, threadId: `queued-review-owner-${++runSequence}` };
+}
 
 type ReviewSpec = {
   autoFix: boolean;
@@ -39,11 +43,11 @@ function reviewTarget(index: number) {
   };
 }
 
-function findingsNotification(index: number, turnId: string, hasFindings: boolean) {
+function findingsNotification(threadId: string, index: number, turnId: string, hasFindings: boolean) {
   return {
     method: "item/completed" as const,
     params: {
-      threadId: THREAD.threadId,
+      threadId,
       turnId,
       item: {
         id: `review-result-${index}`,
@@ -66,11 +70,11 @@ function findingsNotification(index: number, turnId: string, hasFindings: boolea
   };
 }
 
-function completedNotification(turnId: string) {
+function completedNotification(threadId: string, turnId: string) {
   return {
     method: "turn/completed" as const,
     params: {
-      threadId: THREAD.threadId,
+      threadId,
       turnId,
       turn: { id: turnId, status: "completed" as const, output: [] },
     },
@@ -93,8 +97,7 @@ async function waitUntil(predicate: () => boolean, label: string, maxTicks = 200
  * stack-held Auto-fix, and never leaks turn-queue dispatch suspensions.
  */
 async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void> {
-  const temp = createTempStateDb("pwragent-queued-reviews-");
-  db = StateDb.open(temp.dbPath);
+  const thread = nextThread();
 
   let nextTurnNumber = 0;
   let activeProviderTurn: string | undefined;
@@ -161,7 +164,7 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
       if (trustedSnapshot && startedSequence.length > 0 && activeProviderTurn === undefined) {
         idleRaces.push(client.emit({
           method: "thread/status/changed",
-          params: { threadId: THREAD.threadId, status: { type: "idle" } },
+          params: { threadId: thread.threadId, status: { type: "idle" } },
         }));
         await new Promise<void>((resolve) => setImmediate(resolve));
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -225,7 +228,7 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
       const submitted = await Promise.all(
         scenario.reviews.map((spec, index) =>
           registry.submitReview({
-            ...THREAD,
+            ...thread,
             idempotencyKey: `action-${index}`,
             target: reviewTarget(index),
             afterReview: spec.autoFix ? "auto-fix" : "wait",
@@ -235,7 +238,7 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
       expect(submitted.filter((result) => result.status === "scheduled")).toHaveLength(scenario.reviews.length - 1);
     } else {
       const first = await registry.submitReview({
-        ...THREAD,
+        ...thread,
         idempotencyKey: "action-0",
         target: reviewTarget(0),
         afterReview: scenario.reviews[0]!.autoFix ? "auto-fix" : "wait",
@@ -244,7 +247,7 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
 
       for (let index = 1; index < scenario.reviews.length; index++) {
         const queued = await registry.submitReview({
-          ...THREAD,
+          ...thread,
           idempotencyKey: `action-${index}`,
           target: reviewTarget(index),
           afterReview: scenario.reviews[index]!.autoFix ? "auto-fix" : "wait",
@@ -255,7 +258,7 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
 
     if (scenario.queuedUserMessage) {
       await registry.submitTurn({
-        ...THREAD,
+        ...thread,
         input: [{ type: "text", text: "follow-up" }],
       });
     }
@@ -279,11 +282,11 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
 
       const reviewIndex = reviewIndexByTurn.get(turnId);
       if (reviewIndex !== undefined) {
-        await client.emit(findingsNotification(reviewIndex, turnId, scenario.reviews[reviewIndex]!.hasFindings));
+        await client.emit(findingsNotification(thread.threadId, reviewIndex, turnId, scenario.reviews[reviewIndex]!.hasFindings));
       }
 
       activeProviderTurn = undefined;
-      await client.emit(completedNotification(turnId));
+      await client.emit(completedNotification(thread.threadId, turnId));
       if (idleRaces.length > 0) {
         const pending = idleRaces;
         idleRaces = [];
@@ -298,8 +301,8 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
     if (heldAutoFixes > 0 && failedScheduledReviews.length === 0) {
       stackHoldsReleased = true;
       await registry.publishLocalEvent({
-        backend: THREAD.backend,
-        notification: { method: "thread/stackHold/updated", params: { threadId: THREAD.threadId, opId: "op", held: false } },
+        backend: thread.backend,
+        notification: { method: "thread/stackHold/updated", params: { threadId: thread.threadId, opId: "op", held: false } },
       });
       for (let step = 0; step < heldAutoFixes + 2; step++) {
         if (activeProviderTurn === undefined) {
@@ -312,7 +315,7 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
         const turnId = activeProviderTurn;
         if (!turnId) break;
         activeProviderTurn = undefined;
-        await client.emit(completedNotification(turnId));
+        await client.emit(completedNotification(thread.threadId, turnId));
       }
     }
 
@@ -356,24 +359,33 @@ async function replayQueuedReviews(scenario: QueuedReviewScenario): Promise<void
 
     // Dispatch suspensions and active-turn state must never leak.
     const probe = await registry.submitTurnIfIdle({
-      ...THREAD,
+      ...thread,
       input: [{ type: "text", text: "idle-probe" }],
     });
     expect(probe.status).toBe("started");
     if (probe.status === "started") {
       activeProviderTurn = undefined;
-      await client.emit(completedNotification(probe.turnId));
+      await client.emit(completedNotification(thread.threadId, probe.turnId));
     }
   } finally {
     resetThreadTodoServiceForTests();
     resetReviewAutoFixArmingForTests();
     await registry.close();
-    db.close();
-    removeTempStateDbDir(temp.tempDir);
   }
 }
 
 describe("queued reviews with Auto-fix dispatch gating", () => {
+  beforeAll(() => {
+    const temp = createTempStateDb("pwragent-queued-reviews-");
+    tempStateDbDir = temp.tempDir;
+    db = StateDb.open(temp.dbPath);
+  });
+
+  afterAll(() => {
+    db.close();
+    if (tempStateDbDir) removeTempStateDbDir(tempStateDbDir);
+  });
+
   afterEach(() => vi.restoreAllMocks());
 
   // Reported regression: 3 reviews queued in a row with Auto-fix; review 0 clean,
@@ -487,6 +499,205 @@ describe("queued reviews with Auto-fix dispatch gating", () => {
     });
   });
 
+  // Pinned regression: a review submitted while a Codex review start holds its
+  // start reservation must receive awaitingTurnBoundary, rebind to the real
+  // review turn once accepted, and start after that turn completes.
+  it("rebinds and drains a review scheduled during an active Codex start reservation", async () => {
+    const thread = nextThread();
+    const firstStartEntered = createDeferred<void>();
+    const releaseFirstStart = createDeferred<void>();
+    const startedReviews: string[] = [];
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer", "review/start"] },
+    });
+    vi.spyOn(client, "startReview").mockImplementation(async (params) => {
+      const sha = params.target.type === "commit" ? params.target.sha : "";
+      const index = Number.parseInt(sha, 16) - 1;
+      startedReviews.push(`review:${index}`);
+      if (index === 0) {
+        firstStartEntered.resolve();
+        await releaseFirstStart.promise;
+      }
+      return { threadId: params.threadId, reviewThreadId: params.threadId, turnId: `review-turn-${index}` };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null,
+    });
+    try {
+      const firstPromise = registry.submitReview({
+        ...thread,
+        idempotencyKey: "res-0",
+        target: reviewTarget(0),
+        afterReview: "wait",
+      });
+      await firstStartEntered.promise;
+      const second = await registry.submitReview({
+        ...thread,
+        idempotencyKey: "res-1",
+        target: reviewTarget(1),
+        afterReview: "wait",
+      });
+      expect(second.status).toBe("scheduled");
+
+      releaseFirstStart.resolve();
+      const first = await firstPromise;
+      expect(first.status).toBe("started");
+
+      await client.emit(completedNotification(thread.threadId, "review-turn-0"));
+      await waitUntil(() => startedReviews.length === 2, "second review starts after first completes", 40);
+      expect(startedReviews).toEqual(["review:0", "review:1"]);
+      await client.emit(completedNotification(thread.threadId, "review-turn-1"));
+    } finally {
+      resetThreadTodoServiceForTests();
+      resetReviewAutoFixArmingForTests();
+      await registry.close();
+    }
+  });
+
+  // Pinned regression: a review scheduled while a non-turn Codex start
+  // reservation (e.g. agent/compact) is held must drain once the reservation
+  // releases without starting a turn.
+  it("drains a review scheduled during a non-turn Codex start reservation when it releases", async () => {
+    const thread = nextThread();
+    const startedReviews: string[] = [];
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer", "review/start"] },
+    });
+    vi.spyOn(client, "startReview").mockImplementation(async (params) => {
+      startedReviews.push(params.threadId);
+      return { threadId: params.threadId, reviewThreadId: params.threadId, turnId: "review-turn-0" };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null,
+    });
+    try {
+      const { turnState } = registryModules(registry);
+      const reservation = turnState.reserveStart(thread.threadId, "agent");
+      const queued = await registry.submitReview({
+        ...thread,
+        idempotencyKey: "non-turn-res-0",
+        target: reviewTarget(0),
+        afterReview: "wait",
+      });
+      expect(queued.status).toBe("scheduled");
+      expect(startedReviews).toEqual([]);
+
+      turnState.releaseStart(thread.threadId, reservation);
+      await waitUntil(() => startedReviews.length === 1, "review drains after reservation release", 40);
+      expect(startedReviews).toEqual([thread.threadId]);
+      await client.emit(completedNotification(thread.threadId, "review-turn-0"));
+    } finally {
+      resetThreadTodoServiceForTests();
+      resetReviewAutoFixArmingForTests();
+      await registry.close();
+    }
+  });
+
+  // Pinned regression: if Review 2 arrives while Review 1 is draining via
+  // drainDeferredReviewStarts and Review 1 fails without starting a failure-
+  // notice turn, Review 2 must still drain on the idle thread instead of stranding.
+  it("does not strand a newly submitted deferred review when an in-flight deferred drain fails quietly", async () => {
+    const thread = nextThread();
+    const firstDrainEntered = createDeferred<void>();
+    const failFirstDrain = createDeferred<void>();
+    const startedReviews: string[] = [];
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer", "review/start"] },
+    });
+    vi.spyOn(client, "startReview").mockImplementation(async (params) => {
+      const sha = params.target.type === "commit" ? params.target.sha : "";
+      const index = Number.parseInt(sha, 16) - 1;
+      if (index === 0) {
+        firstDrainEntered.resolve();
+        await failFirstDrain.promise;
+        throw new Error("Simulated review 0 failure");
+      }
+      startedReviews.push(`review:${index}`);
+      return { threadId: params.threadId, reviewThreadId: params.threadId, turnId: `review-turn-${index}` };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null,
+    });
+    try {
+      const resume = registry.suspendTurnQueueDispatch(thread);
+      const firstQueued = await registry.submitReview({
+        ...thread,
+        idempotencyKey: "quiet-fail-0",
+        target: reviewTarget(0),
+        afterReview: "wait",
+        messagingSource: { ownerId: "msg-owner-1", requestId: "msg-req-1" },
+      });
+      expect(firstQueued.status).toBe("scheduled");
+
+      // Release suspension so Review 0 enters drainDeferredReviewStarts.
+      resume();
+      await firstDrainEntered.promise;
+
+      // Submit Review 1 while Review 0 is actively draining.
+      const secondQueued = await registry.submitReview({
+        ...thread,
+        idempotencyKey: "quiet-fail-1",
+        target: reviewTarget(1),
+        afterReview: "wait",
+      });
+      expect(secondQueued.status).toBe("scheduled");
+
+      // Fail Review 0 without a failure-notice turn (messagingSource suppresses notices).
+      failFirstDrain.resolve();
+      await waitUntil(() => startedReviews.length === 1, "Review 1 drains after Review 0 fails quietly", 40);
+      expect(startedReviews).toEqual(["review:1"]);
+      await client.emit(completedNotification(thread.threadId, "review-turn-1"));
+    } finally {
+      resetThreadTodoServiceForTests();
+      resetReviewAutoFixArmingForTests();
+      await registry.close();
+    }
+  });
+
+  // Pinned regression: releasing a dispatch suspension after close or during
+  // shutdown must never start deferred reviews during teardown.
+  it("does not start deferred reviews when queue suspensions release during close or shutdown", async () => {
+    const thread = nextThread();
+    const startedReviews: string[] = [];
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer", "review/start"] },
+    });
+    vi.spyOn(client, "startReview").mockImplementation(async (params) => {
+      startedReviews.push(params.threadId);
+      return { threadId: params.threadId, reviewThreadId: params.threadId, turnId: "review-turn-0" };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null,
+    });
+    const resumeForShutdown = registry.suspendTurnQueueDispatch(thread);
+    const resumeForClose = registry.suspendTurnQueueDispatch(thread);
+    const queued = await registry.submitReview({
+      ...thread,
+      idempotencyKey: "shutdown-0",
+      target: reviewTarget(0),
+      afterReview: "wait",
+    });
+    expect(queued.status).toBe("scheduled");
+
+    await registry.stopRunningTurnsForShutdown();
+    resumeForShutdown();
+    await registry.close();
+    resumeForClose();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(startedReviews).toEqual([]);
+    resetThreadTodoServiceForTests();
+    resetReviewAutoFixArmingForTests();
+  });
+
   it("never fails or reorders queued reviews across Auto-fix, stack holds, and concurrent idle", async () => {
     const reviewSpec = fc.record({
       autoFix: fc.boolean(),
@@ -506,5 +717,5 @@ describe("queued reviews with Auto-fix dispatch gating", () => {
       fc.asyncProperty(scenarioArb, replayQueuedReviews),
       { numRuns: 5 },
     );
-  }, 15_000);
+  });
 });

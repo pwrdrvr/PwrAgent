@@ -14367,7 +14367,10 @@ export class DesktopBackendRegistry {
           if (context !== promptContext) this.forgetPendingThreadMessageContext(context);
         },
         disposeOrigin: (origin) => this.dropStartingTurnOrigin(origin),
-        release: () => { this.reservedAcpStartThreadKeys.delete(reservationKey); },
+        release: () => {
+          this.reservedAcpStartThreadKeys.delete(reservationKey);
+          this.managedReviewService.scheduleDrainDeferredReviewStarts(identity);
+        },
         failed: (stage, error, turn) => backendRegistryLog.warn("acp_turn_start_finalization_failed", {
           ...identity, turnId: turn?.turnId, stage,
           error: error instanceof Error ? error.message : String(error),

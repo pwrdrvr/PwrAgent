@@ -208,6 +208,7 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   readonly registrySessionId: string;
   readonly reservedAcpStartThreadKeys: Set<string>;
   readonly runtimeInstanceId: string;
+  readonly stoppingRunningTurnsForShutdown?: boolean;
   readonly threadInfoStore: ThreadInfoStore;
   readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
   readonly threadTurnQueue: ThreadTurnQueue;
@@ -523,6 +524,10 @@ export class ManagedReviewService {
   private readonly guardedDrainReviewRequests = new WeakSet<StartReviewRequest>();
   /** Threads currently draining deferred scheduled reviews. */
   private readonly drainingDeferredReviews = new Set<string>();
+  /** Threads whose deferred drain was requested while a start or drain was in flight. */
+  private readonly pendingDeferredReviewDrains = new Set<string>();
+  /** Threads suppressing synchronous self-wakeup when releasing a busy-deferred drain guard. */
+  private readonly suppressedSelfDeferredWakeThreads = new Set<string>();
 
 
 
@@ -702,6 +707,9 @@ export class ManagedReviewService {
         this.activeReviewStartThreads.delete(threadKey);
       }
       resumeQueueDispatch?.();
+      if (startGuardOwner) {
+        this.flushPendingDeferredReviewDrain({ backend: params.backend, threadId: params.threadId }, threadKey);
+      }
     }
   }
 
@@ -1668,13 +1676,14 @@ export class ManagedReviewService {
         };
       }
     }
+    const hasRealInvokingTurn = Boolean(invokingTurnId && !isPendingTurnId(request.threadId, invokingTurnId));
     const pending = this.scheduleReviewStart({
       invokingTurnId: invokingTurnId ?? buildPendingTurnId(request.threadId),
-      ...(invokingTurnId ? {} : { awaitingTurnBoundary: true as const }),
+      ...(hasRealInvokingTurn ? {} : { awaitingTurnBoundary: true as const }),
       request,
       idempotencyKey,
     });
-    if (!invokingTurnId) this.scheduleDrainDeferredReviewStarts(request);
+    if (!hasRealInvokingTurn) this.scheduleDrainDeferredReviewStarts(request);
     return {
       status: "scheduled",
       pendingReviewId: pending.pendingReviewId,
@@ -1799,7 +1808,12 @@ export class ManagedReviewService {
   }): void {
     if (!params.turnId || isPendingTurnId(params.threadId, params.turnId)) return;
     for (const candidate of this.context.turnState.reviewAdmissionsForThread(params)) {
-      if (candidate.status !== "scheduled" || candidate.awaitingTurnBoundary !== true) continue;
+      if (
+        candidate.status !== "scheduled"
+        || (candidate.awaitingTurnBoundary !== true && !isPendingTurnId(params.threadId, candidate.invokingTurnId))
+      ) {
+        continue;
+      }
       const { awaitingTurnBoundary: _cleared, ...rest } = candidate;
       this.context.turnState.setReviewAdmission({
         ...rest,
@@ -1809,16 +1823,39 @@ export class ManagedReviewService {
     }
   }
 
+  private isShuttingDownForReviewDrain(): boolean {
+    return this.context.lifecycle.closed || Boolean(this.host().stoppingRunningTurnsForShutdown);
+  }
+
+  private flushPendingDeferredReviewDrain(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    key: string,
+  ): void {
+    if (
+      this.drainingDeferredReviews.has(key)
+      || this.activeReviewStartThreads.has(key)
+      || !this.pendingDeferredReviewDrains.delete(key)
+    ) {
+      return;
+    }
+    this.scheduleDrainDeferredReviewStarts(thread);
+  }
+
   scheduleDrainDeferredReviewStarts(thread: {
     backend: AppServerBackendKind;
     threadId: string;
   }): void {
+    if (this.isShuttingDownForReviewDrain()) return;
+    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+    if (this.suppressedSelfDeferredWakeThreads.has(key)) return;
+    if (this.drainingDeferredReviews.has(key) || this.activeReviewStartThreads.has(key)) {
+      this.pendingDeferredReviewDrains.add(key);
+      return;
+    }
     const hasDeferred = this.context.turnState.reviewAdmissionsForThread(thread).some(
       (candidate) => candidate.status === "scheduled" && candidate.awaitingTurnBoundary === true,
     );
     if (!hasDeferred) return;
-    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
-    if (this.drainingDeferredReviews.has(key)) return;
     if (this.isThreadBusyOrDeferredForReviewStart(thread)) {
       const activeTurnId = this.activeRealTurnIdForThread(thread);
       if (activeTurnId) {
@@ -1848,6 +1885,7 @@ export class ManagedReviewService {
       await this.drainEligibleScheduledReviews(thread, pending);
     } finally {
       this.drainingDeferredReviews.delete(key);
+      this.flushPendingDeferredReviewDrain(thread, key);
     }
   }
 
@@ -1946,60 +1984,107 @@ export class ManagedReviewService {
     pending: readonly PendingReviewStartRecord[],
     drainedTurnId?: string,
   ): Promise<void> {
+    if (this.isShuttingDownForReviewDrain()) return;
     if (this.isThreadBusyOrDeferredForReviewStart(thread, drainedTurnId)) {
       this.deferScheduledReviews(thread, pending, drainedTurnId);
       return;
     }
     const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+    const ownsDeferredDrainGuard = !this.drainingDeferredReviews.has(threadKey);
+    if (ownsDeferredDrainGuard) this.drainingDeferredReviews.add(threadKey);
     const guardOwner = {};
     this.activeReviewStartThreads.set(threadKey, guardOwner);
     const resumeQueueDispatch = this.host().threadTurnQueue?.suspendDispatch?.(thread);
     const failures: Array<{ error: string; target: AppServerReviewTarget }> = [];
     let deferredForBusy = false;
     try {
-      for (let index = 0; index < pending.length; index++) {
-        const candidate = pending[index]!;
-        const current = this.context.turnState.reviewAdmissionsForThread(thread).find(
-          (admission) => admission.pendingReviewId === candidate.pendingReviewId,
-        );
-        const matchesDrain = drainedTurnId !== undefined
-          ? current?.invokingTurnId === drainedTurnId || current?.awaitingTurnBoundary === true
-          : current?.awaitingTurnBoundary === true;
-        if (current?.status !== "scheduled" || !matchesDrain) continue;
-        const starting: PendingReviewStartRecord = {
-          ...current,
-          status: "starting",
-          updatedAt: Date.now(),
-        };
-        this.context.turnState.setReviewAdmission(starting);
-        let response: StartReviewResponse;
-        this.guardedDrainReviewRequests.add(starting.request);
-        try {
-          response = await this.startReview(
-            starting.request,
-            true,
-            starting.turnAttribution,
-            starting.agentAntigravityAccess,
+      try {
+        for (let index = 0; index < pending.length; index++) {
+          const candidate = pending[index]!;
+          const current = this.context.turnState.reviewAdmissionsForThread(thread).find(
+            (admission) => admission.pendingReviewId === candidate.pendingReviewId,
           );
-        } catch (error) {
-          if (error instanceof ThreadAlreadyActiveError) {
-            this.deferScheduledReviews(thread, [starting, ...pending.slice(index + 1)], drainedTurnId);
-            deferredForBusy = true;
-            break;
+          const matchesDrain = drainedTurnId !== undefined
+            ? current?.invokingTurnId === drainedTurnId || current?.awaitingTurnBoundary === true
+            : current?.awaitingTurnBoundary === true;
+          if (current?.status !== "scheduled" || !matchesDrain) continue;
+          const starting: PendingReviewStartRecord = {
+            ...current,
+            status: "starting",
+            updatedAt: Date.now(),
+          };
+          this.context.turnState.setReviewAdmission(starting);
+          let response: StartReviewResponse;
+          this.guardedDrainReviewRequests.add(starting.request);
+          try {
+            response = await this.startReview(
+              starting.request,
+              true,
+              starting.turnAttribution,
+              starting.agentAntigravityAccess,
+            );
+          } catch (error) {
+            if (error instanceof ThreadAlreadyActiveError) {
+              this.deferScheduledReviews(thread, [starting, ...pending.slice(index + 1)], drainedTurnId);
+              deferredForBusy = true;
+              break;
+            }
+            const message = error instanceof Error ? error.message : String(error);
+            this.context.turnState.setReviewAdmission({
+              ...starting,
+              status: "failed",
+              error: message,
+              updatedAt: Date.now(),
+            });
+            backendRegistryLog.warn("scheduled review start failed", {
+              backend: candidate.backend,
+              pendingReviewId: candidate.pendingReviewId,
+              threadId: candidate.threadId,
+              error: message,
+            });
+            await this.context.emit({
+              backend: candidate.backend,
+              notification: {
+                method: "thread/reviewStart/updated",
+                params: {
+                  threadId: candidate.threadId,
+                  pendingReviewId: candidate.pendingReviewId,
+                  status: "failed",
+                  error: message,
+                },
+              },
+            });
+            // Messaging already receives the failure event. A separate agent
+            // retry prompt would run outside the contact's turn.
+            if (!candidate.request.messagingSource) failures.push({ error: message, target: candidate.request.target });
+            continue;
+          } finally {
+            this.guardedDrainReviewRequests.delete(starting.request);
           }
-          const message = error instanceof Error ? error.message : String(error);
+          const { awaitingTurnBoundary: _cleared, ...startedBase } = starting;
           this.context.turnState.setReviewAdmission({
-            ...starting,
-            status: "failed",
-            error: message,
+            ...startedBase,
+            status: "started",
+            reviewThreadId: response.reviewThreadId,
+            reviewTurnId: response.turnId,
             updatedAt: Date.now(),
           });
-          backendRegistryLog.warn("scheduled review start failed", {
-            backend: candidate.backend,
-            pendingReviewId: candidate.pendingReviewId,
-            threadId: candidate.threadId,
-            error: message,
-          });
+          this.reviewStartFailureNotices.delete(
+            buildThreadIdentityKey(candidate.backend, candidate.threadId),
+          );
+          // Publish only after rebinding, so a review terminal that arrives during
+          // event delivery sees all requests that now wait on it.
+          if (drainedTurnId !== undefined) {
+            this.rebindPendingReviewStartsForStartedTurn({
+              backend: candidate.backend, threadId: candidate.threadId,
+              pendingTurnId: drainedTurnId, turnId: response.turnId,
+            });
+          } else {
+            this.rebindDeferredReviewStartsForStartedTurn({
+              backend: candidate.backend, threadId: candidate.threadId,
+              turnId: response.turnId,
+            });
+          }
           await this.context.emit({
             backend: candidate.backend,
             notification: {
@@ -2007,76 +2092,44 @@ export class ManagedReviewService {
               params: {
                 threadId: candidate.threadId,
                 pendingReviewId: candidate.pendingReviewId,
-                status: "failed",
-                error: message,
+                status: "started",
+                reviewThreadId: response.reviewThreadId,
+                reviewTurnId: response.turnId,
               },
             },
           });
-          // Messaging already receives the failure event. A separate agent
-          // retry prompt would run outside the contact's turn.
-          if (!candidate.request.messagingSource) failures.push({ error: message, target: candidate.request.target });
-          continue;
+          // The remaining reviews wait for this review to finish.
+          break;
+        }
+      } finally {
+        if (this.activeReviewStartThreads.get(threadKey) === guardOwner) {
+          this.activeReviewStartThreads.delete(threadKey);
+        }
+        if (deferredForBusy) this.suppressedSelfDeferredWakeThreads.add(threadKey);
+        try {
+          resumeQueueDispatch?.();
         } finally {
-          this.guardedDrainReviewRequests.delete(starting.request);
+          if (deferredForBusy) this.suppressedSelfDeferredWakeThreads.delete(threadKey);
         }
-        const { awaitingTurnBoundary: _cleared, ...startedBase } = starting;
-        this.context.turnState.setReviewAdmission({
-          ...startedBase,
-          status: "started",
-          reviewThreadId: response.reviewThreadId,
-          reviewTurnId: response.turnId,
-          updatedAt: Date.now(),
+      }
+      if (deferredForBusy) return;
+      if (failures.length > 0) {
+        await this.sendReviewStartFailureNotice({
+          backend: thread.backend,
+          threadId: thread.threadId,
+          failures,
         });
+      } else {
+        // The thread moved on without retrying, so a later failure is news.
         this.reviewStartFailureNotices.delete(
-          buildThreadIdentityKey(candidate.backend, candidate.threadId),
+          buildThreadIdentityKey(thread.backend, thread.threadId),
         );
-        // Publish only after rebinding, so a review terminal that arrives during
-        // event delivery sees all requests that now wait on it.
-        if (drainedTurnId !== undefined) {
-          this.rebindPendingReviewStartsForStartedTurn({
-            backend: candidate.backend, threadId: candidate.threadId,
-            pendingTurnId: drainedTurnId, turnId: response.turnId,
-          });
-        } else {
-          this.rebindDeferredReviewStartsForStartedTurn({
-            backend: candidate.backend, threadId: candidate.threadId,
-            turnId: response.turnId,
-          });
-        }
-        await this.context.emit({
-          backend: candidate.backend,
-          notification: {
-            method: "thread/reviewStart/updated",
-            params: {
-              threadId: candidate.threadId,
-              pendingReviewId: candidate.pendingReviewId,
-              status: "started",
-              reviewThreadId: response.reviewThreadId,
-              reviewTurnId: response.turnId,
-            },
-          },
-        });
-        // The remaining reviews wait for this review to finish.
-        break;
       }
     } finally {
-      if (this.activeReviewStartThreads.get(threadKey) === guardOwner) {
-        this.activeReviewStartThreads.delete(threadKey);
+      if (ownsDeferredDrainGuard) {
+        this.drainingDeferredReviews.delete(threadKey);
+        this.flushPendingDeferredReviewDrain(thread, threadKey);
       }
-      resumeQueueDispatch?.();
-    }
-    if (deferredForBusy) return;
-    if (failures.length > 0) {
-      await this.sendReviewStartFailureNotice({
-        backend: thread.backend,
-        threadId: thread.threadId,
-        failures,
-      });
-    } else {
-      // The thread moved on without retrying, so a later failure is news.
-      this.reviewStartFailureNotices.delete(
-        buildThreadIdentityKey(thread.backend, thread.threadId),
-      );
     }
   }
 

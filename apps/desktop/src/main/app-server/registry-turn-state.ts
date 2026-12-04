@@ -49,6 +49,7 @@ export class RegistryTurnState {
   private readonly turnInputSources = new Map<string, TurnInputSourceRecord>();
   private readonly registrationListeners = new Set<(turn: TurnIdentity) => void>();
   private readonly deletionListeners = new Set<(key: string) => void>();
+  private readonly reservationReleaseListeners = new Set<(threadId: string) => void>();
   private readonly openReviewStartThreads = new Map<string, ReviewStartOwner>();
   private readonly reviewsByChild = new Map<string, {
     members: Map<number, ReviewSubAgentRecord>;
@@ -77,6 +78,9 @@ export class RegistryTurnState {
       const key = buildActiveTurnKey("codex", threadId, turn.turnId);
       this.turnInputSources.delete(turnInputSourceKey({ backend: "codex", threadId, turnId: turn.turnId }));
       for (const listener of this.deletionListeners) listener(key);
+    }
+    if (previous.reservation && !next.reservation) {
+      for (const listener of this.reservationReleaseListeners) listener(threadId);
     }
   }
 
@@ -235,6 +239,10 @@ export class RegistryTurnState {
   onTurnUnregistered(listener: (key: string) => void): () => void {
     this.deletionListeners.add(listener);
     return () => { this.deletionListeners.delete(listener); };
+  }
+  onStartReservationReleased(listener: (threadId: string) => void): () => void {
+    this.reservationReleaseListeners.add(listener);
+    return () => { this.reservationReleaseListeners.delete(listener); };
   }
 
   private registeredIdentity(reference: TurnReference): TurnIdentity | undefined {

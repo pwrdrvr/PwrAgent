@@ -807,6 +807,27 @@ describe("ThreadTurnQueue model", () => {
     ), { numRuns: 100 });
   });
 
+  it("suppresses onDispatchAvailable after close and while isThreadActive is true", async () => {
+    const wakes: string[] = [];
+    let threadActive = true;
+    const queue = new ThreadTurnQueue({
+      startTurn: async entry => ({ ...THREAD, turnId: `turn-${entry.id}` }),
+      isThreadActive: () => threadActive,
+      onDispatchAvailable: ({ threadId }) => { wakes.push(threadId); },
+    });
+    const resumeWhileActive = queue.suspendDispatch(THREAD);
+    resumeWhileActive();
+    await queue.releaseThread({ ...THREAD, status: "turn/completed" });
+    expect(wakes).toEqual([]);
+
+    threadActive = false;
+    const resumeAfterClose = queue.suspendDispatch(THREAD);
+    queue.close();
+    resumeAfterClose();
+    await queue.releaseThread({ ...THREAD, status: "turn/completed" });
+    expect(wakes).toEqual([]);
+  });
+
   it("preserves admission order, hold causes, single occupancy and progress", async () => {
     await fc.assert(fc.asyncProperty(commands, runModel), { numRuns: 200 });
     // fc.assert includes the seed, path, shrunk commands and replayPath in
