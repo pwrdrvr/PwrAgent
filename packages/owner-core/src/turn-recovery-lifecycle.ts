@@ -459,37 +459,53 @@ function computeDeferredBackoffMs(
   return Math.min(policy.deferredRetryMs * Math.pow(2, exponent), ceiling);
 }
 
+function reanchorLastDispatchedAt(
+  lastDispatchedAt: number | undefined,
+  now: number,
+): number | undefined {
+  if (lastDispatchedAt === undefined || !Number.isFinite(lastDispatchedAt)) {
+    return lastDispatchedAt;
+  }
+  return now < lastDispatchedAt ? now : lastDispatchedAt;
+}
+
 function reanchorBackwardClockJump(
   state: TurnRecoveryState,
   now: number,
   policy: TurnRecoveryPolicy,
 ): TurnRecoveryState {
-  if (state.armedAt === undefined || now >= state.armedAt) {
-    return state;
+  const lastDispatchedAt = reanchorLastDispatchedAt(state.lastDispatchedAt, now);
+  const base =
+    lastDispatchedAt !== state.lastDispatchedAt
+      ? { ...state, lastDispatchedAt }
+      : state;
+  if (base.armedAt === undefined || now >= base.armedAt) {
+    return base;
   }
-  const maxWait = state.mode === "rate-limit"
+  const floor = cooldownFloorFor(base.lastDispatchedAt, now, policy);
+  const maxWait = base.mode === "rate-limit"
     ? policy.rateLimitMaxWaitMs
     : policy.transientMaxDelayMs;
-  if (state.mode === "rate-limit" && state.resetAt !== undefined) {
-    const remaining = state.scheduledAt !== undefined
-      ? state.scheduledAt - now
-      : maxWait;
-    if (remaining > maxWait) {
-      return {
-        ...state,
-        armedAt: now,
-        scheduledAt: now + maxWait,
-        waitDurationMs: maxWait,
-      };
-    }
-    return { ...state, armedAt: now };
+  if (base.mode === "rate-limit" && base.resetAt !== undefined) {
+    const maxScheduledAt = now + maxWait;
+    const clampedTarget = base.scheduledAt !== undefined
+      ? Math.min(base.scheduledAt, maxScheduledAt)
+      : maxScheduledAt;
+    const scheduledAt = Math.min(Math.max(clampedTarget, floor), maxScheduledAt);
+    return {
+      ...base,
+      armedAt: now,
+      scheduledAt,
+      waitDurationMs: Math.max(0, scheduledAt - now),
+    };
   }
-  const reanchoredWait = Math.min(state.waitDurationMs ?? maxWait, maxWait);
+  const reanchoredWait = Math.min(base.waitDurationMs ?? maxWait, maxWait);
+  const scheduledAt = Math.max(now + reanchoredWait, floor);
   return {
-    ...state,
+    ...base,
     armedAt: now,
-    scheduledAt: now + reanchoredWait,
-    waitDurationMs: reanchoredWait,
+    scheduledAt,
+    waitDurationMs: Math.max(0, scheduledAt - now),
   };
 }
 
@@ -681,15 +697,28 @@ export function stepTurnRecovery(
         : computeDeferredBackoffMs(nextDeferredCount, policy);
       if (state.manualDispatch) {
         const restoredPhase = state.priorPhase ?? "offered";
-        const baseState =
-          restoredPhase === "armed" && Number.isFinite(input.now)
+        const hasNow = Number.isFinite(input.now);
+        const reanchoredLastDispatchedAt = hasNow
+          ? reanchorLastDispatchedAt(state.lastDispatchedAt, input.now)
+          : state.lastDispatchedAt;
+        const baseState = hasNow
+          ? restoredPhase === "armed"
             ? reanchorBackwardClockJump(state, input.now, policy)
-            : state;
+            : reanchoredLastDispatchedAt !== state.lastDispatchedAt
+              ? { ...state, lastDispatchedAt: reanchoredLastDispatchedAt }
+              : state
+          : state;
+        const floor = hasNow
+          ? cooldownFloorFor(baseState.lastDispatchedAt, input.now, policy)
+          : input.now;
         const needsRebump =
           restoredPhase === "armed"
-          && Number.isFinite(input.now)
-          && (baseState.scheduledAt ?? input.now) <= input.now;
-        const scheduledAt = needsRebump ? input.now + deferMs : baseState.scheduledAt;
+          && hasNow
+          && ((baseState.scheduledAt ?? input.now) <= input.now
+            || (baseState.scheduledAt ?? input.now) < floor);
+        const scheduledAt = needsRebump
+          ? Math.max(input.now + deferMs, floor)
+          : baseState.scheduledAt;
         return {
           state: {
             ...baseState,
@@ -700,7 +729,7 @@ export function stepTurnRecovery(
               ? {
                   armedAt: input.now,
                   scheduledAt,
-                  waitDurationMs: deferMs,
+                  waitDurationMs: Math.max(0, scheduledAt! - input.now),
                   deferredCount: nextDeferredCount || undefined,
                 }
               : {}),
@@ -710,7 +739,8 @@ export function stepTurnRecovery(
       if (!Number.isFinite(input.now)) {
         return { state: { ...state, phase: "armed", priorPhase: undefined } };
       }
-      const floor = cooldownFloorFor(state.lastDispatchedAt, input.now, policy);
+      const lastDispatchedAt = reanchorLastDispatchedAt(state.lastDispatchedAt, input.now);
+      const floor = cooldownFloorFor(lastDispatchedAt, input.now, policy);
       const scheduledAt = Math.max(input.now + deferMs, floor);
       return {
         state: {
@@ -721,6 +751,7 @@ export function stepTurnRecovery(
           scheduledAt,
           waitDurationMs: Math.max(0, scheduledAt - input.now),
           deferredCount: nextDeferredCount || undefined,
+          ...(lastDispatchedAt !== undefined ? { lastDispatchedAt } : {}),
         },
       };
     }
@@ -730,14 +761,27 @@ export function stepTurnRecovery(
       if ((state.manualDispatch || state.priorPhase !== undefined) && state.mode) {
         const restoredPhase = state.priorPhase ?? "offered";
         const hasNow = input.now !== undefined && Number.isFinite(input.now);
-        const baseState =
-          restoredPhase === "armed" && hasNow
+        const reanchoredLastDispatchedAt = hasNow
+          ? reanchorLastDispatchedAt(state.lastDispatchedAt, input.now!)
+          : state.lastDispatchedAt;
+        const baseState = hasNow
+          ? restoredPhase === "armed"
             ? reanchorBackwardClockJump(state, input.now!, policy)
-            : state;
+            : reanchoredLastDispatchedAt !== state.lastDispatchedAt
+              ? { ...state, lastDispatchedAt: reanchoredLastDispatchedAt }
+              : state
+          : state;
+        const floor = hasNow
+          ? cooldownFloorFor(baseState.lastDispatchedAt, input.now!, policy)
+          : 0;
         const needsRebump =
           restoredPhase === "armed"
           && hasNow
-          && (baseState.scheduledAt ?? input.now!) <= input.now!;
+          && ((baseState.scheduledAt ?? input.now!) <= input.now!
+            || (baseState.scheduledAt ?? input.now!) < floor);
+        const rebumpScheduledAt = hasNow
+          ? Math.max(input.now! + policy.deferredRetryMs, floor)
+          : undefined;
         return {
           state: {
             ...baseState,
@@ -747,8 +791,8 @@ export function stepTurnRecovery(
             ...(needsRebump
               ? {
                   armedAt: input.now!,
-                  scheduledAt: input.now! + policy.deferredRetryMs,
-                  waitDurationMs: policy.deferredRetryMs,
+                  scheduledAt: rebumpScheduledAt,
+                  waitDurationMs: Math.max(0, rebumpScheduledAt! - input.now!),
                 }
               : {}),
           },
@@ -767,7 +811,8 @@ export function stepTurnRecovery(
       if (!Number.isFinite(input.now) || !Number.isFinite(input.resetAt) || input.resetAt <= input.now) {
         return { state };
       }
-      const floor = cooldownFloorFor(state.lastDispatchedAt, input.now, policy);
+      const lastDispatchedAt = reanchorLastDispatchedAt(state.lastDispatchedAt, input.now);
+      const floor = cooldownFloorFor(lastDispatchedAt, input.now, policy);
       const schedule = computeRateLimitSchedule({
         now: input.now,
         attempt: state.attempt ?? 1,
@@ -783,6 +828,7 @@ export function stepTurnRecovery(
           scheduledAt: schedule.scheduledAt,
           waitDurationMs: schedule.waitDurationMs,
           deferredCount: undefined,
+          ...(lastDispatchedAt !== undefined ? { lastDispatchedAt } : {}),
           ...(schedule.resetAt !== undefined ? { resetAt: schedule.resetAt } : {}),
         },
       };
@@ -886,7 +932,10 @@ export function stepTurnRecovery(
         state.totalAttempts
         ?? state.streak?.totalAttempts
         ?? (prevRateLimitAttempts + prevTransientAttempts);
-      const lastDispatchedAt = state.lastDispatchedAt ?? state.streak?.lastDispatchedAt;
+      const lastDispatchedAt = reanchorLastDispatchedAt(
+        state.lastDispatchedAt ?? state.streak?.lastDispatchedAt,
+        input.now,
+      );
 
       const nextAttempt = prevModeAttempts + 1;
       const nextTotalAttempts = prevTotalAttempts + 1;

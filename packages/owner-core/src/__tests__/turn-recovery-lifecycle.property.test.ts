@@ -214,6 +214,16 @@ describe("turn-recovery-lifecycle properties", () => {
             if (state.attempt !== undefined && state.maxAttempts !== undefined) {
               expect(state.attempt).toBeLessThanOrEqual(state.maxAttempts);
             }
+            // Invariant: any armed state with a scheduledAt must actually dispatch
+            // when an unblocked, idle tick reaches scheduledAt (no stale-cooldown livelock).
+            if (state.phase === "armed" && state.scheduledAt !== undefined) {
+              const probe = stepTurnRecovery(
+                state,
+                { kind: "tick", now: state.scheduledAt, context: { turnRunning: false } },
+                policy,
+              );
+              expect(probe.command?.kind).toBe("dispatch-recovery");
+            }
             return state;
           };
 
@@ -948,7 +958,7 @@ describe("turn-recovery-lifecycle properties", () => {
     expect(refused.state.priorPhase).toBeUndefined();
   });
 
-  it("reanchors armedAt when tick applies cooldown floor so a subsequent backward clock jump cannot stall transient retries", () => {
+  it("reanchors armedAt and lastDispatchedAt on backward clock jumps so ticks dispatch without livelocking", () => {
     const context: TurnRecoveryContext = { turnRunning: false };
     let now = 1_700_000_000_000;
 
@@ -969,29 +979,96 @@ describe("turn-recovery-lifecycle properties", () => {
       turnId: "recovery-1",
     }).state;
 
-    // Backward jump, second failure, forward jump past cooldown floor, then backward jump back to armedAt.
-    now -= 59_001;
-    state = stepTurnRecovery(state, {
+    // 1. Failure after a backward clock jump past lastDispatchedAt must reanchor lastDispatchedAt
+    // so ticking at the scheduled retry time dispatches immediately instead of livelocking until the old clock.
+    const jumpedAfterAccept = now - 59_001;
+    const failedAfterJump = stepTurnRecovery(state, {
       kind: "turn-failed",
       failure: { kind: "transient-error", message: "503 Service Unavailable" },
       turnId: "turn-2",
+      now: jumpedAfterAccept,
+      jitter: 0,
+      context,
+    }).state;
+    expect(failedAfterJump.phase).toBe("armed");
+    expect(failedAfterJump.scheduledAt! - jumpedAfterAccept).toBeLessThanOrEqual(
+      DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs,
+    );
+    const dispatchAfterJumpFailure = stepTurnRecovery(failedAfterJump, {
+      kind: "tick",
+      now: failedAfterJump.scheduledAt!,
+      context,
+    });
+    expect(dispatchAfterJumpFailure.command?.kind).toBe("dispatch-recovery");
+
+    // 2. Backward jump while already armed (carrying a future lastDispatchedAt) must reanchor
+    // armedAt, scheduledAt, and lastDispatchedAt so the next tick at scheduledAt dispatches.
+    const armedBeforeJump = stepTurnRecovery(state, {
+      kind: "turn-failed",
+      failure: { kind: "transient-error", message: "503 Service Unavailable" },
+      turnId: "turn-3",
       now,
       jitter: 0,
       context,
     }).state;
-
-    now += 60_000;
-    state = stepTurnRecovery(state, { kind: "tick", now, context }).state;
-    expect(state.phase).toBe("armed");
-    expect(state.armedAt).toBe(now);
-
-    now -= 60_000;
-    state = stepTurnRecovery(state, { kind: "tick", now, context }).state;
-    expect(state.phase).toBe("armed");
-    expect(state.scheduledAt).toBeGreaterThan(now);
-    expect(state.scheduledAt! - now).toBeLessThanOrEqual(
+    const jumpedWhileArmed = now - 59_001;
+    const reanchored = stepTurnRecovery(armedBeforeJump, {
+      kind: "tick",
+      now: jumpedWhileArmed,
+      context,
+    }).state;
+    expect(reanchored.phase).toBe("armed");
+    expect(reanchored.armedAt).toBe(jumpedWhileArmed);
+    expect(reanchored.scheduledAt).toBeGreaterThan(jumpedWhileArmed);
+    expect(reanchored.scheduledAt! - jumpedWhileArmed).toBeLessThanOrEqual(
       Math.max(DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs, DEFAULT_TURN_RECOVERY_POLICY.minCooldownMs),
     );
+    const dispatchAfterReanchor = stepTurnRecovery(reanchored, {
+      kind: "tick",
+      now: reanchored.scheduledAt!,
+      context,
+    });
+    expect(dispatchAfterReanchor.command?.kind).toBe("dispatch-recovery");
+
+    // 3. When tick bumps scheduledAt to cooldownFloor, armedAt refreshes so a subsequent backward jump still dispatches on time.
+    const customPolicy: Partial<TurnRecoveryPolicy> = {
+      transientBaseDelayMs: 500,
+      minCooldownMs: 5_000,
+    };
+    const armedShortDelay = stepTurnRecovery(
+      state,
+      {
+        kind: "turn-failed",
+        failure: { kind: "transient-error", message: "503 Service Unavailable" },
+        turnId: "turn-4",
+        now: now + 1_000,
+        jitter: 0,
+        context,
+      },
+      customPolicy,
+    ).state;
+    const floorBumped = stepTurnRecovery(
+      { ...armedShortDelay, scheduledAt: now + 2_000 },
+      { kind: "tick", now: now + 2_500, context },
+      customPolicy,
+    ).state;
+    expect(floorBumped.phase).toBe("armed");
+    expect(floorBumped.armedAt).toBe(now + 2_500);
+    const backAfterFloorBump = stepTurnRecovery(
+      floorBumped,
+      { kind: "tick", now: now - 50_000, context },
+      customPolicy,
+    ).state;
+    expect(backAfterFloorBump.phase).toBe("armed");
+    expect(backAfterFloorBump.scheduledAt! - (now - 50_000)).toBeLessThanOrEqual(
+      Math.max(DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs, customPolicy.minCooldownMs!),
+    );
+    const dispatchAfterFloorJump = stepTurnRecovery(
+      backAfterFloorBump,
+      { kind: "tick", now: backAfterFloorBump.scheduledAt!, context },
+      customPolicy,
+    );
+    expect(dispatchAfterFloorJump.command?.kind).toBe("dispatch-recovery");
   });
 
   it("reanchors transient retries on dispatch-deferred and dispatch-refused after a backward clock jump while dispatching", () => {
@@ -1022,6 +1099,9 @@ describe("turn-recovery-lifecycle properties", () => {
     expect(deferredManual.scheduledAt! - jumpedNow).toBeLessThanOrEqual(
       DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs,
     );
+    expect(
+      stepTurnRecovery(deferredManual, { kind: "tick", now: deferredManual.scheduledAt!, context }).command?.kind,
+    ).toBe("dispatch-recovery");
 
     const refusedManual = stepTurnRecovery(manualDispatching, {
       kind: "dispatch-refused",
@@ -1032,8 +1112,12 @@ describe("turn-recovery-lifecycle properties", () => {
     expect(refusedManual.scheduledAt! - jumpedNow).toBeLessThanOrEqual(
       DEFAULT_TURN_RECOVERY_POLICY.transientMaxDelayMs,
     );
+    expect(
+      stepTurnRecovery(refusedManual, { kind: "tick", now: refusedManual.scheduledAt!, context }).command?.kind,
+    ).toBe("dispatch-recovery");
 
-    // Automatic tick dispatch followed by backward jump and dispatch-deferred must not pin to stale scheduledAt.
+    // Automatic tick dispatch followed by backward jump and dispatch-deferred must not pin to stale scheduledAt
+    // or livelock on stale lastDispatchedAt.
     const autoDispatching = stepTurnRecovery(armed, {
       kind: "tick",
       now: armed.scheduledAt!,
@@ -1047,6 +1131,9 @@ describe("turn-recovery-lifecycle properties", () => {
     }).state;
     expect(deferredAuto.phase).toBe("armed");
     expect(deferredAuto.scheduledAt).toBe(hourBack + DEFAULT_TURN_RECOVERY_POLICY.deferredRetryMs);
+    expect(
+      stepTurnRecovery(deferredAuto, { kind: "tick", now: deferredAuto.scheduledAt!, context }).command?.kind,
+    ).toBe("dispatch-recovery");
   });
 
   it("disarms an in-flight dispatch immediately when a locked context reports turn-failed", () => {
