@@ -266,6 +266,21 @@ export class ThreadUsageLedger {
     let acpCompletion = completedTurnId && isAcpBackendId(event.backend) && !awaitingAcpResult
       ? this.takeAcpUsageCompletion(event, event.backend, completedTurnId, completedAt)
       : undefined;
+    let resolvedAccountKey: string | undefined;
+    let accountKeyResolved = false;
+    const resolveLimitObservation = async () => {
+      if (!completedTurnId) return undefined;
+      if (!accountKeyResolved) {
+        resolvedAccountKey = await this.usageAccountForTurn(
+          event.backend,
+          event.notification.params.threadId,
+          completedTurnId,
+        );
+        accountKeyResolved = true;
+      }
+      const limits = this.host().turnLimitObservation(event.backend);
+      return resolvedAccountKey && limits?.accountKey === resolvedAccountKey ? limits : undefined;
+    };
     if (completedTurnId) {
       const usageKey = [
         event.backend,
@@ -273,18 +288,22 @@ export class ThreadUsageLedger {
         completedTurnId,
         "live-token-usage",
       ].join(":");
-      const pending = this.pendingLiveThreadUsageLineRecords.get(usageKey);
-      if (pending) {
-        this.setPendingLiveThreadUsageLine(usageKey, {
-          ...pending,
-          ...(acpCompletion ? { acpCompletion } : {}),
-          line: {
-            ...pending.line,
-            completedAt,
-          },
-        });
-        // The pending line and ACP context share the existing flush.
-        acpCompletion = undefined;
+      if (this.pendingLiveThreadUsageLineRecords.has(usageKey)) {
+        const limitObservation = await resolveLimitObservation();
+        const pending = this.pendingLiveThreadUsageLineRecords.get(usageKey);
+        if (pending) {
+          this.setPendingLiveThreadUsageLine(usageKey, {
+            ...pending,
+            ...(acpCompletion ? { acpCompletion } : {}),
+            ...(limitObservation ? { limitObservation } : {}),
+            line: {
+              ...pending.line,
+              completedAt,
+            },
+          });
+          // The pending line, limit snapshot, and ACP context share the existing flush.
+          acpCompletion = undefined;
+        }
       }
     }
     // The final usage line, the turn's end time, and the turn's Token Miser
@@ -314,14 +333,13 @@ export class ThreadUsageLedger {
       // The final token snapshot can precede this notification, with no
       // later usage event to carry the end time into the pricing row.
       if (turnId && this.context.stores.usage.completeThreadUsageTurn) {
-        const accountKey = await this.usageAccountForTurn(event.backend, notification.params.threadId, turnId);
-        const limits = this.host().turnLimitObservation(event.backend);
+        const limitObservation = await resolveLimitObservation();
         const completed = await this.context.stores.usage.completeThreadUsageTurn({
           backend: event.backend,
           threadId: notification.params.threadId,
           turnId,
           completedAt,
-          limitObservation: accountKey && limits?.accountKey === accountKey ? limits : undefined,
+          limitObservation,
           ...(acpCompletion ? { acpCompletion } : {}),
         });
         terminalPricingChanged ||= completed;
@@ -754,6 +772,9 @@ export class ThreadUsageLedger {
     string,
     ThreadToolInvocationRecord
   >();
+
+  /** Invocation ids currently being written by an in-flight delta flush. */
+  private readonly inFlightToolInvocationDeltaIds = new Set<string>();
 
   /**
    * Full in-memory output totals for active commands. Flush windows clear the
@@ -2240,9 +2261,15 @@ export class ThreadUsageLedger {
     this.pendingLiveThreadUsageLines.clear();
     try {
       const acpCompletions = pending.flatMap(({ acpCompletion }) => acpCompletion ? [acpCompletion] : []);
+      const limitObservationEntries = pending.flatMap((entry) =>
+        entry.limitObservation ? [[entry.line.usageLineId, entry.limitObservation] as const] : [],
+      );
       await this.context.stores.usage.upsertThreadUsageLines({
         lines: pending.map((entry) => entry.line),
         ...(acpCompletions.length > 0 ? { acpCompletions } : {}),
+        ...(limitObservationEntries.length > 0
+          ? { limitObservations: Object.fromEntries(limitObservationEntries) }
+          : {}),
       });
     } catch (error) {
       for (const entry of pending) {
@@ -2843,10 +2870,13 @@ export class ThreadUsageLedger {
         ? "large-output"
         : undefined;
 
-    // Land accumulated stream output before the lifecycle row: the store stops
-    // summing once a row is terminal, so a delta flushed after `item/completed`
-    // would be dropped down to a MAX() and under-count the command.
-    await this.flushStreamedToolInvocationDeltas();
+    // Wait only if an earlier delta flush for THIS invocation is currently in
+    // flight, and absorb any still-buffered delta for THIS invocation into the
+    // lifecycle write below rather than draining unrelated threads' 250ms
+    // coalescing windows.
+    if (this.inFlightToolInvocationDeltaIds.has(invocation.invocationId)) {
+      await this.toolInvocationDeltaFlushChain;
+    }
 
     const previousPersistedPollingCount = pollingDetection
       ? this.persistedToolInvocationAlertCounts.get(
@@ -2892,6 +2922,27 @@ export class ThreadUsageLedger {
       }
       return;
     }
+    const pendingDeltaForInvocation = this.pendingToolInvocationDeltas.get(
+      invocation.invocationId,
+    );
+    if (pendingDeltaForInvocation) {
+      this.pendingToolInvocationDeltas.delete(invocation.invocationId);
+    }
+    // On terminal completion (`status !== "in_progress"`), sqlite takes
+    // `MAX(existing, incoming)`, so passing `invocationWithStreamedOutput`
+    // (which carries the full streamed total across prior flushes + the
+    // un-flushed delta) lands both in one commit. For an `in_progress`
+    // lifecycle event arriving after a delta, sqlite sums `existing + incoming`,
+    // so carry only the un-flushed delta to avoid double-counting prior flushes.
+    const invocationWithUnflushedDelta =
+      event.notification.method === "item/completed"
+        ? invocationWithStreamedOutput
+        : pendingDeltaForInvocation
+          ? mergeToolInvocationLifecycleWithStreamedOutput(
+              invocation,
+              pendingDeltaForInvocation,
+            )
+          : invocation;
     const previousNoisyInvocationIds =
       pollingDetection && previousPersistedPollingCount === undefined
         ? pollingDetection.invocationIds.filter(
@@ -2901,8 +2952,8 @@ export class ThreadUsageLedger {
     const suggestedPrompt = pollingDetection?.alert.suggestedPrompt
       ?? largeOutputDetection?.alert.suggestedPrompt;
     const invocationToPersist = {
-      ...invocation,
-      outputState: invocation.outputTruncated ? "truncated" as const : "available" as const,
+      ...invocationWithUnflushedDelta,
+      outputState: invocationWithUnflushedDelta.outputTruncated ? "truncated" as const : "available" as const,
       source: "live" as const,
       ...(noisyReason
         ? {
@@ -2913,45 +2964,52 @@ export class ThreadUsageLedger {
       ...(suggestedPrompt ? { suggestedPrompt } : {}),
     };
     let stored: ThreadToolInvocationRecord;
-    if (
-      typeof this.context.stores.toolAccounting.persistThreadToolInvocationBoundary === "function"
-    ) {
-      stored = await this.context.stores.toolAccounting.persistThreadToolInvocationBoundary({
-        alerts: alertsToPersist,
-        invocation: invocationToPersist,
-        noisyInvocationIds: previousNoisyInvocationIds,
-        ...(previousNoisyInvocationIds.length
-          ? { noisyReason: "repeat-polling-output" }
-          : {}),
-      });
-    } else {
-      stored = await this.context.stores.toolAccounting.upsertThreadToolInvocation({
-        invocation: invocationToPersist,
-      });
-      if (previousNoisyInvocationIds.length > 0) {
-        if (
-          typeof this.context.stores.toolAccounting.markThreadToolInvocationsNoisy === "function"
-        ) {
-          await this.context.stores.toolAccounting.markThreadToolInvocationsNoisy({
-            invocationIds: previousNoisyInvocationIds,
-            reason: "repeat-polling-output",
-          });
-        } else if (
-          typeof this.context.stores.toolAccounting.markThreadToolInvocationNoisy === "function"
-        ) {
-          for (const invocationId of previousNoisyInvocationIds) {
-            await this.context.stores.toolAccounting.markThreadToolInvocationNoisy({
-              invocationId,
+    try {
+      if (
+        typeof this.context.stores.toolAccounting.persistThreadToolInvocationBoundary === "function"
+      ) {
+        stored = await this.context.stores.toolAccounting.persistThreadToolInvocationBoundary({
+          alerts: alertsToPersist,
+          invocation: invocationToPersist,
+          noisyInvocationIds: previousNoisyInvocationIds,
+          ...(previousNoisyInvocationIds.length
+            ? { noisyReason: "repeat-polling-output" }
+            : {}),
+        });
+      } else {
+        stored = await this.context.stores.toolAccounting.upsertThreadToolInvocation({
+          invocation: invocationToPersist,
+        });
+        if (previousNoisyInvocationIds.length > 0) {
+          if (
+            typeof this.context.stores.toolAccounting.markThreadToolInvocationsNoisy === "function"
+          ) {
+            await this.context.stores.toolAccounting.markThreadToolInvocationsNoisy({
+              invocationIds: previousNoisyInvocationIds,
               reason: "repeat-polling-output",
             });
+          } else if (
+            typeof this.context.stores.toolAccounting.markThreadToolInvocationNoisy === "function"
+          ) {
+            for (const invocationId of previousNoisyInvocationIds) {
+              await this.context.stores.toolAccounting.markThreadToolInvocationNoisy({
+                invocationId,
+                reason: "repeat-polling-output",
+              });
+            }
+          }
+        }
+        if (typeof this.context.stores.toolAccounting.upsertThreadToolInvocationAlert === "function") {
+          for (const alert of alertsToPersist) {
+            await this.context.stores.toolAccounting.upsertThreadToolInvocationAlert({ alert });
           }
         }
       }
-      if (typeof this.context.stores.toolAccounting.upsertThreadToolInvocationAlert === "function") {
-        for (const alert of alertsToPersist) {
-          await this.context.stores.toolAccounting.upsertThreadToolInvocationAlert({ alert });
-        }
+    } catch (error) {
+      if (pendingDeltaForInvocation) {
+        this.requeueFailedToolInvocationDelta(pendingDeltaForInvocation);
       }
+      throw error;
     }
     if (pollingDetection && shouldPersistPollingAlert) {
       this.persistedToolInvocationAlertCounts.set(
@@ -3130,21 +3188,50 @@ export class ThreadUsageLedger {
     const pending = [...this.pendingToolInvocationDeltas.values()];
     this.pendingToolInvocationDeltas.clear();
     for (const invocation of pending) {
-      try {
-        await this.context.stores.toolAccounting.upsertThreadToolInvocation({ invocation });
-      } catch (error) {
-        // Unlike the lifecycle write in `recordToolInvocationAccounting`, this
-        // one has no caller to reject: most flushes run from a timer, where
-        // throwing would only produce an unhandled rejection. Put the record
-        // back instead, so a transient store failure costs a retry rather than
-        // the whole accumulated window, and let the next flush carry it.
-        this.requeueFailedToolInvocationDelta(invocation);
-        backendRegistryLog.warn("tool invocation output accounting write failed", {
-          backend: invocation.backend,
-          error: error instanceof Error ? error.message : String(error),
-          invocationId: invocation.invocationId,
-          threadId: invocation.threadId,
-        });
+      this.inFlightToolInvocationDeltaIds.add(invocation.invocationId);
+    }
+    try {
+      if (
+        pending.length > 1
+        && typeof this.context.stores.toolAccounting.upsertThreadToolInvocations === "function"
+      ) {
+        try {
+          await this.context.stores.toolAccounting.upsertThreadToolInvocations({
+            invocations: pending,
+          });
+          return;
+        } catch (error) {
+          for (const invocation of pending) {
+            this.requeueFailedToolInvocationDelta(invocation);
+          }
+          backendRegistryLog.warn("batched tool invocation output accounting write failed", {
+            count: pending.length,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+      }
+      for (const invocation of pending) {
+        try {
+          await this.context.stores.toolAccounting.upsertThreadToolInvocation({ invocation });
+        } catch (error) {
+          // Unlike the lifecycle write in `recordToolInvocationAccounting`, this
+          // one has no caller to reject: most flushes run from a timer, where
+          // throwing would only produce an unhandled rejection. Put the record
+          // back instead, so a transient store failure costs a retry rather than
+          // the whole accumulated window, and let the next flush carry it.
+          this.requeueFailedToolInvocationDelta(invocation);
+          backendRegistryLog.warn("tool invocation output accounting write failed", {
+            backend: invocation.backend,
+            error: error instanceof Error ? error.message : String(error),
+            invocationId: invocation.invocationId,
+            threadId: invocation.threadId,
+          });
+        }
+      }
+    } finally {
+      for (const invocation of pending) {
+        this.inFlightToolInvocationDeltaIds.delete(invocation.invocationId);
       }
     }
   }
@@ -3994,16 +4081,25 @@ export class ThreadUsageLedger {
       this.tokenMiserLiveCompactionBoundaries.set(scopeKey, Math.max(previous, params.observedAt));
     }
     const entries = this.activeTokenMiserReplayEntries.get(params.threadId) ?? [];
-    const stopped = await Promise.all(
-      [...entries]
-        .filter(([, entry]) => (
-          (entry.backend ?? entry.captureBackend ?? "codex") === params.backend
-          && entry.createdAt <= params.observedAt
-        ))
-        .map(([objectId]) =>
-          this.host().tokenMiserStore!.stopReplayTracking({ objectId, stoppedAt: params.observedAt })
-        ),
-    );
+    const matchingObjectIds = [...entries]
+      .filter(([, entry]) => (
+        (entry.backend ?? entry.captureBackend ?? "codex") === params.backend
+        && entry.createdAt <= params.observedAt
+      ))
+      .map(([objectId]) => objectId);
+    const tokenMiserStore = this.host().tokenMiserStore!;
+    const stopped = matchingObjectIds.length === 0
+      ? []
+      : typeof tokenMiserStore.stopReplayTrackingBatch === "function"
+        ? await tokenMiserStore.stopReplayTrackingBatch({
+            objectIds: matchingObjectIds,
+            stoppedAt: params.observedAt,
+          })
+        : await Promise.all(
+            matchingObjectIds.map((objectId) =>
+              tokenMiserStore.stopReplayTracking({ objectId, stoppedAt: params.observedAt }),
+            ),
+          );
     // A restore already in flight will see this boundary on its next
     // continuation. A cold thread can apply it without pricing its history.
     if (needsRestore && !this.tokenMiserReplayRestorations.has(scopeKey)) {

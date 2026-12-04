@@ -74,7 +74,7 @@ export type RegistryToolAccountingStore = Pick<BackendRegistryOverlayStoreLike,
   | "readTokenMiserLegacyReplayCounts"
   | "markThreadToolInvocationsNoisy" | "setThreadSpendAlertPending"
   | "claimMonitorJobSuggestion" | "markThreadToolInvocationNoisy" | "readRecentThreadToolInvocations"
-  | "upsertThreadToolInvocation" | "upsertThreadToolInvocationAlert"
+  | "upsertThreadToolInvocation" | "upsertThreadToolInvocations" | "upsertThreadToolInvocationAlert"
 >;
 
 /**

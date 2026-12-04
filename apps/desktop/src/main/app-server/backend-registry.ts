@@ -9850,6 +9850,7 @@ export class DesktopBackendRegistry {
         response = await this.readThread({
           backend: request.backend,
           ...(before ? { before } : {}),
+          includeAccounting: false,
           limit: 100,
           threadId: request.threadId,
           viewOnly: true,
