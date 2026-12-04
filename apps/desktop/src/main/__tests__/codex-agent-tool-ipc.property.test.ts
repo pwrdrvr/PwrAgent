@@ -1,23 +1,21 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstat } from "node:fs/promises";
-import { release } from "node:os";
 import { dirname } from "node:path";
 import { expect, inject, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { supportsMcpStdioRelayTests } from "../../../scripts/mcp-stdio-relay-test-fixture.mjs";
 import { AgentToolMcpServer, type CodexAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { bindCodexAgentToolRuntime } from "../agent-tools/codex-agent-tool-ipc";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
 import { buildCodexAgentToolsMcpConfig } from "../app-server/codex-thread-config";
 
-const [kernel, minor] = release().split(".").map(Number);
-const supported = process.platform === "darwin"
-  || (process.platform === "linux" && (kernel > 6 || (kernel === 6 && minor >= 5)));
+const supported = supportsMcpStdioRelayTests();
 
 it.skipIf(!supported)("uses the native socket and preserves owner dispatch across a fork and runtime replacement", async () => {
-  const executable = inject("nativeHelperFixtures").mcpIpc!.stdioRelay!;
+  const executable = inject("nativeHelperFixtures").mcpStdio!;
   const toolName = "get_current_turn_input_source";
   const dispatch = vi.fn(() => "desktop" as const);
   let activeThread: string | undefined = "parent";
@@ -120,14 +118,14 @@ function fixtureLauncher() {
   };
 }
 
-it.skipIf(process.platform !== "darwin").each([
+it.skipIf(!supported || process.platform !== "darwin").each([
   ["claude", false],
   ["acp:antigravity", false],
   ["acp:antigravity", true],
 ] as const)(
   "keeps the owned %s relay scoped to its catalog and bound active turn (task monitor: %s)",
   async (backend, taskMonitor) => {
-    const executable = inject("nativeHelperFixtures").mcpIpc!.stdioRelay!;
+    const executable = inject("nativeHelperFixtures").mcpStdio!;
     const dispatch = vi.fn(() => "desktop" as const);
     const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(dispatch)]);
     let active = false;

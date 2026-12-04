@@ -16,12 +16,16 @@ export function mcpStdioRelayName(platform = process.platform) {
   return name + (platform === "win32" ? ".exe" : "");
 }
 
+export function mcpStdioRelayTarget(platform, arch) {
+  return targets[platform]?.[arch];
+}
+
 export function stagedMcpStdioRelay(root, platform, arch) {
   return join(root, "build/mcp-stdio-relay/release-input", `${platform}-${arch}`, mcpStdioRelayName(platform));
 }
 
 export function buildMcpStdioRelay({ arch = process.arch, outputRoot = root, packaged = false, destination } = {}) {
-  const target = targets[process.platform]?.[arch];
+  const target = mcpStdioRelayTarget(process.platform, arch);
   if (!target || (process.platform !== "darwin" && arch !== process.arch)) {
     throw new Error(`Build the MCP stdio relay on its supported target platform and architecture (${process.platform}-${arch}).`);
   }
