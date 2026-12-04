@@ -162,13 +162,27 @@ export function useLensTabCard(card: ReactNode): {
   };
 } {
   const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
+  // Where the pointer is, for blur: focus leaving the tab does not close a
+  // card the pointer is on, or one still waiting out its delay under it.
+  const pointerOnTabRef = useRef(false);
+  const pointerInCardRef = useRef(false);
+  // The tab itself, so leaving the card can ask whether the keyboard holds it.
+  const tabRef = useRef<HTMLElement | null>(null);
   const tooltip = useViewportTooltip({
     className: "attention-card lens-card",
     placement: "below",
     getHorizontalBounds: lensCardBounds,
     interactive: {
-      onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
-      onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
+      onPointerEnter: () => {
+        pointerInCardRef.current = true;
+        sidebarPrCardBridge.enterCard(bridgeCardRef.current);
+      },
+      onPointerLeave: () => {
+        pointerInCardRef.current = false;
+        // As leaving the tab: the keyboard's card stays with its focus.
+        if (tabRef.current?.matches(":focus-visible")) return;
+        sidebarPrCardBridge.leaveCard(bridgeCardRef.current);
+      },
       // The card opens over the project index and thread rows, which are
       // card triggers on the same bridge: crossing one on the way down
       // would close this card at once.
@@ -186,7 +200,11 @@ export function useLensTabCard(card: ReactNode): {
   useEffect(() => {
     const bridged = bridgeCardRef.current;
     if (visible) sidebarPrCardBridge.shown(bridged);
-    else sidebarPrCardBridge.hidden(bridged);
+    else {
+      sidebarPrCardBridge.hidden(bridged);
+      // A closed card has no pointer in it.
+      pointerInCardRef.current = false;
+    }
   }, [visible]);
   useEffect(() => {
     const bridged = bridgeCardRef.current;
@@ -196,7 +214,9 @@ export function useLensTabCard(card: ReactNode): {
     tooltip,
     handlers: {
       onMouseEnter: (event) => {
+        pointerOnTabRef.current = true;
         const target = event.currentTarget;
+        tabRef.current = target;
         const bridged = bridgeCardRef.current;
         const wait = sidebarPrCardBridge.enterTrigger(bridged, target, LENS_CARD_HOVER_DELAY_MS);
         if (wait === 0) {
@@ -213,6 +233,7 @@ export function useLensTabCard(card: ReactNode): {
         }, wait);
       },
       onMouseLeave: (event) => {
+        pointerOnTabRef.current = false;
         // A card opened from the keyboard is the focused tab's: a pointer
         // passing over the tab does not close it. (A tab focused by a click
         // does not match :focus-visible, so it holds nothing open.)
@@ -226,8 +247,17 @@ export function useLensTabCard(card: ReactNode): {
         // Cancels a card still waiting out its delay.
         hide();
       },
-      onFocus: (event) => show(event.currentTarget, cardRef.current),
-      onBlur: hide,
+      onFocus: (event) => {
+        tabRef.current = event.currentTarget;
+        show(event.currentTarget, cardRef.current);
+        // A card still up in its leave grace now belongs to the focus: the
+        // grace must not close it.
+        sidebarPrCardBridge.keep(bridgeCardRef.current);
+      },
+      onBlur: () => {
+        if (pointerOnTabRef.current || pointerInCardRef.current) return;
+        hide();
+      },
     },
   };
 }

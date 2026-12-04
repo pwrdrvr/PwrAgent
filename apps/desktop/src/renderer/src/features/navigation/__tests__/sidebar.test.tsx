@@ -49,6 +49,7 @@ import { HOVER_TRANSITION_GRACE_MS } from "../../../lib/useHoverTransitionGrace"
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import { HOVER_CARD_SWAP_REST_MS } from "../../../lib/hover-card-bridge";
 import { LENS_CARD_HOVER_DELAY_MS } from "../LensCard";
+import { RendererUpdateEvent, snapshotRendererUpdates } from "../../../lib/renderer-update-diagnostics";
 import { DRAFT_REACTIONS_RESOURCE_PREFIX, PINNED_GROUP_RESOURCE_ID } from "../../../lib/navigation-window-demand";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 import { TOP_DOCK_CLASS, TOP_DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
@@ -5714,7 +5715,7 @@ describe("Sidebar", () => {
     type FilterLens = "attention" | "drafts" | "inbox" | "recents";
     // An owner that predates the filter ignores `reactions` and answers with
     // the whole lens and no counts, which is what the fixture does.
-    const renderFiltered = (props: {
+    type FilteredProps = {
       browseMode?: FilterLens | "directories";
       threads?: NavigationThreadSummary[];
       filter?: NavigationReactionFilter;
@@ -5725,7 +5726,9 @@ describe("Sidebar", () => {
       truncatedIds?: string[];
       /** Threads holding an unsent draft: read as Drafts' rows, on its lens or off it. */
       draftIds?: string[];
-    }) => {
+    };
+    // Every call reads fresh pages, as each owner read does.
+    const filteredSidebar = (props: FilteredProps) => {
       const browseMode = props.browseMode ?? "attention";
       const threads = props.threads ?? tagged;
       const population = { directories, threads };
@@ -5753,7 +5756,7 @@ describe("Sidebar", () => {
         add(browseMode === "drafts" ? "drafts:0" : `${DRAFT_REACTIONS_RESOURCE_PREFIX}0`, { kind: "exact",
           identities: draftIds.map((threadId) => ({ backend: "codex" as const, threadId })), includeAncestry: true, settled: "exclude" });
       }
-      return render(
+      return (
         <Sidebar
           backends={backends}
           browseMode={browseMode}
@@ -5774,9 +5777,10 @@ describe("Sidebar", () => {
           pagedNavigation={{ presentationReady: true, resources, directories: [], selectedDirectoryKeys: undefined, connected: true,
             invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
             rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }}
-        />,
+        />
       );
     };
+    const renderFiltered = (props: FilteredProps) => render(filteredSidebar(props));
     // Focus opens a lens card at once; the pointer waits out its delay
     // (`lens-card-hover.test.tsx`).
     const openCard = (tab: RegExp = /^Attention,/) => {
@@ -5863,43 +5867,54 @@ describe("Sidebar", () => {
       expect(shownTitles(tagged)).toEqual([eyes.title]);
     });
 
-    // The promise, whatever the older owner's page holds: every Attention
-    // thread the chips admit is drawn, and nothing else is drawn except the
-    // subtree of an admitted thread, which its tray carries as context (as the
-    // tray's own unfiltered children read does on a current owner). A
-    // sub-thread whose parent the viewer filters away must still be drawn:
-    // filed under that parent's tray it would never render. Rendered, so few
-    // runs; widen locally.
+    // The promise, whatever the older owner's page holds: every lens member
+    // the chips admit is drawn, and nothing else is drawn except the subtree
+    // of an admitted thread, which its tray carries as context (as the tray's
+    // own unfiltered children read does on a current owner). A sub-thread
+    // whose parent the viewer filters away must still be drawn: filed under
+    // that parent's tray it would never render. Updated draws its Pinned group
+    // and its list; Drafts' members are its drafts, so a thread without one
+    // is never admitted. Rendered, so few runs; widen locally.
     it("draws every admitted thread, and others only inside an admitted thread's tray", () => {
       const EMOJI = ["👀", "🔥"] as const;
       const node = fc.record({
         reactions: fc.uniqueArray(fc.constantFrom(...EMOJI), { maxLength: 2 }),
         parent: fc.option(fc.nat({ max: 3 }), { nil: undefined }),
+        pinned: fc.boolean(),
+        draft: fc.boolean(),
       });
       const selection = fc.constantFrom<NavigationReactionFilter>({ include: ["👀"] }, { exclude: ["👀"] }, { include: ["👀", "🔥"] });
-      fc.assert(fc.property(fc.array(node, { minLength: 1, maxLength: 5 }), selection, (nodes, filter) => {
+      const lens = fc.constantFrom<FilterLens>("attention", "inbox", "drafts");
+      fc.assert(fc.property(fc.array(node, { minLength: 1, maxLength: 5 }), selection, lens, (nodes, filter, browseMode) => {
         cleanup();
         const threads = nodes.map((spec, index) => ({
           ...updatedSinceSeenThread, id: `thread-m${index}`, title: `Model thread ${index}`,
           ...(spec.reactions.length ? { reactions: spec.reactions } : {}),
+          ...(browseMode === "inbox" && spec.pinned ? { pinnedRank: `r${index}` } : {}),
           ...(spec.parent !== undefined && spec.parent < index
             ? { parentThreadId: `thread-m${spec.parent}`, parentThreadBackend: "codex" as const } : {}),
         }));
-        renderFiltered({ threads, filter });
-        const admits = (carried: readonly string[]) => !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
-          && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
+        const drafted = new Set(threads.filter((_, index) => nodes[index]!.draft).map((thread) => thread.id));
+        renderFiltered({ browseMode, threads, filter, draftIds: browseMode === "drafts" ? [...drafted] : undefined });
+        const admits = (thread: (typeof threads)[number]) => {
+          const carried: readonly string[] = thread.reactions ?? [];
+          return (browseMode !== "drafts" || drafted.has(thread.id))
+            && !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
+            && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
+        };
         const shown = new Set(threads.filter((thread) => within(browseSection()).queryByText(thread.title) !== null)
           .map((thread) => thread.id));
         const byId = new Map(threads.map((thread) => [thread.id, thread]));
         const admittedAncestor = (thread: (typeof threads)[number]): boolean => {
           const parent = "parentThreadId" in thread ? byId.get(thread.parentThreadId as string) : undefined;
-          return Boolean(parent && (admits(parent.reactions ?? []) || admittedAncestor(parent)));
+          return Boolean(parent && (admits(parent) || admittedAncestor(parent)));
         };
         expect({
-          hidden: threads.filter((thread) => admits(thread.reactions ?? []) && !shown.has(thread.id)).map((thread) => thread.id),
-          stray: threads.filter((thread) => shown.has(thread.id) && !admits(thread.reactions ?? []) && !admittedAncestor(thread))
+          browseMode,
+          hidden: threads.filter((thread) => admits(thread) && !shown.has(thread.id)).map((thread) => thread.id),
+          stray: threads.filter((thread) => shown.has(thread.id) && !admits(thread) && !admittedAncestor(thread))
             .map((thread) => thread.id),
-        }).toEqual({ hidden: [], stray: [] });
+        }).toEqual({ browseMode, hidden: [], stray: [] });
       }), { numRuns: 5 });
     });
 
@@ -5918,6 +5933,30 @@ describe("Sidebar", () => {
       renderFiltered({ threads: [plain] });
       expect(within(openCard()).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
     });
+
+    // Each owner read hands the sidebar new page objects, though most change
+    // nothing a card shows. An open card is rebuilt and pushed into its
+    // portal only when its own content moves.
+    it.each(["Attention", "Drafts", "Updated", "Created", "Directories"])(
+      "pushes nothing into the open %s card while equal pages arrive", (name) => {
+        const threads = [...tagged, { ...plain, id: "thread-drafted", title: "Drafted", reactions: ["🧊"] }];
+        const props: FilteredProps = { browseMode: "inbox", threads, draftIds: ["thread-drafted"],
+          attentionReactionFacets: [{ emoji: "🔥", count: 1 }], lensReactionFacets: [{ emoji: "👀", count: 1 }] };
+        const { rerender } = render(filteredSidebar(props));
+        openCard(new RegExp(`^${name}`));
+        const before = snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]!;
+        for (let read = 0; read < 10; read++) {
+          rerender(filteredSidebar({ ...props, attentionReactionFacets: [{ emoji: "🔥", count: 1 }],
+            lensReactionFacets: [{ emoji: "👀", count: 1 }] }));
+        }
+        expect(snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]! - before).toBe(0);
+        // A count that moves is pushed once.
+        if (name === "Updated" || name === "Created") {
+          rerender(filteredSidebar({ ...props, lensReactionFacets: [{ emoji: "👀", count: 2 }] }));
+          expect(snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]! - before).toBe(1);
+        }
+      },
+    );
 
     describe("Updated and Created", () => {
       it("offer the owner's shared counts on both cards, from any lens", () => {
