@@ -7163,19 +7163,13 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   outline-offset: 1px;
 }
 
-/* The emoji filter under the lens switch. Its chips share the Star Map
-   filter chip's tri-state language: neutral at rest, the accent fill for
-   "show only these", and a dashed border with a struck count for "hidden",
-   because hidden is a different idea from chosen. The row wraps rather than
-   clipping, so a narrow sidebar keeps every chip reachable. */
-.emoji-filter {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: flex-start;
-  gap: 4px;
-  margin: 8px var(--sidebar-masthead-pull) 0;
-}
-
+/* The emoji filter. Its chips sit on the Attention card (`.emoji-filter-card`)
+   and, while a selection is active, on the line over the Attention list
+   (`.emoji-filter-active`). They share the Star Map filter chip's tri-state
+   language: neutral at rest, the accent fill for "show only these", and a
+   dashed border with a struck count for "hidden", because hidden is a
+   different idea from chosen. Chips wrap rather than clip, so a narrow
+   card or sidebar keeps every chip reachable. */
 .emoji-filter__chips {
   display: flex;
   flex: 1 1 auto;
@@ -7183,6 +7177,45 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   align-items: center;
   gap: 4px;
   min-width: 0;
+}
+
+/* The card's section: a label line with Clear, then the chips. The card's
+   sections already carry the divider and spacing. */
+.emoji-filter-card {
+  gap: 6px;
+}
+
+.emoji-filter-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 20px;
+}
+
+.emoji-filter-card__label {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.emoji-filter-card .emoji-filter__clear {
+  height: 20px;
+}
+
+/* The line over a filtered Attention list: the scope strip's box, holding
+   the selected chips and Clear. */
+.emoji-filter-active {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 6px var(--sidebar-lane-inset) 2px;
+  padding: 3px 3px 3px 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
 }
 
 .emoji-filter__chip {

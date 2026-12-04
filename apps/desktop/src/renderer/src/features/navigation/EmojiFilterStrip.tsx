@@ -12,7 +12,7 @@ import {
   type NavigationReactionFilterState,
 } from "@pwragent/shared/navigation-reaction-filter";
 
-/** Chips the strip shows before the rest fold behind "+N". */
+/** Chips the card shows before the rest fold behind "+N". */
 export const EMOJI_FILTER_STRIP_LIMIT = 4;
 
 export type EmojiFilterStripModel = {
@@ -29,7 +29,7 @@ export type EmojiFilterStripModel = {
 };
 
 /**
- * Which chips sit in the strip. The most-used emoji come first, in the
+ * Which chips sit on the card. The most-used emoji come first, in the
  * owner's order, and that order never depends on the selection: the counts
  * are taken before the emoji filter, so a click never moves a chip from
  * under the pointer. An emoji the filter names always has a chip, even past
@@ -57,35 +57,65 @@ export function emojiFilterStripModel(
   };
 }
 
-/** Whether the strip has anything to offer: an emoji in the lens, or a filter to clear. */
-export function emojiFilterStripVisible(
-  facets: readonly NavigationReactionFacet[],
-  filter: NavigationReactionFilter | undefined,
-): boolean {
-  return facets.length > 0 || isNavigationReactionFilterActive(filter);
-}
-
 /**
- * The emoji filter under the lens switch. Each chip is tri-state, like the
- * Star Map's: the first click shows only threads with that emoji, more
- * includes add with OR, the second click hides them instead, and the third
- * stops filtering on it. Clear drops every selection at once.
+ * The Attention card's emoji chips. Each is tri-state, like the Star Map's:
+ * the first click shows only threads with that emoji, more includes add with
+ * OR, the second click hides them instead, and the third stops filtering on
+ * it. Clear drops every selection at once.
+ *
+ * The card's controls stay out of the Tab order and keep focus on the tab
+ * that opened it, as its scope rows do (`keepFocusOnTrigger` in
+ * AttentionSignals): the strip over the list is the keyboard's way to change
+ * or clear a selection. Unlike a scope row, a chip leaves the card open, so
+ * the three-click cycle and several includes happen in one visit.
  */
-export function EmojiFilterStrip(props: {
+export function EmojiFilterCardSection(props: {
   facets: readonly NavigationReactionFacet[];
   filter: NavigationReactionFilter | undefined;
   onChange: (filter: NavigationReactionFilter | undefined) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const model = emojiFilterStripModel(props.facets, props.filter);
-  const chips = expanded ? model.all : model.shown;
   const active = isNavigationReactionFilterActive(props.filter);
+  if (!props.facets.length && !active) return null;
   return (
-    <div className="emoji-filter" role="group" aria-label="Filter by emoji" data-testid="emoji-filter">
-      {/* The chips wrap in their own column so Clear keeps its place on the
-          first line instead of being the item that wraps. */}
+    <div className="attention-card__section emoji-filter-card" role="group" aria-label="Filter by emoji">
+      <div className="emoji-filter-card__header">
+        <span className="emoji-filter-card__label">Emoji</span>
+        {active ? (
+          <button
+            type="button"
+            tabIndex={-1}
+            className="emoji-filter__clear"
+            onMouseDown={keepFocus}
+            onClick={() => props.onChange(undefined)}
+          >
+            Clear
+          </button>
+        ) : null}
+      </div>
+      <EmojiFilterChips {...props} inert />
+    </div>
+  );
+}
+
+/**
+ * The line over a filtered Attention list: the emoji it is filtered by, each
+ * still a chip that cycles, and Clear. It exists only while a selection does,
+ * as the scope strip does, and it is the keyboard's way to the filter, since
+ * the card's chips stay out of the Tab order.
+ */
+export function EmojiFilterActiveStrip(props: {
+  facets: readonly NavigationReactionFacet[];
+  filter: NavigationReactionFilter | undefined;
+  onChange: (filter: NavigationReactionFilter | undefined) => void;
+}) {
+  if (!isNavigationReactionFilterActive(props.filter)) return null;
+  const counts = new Map(props.facets.map((facet) => [navigationReactionKey(facet.emoji), facet.count]));
+  const selected = navigationReactionFilterEmoji(props.filter)
+    .map((emoji) => ({ emoji, count: counts.get(navigationReactionKey(emoji)) ?? 0 }));
+  return (
+    <div className="emoji-filter-active" role="group" aria-label="Emoji filter" data-testid="emoji-filter">
       <div className="emoji-filter__chips">
-        {chips.map((facet) => (
+        {selected.map((facet) => (
           <EmojiFilterChip
             key={navigationReactionKey(facet.emoji)}
             facet={facet}
@@ -93,21 +123,50 @@ export function EmojiFilterStrip(props: {
             onCycle={() => props.onChange(cycleNavigationReactionFilter(props.filter, facet.emoji))}
           />
         ))}
-        {model.folded.length ? (
-          <button
-            type="button"
-            className="emoji-filter__chip emoji-filter__more"
-            aria-expanded={expanded}
-            aria-label={expanded ? "Show fewer emoji" : `Show ${model.folded.length} more emoji`}
-            onClick={() => setExpanded((open) => !open)}
-          >
-            {expanded ? "Less" : `+${model.folded.length}`}
-          </button>
-        ) : null}
       </div>
-      {active ? (
-        <button type="button" className="emoji-filter__clear" onClick={() => props.onChange(undefined)}>
-          Clear
+      <button type="button" className="emoji-filter__clear" onClick={() => props.onChange(undefined)}>
+        Clear
+      </button>
+    </div>
+  );
+}
+
+/** A press on a card control leaves focus on the tab that opened the card. */
+function keepFocus(event: { preventDefault: () => void }): void {
+  event.preventDefault();
+}
+
+function EmojiFilterChips(props: {
+  facets: readonly NavigationReactionFacet[];
+  filter: NavigationReactionFilter | undefined;
+  onChange: (filter: NavigationReactionFilter | undefined) => void;
+  inert?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const model = emojiFilterStripModel(props.facets, props.filter);
+  const chips = expanded ? model.all : model.shown;
+  return (
+    <div className="emoji-filter__chips">
+      {chips.map((facet) => (
+        <EmojiFilterChip
+          key={navigationReactionKey(facet.emoji)}
+          facet={facet}
+          state={navigationReactionFilterState(props.filter, facet.emoji)}
+          inert={props.inert}
+          onCycle={() => props.onChange(cycleNavigationReactionFilter(props.filter, facet.emoji))}
+        />
+      ))}
+      {model.folded.length ? (
+        <button
+          type="button"
+          tabIndex={props.inert ? -1 : undefined}
+          className="emoji-filter__chip emoji-filter__more"
+          aria-expanded={expanded}
+          aria-label={expanded ? "Show fewer emoji" : `Show ${model.folded.length} more emoji`}
+          onMouseDown={props.inert ? keepFocus : undefined}
+          onClick={() => setExpanded((open) => !open)}
+        >
+          {expanded ? "Less" : `+${model.folded.length}`}
         </button>
       ) : null}
     </div>
@@ -117,6 +176,7 @@ export function EmojiFilterStrip(props: {
 function EmojiFilterChip(props: {
   facet: NavigationReactionFacet;
   state: NavigationReactionFilterState;
+  inert?: boolean;
   onCycle: () => void;
 }) {
   const { facet, state } = props;
@@ -131,9 +191,11 @@ function EmojiFilterChip(props: {
   return (
     <button
       type="button"
+      tabIndex={props.inert ? -1 : undefined}
       className={`emoji-filter__chip emoji-filter__chip--${state}`}
       aria-label={label}
       data-emoji-filter-state={state}
+      onMouseDown={props.inert ? keepFocus : undefined}
       onClick={props.onCycle}
     >
       {state === "exclude" ? (

@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { NavigationReactionFacet } from "@pwragent/shared/contracts/navigation";
 import { cycleNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
-import { emojiFilterStripModel, emojiFilterStripVisible } from "../EmojiFilterStrip";
+import { emojiFilterStripModel } from "../EmojiFilterStrip";
 
 const facets: NavigationReactionFacet[] = [
   { emoji: "👀", count: 5 }, { emoji: "🔥", count: 4 }, { emoji: "✅", count: 2 },
@@ -20,8 +20,6 @@ it("keeps the top chips in place, appends selected emoji past the limit, and fol
 it("keeps a chip, at 0, for a selected emoji no thread carries", () => {
   const model = emojiFilterStripModel(facets.slice(0, 2), { include: ["🦄"] });
   expect(model.shown.at(-1)).toEqual({ emoji: "🦄", count: 0 });
-  expect(emojiFilterStripVisible([], { include: ["🦄"] })).toBe(true);
-  expect(emojiFilterStripVisible([], undefined)).toBe(false);
 });
 
 it("never moves a chip that was already shown while the operator clicks through the strip", () => {

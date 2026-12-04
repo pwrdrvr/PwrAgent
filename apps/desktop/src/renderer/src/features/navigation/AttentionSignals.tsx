@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
-import type { NavigationAttentionScope } from "@pwragent/shared/contracts/navigation";
+import type {
+  NavigationAttentionScope,
+  NavigationReactionFacet,
+  NavigationReactionFilter,
+} from "@pwragent/shared/contracts/navigation";
+import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
 import { SignalCount } from "../../components/SignalCount";
 import { BanIcon, HelpCircleIcon, PlanIcon, ShieldIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
+import { EmojiFilterCardSection } from "./EmojiFilterStrip";
 import {
   formatActiveThreadCount,
   formatLocalActiveThreadCount,
@@ -319,6 +325,16 @@ export type AttentionCardOptions = {
     selected?: NavigationAttentionScope;
     onSelect: (scope: NavigationAttentionScope | undefined) => void;
   };
+  /**
+   * The emoji Attention's members carry, as tri-state chips that narrow the
+   * lens. The sidebar's tab passes it with `scopes`; the section is drawn
+   * only when some member carries an emoji or a selection is active.
+   */
+  reactions?: {
+    facets: readonly NavigationReactionFacet[];
+    filter?: NavigationReactionFilter;
+    onChange: (filter: NavigationReactionFilter | undefined) => void;
+  };
 };
 
 /**
@@ -413,6 +429,13 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
           ))}
         </div>
       ) : null}
+      {props.reactions ? (
+        <EmojiFilterCardSection
+          facets={props.reactions.facets}
+          filter={props.reactions.filter}
+          onChange={props.reactions.onChange}
+        />
+      ) : null}
       {props.footer && scopes ? (
         <div className="attention-card__footer attention-card__footer--pick">
           <button
@@ -420,7 +443,11 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
             tabIndex={-1}
             className="attention-card__show-all"
             onMouseDown={keepFocusOnTrigger}
-            onClick={() => scopes.onSelect(undefined)}
+            onClick={() => {
+              // All of Attention: no scope and no emoji selection.
+              if (isNavigationReactionFilterActive(props.reactions?.filter)) props.reactions?.onChange(undefined);
+              scopes.onSelect(undefined);
+            }}
           >
             {props.footer}
           </button>
@@ -516,6 +543,11 @@ export function useAttentionHoverCard(
   // rebuild the card (and push it into an open portal) on every render.
   const onSelectScopeRef = useRef(props.scopes?.onSelect);
   onSelectScopeRef.current = props.scopes?.onSelect;
+  const reactionFacets = props.reactions?.facets;
+  const reactionFilter = props.reactions?.filter;
+  const onReactionChangeRef = useRef(props.reactions?.onChange);
+  onReactionChangeRef.current = props.reactions?.onChange;
+  const hasReactions = props.reactions !== undefined;
   const pickable = props.scopes !== undefined;
   // Built only when its data moves, not on every render of a host that
   // re-renders per streamed item (the tab) or per pan frame (the map chip):
@@ -542,6 +574,11 @@ export function useAttentionHoverCard(
           selected: selectedScope,
           onSelect: (scope) => onSelectScopeRef.current?.(scope),
         } : undefined}
+        reactions={hasReactions ? {
+          facets: reactionFacets ?? [],
+          filter: reactionFilter,
+          onChange: (filter) => onReactionChangeRef.current?.(filter),
+        } : undefined}
       />
     ),
     [
@@ -561,6 +598,9 @@ export function useAttentionHoverCard(
       footer,
       pickable,
       selectedScope,
+      hasReactions,
+      reactionFacets,
+      reactionFilter,
     ],
   );
   const pushedCardRef = useRef<ReactNode>(undefined);

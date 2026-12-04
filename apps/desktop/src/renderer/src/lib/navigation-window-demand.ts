@@ -46,9 +46,9 @@ export function lensHasPinnedGroup(browseMode: string, pinnedThreadsOnTop: boole
   return pinnedThreadsOnTop && (browseMode === "inbox" || browseMode === "recents");
 }
 
-/** The lenses the emoji strip narrows. Directories and Drafts keep their own shapes. */
-export function lensFiltersByReaction(browseMode: string): browseMode is "attention" | "inbox" | "recents" {
-  return browseMode === "attention" || browseMode === "inbox" || browseMode === "recents";
+/** The emoji filter lives on the Attention card and narrows Attention alone. */
+export function lensFiltersByReaction(browseMode: string): browseMode is "attention" {
+  return browseMode === "attention";
 }
 
 /** The Settled section starts folded: open only by an explicit choice, here or saved on the owner. */
@@ -98,7 +98,7 @@ export function buildNavigationWindowDemand(params: {
   pinnedThreadsOnTop?: boolean;
   /** Attention narrowed to one kind of member; ignored by every other lens. */
   attentionScope?: NavigationAttentionScope;
-  /** The emoji strip's selection; narrows Attention, Updated and Created only. */
+  /** The Attention card's emoji selection; ignored by every other lens. */
   reactionFilter?: NavigationReactionFilter;
 }): Map<string, NavigationQueryRequest> {
   const demand = new Map<string, NavigationQueryRequest>();

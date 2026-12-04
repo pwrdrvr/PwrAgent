@@ -30,7 +30,6 @@ export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type { NavigationAttentionScope, NavigationReactionFilter, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
-import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
 import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
   formatDirectoryDisplayLabel,
@@ -3628,9 +3627,9 @@ export function useThreadNavigation(
   attentionScope?: NavigationAttentionScope;
   /** Opens Attention narrowed to `scope`, or the whole queue when undefined. */
   setAttentionScope: (scope: NavigationAttentionScope | undefined) => void;
-  /** The emoji strip's selection, while the shown lens is one it narrows. */
+  /** Attention's emoji selection, from the Attention card; undefined on other lenses. */
   reactionFilter?: NavigationReactionFilter;
-  /** Replaces the emoji selection; undefined clears it. */
+  /** Opens Attention narrowed by `filter`, or clears the selection when undefined. */
   setReactionFilter: (filter: NavigationReactionFilter | undefined) => void;
   selectThread: (thread: NavigationThreadSummary) => void;
   markThreadsSeen: (threads: NavigationThreadSummary[]) => Promise<void>;
@@ -3860,10 +3859,10 @@ export function useThreadNavigation(
   // operator did not ask to hide.
   const [attentionScope, setAttentionScopeState] = useRecoverableState<NavigationAttentionScope | undefined>(
     "navigation.attentionScope", undefined);
-  // Window-local and never persisted, for the same reason. Unlike the scope
-  // it survives a lens switch: the strip is one filter over Attention,
-  // Updated and Created, and Directories and Drafts simply leave it unused.
-  const [reactionFilter, setReactionFilter] = useRecoverableState<NavigationReactionFilter | undefined>(
+  // Attention's emoji selection, from the Attention card's chips. Window-local
+  // and never persisted for the same reason, and like the scope it is cleared
+  // by choosing a lens.
+  const [reactionFilter, setReactionFilterState] = useRecoverableState<NavigationReactionFilter | undefined>(
     "navigation.reactionFilter", undefined);
   const [pinnedGroupCollapsed, setPinnedGroupCollapsedState] = useRecoverableState<boolean>(
     "navigation.pinnedGroupCollapsed", readBridgedPinnedGroupCollapsed);
@@ -4267,10 +4266,11 @@ export function useThreadNavigation(
     const normalized = normalizeBrowseMode(nextBrowseMode);
     setBrowseMode(normalized);
     setAttentionScopeState(undefined);
+    setReactionFilterState(undefined);
     void setNavigationBrowseModeRequestRef.current?.({
       browseMode: normalized,
     }).catch(() => undefined);
-  }, [setAttentionScopeState, setBrowseMode]);
+  }, [setAttentionScopeState, setBrowseMode, setReactionFilterState]);
 
   // Already on Attention, only the scope moves: the lens is persisted
   // (a state.db meta write), and re-sending the same lens on every pick
@@ -4279,6 +4279,14 @@ export function useThreadNavigation(
     if (browseMode !== "attention") updateBrowseMode("attention");
     setAttentionScopeState(scope);
   }, [browseMode, setAttentionScopeState, updateBrowseMode]);
+
+  // A chip on the card works from any lens, like the card's scope rows: it
+  // opens Attention with the selection. The lens switch clears any previous
+  // selection first, so the new one lands on a clean lens.
+  const selectReactionFilter = useCallback((filter: NavigationReactionFilter | undefined): void => {
+    if (browseMode !== "attention") updateBrowseMode("attention");
+    setReactionFilterState(filter);
+  }, [browseMode, setReactionFilterState, updateBrowseMode]);
 
   // One write per change: a reveal that finds the group already open, or a
   // repeated toggle to the same value, must not commit.
@@ -4346,22 +4354,6 @@ export function useThreadNavigation(
     () => pendingThreadStartRows(pendingThreadStarts, localFederationInstanceId),
     [localFederationInstanceId, pendingThreadStarts],
   );
-  // A thread starts with no emoji, so a filter that names any would hide it
-  // as soon as it lands. Starting a thread from this window's composer clears
-  // the filter, the way choosing a lens clears an Attention scope. Only this
-  // window's own creations count: the machine-wide start reports also carry
-  // every thread an agent or automation starts, and those must not wipe the
-  // operator's filter. The sidebar hides such a start while the filter
-  // excludes it. Creations already pending when the window mounts do not count.
-  const startingOperationIdsKey = sidebarLaunchpadCreations.map((row) => row.operationId).join("\0");
-  const seenStartingOperationIdsRef = useRef<Set<string> | undefined>(undefined);
-  useEffect(() => {
-    const ids = startingOperationIdsKey ? startingOperationIdsKey.split("\0") : [];
-    const seen = seenStartingOperationIdsRef.current;
-    seenStartingOperationIdsRef.current = new Set(ids);
-    if (!seen || !ids.some((id) => !seen.has(id))) return;
-    if (isNavigationReactionFilterActive(reactionFilter)) setReactionFilter(undefined);
-  }, [reactionFilter, setReactionFilter, startingOperationIdsKey]);
   const startingAttentionRefs = useMemo(() => {
     if (browseMode !== "attention") return undefined;
     const keys = new Set<string>();
@@ -11632,7 +11624,7 @@ export function useThreadNavigation(
     attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
     setAttentionScope: selectAttentionScope,
     reactionFilter: lensFiltersByReaction(shownBrowseMode) ? reactionFilter : undefined,
-    setReactionFilter,
+    setReactionFilter: selectReactionFilter,
     pinnedThreadsOnTop,
     pinnedGroupCollapsed,
     setPinnedGroupCollapsed,

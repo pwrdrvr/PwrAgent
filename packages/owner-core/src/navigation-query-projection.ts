@@ -97,7 +97,7 @@ export type NavigationQueryMaterialization = {
   selectionDirectory?: NavigationDirectoryRow;
   metadataDependencies?: NavigationMetadataDependencies;
   facets?: NavigationStarMapFacetCounts;
-  reactionFacets?: NavigationReactionFacet[];
+  attentionReactionFacets?: NavigationReactionFacet[];
   directories: NavigationDirectoryRow[];
   collectionKind?: "directories";
   entries: NavigationQueryEntry[];
@@ -2437,36 +2437,33 @@ function inLensBeforeReactions(
 }
 
 /**
- * The emoji a main-sidebar lens uses, Pinned group included, for the emoji
- * strip. Only the page that owns the strip carries them: the Pinned split
- * would repeat the same counts. Threads without reactions skip the
- * membership test, so the pass stays one cheap scan on a large profile.
+ * The emoji Attention's members carry, for the Attention card's chips, on the
+ * main sidebar's `directory-index` page: that page is read whatever lens is
+ * shown, which is what lets the card offer them from any tab. Threads without
+ * reactions skip the membership test, so the pass stays one cheap scan on a
+ * large profile, and an observation is immutable, so its counts are cached
+ * with it.
  */
-const lensReactionFacetCache = new WeakMap<NavigationQueryIndex, Map<string, NavigationReactionFacet[]>>();
+const attentionReactionFacetCache = new WeakMap<NavigationQueryIndex, NavigationReactionFacet[]>();
 
-function lensReactionFacets(
+function attentionReactionFacets(
   request: NavigationQueryRequest,
   index: NavigationQueryIndex,
   inSettled: (thread: NavigationThreadSummary) => boolean,
 ): NavigationReactionFacet[] | undefined {
   const query = request.query;
-  if (query.kind !== "lens" || query.roots === "pinned" || request.consumer !== "main-sidebar") return undefined;
-  // An observation is immutable, so its counts are too: every lens read of
-  // one observation (each emoji selection, Attention's retained page) shares
-  // one scan.
-  const filter = lensTextFilter(query);
-  const key = JSON.stringify([query.lens, query.attention ?? null, filter ?? null]);
-  let cached = lensReactionFacetCache.get(index);
-  const hit = cached?.get(key);
+  if (query.kind !== "directory-index" || query.keys || query.paths || query.match || query.filter?.trim()
+    || request.consumer !== "main-sidebar") return undefined;
+  const hit = attentionReactionFacetCache.get(index);
   if (hit) return hit;
+  const attention: Extract<NavigationQuery, { kind: "lens" }> = { kind: "lens", lens: "attention" };
   const lists: string[][] = [];
   for (const thread of index.threads) {
     if (!thread.reactions?.length || !isOrdinaryThread(thread)) continue;
-    if (inLensBeforeReactions(thread, query, index, inSettled, filter)) lists.push(thread.reactions);
+    if (inLensBeforeReactions(thread, attention, index, inSettled, undefined)) lists.push(thread.reactions);
   }
   const facets = countNavigationReactionFacets(lists);
-  if (!cached) lensReactionFacetCache.set(index, cached = new Map());
-  cached.set(key, facets);
+  attentionReactionFacetCache.set(index, facets);
   return facets;
 }
 
@@ -2998,11 +2995,9 @@ export function projectRetainedAttention(params: {
   const directoryGitProof = git && finishDirectoryGitProof(index, new Map(), git.paths, git.checkouts);
   const counts = snapshot?.counts ?? countsForThreads(index.threads, { index, inSettled });
   if (snapshot) snapshot.counts = counts;
-  const reactionFacets = lensReactionFacets(request, index, inSettled);
   return { rows, directoryGitProof,
     materialization: { coverage: index.coverage ?? { state: "complete" },
       counts: { ...counts }, directories: [], entries: [],
-      ...(reactionFacets ? { reactionFacets } : {}),
       queryKey: navigationQueryKey(request) } };
 }
 
@@ -3285,7 +3280,7 @@ export function projectNavigationQuery(params: {
       || (query.kind === "lens" && query.roots !== undefined)
       ? selectedThreads
       : params.index.threads;
-  const reactionFacets = lensReactionFacets(params.request, params.index, sidebarSettledResolver(prepared));
+  const reactionFacets = attentionReactionFacets(params.request, params.index, sidebarSettledResolver(prepared));
   const exactDescriptor = query.kind === "exact" && selectedThreads.length && !threadLink
     ? params.index.directories.find((directory) => directory.threadKeys.some((key) => selectedThreads[0] === threadsByLegacyKey.get(key))) : undefined;
   const descriptor = query.kind === "exact" ? exactDescriptor : scopedDirectory;
@@ -3328,7 +3323,7 @@ export function projectNavigationQuery(params: {
     // filter that page itself.
     ...(lensRootOf ? { collectionSize: selectedThreads.filter((thread) => lensRootOf(thread) === thread).length } : {}),
     ...(query.kind === "messaging-threads" ? { collectionSize: entries.length } : {}),
-    ...(reactionFacets ? { reactionFacets } : {}),
+    ...(reactionFacets ? { attentionReactionFacets: reactionFacets } : {}),
     ...(query.kind === "star-map" ? {
       facets: countNavigationStarMapFacets(
         [...new Map(params.index.threads.filter(isStarMapOwnerThread).map((thread) => [threadKey(thread), thread])).values()]

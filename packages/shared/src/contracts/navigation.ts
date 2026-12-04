@@ -2935,10 +2935,10 @@ export type NavigationQuery =
        */
       attention?: NavigationAttentionScope;
       /**
-       * Narrow the lens by emoji. The owner filters before paging, and a
-       * main-sidebar page that is not the Pinned split answers with
-       * `reactionFacets`. An older owner ignores the field; the viewer then
-       * filters the page itself, as it does for `attention`.
+       * Narrow the lens by emoji. The sidebar sends it on Attention, from the
+       * Attention card's emoji chips; the owner filters before paging. An
+       * older owner ignores the field; the viewer then filters the page
+       * itself, as it does for `attention`.
        */
       reactions?: NavigationReactionFilter;
     }
@@ -3124,11 +3124,12 @@ export type NavigationQueryPage = {
   directoryGitProof?: NavigationDirectoryGitProof;
   facets?: NavigationStarMapFacetCounts;
   /**
-   * Main-sidebar lens pages (not the Pinned split): emoji used by the whole
-   * lens, Pinned group included, counted before the emoji filter so clicking
-   * a chip never changes the counts. Most-used first.
+   * Main-sidebar `directory-index` pages: the emoji Attention's members
+   * carry, for the Attention card's chips. Counted over the whole queue,
+   * before any scope or emoji filter, so a click never changes a count; the
+   * page is always read, so the card has them from any lens. Most-used first.
    */
-  reactionFacets?: NavigationReactionFacet[];
+  attentionReactionFacets?: NavigationReactionFacet[];
   entries: NavigationQueryEntry[];
   /** Local window transport, expanded before applying owner paging semantics.
    * Negative slots consume the next changed entry. Others copy a baseline slot. */

@@ -18,7 +18,7 @@ import {
   isNavigationReactionFilterActive,
   passesNavigationReactionFilter,
 } from "@pwragent/shared/navigation-reaction-filter";
-import { EmojiFilterStrip, emojiFilterStripVisible } from "./EmojiFilterStrip";
+import { EmojiFilterActiveStrip } from "./EmojiFilterStrip";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { useThreadPullRequestAttachments } from "../../lib/useThreadPullRequestAttachments";
 import {
@@ -587,9 +587,9 @@ type SidebarProps = {
    * rows. Absent, the card stays a plain readout.
    */
   onAttentionScopeChange?: (scope: NavigationAttentionScope | undefined) => void;
-  /** The emoji strip's selection over Attention, Updated and Created. */
+  /** Attention's emoji selection, from the Attention card's chips. */
   reactionFilter?: NavigationReactionFilter;
-  /** Absent, the strip is not drawn. */
+  /** Absent, the Attention card offers no emoji chips. */
   onReactionFilterChange?: (filter: NavigationReactionFilter | undefined) => void;
   onCreateThread: () => Promise<void>;
   onCreateThreadWithoutDirectory?: () => Promise<void>;
@@ -1429,7 +1429,7 @@ function SidebarContent(props: SidebarProps) {
     result: {
       visibleKeys: string[];
       order: ReturnType<typeof readNavigationPresentationOrder>;
-      reactionFacets: NavigationReactionFacet[];
+      attentionReactionFacets: readonly NavigationReactionFacet[];
     };
   } | undefined>(undefined);
   const sidebarPageState = useMemo(() => {
@@ -1504,9 +1504,10 @@ function SidebarContent(props: SidebarProps) {
       });
     };
     const scopedKeys = [...keys].filter(inScope);
-    // The owner's counts cover the whole lens, off-page rows included. An
-    // owner that predates the strip sends none, so count what is loaded.
-    const ownerFacets = lensFiltersByReaction(props.browseMode) ? resources?.get("lens")?.state.page?.reactionFacets : undefined;
+    // The card's counts cover all of Attention, off-page rows included, from
+    // the index page every lens reads. An owner that predates them sends
+    // none; on Attention itself, count what is loaded instead.
+    const ownerFacets = resources?.get("directory-index")?.state.page?.attentionReactionFacets;
     const result = {
       // An owner that predates the emoji filter answers with the whole lens.
       visibleKeys: reactionFilter
@@ -1514,8 +1515,8 @@ function SidebarContent(props: SidebarProps) {
           || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter))
         : scopedKeys,
       order: readNavigationPresentationOrder(resources ?? new Map()),
-      reactionFacets: ownerFacets ?? (lensFiltersByReaction(props.browseMode)
-        ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : []),
+      attentionReactionFacets: ownerFacets ?? (lensFiltersByReaction(props.browseMode)
+        ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
     };
     resourcePagesRef.current = {
       pagesById,
@@ -4588,6 +4589,9 @@ function SidebarContent(props: SidebarProps) {
                     onSelect={() => props.onBrowseModeChange(mode)}
                     scope={attentionScope}
                     onSelectScope={props.onAttentionScopeChange}
+                    reactionFacets={sidebarPageState.attentionReactionFacets}
+                    reactionFilter={reactionFilter}
+                    onReactionFilterChange={onReactionFilterChange}
                   />
                 ) : (
                   <LensTab
@@ -4630,15 +4634,6 @@ function SidebarContent(props: SidebarProps) {
             ) : null}
           </div>
 
-          {onReactionFilterChange && lensFiltersByReaction(props.browseMode)
-            && emojiFilterStripVisible(sidebarPageState.reactionFacets, reactionFilter) ? (
-              <EmojiFilterStrip
-                facets={sidebarPageState.reactionFacets}
-                filter={reactionFilter}
-                onChange={onReactionFilterChange}
-              />
-            ) : null}
-
           {projectIndexShown && onProjectIndexWidthChange ? (
             <ProjectIndex
               projects={projectIndexEntries}
@@ -4669,6 +4664,13 @@ function SidebarContent(props: SidebarProps) {
                 scope={attentionScope}
                 count={attentionScopeCount(attentionScope, attentionCounts)}
                 onShowAll={() => props.onAttentionScopeChange?.(undefined)}
+              />
+            ) : null}
+            {reactionFilter && onReactionFilterChange ? (
+              <EmojiFilterActiveStrip
+                facets={sidebarPageState.attentionReactionFacets}
+                filter={reactionFilter}
+                onChange={onReactionFilterChange}
               />
             ) : null}
             {props.browseMode === "drafts" && renderedThreads.length > 0 && Boolean(props.unassignedThreadDraftCount) ? (
@@ -6361,6 +6363,8 @@ function useLingeringRemoteActiveSignal(count: number): boolean {
   return count > 0 || lingering;
 }
 
+const NO_REACTION_FACETS: readonly NavigationReactionFacet[] = [];
+
 /** The card's number for `scope`: what the narrowed list holds. */
 function attentionScopeCount(
   scope: NavigationAttentionScope,
@@ -6468,6 +6472,12 @@ function AttentionLensTab(props: {
    * from the tab to a row.
    */
   onSelectScope?: (scope: NavigationAttentionScope | undefined) => void;
+  /** The emoji Attention's members carry, for the card's chips. */
+  reactionFacets?: readonly NavigationReactionFacet[];
+  /** The emoji selection, while Attention is the active lens. */
+  reactionFilter?: NavigationReactionFilter;
+  /** Narrows Attention by emoji from the card. Absent, the card has no chips. */
+  onReactionFilterChange?: (filter: NavigationReactionFilter | undefined) => void;
 }) {
   const keybindings = useKeybindings();
   const shortcut = chordLabelFor(keybindings, LENS_KEYBINDING_ACTIONS.attention);
@@ -6498,6 +6508,14 @@ function AttentionLensTab(props: {
         onSelectScope?.(scope);
       },
     } : undefined,
+    // The card stays open through chip clicks: a selection is often several
+    // clicks (two includes, or include then exclude), and each one is pushed
+    // into the open card through its memo.
+    reactions: pickable && props.onReactionFilterChange ? {
+      facets: props.reactionFacets ?? NO_REACTION_FACETS,
+      filter: props.active ? props.reactionFilter : undefined,
+      onChange: props.onReactionFilterChange,
+    } : undefined,
     interactive: pickable ? {
       onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
       onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
@@ -6524,7 +6542,8 @@ function AttentionLensTab(props: {
   const accessibleName = `${browseModeLabels.attention}, ${describeAttentionCounts(
     counts,
     formatReviewThreadCount,
-  )}${scope ? `, showing ${ATTENTION_SCOPE_LABELS[scope].toLowerCase()} only` : ""}`;
+  )}${scope ? `, showing ${ATTENTION_SCOPE_LABELS[scope].toLowerCase()} only` : ""}${
+    props.active && props.reactionFilter ? ", filtered by emoji" : ""}`;
 
   return (
     <>

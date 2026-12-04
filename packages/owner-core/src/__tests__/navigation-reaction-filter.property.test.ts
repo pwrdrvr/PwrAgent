@@ -63,18 +63,19 @@ function check(nodes: Spec[], selection: NavigationReactionFilter): void {
     const whole = read(index, { kind: "lens", lens });
     const filtered = read(index, { kind: "lens", lens, reactions: selection });
     expect(ids(filtered), lens).toEqual(ids(whole).filter((id) => admits(carried(id), selection)));
-    // Counted before the emoji filter, so a click never moves a number.
-    const expected = new Map<string, number>();
-    for (const id of ids(whole)) for (const emoji of carried(id)) expected.set(emoji, (expected.get(emoji) ?? 0) + 1);
-    expect(new Map(filtered.reactionFacets?.map((facet) => [facet.emoji, facet.count])), lens).toEqual(expected);
-    expect(filtered.reactionFacets, lens).toEqual(whole.reactionFacets);
-    if (lens === "attention") continue;
+    if (lens === "attention") {
+      // The card's counts ride the always-read index page: every Attention
+      // member carrying each emoji, whatever is selected.
+      const expected = new Map<string, number>();
+      for (const id of ids(whole)) for (const emoji of carried(id)) expected.set(emoji, (expected.get(emoji) ?? 0) + 1);
+      const facets = read(index, { kind: "directory-index" }).attentionReactionFacets;
+      expect(new Map(facets?.map((facet) => [facet.emoji, facet.count]))).toEqual(expected);
+      continue;
+    }
     for (const roots of ["pinned", "unpinned"] as const) {
       const split = read(index, { kind: "lens", lens, roots, reactions: selection });
       expect(ids(split), `${lens} ${roots}`)
         .toEqual(ids(read(index, { kind: "lens", lens, roots })).filter((id) => admits(carried(id), selection)));
-      // Only the list's page owns the strip; the Pinned page would repeat it.
-      expect(split.reactionFacets, `${lens} ${roots}`).toEqual(roots === "pinned" ? undefined : filtered.reactionFacets);
     }
   }
 }
@@ -101,7 +102,6 @@ it("filters the retained Attention page the sidebar reads incrementally", async 
     const members = nodes.flatMap((node, position) => (node.unread || node.turn) && admits(node.reactions, selection)
       ? [`thread-${position}`] : []);
     expect(ids(page).sort()).toEqual(members.sort());
-    expect(page.reactionFacets).toEqual(read(index, { kind: "lens", lens: "attention" }).reactionFacets);
   }), { numRuns: 25 });
 });
 
@@ -121,7 +121,8 @@ it("lists a thread in a filtered Updated lens as soon as it gains the emoji", ()
   const next = replaceNavigationQueryRows(first, new Map([[1, { ...first.threads[1]!, reactions: ["👀"] }]]), new Set(), 2, new Map());
   const after = projectNavigationQuery({ index: next, request, entrySources: { entries: new WeakMap() }, previousSources });
   expect(ids(after)).toEqual(["thread-0", "thread-1"]);
-  expect(after.reactionFacets).toEqual([{ emoji: "👀", count: 2 }]);
+  expect(projectNavigationQuery({ index: next, request: { ...request, query: { kind: "directory-index" } } })
+    .attentionReactionFacets).toEqual([]);
 });
 
 it("refuses a malformed emoji filter", async () => {
@@ -156,4 +157,20 @@ it("draws a matching child as its own row when the emoji filter leaves out its p
   // Unfiltered, the child stays in its parent's tray.
   expect(read(index, { kind: "lens", lens: "inbox" }).entries.find(({ row }) => row.id === "thread-1")?.placement.kind)
     .toBe("child");
+});
+
+it("counts the card's emoji over Attention alone, from the index page every lens reads", () => {
+  const nodes: Spec[] = [
+    { reactions: ["👀"], pinned: false, unread: true, turn: false, updatedAt: 3, createdAt: 1 },
+    { reactions: ["👀", "🔥"], pinned: false, unread: false, turn: true, updatedAt: 2, createdAt: 2 },
+    // Out of Attention: idle and read. Its emoji are not the card's.
+    { reactions: ["🧊"], pinned: false, unread: false, turn: false, updatedAt: 1, createdAt: 3 },
+  ];
+  const index: NavigationQueryIndex = { threads: nodes.map(thread), directories: [] };
+  expect(read(index, { kind: "directory-index" }).attentionReactionFacets)
+    .toEqual([{ emoji: "👀", count: 2 }, { emoji: "🔥", count: 1 }]);
+  // Lens pages and other consumers carry none.
+  expect(read(index, { kind: "lens", lens: "attention" }).attentionReactionFacets).toBeUndefined();
+  expect(projectNavigationQuery({ index, request: { protocol: 2, consumer: "agent-tool", inventory: "owner",
+    query: { kind: "directory-index" }, pageSize: 100 } }).attentionReactionFacets).toBeUndefined();
 });

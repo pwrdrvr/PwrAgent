@@ -536,7 +536,8 @@ function pageBase(params: {
     ...(generation.materialization.directoryMatch ? { directoryMatch: generation.materialization.directoryMatch } : {}),
     ...(generation.materialization.selectionDirectory ? { selectionDirectory: generation.materialization.selectionDirectory } : {}),
     ...(generation.materialization.facets ? { facets: generation.materialization.facets } : {}),
-    ...(generation.materialization.reactionFacets ? { reactionFacets: generation.materialization.reactionFacets } : {}),
+    ...(generation.materialization.attentionReactionFacets
+      ? { attentionReactionFacets: generation.materialization.attentionReactionFacets } : {}),
   };
 }
 
