@@ -136,12 +136,13 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
     };
   }, []);
 
-  // Keyboard focus on a row, read live so a row that remounted with focus
-  // never leaves a stale hold.
-  const keyboardFocusRestsOnRow = useCallback(
-    () => keyboardInputRef.current && isTimelineRowFocus(scrollRef.current),
-    [],
-  );
+  // Keyboard focus on a row, or in a menu a row opened (a PR chip's), read
+  // live so a row that remounted with focus never leaves a stale hold.
+  const keyboardFocusRestsOnRow = useCallback(() => {
+    const grid = scrollRef.current;
+    const active = grid?.ownerDocument.activeElement ?? null;
+    return keyboardInputRef.current && (isTimelineRowTarget(grid, active) || isMenuTarget(active));
+  }, []);
 
   // Stale-while-revalidate: record observed transitions in memory immediately,
   // and defer cross-group reorders while the pointer or keyboard focus rests
@@ -231,8 +232,13 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
 
   const showPointerCard = useCallback(() => {
     const pointer = pointerCardRef.current;
-    if (pointer && !pointer.onChip) showTooltip(pointer.target, <TimelineHoverCard item={pointer.item} />);
-    else hideTooltip();
+    if (pointer && !pointer.onChip) {
+      // The latest row data: a refresh that kept the row in place may have changed it.
+      const item = rowsByKeyRef.current.get(pointer.item.row.key) ?? pointer.item;
+      showTooltip(pointer.target, <TimelineHoverCard item={item} />);
+    } else {
+      hideTooltip();
+    }
   }, [hideTooltip, showTooltip]);
 
   const showKeyboardFocusCard = useCallback(() => {
@@ -300,14 +306,24 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
     setFocusedKey((prev) => (prev === rowKey ? null : prev));
   }, []);
 
-  // Focus leaving anything in a row (its select button or PR chip). The card
-  // falls back to the pointer's row; focus arriving elsewhere in the rows
-  // replaces it next. A move to another row (arrow keys, Tab) keeps a held
-  // refresh held, like the pointer; focus leaving the rows applies it unless
-  // the pointer still rests on one.
-  const handleRowFocusOut = useCallback((nextTarget: EventTarget | null) => {
+  // Focus leaving anything in a row (its select button or PR chip), or a menu
+  // a row opened. The card falls back to the pointer's row; focus arriving
+  // elsewhere in the rows replaces it next. A move to another row (arrow
+  // keys, Tab) or into a PR chip's menu keeps a held refresh held, like the
+  // pointer, and so does the window losing focus: that blur has no next
+  // target and leaves focus on the element it left, where a real move clears
+  // it first. Focus leaving the rows applies it unless the pointer still
+  // rests on one.
+  const handleRowFocusOut = useCallback((nextTarget: EventTarget | null, leaving: EventTarget) => {
     showPointerCard();
-    if (pointerHoveredKeyRef.current === null && !isTimelineRowTarget(scrollRef.current, nextTarget)) {
+    const grid = scrollRef.current;
+    const windowBlur = nextTarget === null && grid?.ownerDocument.activeElement === leaving;
+    if (
+      pointerHoveredKeyRef.current === null
+      && !isTimelineRowTarget(grid, nextTarget)
+      && !isMenuTarget(nextTarget)
+      && !windowBlur
+    ) {
       applyHeldSnapshot();
     }
   }, [applyHeldSnapshot, showPointerCard]);
@@ -657,11 +673,14 @@ const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: Fac
   );
 });
 
-const MODIFIER_KEYS = new Set(["Alt", "Control", "Meta", "Shift"]);
+const MODIFIER_KEYS = new Set(["Alt", "AltGraph", "CapsLock", "Control", "Fn", "Meta", "Shift"]);
 
-/** Whether focus rests on a row (its select button or PR chip) of the Timeline grid `grid`. */
-function isTimelineRowFocus(grid: HTMLElement | null): boolean {
-  return isTimelineRowTarget(grid, grid?.ownerDocument.activeElement ?? null);
+/**
+ * Whether `target` lies in a menu popup, such as a PR chip's context menu: a
+ * portal on `document.body`, outside the grid, that a row opened.
+ */
+function isMenuTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("[role='menu']") !== null;
 }
 
 /** Whether `target` lies on a row or lane of the Timeline grid `grid`. */
@@ -680,7 +699,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
   onPointerLeave: (rowKey: string, nextTarget: EventTarget | null) => void;
   onFocusRow: (item: FactoryTimelineRow, target: HTMLElement) => void;
   onBlurRow: (rowKey: string) => void;
-  onFocusOut: (nextTarget: EventTarget | null) => void;
+  onFocusOut: (nextTarget: EventTarget | null, leaving: EventTarget) => void;
   onChipHover: (item: FactoryTimelineRow, hovered: boolean) => void;
   onChipFocus: () => void;
 }) {
@@ -728,7 +747,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
       onFocus={(event) => {
         if (event.target instanceof Element && event.target.closest("[data-factory-pr-chip]")) onChipFocus();
       }}
-      onBlur={(event) => onFocusOut(event.relatedTarget)}
+      onBlur={(event) => onFocusOut(event.relatedTarget, event.target)}
     >
       <PullRequestIcon size={14} className="factory-timeline__row-icon" />
       <button

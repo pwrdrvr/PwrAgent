@@ -521,6 +521,86 @@ describe("FactoryTimelineView", () => {
     expect(screen.getByRole("button", { name: /^Failing \/ Conflicts\b/ })).toBeInTheDocument();
   });
 
+  // #431 moving from Ready to Failing: a refresh the Timeline holds while the
+  // pointer or keyboard focus rests on the rows.
+  const regroup431 = (rows: FactoryRow[]): FactoryRow[] => rows.map((r) =>
+    r.pr?.number === 431
+      ? {
+          ...r,
+          lane: "Needs you" as const,
+          reason: "Checks failed",
+          pr: { ...r.pr, activity: { ...r.pr.activity, checks: "failed" as const } },
+        }
+      : r,
+  );
+  const timelineAt = (rows: FactoryRow[], observedAt: number) => (
+    <FactoryTimelineView rows={rows} observedAt={observedAt} onSelect={vi.fn()} onOpenThread={vi.fn()} />
+  );
+
+  // Switching apps blurs the focused row but leaves focus on it, so the held
+  // refresh must wait: applying it would remount the row and drop focus.
+  it("keeps a refresh held under keyboard focus while the window is in the background", () => {
+    const initialRows = makeRichBoardRows();
+    const { rerender } = render(timelineAt(initialRows, ANCHOR_MS));
+    const readyRow = screen.getByRole("button", { name: /Cache resolved feature flags per request/ });
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => { readyRow.focus(); });
+    act(() => { rerender(timelineAt(regroup431(initialRows), ANCHOR_MS + 30_000)); });
+    expect(screen.getByRole("button", { name: /^Ready, not queued\b/ })).toBeInTheDocument();
+
+    // The window's blur: no next target, and focus stays on the row.
+    fireEvent.focusOut(readyRow, { relatedTarget: null });
+    expect(screen.getByRole("button", { name: /^Ready, not queued\b/ })).toBeInTheDocument();
+    expect(readyRow).toHaveFocus();
+  });
+
+  // A PR chip's context menu is a portal outside the grid: keyboard focus
+  // moving into it must not apply the held refresh, which would remount the
+  // chip's row and close the menu.
+  it("keeps a refresh held while keyboard focus is in a PR chip's menu", () => {
+    const initialRows = makeRichBoardRows();
+    const { rerender } = render(timelineAt(initialRows, ANCHOR_MS));
+    const chip = screen.getByRole("button", { name: /Cache resolved feature flags per request/ })
+      .closest(".factory-timeline__row")!
+      .querySelector<HTMLElement>(".pr-chip")!;
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => { chip.focus(); });
+    act(() => { rerender(timelineAt(regroup431(initialRows), ANCHOR_MS + 30_000)); });
+
+    fireEvent.keyDown(chip, { key: "ContextMenu" });
+    fireEvent.contextMenu(chip);
+    const menu = screen.getByRole("menu");
+    act(() => { within(menu).getAllByRole("menuitem")[0]!.focus(); });
+    expect(menu).toContainElement(document.activeElement as HTMLElement);
+    expect(screen.getByRole("button", { name: /^Ready, not queued\b/ })).toBeInTheDocument();
+
+    // A later refresh holds too, and the menu stays open.
+    act(() => { rerender(timelineAt(regroup431(initialRows), ANCHOR_MS + 60_000)); });
+    expect(screen.getByRole("button", { name: /^Ready, not queued\b/ })).toBeInTheDocument();
+    expect(screen.getByRole("menu")).toBe(menu);
+  });
+
+  // A refresh that keeps a row in place still updates what its card shows when
+  // the card comes back after the pointer leaves the PR chip.
+  it("shows the latest row data when the pointer comes back off a PR chip", () => {
+    const initialRows = makeRichBoardRows();
+    const { rerender } = render(timelineAt(initialRows, ANCHOR_MS));
+    const readyRow = screen.getByRole("button", { name: /Cache resolved feature flags per request/ });
+    const chipWrap = readyRow.closest(".factory-timeline__row")!.querySelector<HTMLElement>("[data-factory-pr-chip]")!;
+    fireEvent.mouseEnter(chipWrap);
+    expect(document.body.querySelector(".factory-timeline__hovercard")).toBeNull();
+
+    const renamed = initialRows.map((r) =>
+      r.pr?.number === 431
+        ? { ...r, title: "Cache resolved flags per tenant", pr: { ...r.pr, title: "Cache resolved flags per tenant" } }
+        : r,
+    );
+    act(() => { rerender(timelineAt(renamed, ANCHOR_MS + 30_000)); });
+    const title = screen.getByRole("button", { name: /Cache resolved flags per tenant/ });
+    fireEvent.mouseOut(chipWrap, { relatedTarget: title });
+    expect(document.body.querySelector(".factory-timeline__hovercard")).toHaveTextContent("Cache resolved flags per tenant");
+  });
+
   // Keyboard focus is a fallback for the hover card; focus a click leaves on
   // a row is not, so the card does not linger once the pointer moves away.
   it("hides the hover card when the pointer leaves a row it clicked", () => {
