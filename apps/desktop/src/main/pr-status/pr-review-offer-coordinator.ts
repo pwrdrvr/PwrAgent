@@ -88,8 +88,11 @@ export type PrReviewOfferPorts = {
    * Whether a settled review still substantially covers the moved head, by
    * the same evaluator Factory merge readiness uses, so thread PR chips and
    * the Factory board agree. Absent, only the reviewed change counts.
+   * "pending" means a Decision Model answer is still running: the PR's offer
+   * cards stay as they are, and the port re-evaluates the PR (`reevaluate`)
+   * once the answer lands, so no reconcile ever waits on a model.
    */
-  substantialCoverage?(thread: PrReviewOfferThread, pr: PrSummary, review: ThreadReview): Promise<boolean>;
+  substantialCoverage?(thread: PrReviewOfferThread, pr: PrSummary, review: ThreadReview): Promise<boolean | "pending">;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
   log?: (message: string, fields: Record<string, unknown>) => void;
@@ -118,6 +121,8 @@ export type PrReviewAssessment = {
   headSha?: string;
   /** A review covers the head, whatever CI says. */
   headCovered: boolean;
+  /** Substantial coverage is still being judged; offers wait for it. */
+  coveragePending?: boolean;
   /** Where the reviews leave the head, when they were read. */
   standing?: ReviewStanding;
   /**
@@ -431,6 +436,9 @@ export class PrReviewOfferCoordinator {
     // verified card stays put; executing it always rechecks live evidence.
     if (assessment.retryOnObservation && !assessment.stackHold && open?.kind === "merge" && open.headSha === pr.headSha
       && !withdrawMerge) return undefined;
+    // Coverage is still being judged: neither a review nor a merge offer is
+    // known to be right yet. The coverage port re-evaluates when it lands.
+    if (assessment.coveragePending && !withdrawMerge && assessment.readiness !== "closed") return undefined;
     const { readiness, reviewId, headContentId, headCovered, standing } = assessment;
     const offer = desiredPrOffer({
       prKey,
@@ -568,6 +576,7 @@ export class PrReviewOfferCoordinator {
       standing: standing.readiness,
       headSha: head!,
       headCovered: coverage.reviews.some((review) => review.coversHead),
+      ...(coverage.pending && !coverage.reviews.some((review) => review.coversHead) ? { coveragePending: true } : {}),
       ...(standing.reviewId ? { reviewId: standing.reviewId } : {}),
       ...(standing.openFindings !== undefined ? { openFindings: standing.openFindings } : {}),
       ...(coverage.headContentId ? { headContentId: coverage.headContentId } : {}),
@@ -583,7 +592,7 @@ export class PrReviewOfferCoordinator {
     thread: PrReviewOfferThread,
     pr: PrSummary,
     keyUncoveredHead: boolean,
-  ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string }> {
+  ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean }> {
     const head = pr.headSha!.toLowerCase();
     const reviews = this.ports.listReviews(thread, pr)
       // A review that never ran covers nothing, even after it is dismissed.
@@ -626,6 +635,7 @@ export class PrReviewOfferCoordinator {
     };
     const coverage: PrReviewCoverage[] = [];
     let substantialChecked = false;
+    let pending = false;
     for (const review of reviews) {
       const reviewed = review.context!.headCommit!;
       const covered = [reviewed, review.fixedThroughCommit]
@@ -657,7 +667,9 @@ export class PrReviewOfferCoordinator {
         && this.ports.substantialCoverage
       ) {
         substantialChecked = true;
-        coversHead = await this.ports.substantialCoverage(thread, pr, review).catch(() => false);
+        const substantial = await this.ports.substantialCoverage(thread, pr, review).catch(() => false);
+        pending = substantial === "pending";
+        coversHead = substantial === true;
       }
       coverage.push({
         reviewId: review.id,
@@ -672,7 +684,7 @@ export class PrReviewOfferCoordinator {
     // A review offer is keyed by change, so a rebase does not ask again.
     const anyCovers = coverage.some((entry) => entry.coversHead);
     if (!anyCovers && keyUncoveredHead) await headChange();
-    return { reviews: coverage, ...(headContentId ? { headContentId } : {}) };
+    return { reviews: coverage, ...(headContentId ? { headContentId } : {}), ...(pending ? { pending: true } : {}) };
   }
 
   /**

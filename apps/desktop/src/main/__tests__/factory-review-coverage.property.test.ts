@@ -310,6 +310,44 @@ describe("FactoryReviewCoverageRuntime", () => {
     expect(port.calls).toBe(1);
   });
 
+  it("never blocks a caller on the model: caps calls in flight and reports when each lands", async () => {
+    // Scaling regression: a serial coordinator reconcile used to wait for every
+    // PR's model answer in turn (N x latency, one call at a time).
+    let active = 0;
+    let peak = 0;
+    const gates: Array<() => void> = [];
+    const slow: ReviewCoverageDecisionPort = {
+      label: "slow",
+      ask: async (input, signal) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise<void>((resolve) => gates.push(resolve));
+        active -= 1;
+        return covering().ask(input, signal);
+      },
+    };
+    const coverage = runtime({ resolveDecisionPort: async () => slow });
+    let settled = 0;
+    const heads = Array.from({ length: 10 }, (_, index) => index.toString(16).padStart(40, "f"));
+    for (const [index, currentHead] of heads.entries()) {
+      expect(await coverage.evaluate({
+        ...request,
+        prKey: `github.com/northwind-labs/aster#${index}`,
+        currentHead,
+        waitUntil: Date.now(),
+        onSettled: () => { settled += 1; },
+      })).toMatchObject({ reasonCode: "decision_model_pending" });
+    }
+    await vi.waitFor(() => expect(gates.length).toBe(4));
+    expect(peak).toBe(4);
+    while (settled < heads.length) {
+      gates.shift()?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(peak).toBe(4);
+    expect(settled).toBe(heads.length);
+  });
+
   it("stops waiting at a shared page deadline", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });

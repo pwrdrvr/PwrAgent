@@ -61,6 +61,8 @@ const POLICY_CACHE_MS = 60_000;
 const UNAVAILABLE_RETRY_MS = 10 * 60_000;
 const DEFAULT_MODEL_WAIT_MS = 6_000;
 const MODEL_TIMEOUT_MS = 20_000;
+/** Decision Model calls in flight at once, however many PRs need one. */
+const MAX_CONCURRENT_MODEL_CALLS = 4;
 
 export interface ReviewCoverageThreadRef {
   backend: AppServerBackendKind;
@@ -133,8 +135,13 @@ export interface ReviewCoverageRequest {
    * page's added latency however many PRs need a model call.
    */
   waitUntil?: number;
-  /** Wait for the model's answer however long it takes (background callers). */
+  /** Wait for the model's answer however long it takes. */
   waitForModel?: boolean;
+  /**
+   * Called once when a Decision Model answer this read did not wait for
+   * lands, so a caller can re-evaluate instead of blocking on the model.
+   */
+  onSettled?: () => void;
 }
 
 /**
@@ -206,6 +213,8 @@ export class FactoryReviewCoverageRuntime {
     value: Promise<{ coverage?: FactoryReviewCoverageMode; alwaysHuman: readonly string[] }>;
   }>();
   private modelCalls = 0;
+  private activeAsks = 0;
+  private readonly askQueue: Array<() => void> = [];
 
   constructor(private readonly ports: FactoryReviewCoverageRuntimePorts) {}
 
@@ -298,12 +307,17 @@ export class FactoryReviewCoverageRuntime {
       ...keyInput,
       ...(request.turnCursor ? { turnCursor: request.turnCursor } : {}),
     });
+    const previous = this.latestInScope.get(scopeKey);
     const known = this.knownVerdict(request.prKey, cacheKey);
     if (known) {
-      if (known.retryAt === undefined) boundedSet(this.latestInScope, scopeKey, known, MAX_VERDICT_CACHE_ENTRIES);
+      if (known.retryAt === undefined) {
+        boundedSet(this.latestInScope, scopeKey, known, MAX_VERDICT_CACHE_ENTRIES);
+      } else if (previous) {
+        // A failed re-ask never hides a real answer for the same code.
+        return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
+      }
       return summary(known.verdict, known.reasonCode, known.reason, "decision_model");
     }
-    const previous = this.latestInScope.get(scopeKey);
     if (request.agentRunning) {
       // The head may still move; judge it once the turn ends.
       if (previous) return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
@@ -316,8 +330,13 @@ export class FactoryReviewCoverageRuntime {
         .finally(() => this.inFlight.delete(cacheKey));
       this.inFlight.set(cacheKey, job);
     }
+    const notifyWhenSettled = () => {
+      const onSettled = request.onSettled;
+      if (onSettled) void job.then(() => onSettled(), () => onSettled());
+    };
     // Same code, newer turns: keep serving the last answer while re-asking.
     if (previous && !request.waitForModel) {
+      notifyWhenSettled();
       return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
     }
     const waitMs = request.waitForModel
@@ -335,7 +354,11 @@ export class FactoryReviewCoverageRuntime {
         }),
       ]).finally(() => clearTimeout(timer));
     if (!answered) {
+      notifyWhenSettled();
       return summary("needs_review", "decision_model_pending", "Checking whether the review covers the new head", "pending");
+    }
+    if (answered.retryAt !== undefined && previous) {
+      return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
     }
     return summary(answered.verdict, answered.reasonCode, answered.reason, "decision_model");
   }
@@ -391,8 +414,12 @@ export class FactoryReviewCoverageRuntime {
       interdiff: buildReviewCoverageInterdiffExcerpt(delta.interdiff, { alwaysHumanPatterns: alwaysHuman }),
       turns,
     });
-    this.modelCalls += 1;
     let answer: ReviewCoverageModelAnswer | { error: unknown };
+    if (this.activeAsks >= MAX_CONCURRENT_MODEL_CALLS) {
+      await new Promise<void>((resolve) => this.askQueue.push(resolve));
+    }
+    this.activeAsks += 1;
+    this.modelCalls += 1;
     try {
       answer = await port.ask(input, AbortSignal.timeout(MODEL_TIMEOUT_MS));
     } catch (error) {
@@ -401,6 +428,9 @@ export class FactoryReviewCoverageRuntime {
         provider: port.label,
         error: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      this.activeAsks -= 1;
+      this.askQueue.shift()?.();
     }
     const combined = combineModelAnswer(answer);
     return this.remember(request, cacheKey, scopeKey, combined, combined.reasonCode !== "decision_model_unavailable");

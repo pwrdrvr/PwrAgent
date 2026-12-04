@@ -185,7 +185,7 @@ function createHarness(
   ownerThread: (world: World) => Promise<PrReviewOfferThread | undefined> = async () => THREAD,
   neverMerge: () => boolean = () => false,
   ineligibleThreads?: () => PrReviewOfferThread[],
-  substantialCoverage?: (review: ThreadReview) => Promise<boolean>,
+  substantialCoverage?: (review: ThreadReview) => Promise<boolean | "pending">,
 ): Harness {
   const world = new World();
   let ids = 0;
@@ -1000,6 +1000,26 @@ describe("PR review and merge offers", () => {
       harness.world.ci = "passing";
       await transition(harness, CI_GREEN);
       expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("changes no offer card while substantial coverage is still being judged", async () => {
+    let answer: boolean | "pending" = "pending";
+    const harness = createHarness(undefined, undefined, undefined, undefined, async () => answer);
+    try {
+      await reviewChanged(harness, recordReview(harness.world, 0));
+      await push(harness, harness.world.newChange());
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      // Neither a review nor a merge offer is known to be right yet.
+      expect(openOfferCards(harness.todos)).toEqual([]);
+
+      answer = true;
+      harness.coordinator.reevaluate([PR_KEY]);
+      await harness.coordinator.idle();
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
     } finally {
       harness.close();
     }

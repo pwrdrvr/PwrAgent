@@ -10825,13 +10825,15 @@ class DesktopAppServerService {
           currentHead: pr.headSha,
           ...(pr.baseSha ? { baseSha: pr.baseSha } : {}),
           anchor,
-          // The coordinator judges a concrete green head and re-checks only on
-          // the next status change, so it waits for the answer rather than
-          // reading a pending or mid-turn verdict as "not covered".
+          // The coordinator judges a concrete head, mid-turn or not. It never
+          // blocks a reconcile on the model: a slow answer reads as pending,
+          // which leaves the PR's cards alone, and lands as a re-evaluation.
           agentRunning: false,
-          waitForModel: true,
+          waitUntil: Date.now(),
+          onSettled: () => this.prReviewOfferCoordinator?.reevaluate([prKey]),
           ...this.reviewCoverageThreads(prKey, [thread]),
         });
+        if (coverage.judgedBy === "pending") return "pending";
         return coverage.verdict === "covered";
       },
       cards: todos,
