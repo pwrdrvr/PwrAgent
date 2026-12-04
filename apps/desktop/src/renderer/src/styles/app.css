@@ -57787,12 +57787,14 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__option-pair.is-selected .model-settings__option--paired-main[aria-selected="true"],
-.model-settings__option-pair .model-settings__option--paired-main:hover:not([aria-disabled="true"]) {
+.model-settings__option-pair .model-settings__option--paired-main:hover:not([aria-disabled="true"]),
+.model-settings__option-pair .model-settings__option--paired-main:focus-visible:not([aria-disabled="true"]) {
   background: transparent;
 }
 
-/* Hovering the name paints the whole row, chips included. */
-.model-settings__option-pair:not(.is-selected):has(> .model-settings__option--paired-main:hover:not([aria-disabled="true"])) {
+/* Hovering or focusing the name paints the whole row, chips included. */
+.model-settings__option-pair:not(.is-selected):has(> .model-settings__option--paired-main:hover:not([aria-disabled="true"])),
+.model-settings__option-pair:not(.is-selected):has(> .model-settings__option--paired-main:focus-visible:not([aria-disabled="true"])) {
   background: var(--accent-soft);
 }
 
@@ -57835,13 +57837,15 @@ button.composer__subthread-source-parent:hover {
   font-weight: 600;
 }
 
-/* Pointing at one chip quiets the row's other lit or chosen chip. */
-.model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit:not(:hover) {
+/* Pointing at or focusing one chip quiets the row's other lit or chosen chip. */
+.model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit:not(:hover),
+.model-settings__option-pair:has(> .model-settings__context-chip:focus-visible:not([aria-disabled="true"])) > .model-settings__context-chip.is-lit:not(:focus-visible) {
   border-color: var(--border-subtle);
   color: var(--text-secondary);
 }
 
-.model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-active:not(:hover) {
+.model-settings__option-pair:has(> .model-settings__context-chip:hover:not([aria-disabled="true"])) > .model-settings__context-chip.is-active:not(:hover),
+.model-settings__option-pair:has(> .model-settings__context-chip:focus-visible:not([aria-disabled="true"])) > .model-settings__context-chip.is-active:not(:focus-visible) {
   border-color: var(--accent-border);
   background: transparent;
 }

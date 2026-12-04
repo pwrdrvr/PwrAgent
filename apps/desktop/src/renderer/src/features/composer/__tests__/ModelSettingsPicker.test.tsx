@@ -451,6 +451,28 @@ describe("ModelSettingsPicker paired context row clicks", () => {
     expect(failures).toEqual([]);
   });
 
+  it("picks the Default context window from a paired Other Models row's name", () => {
+    const onChange = vi.fn();
+    const models = [
+      ...catalog("1m"),
+      { id: "claude-sonnet-4-6[200k]", label: "Sonnet 4.6", other: true },
+      { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", other: true, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus[200k]", label: "Opus 5.5", kind: "claude", models, onChange }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Other Models" }));
+    const name = within(panel).getByRole("option", { name: "Sonnet 4.6" });
+    expect(name).toHaveAttribute("aria-description", "Uses 1M context");
+    expect(within(panel).getByRole("option", { name: "Sonnet 4.6 1M (1M context)" })).toHaveClass("is-lit");
+    fireEvent.click(name);
+    expect(onChange).toHaveBeenCalledWith("claude-sonnet-4-6[1m]");
+  });
+
   it("tells the name's window in its description and lands Tab on the chosen row's name", () => {
     render(
       <ModelSettingsPicker
