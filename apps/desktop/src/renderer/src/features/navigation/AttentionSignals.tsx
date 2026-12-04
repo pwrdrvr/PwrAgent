@@ -93,6 +93,9 @@ export function AttentionTurnReadouts(props: {
         indicator={<AttentionTurnScanner count={props.unknownLocal ? 0 : props.activeLocal} />}
         tone="active"
       />
+      {/* Drawn as nothing in the flex column; keeps the two digits two words
+          for a reader that joins the text, as axe's label-in-name check does. */}
+      {props.activeRemote === undefined ? null : " "}
       {props.activeRemote === undefined ? null : (
         <SignalCount
           count={props.activeRemote}

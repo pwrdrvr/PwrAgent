@@ -1427,7 +1427,7 @@ test.describe("federation remote window", () => {
       // OpenAI and choosing a Codex environment must preserve that environment
       // through remote materialization, including the review-command path.
       await remote
-        .getByRole("button", { name: "EnvironmentRepo, 1 thread to review" })
+        .getByRole("button", { name: "EnvironmentRepo, 1, 1 thread to review" })
         .click();
       const remoteKimiParent = remote.getByRole("button", {
         name: "Remote Kimi parent",

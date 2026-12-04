@@ -4218,7 +4218,7 @@ describe("Sidebar", () => {
     );
 
     const summary = screen.getByRole("button", {
-      name: /^grok-build, not configured on this instance/,
+      name: /^grok-build, 1, not configured on this instance/,
     });
     expect(summary).toHaveClass("directory-row__summary--unconfigured");
     expect(screen.queryByRole("button", {
@@ -4473,6 +4473,66 @@ describe("Sidebar", () => {
     );
   });
 
+  // WCAG 2.5.3 (Label in Name), checked as axe's `label-content-name-mismatch`
+  // checks it: the header's text nodes joined with nothing between them, split
+  // into words, must appear in its name in order (punctuation is not a word).
+  // The header once read "PwrAgentPaused211" to axe against the name
+  // "PwrAgent, forge activity paused, 2 active threads on this machine, ...".
+  it.each([
+    { paused: false, busy: false },
+    { paused: true, busy: false },
+    { paused: false, busy: true },
+    { paused: true, busy: true },
+  ])("names a directory header with its visible text first (%o)", ({ paused, busy }) => {
+    const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").split(" ").filter(Boolean);
+    const thread = (id: string, extra: Partial<NavigationThreadSummary>): NavigationThreadSummary => ({
+      ...sharedThread, id, title: id, inbox: { inInbox: false }, threadStatus: "idle", ...extra,
+    });
+    const threads = busy
+      ? [
+        thread("local-a", { threadStatus: "active" }),
+        thread("local-b", { threadStatus: "active" }),
+        thread("peer", { threadStatus: "active", federation: { instanceLabel: "Studio", ref: {
+          backend: "codex", threadId: "peer", target: { scope: "remote", instanceId: "peer-1" },
+        } } }),
+        thread("unread", { inbox: { inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: sharedThread.updatedAt - 1 } }),
+      ]
+      : [thread("quiet", {})];
+    const directory: NavigationDirectorySummary = {
+      ...directories[0]!,
+      threadKeys: threads.map(threadSummaryIdentityKey),
+      ...(paused ? { forgeAutomation: { ...DEFAULT_PROJECT_FORGE_AUTOMATION, paused: true, pausedAt: 1_000 } } : {}),
+    };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="directories"
+        directories={[directory]}
+        inboxThreads={threads}
+        loading={false}
+        creatingThread={undefined}
+        selectedItemKey={undefined}
+        threads={threads}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+      />,
+    );
+    const header = document.querySelector<HTMLElement>(".directory-row__summary")!;
+    // The cases draw what they claim to, or the oracle checks nothing.
+    expect(header.querySelector(".directory-row__paused") !== null).toBe(paused);
+    expect(header.querySelectorAll(".signal-count")).toHaveLength(busy ? 3 : 0);
+
+    const walker = document.createTreeWalker(header, NodeFilter.SHOW_TEXT);
+    let shown = "";
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) shown += node.nodeValue ?? "";
+    const label = header.getAttribute("aria-label") ?? "";
+    expect(words(label).slice(0, words(shown).length), label).toEqual(words(shown));
+    // A count-free project keeps its bare name, which specs anchor on.
+    if (!paused && !busy) expect(label).toBe(directories[0]!.label);
+  });
+
   it.each([false, true])("matches directory local/remote scanners to Attention (local activity: %s)", async (localActive) => {
     const remote: NavigationThreadSummary = { ...sharedThread, id: "remote", title: "Remote work", threadStatus: "active",
       inbox: { inInbox: false }, federation: { instanceLabel: "Studio", ref: {
@@ -4618,7 +4678,7 @@ describe("Sidebar", () => {
         })).toBeInTheDocument();
         if (browseMode === "directories") {
           fireEvent.click(screen.getByRole("button", {
-            name: "PwrAgent, 1 thread to review",
+            name: "PwrAgent, 1, 1 thread to review",
           }));
         }
         const row = threadCard(screen.getByRole("button", { name: thread.title }));
@@ -7121,10 +7181,10 @@ describe("Sidebar", () => {
       return summary;
     };
     const firstSummary = getDirectorySummary(
-      "Directory first, 2 threads to review",
+      "Directory first, 2, 2 threads to review",
     );
     const middleSummary = getDirectorySummary(
-      "Directory middle, 2 threads to review",
+      "Directory middle, 2, 2 threads to review",
     );
     const lastSummary = getDirectorySummary("Directory last");
 
@@ -7516,7 +7576,7 @@ describe("Sidebar", () => {
       expect.stringContaining("Cross-project cleanup"),
       expect.stringContaining("Updated thread"),
     ]);
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     expect(
       within(
         rows[1]!.closest(".thread-row-shell") as HTMLElement,
@@ -9330,7 +9390,7 @@ describe("Sidebar", () => {
     expect(
       screen.queryByRole("separator", { name: /Unpinned threads/ }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     for (const title of [/Cross-project cleanup/i, /Updated thread/i]) {
       const shell = screen
         .getByRole("button", { name: title })
@@ -10055,7 +10115,7 @@ describe("Sidebar", () => {
         />,
       );
       if (browseMode === "directories") {
-        fireEvent.click(screen.getByRole("button", { name: "PwrAgent, 1 thread to review" }));
+        fireEvent.click(screen.getByRole("button", { name: "PwrAgent, 1, 1 thread to review" }));
       }
       const row = screen.getByRole("button", { name: sharedThread.title });
       const card = row.closest(".thread-row")!;
@@ -12747,7 +12807,7 @@ describe("Sidebar directory pinning", () => {
       renderSidebar([{ ...projectBDirectory, forgeAutomation: PAUSED }], {
         onSetDirectoryPin: async () => undefined,
       });
-      expect(getDirectorySummary(/ProjectB/i)).toHaveAccessibleName("ProjectB, forge activity paused");
+      expect(getDirectorySummary(/ProjectB/i)).toHaveAccessibleName("ProjectB, Paused, forge activity paused");
     });
 
     describe("on a placeholder for a peer's project", () => {
@@ -12770,7 +12830,7 @@ describe("Sidebar directory pinning", () => {
         renderSidebar([placeholder], { onSetDirectoryPin: async () => undefined });
         const header = getDirectorySummary(/ProjectC/i);
         expect(header).toHaveAccessibleName(
-          "ProjectC, not configured on this instance, forge activity paused",
+          "ProjectC, Paused, not configured on this instance, forge activity paused",
         );
         // No menu to point at while the peer cannot take a change.
         expect(header.querySelector(".directory-row__paused"))
@@ -12860,7 +12920,7 @@ describe("Sidebar directory pinning", () => {
         onListProjectHeldWakeups,
       });
       const header = getDirectorySummary(/ProjectB/i);
-      expect(header).toHaveAccessibleName("ProjectB, forge activity paused");
+      expect(header).toHaveAccessibleName("ProjectB, Paused, forge activity paused");
       const pill = header.querySelector(".directory-row__paused");
       expect(pill).toHaveTextContent("Paused");
       expect(pill).toHaveAttribute("data-tooltip", "Forge activity paused. Right-click for Forge Automation.");

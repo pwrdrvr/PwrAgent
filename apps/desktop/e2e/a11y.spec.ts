@@ -271,6 +271,29 @@ const DIRECTORIES_PINNED_THREAD_IDS = [
   "thread-directories-02",
 ];
 
+// Pins are desktop-local overlay state, not `thread/list` data, so no fixture
+// can produce them and the only UI path is a native context menu. Through the
+// app's own `setThreadPin` rather than a hand-written row: the storage key
+// format and the overlay payload shape then have one owner instead of two
+// that can drift apart silently.
+async function seedDirectoriesPins(homeRoot: string): Promise<void> {
+  const stateDb = StateDb.open(stateDbPathForHomeRoot(homeRoot), {
+    profileName: "default",
+  });
+  try {
+    const overlay = new SqliteOverlayStore(stateDb);
+    for (const [index, threadId] of DIRECTORIES_PINNED_THREAD_IDS.entries()) {
+      await overlay.setThreadPin({
+        backend: "codex",
+        threadId,
+        pinnedRank: String((index + 1) * 1024),
+      });
+    }
+  } finally {
+    stateDb.close();
+  }
+}
+
 const WCAG_AA_TAGS = [
   "wcag2a",
   "wcag2aa",
@@ -1131,6 +1154,73 @@ registerSharedAudit({
   },
 });
 
+// Updated with pins on top draws two section headers: the Pinned group's and
+// the list's, each with a count and, folded, the Attention readouts. With no
+// pin neither header mounts, which is how both shipped failing
+// `label-content-name-mismatch` (WCAG 2.5.3) with no block to catch it. The
+// Directories fixture already carries the seeded pins; here they gather into
+// the group instead of a project's pinned lane.
+registerSharedAudit({
+  key: "updated-pinned-group",
+  title: "Updated lens Pinned group and list headers have no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    fixturePath: DIRECTORIES_FIXTURE,
+    preLaunchHook: seedDirectoriesPins,
+  }),
+  exercise: async ({ window }, scan) => {
+    // Startup selects the newest thread; let that settle before the lens moves.
+    await expect(window.getByRole("heading", { level: 2, name: "Directories lens thread 01" })).toBeVisible();
+    await window.getByRole("tab", { name: "Updated", exact: true }).click();
+
+    // By class, not by name: the names are part of what the scans check.
+    const group = window.locator(".pinned-group:not(.recents-group)");
+    const groupHeader = group.locator(".pinned-group__summary");
+    const listHeader = window.locator(".pinned-group.recents-group .pinned-group__summary");
+    await expect(groupHeader).toHaveAttribute("aria-expanded", "true");
+    await expect(listHeader).toHaveAttribute("aria-expanded", "true");
+    await expect(listHeader).toContainText("Updated");
+    // Precondition, not decoration: a group with no rows would scan clean
+    // while gating nothing about the pins.
+    await expect(group.locator(".thread-row-shell")).toHaveCount(DIRECTORIES_PINNED_THREAD_IDS.length);
+    await expect(groupHeader).toHaveAccessibleName(`Pinned ${DIRECTORIES_PINNED_THREAD_IDS.length}, ${DIRECTORIES_PINNED_THREAD_IDS.length} threads`);
+    await settleSidebarPointer(window);
+    await scan(window, "Updated with the Pinned group and list open");
+
+    // Folded, each header adds the Attention readouts' digits.
+    await groupHeader.click();
+    await listHeader.click();
+    await expect(groupHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(listHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(groupHeader.locator("[data-attention-review-count]")).toBeVisible();
+    await expect(listHeader.locator("[data-attention-review-count]")).toBeVisible();
+    // Off the headers, as a click leaves it on one. Not `settleSidebarPointer`:
+    // it waits on a row's time, and folded, no row is drawn.
+    await window.mouse.move(0, 0);
+    await scan(window, "Updated with the Pinned group and list folded");
+  },
+});
+
+// A Directories project header with activity counts. The Directories block's
+// fixture has no active or unread thread, so its headers carry no count, and
+// the counted header shipped failing `label-content-name-mismatch` there too.
+// The Star Map fixture's active threads link PwrAgent and PwrSnap, one each.
+registerSharedAudit({
+  key: "directories-header-counts",
+  title: "Directories project header with activity counts has no violations",
+  launch: (appearance) => launchAuditApp({ ...appearance, fixturePath: STAR_MAP_FIXTURE }),
+  exercise: async ({ window }, scan) => {
+    await window.getByRole("tab", { name: "directories" }).click();
+    // Anchored: a count adds ", 1, 1 active thread" after the project name.
+    const header = window.getByRole("button", { name: /^PwrAgent(,|$)/ });
+    // Precondition: with no drawn count this scan would gate nothing new.
+    await expect(header.locator("[data-active-thread-count]")).toHaveAttribute("data-active-thread-count", "1");
+    await expect(header).toHaveAccessibleName(/^PwrAgent, 1, 1 active thread\b/);
+    await window.mouse.move(0, 0);
+    await scan(window, "Directories project header with activity counts");
+  },
+});
+
 for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
   // Tangerine keeps its original titles so its results stay comparable.
   const colorThemeLabel = colorTheme ? `, ${colorTheme}` : "";
@@ -1672,35 +1762,13 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
       const app = await launchAuditApp({
         fixturePath: DIRECTORIES_FIXTURE,
         ...appearance,
-        // Pins are desktop-local overlay state, not `thread/list` data, so no
-        // fixture can produce them and the only UI path is a native context
-        // menu. Without a pinned lane the directory renders undivided and the
+        // Without a pinned lane the directory renders undivided and the
         // "Unpinned" disclosure never mounts — the disclosure is what
         // needs a pin, not the pin-drop boundary, which mounts off
         // `onReorderThreadPins && directoryUnpinnedThreadCount > 0` and does
         // not read the pinned count at all. Two rather than one so the lane
         // has an order to get wrong.
-        //
-        // Through the app's own `setThreadPin` rather than a hand-written row:
-        // the storage key format and the overlay payload shape then have one
-        // owner instead of two that can drift apart silently.
-        preLaunchHook: async (homeRoot) => {
-          const stateDb = StateDb.open(stateDbPathForHomeRoot(homeRoot), {
-            profileName: "default",
-          });
-          try {
-            const overlay = new SqliteOverlayStore(stateDb);
-            for (const [index, threadId] of DIRECTORIES_PINNED_THREAD_IDS.entries()) {
-              await overlay.setThreadPin({
-                backend: "codex",
-                threadId,
-                pinnedRank: String((index + 1) * 1024),
-              });
-            }
-          } finally {
-            stateDb.close();
-          }
-        },
+        preLaunchHook: seedDirectoriesPins,
       });
       try {
         // The initial exact selection owns automatic directory expansion.
@@ -1712,8 +1780,8 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
         // substring by default and "Open new thread launchpad for PwrAgent"
         // is a sibling control on the same row. Anchored rather than `exact`
         // because the header's label is built by joining the directory name
-        // with its state (`[label, "not configured on this instance",
-        // activeCount, reviewCount].filter(Boolean).join(", ")`). `(,|$)`
+        // with what it shows and then its state (`[label, "Paused 1 2",
+        // "not configured on this instance", ...].filter(Boolean).join(", ")`). `(,|$)`
         // rather than `\b`, which only stops a WORD character — `^PwrAgent\b`
         // also matches a sibling checkout called "PwrAgent-docs".
         const directory = app.window.getByRole("button", {
