@@ -259,6 +259,11 @@ export type ThreadTurnQueueOptions = {
   reviewQueuedDispatch?: (entry: ThreadTurnQueueEntry) => Promise<void> | undefined;
   /** Per-provider in-flight concurrency scheduler for idle-thread turn starts. */
   providerConcurrency?: ProviderConcurrencyScheduler;
+  /** Called when a thread's dispatch gate opens (suspensions reach zero or admission settles idle). */
+  onDispatchAvailable?: (params: {
+    backend: AppServerBackendKind;
+    threadId: ThreadIdentifier;
+  }) => void;
   onLifecycle?: (event: ThreadTurnQueueLifecycleEvent) => void | Promise<void>;
   now?: () => number;
 };
@@ -667,7 +672,8 @@ export class ThreadTurnQueue {
       if (remaining) this.dispatchSuspensions.set(key, remaining);
       else {
         this.dispatchSuspensions.delete(key);
-        this.scheduleDrain(key);
+        this.options.onDispatchAvailable?.({ backend: params.backend, threadId: params.threadId });
+        if (!this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
       }
     };
   }
@@ -1047,6 +1053,21 @@ export class ThreadTurnQueue {
     return this.admissions.has(this.keyFor(params));
   }
 
+  /** Dispatch on this thread is temporarily paused across a boundary or handoff. */
+  isDispatchSuspended(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
+    return (this.dispatchSuspensions.get(this.keyFor(params)) ?? 0) > 0;
+  }
+
+  /** The next dispatchable FIFO entry on this thread is a review Auto-fix turn. */
+  hasQueuedReviewAutoFix(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
+    const queue = this.queuedEntries.get(this.keyFor(params))?.entries;
+    if (!queue?.length) return false;
+    const next = queue.find((entry) => !entry.paused);
+    return next !== undefined
+      && !next.manualReleaseRequired
+      && next.messageOrigin?.reviewAutoFix !== undefined;
+  }
+
   isAdmittedEntry(entryId: string): boolean {
     return this.recentlyAdmittedEntries.has(entryId);
   }
@@ -1054,7 +1075,7 @@ export class ThreadTurnQueue {
   /** A review fix owns its turn from dispatch through terminal, including against steers. */
   hasActiveReviewAutoFix(
     params: { backend: AppServerBackendKind; threadId: ThreadIdentifier },
-    { includePublishingTerminal = true }: { includePublishingTerminal?: boolean } = {},
+    { includePublishingTerminal = true, ignoringTurnId }: { includePublishingTerminal?: boolean; ignoringTurnId?: string } = {},
   ): boolean {
     const key = this.keyFor(params);
     const admission = this.admissions.get(key);
@@ -1063,7 +1084,9 @@ export class ThreadTurnQueue {
     // The queue still owns the turn through its lifecycle callbacks.
     return (admission?.phase !== "idle" && admission?.kind === "review-auto-fix"
       && (includePublishingTerminal || admission.phase === "starting" || !admission.terminal))
-      || (running?.entry.messageOrigin?.reviewAutoFix !== undefined && (includePublishingTerminal || !running.publishingTerminal));
+      || (running?.entry.messageOrigin?.reviewAutoFix !== undefined
+        && (ignoringTurnId === undefined || running.turnId !== ignoringTurnId)
+        && (includePublishingTerminal || !running.publishingTerminal));
   }
 
   /**
@@ -1176,8 +1199,16 @@ export class ThreadTurnQueue {
       if (!options?.retainQueueHold) this.dropSpentHold(key);
       if (entry) {
         void this.emit({ type: "cancelled", entry, reason });
+        if (
+          entry.messageOrigin?.reviewAutoFix !== undefined
+          && !this.dispatchSuspensions.has(key)
+          && !this.admissions.has(key)
+          && !this.runningEntries.has(key)
+        ) {
+          this.options.onDispatchAvailable?.({ backend: entry.backend, threadId: entry.threadId });
+        }
       }
-      if (index === 0 && queue.length > 0) this.scheduleDrain(key);
+      if (index === 0 && queue.length > 0 && !this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
       return entry;
     }
     return undefined;
@@ -1467,7 +1498,8 @@ export class ThreadTurnQueue {
       if (remaining) this.dispatchSuspensions.set(key, remaining);
       else {
         this.dispatchSuspensions.delete(key);
-        this.scheduleDrain(key);
+        this.options.onDispatchAvailable?.({ backend: params.backend, threadId: params.threadId });
+        if (!this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
       }
     }
   }
@@ -1679,6 +1711,14 @@ export class ThreadTurnQueue {
       startResult = await this.startNext(key);
     } finally {
       this.releasingKeys.delete(key);
+      if (
+        startResult === "none"
+        && !this.dispatchSuspensions.has(key)
+        && !this.admissions.has(key)
+        && !this.runningEntries.has(key)
+      ) {
+        this.options.onDispatchAvailable?.({ backend: params.backend, threadId: params.threadId });
+      }
       if (
         this.pendingReleaseKeys.delete(key)
         && startResult === "blocked"
@@ -2151,7 +2191,14 @@ export class ThreadTurnQueue {
       throw normalized;
     } finally {
       this.applyAdmission(key, { type: "settle", attempt });
-      this.scheduleDrain(key);
+      if (
+        !this.admissions.has(key)
+        && !this.runningEntries.has(key)
+        && !this.dispatchSuspensions.has(key)
+      ) {
+        this.options.onDispatchAvailable?.({ backend: entry.backend, threadId: entry.threadId });
+      }
+      if (!this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
     }
   }
 

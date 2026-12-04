@@ -947,6 +947,12 @@ export type PendingReviewStartRecord = {
   backend: AppServerBackendKind;
   threadId: string;
   invokingTurnId: string;
+  /**
+   * True after `invokingTurnId` completed while a turn-boundary handoff,
+   * dispatch suspension, or in-flight start held the thread. Rebinds to the
+   * next started turn or drains once dispatch becomes available.
+   */
+  awaitingTurnBoundary?: true;
   request: StartReviewRequest;
   createdAt: number;
   updatedAt: number;

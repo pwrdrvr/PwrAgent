@@ -4312,6 +4312,13 @@ export class DesktopBackendRegistry {
   private async emitTurnQueueLifecycle(
     event: ThreadTurnQueueLifecycleEvent,
   ): Promise<void> {
+    if (event.type === "started") {
+      this.managedReviewService.rebindDeferredReviewStartsForStartedTurn({
+        backend: event.entry.backend,
+        threadId: event.entry.threadId,
+        turnId: event.turnId,
+      });
+    }
     if (event.type === "terminal" && event.entry.backend === "codex"
         && this.factoryBuilderStarts.get(event.entry.threadId)?.entryId === event.entry.id) {
       this.factoryBuilderStarts.delete(event.entry.threadId);
@@ -27103,6 +27110,10 @@ export class DesktopBackendRegistry {
   private observeTurnStatusQueue(delivery: TurnEventDelivery): void {
     const { event } = delivery;
     if (event.notification.method !== "thread/status/changed" || !delivery.endedTurnIds) return;
+    this.managedReviewService.scheduleDrainDeferredReviewStarts({
+      backend: event.backend,
+      threadId: event.notification.params.threadId,
+    });
     void this.threadTurnQueue.releaseThread({
       backend: event.backend,
       threadId: event.notification.params.threadId,
