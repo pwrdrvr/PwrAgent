@@ -283,7 +283,15 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       if (CSS.highlights.has(HIGHLIGHT_ACTIVE)) CSS.highlights.delete(HIGHLIGHT_ACTIVE);
       return;
     }
-    const range = active.range?.startContainer.isConnected ? active.range : undefined;
+    // Navigation can mount the active row in this commit, but the mounted index
+    // sees its text only when the MutationObserver delivers. A count report in
+    // the same flush must not clear the landing's paint, so resolve that one
+    // occurrence from the live row until the index catches up.
+    const indexed = active.range?.startContainer.isConnected ? active.range : undefined;
+    const container = props.containerRef.current;
+    const row = !indexed && active.rowId ? container?.ownerDocument.getElementById(active.rowId) : undefined;
+    const range = indexed
+      ?? (row && container?.contains(row) ? transcriptMatchRange(row, matchedQuery, active.occurrence) : undefined);
     const paint = (match: Range) => {
       if (!CSS.highlights.get(HIGHLIGHT_ACTIVE)?.has(match)) {
         CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(match));
