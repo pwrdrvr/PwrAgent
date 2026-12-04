@@ -91,6 +91,7 @@ export function PdfFilePreview(props: {
     }
     let disposed = false;
     let destroyLoading: (() => Promise<void>) | undefined;
+    let resetViewer: (() => void) | undefined;
     let resizeObserver: ResizeObserver | undefined;
     setLoad({ status: "loading" });
 
@@ -119,6 +120,12 @@ export function PdfFilePreview(props: {
       });
       linkService.setViewer(viewer);
       handlesRef.current = { eventBus, viewer };
+      // A re-run reuses this DOM: drop this viewer's pages and render tasks
+      // before its document is destroyed, so it never renders a dead document.
+      resetViewer = () => {
+        viewer.setDocument(null);
+        linkService.setDocument(null, null);
+      };
 
       eventBus.on("pagesinit", () => {
         viewer.currentScaleValue = DEFAULT_SCALE_VALUE;
@@ -173,6 +180,7 @@ export function PdfFilePreview(props: {
       disposed = true;
       resizeObserver?.disconnect();
       handlesRef.current = undefined;
+      resetViewer?.();
       void destroyLoading?.().catch(() => undefined);
     };
   }, [loadRuntime, path, read]);

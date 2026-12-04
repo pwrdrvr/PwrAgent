@@ -37509,6 +37509,74 @@ ul.transcript-message__list > li::marker {
   outline-offset: 0;
 }
 
+/* An annotation with its own appearance canvas fills its section. */
+.pdf-preview .annotationLayer .annotationContent {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* A comment's popup, which pdf.js un-hides on hover or click. Without these
+   it would draw transparent, in the window's text color, over a white page. */
+.pdf-preview .annotationLayer .popupAnnotation {
+  position: absolute;
+  width: max-content;
+  max-width: 45%;
+  height: auto;
+  font-size: calc(9px * var(--total-scale-factor));
+  pointer-events: none;
+}
+
+.pdf-preview .annotationLayer .popup {
+  padding: calc(6px * var(--total-scale-factor));
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: text;
+}
+
+.pdf-preview .annotationLayer .popup * {
+  font-size: calc(9px * var(--total-scale-factor));
+}
+
+.pdf-preview .annotationLayer .popup > .header {
+  display: inline-block;
+}
+
+.pdf-preview .annotationLayer .popup > .header > .title {
+  display: inline;
+  font-weight: 600;
+}
+
+.pdf-preview .annotationLayer .popup > .header .popupDate {
+  display: inline-block;
+  width: fit-content;
+  margin-left: calc(5px * var(--total-scale-factor));
+  color: var(--text-secondary);
+}
+
+.pdf-preview .annotationLayer .popupContent {
+  margin-top: calc(2px * var(--total-scale-factor));
+  padding-top: calc(2px * var(--total-scale-factor));
+  border-top: 1px solid var(--border-subtle);
+}
+
+.pdf-preview .annotationLayer .richText > * {
+  white-space: pre-wrap;
+}
+
+.pdf-preview .annotationLayer .popupTriggerArea {
+  cursor: pointer;
+}
+
 /* HTML file preview: the page in a sandboxed frame under a one-line bar that
    says what the page may do. */
 .html-preview {
