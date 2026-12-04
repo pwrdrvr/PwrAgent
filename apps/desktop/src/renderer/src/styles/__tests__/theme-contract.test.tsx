@@ -3013,19 +3013,26 @@ describe("Tangerine Terminal theme contract", () => {
     // instead of reserving a row, so the gap before a table matches the gap
     // between paragraphs. It must stay outside the table (bottom: 100%),
     // opaque, and inert while hidden so it never blocks the prose under it.
-    const overlaySelector =
-      ".thread-markdown > .thread-markdown__table-frame:not(:first-child) > .thread-markdown__table-actions {";
-    const overlayStart = css.indexOf(overlaySelector);
-    expect(overlayStart).toBeGreaterThan(-1);
-    const overlayRule = css.slice(overlayStart, css.indexOf("\n  }", overlayStart));
-    const overlayMedia = css.slice(css.lastIndexOf("@media", overlayStart), overlayStart);
-    expect(overlayMedia).toMatch(/^@media \(hover: hover\) \{/);
+    // A table that opens its container keeps the in-flow row.
+    const overlayFrameSelector = ".thread-markdown > .thread-markdown__table-frame:not(:first-child)";
+    const overlayRuleBody = (selector: string) => {
+      const start = css.indexOf(`${selector} {`);
+      expect(start).toBeGreaterThan(-1);
+      expect(css.slice(css.lastIndexOf("@media", start), start)).toMatch(/^@media \(hover: hover\) \{/);
+      return css.slice(start, css.indexOf("\n  }", start));
+    };
+    // The frame anchors bottom: 100%; without it the toolbar lands on a
+    // distant positioned ancestor.
+    expect(overlayRuleBody(overlayFrameSelector)).toContain("position: relative;");
+    const overlayRule = overlayRuleBody(`${overlayFrameSelector} > .thread-markdown__table-actions`);
     expect(overlayRule).toContain("position: absolute;");
     expect(overlayRule).toContain("bottom: 100%;");
     expect(overlayRule).toContain("inset-inline-end: 0;");
     expect(overlayRule).toContain("background: var(--bg-panel-elevated);");
     expect(overlayRule).toContain("pointer-events: none;");
     expect(overlayRule).not.toMatch(/\n\s*top:/);
+    // Under the pinned transcript headers (z-index 4 and up).
+    expect(overlayRule).toContain("z-index: 3;");
 
     const pinActionVisibleRule = extractRuleBody(
       css,

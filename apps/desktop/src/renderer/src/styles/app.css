@@ -36098,7 +36098,9 @@ ul.transcript-message__list > li::marker {
    the end of the block above. The table keeps the normal block gap. A table
    that opens its container keeps the row, because nothing above it is
    prose (a message header or a dialog edge), and so do touch devices, where
-   the toolbar is always shown. */
+   the toolbar is always shown. z-index 3 ties a preceding table's
+   sticky-header wrap (and wins on DOM order) but stays under the pinned
+   transcript headers (4 and up). */
 @media (hover: hover) {
   .thread-markdown > .thread-markdown__table-frame:not(:first-child) {
     position: relative;
@@ -36108,7 +36110,7 @@ ul.transcript-message__list > li::marker {
     position: absolute;
     bottom: 100%;
     inset-inline-end: 0;
-    z-index: 4;
+    z-index: 3;
     margin-bottom: 0;
     padding: 2px;
     border: 1px solid var(--border-subtle);
