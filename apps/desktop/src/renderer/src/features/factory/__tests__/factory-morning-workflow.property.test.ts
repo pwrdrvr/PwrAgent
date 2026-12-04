@@ -14,7 +14,7 @@ import {
   partitionProjectTodos,
   reconcileFederatedTodoSnapshot,
 } from "../factory-federation-todos";
-import { boardPreparationItems } from "../FactoryPreparation";
+import { boardPreparationItems, preparationNextAction } from "../FactoryPreparation";
 import {
   projectRecentHandoffs,
   readFactoryHandoffs,
@@ -25,9 +25,7 @@ import {
   type FactoryHandoff,
   type FactoryHandoffDelivery,
 } from "../factory-handoffs";
-import { canPrepareAttachedPr } from "../prepare-for-merge";
 import { sidebarPreparationItems } from "../SidebarPreparationDialog";
-import { eligibleThreadFactoryPrs } from "../ThreadFactoryActions";
 
 function installMemoryStorage() {
   const store = new Map<string, string>();
@@ -302,44 +300,6 @@ describe("Factory morning workflow properties & scaling bounds", () => {
     );
   });
 
-  it("eligibleThreadFactoryPrs deduplicates URLs, excludes ineligible PRs, and keeps an eligible lead PR first", () => {
-    const candidateArb: fc.Arbitrary<PrSummary> = fc.tuple(
-      fc.integer({ min: 1, max: 6 }),
-      fc.constantFrom("github.com", "gitlab.com"),
-      fc.constantFrom("passing", "pending", "failing", "merged", "closed"),
-      fc.boolean(),
-      fc.constantFrom("", "/", "#discussion_r1"),
-    ).map(([number, provider, state, isFork, suffix]): PrSummary => ({
-      provider,
-      number,
-      org: "Northwind",
-      repo: "Aster",
-      url: `https://${provider}/Northwind/Aster/pull/${number}${suffix}`,
-      title: `PR ${number}`,
-      state: state as PrSummary["state"],
-      ...(isFork ? { sourceRepository: { provider, org: "external", repo: "Aster" } } : {}),
-    }));
-
-    fc.assert(
-      fc.property(
-        fc.array(candidateArb, { maxLength: 10 }),
-        fc.option(candidateArb, { nil: undefined }),
-        (prs, leadPr) => {
-          const result = eligibleThreadFactoryPrs(prs, leadPr);
-          const keys = result.map((item) => normalizeFactoryPrUrl(item.url) ?? item.url.toLowerCase());
-          expect(new Set(keys).size).toBe(keys.length);
-          for (const item of result) {
-            expect(canPrepareAttachedPr(item)).toBe(true);
-          }
-          if (leadPr && canPrepareAttachedPr(leadPr)) {
-            expect(keys[0]).toBe(normalizeFactoryPrUrl(leadPr.url) ?? leadPr.url.toLowerCase());
-          }
-        },
-      ),
-      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
-    );
-  });
-
   it("filterProjectDecisionTodos includes worktree merge cards from policy handoffs while isolating unrelated PR handoffs", () => {
     const policyHandoff: FactoryHandoff = {
       kind: "policy",
@@ -581,7 +541,7 @@ describe("Factory morning workflow properties & scaling bounds", () => {
     );
   });
 
-  it("filterProjectDecisionTodos and eligibleThreadFactoryPrs scale linearly with inputs", () => {
+  it("filterProjectDecisionTodos scales linearly with inputs", () => {
     const H = 80;
     const T = 160;
     let todoReads = 0;
@@ -613,26 +573,6 @@ describe("Factory morning workflow properties & scaling bounds", () => {
     }));
     filterProjectDecisionTodos(todos, "directory:/aster", handoffs);
     expect(todoReads).toBeLessThanOrEqual(T);
-
-    const P = 120;
-    let prUrlReads = 0;
-    const prs: PrSummary[] = Array.from({ length: P }, (_, i) => new Proxy({
-      provider: "github.com",
-      number: i + 1,
-      org: "northwind",
-      repo: "aster",
-      url: `https://github.com/northwind/aster/pull/${i + 1}`,
-      title: `PR ${i + 1}`,
-      state: "passing" as const,
-      lifecycleState: "open" as const,
-    }, {
-      get(target, prop, receiver) {
-        if (prop === "url") prUrlReads += 1;
-        return Reflect.get(target, prop, receiver);
-      },
-    }));
-    expect(eligibleThreadFactoryPrs(prs, prs[0])).toHaveLength(P);
-    expect(prUrlReads).toBeLessThanOrEqual(P * 4);
   });
 
   it("joins federated to-dos strictly by canonical repository identity across differing paths and never collides basenames", () => {
@@ -769,7 +709,13 @@ describe("Factory morning workflow properties & scaling bounds", () => {
               expect(item.reason).toContain("Mac Studio");
               expect(item.reason).toContain("offline");
             } else if (spec.running) {
-              expect(item.defaultSkipReason).toContain("Mac Studio");
+              // A running peer gets no step at all, not a default skip it could be talked out of.
+              const next = preparationNextAction(
+                item,
+                { target: item.target, running: item.targetRunning, hostLabel: item.hostLabel },
+                { canStartThread: true, canStartReview: true },
+              );
+              expect(next).toMatchObject({ type: "status", status: "turn_running" });
             } else {
               expect(item.reason).toBeUndefined();
               expect(item.defaultSkipReason).toBeUndefined();

@@ -67,25 +67,39 @@ import {
   type FactoryDrawerTabId,
   type FactoryDrawerThreadItem,
 } from "./factory-drawer-model";
-import { rememberFactoryHandoff } from "./factory-handoffs";
+import {
+  factoryActionSentForHead,
+  onFactoryHandoffsChanged,
+  readFactoryHandoffs,
+  rememberFactoryHandoff,
+} from "./factory-handoffs";
 import { landingRisk, RISK_LABELS, type RiskBand } from "./factory-landing-risk";
 import type { factoryTaskStarter } from "./factory-start-task";
 import { FactoryDispatchAction } from "./FactoryDispatchAction";
+import {
+  factoryPrActionPrompt,
+  factoryPrNextAction,
+  factoryRowPrState,
+  isFactoryPromptAction,
+  type FactoryPrNextAction,
+  type FactoryPrThreadState,
+} from "./factory-pr-next-action";
 import { factoryPrSummary } from "./factory-pr-summary";
 import { FactoryPrChip } from "./FactoryPrChip";
 import {
-  assessmentMessage,
-  factoryDispatchCopy,
+  factoryPrActionCopy,
   factoryThreadTargetUrl,
   formatFactoryError,
   parseFactoryThreadTarget,
-  prepareForFinalMerge,
-  preparationMessage,
+  sendFactoryPrAction,
   type FactoryDispatchTarget,
+  type StartFactoryReview,
   type SubmitPreparation,
 } from "./prepare-for-merge";
 
 const DRAWER_ID_PREFIX = "factory-drawer";
+
+type PrepReceipt = { label: string; threadRef: string; error?: string };
 
 export function FactoryDecisionDrawer(props: {
   row: FactoryRow;
@@ -114,6 +128,8 @@ export function FactoryDecisionDrawer(props: {
   openThread: (reference: string) => Promise<void>;
   projectKey?: string;
   submitPreparation?: SubmitPreparation;
+  /** PwrAgent's native review start, for a PR whose checks passed without a review. */
+  startReview?: StartFactoryReview;
   taskStarter?: () => ReturnType<typeof factoryTaskStarter>;
 }) {
   const { row, evidence, expected } = props;
@@ -125,14 +141,11 @@ export function FactoryDecisionDrawer(props: {
   const mountedRef = useRef(true);
   const [navigationError, setNavigationError] = useState("");
   const [prepFeedback, setPrepFeedback] = useState("");
-  const [prepBusy, setPrepBusy] = useState<"prepare" | "assess">();
-  const [prepReceipt, setPrepReceipt] = useState<{
-    action: "prepare" | "assess";
-    label: string;
-    threadRef: string;
-    error?: string;
-    headOid?: string;
-  }>();
+  const [prepBusy, setPrepBusy] = useState(false);
+  const [prepReceipt, setPrepReceipt] = useState<PrepReceipt>();
+  // Persisted per PR and head, so closing and reopening the drawer never offers a step twice.
+  const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
+  useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -182,30 +195,42 @@ export function FactoryDecisionDrawer(props: {
   // Already formatted: a raw instance id reads as "Peer", never as a UUID.
   const effectiveHostLabel = candidateThread?.hostLabel;
   const currentHeadOid = revision?.headOid ?? row.pr?.revision?.headOid;
-  const alreadyPreparedForHead = Boolean(
-    prepReceipt && !prepReceipt.error && prepReceipt.action === "prepare" && prepReceipt.headOid === currentHeadOid,
-  );
   // Never offer a duplicate local worktree when any local or federated peer owns a thread.
   const canCreateWorktree = Boolean(
     row.pr?.lifecycle === "open" && row.pr.firstParty && !candidateRef && !createdTarget
     && prThreads.length === 0 && props.taskStarter,
   );
-  const canDispatchPr = Boolean(
-    row.pr?.lifecycle === "open" && row.pr.firstParty && props.unavailable !== "missing"
-    && ((effectiveTarget && props.submitPreparation) || canCreateWorktree),
-  );
-  // Where the drawer's agent actions go, so their labels can say so.
+  // Where the drawer's step goes, so its effect line can say so.
   const remoteHost = effectiveTarget?.federationTarget?.scope === "remote"
     ? (effectiveHostLabel ?? formatFactoryHostLabel({ instanceId: effectiveTarget.federationTarget.instanceId }))
     : undefined;
   const dispatchTarget: FactoryDispatchTarget | undefined = effectiveTarget
     ? { kind: "thread", ...(remoteHost ? { hostLabel: remoteHost } : {}) }
     : canCreateWorktree ? { kind: "new_thread" } : undefined;
-  const prepareDisabled = Boolean(
-    prepBusy
-    || (alreadyPreparedForHead && (!prepFeedback.trim() || !props.submitPreparation))
-    || (!effectiveTarget && !canCreateWorktree),
-  );
+  const threadState: FactoryPrThreadState = candidateOffline
+    ? { kind: "attached", turnRunning: false, offline: true, hostLabel: effectiveHostLabel, canMessage: false, canStartReview: false }
+    : effectiveTarget
+      ? {
+        kind: "attached",
+        turnRunning: Boolean(candidateThread?.running),
+        offline: false,
+        ...(remoteHost ? { hostLabel: remoteHost } : {}),
+        canMessage: Boolean(props.submitPreparation),
+        canStartReview: Boolean(props.startReview),
+      }
+      : prThreads.length > 0
+        // Several threads own the PR and none is linked: act from the chosen thread.
+        ? { kind: "attached", turnRunning: prThreads.some((entry) => entry.running), offline: false, canMessage: false, canStartReview: false }
+        : { kind: "none", canStartThread: canCreateWorktree };
+  const sentForHead = row.pr ? factoryActionSentForHead(handoffs, row.pr.url, currentHeadOid) : undefined;
+  const prState = factoryRowPrState(row, { evidence, thread: threadState, ...(sentForHead ? { sentForHead } : {}) });
+  // A new thread whose first turn failed gets the same message again, not the next step for an attached PR.
+  const retryCreatedThread = Boolean(prepReceipt?.error && createdTarget && !candidateTarget && props.submitPreparation);
+  const nextAction: FactoryPrNextAction | undefined = row.pr && props.unavailable !== "missing"
+    ? retryCreatedThread
+      ? { type: "dispatch", action: "start_thread", label: "Retry in its thread" }
+      : factoryPrNextAction(prState)
+    : undefined;
 
   const rowWithEvidence = useMemo(() => ({ ...row, evidence: evidence ?? row.evidence }), [row, evidence]);
   const kanbanColumn = factoryKanbanColumn(rowWithEvidence);
@@ -233,63 +258,75 @@ export function FactoryDecisionDrawer(props: {
           : { label: "Open", tone: "success" as const }
     : { label: row.branch ? "Local branch" : "Run", tone: "quiet" as const };
 
-  async function dispatchDrawerPr(action: "prepare" | "assess") {
-    if (!row.pr || prepBusy) return;
-    if (action === "prepare" && alreadyPreparedForHead && !prepFeedback.trim()) return;
-    setPrepBusy(action);
+  async function dispatchNextAction() {
+    if (!row.pr || prepBusy || nextAction?.type !== "dispatch") return;
+    const action = nextAction.action;
+    const pr = row.pr;
+    const feedback = isFactoryPromptAction(action) ? prepFeedback : "";
+    const hasFeedback = Boolean(feedback.trim());
+    const headMeta = currentHeadOid ? { headOid: currentHeadOid, action } : {};
+    setPrepBusy(true);
     setNavigationError("");
     try {
-      const pr = row.pr;
       const repositoryKey = canonicalRepositoryKeyFromPrUrl(pr.url);
-      if (action === "prepare" && !effectiveTarget && canCreateWorktree && props.taskStarter) {
+      if (action === "start_thread" && !retryCreatedThread) {
+        if (!props.taskStarter) throw new Error("Factory cannot start a thread for this project.");
         const start = await props.taskStarter();
-        const result = await start(preparationMessage(pr.url, prepFeedback), true);
+        const result = await start(factoryPrActionPrompt("start_thread", pr.url, prState, feedback), true);
         const problem = result.turnStartFailure?.message ?? result.codexEnvironmentStartupFailure?.message
           ?? result.codexSkillProfilePersistenceFailure?.message;
         const threadRef = buildThreadUrl(result);
         void rememberFactoryHandoff(props.projectKey, pr, threadRef, {
           delivery: problem ? "attention" : "new_worktree",
-          hasFeedback: Boolean(prepFeedback.trim()),
+          hasFeedback,
+          // A turn that never started has not been sent, so the step stays on offer as a retry.
+          ...(problem ? {} : headMeta),
         });
         setPrepReceipt({
-          action: "prepare",
           label: problem ? "Thread needs attention" : "Started in new worktree",
           threadRef,
           error: problem ? formatFactoryError(problem, problem) : undefined,
-          headOid: currentHeadOid,
         });
         if (!problem) setPrepFeedback("");
         return;
       }
-      if (!effectiveTarget || !props.submitPreparation) {
-        throw new Error("Choose an owning thread to send this action.");
-      }
-      const receipt = action === "prepare"
-        ? await prepareForFinalMerge(props.submitPreparation, effectiveTarget, pr.url, prepFeedback)
-        : await props.submitPreparation({ ...effectiveTarget, input: [{ type: "text", text: assessmentMessage(pr.url) }] });
-      const threadRef = factoryThreadTargetUrl(effectiveTarget);
-      const started = receipt.queueStatus === "started";
-      const remoteInstanceId = effectiveTarget.federationTarget?.scope === "remote"
-        ? effectiveTarget.federationTarget.instanceId
+      const target = action === "start_thread" ? createdTarget : effectiveTarget;
+      if (!target) throw new Error("Choose an owning thread to send this step.");
+      const receipt = action === "start_thread"
+        ? await props.submitPreparation!({
+          ...target,
+          input: [{ type: "text", text: factoryPrActionPrompt("start_thread", pr.url, prState, feedback) }],
+        }).then((response) => ({ queued: response.queueStatus !== "started" }))
+        : await sendFactoryPrAction({
+          action,
+          target,
+          prUrl: pr.url,
+          state: prState,
+          feedback,
+          submit: props.submitPreparation,
+          startReview: props.startReview,
+        });
+      const threadRef = factoryThreadTargetUrl(target);
+      const remoteInstanceId = target.federationTarget?.scope === "remote"
+        ? target.federationTarget.instanceId
         : undefined;
       void rememberFactoryHandoff(props.projectKey ?? (repositoryKey ? `repo:${repositoryKey}` : undefined), pr, threadRef, {
-        delivery: started ? "started" : "queued",
-        hasFeedback: action === "prepare" && Boolean(prepFeedback.trim()),
+        delivery: receipt.queued ? "queued" : "started",
+        hasFeedback,
+        ...headMeta,
       });
       const hostSuffix = remoteInstanceId && effectiveHostLabel ? ` on ${effectiveHostLabel}` : "";
       setPrepReceipt({
-        action,
-        label: action === "assess"
-          ? (started ? `Assessment · Started in thread${hostSuffix}` : `Assessment · Queued in thread${hostSuffix}`)
-          : (started ? `Started in thread${hostSuffix}` : `Queued in thread${hostSuffix}`),
+        label: action === "start_review"
+          ? `Review started${hostSuffix}`
+          : receipt.queued ? `Queued in thread${hostSuffix}` : `Started in thread${hostSuffix}`,
         threadRef,
-        headOid: currentHeadOid,
       });
-      if (action === "prepare") setPrepFeedback("");
+      setPrepFeedback("");
     } catch (cause) {
-      setNavigationError(formatFactoryError(cause, "Could not send action to thread."));
+      setNavigationError(formatFactoryError(cause, "Could not send this step."));
     } finally {
-      setPrepBusy(undefined);
+      setPrepBusy(false);
     }
   }
 
@@ -430,25 +467,22 @@ export function FactoryDecisionDrawer(props: {
           unavailable={props.unavailable}
           landingGates={landingGates}
           isReadyToLand={isReadyToLand}
-          canDispatchPr={canDispatchPr}
+          nextAction={nextAction}
           canApproveSpec={canApproveSpec}
           canApproveCommit={canApproveCommit}
-          prepareDisabled={prepareDisabled}
-          alreadyPreparedForHead={alreadyPreparedForHead}
           prepFeedback={prepFeedback}
           prepBusy={prepBusy}
           prepReceipt={prepReceipt}
           ownerThreadRef={ownerThread?.threadRef}
           dispatchTarget={dispatchTarget}
-          effectiveTargetAvailable={Boolean(effectiveTarget && props.submitPreparation)}
-          createdTargetAvailable={Boolean(createdTarget)}
+          remoteThread={Boolean(remoteHost)}
           busy={props.busy}
           autopilotBusy={Boolean(props.autopilotBusy)}
           online={props.online}
           canCompare={props.canCompare}
           trackedNumber={props.trackedNumber}
           onChangeFeedback={setPrepFeedback}
-          onDispatchPr={(action) => void dispatchDrawerPr(action)}
+          onDispatchNext={() => void dispatchNextAction()}
           onRefresh={() => props.onRefresh()}
           onCompare={props.onCompare}
           onApproveSpec={run && props.onApproveSpec ? () => props.onApproveSpec!(run.id) : undefined}
@@ -759,31 +793,22 @@ function OverviewTabPanel(props: {
   unavailable?: "missing" | "mismatch" | "revision_changed";
   landingGates: readonly FactoryDrawerLandingGate[];
   isReadyToLand: boolean;
-  canDispatchPr: boolean;
+  nextAction?: FactoryPrNextAction;
   canApproveSpec: boolean;
   canApproveCommit: boolean;
-  prepareDisabled: boolean;
-  alreadyPreparedForHead: boolean;
   prepFeedback: string;
-  prepBusy?: "prepare" | "assess";
-  prepReceipt?: {
-    action: "prepare" | "assess";
-    label: string;
-    threadRef: string;
-    error?: string;
-    headOid?: string;
-  };
+  prepBusy: boolean;
+  prepReceipt?: PrepReceipt;
   ownerThreadRef?: string;
   dispatchTarget?: FactoryDispatchTarget;
-  effectiveTargetAvailable: boolean;
-  createdTargetAvailable: boolean;
+  remoteThread: boolean;
   busy: boolean;
   autopilotBusy: boolean;
   online: boolean;
   canCompare: boolean;
   trackedNumber?: number;
   onChangeFeedback: (value: string) => void;
-  onDispatchPr: (action: "prepare" | "assess") => void;
+  onDispatchNext: () => void;
   onRefresh: () => void;
   onCompare: () => void;
   onApproveSpec?: () => void;
@@ -793,6 +818,7 @@ function OverviewTabPanel(props: {
   const { row, evidence } = props;
   const run = row.run;
   const needsAction = row.lane === "Needs you" || props.canApproveSpec || props.canApproveCommit;
+  const next = props.nextAction;
 
   const decisionSummary = row.pr
     ? run?.postMerge?.revertCommitOid
@@ -874,53 +900,56 @@ function OverviewTabPanel(props: {
           </div>
         ) : null}
 
-        {props.canDispatchPr && row.pr && props.dispatchTarget ? (
+        {row.pr && next && next.type === "dispatch" && props.dispatchTarget ? (
           <div className="factory-dispatch-list">
             <FactoryDispatchAction
-              copy={factoryDispatchCopy("prepare", props.dispatchTarget)}
-              tone={props.alreadyPreparedForHead && !props.prepFeedback.trim() ? "secondary" : "primary"}
-              disabled={props.prepareDisabled}
-              label={props.prepBusy === "prepare"
-                ? "Sending…"
-                : props.prepReceipt?.error && props.createdTargetAvailable
-                  ? `Retry · ${factoryDispatchCopy("prepare", props.dispatchTarget).label}`
-                  : props.alreadyPreparedForHead && !props.prepFeedback.trim()
-                    ? (props.currentHeadOid ? `Sent for head ${props.currentHeadOid.slice(0, 7)}` : "Sent to thread")
-                    : undefined}
-              onClick={() => props.onDispatchPr("prepare")}
+              copy={factoryPrActionCopy(next.action, next.label, props.dispatchTarget)}
+              tone="primary"
+              disabled={props.prepBusy}
+              label={props.prepBusy ? "Sending…" : undefined}
+              onClick={props.onDispatchNext}
             />
-            {props.effectiveTargetAvailable && props.dispatchTarget.kind === "thread" ? (
-              <FactoryDispatchAction
-                copy={factoryDispatchCopy("assess", props.dispatchTarget)}
-                tone="secondary"
-                disabled={Boolean(props.prepBusy)}
-                label={props.prepBusy === "assess" ? "Sending…" : undefined}
-                onClick={() => props.onDispatchPr("assess")}
-              />
+            {isFactoryPromptAction(next.action) ? (
+              <details className="factory-fold factory-fold--inline">
+                <summary>
+                  <ChevronRightIcon size={12} />
+                  <span>
+                    {props.prepFeedback.trim()
+                      ? `Note added · sent with ${next.label}`
+                      : "Add a note for the agent (optional)"}
+                  </span>
+                </summary>
+                <div className="factory-fold__body">
+                  <label className="factory-sr" htmlFor="factory-drawer-feedback">
+                    Note for #{row.pr.number}
+                  </label>
+                  <textarea
+                    id="factory-drawer-feedback"
+                    className="factory-textarea"
+                    aria-label={`Note for #${row.pr.number}`}
+                    placeholder="Say what should change before this lands"
+                    value={props.prepFeedback}
+                    onChange={(event) => props.onChangeFeedback(event.target.value)}
+                  />
+                </div>
+              </details>
             ) : null}
-            <details className="factory-fold factory-fold--inline">
-              <summary>
-                <ChevronRightIcon size={12} />
-                <span>
-                  {props.prepFeedback.trim()
-                    ? "Feedback added · sent with Make merge-ready"
-                    : "Add feedback for the agent (optional)"}
-                </span>
-              </summary>
-              <div className="factory-fold__body">
-                <label className="factory-sr" htmlFor="factory-drawer-feedback">
-                  Feedback for #{row.pr.number}
-                </label>
-                <textarea
-                  id="factory-drawer-feedback"
-                  className="factory-textarea"
-                  aria-label={`Feedback for #${row.pr.number}`}
-                  placeholder="Say what should change before this lands"
-                  value={props.prepFeedback}
-                  onChange={(event) => props.onChangeFeedback(event.target.value)}
+          </div>
+        ) : row.pr && next?.type === "status" && next.status !== "closed" ? (
+          <div className="factory-next-step" role="status" data-status={next.status}>
+            {/* The text says the state; the mark only shows it. */}
+            <span aria-hidden="true">
+              {next.live ? (
+                <FactoryScanner remote={props.remoteThread} />
+              ) : (
+                <FactoryStatusGlyph
+                  status={next.status === "ready_to_land" || next.status === "checks_passed" || next.status === "sent"
+                    ? "pass"
+                    : "wait"}
                 />
-              </div>
-            </details>
+              )}
+            </span>
+            <span>{next.label}</span>
           </div>
         ) : null}
 

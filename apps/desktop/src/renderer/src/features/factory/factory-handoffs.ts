@@ -1,6 +1,7 @@
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { canonicalRepositoryKeyFromPrUrl, normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
+import { isFactoryPrActionKind, type FactoryPrActionKind } from "./factory-pr-next-action";
 
 export type FactoryHandoffKind = "pr" | "brief" | "policy";
 export type FactoryHandoffDelivery = "started" | "queued" | "new_worktree" | "attention";
@@ -25,6 +26,10 @@ export interface FactoryHandoff {
   acceptedAt: number;
   delivery?: FactoryHandoffDelivery;
   hasFeedback?: boolean;
+  /** The PR head the action was sent for. A new head makes the action new again. */
+  headOid?: string;
+  /** Which next step Factory sent, so reopening a drawer never offers it twice for one head. */
+  action?: FactoryPrActionKind;
 }
 
 const STORAGE_KEY = "pwragent.factory.recentHandoffs.v1";
@@ -45,6 +50,11 @@ export function readFactoryHandoffs(): FactoryHandoff[] {
     const saved: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
     if (!Array.isArray(saved)) return [];
     return saved.slice(0, LIMIT).filter((item): item is FactoryHandoff => {
+      if (item && typeof item === "object" && (typeof item.headOid !== "string" || !isFactoryPrActionKind(item.action))) {
+        // An older receipt, or one without a head, records a handoff but never a sent step.
+        delete item.headOid;
+        delete item.action;
+      }
       if (!item || typeof item !== "object" || typeof item.threadRef !== "string") return false;
       const link = parseThreadUrl(item.threadRef);
       const kind: FactoryHandoffKind = item.kind === "brief" ? "brief" : item.kind === "policy" ? "policy" : "pr";
@@ -68,7 +78,14 @@ export interface FactoryPrHandoffInput {
   instanceLabel?: string;
   pr: { url: string; number: number; title?: string };
   threadRef: string;
-  meta?: { delivery?: FactoryHandoffDelivery; hasFeedback?: boolean };
+  meta?: FactoryHandoffMeta;
+}
+
+export interface FactoryHandoffMeta {
+  delivery?: FactoryHandoffDelivery;
+  hasFeedback?: boolean;
+  headOid?: string;
+  action?: FactoryPrActionKind;
 }
 
 function normalizedPrKey(url: string): string {
@@ -133,6 +150,7 @@ export async function rememberFactoryHandoffs(entries: readonly FactoryPrHandoff
       acceptedAt: now,
       ...(entry.meta?.delivery ? { delivery: entry.meta.delivery } : {}),
       ...(entry.meta?.hasFeedback ? { hasFeedback: true } : {}),
+      ...(entry.meta?.headOid && entry.meta.action ? { headOid: entry.meta.headOid, action: entry.meta.action } : {}),
     });
   }
   if (!receipts.length) return;
@@ -148,9 +166,29 @@ export async function rememberFactoryHandoff(
   projectKey: string | undefined,
   pr: { url: string; number: number; title?: string },
   threadRef: string,
-  meta?: { delivery?: FactoryHandoffDelivery; hasFeedback?: boolean },
+  meta?: FactoryHandoffMeta,
 ): Promise<void> {
   await rememberFactoryHandoffs([{ projectKey, pr, threadRef, meta }]);
+}
+
+/**
+ * The next step Factory already sent for this PR at this exact head, from the
+ * persisted handoffs, so a drawer or panel that closes and reopens never
+ * offers it again. A different head (a push, a rebase) clears it.
+ */
+export function factoryActionSentForHead(
+  handoffs: readonly FactoryHandoff[],
+  prUrl: string,
+  headOid: string | undefined,
+): FactoryPrActionKind | undefined {
+  if (!headOid) return undefined;
+  const key = normalizedPrKey(prUrl);
+  let latest: FactoryHandoff | undefined;
+  for (const item of handoffs) {
+    if (item.kind === "brief" || item.kind === "policy" || normalizedPrKey(item.prUrl) !== key) continue;
+    if (!latest || item.acceptedAt > latest.acceptedAt) latest = item;
+  }
+  return latest?.headOid === headOid ? latest.action : undefined;
 }
 
 export async function rememberFactoryBriefHandoff(

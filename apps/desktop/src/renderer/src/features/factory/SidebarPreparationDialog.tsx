@@ -1,7 +1,13 @@
 import { useRef, type RefObject } from "react";
-import { isAppServerBackendKind, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  isAppServerBackendKind,
+  isThreadPrAutoDispatchScheduled,
+  type NavigationThreadSummary,
+  type PrSummary,
+} from "@pwragent/shared/contracts/navigation";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { useModalDialog } from "../../lib/useModalDialog";
+import type { FactoryPrCiState, FactoryPrGateState } from "./factory-pr-next-action";
 import { FactoryPreparation, type PreparationItem, type PreparationThreadOption } from "./FactoryPreparation";
 export type { PreparationItem };
 import {
@@ -12,6 +18,35 @@ import {
   type FactoryThreadTarget,
   type SubmitPreparation,
 } from "./prepare-for-merge";
+
+function prSummaryCi(pr: PrSummary): FactoryPrCiState {
+  switch (pr.checkState ?? pr.state) {
+    case "passing": return "passed";
+    case "failing": return "failed";
+    case "pending": return "pending";
+    default: return "unknown";
+  }
+}
+
+/**
+ * A thread PR's gates as its status chip knows them. Managed reviews are not
+ * visible here, so the sidebar never starts one; the thread's own Start
+ * review card does.
+ */
+export function prSummaryGates(pr: PrSummary): FactoryPrGateState {
+  const queue = pr.mergeQueue?.state;
+  return {
+    open: true,
+    ...(pr.headSha ? { headOid: pr.headSha } : {}),
+    ...(pr.baseRefName ? { baseRef: pr.baseRefName } : {}),
+    ci: prSummaryCi(pr),
+    failingChecks: [],
+    conflicting: pr.mergeState === "conflicting",
+    review: "unknown",
+    inMergeQueue: queue === "queued" || queue === "group_checks_running" || queue === "merging",
+    readyToLand: false,
+  };
+}
 
 function threadOptionLabel(thread: NavigationThreadSummary, hostLabel?: string, offline?: boolean): string {
   const title = thread.title?.trim();
@@ -56,7 +91,8 @@ export function sidebarPreparationItems(threads: readonly NavigationThreadSummar
     const federationTarget = remoteRef?.target.scope === "remote" ? remoteRef.target : undefined;
     const hostLabel = federationTarget ? (thread.federation?.instanceLabel?.trim() || federationTarget.instanceId) : undefined;
     const offline = Boolean(federationTarget && thread.federation?.peerStatus && thread.federation.peerStatus !== "connected");
-    const running = !offline && thread.threadStatus === "active";
+    // Auto-fix working the PR counts as a running turn.
+    const running = !offline && (thread.threadStatus === "active" || isThreadPrAutoDispatchScheduled(thread));
     for (const pr of thread.prs ?? []) {
       if (!canPrepareAttachedPr(pr)) continue;
       const key = normalizeFactoryPrUrl(pr.url) ?? pr.url.toLowerCase();
@@ -73,6 +109,7 @@ export function sidebarPreparationItems(threads: readonly NavigationThreadSummar
         target,
         ...(hostLabel ? { hostLabel } : {}),
         ...(offline ? { offline: true } : {}),
+        ...(running ? { running: true } : {}),
       };
       const candidate: SidebarThreadCandidate = {
         option,
@@ -97,6 +134,7 @@ export function sidebarPreparationItems(threads: readonly NavigationThreadSummar
           pr: { number: pr.number, url: pr.url, title: `${pr.org}/${pr.repo} · ${pr.title ?? thread.title}` },
           // The thread's own PR status (registry-backed) colors the dialog's chip.
           prSummary: pr,
+          gates: prSummaryGates(pr),
         },
         candidates: [candidate],
         seenThreads: new Set([threadRef]),
@@ -110,6 +148,7 @@ export function sidebarPreparationItems(threads: readonly NavigationThreadSummar
     return {
       ...item,
       projectKey: primary.projectKey,
+      ...(primary.running ? { targetRunning: true } : {}),
       ...(primary.offline
         ? { reason: `${primary.option.hostLabel ?? "Remote peer"} is offline` }
         : { target: primary.option.target }),
@@ -130,7 +169,7 @@ export function sidebarPrepareMenuSection(
   return (
     <div key="prepare-prs" className="thread-context-menu__section">
       <button type="button" role="menuitem" onClick={() => onSelect(candidates)}>
-        {candidates.length > 1 ? `Make ${candidates.length} PRs merge-ready…` : "Make PR merge-ready…"}
+        {candidates.length > 1 ? `Next steps for ${candidates.length} PRs…` : "PR next step…"}
       </button>
     </div>
   );
@@ -149,7 +188,7 @@ export function SidebarPreparationDialog(props: {
       <div ref={ref} className="pr-detach-warning-dialog sidebar-preparation-dialog"
         role="dialog" aria-modal="true" aria-labelledby="sidebar-preparation-title">
         <div className="sidebar-preparation-dialog__header">
-          <h2 id="sidebar-preparation-title">Make pull requests merge-ready</h2>
+          <h2 id="sidebar-preparation-title">Pull request next steps</h2>
           <span className="factory-context">{props.items.length} {props.items.length === 1 ? "PR" : "PRs"} selected</span>
         </div>
         <FactoryPreparation items={props.items} submit={props.submit} preselected />
