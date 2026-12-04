@@ -1,4 +1,4 @@
-import { BrowserWindow, type WebContents } from "electron";
+import { app, BrowserWindow, type WebContents } from "electron";
 import { getMainLogger } from "../log";
 import {
   applyWindowSecurityHardening,
@@ -23,6 +23,7 @@ import {
 import { themedWindowBackgroundColor } from "./native-appearance";
 import {
   auxiliaryWindowChromeOptions,
+  e2eLargerThanScreenOption,
   hideAuxiliaryWindowMenuBar,
   registerAuxiliaryWindowTitle,
   showAndFocusAuxiliaryWindow,
@@ -107,6 +108,7 @@ export function showStarMapWindow(source: WindowPlacementSource = {}): void {
     show: false,
     title: STAR_MAP_WINDOW_TITLE,
     ...auxiliaryWindowChromeOptions(),
+    ...e2eLargerThanScreenOption(() => app.isPackaged),
     // Unlike the other auxiliary windows, the Star Map is meant to live
     // full-screen on its own macOS Space while the operator keeps the
     // regular windows in windowed mode — so native fullscreen stays ON

@@ -1,7 +1,8 @@
-import { BrowserWindow, type WebContents } from "electron";
+import { app, BrowserWindow, type WebContents } from "electron";
 import { readBootstrapAppearance, themedWindowAdditionalArguments } from "../settings/appearance-bootstrap";
 import {
   auxiliaryWindowChromeOptions,
+  e2eLargerThanScreenOption,
   hideAuxiliaryWindowMenuBar,
   registerAuxiliaryWindowTitle,
   showAndFocusAuxiliaryWindow,
@@ -38,6 +39,7 @@ export function showFactoryWindow(source: WindowPlacementSource): void {
     title: "Factory",
     show: false,
     ...auxiliaryWindowChromeOptions(),
+    ...e2eLargerThanScreenOption(() => app.isPackaged),
     backgroundColor: themedWindowBackgroundColor(appearance),
     webPreferences: {
       ...rendererPreloadWebPreferences(),

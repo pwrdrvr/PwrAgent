@@ -45,7 +45,7 @@ export type ShowcaseLocalRepo = (typeof SHOWCASE_LOCAL_REPOS)[number];
  * The Codex catalog the replayed Codex reports. A real Codex app server
  * reports its own model list; this is the list a current one returns.
  */
-const SHOWCASE_CODEX_MODELS: BackendModelOption[] = [
+export const SHOWCASE_CODEX_MODELS: BackendModelOption[] = [
   {
     id: "gpt-6.2-astra",
     label: "GPT-6.2-Astra",
@@ -94,7 +94,7 @@ export function showcaseRepoPath(homeRoot: string, repo: string): string {
   return path.join(homeRoot, "code", repo);
 }
 
-function git(cwd: string, args: string[], date?: string): string {
+export function git(cwd: string, args: string[], date?: string): string {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
@@ -140,6 +140,76 @@ const REPO_FILES: Record<ShowcaseLocalRepo, RepoFile[]> = {
   ],
 };
 
+// Portfolio captures only: storefront file bodies long enough for the
+// Changes view to show a diff worth reading. The README captures keep the
+// one-line bodies above, so their frames do not move.
+const PORTFOLIO_CART_SPEC_BASE = [
+  'import { expect, test } from "@playwright/test";',
+  'import { addToCart, openCheckout } from "./helpers/cart";',
+  "",
+  'test("cart shows the order total at checkout", async ({ page }) => {',
+  '  await page.goto("/products/trail-mug");',
+  "  await addToCart(page, { quantity: 2 });",
+  "  await openCheckout(page);",
+  "",
+  "  await page.waitForTimeout(500);",
+  '  await expect(page.getByTestId("order-total")).toHaveText("$36.00");',
+  "});",
+  "",
+].join("\n");
+
+const PORTFOLIO_CART_SPEC_FIXED = [
+  'import { expect, test } from "@playwright/test";',
+  'import { addToCart, openCheckout } from "./helpers/cart";',
+  'import { waitForPaymentFrame } from "./helpers/payments";',
+  "",
+  'test("cart shows the order total at checkout", async ({ page }) => {',
+  '  await page.goto("/products/trail-mug");',
+  "  await addToCart(page, { quantity: 2 });",
+  "  await openCheckout(page);",
+  "",
+  "  // The payment iframe mounts after the total renders and lays the",
+  "  // summary out again. Wait for its ready event instead of sleeping.",
+  "  await waitForPaymentFrame(page);",
+  '  await expect(page.getByTestId("order-total")).toHaveText("$36.00");',
+  "});",
+  "",
+].join("\n");
+
+const PORTFOLIO_CART_BASE = [
+  "export type CartLine = { sku: string; quantity: number; unitPriceCents: number };",
+  "",
+  "export const cart: CartLine[] = [];",
+  "",
+  "export function cartTotalCents(lines: CartLine[] = cart): number {",
+  "  return lines.reduce((sum, line) => sum + line.quantity * line.unitPriceCents, 0);",
+  "}",
+  "",
+].join("\n");
+
+const PORTFOLIO_CART_FIXED = [
+  "export type CartLine = { sku: string; quantity: number; unitPriceCents: number };",
+  "",
+  "export const cart: CartLine[] = [];",
+  "",
+  "export function cartTotalCents(lines: CartLine[] = cart): number {",
+  "  return lines.reduce((sum, line) => sum + line.quantity * line.unitPriceCents, 0);",
+  "}",
+  "",
+  "/** Resolves once the cart summary has rendered its totals. */",
+  "export const cartReady = new Promise<void>((resolve) => {",
+  '  window.addEventListener("cart:ready", () => resolve(), { once: true });',
+  "});",
+  "",
+].join("\n");
+
+function portfolioBaseFile(repo: ShowcaseLocalRepo, entry: RepoFile): RepoFile {
+  if (repo !== "storefront") return entry;
+  if (entry.file === "e2e/cart.spec.ts") return { ...entry, body: PORTFOLIO_CART_SPEC_BASE };
+  if (entry.file === "src/cart/cart.ts") return { ...entry, body: PORTFOLIO_CART_BASE };
+  return entry;
+}
+
 function writeRepoFile(repoPath: string, entry: RepoFile): void {
   const target = path.join(repoPath, entry.file);
   mkdirSync(path.dirname(target), { recursive: true });
@@ -151,7 +221,11 @@ function writeRepoFile(repoPath: string, entry: RepoFile): void {
  * and a bare `origin`. `storefront` sits on a feature branch with commits it
  * has not pushed, so its thread lands in the Star Map's Unpushed category.
  */
-export function createShowcaseRepos(homeRoot: string): Record<ShowcaseLocalRepo, string> {
+export function createShowcaseRepos(
+  homeRoot: string,
+  options?: { portfolio?: boolean },
+): Record<ShowcaseLocalRepo, string> {
+  const portfolio = options?.portfolio === true;
   const paths = {} as Record<ShowcaseLocalRepo, string>;
   for (const repo of SHOWCASE_LOCAL_REPOS) {
     const repoPath = showcaseRepoPath(homeRoot, repo);
@@ -163,7 +237,7 @@ export function createShowcaseRepos(homeRoot: string): Record<ShowcaseLocalRepo,
     git(repoPath, ["remote", "add", "origin", remotePath]);
     const files = REPO_FILES[repo];
     files.forEach((entry, index) => {
-      writeRepoFile(repoPath, entry);
+      writeRepoFile(repoPath, portfolio ? portfolioBaseFile(repo, entry) : entry);
       git(repoPath, ["add", "--", entry.file]);
       git(
         repoPath,
@@ -179,13 +253,17 @@ export function createShowcaseRepos(homeRoot: string): Record<ShowcaseLocalRepo,
   git(storefront, ["checkout", "--quiet", "-b", "fix/cart-e2e"]);
   writeRepoFile(storefront, {
     file: "e2e/cart.spec.ts",
-    body: "// cart flow\n// wait for the payment iframe before asserting totals\n",
+    body: portfolio
+      ? PORTFOLIO_CART_SPEC_FIXED
+      : "// cart flow\n// wait for the payment iframe before asserting totals\n",
   });
   git(storefront, ["add", "--", "e2e/cart.spec.ts"]);
   git(storefront, ["commit", "--quiet", "-m", "Wait for the payment iframe in the cart spec"], "2026-11-27T16:10:00Z");
   writeRepoFile(storefront, {
     file: "src/cart/cart.ts",
-    body: "export const cart = [];\nexport const cartReady = true;\n",
+    body: portfolio
+      ? PORTFOLIO_CART_FIXED
+      : "export const cart = [];\nexport const cartReady = true;\n",
   });
   git(storefront, ["add", "--", "src/cart/cart.ts"]);
   git(storefront, ["commit", "--quiet", "-m", "Expose cart readiness for the E2E harness"], "2026-11-27T16:24:00Z");
@@ -313,7 +391,8 @@ const SHOWCASE_ACP_AGENTS: Array<{
   {
     command: "qwen",
     version: "0.31.0",
-    help: "Usage: qwen [options]\n  --acp  Start the agent in ACP mode\n",
+    // Discovery accepts a `qwen` only when its help names Qwen Code.
+    help: "Qwen Code\nUsage: qwen [options]\n  --acp  Start the agent in ACP mode\n",
     models: [{ modelId: "qwen4-coder", name: "Qwen4 Coder" }],
   },
 ];

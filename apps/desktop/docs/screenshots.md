@@ -48,7 +48,8 @@ Qwen) that answer their discovery probes. They go first on `PATH` and in
 `PWRAGENT_E2E_ACP_DISCOVERY_ROOT`, and `config.toml` turns them on, so the
 Agents frame does not depend on what the capturing Mac has installed. No
 agent runs. Builds differ in which ACP agents they offer: v1.5.1 lists all
-five, `main` at the time of writing leaves Qwen out.
+five. Later builds accept a `qwen` only when its `--help` names Qwen Code
+(`acp-instance-discovery.ts`), so the fake one prints that line.
 
 Before publishing, OCR every WebP and read the result:
 
@@ -59,6 +60,67 @@ tesseract /tmp/star-map.png - | grep -n -i -E '@|token|\.ts\.net|/Users/'
 
 Tesseract reads icons (traffic lights, toggles, status dots) as `@`, so
 check each hit against the frame.
+
+### Portfolio captures
+
+`e2e/portfolio-screenshots.inspect.spec.ts` captures a print set: light
+theme, 1600x1000 logical windows rendered at 2x, so each PNG is 3200x2000
+and holds up at 300 dpi. It reuses the showcase above and adds, in
+`e2e/fixtures/portfolio-screenshots.ts`, two Git worktrees, a task plan,
+real diffs, a four-finding code review, attached pull requests with Auto-fix
+on, and a priced usage row. Factory frames use the contrived
+`northwind-labs/Aster-Factory-Fixture` board from `e2e/fixtures/factory-*.ts`.
+
+| File | View |
+|---|---|
+| `01-main-window.png` | Directories lens, task plan, transcript, Changes rail with a diff |
+| `01b-main-window-turn-collapsed.png` | The same, with the turn's tool updates collapsed |
+| `02-star-map.png` | Star Map, Orbit layout, both machines, a chat card and its terminal |
+| `02b-star-map-closer.png` | The same at 75% zoom |
+| `03-new-thread-model-picker.png` | New thread with the provider and model picker open |
+| `04-code-review.png` | Review card with P0-P3 findings and the PRs rail |
+| `04b-code-review-auto-fix-card.png` | The same with the to-do card and its Auto-fix button open |
+| `05-factory-timeline.png` | Factory Timeline |
+| `05b-factory-decision-drawer.png` | Factory Timeline with the decision drawer open |
+| `05c-factory-kanban-board.png` | Factory Kanban board |
+| `06-turn-usage-pricing.png` | Turn usage row and the Pricing rail |
+| `07-decisions-tab.png` | Decisions tab, not yet configured |
+
+The frames are the window's rendered content, with no OS chrome. The spec
+does not use `capture-window.swift`: the lab's E2E guest has a 1x display,
+and Electron ignores an emulated device scale factor when it reads a frame
+back. Each view is driven at zoom 100%, then for the frame the window is
+resized to 3200x2000 at zoom 200% and read with `webContents.capturePage()`.
+The CSS viewport stays 1600x1000, so the layout is the same at both sizes.
+The Star Map and Factory windows accept `PWRAGENT_E2E_LARGER_THAN_SCREEN`
+for this, like the main window, so they can grow past a 1080-pixel screen.
+A `capture` step may pass a callback that restores state the resize
+dismisses (the model menu, the Factory timeline's scroll).
+
+Run it on the E2E VM, so no window opens on the operator's desktop. Submit
+`lab_e2e_run` from a clean committed worktree (see the macOS VM E2E lab
+skill) with `cwd: apps/desktop`, setup `pnpm install --frozen-lockfile`,
+the command `PWRAGENT_E2E_DISABLE_GPU=1 pnpm screenshot:portfolio`, and
+artifacts `apps/desktop/test-results`. A run takes about ten minutes,
+most of it install and build. On a host, the same script works, and
+launches the app five times in front of whatever else is open:
+
+```bash
+pnpm --filter @pwragent/desktop screenshot:portfolio
+```
+
+PNGs land in `test-results/portfolio/`, or in
+`PWRAGENT_PORTFOLIO_OUTPUT_DIR`. Playwright deletes `test-results/` at the
+start of every run, including runs of other specs, so copy the frames out
+or set the variable before the next one. Each test deletes its own frames
+before it starts, so a folder reused across runs never mixes old frames
+with new ones. A test fails when it leaves out a frame, writes one at the
+wrong size, or an optional step fails, after taking the frames it can. `diagnostics/` beside them holds
+`notes.txt` (each frame's size, theme and device pixel ratio, and any
+optional step that failed) and an accessibility snapshot per frame, for
+fixing a locator after a UI change. `PWRAGENT_SCREENSHOT_THEME` and
+`PWRAGENT_SCREENSHOT_DENSITY` apply as for the other specs. Before using
+the PNGs, open each one, and OCR it for names, paths and tokens as above.
 
 ### Legacy PNG and GIF captures
 
@@ -273,6 +335,8 @@ Pieces, all under `apps/desktop/`:
 | File | What it does |
 |---|---|
 | `e2e/readme-screenshots.inspect.spec.ts` | Five legacy PNG/GIF tests, one per surface, and the two `webp` tests for `star-map.webp` and `backends.webp`. Gated behind `PWRAGENT_SCREENSHOT_CAPTURE=1`. |
+| `e2e/portfolio-screenshots.inspect.spec.ts` | The print set described under "Portfolio captures". Gated behind `PWRAGENT_PORTFOLIO_CAPTURE=1`; run with `pnpm screenshot:portfolio`. |
+| `e2e/fixtures/portfolio-screenshots.ts` | Worktrees, task plan, diffs, code review, pull request state and usage data for the print set, on top of the showcase fixture. |
 | `e2e/fixtures/showcase-screenshots.ts` | Invented data for the `webp` tests: Git checkouts and shell profile under a fixed fake HOME, the local replay fixture and Codex catalog, the federated machine's threads, and a fake signed-in Claude Code CLI. |
 | `e2e/docs-site-screenshots.inspect.spec.ts` | Tests producing PNGs for `docs.pwragent.ai` (Settings panels + per-provider Messaging panels + Recents hero + composer features + first-run onboarding wizard + live work rail). Gated behind `PWRAGENT_DOCS_SITE_SCREENSHOT_CAPTURE=1`. Output lands in the **sibling docs repo's** `assets/screenshots/` (default `~/github/docs.pwragent.ai/`, override with `PWRAGENT_DOCS_SITE_REPO`). |
 | `e2e/fixtures/readme-recents-hero/replay.fixture.json` | Hand-crafted populated thread list for the hero shot. Edit by hand to retune. |
