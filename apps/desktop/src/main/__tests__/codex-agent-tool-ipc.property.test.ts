@@ -120,9 +120,13 @@ function fixtureLauncher() {
   };
 }
 
-it.skipIf(process.platform !== "darwin").each(["claude", "acp:antigravity"] as const)(
-  "authorizes the owned %s relay for only its bound active turn and revokes it",
-  async (backend) => {
+it.skipIf(process.platform !== "darwin").each([
+  ["claude", false],
+  ["acp:antigravity", false],
+  ["acp:antigravity", true],
+] as const)(
+  "keeps the owned %s relay scoped to its catalog and bound active turn (task monitor: %s)",
+  async (backend, taskMonitor) => {
     const executable = inject("nativeHelperFixtures").mcpIpc!.stdioRelay!;
     const dispatch = vi.fn(() => "desktop" as const);
     const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(dispatch)]);
@@ -140,12 +144,12 @@ it.skipIf(process.platform !== "darwin").each(["claude", "acp:antigravity"] as c
       isCurrent: () => runtime.child.exitCode === null && runtime.child.signalCode === null && !runtime.child.killed,
     };
     try {
-      const registration = await owner.registerOwnedClient({ backend }, process);
+      const registration = await owner.registerOwnedClient({ backend, ...(taskMonitor ? { taskMonitor } : {}) }, process);
       expect(registration?.server.type).toBe("stdio");
       await runtime.connect(registration!.server);
       const toolName = "get_current_turn_input_source";
-      expect((await runtime.client.listTools()).tools.map(({ name }) => name)).toEqual(backend === "claude"
-        ? [toolName] : [toolName, "tool_search", "call_pwragent_tool"]);
+      expect((await runtime.client.listTools()).tools.map(({ name }) => name)).toEqual(backend === "acp:antigravity" && !taskMonitor
+        ? [toolName, "tool_search", "call_pwragent_tool"] : [toolName]);
       active = true;
       await expect(runtime.client.callTool({ name: toolName })).resolves.toMatchObject({ isError: true });
       registration!.bindThread("owned-thread");
