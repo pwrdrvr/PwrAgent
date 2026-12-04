@@ -15,6 +15,7 @@ export function scopeDesktopApiToFederationTarget(
   const openApplication = desktopApi.openApplication;
   const resolveTranscriptFiles = desktopApi.resolveTranscriptFiles;
   const readMarkdownFile = desktopApi.readMarkdownFile;
+  const renderTranscriptPdfCover = desktopApi.renderTranscriptPdfCover;
   const readUsageActivity = desktopApi.readUsageActivity;
   const openMarkdownFileViewer = desktopApi.openMarkdownFileViewer;
   const refreshDirectoryGitStatuses = desktopApi.refreshDirectoryGitStatuses;
@@ -134,6 +135,12 @@ export function scopeDesktopApiToFederationTarget(
     resolveTranscriptFiles: resolveTranscriptFiles
       ? async (request) => await resolveTranscriptFiles({ ...request, federationTarget })
       : undefined,
+    // A peer thread's retained PDF lives on its owner: render the cover there,
+    // and never hand its owner-local path to this machine's default app.
+    renderTranscriptPdfCover: renderTranscriptPdfCover
+      ? async (request) => await renderTranscriptPdfCover({ ...request, federationTarget })
+      : undefined,
+    openTranscriptPdf: undefined,
     readMarkdownFile: readMarkdownFile
       ? async (request) => await readMarkdownFile({ ...request, federationTarget })
       : undefined,

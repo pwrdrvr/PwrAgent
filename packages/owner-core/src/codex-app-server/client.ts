@@ -31,6 +31,13 @@ import type {
   ThreadBackgroundTerminalsTerminateResponse,
 } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
+import {
+  CODEX_FILE_REFERENCE_PREAMBLE_HEADER,
+  CODEX_FILE_REFERENCE_PREAMBLE_TRAILER,
+  codexFileReferenceMimeTypes,
+  codexMentionFilePart,
+  isCodexFileReferencePreamble,
+} from "@pwragent/shared/attached-file-references";
 import { normalizeAutoReviewNotification } from "./auto-review";
 import { isBlockedCapturedShellEnvironmentKey } from "../agent-setup-variables";
 import { rememberBoundedMap } from "../bounded-map";
@@ -2992,6 +2999,41 @@ function extractDirectImageParts(record: Record<string, unknown>): AppServerThre
   ];
 }
 
+/**
+ * Drop the generated file preamble from an echoed user message and keep each
+ * referenced path's declared type, which the `mention` item does not carry.
+ */
+function withoutCodexFileReferencePreamble(item: Record<string, unknown>): {
+  item: Record<string, unknown>;
+  mimeTypes: Map<string, string>;
+} {
+  const mimeTypes = new Map<string, string>();
+  const role = normalizeConversationRole(pickString(item, ["type"]))
+    ?? normalizeConversationRole(pickString(item, ["role", "author", "speaker", "source"]));
+  if (role !== "user") return { item, mimeTypes };
+  const preambleText = (value: unknown): string | undefined => {
+    const part = asRecord(value);
+    const text = typeof value === "string" ? value
+      : (part?.type === "text" || part?.type === "input_text") && typeof part.text === "string"
+        ? part.text : undefined;
+    return text !== undefined && isCodexFileReferencePreamble(text) ? text : undefined;
+  };
+  const result = { ...item };
+  for (const field of ["content", "parts"]) {
+    const value = result[field];
+    if (!Array.isArray(value)) continue;
+    result[field] = value.filter((part) => {
+      const text = preambleText(part);
+      if (text === undefined) return true;
+      for (const [filePath, mimeType] of codexFileReferenceMimeTypes(text)) {
+        mimeTypes.set(filePath, mimeType);
+      }
+      return false;
+    });
+  }
+  return { item: result, mimeTypes };
+}
+
 function extractStructuredMessageParts(value: unknown): AppServerThreadMessagePart[] {
   if (Array.isArray(value)) {
     return value.flatMap((entry) => extractStructuredMessageParts(entry));
@@ -3046,6 +3088,11 @@ function extractStructuredMessageParts(value: unknown): AppServerThreadMessagePa
       imagePart.alt = alt;
     }
     return [imagePart];
+  }
+
+  if (normalizedType === "mention") {
+    const filePart = codexMentionFilePart(record);
+    return filePart ? [filePart] : [];
   }
 
   if (normalizedType === "file" || normalizedType === "input_file") {
@@ -3106,12 +3153,17 @@ export function buildMessageContent(item: Record<string, unknown>): {
   parts?: AppServerThreadMessagePart[];
   text: string;
 } {
-  const record = withoutAgentMemoryInput(item);
+  const { item: record, mimeTypes } = withoutCodexFileReferencePreamble(withoutAgentMemoryInput(item));
   const structuredParts = [
     ...extractStructuredMessageParts(record.content),
     ...extractStructuredMessageParts(record.parts),
     ...extractDirectImageParts(record)
-  ];
+  ].map((part) => {
+    const mimeType = part.type === "file" && !part.mimeType && part.path
+      ? mimeTypes.get(part.path)
+      : undefined;
+    return mimeType ? { ...part, mimeType } : part;
+  });
 
   if (structuredParts.length > 0) {
     const text =
@@ -7967,7 +8019,8 @@ function toCodexUserInput(
   };
 }
 
-async function prepareCodexUserInput(params: {
+/** Exported for its round-trip property test. */
+export async function prepareCodexUserInput(params: {
   input: AppServerTurnInputItem[];
   onInputTextPrepared?: (text: string | undefined) => void;
 }): Promise<CodexUserInput[]> {
@@ -8006,9 +8059,9 @@ async function prepareCodexUserInput(params: {
     {
       type: "text",
       text: [
-        "Files attached or referenced from PwrAgent are available locally for this turn:",
+        CODEX_FILE_REFERENCE_PREAMBLE_HEADER,
         ...fileReferences,
-        "PwrAgent provided local path references rather than raw file payloads. Small validated text previews may appear above; use local tools to inspect files as needed.",
+        CODEX_FILE_REFERENCE_PREAMBLE_TRAILER,
       ].join("\n"),
       text_elements: [],
     },

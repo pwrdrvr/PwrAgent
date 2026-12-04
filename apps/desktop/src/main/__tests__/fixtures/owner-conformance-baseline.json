@@ -99,6 +99,7 @@
     "backend.removeLockedThreadWorktrees",
     "backend.removeNavigationDirectory",
     "backend.renameThread",
+    "backend.renderTranscriptPdfCover",
     "backend.reorderDirectoryPins",
     "backend.reorderThreadPins",
     "backend.replaceQueuedMessage",

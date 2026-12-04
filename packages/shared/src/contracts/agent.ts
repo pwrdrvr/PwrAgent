@@ -1583,6 +1583,8 @@ export type RenderComposerPdfPreviewResponse =
 /** Page one of a sent PDF that the owner retained in the thread's assets. */
 export type RenderTranscriptPdfCoverRequest = {
   path: string;
+  /** The instance that owns the thread, and so the retained copy. */
+  federationTarget?: FederationTarget;
 };
 
 /**

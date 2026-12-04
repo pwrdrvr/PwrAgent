@@ -4350,6 +4350,54 @@ describe("federation backend bridge", () => {
     }]);
   });
 
+  it("renders a peer's PDF cover on the owner, from the path alone, behind thread-detail", async () => {
+    const cover = { dataUrl: "data:image/png;base64,AQID", width: 371, height: 480, pageCount: 2 };
+    const backend = {
+      renderTranscriptPdfCover: vi.fn(async () => cover),
+    } as unknown as FederationBackendOperations;
+    const replies: FederationProtocolEnvelope[] = [];
+    const router = new FederationRouter({
+      localInstanceId: "owner_one",
+      methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      now: () => 2_000,
+    });
+    router.registerConnection({
+      peerId: "viewer_one",
+      capabilities: ["thread_detail"],
+      sendEnvelope: (envelope) => replies.push(envelope),
+    });
+    router.registerConnection({
+      peerId: "viewer_two",
+      capabilities: ["thread_navigation"],
+      sendEnvelope: (envelope) => replies.push(envelope),
+    });
+    registerFederationBackendHandlers({ router, backend });
+    const path = "/owner/state/thread-assets/claude/t1/abc/Resume.pdf";
+    const request = (id: string, sourcePeerId: string) => router.routeEnvelope({
+      sourcePeerId,
+      envelope: {
+        id,
+        kind: "request",
+        method: FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover,
+        params: { path, federationTarget: { kind: "remote", instanceId: "elsewhere" } },
+        protocolVersion: 1,
+        sourceInstanceId: sourcePeerId,
+        targetInstanceId: "owner_one",
+        createdAt: 1_000,
+      },
+    });
+
+    await request("request-cover", "viewer_one");
+    await expect(request("request-denied", "viewer_two")).resolves.toMatchObject({
+      status: "rejected",
+      code: "capability_denied",
+    });
+
+    expect(backend.renderTranscriptPdfCover).toHaveBeenCalledTimes(1);
+    expect(backend.renderTranscriptPdfCover).toHaveBeenCalledWith({ path });
+    expect(replies[0]).toMatchObject({ kind: "response", requestId: "request-cover", result: cover });
+  });
+
   it("maps remote turn submission to a turn-control guarded handler", async () => {
     const backend: FederationBackendOperations = {
       listThreads: vi.fn(),

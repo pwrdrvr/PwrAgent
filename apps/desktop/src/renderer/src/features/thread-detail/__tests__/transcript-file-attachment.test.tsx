@@ -5,6 +5,8 @@ import {
   clearTranscriptPdfCoverCache,
   TranscriptFileAttachment,
 } from "../TranscriptFileAttachment";
+import { TranscriptMessage } from "../TranscriptMessage";
+import { messageContentFromUserItem } from "../../../lib/useThreadSessionState";
 
 const retainedPdf = "/profiles/test/state/thread-assets/claude/t1/abc/Resume.pdf";
 const pdfPart = {
@@ -106,5 +108,57 @@ describe("TranscriptFileAttachment", () => {
     expect(screen.getByText(filePart.name)).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(renderTranscriptPdfCover).not.toHaveBeenCalled();
+  });
+});
+
+describe("sent files echoed by the backend", () => {
+  it("shows an ACP agent's replayed file reference as the file's cover card", async () => {
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    render(
+      <TranscriptMessage
+        parentThreadId="thread-1"
+        skills={[]}
+        desktopApi={{ renderTranscriptPdfCover } as never}
+        message={{
+          type: "message",
+          id: "acp-user",
+          role: "user",
+          text: "Tighten this",
+          parts: [{
+            type: "text",
+            text: `Tighten this\n[Local file reference: Resume.pdf (${retainedPdf}) | Type: application/pdf | Size: 270.0 KB]`,
+          }],
+        }}
+      />,
+    );
+
+    expect(await screen.findByText("PDF · 3 pages")).toBeInTheDocument();
+    expect(screen.queryByText(/Local file reference/)).not.toBeInTheDocument();
+    expect(screen.getByText("Tighten this")).toBeInTheDocument();
+    expect(renderTranscriptPdfCover).toHaveBeenCalledWith({ path: retainedPdf });
+  });
+
+  it("reads a live Codex echo as the operator's words and the sent file", () => {
+    expect(messageContentFromUserItem({
+      type: "userMessage",
+      content: [
+        {
+          type: "text",
+          text: [
+            "Files attached or referenced from PwrAgent are available locally for this turn:",
+            `- Resume.pdf: ${retainedPdf} (Type: application/pdf | Size: 270.0 KB)`,
+            "PwrAgent provided local path references rather than raw file payloads. Small validated text previews may appear above; use local tools to inspect files as needed.",
+          ].join("\n"),
+        },
+        { type: "text", text: "Tighten this" },
+        { type: "mention", name: "Resume.pdf", path: retainedPdf },
+      ],
+    })).toEqual({
+      text: "Tighten this",
+      parts: [
+        { type: "text", text: "Tighten this" },
+        { type: "file", name: "Resume.pdf", path: retainedPdf, mimeType: "application/pdf" },
+      ],
+    });
   });
 });

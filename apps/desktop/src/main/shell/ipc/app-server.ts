@@ -1680,6 +1680,13 @@ export function registerAppServerIpcHandlers(
       event,
       request: RenderTranscriptPdfCoverRequest,
     ): Promise<RenderTranscriptPdfCoverResponse> => {
+      // The retained copy lives with the thread's owner, so a peer thread's
+      // cover is rendered there.
+      if (request?.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+        return await getDesktopFederationRuntime()
+          .remoteBackend(request.federationTarget)
+          .renderTranscriptPdfCover({ path: request.path });
+      }
       if (isFederationWindowWebContents(event?.sender)) {
         throw new Error(
           "Remote attachment covers cannot be rendered on the viewing instance.",

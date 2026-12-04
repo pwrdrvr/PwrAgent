@@ -59,6 +59,7 @@ import { LinearPasteMessage } from "./LinearPasteMessage";
 import { ThreadChip } from "./ThreadChip";
 import { TranscriptImageGrid, TranscriptImageTile } from "./TranscriptImageTile";
 import { TranscriptFileAttachment } from "./TranscriptFileAttachment";
+import { withAcpLocalFileReferenceParts } from "@pwragent/shared/attached-file-references";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptActivity } from "./TranscriptActivity";
@@ -191,9 +192,11 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           return text ? [{ ...part, text }] : [];
         });
       }
-      return props.message.role === "assistant"
-        ? stripCodexGitActionDirectivesFromParts(parts)
-        : parts;
+      if (props.message.role === "assistant") {
+        return stripCodexGitActionDirectivesFromParts(parts);
+      }
+      // An ACP agent replays a sent file as its reference text; show the file.
+      return props.message.role === "user" ? withAcpLocalFileReferenceParts(parts) : parts;
     },
     [correspondence, props.message.parts, props.message.role, props.message.text],
   );

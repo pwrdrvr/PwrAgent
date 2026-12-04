@@ -61,6 +61,7 @@ import { pageNormalizedReplay } from "../app-server/thread-replay-pagination";
 import { getMainLogger } from "../log";
 import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
+import { withRetainedFilePaths } from "../app-server/retained-file-paths";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
 import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
@@ -1449,7 +1450,7 @@ export class ClaudeBackend {
     const contextWindow = live?.contextWindow ?? session.contextWindow;
     const page = history.page(options ?? {}, liveEntries);
     if (!page || page.unresolvedCursor) {
-      const rows = page?.entries ?? history.entries();
+      const rows = await withRetainedFilePaths(page?.entries ?? history.entries(), { backend: "claude", threadId });
       const entries = new Map(rows.map((entry) => [entry.id, entry]));
       if (!page) for (const entry of liveEntries.values()) entries.set(entry.id, entry);
       return pageNormalizedReplay(
@@ -1457,7 +1458,7 @@ export class ClaudeBackend {
         { ...options, backend: "claude", threadId },
       );
     }
-    const entries = groupClaudeActivities(page.entries);
+    const entries = groupClaudeActivities(await withRetainedFilePaths(page.entries, { backend: "claude", threadId }));
     const replay = { ...claudeReplay(entries, status), contextWindow };
     if (options?.limit === undefined && options?.before === undefined) return replay;
     return replayWithEntries(replay, entries, mintEntryCursorPagination(

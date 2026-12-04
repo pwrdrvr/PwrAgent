@@ -1553,7 +1553,8 @@ function inferOwnedImageMimeTypeFromPath(imagePath: string): string | undefined 
   }
 }
 
-function formatAcpLocalFileReference(
+/** Exported for its round-trip property test. */
+export function formatAcpLocalFileReference(
   item: Extract<AppServerTurnInputItem, { type: "localFile" }>,
 ): string {
   const fileName = item.name?.trim() || path.basename(item.path);
