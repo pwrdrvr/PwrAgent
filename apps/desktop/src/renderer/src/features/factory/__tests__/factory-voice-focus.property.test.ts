@@ -45,7 +45,7 @@ type UiStep =
   | { kind: "focusPr"; prNumber: number }
   | { kind: "focusTodo"; todoId: string }
   | { kind: "advance"; direction: "next" | "previous" }
-  | { kind: "switchProject"; projectKey: string; prNumber?: number };
+  | { kind: "switchProject"; projectKey: string; mode?: OperatorFocusFactoryMode; prNumber?: number };
 
 const uiStepArb: fc.Arbitrary<UiStep> = fc.oneof(
   fc.record({
@@ -58,11 +58,15 @@ const uiStepArb: fc.Arbitrary<UiStep> = fc.oneof(
   fc.record({
     kind: fc.constant("switchProject" as const),
     projectKey: fc.constantFrom(PROJECT_A.key, PROJECT_B.key),
+    mode: fc.option(
+      fc.constantFrom("board", "prepare", "todos", "walkthrough", "policy", "brief") as fc.Arbitrary<OperatorFocusFactoryMode>,
+      { nil: undefined },
+    ),
     prNumber: fc.option(fc.constantFrom(1, 7), { nil: undefined }),
   }),
 );
 
-async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promise<void> {
+async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promise<Array<OperatorFocusSnapshot | undefined>> {
   const initialRows = Array.from({ length: initialPrCount }, (_, i) => makeRow(i + 1));
   let project = PROJECT_A;
   let showPolicy = false;
@@ -72,6 +76,7 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
   let selectedTodoId: string | undefined;
   const passedKeys = new Set<string>();
   let publishedSnapshots: OperatorFocusSnapshot[] = [];
+  const stepSnapshots: Array<OperatorFocusSnapshot | undefined> = [];
   const selections: Array<{ key: string; number?: number; repositoryId?: string } | undefined> = [];
 
   function currentRows(): FactoryRow[] {
@@ -108,6 +113,7 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
       currentMode: mode,
       rows,
       queueRows,
+      selectedRow,
       focusedRow,
       walkthroughQueue,
       walkthroughPartition: {
@@ -135,6 +141,7 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
         selectedKey = undefined;
         selectedTodoId = undefined;
         walkthroughQueue = undefined;
+        passedKeys.clear();
         task = undefined;
         showPolicy = false;
       },
@@ -161,13 +168,22 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
           ? { todoId: step.todoId }
           : step.kind === "advance"
             ? { advance: step.direction }
-            : { projectKey: step.projectKey, ...(step.prNumber !== undefined ? { prNumber: step.prNumber } : {}) };
+            : {
+                projectKey: step.projectKey,
+                ...(step.mode !== undefined ? { mode: step.mode } : {}),
+                ...(step.prNumber !== undefined ? { prNumber: step.prNumber } : {}),
+              };
 
+    const previousProjectKey = project.key;
     publishedSnapshots = [];
     const result = await runFactoryUiCommand({ requestId: `req-${index}`, kind: "focus_item", args }, ctx);
 
-    if (!result.response.ok) continue;
+    if (!result.response.ok) {
+      stepSnapshots.push(undefined);
+      continue;
+    }
     const focus = result.response.data.focus;
+    stepSnapshots.push(focus);
     // Invariant 1: Every successful focus command publishes the exact snapshot before returning.
     expect(publishedSnapshots.at(-1)).toEqual(focus);
     expect(focus.view).toBe("factory");
@@ -194,7 +210,47 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
     if (step.kind === "switchProject" && step.projectKey !== PROJECT_A.key && step.prNumber !== undefined) {
       expect(selections.at(-1)?.repositoryId).not.toBe("repo-a");
     }
+    // Invariant 6: Returned focus snapshot matches the next render derived from mutated UI state
+    // (including mode, queuePrNumbers, focusedTodoId, and focusedPr except unloaded PR overrides).
+    const didSwitchProject = project.key !== previousProjectKey;
+    const postMode = currentMode();
+    const postRows = didSwitchProject ? [] : currentRows();
+    const postWtRows = didSwitchProject ? [] : remainingWalkthroughRows();
+    const postQueueRows = walkthroughQueue ? postWtRows : postRows;
+    const postSelectedRow = postRows.find((r) => r.key === selectedKey);
+    const postSelectedWalkthroughRow = postSelectedRow && postQueueRows.some((r) => r.key === postSelectedRow.key)
+      ? postSelectedRow
+      : undefined;
+    const postFocusedRow = postMode === "walkthrough"
+      ? (postSelectedWalkthroughRow ?? postWtRows[0])
+      : postMode === "board"
+        ? postSelectedRow
+        : undefined;
+    const postRepo = project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
+    const requestedPrNumber = step.kind === "focusPr"
+      ? step.prNumber
+      : step.kind === "switchProject"
+        ? step.prNumber
+        : undefined;
+    const unloadedPrOverride = requestedPrNumber !== undefined
+      && !postRows.some((r) => (r.pr?.number ?? r.run?.prNumber) === requestedPrNumber)
+      ? {
+          number: requestedPrNumber,
+          ...(postRepo ? { url: `https://github.com/${postRepo}/pull/${requestedPrNumber}` } : {}),
+        }
+      : undefined;
+    const expectedPostFocus = buildFactoryFocusSnapshot({
+      projectKey: project.key,
+      repository: postRepo,
+      mode: postMode,
+      focusedRow: postFocusedRow,
+      focusedPrOverride: unloadedPrOverride,
+      focusedTodoId: postMode === "todos" ? selectedTodoId : undefined,
+      queueRows: postQueueRows,
+    });
+    expect(focus).toEqual(expectedPostFocus);
   }
+  return stepSnapshots;
 }
 
 describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
@@ -258,12 +314,96 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
   });
 
   it("pinned: passing a selected walkthrough PR in a multi-item queue advances cleanly to the next unpassed PR", async () => {
-    await replayUiCommands(2, [
+    const snapshots = await replayUiCommands(2, [
       { kind: "mode", mode: "walkthrough" },
       { kind: "focusPr", prNumber: 1 },
       { kind: "advance", direction: "next" },
       { kind: "switchProject", projectKey: PROJECT_A.key },
     ]);
+    expect(snapshots[2]?.factory?.focusedPr?.number).toBe(2);
+    expect(snapshots[2]?.factory?.queuePrNumbers).toEqual([2]);
+    expect(snapshots[3]?.factory?.focusedPr?.number).toBe(2);
+    expect(snapshots[3]?.factory?.queuePrNumbers).toEqual([2]);
+  });
+
+  it("pinned: switching from walkthrough to board with no selected row clears focusedPr and restores board queuePrNumbers", async () => {
+    const snapshots = await replayUiCommands(2, [
+      { kind: "mode", mode: "walkthrough" },
+      { kind: "advance", direction: "next" },
+      { kind: "mode", mode: "board" },
+    ]);
+    expect(snapshots[1]?.factory?.focusedPr?.number).toBe(2);
+    expect(snapshots[1]?.factory?.queuePrNumbers).toEqual([2]);
+    expect(snapshots[2]?.factory?.mode).toBe("board");
+    expect(snapshots[2]?.factory?.focusedPr).toBeUndefined();
+    expect(snapshots[2]?.factory?.queuePrNumbers).toEqual([1, 2]);
+  });
+
+  it("pinned: switching project and entering walkthrough in one command starts an empty walkthrough queue on the new project", async () => {
+    const snapshots = await replayUiCommands(2, [
+      { kind: "mode", mode: "walkthrough" },
+      { kind: "switchProject", projectKey: PROJECT_B.key, mode: "walkthrough" },
+    ]);
+    expect(snapshots[1]?.factory?.projectKey).toBe(PROJECT_B.key);
+    expect(snapshots[1]?.factory?.mode).toBe("walkthrough");
+    expect(snapshots[1]?.factory?.focusedPr).toBeUndefined();
+    expect(snapshots[1]?.factory?.queuePrNumbers).toBeUndefined();
+  });
+
+  it("pinned: switching project into walkthrough resets walkthroughQueue to needs_you instead of reusing the previous project's queue", async () => {
+    const setWalkthroughQueue = vi.fn();
+    const result = await runFactoryUiCommand(
+      { requestId: "req-switch-wt", kind: "focus_item", args: { projectKey: PROJECT_B.key, mode: "walkthrough" } },
+      {
+        projectOptions: [PROJECT_A, PROJECT_B],
+        projectKey: PROJECT_A.key,
+        currentRepositorySlug: "northwind-labs/Aster",
+        currentMode: "walkthrough",
+        rows: [makeRow(1)],
+        queueRows: [makeRow(1)],
+        selectedRow: undefined,
+        focusedRow: makeRow(1),
+        walkthroughQueue: "ready_to_merge",
+        walkthroughPartition: {
+          queues: {
+            needs_you: [],
+            ready_to_merge: [{ row: makeRow(1), candidate: {} as never }],
+            snoozed: [],
+            agents_working: [],
+            waiting: [],
+            intake: [],
+          },
+          counts: {
+            needs_you: 0,
+            ready_to_merge: 1,
+            snoozed: 0,
+            agents_working: 0,
+            waiting: 0,
+            intake: 0,
+          },
+        } as never,
+        repositoryId: "repo-a",
+        selectProject: vi.fn(),
+        select: vi.fn(),
+        setSelection: vi.fn(),
+        setTask: vi.fn(),
+        setWalkthroughQueue,
+        setSelectedTodoId: vi.fn(),
+        markPassed: vi.fn(),
+        readPr: vi.fn(),
+        onTogglePolicy: vi.fn(),
+        onFactoryFocusChange: vi.fn(),
+        publishOperatorFocus: vi.fn(async () => {}),
+      },
+    );
+    expect(result.response.ok).toBe(true);
+    expect(setWalkthroughQueue).toHaveBeenCalledWith("needs_you");
+    if (result.response.ok) {
+      expect(result.response.data.focus.factory?.projectKey).toBe(PROJECT_B.key);
+      expect(result.response.data.focus.factory?.mode).toBe("walkthrough");
+      expect(result.response.data.focus.factory?.focusedPr).toBeUndefined();
+      expect(result.response.data.focus.factory?.queuePrNumbers).toBeUndefined();
+    }
   });
 
   it("pinned: switching project with a PR number does not bind the old project's repositoryId", async () => {
@@ -299,7 +439,9 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
       fc.asyncProperty(
         fc.integer({ min: 0, max: 3 }),
         fc.array(uiStepArb, { minLength: 1, maxLength: 12, size: "max" }),
-        replayUiCommands,
+        async (initialPrCount, steps) => {
+          await replayUiCommands(initialPrCount, steps);
+        },
       ),
       { numRuns: Number(process.env.MBT_RUNS ?? 60) },
     );

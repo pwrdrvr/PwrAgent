@@ -836,12 +836,12 @@ function FactoryBoard(props: {
   const canStart = Boolean(api?.getNavigationLaunchpadConfig && api.materializeDirectoryLaunchpad);
   const preparationItems = useMemo(() => task === "prepare" ? boardPreparationItems(rows, canStart, projectKey) : [], [rows, task, canStart, projectKey]);
   const walkthroughPartition = useMemo(
-    () => partitionWalkthroughQueues(rows.map(rowToWalkthroughCandidate), { now: Date.now(), passedKeys }),
-    [rows, passedKeys],
+    () => partitionWalkthroughQueues(activeProjectRows.map(rowToWalkthroughCandidate), { now: Date.now(), passedKeys }),
+    [activeProjectRows, passedKeys],
   );
   const repositoryId = board?.inventory?.repository.id;
   const requestedNumber = selection?.repositoryId === repositoryId ? selection?.number : undefined;
-  const selected = selection && rows.find((row) => row.key === selection.key
+  const selected = selection && activeProjectRows.find((row) => row.key === selection.key
     || (requestedNumber !== undefined && row.pr?.number === requestedNumber));
   useEffect(() => {
     if (!selection || requestedNumber === undefined || !online || pending || isBusy()
@@ -858,7 +858,6 @@ function FactoryBoard(props: {
     ? workItem : undefined;
   const trackedDetail = trackedPr && trackedPr.repositoryId === repositoryId
     ? board?.details.get(trackedPr.number) : undefined;
-  const open = Boolean(selected) && !props.showPolicy && !props.showDeliveryLoop;
   const activeWalkthroughRow = walkthroughQueue ? walkthroughPartition.queues[walkthroughQueue][0]?.row : undefined;
   const currentMode = resolveFactoryMode({
     showPolicy: props.showPolicy,
@@ -877,6 +876,8 @@ function FactoryBoard(props: {
   const selectedWalkthroughRow = selected && queueRowsForFocus.some((row) => row.key === selected.key)
     ? selected
     : undefined;
+  const drawerRow = currentMode === "walkthrough" ? selectedWalkthroughRow : selected;
+  const open = Boolean(drawerRow) && !props.showPolicy && !props.showDeliveryLoop;
   const focusedRow = currentMode === "walkthrough"
     ? (selectedWalkthroughRow ?? activeWalkthroughRow)
     : currentMode === "board"
@@ -915,6 +916,7 @@ function FactoryBoard(props: {
     currentMode,
     rows: activeProjectRows,
     queueRows: queueRowsForFocus,
+    selectedRow: selected,
     focusedRow,
     walkthroughQueue,
     walkthroughPartition,
@@ -1215,14 +1217,14 @@ function FactoryBoard(props: {
               }, "Cancelled client auto-merge");
             }}
           />
-          {selected ? (
-            <FactoryDecisionDrawer key={selection?.key} row={selected}
-              evidence={detail?.evidence ?? (selected.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
+          {selectedWalkthroughRow ? (
+            <FactoryDecisionDrawer key={selection?.key} row={selectedWalkthroughRow}
+              evidence={detail?.evidence ?? (selectedWalkthroughRow.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
               change={detail?.change}
               checks={detail?.checks} unavailable={detail?.unavailable ?? trackedDetail?.unavailable}
               observedAt={detail?.observedAt}
               trackedNumber={trackedPr?.number}
-              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
+              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selectedWalkthroughRow.pr && !selectedWalkthroughRow.branch}
               drawerRef={drawerRef} titleRef={titleRef} onClose={close}
               openThread={props.openThread}
               projectKey={projectKey}
@@ -1492,14 +1494,14 @@ function FactoryBoard(props: {
               </details>
             ) : null}
           </section>
-          {selected ? (
-            <FactoryDecisionDrawer key={selection?.key} row={selected}
-              evidence={detail?.evidence ?? (selected.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
+          {selectedWalkthroughRow ? (
+            <FactoryDecisionDrawer key={selection?.key} row={selectedWalkthroughRow}
+              evidence={detail?.evidence ?? (selectedWalkthroughRow.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
               change={detail?.change}
               checks={detail?.checks} unavailable={detail?.unavailable ?? trackedDetail?.unavailable}
               observedAt={detail?.observedAt}
               trackedNumber={trackedPr?.number}
-              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
+              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selectedWalkthroughRow.pr && !selectedWalkthroughRow.branch}
               drawerRef={drawerRef} titleRef={titleRef} onClose={close}
               openThread={props.openThread}
               projectKey={projectKey}

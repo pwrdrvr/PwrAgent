@@ -132,6 +132,7 @@ export interface FactoryUiCommandContext {
   currentMode: OperatorFocusFactoryMode;
   rows: readonly FactoryRow[];
   queueRows: readonly FactoryRow[];
+  selectedRow?: FactoryRow;
   focusedRow?: FactoryRow;
   walkthroughQueue?: FactoryWalkthroughQueueId;
   walkthroughPartition: FactoryWalkthroughPartition<WalkthroughRowItem>;
@@ -232,7 +233,9 @@ export async function runFactoryUiCommand(
               : undefined,
       );
       nextQueueRows = switchedProject ? [] : ctx.rows;
-      if (args.mode !== "board") {
+      if (args.mode === "board") {
+        nextFocusedRow = switchedProject ? undefined : ctx.selectedRow;
+      } else {
         ctx.setSelection(undefined);
         nextFocusedRow = undefined;
       }
