@@ -162,12 +162,10 @@ export function buildAcpChildProcessEnv(
 ): NodeJS.ProcessEnv {
   const merged = buildPwrAgentChildProcessEnv(baseEnv, descriptorEnv);
   return prependBundledToolsToPath(
-    buildPwrAgentChildProcessEnv(
-      appendExecutableSearchPaths(
-        merged,
-        merged.HOME ?? baseEnv.HOME,
-        options.platform,
-      ),
+    appendExecutableSearchPaths(
+      merged,
+      merged.HOME ?? baseEnv.HOME,
+      options.platform,
     ),
     {
       ...(options.bundledToolsDirectory

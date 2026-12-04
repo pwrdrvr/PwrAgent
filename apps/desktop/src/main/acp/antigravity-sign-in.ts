@@ -127,12 +127,13 @@ export class AntigravitySignIn {
     input: LoginInput,
     onReady: () => void,
   ): Promise<string> {
+    signal.throwIfAborted();
+    const baseEnv = await resolveHostSpawnEnv();
+    signal.throwIfAborted();
     const cwd = await createAntigravityLaunchDirectory("pwragent-agy-sign-in-").catch(() => {
       throw new Error("Could not create an Antigravity sign-in workspace.");
     });
     try {
-      signal.throwIfAborted();
-      const baseEnv = await resolveHostSpawnEnv();
       signal.throwIfAborted();
       const hold = await holdAntigravityExecutable(
         launch.command, { cwd, env: { ...baseEnv, ...launch.env } }, launch.managedAntigravityFallback,
@@ -145,7 +146,7 @@ export class AntigravitySignIn {
           env: hold.managed ? { ...launch.env, ...MANAGED_ANTIGRAVITY_ENV } : launch.env,
           managedAntigravityFallback: false,
         };
-        await this.runLogin(exact, signal, input, onReady);
+        await this.runLogin(exact, baseEnv, signal, input, onReady);
         // Once Google OAuth login exits 0, consumer OAuth credentials are
         // active on this machine. Invalidate cached API-billing state and
         // re-enable the automation restriction immediately (even if the
@@ -167,12 +168,12 @@ export class AntigravitySignIn {
 
   private async runLogin(
     launch: AcpLaunchDescriptor & { cwd: string },
+    baseEnv: NodeJS.ProcessEnv,
     signal: AbortSignal,
     input: LoginInput,
     onReady: () => void,
   ): Promise<void> {
     const browserBin = process.platform === "darwin" ? await createMacBrowserShim(launch.cwd) : undefined;
-    const baseEnv = await resolveHostSpawnEnv();
     signal.throwIfAborted();
     const child = this.spawnLogin(launch, baseEnv, browserBin);
     const done = Promise.withResolvers<void>();

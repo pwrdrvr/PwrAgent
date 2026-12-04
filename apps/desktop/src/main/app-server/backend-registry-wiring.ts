@@ -574,14 +574,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }
   });
   const codexCommand = settingsService?.resolveCodexCommandPreference();
-  const resolveHostSpawnEnvFn = settingsService
-    ? async () =>
-        typeof settingsService.resolveHostSpawnEnvAsync === "function"
-          ? await settingsService.resolveHostSpawnEnvAsync()
-          : typeof settingsService.resolveTerminalSpawnEnvAsync === "function"
-            ? await settingsService.resolveTerminalSpawnEnvAsync()
-            : await settingsService.resolveCodexSpawnEnvAsync()
-    : undefined;
+  const resolveHostSpawnEnvFn =
+    typeof settingsService?.resolveHostSpawnEnvAsync === "function"
+      ? async () => await settingsService.resolveHostSpawnEnvAsync()
+      : typeof settingsService?.resolveTerminalSpawnEnvAsync === "function"
+        ? async () => await settingsService.resolveTerminalSpawnEnvAsync()
+        : typeof settingsService?.resolveCodexSpawnEnvAsync === "function"
+          ? async () => await settingsService.resolveCodexSpawnEnvAsync()
+          : undefined;
   const codexEnv =
     typeof settingsService?.readHostSpawnEnvSnapshot === "function"
       ? settingsService.readHostSpawnEnvSnapshot()

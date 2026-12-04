@@ -306,7 +306,7 @@ export class AcpClientTerminalHost {
   private onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
   private globalRetainedBytes = 0;
   private disposed = false;
-  private readonly sessionDisposalGenerations = new Map<string, number>();
+  private readonly pendingCreates = new Set<{ sessionId: string; cancelled: boolean }>();
 
   constructor(options: AcpClientTerminalHostOptions = {}) {
     this.spawnProcess = options.spawn ?? spawn;
@@ -364,15 +364,21 @@ export class AcpClientTerminalHost {
       };
     }
 
-    const sessionGeneration = this.sessionDisposalGenerations.get(request.sessionId) ?? 0;
-    const baseEnv = this.explicitBaseEnv
-      ?? (await this.resolveBaseEnv?.())
-      ?? await resolveHostSpawnEnv();
+    const pendingCreate = { sessionId: request.sessionId, cancelled: false };
+    this.pendingCreates.add(pendingCreate);
+    let baseEnv: NodeJS.ProcessEnv;
+    try {
+      baseEnv = this.explicitBaseEnv
+        ?? (await this.resolveBaseEnv?.())
+        ?? await resolveHostSpawnEnv();
+    } finally {
+      this.pendingCreates.delete(pendingCreate);
+    }
 
     if (this.disposed) {
       return { outcome: "denied", reason: "terminal-host-disposed" };
     }
-    if ((this.sessionDisposalGenerations.get(request.sessionId) ?? 0) !== sessionGeneration) {
+    if (pendingCreate.cancelled) {
       return { outcome: "denied", reason: "session-disposed" };
     }
 
@@ -596,10 +602,11 @@ export class AcpClientTerminalHost {
   }
 
   async disposeSession(sessionId: string): Promise<void> {
-    this.sessionDisposalGenerations.set(
-      sessionId,
-      (this.sessionDisposalGenerations.get(sessionId) ?? 0) + 1,
-    );
+    for (const pending of this.pendingCreates) {
+      if (pending.sessionId === sessionId) {
+        pending.cancelled = true;
+      }
+    }
     const matching = [...this.terminals.values()].filter(
       (record) => record.sessionId === sessionId,
     );
@@ -619,6 +626,9 @@ export class AcpClientTerminalHost {
 
   async disposeAll(): Promise<void> {
     this.disposed = true;
+    for (const pending of this.pendingCreates) {
+      pending.cancelled = true;
+    }
     const all = [...this.terminals.values()];
     await Promise.all(all.map(async (record) => {
       this.clearOutputNotifyTimer(record);

@@ -71,7 +71,8 @@ import {
 } from "@pwragent/shared/codex-model-providers";
 import { normalizeCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
 import { normalizeThreadArchivePolicy } from "@pwragent/shared/thread-archive-policy";
-import { bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
+import { bundledGitDirectory, bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
+import { getSelectedManagedGit } from "../git-command";
 import { gitRuntimeEnvironment } from "../git-runtime";
 import { createTokenMiserStorage } from "../storage/desktop-runtime-storage";
 import {
@@ -390,10 +391,7 @@ import { resolvePwragentRoot } from "../profile";
 import { discoverGlabCommands } from "./glab-discovery";
 import { discoverGhCommands } from "./gh-discovery";
 import { getMainLogger } from "../log";
-import {
-  buildPwrAgentChildProcessEnv,
-  mergePwrAgentChildProcessEnv,
-} from "../child-process-env";
+import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 // Login-shell PATH hydration is now shared via @pwrdrvr/agent-transport (it was
 // extracted FROM this file). Behavior-identical: same `mergeLoginShellEnvIntoEnv`
 // shape + the `resolveShellEnv` test seam; the kit takes an injected logger
@@ -825,7 +823,10 @@ export class DesktopSettingsService {
     promise: ReturnType<typeof discoverGlabCommands>;
     result?: Awaited<ReturnType<typeof discoverGlabCommands>>;
   };
+  private rawHostSpawnEnv?: NodeJS.ProcessEnv;
+  private rawHostSpawnEnvRevision = 0;
   private hostSpawnEnv?: NodeJS.ProcessEnv;
+  private hostSpawnEnvGitKey?: string;
   private hostSpawnEnvHydratedAt?: number;
   private hostSpawnEnvHydrationSucceeded = false;
   private hostSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
@@ -4698,7 +4699,8 @@ export class DesktopSettingsService {
     }
 
     if (this.hostSpawnEnvHydrationPromise) {
-      return this.applyGitRuntime(await this.hostSpawnEnvHydrationPromise);
+      await this.hostSpawnEnvHydrationPromise;
+      return this.syncHostSpawnEnvGitRuntime();
     }
 
     const targetEnv = this.ensureBaseHostSpawnEnv();
@@ -4724,7 +4726,7 @@ export class DesktopSettingsService {
               parentShell: this.env.SHELL,
               shellCandidates: defaultLoginShellCandidates(this.env),
             });
-            return targetEnv;
+            return this.syncHostSpawnEnvGitRuntime();
           }
 
           logger.info("login-shell-env-merged", {
@@ -4734,16 +4736,15 @@ export class DesktopSettingsService {
             hadNvmDir: Boolean(shellEnv.NVM_DIR),
             hadHomebrewPrefix: Boolean(shellEnv.HOMEBREW_PREFIX),
           });
-          mergePwrAgentChildProcessEnv(targetEnv, shellEnv);
-          const bundledEnv = gitRuntimeEnvironment(targetEnv, this.resolveGitCommandPreference());
-          for (const key of Object.keys(targetEnv)) delete targetEnv[key];
-          Object.assign(targetEnv, bundledEnv);
+          const rebuiltRaw = buildPwrAgentChildProcessEnv(this.env, shellEnv);
           if (this.startupCodexHome) {
-            targetEnv.CODEX_HOME = this.startupCodexHome;
+            rebuiltRaw.CODEX_HOME = this.startupCodexHome;
           }
+          this.rawHostSpawnEnv = rebuiltRaw;
+          this.rawHostSpawnEnvRevision += 1;
           this.hostSpawnEnvHydratedAt = this.now();
           this.hostSpawnEnvHydrationSucceeded = true;
-          return targetEnv;
+          return this.syncHostSpawnEnvGitRuntime();
         }),
       targetEnv,
     );
@@ -4766,10 +4767,16 @@ export class DesktopSettingsService {
   }
 
   private ensureBaseHostSpawnEnv(): NodeJS.ProcessEnv {
-    this.hostSpawnEnv ??= this.withStartupCodexHome(
-      buildPwrAgentChildProcessEnv(this.env),
-    );
-    return this.applyGitRuntime(this.hostSpawnEnv);
+    if (!this.rawHostSpawnEnv) {
+      const baseRaw = buildPwrAgentChildProcessEnv(this.env);
+      if (this.startupCodexHome) {
+        baseRaw.CODEX_HOME = this.startupCodexHome;
+      }
+      this.rawHostSpawnEnv = baseRaw;
+      this.rawHostSpawnEnvRevision += 1;
+    }
+    this.hostSpawnEnv ??= {};
+    return this.syncHostSpawnEnvGitRuntime();
   }
 
   /**
@@ -4839,11 +4846,27 @@ export class DesktopSettingsService {
     this.managedCodexUpdateAbortController = undefined;
   }
 
-  private applyGitRuntime(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    const next = gitRuntimeEnvironment(env, this.resolveGitCommandPreference());
-    for (const key of Object.keys(env)) delete env[key];
-    Object.assign(env, next);
-    return env;
+  private syncHostSpawnEnvGitRuntime(): NodeJS.ProcessEnv {
+    const gitPreference = this.resolveGitCommandPreference();
+    const gitKey = [
+      this.rawHostSpawnEnvRevision,
+      gitPreference ?? "",
+      getSelectedManagedGit() ?? "",
+      bundledGitDirectory(),
+      resolvePwragentRoot(),
+    ].join("\0");
+    if (this.hostSpawnEnvGitKey === gitKey) {
+      return this.hostSpawnEnv!;
+    }
+    const next = gitRuntimeEnvironment(this.rawHostSpawnEnv!, gitPreference);
+    if (this.startupCodexHome) {
+      next.CODEX_HOME = this.startupCodexHome;
+    }
+    const target = this.hostSpawnEnv!;
+    for (const key of Object.keys(target)) delete target[key];
+    Object.assign(target, next);
+    this.hostSpawnEnvGitKey = gitKey;
+    return target;
   }
 
   private withStartupCodexHome(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
