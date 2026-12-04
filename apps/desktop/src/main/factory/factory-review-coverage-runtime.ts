@@ -332,7 +332,17 @@ export class FactoryReviewCoverageRuntime {
     }
     const notifyWhenSettled = () => {
       const onSettled = request.onSettled;
-      if (onSettled) void job.then(() => onSettled(), () => onSettled());
+      if (!onSettled) return;
+      const fire = () => {
+        try {
+          onSettled();
+        } catch (error) {
+          this.ports.log?.("review coverage settled listener failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      };
+      void job.then(fire, fire);
     };
     // Same code, newer turns: keep serving the last answer while re-asking.
     if (previous && !request.waitForModel) {

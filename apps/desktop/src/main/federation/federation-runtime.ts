@@ -7908,7 +7908,8 @@ export class DesktopFederationRuntime {
   private broadcastLocalBackendEvent(event: AgentEvent): void {
     if (!this.router
       || event.notification.method === "thread/start/pending"
-      || event.notification.method.startsWith("thread/goal/")) return;
+      || event.notification.method.startsWith("thread/goal/")
+      || event.notification.method.startsWith("factory/")) return;
     if (event.backend === "acp:antigravity" && event.notification.method === "backend/providerStatus/updated") {
       // Sparse gateways classify by wire method before relaying a sequenced frame.
       // Even gateways that predate ACP catalog events forward this navigation marker.

@@ -222,5 +222,5 @@ export function useFactoryReads(read: ReadProject) {
     });
   }
 
-  return { board, pending, error, readScope, readPr };
+  return { board, pending, error, isBusy: () => busy.current, readScope, readPr };
 }

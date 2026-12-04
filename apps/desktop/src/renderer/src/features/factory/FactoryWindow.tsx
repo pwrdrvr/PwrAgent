@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { FactoryReviewCoverageUpdatedNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FactoryAutopilotCommand, FactoryAutopilotMode, FactoryAutopilotProjectSnapshot, FactoryAutopilotSyncPrInput, FactoryWalkthroughQueueId, FactoryWalkthroughReviewTiming } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
@@ -11,7 +13,7 @@ import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import type {
-  FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
+  FactoryBranchSelection, FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
 } from "@pwragent/shared/factory-projection";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
@@ -49,7 +51,7 @@ import {
 } from "../settings/UnsavedSettingsChanges";
 import { FactoryDeliveryLoopPanel, useFactoryDeliveryLoop, type FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
 import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
-import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
+import { FactoryBranchForm, FactoryProjectBar, type AddProjectState, type FactoryScope } from "./FactoryProjectForm";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryTrackView } from "./FactoryTrackView";
@@ -404,9 +406,71 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
 const FILTERS = ["All", ...FACTORY_LANES] as const;
 const EMPTY_PROJECT_ROWS: readonly FactoryRow[] = [];
 const INVENTORY_RETURN_REFRESH_MS = 15 * 60_000;
+export const REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS = 150;
 
 function shouldRefreshOnReturn(lastVisit: number | undefined): boolean {
   return lastVisit !== undefined && Date.now() - lastVisit >= INVENTORY_RETURN_REFRESH_MS;
+}
+
+function useFactoryReviewCoverageRefresh(params: {
+  onAgentEvent?: (listener: (event: AgentEvent) => void) => () => void;
+  scope?: FactoryScope;
+  online: boolean;
+  pending: boolean;
+  isBusy: () => boolean;
+  readScope: (scope: FactoryScope, candidate?: FactoryBranchSelection, refresh?: boolean) => Promise<void>;
+}) {
+  const { onAgentEvent, scope, online, pending, isBusy, readScope } = params;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const readScopeRef = useRef(readScope);
+  readScopeRef.current = readScope;
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const isBusyRef = useRef(isBusy);
+  isBusyRef.current = isBusy;
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
+  const queuedProjectKeyRef = useRef<string | undefined>(undefined);
+  const scopeProjectKey = scope?.projectKey;
+  const scopeRepository = scope?.repository;
+
+  useEffect(() => {
+    if (!onAgentEvent || !scopeProjectKey || !scopeRepository) {
+      queuedProjectKeyRef.current = undefined;
+      return undefined;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = onAgentEvent((event) => {
+      if (event.federationTarget?.scope === "remote") return;
+      if (event.notification.method !== "factory/reviewCoverage/updated") return;
+      const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
+      if (notification.params.projectKey !== scopeProjectKey) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        const currentScope = scopeRef.current;
+        if (!currentScope || currentScope.projectKey !== scopeProjectKey) return;
+        if (!onlineRef.current || pendingRef.current || isBusyRef.current()) {
+          queuedProjectKeyRef.current = scopeProjectKey;
+          return;
+        }
+        void readScopeRef.current(currentScope, undefined, false);
+      }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+    });
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+      queuedProjectKeyRef.current = undefined;
+      unsubscribe();
+    };
+  }, [onAgentEvent, scopeProjectKey, scopeRepository]);
+
+  useEffect(() => {
+    if (pending || !online || !scope) return;
+    if (queuedProjectKeyRef.current !== scope.projectKey) return;
+    queuedProjectKeyRef.current = undefined;
+    void readScope(scope, undefined, false);
+  }, [online, pending, readScope, scope]);
 }
 type Filter = (typeof FILTERS)[number];
 
@@ -435,7 +499,7 @@ function FactoryBoard(props: {
 }) {
   const api = useDesktopApi();
   const reads = useFactoryReads(props.read);
-  const { error, pending, readPr, readScope } = reads;
+  const { error, isBusy, pending, readPr, readScope } = reads;
   const [recents, setRecents] = useState(readFactoryRecents);
   // Opens on the project last read here, so the board is never a blank form.
   const [selectedKey, setSelectedKey] = useState(() => props.projects.find((project) => project.key === props.added?.key)?.key
@@ -648,6 +712,15 @@ function FactoryBoard(props: {
       window.removeEventListener("blur", blur);
     };
   }, [board, online, readScope, scope]);
+
+  useFactoryReviewCoverageRefresh({
+    onAgentEvent: api?.onAgentEvent,
+    scope,
+    online,
+    pending,
+    isBusy,
+    readScope,
+  });
 
   useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
 

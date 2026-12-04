@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
@@ -14,7 +15,7 @@ import { factoryRows } from "../factory-board";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
-import { FactoryWindow } from "../FactoryWindow";
+import { FactoryWindow, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
 const repo = { host: "github.com", owner: "northwind-labs", name: "Aster", id: "repo-A" } as const;
@@ -3591,4 +3592,255 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
     expect(screen.queryByRole("region", { name: "Delivery loop" })).not.toBeInTheDocument();
   });
   expect(screen.queryByRole("button", { name: "Delivery loop" })).not.toBeInTheDocument();
+});
+
+it("updates a pending review-coverage row to covered when the verdict notification arrives, without a manual refresh", async () => {
+  vi.useFakeTimers();
+  try {
+    const reviewedHead = "1".repeat(40);
+    const pendingProjection: FactoryProjectProjection = {
+      projectKey,
+      repository: repo,
+      authority: { source: "local_owner_github", observedAt },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: [{
+        number: 10,
+        title: "Factory review coverage",
+        url: "https://github.com/northwind-labs/Aster/pull/10",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { checks: "passed" },
+        localState: {
+          threads: [],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "needs_review",
+            reasonCode: "decision_model_pending",
+            reason: "Checking whether the review covers the new head",
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "pending",
+          },
+        },
+      }],
+    };
+    const coveredReason = "Review covers head — follow-up fix inside reviewed files (decision model, low risk)";
+    const coveredProjection: FactoryProjectProjection = {
+      ...pendingProjection,
+      pullRequests: [{
+        ...pendingProjection.pullRequests[0]!,
+        localState: {
+          ...pendingProjection.pullRequests[0]!.localState!,
+          managedReview: "settled",
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "covered",
+            reasonCode: "decision_model_covered",
+            reason: coveredReason,
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "decision_model",
+          },
+        },
+      }],
+    };
+
+    let currentProjection = pendingProjection;
+    const readFactoryProject = vi.fn(async (_request: FactoryProjectReadRequest) => currentProjection);
+    const agentListeners = new Set<(event: AgentEvent) => void>();
+    const emitAgentEvent = (event: AgentEvent) => {
+      for (const listener of agentListeners) listener(event);
+    };
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [aster],
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject,
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        agentListeners.add(listener);
+        return () => { agentListeners.delete(listener); };
+      },
+    });
+
+    render(<FactoryWindow />);
+    await act(async () => { await Promise.resolve(); });
+    await click(screen.getByRole("option", { name: /^Aster\b/ }));
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Checks passed on GitHub. Open to read clearance")).toBeVisible();
+    expect(screen.queryByText(coveredReason, { exact: false })).toBeNull();
+
+    // Events for another project or remote federation targets do not trigger a re-read.
+    act(() => {
+      emitAgentEvent({
+        backend: "codex",
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey: "directory:/example/other", prKey: "github.com/northwind-labs/other#1", prNumber: 1 },
+        },
+      });
+      emitAgentEvent({
+        backend: "codex",
+        federationTarget: { scope: "remote", instanceId: "peer-1" },
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+        },
+      });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS * 2); });
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    // Burst of verdicts for this project debounces into a single cached inventory re-read.
+    currentProjection = coveredProjection;
+    act(() => {
+      emitAgentEvent({
+        backend: "codex",
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+        },
+      });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS - 10); });
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      emitAgentEvent({
+        backend: "codex",
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey, prKey: "github.com/northwind-labs/aster#11", prNumber: 11 },
+        },
+      });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+    expect(readFactoryProject).toHaveBeenLastCalledWith({
+      projectKey,
+      repository: repo.name,
+      candidate: undefined,
+    });
+    expect(screen.getByText(`Checks passed · ${coveredReason}`)).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("queues a review-coverage re-read when a notification lands while another read is still in flight", async () => {
+  vi.useFakeTimers();
+  try {
+    const reviewedHead = "1".repeat(40);
+    const pendingProjection: FactoryProjectProjection = {
+      projectKey,
+      repository: repo,
+      authority: { source: "local_owner_github", observedAt },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: [{
+        number: 10,
+        title: "Factory review coverage",
+        url: "https://github.com/northwind-labs/Aster/pull/10",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { checks: "passed" },
+        localState: {
+          threads: [],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "needs_review",
+            reasonCode: "decision_model_pending",
+            reason: "Checking whether the review covers the new head",
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "pending",
+          },
+        },
+      }],
+    };
+    const coveredReason = "Review covers head — test fix inside reviewed files (decision model, low risk)";
+    const coveredProjection: FactoryProjectProjection = {
+      ...pendingProjection,
+      pullRequests: [{
+        ...pendingProjection.pullRequests[0]!,
+        localState: {
+          ...pendingProjection.pullRequests[0]!.localState!,
+          managedReview: "settled",
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "covered",
+            reasonCode: "decision_model_covered",
+            reason: coveredReason,
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "decision_model",
+          },
+        },
+      }],
+    };
+
+    const initialRead = Promise.withResolvers<FactoryProjectProjection>();
+    let calls = 0;
+    const readFactoryProject = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return await initialRead.promise;
+      return coveredProjection;
+    });
+    const agentListeners = new Set<(event: AgentEvent) => void>();
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [aster],
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject,
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        agentListeners.add(listener);
+        return () => { agentListeners.delete(listener); };
+      },
+    });
+
+    render(<FactoryWindow />);
+    await act(async () => { await Promise.resolve(); });
+    await click(screen.getByRole("option", { name: /^Aster\b/ }));
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    // Notification arrives and its debounce expires while the first read is still in flight.
+    act(() => {
+      for (const listener of agentListeners) {
+        listener({
+          backend: "codex",
+          notification: {
+            method: "factory/reviewCoverage/updated",
+            params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+          },
+        });
+      }
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS); });
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    // Once the first read finishes with pending, the queued re-read runs automatically and lands covered.
+    await act(async () => {
+      initialRead.resolve(pendingProjection);
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(`Checks passed · ${coveredReason}`)).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
 });
