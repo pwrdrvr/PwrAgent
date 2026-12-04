@@ -7516,7 +7516,7 @@ describe("Sidebar", () => {
       expect.stringContaining("Cross-project cleanup"),
       expect.stringContaining("Updated thread"),
     ]);
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     expect(
       within(
         rows[1]!.closest(".thread-row-shell") as HTMLElement,
@@ -9330,7 +9330,7 @@ describe("Sidebar", () => {
     expect(
       screen.queryByRole("separator", { name: /Unpinned threads/ }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     for (const title of [/Cross-project cleanup/i, /Updated thread/i]) {
       const shell = screen
         .getByRole("button", { name: title })
