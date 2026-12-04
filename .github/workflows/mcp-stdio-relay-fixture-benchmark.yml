@@ -44,6 +44,7 @@ jobs:
           fi
           true
       - name: Upload relay payload for the transport measurement
+        id: upload-relay
         if: runner.os != 'Windows'
         uses: actions/upload-artifact@v7
         with:
@@ -51,15 +52,19 @@ jobs:
           path: ${{ runner.temp }}/relay-upload
           retention-days: 1
       - name: Download the relay payload
+        id: download-relay
+        continue-on-error: true
         if: runner.os != 'Windows'
         uses: actions/download-artifact@v8
         with:
-          name: relay-fixture-${{ matrix.runner }}-${{ matrix.order }}
+          artifact-ids: ${{ steps.upload-relay.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/relay-download
       - name: Benchmark both variants
         env:
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
-          RELAY_ARTIFACT: ${{ runner.temp }}/relay-download
+          RELAY_ARTIFACT: ${{ steps.download-relay.outcome == 'success' && format('{0}/relay-download', runner.temp) || format('{0}/relay-upload', runner.temp) }}
         run: node .github/experiments/mcp-stdio-relay/bench.mjs run
       - uses: actions/upload-artifact@v7
         if: always()

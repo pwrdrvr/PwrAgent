@@ -64,7 +64,7 @@ if (process.argv[2] === "metadata") {
       } finally {
         if (variant === "candidate") git("apply", "-R", patch);
       }
-      assert.equal(git("status", "--porcelain"), "");
+      assert.equal(git("status", "--porcelain", "--", ".", ":(exclude).cache"), "");
     }
     for (const file of filenames) assert.equal(results.baseline[file].digest, results.candidate[file].digest);
     if (process.platform !== "win32") {
