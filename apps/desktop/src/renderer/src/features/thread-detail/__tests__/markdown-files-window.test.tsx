@@ -106,6 +106,51 @@ describe("MarkdownFilesWindow", () => {
     });
   });
 
+  it("lists project files relative to the project with either path separator", async () => {
+    window.location.hash = "#files/codex%3Athread-1";
+    const files = [
+      { path: "C:\\Users\\avery\\repo\\docs\\plan.md", label: "plan.md" },
+      { path: "/repo/PwrAgent/docs/brief.md", label: "brief.md" },
+      { path: "C:\\Users\\avery\\repository\\notes.md", label: "notes.md" },
+    ];
+    const snapshot = (projectPath: string) => ({
+      snapshot: {
+        context: {
+          thread: { backend: "codex" as const, threadId: "thread-1" },
+          key: "codex:thread-1",
+          title: "Files - Plan",
+          threadTitle: "Plan",
+          projectPath,
+        },
+        files,
+        selectedPath: files[0]!.path,
+      },
+    });
+    let projectPath = "C:\\Users\\avery\\repo";
+    (window as Window & { pwragent?: DesktopApi }).pwragent = {
+      onMarkdownFileViewerSnapshotChanged: () => () => undefined,
+      readMarkdownFile: async (request: { path: string }) => ({ path: request.path, content: "# Plan" }),
+      readMarkdownFileViewerSnapshot: async () => snapshot(projectPath),
+    };
+
+    const { unmount } = render(<MarkdownFilesWindow />);
+    const list = await screen.findByRole("complementary", { name: "Open files" });
+    await waitFor(() => expect(within(list).getAllByRole("button")).toHaveLength(3));
+    // A sibling folder that only shares the project's prefix is not inside it.
+    expect(within(list).getAllByRole("button").map((row) => row.lastElementChild?.textContent)).toEqual([
+      "docs\\plan.md",
+      "/repo/PwrAgent/docs/brief.md",
+      "C:\\Users\\avery\\repository\\notes.md",
+    ]);
+    unmount();
+
+    projectPath = "/repo/PwrAgent";
+    render(<MarkdownFilesWindow />);
+    const posixList = await screen.findByRole("complementary", { name: "Open files" });
+    await waitFor(() => expect(within(posixList).getAllByRole("button")[1]).toHaveTextContent("docs/brief.md"));
+    expect(within(posixList).getAllByRole("button")[1]?.lastElementChild?.textContent).toBe("docs/brief.md");
+  });
+
   it("puts an HTML page's permissions in the header row", async () => {
     window.location.hash = "#files/codex%3Athread-1";
     const path = "/repo/PwrAgent/docs/brief.html";

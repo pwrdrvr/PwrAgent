@@ -5,7 +5,7 @@ import { expect, test, type Page } from "@playwright/test";
 // attachment selected: its folder is far longer than its name.
 
 type Theme = "dark" | "light";
-type FileKey = "asset" | "project" | "bare";
+type FileKey = "asset" | "project" | "bare" | "backup";
 
 async function openFiles(page: Page, options: { theme?: Theme; file?: FileKey; width?: number } = {}) {
   await page.setViewportSize({ width: options.width ?? 1200, height: 720 });
@@ -44,6 +44,7 @@ for (const theme of ["dark", "light"] as const) {
 
 type HeaderGeometry = {
   actionsLeft: number;
+  fontSize: number;
   actionsRight: number;
   folderRight: number;
   gap: number;
@@ -67,6 +68,7 @@ async function measureHeader(page: Page): Promise<HeaderGeometry> {
     return {
       actionsLeft: actions.getBoundingClientRect().left,
       actionsRight: actions.getBoundingClientRect().right,
+      fontSize: Number.parseFloat(getComputedStyle(text).fontSize),
       folderRight: folder.getBoundingClientRect().right,
       gap: Number.parseFloat(getComputedStyle(header).columnGap),
       headerRight: header.getBoundingClientRect().right,
@@ -84,7 +86,22 @@ test("the folder gives way before the file name, down to its icon, at every widt
   const problems: string[] = [];
   let sawNameCut = false;
   let sawTextCut = false;
-  for (let width = 1600; width >= 480; width -= 40) {
+  let sawPartialGlyph = false;
+  // Coarse steps cover the range; 1px steps cover where the folder runs out,
+  // where less than one glyph of text is left.
+  const widths: number[] = [];
+  for (let width = 1600; width >= 480; width -= 40) widths.push(width);
+  let collapseAt: number | undefined;
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 720 });
+    if ((await measureHeader(page)).textWidth < 1) {
+      collapseAt = width;
+      break;
+    }
+  }
+  expect(collapseAt, "the sweep never collapsed the folder").toBeDefined();
+  for (let width = collapseAt! + 60; width >= collapseAt! - 20; width -= 1) widths.push(width);
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 720 });
     const header = await measureHeader(page);
     const at = `${width}px`;
@@ -97,10 +114,11 @@ test("the folder gives way before the file name, down to its icon, at every widt
     if (header.textCut && slack > 0.5) {
       problems.push(`${at}: folder cut with ${slack.toFixed(1)}px free beside it`);
     }
-    // Down to its icon, the icon shows at rest.
-    if (header.textWidth < 1 && header.iconOpacity < 1) {
-      problems.push(`${at}: folder collapsed to an invisible icon`);
+    // With less than one glyph of text left, the icon shows at rest.
+    if (header.textWidth < header.fontSize && header.iconOpacity < 1) {
+      problems.push(`${at}: ${header.textWidth.toFixed(1)}px of folder text and an invisible icon`);
     }
+    sawPartialGlyph ||= header.textWidth >= 1 && header.textWidth < header.fontSize;
     if (header.iconRight > header.folderRight + 0.5) {
       problems.push(`${at}: copy icon spills ${(header.iconRight - header.folderRight).toFixed(1)}px out of the folder`);
     }
@@ -112,7 +130,8 @@ test("the folder gives way before the file name, down to its icon, at every widt
   }
   expect(problems).toEqual([]);
   // The sweep reached both regimes, so neither check above passed vacuously.
-  expect({ sawNameCut, sawTextCut }).toEqual({ sawNameCut: true, sawTextCut: true });
+  expect({ sawNameCut, sawPartialGlyph, sawTextCut })
+    .toEqual({ sawNameCut: true, sawPartialGlyph: true, sawTextCut: true });
 });
 
 test("a path that fits shows whole, and a file with no folder keeps its copy icon", async ({ page }) => {
@@ -130,7 +149,7 @@ test("a path that fits shows whole, and a file with no folder keeps its copy ico
 test("a file outside the project lists its home-relative path on one line", async ({ page }) => {
   await openFiles(page, { width: 1200 });
   const rows = page.getByRole("complementary", { name: "Open files" }).getByRole("button");
-  await expect(rows).toHaveCount(3);
+  await expect(rows).toHaveCount(4);
   const paths = await rows.evaluateAll((buttons) => buttons.map((button) => {
     const path = button.querySelector<HTMLElement>("span:last-child")!;
     return {
@@ -140,5 +159,31 @@ test("a file outside the project lists its home-relative path on one line", asyn
   }));
   expect(paths[0]?.text).toMatch(/^~\/\.pwragent\/profiles\/default\/state\/thread-assets\/.+\/greenhouse-notes\.md$/);
   expect(paths[1]?.text).toBe("docs/calibration-plan.md");
-  expect(paths.map((path) => path.lines)).toEqual([1, 1, 1]);
+  expect(paths.map((path) => path.lines)).toEqual([1, 1, 1, 1]);
+  // The full path is in the app's tooltip, home-relative.
+  await expect(rows.first()).toHaveAttribute("data-tooltip", /^~\/\.pwragent\/.+\/greenhouse-notes\.md$/);
+});
+
+/** Whether the text's last character is drawn after the one before it. */
+async function endsInReadingOrder(page: Page, selector: string): Promise<boolean> {
+  return page.locator(selector).evaluate((element) => {
+    const node = element.firstChild as Text;
+    const length = node.data.length;
+    const rect = (start: number) => {
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + 1);
+      return range.getBoundingClientRect();
+    };
+    return rect(length - 1).left > rect(length - 2).left;
+  });
+}
+
+test("a path ending in punctuation keeps its reading order in the header and the list", async ({ page }) => {
+  await openFiles(page, { file: "backup", width: 1600 });
+  await expect(page.locator(".file-viewer-header__folder-text")).toHaveText("~/code/greenhouse/drafts~");
+  expect(await endsInReadingOrder(page, ".file-viewer-header__folder-text")).toBe(true);
+  const row = ".markdown-files-window__file-button:nth-child(4) span:last-child";
+  await expect(page.locator(row)).toHaveText("drafts~/plan.md~");
+  expect(await endsInReadingOrder(page, row)).toBe(true);
 });

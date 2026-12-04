@@ -211,13 +211,14 @@ export function MarkdownFilesWindow() {
                   type="button"
                   className={[
                     "markdown-files-window__file-button",
+                    "tooltip-target",
                     file.path === selectedFile?.path
                       ? "markdown-files-window__file-button--active"
                       : undefined,
                   ]
                     .filter(Boolean)
                     .join(" ")}
-                  title={file.path}
+                  data-tooltip={tildifyPath(file.path)}
                   onClick={() => selectFile(file)}
                 >
                   <span>{file.label}</span>
@@ -356,8 +357,12 @@ function markdownFilesContextKeyFromHash(): string | undefined {
 
 /** Relative to the project when inside it; otherwise home reads as "~". */
 function relativeFilePath(filePath: string, projectPath: string | undefined): string {
-  if (projectPath && (filePath === projectPath || filePath.startsWith(`${projectPath}/`))) {
-    return filePath.slice(projectPath.length).replace(/^\//, "") || filePath;
+  // Either separator follows the project, so a Windows path matches too.
+  const rest = projectPath && filePath.startsWith(projectPath)
+    ? filePath.slice(projectPath.length)
+    : undefined;
+  if (rest !== undefined && (rest === "" || rest.startsWith("/") || rest.startsWith("\\"))) {
+    return rest.replace(/^[\\/]/, "") || filePath;
   }
   return tildifyPath(filePath);
 }

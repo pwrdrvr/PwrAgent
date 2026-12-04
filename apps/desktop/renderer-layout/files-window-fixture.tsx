@@ -21,6 +21,9 @@ const FILES = {
   asset: { path: `${ASSET_FOLDER}/greenhouse-notes.md`, label: "greenhouse-notes.md" },
   project: { path: `${PROJECT}/docs/calibration-plan.md`, label: "docs/calibration-plan.md" },
   bare: { path: "sensor-log.md", label: "sensor-log.md" },
+  // An editor backup: a trailing "~", which a right-to-left run would move to
+  // the left. (A bracket pair would not show it: it takes its contents' order.)
+  backup: { path: `${PROJECT}/drafts~/plan.md~`, label: "plan.md~" },
 } satisfies Record<string, MarkdownFileViewerFile>;
 
 const CONTENT = `# Greenhouse notes
@@ -54,7 +57,7 @@ const snapshot: ReadMarkdownFileViewerSnapshotResponse = {
       appPath: "/Applications/Visual Studio Code.app",
       canOpenWorkspace: true,
     },
-    files: [FILES.asset, FILES.project, FILES.bare],
+    files: [FILES.asset, FILES.project, FILES.bare, FILES.backup],
     selectedPath: selected.path,
   },
 };

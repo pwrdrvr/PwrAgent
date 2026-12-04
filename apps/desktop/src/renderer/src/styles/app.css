@@ -36647,8 +36647,9 @@ ul.transcript-message__list > li::marker {
   cursor: pointer;
 }
 
-/* Cut from the left so the end of the path stays visible. The left-to-right
-   mark keeps a leading "~" or "/" at the start of the right-to-left run. */
+/* Cut from the left so the end of the path stays visible. Left-to-right
+   marks at both ends keep a leading "/" and a trailing "~" in place
+   inside the right-to-left run. */
 .file-viewer-header__folder-text {
   min-width: 0;
   overflow: hidden;
@@ -36658,7 +36659,8 @@ ul.transcript-message__list > li::marker {
   white-space: nowrap;
 }
 
-.file-viewer-header__folder-text::before {
+.file-viewer-header__folder-text::before,
+.file-viewer-header__folder-text::after {
   content: "\200E";
 }
 
@@ -37265,7 +37267,8 @@ ul.transcript-message__list > li::marker {
   white-space: nowrap;
 }
 
-.markdown-files-window__file-button span:last-child::before {
+.markdown-files-window__file-button span:last-child::before,
+.markdown-files-window__file-button span:last-child::after {
   content: "\200E";
 }
 

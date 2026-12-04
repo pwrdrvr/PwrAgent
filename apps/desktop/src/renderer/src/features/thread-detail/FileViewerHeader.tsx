@@ -40,8 +40,9 @@ export function FileViewerHeader(props: {
   const folderText = folder ? tildifyPath(folder) : "";
   const kindBadge = path ? fileKindBadge(name, props.kind) : undefined;
 
-  // The folder gives way to the name, down to its icon. Once none of the
-  // folder text is left, the icon shows at rest, as it does with no folder.
+  // The folder gives way to the name, down to its icon. Once less than one
+  // character of folder text is left, the icon shows at rest, as it does with
+  // no folder; below that width the text paints at most a clipped ellipsis.
   const folderTextRef = useRef<HTMLSpanElement>(null);
   const [folderCollapsed, setFolderCollapsed] = useState(false);
   useLayoutEffect(() => {
@@ -50,7 +51,10 @@ export function FileViewerHeader(props: {
       setFolderCollapsed(false);
       return undefined;
     }
-    const measure = () => setFolderCollapsed(text.clientWidth < 1);
+    const measure = () => setFolderCollapsed(
+      // Fractional width: clientWidth rounds 10.6px up to a whole glyph.
+      text.getBoundingClientRect().width < Number.parseFloat(getComputedStyle(text).fontSize),
+    );
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(text);
