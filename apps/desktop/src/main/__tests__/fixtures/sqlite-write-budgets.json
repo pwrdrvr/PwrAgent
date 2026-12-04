@@ -1,4 +1,6 @@
 {
+  "thread-settle-wake-stops": {"commits": 3, "note": "Settle of a thread with one PR watch, one Continue After wait and one scheduled message: one commit per wake it stops, through each store's own cancel. Operator-paced, so ~0 MB/day idle.", "observedWalBytes": 49440, "rowsChanged": 3, "statements": 3},
+  "thread-dependency-settled-prerequisite": {"commits": 4, "note": "Settling a thread that one marked-done wait names: the wait is marked done and delivered; a milestone wait on it writes nothing. Operator-paced, so ~0 MB/day idle.", "observedWalBytes": 32960, "rowsChanged": 4, "statements": 4},
   "factory-delivery-loop-scheduler-idle": {"commits": 0, "note": "Zero SQLite commits across 10 periodic synced dry-run and idle live scheduler sweeps.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-autopilot-review-triage": {"commits": 3, "note": "One commit per head triage snapshot and one commit on head advance supersession; zero commits on duplicate or stale-head triage.", "observedWalBytes": 49440, "rowsChanged": 3, "statements": 3},
   "host-streaming-delta-burst": {"commits": 0, "note": "1024 command chunks and completion across IPC and Federation", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

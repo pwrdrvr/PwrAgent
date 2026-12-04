@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { setLocalThreadSettled, settleLocalDirectoryUnpinned } from "../app-server/thread-settle-service";
 import { undoLocalThreadPlacement } from "../app-server/thread-placement-undo";
+import { setSettledThreadsReleaser } from "../app-server/settled-thread-release";
 import { startDesktopOwnerFixture } from "./helpers/desktop-owner-fixture";
 import { ScriptedCodexTransport } from "./fixtures/turn-event-stream-codex-transport";
 
@@ -33,6 +34,7 @@ afterEach(async () => {
   close = undefined;
   state.registry = undefined;
   state.overlayStore = undefined;
+  setSettledThreadsReleaser(undefined);
 });
 
 function createMessagingStub() {
@@ -207,4 +209,47 @@ it("does not revoke a remote messaging binding when settling a local thread with
     { scope: "remote", instanceId: "peer-b" },
   );
   expect(revokedIds).toEqual(["binding-remote"]);
+});
+
+it("releases the whole settled tray's wakes on every path that settles, and never on a refused or repeated Settle", async () => {
+  ScriptedCodexTransport.reset();
+  const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-release", runtimeInstanceId: "settle-release-desktop" });
+  close = fixture.close;
+  state.registry = fixture.registry;
+  state.overlayStore = fixture.overlayStore;
+  const released: string[][] = [];
+  setSettledThreadsReleaser(async (threads) => { released.push(threads.map(({ threadId }) => threadId).sort()); });
+  const root = (await fixture.registry.startThread({ backend: "codex", cwd: fixture.workspace })).threadId;
+  const child = (await fixture.registry.startThread({ backend: "codex", cwd: fixture.workspace })).threadId;
+  await fixture.overlayStore.setThreadParent({ backend: "codex", threadId: child, parentThreadId: root, parentThreadBackend: "codex" });
+
+  ScriptedCodexTransport.notify(root, "turn/started", {
+    threadId: root, turn: { id: "turn-busy", status: "inProgress", items: [], error: null },
+  });
+  await vi.waitFor(() => expect(fixture.registry.threadSettleBusy({ backend: "codex", threadId: root })).toBe("running"));
+  expect((await setLocalThreadSettled({ backend: "codex", threadId: root, settled: true })).refusal).toBe("running");
+  ScriptedCodexTransport.notify(root, "turn/completed", {
+    threadId: root, turn: { id: "turn-busy", status: "completed", items: [], error: null },
+  });
+  await vi.waitFor(() => expect(fixture.registry.threadSettleBusy({ backend: "codex", threadId: root })).toBeUndefined());
+  expect(released).toEqual([]);
+
+  // A wake on the sub-thread would un-settle its settled parent too.
+  await setLocalThreadSettled({ backend: "codex", threadId: root, settled: true });
+  expect(released).toEqual([[child, root].sort()]);
+  await setLocalThreadSettled({ backend: "codex", threadId: root, settled: true });
+  expect(released).toHaveLength(1);
+
+  // Undo of an Unsettle settles the tray again.
+  const unsettled = await setLocalThreadSettled({ backend: "codex", threadId: root, settled: false });
+  expect(released).toHaveLength(1);
+  await undoLocalThreadPlacement([unsettled.undoToken!]);
+  expect(released).toEqual([[child, root].sort(), [child, root].sort()]);
+
+  // Settle Unpinned… releases each root it settled, with its tray.
+  await setLocalThreadSettled({ backend: "codex", threadId: root, settled: false });
+  const directoryKey = `directory:${fixture.workspace}`;
+  const preview = await settleLocalDirectoryUnpinned({ directoryKey });
+  await settleLocalDirectoryUnpinned({ directoryKey, threads: preview.candidates.map(({ backend, threadId }) => ({ backend, threadId })) });
+  expect(released.at(-1)).toEqual([child, root].sort());
 });

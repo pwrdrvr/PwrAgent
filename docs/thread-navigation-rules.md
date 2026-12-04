@@ -200,7 +200,41 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     already made. It does not validate attachments, refresh checkout status,
     or start polling or Auto-fix for the filed-away rows. Opening, expanding,
     or refreshing a specific thread can still read what that action needs.
-    An already registered PR watch still observes and can wake its thread.
+  - Settle stops what would start a turn on the thread or its tray and so
+    un-settle it: PR watches, Continue After waits, scheduled messages and
+    reviews, and Job Monitor wakes, each through its own cancel path. Undo
+    Settle does not bring them back. Settle already refused a queued send
+    and a running task, the released session ends a backend's own
+    schedules, and Auto-fix never runs on a settled thread. A wake
+    registered after Settle, or an operator's or agent's message, starts a
+    turn and un-settles as before.
+  - Settle is the operator's judgement that the thread is finished, so every
+    waiting `marked_done` prerequisite naming a thread in the settled tray on
+    this machine is marked done with `markedDoneBy: "settle"`, and the
+    waiting thread is told it was settled rather than marked done. A
+    milestone on that thread, such as its PR merging, keeps watching.
+    Settle Unpinned… and Undo of an Unsettle release the same way.
+  - A connected peer's `marked_done` wait on a settled thread here ends the
+    same way, through the Mark Done that peer already takes from this owner
+    (`markedDoneBy: "peer:<owner>"`, with the settled reason). The owner
+    lists each capable peer's active waits once per Settle, then sends one
+    Mark Done per matching prerequisite. A peer that was offline catches up
+    when it reconnects: the owner asks that peer alone and marks done its
+    waits on threads that are still filed away. A peer that does not grant
+    this owner turn control keeps its wait until someone marks it done.
+  - A settled thread's checkout skips Hibernate idle checkouts' idle window
+    ten minutes after Settle, so the next sweep can hibernate it. Only the
+    thread that holds `settledAt` skips it; a sub-thread in its tray with its
+    own checkout keeps the idle window. Every other hibernation protection
+    still applies, and the restore-on-send setting brings it back.
+  - The release runs after Settle answers. A thread an Undo, Unsettle or
+    turn start has un-settled by then keeps its wakes and its dependents'
+    waits. Settle keeps three kinds of wait. A compaction-recovery hook
+    fires only after a compaction, which needs a turn that already
+    un-settled the thread. A wait that holds the thread's merge is a guard
+    the operator set; cancelling it would let the PR merge. A resource
+    checkout continuation owns a queued request, and cancelling the wait
+    would leave that request queued so its grant holds the resource unused.
   - Settle releases the harness's live session when it is safe to do so.
     Codex uses `thread/unsubscribe` on idle threads. ACP uses `session/close`
     when the runtime can reload the session, one close at a time per worker

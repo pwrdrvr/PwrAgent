@@ -17,6 +17,7 @@ import {
 } from "./backend-registry";
 import { loadLocalNavigationQueryIndex } from "./navigation-query-source";
 import { capturePlacementUndo } from "./thread-placement-undo";
+import { releaseSettledThreads } from "./settled-thread-release";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 
 type ThreadRef = { backend: AppServerBackendKind; threadId: string };
@@ -25,7 +26,9 @@ type ThreadRef = { backend: AppServerBackendKind; threadId: string };
  * Settle and Unsettle on a thread this desktop owns, for its own windows or
  * for a peer. Settle files a thread and its tray away in its project's
  * Settled section: it clears the pin and marks the thread read in one
- * commit, then releases its live session. It never archives at the harness.
+ * commit, then releases its live session. It stops the tray's wakes and
+ * marks done the waits that name one of its threads, so nothing automatic
+ * un-settles it. It never archives at the harness.
  * Refused while the thread or any thread in its tray is working, it changes
  * nothing and says why.
  */
@@ -72,7 +75,12 @@ export async function setLocalThreadSettled(
   await announceSettleChanges(changed, request.seenUpdatedAt);
   if (request.settled) {
     void registry.releaseSettledThreadSession(ref);
-    if (changed.length > 0) await registry.cleanupMessagingForSettledThread(ref);
+    if (changed.length > 0) {
+      await registry.cleanupMessagingForSettledThread(ref);
+      // The whole tray is filed away: a wake on any of its threads would
+      // un-settle it.
+      releaseSettledThreads([ref, ...localRefs(tray)]);
+    }
   }
   const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);
   return { ...ref, ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}), ...(undoToken ? { undoToken } : {}) };
@@ -124,8 +132,17 @@ export async function settleLocalDirectoryUnpinned(
   }
   if (changed.length > 0) {
     await registry.cleanupMessagingForSettledThreads(changed);
+    releaseSettledThreads(changed.flatMap((thread) => [
+      { backend: thread.backend, threadId: thread.threadId },
+      ...localRefs(descendantsOf(thread)),
+    ]));
   }
   return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length, ...(undoToken ? { undoToken } : {}) };
+}
+
+/** A peer's thread in the tray belongs to that peer's Settle. */
+function localRefs(threads: readonly NavigationThreadSummary[]): ThreadRef[] {
+  return threads.flatMap((thread) => thread.federation ? [] : [{ backend: thread.source, threadId: thread.id }]);
 }
 
 /**

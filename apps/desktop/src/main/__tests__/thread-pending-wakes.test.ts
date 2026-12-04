@@ -12,6 +12,7 @@ import {
   SELF_STARTED_TURN_ENTRY_PREFIX,
   buildThreadPendingWakes,
   stopRemoteThreadPendingWake,
+  stopSettledThreadWakes,
   stopThreadPendingWake,
   type PendingHeldQueueEntry,
   type ThreadPendingWakeReaders,
@@ -517,6 +518,86 @@ describe("stopThreadPendingWake", () => {
     await expect(stopRemoteThreadPendingWake(remote, "backend_wake:a1b2c3d4")).resolves.toMatchObject({
       ok: false, error: { code: "invalid_arguments" },
     });
+  });
+
+  it("stops every wake that would un-settle a settled thread, and nothing Settle leaves to another path", async () => {
+    const owner = stoppers();
+    owner.cancelPrWatch = async (_thread, id) => {
+      owner.calls.push(`pr:${id}`);
+      return id === "watch-merge"
+        ? { ok: false, code: "not_found", message: "Already ended." }
+        : { ok: true };
+    };
+    owner.stopMonitor = async (_thread, id) => {
+      owner.calls.push(`monitor:${id}`);
+      throw new Error("Sub-agent is already completing.");
+    };
+    const failed = await stopSettledThreadWakes(readers({
+      prWatches: async () => [prWatch(), prWatch({ watchId: "watch-merge", kind: "terminal", notifyOn: ["merged", "closed"] })],
+      autoFix: async () => [{ backend: "claude", threadId: "waiting", prKey: "github/acme/widgets#3174", state: "active" }],
+      dependencies: async () => [dependency(), dependency({ id: "dep-done", status: "delivered" }),
+        // The property's counterexample: a compaction-recovery hook cannot wake an idle thread.
+        dependency({ id: "dep-compaction", conditions: [{ backend: "claude", threadId: "waiting", when: "compaction_completed" }] })],
+      scheduledActions: () => ({ actions: [scheduled(), scheduled({ id: "scheduled-action:held", status: "held", scheduledFor: 1 })] }),
+      monitors: () => [{
+        monitorId: "monitor-1", task: "Staging deploy reports healthy", backend: "claude",
+        createdAt: 5_000, lastActivityAt: 6_000, pollIntervalSeconds: 120,
+      }],
+      backendTasks: async () => [task()],
+      backendWakes: () => [claudeWake()],
+      heldEntries: () => [heldEntry()],
+    }), owner, THREAD);
+    // Settle refused a queued or held send and a running task; Claude's own
+    // schedules end with its session; Auto-fix skips a settled thread.
+    expect(owner.calls.sort()).toEqual([
+      "dependency:dep-1", "monitor:monitor-1", "pr:watch-ci", "pr:watch-merge",
+      "scheduled:scheduled-action:1", "scheduled:scheduled-action:held",
+    ]);
+    // A wake already gone is not a failure.
+    expect(failed).toEqual([{ key: "monitor:monitor-1", message: "Sub-agent is already completing." }]);
+  });
+});
+
+describe("Settle's wake stops", () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it("budgets Settle's stops over the real stores", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const fixture = createTempStateDb("pwragent-settle-stops-");
+    const stateDb = StateDb.open(fixture.dbPath);
+    try {
+      const dependencies = new ThreadDependencyStore(stateDb.raw);
+      dependencies.register(dependency());
+      const scheduledStore = new ScheduledThreadActionStore(stateDb);
+      scheduledStore.create({ id: "scheduled-budget", ...THREAD, kind: "turn", origin: "desktop",
+        scheduledFor: 100, displayText: "Follow up", now: 1 });
+      const overlay = new SqliteOverlayStore(stateDb);
+      await overlay.registerThreadPrStatusWatch({ watch: prWatch(), now: 1 });
+      const { writes } = await measureSqliteWrites(async () => {
+        const failed = await stopSettledThreadWakes(readers({
+          prWatches: (thread) => overlay.listActiveThreadPrStatusWatches(thread),
+          dependencies: async (thread, endedLimit) => dependencies.listPendingWakes(thread.backend, thread.threadId, endedLimit),
+          scheduledActions: (thread, endedLimit) => scheduledStore.listPendingWakes({ ...thread, endedLimit }),
+        }), {
+          cancelPrWatch: async (thread, watchId) => (await overlay.cancelThreadPrStatusWatch({ ...thread, watchId, now: 2 }))
+            ? { ok: true } : { ok: false, code: "not_found", message: "gone" },
+          cancelDependency: async (thread, id) => { dependencies.cancel(thread.backend, thread.threadId, id, 2); },
+          stopMonitor: async () => undefined,
+          cancelScheduledAction: async (_thread, id) => { scheduledStore.cancel(id, 2); },
+          stopBackendTask: async () => undefined,
+          discardHeldMessage: async () => undefined,
+        }, THREAD);
+        expect(failed).toEqual([]);
+      });
+      expectSqliteWriteBudget({
+        note: "Settle of a thread with one PR watch, one Continue After wait and one scheduled message: one commit per wake it stops, through each store's own cancel. Operator-paced, so ~0 MB/day idle.",
+        scenario: "thread-settle-wake-stops",
+        writes,
+      });
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(fixture.tempDir);
+    }
   });
 });
 

@@ -14,6 +14,7 @@ import {
   type ThreadPendingWake,
   type ThreadPendingWakeEnded,
   type ThreadPendingWakeHold,
+  type ThreadPendingWakeKind,
   type ThreadPendingWakesErrorCode,
   type ThreadPendingWakesList,
   type ThreadPendingWakesResponse,
@@ -344,6 +345,7 @@ function dependencyWakes(dependencies: readonly ThreadDependency[]): ThreadPendi
           ? { continuation: clip(dependency.continuation, THREAD_PENDING_WAKE_TEXT_MAX_CHARS) }
           : {}),
         ...(dependency.deliver ? { deliver: dependency.deliver } : {}),
+        ...(dependency.holdMerge ? { holdMerge: true } : {}),
         status: dependency.status,
         evidence: dependency.evidence,
       },
@@ -557,6 +559,59 @@ export async function stopThreadPendingWake(
   } catch (error) {
     return failure("failed", error instanceof Error ? error.message : String(error));
   }
+}
+
+/**
+ * The wakes Settle stops. Settle refuses a thread with a queued or held
+ * send, or a running background task; a backend's own schedules end with
+ * the session Settle releases; Auto-fix never runs on a settled thread.
+ */
+const SETTLE_STOPPED_WAKE_KINDS: ReadonlySet<ThreadPendingWakeKind> = new Set(["pr_watch", "dependency", "scheduled_action", "monitor"]);
+
+/**
+ * A wait Settle leaves in place. A compaction-recovery hook fires only after
+ * a compaction, which needs a turn that already un-settled the thread. A
+ * merge hold is a guard the operator set: cancelling it would let the PR
+ * merge. A resource checkout continuation owns a queued request: cancelling
+ * the wait leaves that request queued, and its grant would then hold the
+ * resource with nothing to use it.
+ */
+function settleStopsDependency(dependency: Pick<ThreadDependency, "conditions" | "holdMerge">): boolean {
+  return !dependency.holdMerge
+    && !dependency.conditions.some((condition) => condition.resourceCheckout !== undefined)
+    && !dependency.conditions.every(({ when }) => when === "compaction_completed");
+}
+
+/**
+ * Settle files the thread away, so every wake that would start a turn on it
+ * and un-settle it stops through its own source's cancel path, except the
+ * waits `settleStopsDependency` keeps. Returns the stops that failed; one
+ * already gone is not a failure.
+ */
+export async function stopSettledThreadWakes(
+  readers: ThreadPendingWakeReaders,
+  stoppers: ThreadPendingWakeStoppers,
+  thread: PendingWakeThread,
+): Promise<Array<{ key: string; message: string }>> {
+  // Only the sources Settle stops are read; Settle Unpinned… runs this for
+  // up to a thousand trays.
+  const { wakes } = await buildThreadPendingWakes({
+    ...readers,
+    autoFix: async () => [],
+    monitorWakesTripped: () => false,
+    backendTasks: async () => [],
+    backendWakes: () => [],
+    hold: async () => undefined,
+    heldEntries: () => [],
+  }, thread, { endedLimit: 0 });
+  const failed: Array<{ key: string; message: string }> = [];
+  for (const wake of wakes) {
+    if (!SETTLE_STOPPED_WAKE_KINDS.has(wake.kind)) continue;
+    if (wake.kind === "dependency" && !settleStopsDependency(wake.dependency)) continue;
+    const result = await stopThreadPendingWake(stoppers, thread, wake.key);
+    if (!result.ok && result.error.code !== "not_found") failed.push({ key: wake.key, message: result.error.message });
+  }
+  return failed;
 }
 
 /**

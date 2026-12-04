@@ -93,6 +93,11 @@ validation pass, a review. Name a thread by backend and thread id; a thread
 on a connected peer also takes `target: { scope: "remote", instanceId }` and
 can only be `marked_done`. For work that is not a thread, pass `threadId: ""`
 and say what has to finish in `subject`. A peer prerequisite can be offline.
+When the operator settles a prerequisite thread, its `marked_done` waits
+end: `markedDoneBy: "settle"` on the same machine, `"peer:<owner>"` for a
+peer's thread. The wake says it was settled; check what the thread actually
+finished before relying on it. Settling the
+waiting thread itself cancels its own waits.
 
 Set `holdMerge: true` to refuse merging this thread's PRs while it waits.
 Rebase, CI repair, review, and conversation continue. Never bypass a hold

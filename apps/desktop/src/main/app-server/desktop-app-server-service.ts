@@ -29,7 +29,8 @@ import { ThreadPendingWakesCache } from "../app-server/thread-pending-wakes-cach
 import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thread-archive-policy";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
-  appendPeerDependents, collectPeerActiveDependencies, manageRemoteThreadDependencies, readFederationThreadDependenciesRequest,
+  appendPeerDependents, collectPeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone,
+  readFederationThreadDependenciesRequest,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
 import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
@@ -106,11 +107,16 @@ import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   buildThreadPendingWakes,
+  stopSettledThreadWakes,
   stopThreadPendingWake,
   type ThreadPendingWakeReaders,
+  type ThreadPendingWakeStoppers,
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
-import { evaluateCondition, isPrDependencyCondition, ThreadDependencyCoordinator, validateDependencyCreate, type DependencyThreadSnapshot } from "../app-server/thread-dependency-coordinator";
+import {
+  evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator, validateDependencyCreate,
+  type DependencyThreadSnapshot,
+} from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
 import { approveGithubCiDeployment, CiDeploymentReviewRefusal } from "../thread-todos/ci-deployment-review";
@@ -5767,43 +5773,139 @@ class DesktopAppServerService {
     if (request.action !== "stop" || typeof request.key !== "string") {
       return { ok: false, error: { code: "invalid_arguments", message: "key is required." } };
     }
-    const registry = getDesktopBackendRegistry();
     try {
-      return await stopThreadPendingWake({
-        cancelPrWatch: async (owner, watchId) => {
-          const response = await this.manageThreadPrWatches({ action: "cancel", ...owner, watchId });
-          return response.ok ? { ok: true } : { ok: false, code: response.error.code === "not_found" ? "not_found" : "failed", message: response.error.message };
-        },
-        cancelDependency: async (owner, dependencyId) => {
-          await this.manageThreadDependencies({ action: "cancel", ...owner, dependencyId });
-        },
-        stopMonitor: async (owner, monitorId) => {
-          await registry.stopSubAgent({ ...owner, monitorId });
-        },
-        cancelScheduledAction: async (owner, actionId) => {
-          const service = getScheduledThreadActionService();
-          // Cancel takes a bare id; a stop names this thread's wake only.
-          if (!getAppScheduledThreadActionStore().ownsPendingWake(owner, actionId)) {
-            throw new Error("That scheduled action is no longer waiting on this thread.");
-          }
-          await service.cancel({ id: actionId });
-        },
-        stopBackendTask: async (owner, processId) => {
-          const { terminated } = await registry.terminateBackgroundTerminal({ ...owner, processId });
-          if (!terminated) throw new Error("The task has already ended.");
-        },
-        discardHeldMessage: async (owner, entryId) => {
-          // The queue cancels by bare id; a stop names this thread's entry only.
-          // Cancelling a project-held entry also drops its stored copy.
-          if (!registry.listHeldThreadQueueEntries(owner).some((entry) => entry.entryId === entryId)
-            || !registry.cancelQueuedTurn(entryId, "Discarded from Waiting for.")) {
-            throw new Error("That message is no longer held on this thread.");
-          }
-        },
-      }, thread, request.key);
+      return await stopThreadPendingWake(this.pendingWakeStoppers(), thread, request.key);
     } finally {
       this.pendingWakesCache.invalidate(thread);
     }
+  }
+
+  /**
+   * Settle files these threads away. Each one's own wakes stop through
+   * their sources' cancel paths, so nothing automatic starts a turn that
+   * would un-settle it. Then every wait that named one of them as a
+   * `marked_done` prerequisite is marked done, which may wake its thread.
+   * Undo Settle does not bring the stopped wakes back.
+   */
+  async releaseSettledThreads(requested: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
+    if (!requested.length || !getAppStateMode()) return;
+    // The release runs after Settle answers. An Undo, Unsettle or turn start
+    // since then un-settled the tray, and that tray keeps everything.
+    const threads: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+    for (const thread of requested) {
+      if (await this.isFiledAway(thread)) threads.push(thread);
+    }
+    if (!threads.length) return;
+    const readers = this.pendingWakeReaders();
+    const stoppers = this.pendingWakeStoppers();
+    for (const thread of threads) {
+      try {
+        // Read past the cache: a wake armed since its last read must stop too.
+        for (const failure of await stopSettledThreadWakes(readers, stoppers, thread)) {
+          appServerLog.warn("settle could not stop a pending wake", { ...thread, key: failure.key, error: failure.message });
+        }
+      } catch (error) {
+        appServerLog.warn("settle could not list pending wakes", {
+          ...thread, error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        this.pendingWakesCache.invalidate(thread);
+      }
+    }
+    try {
+      await this.threadDependencyCoordinator?.markSettledPrerequisitesDone(threads);
+    } catch (error) {
+      appServerLog.warn("settle could not mark its prerequisites done", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    const settled = new Set(threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
+    await this.markPeerWaitsOnSettledThreadsDone((thread) =>
+      isAppServerBackendKind(thread.backend) && settled.has(buildThreadIdentityKey(thread.backend, thread.threadId)));
+  }
+
+  /**
+   * A peer that was offline at Settle catches up when it connects: its
+   * `marked_done` waits on a thread this owner has filed away are marked done.
+   */
+  async catchUpPeerWaitsOnSettledThreads(instanceId: string): Promise<void> {
+    if (!getAppStateMode()) return;
+    await this.markPeerWaitsOnSettledThreadsDone(async (thread) =>
+      isAppServerBackendKind(thread.backend) && await this.isFiledAway({ backend: thread.backend, threadId: thread.threadId }), instanceId);
+  }
+
+  private async markPeerWaitsOnSettledThreadsDone(
+    isSettled: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>,
+    onlyInstanceId?: string,
+  ): Promise<void> {
+    try {
+      const runtime = getDesktopFederationRuntime();
+      const { marked, failed } = await markPeerWaitsOnSettledThreadsDone({
+        runtime, localInstanceId: runtime.knownLocalInstanceId(), isSettled, note: THREAD_DEPENDENCY_SETTLED_REASON,
+        ...(onlyInstanceId !== undefined ? { onlyInstanceId } : {}),
+      });
+      if (marked || failed) appServerLog.info("settle marked peer waits done", { marked, failed, peer: onlyInstanceId ?? null });
+    } catch (error) {
+      appServerLog.warn("settle could not reach peer waits", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * The thread or a local ancestor is settled. Follows this owner's parent
+   * links, as un-settling a working tray does, up to the 32-level budget.
+   */
+  private async isFiledAway(thread: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
+    const store = this.getOverlayStore();
+    const seen = new Set<string>();
+    let current: { backend: AppServerBackendKind; threadId: string } | undefined = thread;
+    while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+      seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+      const overlay = await store.getThreadOverlayState(current);
+      if (overlay?.settledAt !== undefined) return true;
+      current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
+        ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
+        : undefined;
+    }
+    return false;
+  }
+
+  /** Each wake source's own stop, for a thread this instance owns. */
+  private pendingWakeStoppers(): ThreadPendingWakeStoppers {
+    const registry = getDesktopBackendRegistry();
+    return {
+      cancelPrWatch: async (owner, watchId) => {
+        const response = await this.manageThreadPrWatches({ action: "cancel", ...owner, watchId });
+        return response.ok ? { ok: true } : { ok: false, code: response.error.code === "not_found" ? "not_found" : "failed", message: response.error.message };
+      },
+      cancelDependency: async (owner, dependencyId) => {
+        await this.manageThreadDependencies({ action: "cancel", ...owner, dependencyId });
+      },
+      stopMonitor: async (owner, monitorId) => {
+        await registry.stopSubAgent({ ...owner, monitorId });
+      },
+      cancelScheduledAction: async (owner, actionId) => {
+        const service = getScheduledThreadActionService();
+        // Cancel takes a bare id; a stop names this thread's wake only.
+        if (!getAppScheduledThreadActionStore().ownsPendingWake(owner, actionId)) {
+          throw new Error("That scheduled action is no longer waiting on this thread.");
+        }
+        await service.cancel({ id: actionId });
+      },
+      stopBackendTask: async (owner, processId) => {
+        const { terminated } = await registry.terminateBackgroundTerminal({ ...owner, processId });
+        if (!terminated) throw new Error("The task has already ended.");
+      },
+      discardHeldMessage: async (owner, entryId) => {
+        // The queue cancels by bare id; a stop names this thread's entry only.
+        // Cancelling a project-held entry also drops its stored copy.
+        if (!registry.listHeldThreadQueueEntries(owner).some((entry) => entry.entryId === entryId)
+          || !registry.cancelQueuedTurn(entryId, "Discarded from Waiting for.")) {
+          throw new Error("That message is no longer held on this thread.");
+        }
+      },
+    };
   }
 
   /**

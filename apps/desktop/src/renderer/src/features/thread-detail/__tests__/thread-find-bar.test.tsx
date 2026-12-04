@@ -853,11 +853,13 @@ it("keeps the selected hit as earlier deferred text changes its ordinal", async 
   await screen.findByText("1 of 2");
   fireEvent.click(screen.getByLabelText("Next match"));
   expect(screen.getByText("2 of 2")).toBeInTheDocument();
+  // The active highlight paints after the selection settles. Run alone,
+  // nothing earlier in the file has warmed the list, so wait for the paint.
   const activeRow = () => {
-    const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] };
-    return highlight.ranges[0]?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id");
+    const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] } | undefined;
+    return highlight?.ranges[0]?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id");
   };
-  expect(activeRow()).toBe("98");
+  await waitFor(() => expect(activeRow()).toBe("98"));
   await act(async () => resolve({
     backend: "codex", threadId: "thread", fetchedAt: 1, replay: {
       entries: [{ ...deferred, bodyDeferred: false, bodyRef: undefined, content: ["needle"] }],
@@ -865,7 +867,7 @@ it("keeps the selected hit as earlier deferred text changes its ordinal", async 
     },
   }));
   await waitFor(() => expect(screen.getByText("3 of 3")).toBeInTheDocument());
-  expect(activeRow()).toBe("98");
+  await waitFor(() => expect(activeRow()).toBe("98"));
   expect(onLoadOlder).not.toHaveBeenCalled();
 });
 

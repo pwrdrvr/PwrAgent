@@ -43,6 +43,7 @@ import {
   resolveLinkedThreadsForPrUrls,
 } from "./factory/factory-autopilot-live-pr";
 import { setLocalThreadSettled } from "./app-server/thread-settle-service";
+import { setSettledThreadsReleaser } from "./app-server/settled-thread-release";
 import { setLocalThreadSnooze } from "./app-server/thread-snooze-service";
 import { desktopThreadPullRequestMergeDeps } from "./pr-status/desktop-thread-pull-request-merge";
 import { mergeThreadPullRequest } from "./pr-status/thread-pull-request-merge";
@@ -190,6 +191,8 @@ export interface OwnerStartOptions {
 }
 
 let unsubscribeWorkingStateEvents: (() => void) | undefined;
+/** Catches up a reconnecting peer's waits on threads settled while it was away. */
+let unsubscribeSettledPeerCatchUp: (() => void) | undefined;
 let unsubscribeNavigationRemoteEvents: (() => void) | undefined;
 let unsubscribeCodexRestartStatus: (() => void) | undefined;
 let unsubscribeThreadArchiveSweepStatus: (() => void) | undefined;
@@ -2121,6 +2124,9 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   await closeResearchOwner();
   disposeOwnerRendererEvents();
   setNavigationDetailPendingWakesProjector(undefined);
+  setSettledThreadsReleaser(undefined);
+  unsubscribeSettledPeerCatchUp?.();
+  unsubscribeSettledPeerCatchUp = undefined;
   setBundledGitLfsAdvisory(undefined);
   unsubscribeWorkingStateEvents?.();
   unsubscribeWorkingStateEvents = undefined;
@@ -2380,6 +2386,11 @@ export function wireAppServerOwnerServices(): void {
     await appServerService.manageThreadDependenciesForPeer(request, requesterInstanceId, provenance));
   setNavigationDetailPendingWakesProjector(async (thread, activePrWatches) =>
     await appServerService.listThreadPendingWakes(thread, 0, activePrWatches));
+  setSettledThreadsReleaser(async (threads) => await appServerService.releaseSettledThreads(threads));
+  unsubscribeSettledPeerCatchUp?.();
+  unsubscribeSettledPeerCatchUp = getDesktopFederationRuntime().onPeerStatusChanged((instanceId, status) => {
+    if (status === "connected") void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
+  });
   getDesktopBackendRegistry().setThreadPrWatchesPeerHandler(async (request) => {
     // Envelope params are the viewer's; only the named fields reach the store.
     const owned = readFederationThreadPrWatchesRequest(request);

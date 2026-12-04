@@ -5,7 +5,9 @@ import type { AppServerBackendKind } from "./normalized-app-server";
 export const THREAD_DEPENDENCIES_CHANNEL = "thread:dependencies";
 /**
  * `marked_done` is a judgement, not a milestone PwrAgent observes: it ends
- * only when the prerequisite thread, the operator, or an agent marks it done.
+ * only when the prerequisite thread, the operator, or an agent marks it done,
+ * or when the operator settles the prerequisite thread (its owner then marks
+ * a peer's wait done as `peer:<owner>`).
  */
 export const THREAD_DEPENDENCY_CONDITIONS = [
   "turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "marked_done", "compaction_completed", "ci_run", "local_file", "resource_checkout",
@@ -301,7 +303,7 @@ export type ThreadDependencyEvidence = {
   prUrl?: string;
   headSha?: string;
   observedAt: number;
-  /** `marked_done` only: who marked it done ("operator", "agent:…", "peer:…"). */
+  /** `marked_done` only: who marked it done ("operator", "agent:…", "peer:…", or "settle"). */
   markedDoneBy?: string;
   /**
    * `ci_run` only. Saved when the wait fires. While it waits, the owner adds

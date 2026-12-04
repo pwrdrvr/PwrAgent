@@ -72,6 +72,17 @@ export class ThreadDependencyStore {
     ).all());
   }
 
+  /**
+   * Whether a claim on this consumer has an uncertain delivery, read through
+   * the consumer index. Delivery asks this once per wait, so a whole-table
+   * scan here made ending many waits at once (a Settle) quadratic.
+   */
+  hasUncertainDelivery(backend: string, threadId: string): boolean {
+    return this.decode(this.db.prepare(
+      "SELECT payload FROM thread_dependencies WHERE backend = ? AND thread_id = ? AND status = 'dispatching'",
+    ).all(backend, threadId)).some((item) => Boolean(item.error));
+  }
+
   activeMergeHolds(): ThreadDependency[] {
     return this.decode(this.db.prepare(`
       SELECT payload FROM thread_dependencies INDEXED BY idx_thread_dependencies_merge_holds
