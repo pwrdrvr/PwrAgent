@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import { OPENAI_DECISIONS_MODEL, OPENAI_DECISIONS_ORIGIN } from "@pwragent/shared/openai-decisions";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { analyzeUsageActivity } from "../app-server/usage-activity-analysis";
 import {
   FACTORY_DECISIONS_USAGE_CALLER,
   FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID,
@@ -422,5 +423,118 @@ describe("Factory internal Decision Model usage recording", () => {
     expect(upsertThreadUsageLines).toHaveBeenCalledWith({ lines: [factoryLine, threadLine] });
     expect(emitThreadPricingUpdated).toHaveBeenCalledTimes(1);
     expect(emitThreadPricingUpdated).toHaveBeenCalledWith({ backend: "codex", threadId: "thread-real" });
+  });
+
+  it("reports batched decision call counts (not flush row counts) in Usage Activity rollups", async () => {
+    const db = openInMemoryStateDb();
+    try {
+      const overlay = new SqliteOverlayStore(db);
+      const now = Date.now();
+      createOpenAIDecisionsAgentToolsHandler({
+        settings: makeSettings({ openaiKey: OPENAI_KEY }),
+        recordUsageLines: async (lines) => { await overlay.upsertThreadUsageLines({ lines }); },
+      });
+
+      const coveragePort = await resolveReviewCoverageDecisionPort({
+        settings: makeSettings({ openaiKey: OPENAI_KEY }),
+        fetchImpl: async () => openAIResponse({
+          requestId: "req_cov_batch",
+          answers: [{ type: "choice", name: "coverage", choice: "covered" }],
+          usage: { input_tokens: 1_000, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens: 2 },
+        }),
+        recordUsage: recordOpenAIDecisionsAttemptsUsage,
+      });
+      const triagePort = createOpenAIDecisionsReviewPort({
+        apiKey: OPENAI_KEY,
+        fetchImpl: async () => openAIResponse({
+          requestId: "req_triage_batch",
+          answers: [{ type: "choice", name: "category", choice: "logic" }],
+          usage: { input_tokens: 1_000, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens: 2 },
+        }),
+        recordUsage: recordOpenAIDecisionsAttemptsUsage,
+      });
+
+      // 60 triage calls flush as 2 SQLite rows (50 + 10); 4 coverage calls flush as 1 SQLite row (4).
+      for (let index = 0; index < 60; index += 1) {
+        await triagePort.tagUnit({
+          id: `u-${index}`,
+          path: `src/file-${index}.ts`,
+          header: "@@ -1,1 +1,2 @@",
+          diff: `+const x = ${index};`,
+          additions: 1,
+          deletions: 0,
+          kind: "hunk",
+        });
+      }
+      for (let index = 0; index < 4; index += 1) {
+        await coveragePort!.ask({ pr: index }, AbortSignal.timeout(5_000));
+      }
+      await flushOpenAIDecisionsUsage();
+
+      // Legacy pre-count batch row (no trailing :<count>) still counts as 1.
+      await overlay.upsertThreadUsageLine({
+        line: {
+          ...buildOpenAIDecisionsUsageLine({
+            caller: FACTORY_DECISIONS_USAGE_CALLER,
+            decisionId: FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID,
+            version: 1,
+            attempt: {
+              status: 200,
+              requestId: "req_legacy",
+              model: OPENAI_DECISIONS_MODEL,
+              usage: { input_tokens: 500, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens: 2 },
+            },
+            accountKey: codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, OPENAI_KEY),
+            now,
+            fallbackId: "legacy-1",
+          }),
+          usageLineId: "openai_decisions:legacy-batch:0",
+          sourceItemId: `${FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID}:1:batch:legacy-batch`,
+        },
+      });
+
+      const storedRows = db.raw.prepare(
+        "SELECT source_item_id FROM thread_usage_lines WHERE backend = 'system' AND thread_id = 'Factory'",
+      ).all() as Array<{ source_item_id: string }>;
+      expect(storedRows).toHaveLength(4);
+
+      const activity = await overlay.readUsageActivity({ from: now - 60_000, to: now + 60_000 });
+      const factoryRows = activity.rows.filter((row) => row.line.backend === "system" && row.line.threadId === "Factory");
+      expect(factoryRows.find((row) => row.rollup?.kind === "factory-review-triage")?.rollup?.count).toBe(60);
+      expect(factoryRows.find((row) => row.rollup?.kind === "factory-review-coverage")?.rollup?.count).toBe(5);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects non-thread system backends in analyzeUsageActivity without reading a thread or calling a model", async () => {
+    const read = vi.fn();
+    const generate = vi.fn();
+    const request = {
+      backend: "system" as never,
+      threadId: "Factory",
+      model: "gpt-5.4",
+      entryLimit: 20,
+      characterLimit: 10_000,
+    };
+
+    await expect(analyzeUsageActivity(request, read, generate)).rejects.toThrow(
+      /only available for agent threads/i,
+    );
+    expect(read).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+
+    const readThread = vi.fn();
+    const generateStructuredObject = vi.fn();
+    const fakeRegistry = {
+      assertNotBootstrap: vi.fn(),
+      readThread,
+      codexClient: { generateStructuredObject },
+    };
+    await expect(
+      DesktopBackendRegistry.prototype.analyzeUsageActivity.call(fakeRegistry, request),
+    ).rejects.toThrow(/only available for agent threads/i);
+    expect(readThread).not.toHaveBeenCalled();
+    expect(generateStructuredObject).not.toHaveBeenCalled();
   });
 });

@@ -73,6 +73,7 @@ describe("Factory internal Decision Model usage properties", () => {
         let expectedWrites = 0;
         let expectedOutput = 0;
         let expectedCostMicros = 0;
+        let expectedBilledCalls = 0;
 
         for (const [index, step] of steps.entries()) {
           const usagePayload = step.billed ? {
@@ -126,6 +127,7 @@ describe("Factory internal Decision Model usage properties", () => {
           }
 
           if (usagePayload) {
+            expectedBilledCalls += 1;
             const parsed = readOpenAIDecisionsUsage(usagePayload);
             const priced = priceOpenAIDecisionsUsage(parsed);
             expectedInput += parsed?.inputTokens ?? 0;
@@ -143,6 +145,7 @@ describe("Factory internal Decision Model usage properties", () => {
         expect(written.reduce((sum, line) => sum + (line.cacheWriteInputTokens ?? 0), 0)).toBe(expectedWrites);
         expect(written.reduce((sum, line) => sum + line.outputTokens, 0)).toBe(expectedOutput);
         expect(written.reduce((sum, line) => sum + line.totalCostMicros, 0)).toBe(expectedCostMicros);
+        expect(written.reduce((sum, line) => sum + Number(line.sourceItemId!.split(":").at(-1)), 0)).toBe(expectedBilledCalls);
         for (const line of written) {
           expect(line.backend).toBe("system");
           expect(line.threadId).toBe("Factory");

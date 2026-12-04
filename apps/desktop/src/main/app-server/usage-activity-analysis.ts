@@ -1,3 +1,4 @@
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
   USAGE_ANALYSIS_MODEL_BACKENDS,
   type AnalyzeUsageActivityRequest,
@@ -38,6 +39,9 @@ export async function analyzeUsageActivity(
   read: (request: AppServerReadThreadRequest) => Promise<AppServerReadThreadResponse>,
   generate: Generate,
 ): Promise<AnalyzeUsageActivityResponse> {
+  if (typeof request.backend !== "string" || !isAppServerBackendKind(request.backend)) {
+    throw new Error("Usage analysis is only available for agent threads.");
+  }
   if (!Number.isInteger(request.entryLimit) || request.entryLimit < 1 || request.entryLimit > 100
     || !Number.isInteger(request.characterLimit) || request.characterLimit < 1000 || request.characterLimit > 40_000
     || typeof request.model !== "string" || !/^[a-zA-Z0-9._:/-]{1,120}$/.test(request.model)

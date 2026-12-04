@@ -9775,6 +9775,9 @@ export class DesktopBackendRegistry {
 
   async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
     this.assertNotBootstrap("analyzeUsageActivity");
+    if (typeof request.backend !== "string" || !isAppServerBackendKind(request.backend)) {
+      throw new Error("Usage analysis is only available for agent threads.");
+    }
     const modelBackend = usageAnalysisModelBackend(request);
     const read = (params: AppServerReadThreadRequest) => this.readThread(params);
     if (modelBackend === "codex") {

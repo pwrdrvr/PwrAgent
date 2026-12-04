@@ -124,10 +124,10 @@ export class OpenAIDecisionsUsageBatcher {
     this.pending = new Map();
     this.pendingRequests = 0;
     const batchId = (this.options.newBatchId ?? randomUUID)();
-    const lines = groups.map(({ group, line }, index) => ({
+    const lines = groups.map(({ group, line, requests: groupRequests }, index) => ({
       ...line,
       usageLineId: `${OPENAI_DECISIONS_PROVIDER}:${batchId}:${index}`,
-      sourceItemId: `${group.decisionId}:${group.version}:batch:${batchId}`,
+      sourceItemId: `${group.decisionId}:${group.version}:batch:${batchId}:${groupRequests}`,
     }));
     this.writing = this.writing.then(async () => {
       try {

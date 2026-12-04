@@ -3469,7 +3469,29 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       ), groups AS (
         SELECT MIN(l.usage_line_id) AS representative,
           MIN(l.activity_started_at) AS activity_started_at, MAX(l.activity_completed_at) AS activity_completed_at,
-          MAX(l.updated_at) AS updated_at, COUNT(*) AS rollup_count,
+          MAX(l.updated_at) AS updated_at,
+          SUM(
+            CASE
+              WHEN l.source = 'openai_decisions'
+                AND instr(l.source_item_id, ':batch:') > 0
+                AND instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') > 0
+                AND substr(
+                  substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7),
+                  instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') + 1
+                ) GLOB '[1-9]*'
+                AND substr(
+                  substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7),
+                  instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') + 1
+                ) NOT GLOB '*[^0-9]*'
+              THEN CAST(
+                substr(
+                  substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7),
+                  instr(substr(l.source_item_id, instr(l.source_item_id, ':batch:') + 7), ':') + 1
+                ) AS INTEGER
+              )
+              ELSE 1
+            END
+          ) AS rollup_count,
           SUM(l.input_tokens) AS input_tokens, SUM(l.cached_input_tokens) AS cached_input_tokens,
           SUM(l.uncached_input_tokens) AS uncached_input_tokens,
           SUM(l.cache_write_input_tokens) AS cache_write_input_tokens,
