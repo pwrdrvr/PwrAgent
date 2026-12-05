@@ -831,4 +831,526 @@ describe("buffered managed review and task monitor usage MBT", () => {
       stateDb.close();
     }
   });
+
+  it("pinned: emits thread/subAgents/updated with navigationChanged=false when buffering live review and monitor usage", async () => {
+    const stateDb = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(stateDb);
+    let startedThreads = 0;
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start", "model/list"] },
+      models: TEST_TASK_MONITOR_MODELS,
+    });
+    codexClient.startThread = async () => {
+      startedThreads += 1;
+      return { threadId: startedThreads === 1 ? "notify-review-child" : "notify-monitor-child" };
+    };
+    codexClient.startTurn = async ({ threadId }) => ({
+      threadId,
+      turnId: threadId === "notify-review-child" ? "notify-review-turn" : "notify-monitor-turn",
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: store,
+      resolveManagedReviewEnabled: () => true,
+      runningTurnShutdownStopTimeoutMs: 10,
+    });
+    const subAgentEvents: Array<{ threadId: string; navigationChanged?: unknown }> = [];
+    registry.onEvent((event) => {
+      if (event.notification.method === "thread/subAgents/updated") {
+        subAgentEvents.push({
+          threadId: event.notification.params.threadId,
+          navigationChanged: event.notification.params.navigationChanged,
+        });
+      }
+    });
+    try {
+      const review = await registry.startReview({
+        runMode: "pwragent-sub-agent",
+        backend: "codex",
+        threadId: "notify-parent",
+        target: { type: "baseBranch", branch: "main" },
+        delivery: "inline",
+      });
+      await codexClient.emit({
+        method: "turn/started",
+        params: {
+          threadId: "notify-parent",
+          turnId: "notify-parent-turn",
+          turn: { id: "notify-parent-turn", status: "inProgress" },
+        },
+      });
+      await codexClient.emitRequest({
+        method: "item/tool/call",
+        params: {
+          threadId: "notify-parent",
+          turnId: "notify-parent-turn",
+          callId: "call-notify-monitor",
+          requestId: "call-notify-monitor",
+          namespace: "pwragent_task_monitors",
+          tool: "create_monitor_delegation",
+          arguments: {
+            task: "Watch CI.",
+            finalHandoffPrompt: "Report CI.",
+          },
+        },
+      } as AppServerPendingRequestNotification);
+      subAgentEvents.length = 0;
+
+      await codexClient.emit({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: review.reviewThreadId,
+          turnId: review.turnId,
+          model: "gpt-5.5",
+          tokenUsage: {
+            total: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50 },
+            last: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50 },
+          },
+        },
+      });
+      await codexClient.emit({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "notify-monitor-child",
+          turnId: "notify-monitor-turn",
+          tokenUsage: {
+            total: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 40 },
+            last: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 40 },
+          },
+        },
+      });
+
+      expect(subAgentEvents).toEqual([
+        { threadId: "notify-parent", navigationChanged: false },
+        { threadId: "notify-parent", navigationChanged: false },
+      ]);
+    } finally {
+      await registry.close();
+      stateDb.close();
+    }
+  });
+
+  it.each([
+    ["interruptTurn emits turn/cancelled before resolving", true],
+    ["interruptTurn resolves without turn/cancelled", false],
+  ] as const)(
+    "pinned: stopSubAgent on an active managed review preserves monitorUsage and flushes usage lines (%s)",
+    async (_label, emitCancelledDuringInterrupt) => {
+      const stateDb = openInMemoryStateDb();
+      const store = new SqliteOverlayStore(stateDb);
+      const codexClient = new MockBackendClient({
+        initializeResult: { methods: ["thread/start", "turn/start", "turn/interrupt"] },
+        startThreadResult: { threadId: "stop-review-child" },
+        startTurnResults: [{ threadId: "stop-review-child", turnId: "stop-review-turn" }],
+      });
+      codexClient.interruptTurn = async ({ threadId, turnId }) => {
+        if (emitCancelledDuringInterrupt) {
+          await codexClient.emit({
+            method: "turn/cancelled",
+            params: {
+              threadId,
+              turnId,
+              turn: { id: turnId, status: "cancelled" },
+            },
+          });
+        }
+        return { threadId, turnId };
+      };
+      const registry = createDesktopBackendRegistry({
+        codexClient,
+        overlayStore: store,
+        resolveManagedReviewEnabled: () => true,
+        runningTurnShutdownStopTimeoutMs: 10,
+      });
+      try {
+        const review = await registry.startReview({
+          runMode: "pwragent-sub-agent",
+          backend: "codex",
+          threadId: "stop-review-parent",
+          target: { type: "baseBranch", branch: "main" },
+          delivery: "inline",
+        });
+        const monitorId = `review:${review.turnId}`;
+        await codexClient.emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: review.reviewThreadId,
+            turnId: review.turnId,
+            model: "gpt-5.5",
+            tokenUsage: {
+              total: { inputTokens: 3_500, cachedInputTokens: 500, outputTokens: 175 },
+              last: { inputTokens: 3_500, cachedInputTokens: 500, outputTokens: 175 },
+            },
+          },
+        });
+
+        await registry.stopSubAgent({
+          backend: "codex",
+          threadId: "stop-review-parent",
+          monitorId,
+        });
+
+        const storedCard = await store.getThreadSubAgent({
+          backend: "codex",
+          threadId: "stop-review-parent",
+          monitorId,
+        });
+        expect(storedCard).toMatchObject({
+          monitorId,
+          status: "cancelled",
+          outcome: "cancelled",
+          monitorUsage: {
+            tokenUsage: expect.objectContaining({ inputTokens: 3_500, outputTokens: 175 }),
+          },
+        });
+        const storedLine = (await store.readThreadPricing({
+          backend: "codex",
+          threadId: "stop-review-parent",
+        })).lines.find((line) => line.sourceItemId === monitorId);
+        expect(storedLine).toMatchObject({
+          inputTokens: 3_500,
+          outputTokens: 175,
+          priceStatus: "priced",
+        });
+        const activity = await registry.readUsageActivity({
+          from: Date.now() - 60_000,
+          to: Date.now() + 60_000,
+        });
+        expect(activity.rows.find((row) => row.line.usageLineId === storedLine!.usageLineId)?.line)
+          .toMatchObject({ inputTokens: 3_500, outputTokens: 175 });
+      } finally {
+        await registry.close();
+        stateDb.close();
+      }
+    },
+  );
+
+  it("pinned: markLiveTaskMonitorCardPersisted with undefined usage does not clear cardDirty when newer usage is buffered", async () => {
+    const stateDb = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(stateDb);
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      startThreadResult: { threadId: "dirty-review-child" },
+      startTurnResults: [{ threadId: "dirty-review-child", turnId: "dirty-review-turn" }],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: store,
+      resolveManagedReviewEnabled: () => true,
+      runningTurnShutdownStopTimeoutMs: 10,
+    });
+    const { subAgentMonitorService } = registryModules(registry);
+    let closed = false;
+    try {
+      const review = await registry.startReview({
+        runMode: "pwragent-sub-agent",
+        backend: "codex",
+        threadId: "dirty-parent",
+        target: { type: "baseBranch", branch: "main" },
+        delivery: "inline",
+      });
+      const monitorId = `review:${review.turnId}`;
+      await codexClient.emit({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: review.reviewThreadId,
+          turnId: review.turnId,
+          model: "gpt-5.5",
+          tokenUsage: {
+            total: { inputTokens: 2_000, cachedInputTokens: 0, outputTokens: 100 },
+            last: { inputTokens: 2_000, cachedInputTokens: 0, outputTokens: 100 },
+          },
+        },
+      });
+      // Simulate an earlier pre-usage card write completing after streaming usage buffered.
+      subAgentMonitorService.markLiveTaskMonitorCardPersisted({
+        parentBackend: "codex",
+        parentThreadId: "dirty-parent",
+        monitorId,
+        monitorUsage: undefined,
+      });
+
+      await registry.close();
+      closed = true;
+
+      const storedCard = await store.getThreadSubAgent({
+        backend: "codex",
+        threadId: "dirty-parent",
+        monitorId,
+      });
+      expect(storedCard?.monitorUsage?.tokenUsage).toMatchObject({
+        inputTokens: 2_000,
+        outputTokens: 100,
+      });
+    } finally {
+      if (!closed) {
+        await registry.close();
+      }
+      stateDb.close();
+    }
+  });
+
+  it("pinned: usage arriving during finishTaskMonitorDelegation is persisted immediately rather than stranded until shutdown", async () => {
+    const stateDb = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(stateDb);
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start", "model/list"] },
+      models: TEST_TASK_MONITOR_MODELS,
+      startThreadResult: { threadId: "finishing-monitor-child" },
+      startTurnResults: [{ threadId: "finishing-monitor-child", turnId: "finishing-monitor-turn" }],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: store,
+      runningTurnShutdownStopTimeoutMs: 10,
+    });
+    const { subAgentMonitorService } = registryModules(registry);
+    try {
+      await codexClient.emit({
+        method: "turn/started",
+        params: {
+          threadId: "finishing-parent",
+          turnId: "finishing-parent-turn",
+          turn: { id: "finishing-parent-turn", status: "inProgress" },
+        },
+      });
+      const delegationResponse = await codexClient.emitRequest({
+        method: "item/tool/call",
+        params: {
+          threadId: "finishing-parent",
+          turnId: "finishing-parent-turn",
+          callId: "call-finishing-create",
+          requestId: "call-finishing-create",
+          namespace: "pwragent_task_monitors",
+          tool: "create_monitor_delegation",
+          arguments: {
+            task: "Watch CI.",
+            finalHandoffPrompt: "Report CI.",
+          },
+        },
+      } as AppServerPendingRequestNotification);
+      const monitorId = JSON.parse(
+        (delegationResponse as { contentItems: Array<{ text: string }> })
+          .contentItems[0]?.text ?? "{}",
+      ).monitorId as string;
+
+      // Finish the parent turn so the monitor fallback can wake the parent directly.
+      await codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId: "finishing-parent",
+          turnId: "finishing-parent-turn",
+          turn: { id: "finishing-parent-turn", status: "completed", output: [] },
+        },
+      });
+      // Initial streaming update buffered before fallback finalization.
+      await codexClient.emit({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "finishing-monitor-child",
+          turnId: "finishing-monitor-turn",
+          tokenUsage: {
+            total: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50 },
+            last: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50 },
+          },
+        },
+      });
+
+      // Pause inside finishTaskMonitorDelegation after the terminal flush/card write
+      // and before taskMonitorDelegations.delete.
+      const wakeGate = createDeferred<void>();
+      const wakeReached = createDeferred<void>();
+      const realStartTurn = codexClient.startTurn.bind(codexClient);
+      codexClient.startTurn = async (params) => {
+        if (params.threadId === "finishing-parent") {
+          wakeReached.resolve();
+          await wakeGate.promise;
+        }
+        return await realStartTurn(params);
+      };
+
+      const record = subAgentMonitorService.taskMonitorDelegationRecords.get(monitorId)!;
+      record.recoveryAttempted = true;
+      const fallbackDone = codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId: "finishing-monitor-child",
+          turnId: "finishing-monitor-turn",
+          turn: { id: "finishing-monitor-turn", status: "completed", output: [] },
+        },
+      });
+      await wakeReached.promise;
+
+      // Usage arrives while finishTaskMonitorDelegation is awaiting parent wake.
+      await codexClient.emit({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "finishing-monitor-child",
+          turnId: "finishing-monitor-turn",
+          tokenUsage: {
+            total: { inputTokens: 2_500, cachedInputTokens: 0, outputTokens: 125 },
+            last: { inputTokens: 1_500, cachedInputTokens: 0, outputTokens: 75 },
+          },
+        },
+      });
+      wakeGate.resolve();
+      await fallbackDone;
+
+      // Must be persisted immediately without waiting for registry.close().
+      const storedLine = (await store.readThreadPricing({
+        backend: "codex",
+        threadId: "finishing-parent",
+      })).lines.find((line) => line.sourceItemId === monitorId);
+      expect(storedLine).toMatchObject({ inputTokens: 2_500, outputTokens: 125 });
+      const storedCard = await store.getThreadSubAgent({
+        backend: "codex",
+        threadId: "finishing-parent",
+        monitorId,
+      });
+      expect(storedCard).toMatchObject({
+        status: "failure",
+        monitorUsage: {
+          tokenUsage: expect.objectContaining({ inputTokens: 2_500, outputTokens: 125 }),
+        },
+      });
+      const activity = await registry.readUsageActivity({
+        from: Date.now() - 60_000,
+        to: Date.now() + 60_000,
+      });
+      expect(activity.rows.find((row) => row.line.usageLineId === storedLine!.usageLineId)?.line)
+        .toMatchObject({ inputTokens: 2_500, outputTokens: 125 });
+    } finally {
+      await registry.close();
+      stateDb.close();
+    }
+  });
+
+  it("pinned: immediate fallback ignores stale older sequence when newer usage remains buffered after transient flush failure", async () => {
+    const stateDb = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(stateDb);
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      startThreadResult: { threadId: "stale-fb-review-child" },
+      startTurnResults: [{ threadId: "stale-fb-review-child", turnId: "stale-fb-review-turn" }],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: store,
+      resolveManagedReviewEnabled: () => true,
+      runningTurnShutdownStopTimeoutMs: 10,
+    });
+    const { threadUsageLedger } = registryModules(registry);
+    const firstAccount = createDeferred<string | undefined>();
+    const secondAccount = createDeferred<string | undefined>();
+    let accountCalls = 0;
+    vi.spyOn(threadUsageLedger, "usageAccountForTurn").mockImplementation(async () => {
+      accountCalls += 1;
+      return accountCalls === 1 ? await firstAccount.promise : await secondAccount.promise;
+    });
+    let closed = false;
+    try {
+      const review = await registry.startReview({
+        runMode: "pwragent-sub-agent",
+        backend: "codex",
+        threadId: "stale-fb-parent",
+        target: { type: "baseBranch", branch: "main" },
+        delivery: "inline",
+      });
+      const monitorId = `review:${review.turnId}`;
+
+      // Event 1 (seq=1, 1,000 tokens) stalls in usageAccountForTurn.
+      const firstUsage = codexClient.emit({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: review.reviewThreadId,
+          turnId: review.turnId,
+          model: "gpt-5.5",
+          tokenUsage: {
+            total: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50 },
+            last: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50 },
+          },
+        },
+      });
+      // Event 2 (seq=2, 2,000 tokens) resolves and buffers.
+      const secondUsage = codexClient.emit({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: review.reviewThreadId,
+          turnId: review.turnId,
+          model: "gpt-5.5",
+          tokenUsage: {
+            total: { inputTokens: 2_000, cachedInputTokens: 0, outputTokens: 100 },
+            last: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 50 },
+          },
+        },
+      });
+      secondAccount.resolve("acct-1");
+      await secondUsage;
+
+      // Transient SQLite failure on terminal usage-line flush leaves seq=2 buffered.
+      const realUpsert = store.upsertThreadUsageLines.bind(store);
+      let failOnce = true;
+      vi.spyOn(store, "upsertThreadUsageLines").mockImplementation(async (params) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("SQLITE_BUSY simulated");
+        }
+        return await realUpsert(params);
+      });
+
+      // Terminal finishes the review card with 2,000 tokens (while seq=1 is still awaiting).
+      await registryModules(registry).subAgentMonitorService.persistLiveTaskMonitorUsage({
+        backend: "codex",
+        threadId: review.reviewThreadId,
+        turnId: review.turnId,
+        persistCards: false,
+      });
+      await registryModules(registry).managedReviewService.completeReviewSubAgent({
+        backend: "codex",
+        threadId: review.reviewThreadId,
+        turnId: review.turnId,
+        method: "turn/completed",
+      });
+
+      // Now stale event 1 (seq=1) resumes, sees review is no longer active, and enters
+      // persistImmediateReviewUsage — it must NOT overwrite the 2,000-token card or line.
+      firstAccount.resolve("acct-1");
+      await firstUsage;
+
+      expect(await store.getThreadSubAgent({
+        backend: "codex",
+        threadId: "stale-fb-parent",
+        monitorId,
+      })).toMatchObject({
+        status: "success",
+        monitorUsage: {
+          tokenUsage: expect.objectContaining({ inputTokens: 2_000, outputTokens: 100 }),
+        },
+      });
+
+      await registry.close();
+      closed = true;
+
+      expect(
+        (await store.readThreadPricing({ backend: "codex", threadId: "stale-fb-parent" }))
+          .lines.find((line) => line.sourceItemId === monitorId),
+      ).toMatchObject({ inputTokens: 2_000, outputTokens: 100 });
+      expect(await store.getThreadSubAgent({
+        backend: "codex",
+        threadId: "stale-fb-parent",
+        monitorId,
+      })).toMatchObject({
+        status: "success",
+        monitorUsage: {
+          tokenUsage: expect.objectContaining({ inputTokens: 2_000, outputTokens: 100 }),
+        },
+      });
+    } finally {
+      vi.restoreAllMocks();
+      if (!closed) {
+        await registry.close();
+      }
+      stateDb.close();
+    }
+  });
 });
