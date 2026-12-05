@@ -1540,6 +1540,31 @@ export type LiveCodexNativeSubAgentUsage = Pick<
   lines: LivePricingLines;
 };
 
+/**
+ * A running managed review or task monitor's latest usage, held in memory
+ * until turn terminal, completion, cancellation, or shutdown so streaming
+ * token updates do not thrash SQLite on every LLM response.
+ */
+export type LiveTaskMonitorUsage = {
+  kind: "review" | "monitor";
+  backend: AppServerBackendKind;
+  /** Backend column stamped on the usage lines (matches SQLite readThreadPricing). */
+  usageLineBackend: AppServerBackendKind;
+  parentBackend: AppServerBackendKind;
+  parentThreadId: string;
+  monitorId: string;
+  monitorThreadId: string;
+  monitorTurnId?: string;
+  lines: LivePricingLines;
+  lineSequences: Map<string, number>;
+  monitorUsage?: TaskMonitorUsageSnapshot;
+  cardDirty: boolean;
+  sequence: number;
+  updatedAt: number;
+  reviewRecord?: ReviewSubAgentRecord;
+  monitorRecord?: TaskMonitorDelegationRecord;
+};
+
 export type LiveThreadUsageEmitWork = {
   backend: AppServerBackendKind;
   derivationFinished: boolean;

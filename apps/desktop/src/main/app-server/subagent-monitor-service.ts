@@ -120,12 +120,15 @@ import {
   type CodexNativeSubAgentReconciliation,
   type DerivedLiveThreadTokenUsage,
   type LiveCodexNativeSubAgentUsage,
+  type LiveTaskMonitorUsage,
   type ObservedContextReplayTally,
   type RecentlyCompletedThreadUsageTurn,
+  type ReviewSubAgentRecord,
   type StartingTurnOrigin,
   type TaskMonitorCancellationState,
   type TaskMonitorDelegationRecord,
 } from "./backend-registry-types";
+import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import {
   TASK_MONITOR_RECOVERY_PROGRESS_LIMIT,
   TASK_MONITOR_STALE_GRACE_MS,
@@ -161,6 +164,7 @@ import {
   readTaskMonitorUsageServiceTier,
   readUsageNumber,
   withLiveCodexNativeSubAgentUsage,
+  withLiveTaskMonitorUsage,
 } from "./thread-usage-math";
 import {
   OPENAI_REASONING_EFFORTS,
@@ -680,6 +684,104 @@ export class SubAgentMonitorService {
     return this.liveCodexNativeSubAgentUsage;
   }
 
+  hasAnyLiveTaskMonitorUsage(): boolean {
+    return this.liveTaskMonitorUsage.size > 0;
+  }
+
+  liveTaskMonitorUsageIds(backend: AppServerBackendKind, threadId: string): string[] {
+    if (this.liveTaskMonitorUsage.size === 0) return [];
+    const ids: string[] = [];
+    for (const entry of this.liveTaskMonitorUsage.values()) {
+      if (
+        entry.parentBackend === backend
+        && entry.parentThreadId === threadId
+        && entry.monitorUsage !== undefined
+      ) {
+        ids.push(entry.monitorId);
+      }
+    }
+    return ids;
+  }
+
+  liveTaskMonitorUsageForParent(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): LiveTaskMonitorUsage[] {
+    if (this.liveTaskMonitorUsage.size === 0) return [];
+    const result: LiveTaskMonitorUsage[] = [];
+    for (const entry of this.liveTaskMonitorUsage.values()) {
+      if (
+        entry.parentBackend === backend
+        && entry.parentThreadId === threadId
+        && entry.monitorUsage !== undefined
+      ) {
+        result.push(entry);
+      }
+    }
+    return result;
+  }
+
+  hasLiveTaskMonitorUsageForParent(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): boolean {
+    if (this.liveTaskMonitorUsage.size === 0) return false;
+    for (const entry of this.liveTaskMonitorUsage.values()) {
+      if (
+        entry.parentBackend === backend
+        && entry.parentThreadId === threadId
+        && entry.monitorUsage !== undefined
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  *liveTaskMonitorPricingLines(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): IterableIterator<LivePricingLines> {
+    if (this.liveTaskMonitorUsage.size === 0) return;
+    for (const entry of this.liveTaskMonitorUsage.values()) {
+      if (
+        entry.lines.size > 0
+        && entry.usageLineBackend === backend
+        && (entry.parentThreadId === threadId || entry.monitorThreadId === threadId)
+      ) {
+        yield entry.lines;
+      }
+    }
+  }
+
+  hasLiveTaskMonitorPricingLines(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): boolean {
+    return !this.liveTaskMonitorPricingLines(backend, threadId).next().done;
+  }
+
+  markLiveTaskMonitorCardPersisted(params: {
+    parentBackend: AppServerBackendKind;
+    parentThreadId: string;
+    monitorId: string;
+    monitorUsage?: TaskMonitorUsageSnapshot;
+  }): void {
+    const key = liveTaskMonitorUsageKey(
+      params.parentBackend,
+      params.parentThreadId,
+      params.monitorId,
+    );
+    const entry = this.liveTaskMonitorUsage.get(key);
+    if (!entry) return;
+    if (params.monitorUsage === undefined || entry.monitorUsage === params.monitorUsage) {
+      entry.cardDirty = false;
+      if (entry.lines.size === 0) {
+        this.liveTaskMonitorUsage.delete(key);
+      }
+    }
+  }
+
   /** Pricing follows held batches until persistence succeeds, across navigation reparenting. */
   private readonly heldParentsByMonitor = new Map<string, Set<string>>();
 
@@ -743,6 +845,16 @@ export class SubAgentMonitorService {
     string,
     Map<string, LiveCodexNativeSubAgentUsage>
   >();
+
+  /**
+   * Active managed review and task monitor usage held in memory until turn
+   * terminal, completion, cancellation, or shutdown. Keyed by
+   * `(parentBackend, parentThreadId, monitorId)`.
+   */
+  private readonly liveTaskMonitorUsage = new Map<string, LiveTaskMonitorUsage>();
+  private readonly liveTaskMonitorUsageWrites = new PerKeyAsyncLock();
+  private readonly persistedLiveTaskMonitorUsageSequences = new Map<string, number>();
+  private liveTaskMonitorUsageSequence = 0;
 
   private readonly taskMonitorDelegations = new Map<
     string,
@@ -930,6 +1042,10 @@ export class SubAgentMonitorService {
       }
 
       const stoppedAt = Date.now();
+      await this.persistLiveTaskMonitorUsage({
+        monitorId: taskMonitor.monitorId,
+        persistCards: false,
+      });
       await this.persistTaskMonitorSubAgent(taskMonitor, {
         completedAt: stoppedAt,
         lastMessage: "Stopped by user.",
@@ -1708,94 +1824,44 @@ export class SubAgentMonitorService {
         return;
       }
       if (reviewRecord) {
-        reviewRecord.latestUsage = usageSnapshot;
-        const observedReplays = this.host().observeLiveThreadContextReplay({
-          backend: event.backend,
-          threadId: notification.params.threadId,
+        await this.recordActiveReviewUsage({
+          event,
+          fastMode,
+          model,
+          reviewKey,
+          reviewRecord,
+          serviceTier,
           tokenUsage: notification.params.tokenUsage,
+          threadId: notification.params.threadId,
           turnId: notification.params.turnId,
+          usageSnapshot,
         });
-        await this.managedReviewService.persistReviewSubAgent(reviewRecord, {
-          monitorUsage: usageSnapshot,
-        });
-        if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
-          const line = buildTaskMonitorUsageLine({
-            backend: reviewRecord.parentBackend,
-            accountKey: await this.host().usageAccountForTurn(event.backend, notification.params.threadId, notification.params.turnId),
-            fastMode,
-            model,
-            monitorId: reviewSubAgentId(reviewRecord.turnId),
-            monitorThreadId: reviewRecord.reviewThreadId,
-            monitorTurnId: reviewRecord.turnId,
-            observedReplays,
-            parentThreadId: reviewRecord.parentThreadId,
-            reasoningEffort: reviewRecord.reasoningEffort,
-            serviceTier,
-            source: "monitor",
-            usage: usageSnapshot,
-          });
-          logUnpricedThreadUsageLine(line);
-          await this.context.stores.usage.upsertThreadUsageLine({ line });
-          await this.host().emitThreadPricingUpdated({
-            backend: reviewRecord.parentBackend,
-            threadId: line.parentThreadId ?? line.threadId,
-          });
-        }
         return;
       }
-      const reviewUsagePersisted = await this.managedReviewService.persistFinishedReviewUsage({
-        backend: completedReviewRecord?.parentBackend ?? event.backend,
-        reviewBackend: event.backend,
-        parentThreadId:
-          completedReviewRecord?.parentThreadId ?? notification.params.threadId,
-        reviewThreadId:
-          completedReviewRecord?.reviewThreadId ?? notification.params.threadId,
+      const persistedFinished = await this.recordFinishedReviewUsage({
+        completedReviewRecord,
+        event,
+        fastMode,
+        model,
+        serviceTier,
+        threadId: notification.params.threadId,
+        tokenUsage: notification.params.tokenUsage,
         turnId: notification.params.turnId,
-        usage: usageSnapshot,
+        usageSnapshot,
       });
-      if (reviewUsagePersisted) {
-        const observedReplays = this.host().observeLiveThreadContextReplay({
-          backend: event.backend,
-          threadId: notification.params.threadId,
-          tokenUsage: notification.params.tokenUsage,
-          turnId: notification.params.turnId,
-        });
-        if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
-          const line = buildTaskMonitorUsageLine({
-            backend: completedReviewRecord?.parentBackend ?? event.backend,
-            accountKey: await this.host().usageAccountForTurn(event.backend, notification.params.threadId, notification.params.turnId),
-            fastMode,
-            model,
-            monitorId: reviewSubAgentId(notification.params.turnId),
-            monitorThreadId:
-              completedReviewRecord?.reviewThreadId ?? notification.params.threadId,
-            monitorTurnId: notification.params.turnId,
-            observedReplays,
-            parentThreadId:
-              completedReviewRecord?.parentThreadId ?? notification.params.threadId,
-            reasoningEffort: completedReviewRecord?.reasoningEffort,
-            serviceTier,
-            source: "monitor",
-            usage: usageSnapshot,
-          });
-          logUnpricedThreadUsageLine(line);
-          await this.context.stores.usage.upsertThreadUsageLine({ line });
-          await this.host().emitThreadPricingUpdated({
-            backend: completedReviewRecord?.parentBackend ?? event.backend,
-            threadId: line.parentThreadId ?? line.threadId,
-          });
-        }
+      if (persistedFinished) {
         return;
       }
     }
 
+    const activeMonitorRecord = Array.from(this.taskMonitorDelegations.values()).find(
+      (record) =>
+        record.backend === event.backend
+        && record.monitorThreadId === notification.params.threadId,
+    );
     const monitorRecord =
-      Array.from(this.taskMonitorDelegations.values()).find(
-        (record) =>
-          record.backend === event.backend
-          && record.monitorThreadId === notification.params.threadId,
-      ) ??
-      this.completedTaskMonitorsByThread.get(
+      activeMonitorRecord
+      ?? this.completedTaskMonitorsByThread.get(
         taskMonitorThreadKey(event.backend, notification.params.threadId),
       );
     if (!monitorRecord) {
@@ -1841,17 +1907,287 @@ export class SubAgentMonitorService {
         tokenUsage: notification.params.tokenUsage,
         turnId: notification.params.turnId ?? monitorRecord.monitorTurnId,
       });
+      if (activeMonitorRecord) {
+        await this.recordActiveMonitorUsage({
+          event,
+          model,
+          monitorRecord: activeMonitorRecord,
+          observedReplays,
+          threadId: notification.params.threadId,
+          turnId: notification.params.turnId ?? undefined,
+          usageSnapshot,
+        });
+      } else {
+        await this.recordCompletedMonitorUsage({
+          event,
+          model,
+          monitorRecord,
+          observedReplays,
+          threadId: notification.params.threadId,
+          turnId: notification.params.turnId ?? undefined,
+          usageSnapshot,
+        });
+      }
+    }
+  }
+
+  private async recordActiveReviewUsage(params: {
+    event: AgentEvent;
+    fastMode?: boolean;
+    model?: string;
+    reviewKey: string;
+    reviewRecord: ReviewSubAgentRecord;
+    serviceTier?: string;
+    threadId: string;
+    tokenUsage: unknown;
+    turnId: string;
+    usageSnapshot: TaskMonitorUsageSnapshot;
+  }): Promise<void> {
+    const { event, reviewRecord, usageSnapshot } = params;
+    const observationSequence = ++this.liveTaskMonitorUsageSequence;
+    reviewRecord.latestUsage = usageSnapshot;
+    const observedReplays = this.host().observeLiveThreadContextReplay({
+      backend: event.backend,
+      threadId: params.threadId,
+      tokenUsage: params.tokenUsage,
+      turnId: params.turnId,
+    });
+    const monitorId = reviewSubAgentId(reviewRecord.turnId);
+    const batchesLiveUsage =
+      typeof this.context.stores.usage.upsertThreadUsageLines === "function";
+    if (!batchesLiveUsage) {
+      await this.managedReviewService.persistReviewSubAgent(reviewRecord, {
+        monitorUsage: usageSnapshot,
+      });
+      if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
+        const line = buildTaskMonitorUsageLine({
+          backend: reviewRecord.parentBackend,
+          accountKey: await this.host().usageAccountForTurn(
+            event.backend,
+            params.threadId,
+            params.turnId,
+          ),
+          fastMode: params.fastMode,
+          model: params.model,
+          monitorId,
+          monitorThreadId: reviewRecord.reviewThreadId,
+          monitorTurnId: reviewRecord.turnId,
+          observedReplays,
+          parentThreadId: reviewRecord.parentThreadId,
+          reasoningEffort: reviewRecord.reasoningEffort,
+          serviceTier: params.serviceTier,
+          source: "monitor",
+          usage: usageSnapshot,
+        });
+        logUnpricedThreadUsageLine(line);
+        await this.context.stores.usage.upsertThreadUsageLine({ line });
+        await this.host().emitThreadPricingUpdated({
+          backend: reviewRecord.parentBackend,
+          threadId: line.parentThreadId ?? line.threadId,
+        });
+      }
+      return;
+    }
+    const accountKey = await this.host().usageAccountForTurn(
+      event.backend,
+      params.threadId,
+      params.turnId,
+    );
+    const line = buildTaskMonitorUsageLine({
+      backend: reviewRecord.parentBackend,
+      accountKey,
+      fastMode: params.fastMode,
+      model: params.model,
+      monitorId,
+      monitorThreadId: reviewRecord.reviewThreadId,
+      monitorTurnId: reviewRecord.turnId,
+      observedReplays,
+      parentThreadId: reviewRecord.parentThreadId,
+      reasoningEffort: reviewRecord.reasoningEffort,
+      serviceTier: params.serviceTier,
+      source: "monitor",
+      usage: usageSnapshot,
+    });
+    logUnpricedThreadUsageLine(line);
+    // If the review settled while awaiting accountKey, no later terminal will
+    // flush this update; persist immediately serialized behind any in-flight flush.
+    if (this.managedReviewService.activeReviewSubAgentRecords.get(params.reviewKey) !== reviewRecord) {
+      await this.persistImmediateReviewUsage({
+        backend: reviewRecord.parentBackend,
+        line,
+        monitorId,
+        observationSequence,
+        parentThreadId: reviewRecord.parentThreadId,
+        reviewBackend: event.backend,
+        reviewThreadId: reviewRecord.reviewThreadId,
+        turnId: reviewRecord.turnId,
+        usage: usageSnapshot,
+      });
+      return;
+    }
+    this.bufferLiveTaskMonitorUsage({
+      kind: "review",
+      backend: event.backend,
+      usageLineBackend: reviewRecord.parentBackend,
+      parentBackend: reviewRecord.parentBackend,
+      parentThreadId: reviewRecord.parentThreadId,
+      monitorId,
+      monitorThreadId: reviewRecord.reviewThreadId,
+      monitorTurnId: reviewRecord.turnId,
+      line,
+      monitorUsage: usageSnapshot,
+      observationSequence,
+      reviewRecord,
+    });
+    if (!this.context.lifecycle.closed) {
+      await this.host().emitThreadPricingUpdated({
+        backend: reviewRecord.parentBackend,
+        threadId: line.parentThreadId ?? line.threadId,
+      });
+    }
+  }
+
+  private async recordFinishedReviewUsage(params: {
+    completedReviewRecord?: ReviewSubAgentRecord;
+    event: AgentEvent;
+    fastMode?: boolean;
+    model?: string;
+    serviceTier?: string;
+    threadId: string;
+    tokenUsage: unknown;
+    turnId: string;
+    usageSnapshot: TaskMonitorUsageSnapshot;
+  }): Promise<boolean> {
+    const { completedReviewRecord, event, usageSnapshot } = params;
+    const observationSequence = ++this.liveTaskMonitorUsageSequence;
+    const parentBackend = completedReviewRecord?.parentBackend ?? event.backend;
+    const parentThreadId = completedReviewRecord?.parentThreadId ?? params.threadId;
+    const reviewThreadId = completedReviewRecord?.reviewThreadId ?? params.threadId;
+    const monitorId = reviewSubAgentId(params.turnId);
+    const key = liveTaskMonitorUsageKey(parentBackend, parentThreadId, monitorId);
+    return await this.liveTaskMonitorUsageWrites.run(key, async () => {
+      const reviewUsagePersisted = await this.managedReviewService.persistFinishedReviewUsage({
+        backend: parentBackend,
+        reviewBackend: event.backend,
+        parentThreadId,
+        reviewThreadId,
+        turnId: params.turnId,
+        usage: usageSnapshot,
+      });
+      if (!reviewUsagePersisted) {
+        return false;
+      }
+      const observedReplays = this.host().observeLiveThreadContextReplay({
+        backend: event.backend,
+        threadId: params.threadId,
+        tokenUsage: params.tokenUsage,
+        turnId: params.turnId,
+      });
+      if (
+        typeof this.context.stores.usage.upsertThreadUsageLine === "function"
+        || typeof this.context.stores.usage.upsertThreadUsageLines === "function"
+      ) {
+        const line = buildTaskMonitorUsageLine({
+          backend: parentBackend,
+          accountKey: await this.host().usageAccountForTurn(
+            event.backend,
+            params.threadId,
+            params.turnId,
+          ),
+          fastMode: params.fastMode,
+          model: params.model,
+          monitorId,
+          monitorThreadId: reviewThreadId,
+          monitorTurnId: params.turnId,
+          observedReplays,
+          parentThreadId,
+          reasoningEffort: completedReviewRecord?.reasoningEffort,
+          serviceTier: params.serviceTier,
+          source: "monitor",
+          usage: usageSnapshot,
+        });
+        logUnpricedThreadUsageLine(line);
+        if (this.isStaleTaskMonitorUsageSequence(line.usageLineId, observationSequence)) {
+          return true;
+        }
+        await this.writeTaskMonitorUsageLine(line);
+        this.recordPersistedTaskMonitorUsageSequence(line.usageLineId, observationSequence);
+        this.clearBufferedUsageLine(key, line.usageLineId, observationSequence);
+        if (!this.context.lifecycle.closed) {
+          await this.host().emitThreadPricingUpdated({
+            backend: parentBackend,
+            threadId: line.parentThreadId ?? line.threadId,
+          });
+        }
+      }
+      return true;
+    });
+  }
+
+  private async persistImmediateReviewUsage(params: {
+    backend: AppServerBackendKind;
+    line: ThreadUsageLineRecord;
+    monitorId: string;
+    observationSequence: number;
+    parentThreadId: string;
+    reviewBackend: AppServerBackendKind;
+    reviewThreadId: string;
+    turnId: string;
+    usage: TaskMonitorUsageSnapshot;
+  }): Promise<void> {
+    const key = liveTaskMonitorUsageKey(params.backend, params.parentThreadId, params.monitorId);
+    await this.liveTaskMonitorUsageWrites.run(key, async () => {
+      if (this.isStaleTaskMonitorUsageSequence(params.line.usageLineId, params.observationSequence)) {
+        return;
+      }
+      await this.managedReviewService.persistFinishedReviewUsage({
+        backend: params.backend,
+        parentThreadId: params.parentThreadId,
+        reviewBackend: params.reviewBackend,
+        reviewThreadId: params.reviewThreadId,
+        turnId: params.turnId,
+        usage: params.usage,
+      });
+      await this.writeTaskMonitorUsageLine(params.line);
+      this.recordPersistedTaskMonitorUsageSequence(params.line.usageLineId, params.observationSequence);
+      this.clearBufferedUsageLine(key, params.line.usageLineId, params.observationSequence);
+      if (!this.context.lifecycle.closed) {
+        await this.host().emitThreadPricingUpdated({
+          backend: params.backend,
+          threadId: params.line.parentThreadId ?? params.line.threadId,
+        });
+      }
+    });
+  }
+
+  private async recordActiveMonitorUsage(params: {
+    event: AgentEvent;
+    model?: string;
+    monitorRecord: TaskMonitorDelegationRecord;
+    observedReplays?: ObservedContextReplayTally;
+    threadId: string;
+    turnId?: string;
+    usageSnapshot: TaskMonitorUsageSnapshot;
+  }): Promise<void> {
+    const { event, monitorRecord, observedReplays, usageSnapshot } = params;
+    const observationSequence = ++this.liveTaskMonitorUsageSequence;
+    const batchesLiveUsage =
+      typeof this.context.stores.usage.upsertThreadUsageLines === "function";
+    if (!batchesLiveUsage) {
       await this.persistTaskMonitorSubAgent(monitorRecord, {
         monitorUsage: usageSnapshot,
       });
       if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
         const line = buildTaskMonitorUsageLine({
           backend: monitorRecord.backend,
-          accountKey: await this.host().usageAccountForTurn(event.backend, notification.params.threadId,
-            notification.params.turnId ?? monitorRecord.monitorTurnId),
-          model,
+          accountKey: await this.host().usageAccountForTurn(
+            event.backend,
+            params.threadId,
+            params.turnId ?? monitorRecord.monitorTurnId,
+          ),
+          model: params.model,
           monitorId: monitorRecord.monitorId,
-          monitorThreadId: monitorRecord.monitorThreadId ?? notification.params.threadId,
+          monitorThreadId: monitorRecord.monitorThreadId ?? params.threadId,
           monitorTurnId: monitorRecord.monitorTurnId,
           observedReplays,
           parentThreadId: monitorRecord.parentThreadId,
@@ -1864,6 +2200,541 @@ export class SubAgentMonitorService {
           backend: monitorRecord.parentBackend,
           threadId: line.parentThreadId ?? line.threadId,
         });
+      }
+      return;
+    }
+    const monitorThreadId = monitorRecord.monitorThreadId ?? params.threadId;
+    const accountKey = await this.host().usageAccountForTurn(
+      event.backend,
+      params.threadId,
+      params.turnId ?? monitorRecord.monitorTurnId,
+    );
+    const line = buildTaskMonitorUsageLine({
+      backend: monitorRecord.backend,
+      accountKey,
+      model: params.model,
+      monitorId: monitorRecord.monitorId,
+      monitorThreadId,
+      monitorTurnId: monitorRecord.monitorTurnId,
+      observedReplays,
+      parentThreadId: monitorRecord.parentThreadId,
+      source: "monitor",
+      usage: usageSnapshot,
+    });
+    logUnpricedThreadUsageLine(line);
+    if (this.taskMonitorDelegations.get(monitorRecord.monitorId) !== monitorRecord) {
+      await this.persistImmediateMonitorUsage({
+        line,
+        monitorRecord,
+        observationSequence,
+        usageSnapshot,
+      });
+      return;
+    }
+    this.bufferLiveTaskMonitorUsage({
+      kind: "monitor",
+      backend: monitorRecord.backend,
+      usageLineBackend: monitorRecord.backend,
+      parentBackend: monitorRecord.parentBackend,
+      parentThreadId: monitorRecord.parentThreadId,
+      monitorId: monitorRecord.monitorId,
+      monitorThreadId,
+      monitorTurnId: monitorRecord.monitorTurnId,
+      line,
+      monitorUsage: usageSnapshot,
+      observationSequence,
+      monitorRecord,
+    });
+    if (!this.context.lifecycle.closed) {
+      await this.host().emitThreadPricingUpdated({
+        backend: monitorRecord.parentBackend,
+        threadId: line.parentThreadId ?? line.threadId,
+      });
+    }
+  }
+
+  private async recordCompletedMonitorUsage(params: {
+    event: AgentEvent;
+    model?: string;
+    monitorRecord: TaskMonitorDelegationRecord;
+    observedReplays?: ObservedContextReplayTally;
+    threadId: string;
+    turnId?: string;
+    usageSnapshot: TaskMonitorUsageSnapshot;
+  }): Promise<void> {
+    const { event, monitorRecord, observedReplays, usageSnapshot } = params;
+    const observationSequence = ++this.liveTaskMonitorUsageSequence;
+    const hasUsageWriter =
+      typeof this.context.stores.usage.upsertThreadUsageLine === "function"
+      || typeof this.context.stores.usage.upsertThreadUsageLines === "function";
+    const line = hasUsageWriter
+      ? buildTaskMonitorUsageLine({
+          backend: monitorRecord.backend,
+          accountKey: await this.host().usageAccountForTurn(
+            event.backend,
+            params.threadId,
+            params.turnId ?? monitorRecord.monitorTurnId,
+          ),
+          model: params.model,
+          monitorId: monitorRecord.monitorId,
+          monitorThreadId: monitorRecord.monitorThreadId ?? params.threadId,
+          monitorTurnId: monitorRecord.monitorTurnId,
+          observedReplays,
+          parentThreadId: monitorRecord.parentThreadId,
+          source: "monitor",
+          usage: usageSnapshot,
+        })
+      : undefined;
+    if (line) {
+      logUnpricedThreadUsageLine(line);
+    }
+    await this.persistImmediateMonitorUsage({
+      line,
+      monitorRecord,
+      observationSequence,
+      usageSnapshot,
+    });
+  }
+
+  private async persistImmediateMonitorUsage(params: {
+    line?: ThreadUsageLineRecord;
+    monitorRecord: TaskMonitorDelegationRecord;
+    observationSequence: number;
+    usageSnapshot: TaskMonitorUsageSnapshot;
+  }): Promise<void> {
+    const { line, monitorRecord, observationSequence, usageSnapshot } = params;
+    const key = liveTaskMonitorUsageKey(
+      monitorRecord.parentBackend,
+      monitorRecord.parentThreadId,
+      monitorRecord.monitorId,
+    );
+    await this.liveTaskMonitorUsageWrites.run(key, async () => {
+      if (line && this.isStaleTaskMonitorUsageSequence(line.usageLineId, observationSequence)) {
+        return;
+      }
+      await this.persistTaskMonitorSubAgent(monitorRecord, {
+        monitorUsage: usageSnapshot,
+      });
+      if (line) {
+        await this.writeTaskMonitorUsageLine(line);
+        this.recordPersistedTaskMonitorUsageSequence(line.usageLineId, observationSequence);
+        this.clearBufferedUsageLine(key, line.usageLineId, observationSequence);
+        if (!this.context.lifecycle.closed) {
+          await this.host().emitThreadPricingUpdated({
+            backend: monitorRecord.parentBackend,
+            threadId: line.parentThreadId ?? line.threadId,
+          });
+        }
+      }
+    });
+  }
+
+  private isStaleTaskMonitorUsageSequence(usageLineId: string, sequence: number): boolean {
+    const persisted = this.persistedLiveTaskMonitorUsageSequences.get(usageLineId);
+    return persisted !== undefined && sequence <= persisted;
+  }
+
+  private recordPersistedTaskMonitorUsageSequence(usageLineId: string, sequence: number): void {
+    const existing = this.persistedLiveTaskMonitorUsageSequences.get(usageLineId);
+    if (existing !== undefined && existing >= sequence) return;
+    this.persistedLiveTaskMonitorUsageSequences.delete(usageLineId);
+    this.persistedLiveTaskMonitorUsageSequences.set(usageLineId, sequence);
+    while (this.persistedLiveTaskMonitorUsageSequences.size > 2_048) {
+      const oldest = this.persistedLiveTaskMonitorUsageSequences.keys().next().value;
+      if (oldest === undefined) break;
+      this.persistedLiveTaskMonitorUsageSequences.delete(oldest);
+    }
+  }
+
+  private async writeTaskMonitorUsageLine(line: ThreadUsageLineRecord): Promise<void> {
+    if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
+      await this.context.stores.usage.upsertThreadUsageLines({ lines: [line] });
+      return;
+    }
+    if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
+      await this.context.stores.usage.upsertThreadUsageLine({ line });
+    }
+  }
+
+  private clearBufferedUsageLine(key: string, usageLineId: string, sequence: number): void {
+    const entry = this.liveTaskMonitorUsage.get(key);
+    if (!entry) return;
+    const bufferedSeq = entry.lineSequences.get(usageLineId);
+    if (bufferedSeq === undefined || bufferedSeq <= sequence) {
+      entry.lines.delete(usageLineId);
+      entry.lineSequences.delete(usageLineId);
+    }
+    if (entry.lines.size === 0 && !entry.cardDirty) {
+      this.liveTaskMonitorUsage.delete(key);
+    }
+  }
+
+  private bufferLiveTaskMonitorUsage(params: {
+    kind: "review" | "monitor";
+    backend: AppServerBackendKind;
+    usageLineBackend: AppServerBackendKind;
+    parentBackend: AppServerBackendKind;
+    parentThreadId: string;
+    monitorId: string;
+    monitorThreadId: string;
+    monitorTurnId?: string;
+    line: ThreadUsageLineRecord;
+    monitorUsage: TaskMonitorUsageSnapshot;
+    observationSequence: number;
+    reviewRecord?: ReviewSubAgentRecord;
+    monitorRecord?: TaskMonitorDelegationRecord;
+  }): void {
+    const key = liveTaskMonitorUsageKey(
+      params.parentBackend,
+      params.parentThreadId,
+      params.monitorId,
+    );
+    const existing = this.liveTaskMonitorUsage.get(key);
+    const sequence = params.observationSequence;
+    if (this.isStaleTaskMonitorUsageSequence(params.line.usageLineId, sequence)) {
+      return;
+    }
+    const updatedAt = Date.now();
+    if (existing) {
+      const prevLineSeq = existing.lineSequences.get(params.line.usageLineId) ?? 0;
+      if (sequence > prevLineSeq) {
+        existing.lines.set(params.line.usageLineId, params.line);
+        existing.lineSequences.set(params.line.usageLineId, sequence);
+      }
+      if (sequence > existing.sequence) {
+        existing.backend = params.backend;
+        existing.usageLineBackend = params.usageLineBackend;
+        existing.monitorThreadId = params.monitorThreadId;
+        existing.monitorTurnId = params.monitorTurnId;
+        existing.monitorUsage = params.monitorUsage;
+        existing.cardDirty = true;
+        existing.sequence = sequence;
+        existing.updatedAt = updatedAt;
+        if (params.reviewRecord) existing.reviewRecord = params.reviewRecord;
+        if (params.monitorRecord) existing.monitorRecord = params.monitorRecord;
+      }
+      return;
+    }
+    const lines = new LivePricingLines();
+    lines.set(params.line.usageLineId, params.line);
+    const lineSequences = new Map<string, number>([[params.line.usageLineId, sequence]]);
+    this.liveTaskMonitorUsage.set(key, {
+      kind: params.kind,
+      backend: params.backend,
+      usageLineBackend: params.usageLineBackend,
+      parentBackend: params.parentBackend,
+      parentThreadId: params.parentThreadId,
+      monitorId: params.monitorId,
+      monitorThreadId: params.monitorThreadId,
+      monitorTurnId: params.monitorTurnId,
+      lines,
+      lineSequences,
+      monitorUsage: params.monitorUsage,
+      cardDirty: true,
+      sequence,
+      updatedAt,
+      reviewRecord: params.reviewRecord,
+      monitorRecord: params.monitorRecord,
+    });
+  }
+
+  private matchesLiveTaskMonitorUsageFilter(
+    entry: LiveTaskMonitorUsage,
+    options: {
+      backend?: AppServerBackendKind;
+      threadId?: string;
+      turnId?: string;
+      monitorId?: string;
+    },
+  ): boolean {
+    if (options.monitorId !== undefined && entry.monitorId !== options.monitorId) {
+      return false;
+    }
+    if (options.backend !== undefined && entry.backend !== options.backend) {
+      return false;
+    }
+    if (options.threadId !== undefined && entry.monitorThreadId !== options.threadId) {
+      return false;
+    }
+    if (options.turnId !== undefined && entry.monitorTurnId !== undefined && entry.monitorTurnId !== options.turnId) {
+      const interruptTurnId =
+        entry.kind === "review" && entry.reviewRecord
+          ? this.context.turnState.reviewInterrupt({
+              threadId: entry.reviewRecord.reviewThreadId,
+              turnId: entry.reviewRecord.turnId,
+            })
+          : undefined;
+      if (interruptTurnId !== options.turnId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Flushes buffered managed-review and task-monitor usage into SQLite.
+   *
+   * When called with no filter (shutdown), batches all buffered usage lines
+   * into one commit and all dirty cards per parent into one commit. When
+   * called for a turn end or monitor completion with `persistCards: false`,
+   * writes only the usage lines because the terminal handler writes the card
+   * (with `latestUsage`) in the same boundary.
+   *
+   * Returns true when `deferPricingFor` matched a flushed usage line so the
+   * caller can publish pricing once.
+   */
+  async persistLiveTaskMonitorUsage(options: {
+    backend?: AppServerBackendKind;
+    threadId?: string;
+    turnId?: string;
+    monitorId?: string;
+    persistCards?: boolean;
+    deferPricingFor?: { backend: AppServerBackendKind; threadId: string };
+  } = {}): Promise<boolean> {
+    if (this.liveTaskMonitorUsage.size === 0) {
+      return false;
+    }
+    const unfiltered =
+      options.backend === undefined
+      && options.threadId === undefined
+      && options.turnId === undefined
+      && options.monitorId === undefined;
+    if (unfiltered) {
+      await this.flushAllLiveTaskMonitorUsageForShutdown(options.persistCards !== false);
+      return false;
+    }
+    const matchingKeys: string[] = [];
+    for (const [key, entry] of this.liveTaskMonitorUsage) {
+      if (this.matchesLiveTaskMonitorUsageFilter(entry, options)) {
+        matchingKeys.push(key);
+      }
+    }
+    let deferredPricingChanged = false;
+    for (const key of matchingKeys) {
+      const deferred = await this.flushSingleLiveTaskMonitorUsage(
+        key,
+        options.persistCards !== false,
+        options.deferPricingFor,
+      );
+      deferredPricingChanged ||= deferred;
+    }
+    return deferredPricingChanged;
+  }
+
+  private async flushSingleLiveTaskMonitorUsage(
+    key: string,
+    persistCard: boolean,
+    deferPricingFor?: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<boolean> {
+    let deferredPricingChanged = false;
+    await this.liveTaskMonitorUsageWrites.run(key, async () => {
+      const entry = this.liveTaskMonitorUsage.get(key);
+      if (!entry) return;
+      const snapshotSeq = entry.sequence;
+      const snapshotLines = new Map(entry.lines);
+      const snapshotLineSeqs = new Map(entry.lineSequences);
+      const snapshotUsage = entry.monitorUsage;
+      const snapshotCardDirty = entry.cardDirty;
+      let wroteLines = false;
+      if (snapshotLines.size > 0) {
+        try {
+          const lines = [...snapshotLines.values()];
+          if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
+            await this.context.stores.usage.upsertThreadUsageLines({ lines });
+          } else if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
+            for (const line of lines) {
+              await this.context.stores.usage.upsertThreadUsageLine({ line });
+            }
+          }
+          wroteLines = true;
+          for (const [lineId, writtenLine] of snapshotLines) {
+            const lineSeq = snapshotLineSeqs.get(lineId);
+            if (lineSeq !== undefined) {
+              this.recordPersistedTaskMonitorUsageSequence(lineId, lineSeq);
+            }
+            if (entry.lines.get(lineId) === writtenLine) {
+              entry.lines.delete(lineId);
+              entry.lineSequences.delete(lineId);
+            }
+          }
+        } catch (error) {
+          backendRegistryLog.warn("task monitor usage write failed", {
+            monitorId: entry.monitorId,
+            parentThreadId: entry.parentThreadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+      }
+      if (persistCard && snapshotCardDirty && snapshotUsage) {
+        try {
+          if (entry.kind === "review" && entry.reviewRecord) {
+            await this.managedReviewService.persistReviewSubAgent(entry.reviewRecord, {
+              monitorUsage: snapshotUsage,
+            });
+          } else if (entry.kind === "monitor" && entry.monitorRecord) {
+            await this.persistTaskMonitorSubAgent(entry.monitorRecord, {
+              monitorUsage: snapshotUsage,
+            });
+          }
+          if (entry.sequence === snapshotSeq) {
+            entry.cardDirty = false;
+          }
+        } catch (error) {
+          backendRegistryLog.warn("task monitor usage card write failed", {
+            monitorId: entry.monitorId,
+            parentThreadId: entry.parentThreadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (entry.lines.size === 0 && !entry.cardDirty && this.liveTaskMonitorUsage.get(key) === entry) {
+        this.liveTaskMonitorUsage.delete(key);
+      }
+      if (wroteLines && !this.context.lifecycle.closed) {
+        if (
+          deferPricingFor
+          && deferPricingFor.backend === entry.parentBackend
+          && deferPricingFor.threadId === entry.parentThreadId
+        ) {
+          deferredPricingChanged = true;
+        } else {
+          await this.host().emitThreadPricingUpdated({
+            backend: entry.parentBackend,
+            threadId: entry.parentThreadId,
+          });
+        }
+      }
+    });
+    return deferredPricingChanged;
+  }
+
+  private async flushAllLiveTaskMonitorUsageForShutdown(persistCards: boolean): Promise<void> {
+    // Wait for any in-flight per-key flushes before taking the batch snapshot.
+    const initialKeys = [...this.liveTaskMonitorUsage.keys()];
+    await Promise.all(
+      initialKeys.map((key) => this.liveTaskMonitorUsageWrites.run(key, async () => undefined)),
+    );
+    const snapshots = [...this.liveTaskMonitorUsage.entries()].map(([key, entry]) => ({
+      key,
+      entry,
+      lines: new Map(entry.lines),
+      lineSequences: new Map(entry.lineSequences),
+      monitorUsage: entry.monitorUsage,
+      cardDirty: entry.cardDirty,
+      sequence: entry.sequence,
+      updatedAt: entry.updatedAt,
+    }));
+    const allLines = snapshots.flatMap((snapshot) => [...snapshot.lines.values()]);
+    if (allLines.length > 0) {
+      try {
+        if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
+          await this.context.stores.usage.upsertThreadUsageLines({ lines: allLines });
+        } else if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
+          for (const line of allLines) {
+            await this.context.stores.usage.upsertThreadUsageLine({ line });
+          }
+        }
+        for (const snapshot of snapshots) {
+          for (const [lineId, writtenLine] of snapshot.lines) {
+            const lineSeq = snapshot.lineSequences.get(lineId);
+            if (lineSeq !== undefined) {
+              this.recordPersistedTaskMonitorUsageSequence(lineId, lineSeq);
+            }
+            if (snapshot.entry.lines.get(lineId) === writtenLine) {
+              snapshot.entry.lines.delete(lineId);
+              snapshot.entry.lineSequences.delete(lineId);
+            }
+          }
+        }
+      } catch (error) {
+        backendRegistryLog.warn("shutdown task monitor usage write failed", {
+          lineCount: allLines.length,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
+    }
+    if (persistCards) {
+      const dirtyByParent = new Map<
+        string,
+        {
+          parentBackend: AppServerBackendKind;
+          parentThreadId: string;
+          items: typeof snapshots;
+        }
+      >();
+      for (const snapshot of snapshots) {
+        if (!snapshot.cardDirty || !snapshot.monitorUsage) continue;
+        const parentKey = buildThreadIdentityKey(
+          snapshot.entry.parentBackend,
+          snapshot.entry.parentThreadId,
+        );
+        const group = dirtyByParent.get(parentKey) ?? {
+          parentBackend: snapshot.entry.parentBackend,
+          parentThreadId: snapshot.entry.parentThreadId,
+          items: [],
+        };
+        group.items.push(snapshot);
+        dirtyByParent.set(parentKey, group);
+      }
+      for (const group of dirtyByParent.values()) {
+        try {
+          const cards: ThreadSubAgentSummary[] = [];
+          for (const item of group.items) {
+            const existing = await this.context.stores.subAgents.getThreadSubAgent({
+              backend: group.parentBackend,
+              threadId: group.parentThreadId,
+              monitorId: item.entry.monitorId,
+            });
+            if (existing && item.monitorUsage) {
+              cards.push(withLiveTaskMonitorUsage(existing, {
+                monitorUsage: item.monitorUsage,
+                updatedAt: item.updatedAt,
+              }));
+            }
+          }
+          if (cards.length > 0) {
+            if (typeof this.context.stores.subAgents.upsertThreadSubAgents === "function") {
+              await this.context.stores.subAgents.upsertThreadSubAgents({
+                backend: group.parentBackend,
+                threadId: group.parentThreadId,
+                subAgents: cards,
+              });
+            } else {
+              for (const subAgent of cards) {
+                await this.context.stores.subAgents.upsertThreadSubAgent({
+                  backend: group.parentBackend,
+                  threadId: group.parentThreadId,
+                  subAgent,
+                });
+              }
+            }
+            if (!this.context.lifecycle.closed) {
+              this.host().invalidateThreadListCache(group.parentBackend);
+            }
+          }
+          for (const item of group.items) {
+            if (item.entry.sequence === item.sequence) {
+              item.entry.cardDirty = false;
+            }
+          }
+        } catch (error) {
+          backendRegistryLog.warn("shutdown task monitor card write failed", {
+            parentBackend: group.parentBackend,
+            parentThreadId: group.parentThreadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+    for (const snapshot of snapshots) {
+      if (
+        snapshot.entry.lines.size === 0
+        && !snapshot.entry.cardDirty
+        && this.liveTaskMonitorUsage.get(snapshot.key) === snapshot.entry
+      ) {
+        this.liveTaskMonitorUsage.delete(snapshot.key);
       }
     }
   }
@@ -3071,6 +3942,12 @@ export class SubAgentMonitorService {
       backend: record.parentBackend,
       threadId: record.parentThreadId,
       subAgent,
+    });
+    this.markLiveTaskMonitorCardPersisted({
+      parentBackend: record.parentBackend,
+      parentThreadId: record.parentThreadId,
+      monitorId: record.monitorId,
+      monitorUsage: subAgent.monitorUsage,
     });
     record.persistedStatus = subAgent.status;
     this.host().invalidateThreadListCache(record.parentBackend);
@@ -4300,6 +5177,10 @@ export class SubAgentMonitorService {
       summary: params.summary,
       task: params.record.task,
     });
+    await this.persistLiveTaskMonitorUsage({
+      monitorId: params.record.monitorId,
+      persistCards: false,
+    });
     await this.persistTaskMonitorSubAgent(params.record, {
       completedAt: Date.now(),
       completionSource: params.completionSource,
@@ -4469,6 +5350,10 @@ export class SubAgentMonitorService {
         || completedRecord.monitorTurnId === turnId
       )
     ) {
+      await this.persistLiveTaskMonitorUsage({
+        monitorId: completedRecord.monitorId,
+        persistCards: true,
+      });
       this.completedTaskMonitorsByThread.delete(completedMonitorKey);
       return;
     }
@@ -4502,6 +5387,10 @@ export class SubAgentMonitorService {
       // Claude Code blocks a long foreground sleep, so a Claude monitor waits
       // in a background watcher and ends its turn. The watcher's output starts
       // its next turn; a recovery turn now would end monitoring early.
+      await this.persistLiveTaskMonitorUsage({
+        monitorId: record.monitorId,
+        persistCards: true,
+      });
       record.awaitingClaudeTaskWake = true;
       record.lastActivityAt = Date.now();
       backendRegistryLog.info("Claude task monitor waiting on its background watcher", {
@@ -4518,10 +5407,18 @@ export class SubAgentMonitorService {
       if (shuttingDown) {
         // Quit ends the monitor process. A recovery turn has no owner to keep
         // running and can otherwise race the closing Claude session store.
+        await this.persistLiveTaskMonitorUsage({
+          monitorId: record.monitorId,
+          persistCards: true,
+        });
         this.taskMonitorDelegations.delete(record.monitorId);
         this.releaseTaskMonitorThread(record);
         return;
       }
+      await this.persistLiveTaskMonitorUsage({
+        monitorId: record.monitorId,
+        persistCards: true,
+      });
       await this.startTaskMonitorRecoveryTurn({
         record,
         terminalStatus,
@@ -5124,4 +6021,12 @@ export class SubAgentMonitorService {
       });
     });
   }
+}
+
+function liveTaskMonitorUsageKey(
+  parentBackend: AppServerBackendKind,
+  parentThreadId: string,
+  monitorId: string,
+): string {
+  return JSON.stringify([parentBackend, parentThreadId, monitorId]);
 }
