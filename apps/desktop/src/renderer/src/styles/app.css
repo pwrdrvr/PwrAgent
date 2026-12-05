@@ -33068,7 +33068,10 @@ button.stack-display__thread,
 .thread-todos-panel__group-title {
   position: sticky;
   top: 0;
-  z-index: 2;
+  /* Above sticky thread titles (4), sticky Markdown tables (3), and active
+     inline-code copy spans (1), scoped inside `.thread-todos-panel__body`'s
+     isolated stacking context so `.context-rail__resize-handle` (3) stays on top. */
+  z-index: 5;
   margin: 0 -12px 6px;
   padding: 0 12px;
   background: var(--bg-panel);
@@ -33151,7 +33154,7 @@ button.stack-display__thread,
 .thread-todos-panel__thread-title {
   position: sticky;
   top: 24px;
-  z-index: 1;
+  z-index: 4;
   margin: 0 -12px 4px;
   padding: 0 12px;
   background: var(--bg-panel);
@@ -33584,6 +33587,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 .thread-todos-panel__body {
   flex: 1;
   min-height: 0;
+  isolation: isolate;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 0 12px 12px;
@@ -35710,6 +35714,7 @@ ul.transcript-message__list > li::marker {
   position: relative;
   display: inline-block;
   max-width: 100%;
+  isolation: isolate;
   direction: ltr;
   unicode-bidi: isolate;
   vertical-align: baseline;
@@ -35762,7 +35767,9 @@ ul.transcript-message__list > li::marker {
 .transcript-copy-button--inline:hover,
 .transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]),
 .transcript-copy-button--inline[data-copied="true"] {
-  z-index: 2;
+  /* Lift above adjacent resting inline-code spans (layer 0) without matching
+     table scroll fades (2), pinned columns (3), or sticky headers (4+). */
+  z-index: 1;
   border-color: transparent;
   color: inherit;
   background: transparent;
@@ -36085,7 +36092,14 @@ ul.transcript-message__list > li::marker {
 /* Subtle horizontal scroll-edge fades signal off-screen columns when macOS
    hides overlay scrollbars at rest. Driven by data-scroll-left /
    data-scroll-right on the wrapper so the scroller's outset focus ring stays
-   unclipped and no React re-renders happen during scrolling. */
+   unclipped and no React re-renders happen during scrolling.
+   Internal stacking ladder inside `.thread-markdown__table-wrap` (isolated):
+     0: unpinned cell content (isolated inline code & image buttons)
+     1: hovered/focused/copied inline-code span inside a cell
+     2: horizontal scroll-edge fades (`::before` / `::after`)
+     3: pinned first body column (`td:first-child`)
+     4: sticky header cells (`thead th`)
+     5: pinned first header corner (`thead th:first-child`) */
 .thread-markdown__table-wrap::before,
 .thread-markdown__table-wrap::after {
   content: "";
@@ -36094,7 +36108,7 @@ ul.transcript-message__list > li::marker {
   bottom: 1px;
   width: 24px;
   pointer-events: none;
-  z-index: 1;
+  z-index: 2;
   opacity: 0;
   transition: opacity 140ms ease;
 }
@@ -36306,7 +36320,7 @@ ul.transcript-message__list > li::marker {
   .thread-markdown__thead
   .thread-markdown__th {
   position: relative;
-  z-index: 3;
+  z-index: 4;
   transform: translateY(var(--table-sticky-y, 0px));
 }
 
@@ -36362,7 +36376,7 @@ ul.transcript-message__list > li::marker {
   .thread-markdown__th {
   position: sticky;
   top: 0;
-  z-index: 3;
+  z-index: 4;
   box-shadow: 0 1px 0 var(--border-strong);
 }
 
@@ -36376,13 +36390,13 @@ ul.transcript-message__list > li::marker {
 
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
   .thread-markdown__th:first-child {
-  z-index: 4;
+  z-index: 5;
   background: var(--bg-panel-elevated);
 }
 
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
   .thread-markdown__td:first-child {
-  z-index: 2;
+  z-index: 3;
   background: var(--bg-app);
 }
 
@@ -39886,6 +39900,7 @@ ul.transcript-message__list > li::marker {
 .transcript-message__image-button,
 .transcript-activity__image-button {
   position: relative;
+  isolation: isolate;
   box-sizing: border-box;
   display: flex;
   flex: 0 1 auto;
@@ -44795,6 +44810,7 @@ div.composer-error-row__toggle {
 .transcript-command__block,
 .transcript-command__output {
   flex: 0 1 auto;
+  isolation: isolate;
   /* The pane's own lines plus its 10px of bottom padding, and no more: the
      floor applies to an unconstrained card too. */
   min-height: calc(var(--transcript-pane-lines, 1) * 12px * 1.55 + 10px);
@@ -44849,7 +44865,7 @@ div.composer-error-row__toggle {
   content: "";
   display: block;
   position: sticky;
-  z-index: 1;
+  z-index: 2;
   height: 20px;
   pointer-events: none;
   opacity: 0;
