@@ -2733,6 +2733,14 @@ export class DesktopBackendRegistry {
         monitorId: string;
         monitorUsage?: ThreadSubAgentSummary["monitorUsage"];
       }) => current().subAgentMonitorService.markLiveTaskMonitorCardPersisted?.(params),
+      flushReviewSubAgentUsage: async (params: {
+        monitorId: string;
+      }) => {
+        await current().subAgentMonitorService.persistLiveTaskMonitorUsage?.({
+          monitorId: params.monitorId,
+          persistCards: true,
+        });
+      },
       scheduleQueuedAgentChange: (...args: Parameters<typeof this.scheduleQueuedAgentChange>) => this.scheduleQueuedAgentChange(...args),
       scheduleThreadTitleGeneration: (...args: Parameters<typeof this.scheduleThreadTitleGeneration>) => this.scheduleThreadTitleGeneration(...args),
       setThreadExecutionMode: (...args: Parameters<typeof this.setThreadExecutionMode>) => this.setThreadExecutionMode(...args),

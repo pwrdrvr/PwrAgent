@@ -250,6 +250,9 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
     monitorId: string;
     monitorUsage?: ThreadSubAgentSummary["monitorUsage"];
   }): void;
+  flushReviewSubAgentUsage?(params: {
+    monitorId: string;
+  }): Promise<void>;
 }
 
 /**
@@ -2419,10 +2422,7 @@ export class ManagedReviewService {
         status: "success",
         updatedAt: completedAt,
       });
-      return;
-    }
-
-    if (params.method === "turn/cancelled") {
+    } else if (params.method === "turn/cancelled") {
       await this.persistReviewSubAgent(record, {
         completedAt,
         lastMessage: "Review cancelled.",
@@ -2430,15 +2430,17 @@ export class ManagedReviewService {
         status: "cancelled",
         updatedAt: completedAt,
       });
-      return;
+    } else {
+      await this.persistReviewSubAgent(record, {
+        completedAt,
+        lastMessage: "Review failed.",
+        outcome: "failure",
+        status: "failed",
+        updatedAt: completedAt,
+      });
     }
-
-    await this.persistReviewSubAgent(record, {
-      completedAt,
-      lastMessage: "Review failed.",
-      outcome: "failure",
-      status: "failed",
-      updatedAt: completedAt,
+    await this.host().flushReviewSubAgentUsage?.({
+      monitorId: reviewSubAgentId(record.turnId),
     });
   }
 
