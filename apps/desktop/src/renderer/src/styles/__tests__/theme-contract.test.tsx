@@ -2692,6 +2692,7 @@ describe("Tangerine Terminal theme contract", () => {
     );
     expect(inlineCodeWrapperRule).toContain("position: relative;");
     expect(inlineCodeWrapperRule).toContain("max-width: 100%;");
+    expect(inlineCodeWrapperRule).toContain("isolation: isolate;");
     expect(inlineCodeWrapperRule).toContain("direction: ltr;");
     expect(inlineCodeWrapperRule).toContain("unicode-bidi: isolate;");
     expect(inlineCodeWrapperRule).toContain("vertical-align: baseline;");
@@ -2997,6 +2998,65 @@ describe("Tangerine Terminal theme contract", () => {
     expect(pinnedColRule).toContain("position: sticky;");
     expect(pinnedColRule).toContain("inset-inline-start: 0;");
     expect(pinnedColRule).not.toContain("left: 0;");
+
+    // Internal stacking ladder inside `.thread-markdown__table-wrap` (isolated):
+    // active inline code (1) < scroll fades (2) < pinned td (3) < sticky th (4)
+    // < pinned th corner (5), and image buttons isolate their own overlays.
+    const zIndexOf = (body: string) => Number(body.match(/z-index:\s*(\d+);/)?.[1]);
+    const ruleBodiesFor = (selector: string) => {
+      const normalized = selector.replace(/\s+/g, " ").trim();
+      return appStyleRules
+        .filter((rule) =>
+          rule.atRules.length === 0
+          && rule.selectors.some((item) => item.replace(/\s+/g, " ").trim() === normalized),
+        )
+        .map((rule) => rule.body)
+        .join("\n");
+    };
+    const activeInlineCopyRule = ruleBodiesFor(".transcript-copy-button--inline:hover");
+    const pinnedTdRule = ruleBodiesFor(
+      ".thread-markdown__table-wrap[data-pinned-col-active=\"true\"] .thread-markdown__td:first-child",
+    );
+    const pinnedThRule = ruleBodiesFor(
+      ".thread-markdown__table-wrap[data-pinned-col-active=\"true\"] .thread-markdown__th:first-child",
+    );
+    const activeInlineZ = zIndexOf(activeInlineCopyRule);
+    const fadeZ = zIndexOf(fadeSharedRule);
+    const pinnedTdZ = zIndexOf(pinnedTdRule);
+    const ancestorStickyThZ = zIndexOf(ancestorStickyThRule);
+    const nativeStickyThZ = zIndexOf(nativeStickyThRule);
+    const pinnedThZ = zIndexOf(pinnedThRule);
+    expect(activeInlineZ).toBeGreaterThan(0);
+    expect(fadeZ).toBeGreaterThan(activeInlineZ);
+    expect(pinnedTdZ).toBeGreaterThan(fadeZ);
+    expect(ancestorStickyThZ).toBeGreaterThan(pinnedTdZ);
+    expect(nativeStickyThZ).toBeGreaterThan(pinnedTdZ);
+    expect(pinnedThZ).toBeGreaterThan(ancestorStickyThZ);
+    expect(pinnedThZ).toBeGreaterThan(nativeStickyThZ);
+
+    const imageButtonRule = extractRuleBody(
+      css,
+      ".transcript-message__image-button,\n.transcript-activity__image-button",
+    );
+    expect(imageButtonRule).toContain("isolation: isolate;");
+
+    const todosBodyRule = extractRuleBody(css, ".thread-todos-panel__body");
+    expect(todosBodyRule).toContain("isolation: isolate;");
+    const todosThreadTitleRule = extractRuleBody(css, ".thread-todos-panel__thread-title");
+    const todosGroupTitleRule = extractRuleBody(css, ".thread-todos-panel__group-title");
+    expect(zIndexOf(todosThreadTitleRule)).toBeGreaterThan(zIndexOf(stickyWrapRule));
+    expect(zIndexOf(todosGroupTitleRule)).toBeGreaterThan(zIndexOf(todosThreadTitleRule));
+
+    const commandPaneRule = extractRuleBody(
+      css,
+      ".transcript-command__block,\n.transcript-command__output",
+    );
+    expect(commandPaneRule).toContain("isolation: isolate;");
+    const commandFadeRule = extractRuleBody(
+      css,
+      ".transcript-command__block::before,\n.transcript-command__block::after,\n.transcript-command__output::before,\n.transcript-command__output::after",
+    );
+    expect(zIndexOf(commandFadeRule)).toBeGreaterThan(activeInlineZ);
 
     const cellLogicalRule = extractRuleBody(css, ".thread-markdown__th,\n.thread-markdown__td");
     expect(cellLogicalRule).toContain("text-align: start;");
