@@ -4038,11 +4038,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return structuredClone(this.readStoredThreadPricing(params));
   }
 
-  private readStoredThreadPricing(params: ThreadPricingReadParams, ownedSnapshot = false): ThreadPricingLedgerRead {
+  private readStoredThreadPricing(
+    params: ThreadPricingReadParams,
+    ownedSnapshot = false,
+    onRepairNeeded?: () => void,
+  ): ThreadPricingLedgerRead {
     const db = this.stateDb.raw;
     const ledgerVersions = sqliteUsageLedgerVersions(db);
     if (!ledgerVersions || (db.inTransaction && !ownedSnapshot)) {
-      return this.withOmittedAntigravitySubAgentCount(params, this.materializeThreadPricing(params));
+      return this.withOmittedAntigravitySubAgentCount(
+        params,
+        this.materializeThreadPricing(params, { allowLazyReprice: !ownedSnapshot, onRepairNeeded }),
+      );
     }
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const dataVersion = db.pragma("data_version", { simple: true }) as number;
@@ -4069,21 +4076,30 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       });
       return pricing;
     }
-    const basePricing = this.materializeThreadPricing(params);
-    const pricing = this.withOmittedAntigravitySubAgentCount(params, basePricing);
-    // Lazy repricing may have written; record the version after it.
-    this.threadPricingCache.set(key, {
-      dataVersion,
-      ledgerVersion: ledgerVersions.get(params.threadId) ?? 0,
-      subAgentRevision: this.readAntigravitySubAgentRevision(params),
-      basePricing,
-      pricing,
+    let repairNeeded = false;
+    const basePricing = this.materializeThreadPricing(params, {
+      allowLazyReprice: !ownedSnapshot,
+      onRepairNeeded: () => {
+        repairNeeded = true;
+        onRepairNeeded?.();
+      },
     });
-    for (const staleKey of this.threadPricingCache.keys()) {
-      if (this.threadPricingCache.size <= THREAD_PRICING_CACHE_THREADS) {
-        break;
+    const pricing = this.withOmittedAntigravitySubAgentCount(params, basePricing);
+    if (!repairNeeded) {
+      // Lazy repricing may have written; record the version after it.
+      this.threadPricingCache.set(key, {
+        dataVersion,
+        ledgerVersion: ledgerVersions.get(params.threadId) ?? 0,
+        subAgentRevision: this.readAntigravitySubAgentRevision(params),
+        basePricing,
+        pricing,
+      });
+      for (const staleKey of this.threadPricingCache.keys()) {
+        if (this.threadPricingCache.size <= THREAD_PRICING_CACHE_THREADS) {
+          break;
+        }
+        this.threadPricingCache.delete(staleKey);
       }
-      this.threadPricingCache.delete(staleKey);
     }
     return pricing;
   }
@@ -4098,7 +4114,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const { backend, threadId } = params;
     const key = buildThreadIdentityKey(backend, threadId);
     let entry = this.openPricingPages.get(key);
-    if (entry?.index && entry.dirty.size && this.firstUnpricedBatchHasModel(params)) {
+    const currentDataVersion = db.pragma("data_version", { simple: true }) as number;
+    const needsRepriceCheck = !entry?.index
+      || entry.dirty.size > 0
+      || entry.version !== currentDataVersion
+      || entry.accountingOwner !== params.overlay?.accountingOwner
+      || entry.decorationKey !== params.overlay?.decorationKey;
+    if (
+      needsRepriceCheck
+      && !this.isThreadRepriceUnchanged(params)
+      && this.firstUnpricedBatchHasModel(params)
+    ) {
       await this.repriceThreadUsageHistory(params);
       entry = this.openPricingPages.get(key);
     }
@@ -4161,7 +4187,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         }
         page.index = undefined;
       }
-      return db.transaction(() => {
+      let needsExternalReprice = false;
+      const readSnapshot = db.transaction((allowRetry: boolean) => {
         const version = db.pragma("data_version", { simple: true }) as number;
         const overlay = params.overlay;
         page.liveLines.sync(overlay?.lines, page.dirty);
@@ -4241,7 +4268,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           page.cards = new PricingPageCards();
           page.dirtyCards.clear();
           page.localIds.clear();
-          const baseline = this.readStoredThreadPricing(params, true);
+          const baseline = this.readStoredThreadPricing(params, true, () => {
+            needsExternalReprice = true;
+          });
+          if (needsExternalReprice && allowRetry) {
+            return undefined;
+          }
           if (page.accounting) {
             page.accounting.reset();
             page.prices = new PricingPagePrices(threadId);
@@ -4306,7 +4338,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           }
         }
         return { ...history, tokenMiserGateTotals };
-      })();
+      });
+      let result = readSnapshot(true);
+      if (needsExternalReprice) {
+        await this.repriceThreadUsageHistory(params);
+        if (this.openPricingPages.get(key) !== page) return undefined;
+        needsExternalReprice = false;
+        result = readSnapshot(false);
+      }
+      return result;
     } catch (error) {
       page.stop();
       this.openPricingPages.delete(key);
@@ -4459,7 +4499,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       ({ id, startedAt: startedAt ?? undefined, completedAt: completedAt ?? undefined }));
   }
 
-  private materializeThreadPricing(params: ThreadPricingReadParams): ThreadPricingLedgerRead {
+  private materializeThreadPricing(
+    params: ThreadPricingReadParams,
+    options?: { allowLazyReprice?: boolean; onRepairNeeded?: () => void },
+  ): ThreadPricingLedgerRead {
     const lineRows = this.stateDb.raw
       .prepare(
         `SELECT *
@@ -4535,8 +4578,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
 
       if (repairs.length > 0) {
-        this.persistThreadUsagePricingRepairsSync(repairs, params.onRepriced);
-        return this.materializeThreadPricing(params);
+        if (options?.allowLazyReprice === false) {
+          options.onRepairNeeded?.();
+        } else {
+          this.persistThreadUsagePricingRepairsSync(repairs, params.onRepriced);
+          return this.materializeThreadPricing(params, options);
+        }
       }
     }
 
@@ -4828,7 +4875,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     };
 
     const changedTurns: ThreadUsageLineRecord[] = [];
-    this.stateDb.raw.transaction(() => {
+    const applyRepairs = this.stateDb.raw.transaction(() => {
       for (const { existing, repaired } of repairs) {
         const result = updateLine.run({
           cacheWriteInputCostMicros:
@@ -4870,7 +4917,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       for (const target of summaryTargets.values()) {
         this.readOrInitializeThreadPricingSummarySync(target);
       }
-    })();
+    });
+    if (this.stateDb.raw.inTransaction) applyRepairs();
+    else applyRepairs.immediate();
     this.pricingRepairGeneration++;
     if (onRepriced) changedTurns.forEach(onRepriced);
   }

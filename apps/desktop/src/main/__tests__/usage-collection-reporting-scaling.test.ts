@@ -929,4 +929,190 @@ describe("usage collection, storage, and reporting scaling and disk-thrashing pr
     });
     expect(accounting.invocations[0]?.status).toBe("completed");
   });
+
+  it("gates logUnpricedThreadUsageLine after live-usage coalescing so pre-flush bursts log once", async () => {
+    const { registry } = createWiredTokenMiserRegistry("unpriced-log-gate-");
+    const ledger = registryModules(registry).threadUsageLedger;
+    logger.warn.mockClear();
+
+    // Emit 12 rapid unpriced live usage events for the same turn before flush.
+    for (let i = 1; i <= 12; i += 1) {
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thread-unpriced-burst",
+            turnId: "turn-unpriced-1",
+            model: "unknown-private-model-xyz",
+            tokenUsage: {
+              last: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+              total: { inputTokens: i * 100, outputTokens: i * 20, totalTokens: i * 120 },
+            },
+          },
+        } as unknown as AgentEvent["notification"],
+      });
+    }
+
+    const unpricedWarns = () =>
+      logger.warn.mock.calls.filter(([msg]) => msg === "thread usage line persisted without list price");
+    // Nothing logged while observations are still coalescing in memory.
+    expect(unpricedWarns()).toHaveLength(0);
+
+    await ledger.flushLiveThreadUsageLines();
+    // Exactly one warning for the coalesced persisted row (not 12).
+    expect(unpricedWarns()).toHaveLength(1);
+  });
+
+  it("avoids deferred-to-write SQLITE_BUSY_SNAPSHOT on cold readThreadPricingPage lazy-reprice paths", async () => {
+    const { fixture, stateDb, store } = openMeasuredStore("cold-pricing-page-reprice-");
+    const otherDb = openFreshStateDb(fixture.dbPath);
+    dbs.push(otherDb);
+
+    const threadId = "thread-cold-reprice";
+    const usageLineId = "codex:thread-cold-reprice:turn-1:live-token-usage";
+    await store.upsertThreadUsageLine({
+      line: {
+        backend: "codex",
+        cacheWriteInputCostMicros: 0,
+        cacheWriteInputTokens: 0,
+        cachedInputCostMicros: 0,
+        cachedInputTokens: 0,
+        createdAt: EPOCH,
+        currency: "USD",
+        inputTokens: 10_000,
+        model: "unknown-legacy-model",
+        outputCostMicros: 0,
+        outputTokens: 500,
+        priceStatus: "unpriced",
+        priceUnavailableReason: "missing-rate",
+        provider: "openai",
+        reasoningOutputTokens: 0,
+        scope: "turn",
+        settingsConfidence: "fallback",
+        settingsSource: "thread-overlay",
+        source: "live",
+        sourceItemId: "thread-token-usage",
+        status: "pending",
+        threadId,
+        totalCostMicros: 0,
+        totalTokens: 10_500,
+        turnId: "turn-1",
+        turnUsageAttributed: true,
+        uncachedInputCostMicros: 0,
+        uncachedInputTokens: 10_000,
+        usageLineId,
+      },
+    });
+    // Simulate a catalog update making an already-persisted unpriced row repairable.
+    stateDb.raw.prepare("UPDATE thread_usage_lines SET model = 'gpt-5.5' WHERE usage_line_id = ?").run(usageLineId);
+    expect((stateDb.raw.prepare("SELECT price_status FROM thread_usage_lines WHERE usage_line_id = ?").get(usageLineId) as { price_status: string }).price_status).toBe("unpriced");
+
+    // Spy on persistThreadUsagePricingRepairsSync to assert it never runs inside an outer read transaction.
+    const origPersistRepairs = (store as unknown as {
+      persistThreadUsagePricingRepairsSync: (...args: unknown[]) => void;
+    }).persistThreadUsagePricingRepairsSync.bind(store);
+    const inTransactionAtRepair: boolean[] = [];
+    vi.spyOn(store as unknown as {
+      persistThreadUsagePricingRepairsSync: (...args: unknown[]) => void;
+    }, "persistThreadUsagePricingRepairsSync").mockImplementation((...args: unknown[]) => {
+      inTransactionAtRepair.push(stateDb.raw.inTransaction);
+      return origPersistRepairs(...args);
+    });
+
+    // Simulate a concurrent writer committing on another connection during the snapshot read.
+    const origAttach = (store as unknown as {
+      attachUsageTurnMetadataSync: (...args: unknown[]) => void;
+    }).attachUsageTurnMetadataSync.bind(store);
+    let committedPeerWriteDuringRead = false;
+    vi.spyOn(store as unknown as {
+      attachUsageTurnMetadataSync: (...args: unknown[]) => void;
+    }, "attachUsageTurnMetadataSync").mockImplementation((...args: unknown[]) => {
+      if (stateDb.raw.inTransaction && !committedPeerWriteDuringRead) {
+        committedPeerWriteDuringRead = true;
+        otherDb.raw.prepare("UPDATE thread_usage_lines SET updated_at = updated_at + 1 WHERE usage_line_id = ?").run(usageLineId);
+      }
+      return origAttach(...args);
+    });
+
+    // Cold readThreadPricingPage must reprice outside the deferred read transaction, avoiding SQLITE_BUSY_SNAPSHOT.
+    const page = await store.readThreadPricingPage({
+      backend: "codex",
+      threadId,
+      offset: 0,
+      limit: 20,
+    });
+    expect(page).toBeDefined();
+    expect(page!.lines.find((line) => line.usageLineId === usageLineId)?.priceStatus).toBe("priced");
+    expect(inTransactionAtRepair).toEqual([false]);
+
+    // Also verify the concurrent-insert race: another connection inserts a new unpriced repairable row
+    // right between pre-transaction reprice and the read transaction, then commits another write during the read.
+    const racedLineId = "codex:thread-cold-reprice:turn-2:live-token-usage";
+    const racedStore = new SqliteOverlayStore(otherDb);
+    const origReprice = (store as unknown as {
+      repriceThreadUsageHistory: (...args: unknown[]) => Promise<void> | void;
+    }).repriceThreadUsageHistory.bind(store);
+    let injectedRaceRow = false;
+    vi.spyOn(store as unknown as {
+      firstUnpricedBatchHasModel: (...args: unknown[]) => boolean;
+    }, "firstUnpricedBatchHasModel").mockImplementationOnce(() => false);
+    committedPeerWriteDuringRead = false;
+    // Evict openPricingPages so the next read is cold again and enters readStoredThreadPricing.
+    const openPages = (store as unknown as { openPricingPages: Map<string, { stop: () => void }> }).openPricingPages;
+    for (const entry of openPages.values()) entry.stop();
+    openPages.clear();
+    // Insert the new unpriced repairable row via the peer connection.
+    await racedStore.upsertThreadUsageLine({
+      line: {
+        backend: "codex",
+        cacheWriteInputCostMicros: 0,
+        cacheWriteInputTokens: 0,
+        cachedInputCostMicros: 0,
+        cachedInputTokens: 0,
+        createdAt: EPOCH + 10_000,
+        currency: "USD",
+        inputTokens: 5_000,
+        model: "unknown-legacy-model",
+        outputCostMicros: 0,
+        outputTokens: 250,
+        priceStatus: "unpriced",
+        priceUnavailableReason: "missing-rate",
+        provider: "openai",
+        reasoningOutputTokens: 0,
+        scope: "turn",
+        settingsConfidence: "fallback",
+        settingsSource: "thread-overlay",
+        source: "live",
+        sourceItemId: "thread-token-usage",
+        status: "pending",
+        threadId,
+        totalCostMicros: 0,
+        totalTokens: 5_250,
+        turnId: "turn-2",
+        turnUsageAttributed: true,
+        uncachedInputCostMicros: 0,
+        uncachedInputTokens: 5_000,
+        usageLineId: racedLineId,
+      },
+    });
+    otherDb.raw.prepare("UPDATE thread_usage_lines SET model = 'gpt-5.5' WHERE usage_line_id = ?").run(racedLineId);
+    expect((otherDb.raw.prepare("SELECT price_status FROM thread_usage_lines WHERE usage_line_id = ?").get(racedLineId) as { price_status: string }).price_status).toBe("unpriced");
+    vi.spyOn(store as unknown as {
+      repriceThreadUsageHistory: (...args: unknown[]) => Promise<void> | void;
+    }, "repriceThreadUsageHistory").mockImplementation((...args: unknown[]) => {
+      injectedRaceRow = true;
+      return origReprice(...args);
+    });
+
+    const racedPage = await store.readThreadPricingPage({
+      backend: "codex",
+      threadId,
+      offset: 0,
+      limit: 20,
+    });
+    expect(injectedRaceRow).toBe(true);
+    expect(racedPage?.lines.find((line) => line.usageLineId === racedLineId)?.priceStatus).toBe("priced");
+    expect(inTransactionAtRepair.every((inTx) => inTx === false)).toBe(true);
+  });
 });

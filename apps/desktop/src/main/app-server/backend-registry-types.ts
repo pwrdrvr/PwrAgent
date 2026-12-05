@@ -1566,9 +1566,40 @@ export type LiveThreadUsageAggregate = {
   usage: TaskMonitorTokenUsageBreakdown;
 };
 
+export type LiveThreadRequestUsageEntry = {
+  observedAt: number;
+  tokens: TaskMonitorTokenUsageBreakdown;
+};
+
+export type LiveThreadRequestPricingCache = {
+  key: string;
+  valid: boolean;
+  catalogId?: string;
+  currency?: "USD";
+  provider?: string;
+  serviceTier?: string;
+  firstRateId?: string;
+  firstCatalogVersion?: string;
+  apiRateIds?: readonly string[];
+  catalogVersions?: readonly (string | undefined)[];
+  codexCreditsValid?: boolean;
+  codexCreditRateIds?: readonly string[];
+  codexCreditTotalMicros?: number;
+  cacheWriteInputCostMicros?: number;
+  cachedInputCostMicros?: number;
+  outputCostMicros?: number;
+  totalCostMicros?: number;
+  uncachedInputCostMicros?: number;
+};
+
 export type LiveThreadRequestUsage = {
   cumulativeInputTokens: number;
-  requests: Array<{ observedAt: number; tokens: TaskMonitorTokenUsageBreakdown }>;
+  latestRequest: LiveThreadRequestUsageEntry;
+  length: number;
+  previous?: LiveThreadRequestUsage;
+  requestTotal: TaskMonitorTokenUsageBreakdown;
+  pricingCache?: LiveThreadRequestPricingCache;
+  readonly requests: ReadonlyArray<LiveThreadRequestUsageEntry>;
 };
 
 export type RequestComponentsCost = {
