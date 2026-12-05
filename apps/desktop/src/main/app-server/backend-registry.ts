@@ -2727,6 +2727,20 @@ export class DesktopBackendRegistry {
       restoreRestartContinuations: (...args: Parameters<typeof this.restoreRestartContinuations>) => this.restoreRestartContinuations(...args),
       restoreThread: (...args: Parameters<ThreadArchiveCoordinator["restoreThread"]>) => this.threadArchiveCoordinator.restoreThread(...args),
       get runtimeInstanceId() { return current().runtimeInstanceId; },
+      onReviewSubAgentCardPersisted: (params: {
+        parentBackend: AppServerBackendKind;
+        parentThreadId: string;
+        monitorId: string;
+        monitorUsage?: ThreadSubAgentSummary["monitorUsage"];
+      }) => current().subAgentMonitorService.markLiveTaskMonitorCardPersisted?.(params),
+      flushReviewSubAgentUsage: async (params: {
+        monitorId: string;
+      }) => {
+        await current().subAgentMonitorService.persistLiveTaskMonitorUsage?.({
+          monitorId: params.monitorId,
+          persistCards: true,
+        });
+      },
       scheduleQueuedAgentChange: (...args: Parameters<typeof this.scheduleQueuedAgentChange>) => this.scheduleQueuedAgentChange(...args),
       scheduleThreadTitleGeneration: (...args: Parameters<typeof this.scheduleThreadTitleGeneration>) => this.scheduleThreadTitleGeneration(...args),
       setThreadExecutionMode: (...args: Parameters<typeof this.setThreadExecutionMode>) => this.setThreadExecutionMode(...args),
@@ -9196,7 +9210,10 @@ export class DesktopBackendRegistry {
       await this.threadUsageLedger.repairTokenMiserHistory(request.threadId);
     }
     const pricingOverlay = resource === "pricing" ? this.threadUsageLedger.pricingPageOverlay(request.threadId, backend) : undefined;
-    const pricingHistoryPage = resource === "pricing" && (backend !== "codex" || pricingOverlay)
+    const pricingHistoryPage =
+      resource === "pricing"
+      && !this.threadUsageLedger.hasLiveUnpagedPricingLines(request.threadId, backend)
+      && (backend !== "codex" || pricingOverlay)
       ? await this.overlayStore.readThreadPricingPage?.({
           backend, threadId: request.threadId, ...threadDisplayRange(request.display),
           overlay: pricingOverlay, gateSelection: request.display.pricingGateGroup, deferGates: request.display.deferPricingGates,
@@ -9253,16 +9270,25 @@ export class DesktopBackendRegistry {
     });
   }
 
-  /** Cards whose stored row live state replaces: unpersisted gates and held native-worker usage. */
+  /** Cards whose stored row live state replaces: unpersisted gates and held sub-agent usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
-    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") return [];
+    const liveTaskMonitorIds = this.subAgentMonitorService.liveTaskMonitorUsageIds?.(backend, threadId) ?? [];
+    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") {
+      return liveTaskMonitorIds;
+    }
     const liveTokenMiserIds = this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend)
       .map((card) => card.monitorId);
-    if (backend !== "codex") return liveTokenMiserIds;
-    return [
-      ...liveTokenMiserIds,
+    if (backend !== "codex") {
+      return liveTaskMonitorIds.length > 0
+        ? [...new Set([...liveTokenMiserIds, ...liveTaskMonitorIds])]
+        : liveTokenMiserIds;
+    }
+    const nativeIds = [
       ...this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId)?.keys() ?? [],
     ];
+    return liveTaskMonitorIds.length > 0
+      ? [...new Set([...liveTokenMiserIds, ...nativeIds, ...liveTaskMonitorIds])]
+      : [...liveTokenMiserIds, ...nativeIds];
   }
 
   /** The named stored cards, with every live card and live usage merged in. */
@@ -9272,9 +9298,7 @@ export class DesktopBackendRegistry {
     monitorIds: readonly string[];
   }): Promise<ThreadSubAgentSummary[]> {
     const stored = await this.overlayStore.getThreadSubAgents(params);
-    return params.backend === "codex" || params.backend === "claude" || params.backend === "acp:antigravity"
-      ? this.mergeLiveTokenMiserSubAgents(params.threadId, stored, params.backend)
-      : stored;
+    return this.mergeLiveTokenMiserSubAgents(params.threadId, stored, params.backend);
   }
 
   /**
@@ -19391,6 +19415,7 @@ export class DesktopBackendRegistry {
     this.subAgentMonitorService.clearCompletedTaskMonitors();
     await this.threadUsageLedger.flushLiveThreadUsageLines();
     await this.subAgentMonitorService.persistLiveCodexNativeSubAgentUsage();
+    await this.subAgentMonitorService.persistLiveTaskMonitorUsage?.();
     await this.usageTurnStartupRepair;
     await this.threadUsageLedger.completeRunningThreadUsageTurnsAtShutdown();
     // A command streaming at quit time has accounting worth up to one flush

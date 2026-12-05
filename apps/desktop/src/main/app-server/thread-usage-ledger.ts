@@ -167,6 +167,7 @@ import {
   tokenMiserSubAgentProjectionChanged,
   withLegacyTokenMiserReplayAccounting,
   withLiveCodexNativeSubAgentUsage,
+  withLiveTaskMonitorUsage,
 } from "./thread-usage-math";
 import { isDevelopment, logDebug } from "./registry-debug-log";
 
@@ -330,6 +331,16 @@ export class ThreadUsageLedger {
     try {
       // A worker's turn end is where its card takes the usage held live.
       await this.subAgentMonitorService.persistLiveCodexNativeSubAgentUsage(event.notification.params.threadId);
+      // Managed review and task monitor usage lines flush before review/monitor
+      // terminal handlers write their terminal cards.
+      const monitorPricingChanged = await this.subAgentMonitorService.persistLiveTaskMonitorUsage?.({
+        backend: event.backend,
+        threadId: event.notification.params.threadId,
+        turnId: completedTurnId,
+        persistCards: false,
+        deferPricingFor: terminalPricingThread,
+      }) ?? false;
+      terminalPricingChanged ||= monitorPricingChanged;
       // The final token snapshot can precede this notification, with no
       // later usage event to carry the end time into the pricing row.
       if (turnId && this.context.stores.usage.completeThreadUsageTurn) {
@@ -966,13 +977,21 @@ export class ThreadUsageLedger {
     }
     const stored = await this.context.stores.subAgents.getThreadSubAgents({ backend, threadId, monitorIds: [...named] });
     const storedTotals = await this.context.stores.usage.readThreadTokenMiserGateTotals({ backend, threadId });
-    if (!supportsTokenMiserLedgerBackend(backend)) return { pricingSubAgents: stored, tokenMiserGateTotals: storedTotals };
+    const hasLiveMonitors = this.subAgentMonitorService.hasLiveTaskMonitorUsageForParent?.(backend, threadId) ?? false;
+    if (!supportsTokenMiserLedgerBackend(backend)) {
+      return {
+        pricingSubAgents: hasLiveMonitors
+          ? this.mergeLiveTokenMiserSubAgents(threadId, stored, backend)
+          : stored,
+        tokenMiserGateTotals: storedTotals,
+      };
+    }
     const liveGates = this.listLiveTokenMiserSubAgents(threadId, backend)
       .filter((card) => isTokenMiserSubAgent(card));
     const liveGateIds = new Set(liveGates.map((card) => card.monitorId));
     const replaced = stored.filter((card) => liveGateIds.has(card.monitorId) && isTokenMiserSubAgent(card));
     return {
-      pricingSubAgents: liveGates.length
+      pricingSubAgents: liveGates.length || hasLiveMonitors
         ? this.mergeLiveTokenMiserSubAgents(threadId, stored, backend)
         : stored,
       tokenMiserGateTotals: addTokenMiserGateAccountingTotals(
@@ -1019,18 +1038,28 @@ export class ThreadUsageLedger {
   withLiveTokenMiserNavigationSnapshot(
     snapshot: NavigationSnapshot,
   ): NavigationSnapshot {
-    if (this.liveTokenMiserSubAgents.size === 0) {
+    if (
+      this.liveTokenMiserSubAgents.size === 0
+      && !(this.subAgentMonitorService.hasAnyLiveTaskMonitorUsage?.() ?? false)
+    ) {
       return snapshot;
     }
     let changed = false;
     const threads = snapshot.threads.map((thread) => {
-      if (!supportsTokenMiserLedgerBackend(thread.source) || thread.federation) {
+      if (thread.federation) {
         return thread;
       }
-      const live = this.liveTokenMiserSubAgents.get(
-        this.liveTokenMiserScopeKey(thread.id, thread.source),
-      );
-      if (!live || live.size === 0) {
+      const hasLiveGates =
+        supportsTokenMiserLedgerBackend(thread.source)
+        && (this.liveTokenMiserSubAgents.get(
+          this.liveTokenMiserScopeKey(thread.id, thread.source),
+        )?.size ?? 0) > 0;
+      const hasLiveMonitors =
+        this.subAgentMonitorService.hasLiveTaskMonitorUsageForParent?.(
+          thread.source,
+          thread.id,
+        ) ?? false;
+      if (!hasLiveGates && !hasLiveMonitors) {
         return thread;
       }
       changed = true;
@@ -1065,11 +1094,14 @@ export class ThreadUsageLedger {
     threadId: string,
     backend: AppServerBackendKind = "codex",
   ): unknown {
+    const liveMonitors = (this.subAgentMonitorService.liveTaskMonitorUsageForParent?.(backend, threadId) ?? [])
+      .map((entry) => [entry.monitorId, entry.monitorUsage, entry.updatedAt]);
     return [
       this.listLiveTokenMiserSubAgents(threadId, backend),
       backend === "codex"
         ? [...this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId) ?? []]
         : [],
+      ...(liveMonitors.length > 0 ? [liveMonitors] : []),
     ];
   }
 
@@ -1094,6 +1126,12 @@ export class ThreadUsageLedger {
         if (card) {
           byId.set(monitorId, withLiveCodexNativeSubAgentUsage(card, live));
         }
+      }
+    }
+    for (const live of this.subAgentMonitorService.liveTaskMonitorUsageForParent?.(backend, threadId) ?? []) {
+      const card = byId.get(live.monitorId);
+      if (card) {
+        byId.set(live.monitorId, withLiveTaskMonitorUsage(card, live));
       }
     }
     return [...byId.values()].sort((left, right) =>
@@ -1125,7 +1163,12 @@ export class ThreadUsageLedger {
   }): Promise<ThreadPricingLedger> {
     if (params.turnIds.length === 0) return { lines: [], summaries: [] };
     const lines = await this.context.stores.usage.readThreadTurnUsageLines?.(params) ?? [];
-    if (!supportsTokenMiserLedgerBackend(params.backend)) return { lines, summaries: [] };
+    if (
+      !supportsTokenMiserLedgerBackend(params.backend)
+      && !(this.subAgentMonitorService.hasLiveTaskMonitorPricingLines?.(params.backend, params.threadId) ?? false)
+    ) {
+      return { lines, summaries: [] };
+    }
     const turns = new Set(params.turnIds);
     const selected = new Map(lines.map((line) => [line.usageLineId, line]));
     let hasLive = false;
@@ -1143,7 +1186,10 @@ export class ThreadUsageLedger {
     params: { backend: AppServerBackendKind; threadId: string },
     pricing: ThreadPricingLedger,
   ): ThreadPricingLedger {
-    if (!supportsTokenMiserLedgerBackend(params.backend)) {
+    if (
+      !supportsTokenMiserLedgerBackend(params.backend)
+      && !(this.subAgentMonitorService.hasLiveTaskMonitorPricingLines?.(params.backend, params.threadId) ?? false)
+    ) {
       return pricing;
     }
     return this.decorateThreadPricing(params.backend, mergeThreadPricingLines(pricing, this.livePricingLines(params.threadId, params.backend)));
@@ -1169,7 +1215,12 @@ export class ThreadUsageLedger {
     return changedPricing ? mergeThreadPricingLines(merged, lines) : { ...merged, lines };
   }
 
+  hasLiveUnpagedPricingLines(threadId: string, backend: AppServerBackendKind = "codex"): boolean {
+    return this.subAgentMonitorService.hasLiveTaskMonitorPricingLines?.(backend, threadId) ?? false;
+  }
+
   pricingPageOverlay(threadId: string, backend: AppServerBackendKind = "codex") {
+    if (this.hasLiveUnpagedPricingLines(threadId, backend)) return undefined;
     const store = this.host().tokenMiserStore;
     const accounting = {
       accountingOwner: store,
@@ -1217,10 +1268,15 @@ export class ThreadUsageLedger {
   }
 
   private *livePricingCollections(threadId: string, backend: AppServerBackendKind = "codex"): Iterable<LivePricingLines> {
-    const gates = this.liveTokenMiserUsageLines.get(this.liveTokenMiserScopeKey(threadId, backend));
+    const gates = supportsTokenMiserLedgerBackend(backend)
+      ? this.liveTokenMiserUsageLines.get(this.liveTokenMiserScopeKey(threadId, backend))
+      : undefined;
     if (gates) yield gates;
     if (backend === "codex") {
       yield* this.workerPricingCollections(threadId);
+    }
+    if (this.subAgentMonitorService.liveTaskMonitorPricingLines) {
+      yield* this.subAgentMonitorService.liveTaskMonitorPricingLines(backend, threadId);
     }
   }
 
@@ -1293,7 +1349,15 @@ export class ThreadUsageLedger {
           liveGates: supportsTokenMiserLedgerBackend(params.backend)
             ? this.liveTokenMiserUsageLines.get(this.liveTokenMiserScopeKey(params.threadId, params.backend))
             : undefined,
-          liveLines: params.backend === "codex" ? [...this.workerPricingCollections(params.threadId)].flatMap((group) => [...group.values()]) : [],
+          liveLines: [
+            ...(params.backend === "codex"
+              ? [...this.workerPricingCollections(params.threadId)].flatMap((group) => [...group.values()])
+              : []),
+            ...(this.subAgentMonitorService.liveTaskMonitorPricingLines
+              ? [...this.subAgentMonitorService.liveTaskMonitorPricingLines(params.backend, params.threadId)]
+                  .flatMap((group) => [...group.values()])
+              : []),
+          ],
           localModelIds,
         })
       : undefined;

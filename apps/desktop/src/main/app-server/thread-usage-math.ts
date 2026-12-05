@@ -40,6 +40,7 @@ import {
 import {
   type ClaudeTurnTimes,
   type LiveCodexNativeSubAgentUsage,
+  type LiveTaskMonitorUsage,
   type LiveThreadContextWindowObservation,
   type LiveThreadRequestPricingCache,
   type LiveThreadRequestUsage,
@@ -2442,6 +2443,20 @@ export function withLiveCodexNativeSubAgentUsage(
     ...(!card.preferredReasoningEffort && live.preferredReasoningEffort
       ? { preferredReasoningEffort: live.preferredReasoningEffort }
       : {}),
+    monitorUsage: live.monitorUsage,
+    updatedAt: Math.max(card.updatedAt, live.updatedAt),
+  };
+}
+
+export function withLiveTaskMonitorUsage(
+  card: ThreadSubAgentSummary,
+  live: Pick<LiveTaskMonitorUsage, "monitorUsage" | "updatedAt">,
+): ThreadSubAgentSummary {
+  if (!live.monitorUsage) {
+    return card;
+  }
+  return {
+    ...card,
     monitorUsage: live.monitorUsage,
     updatedAt: Math.max(card.updatedAt, live.updatedAt),
   };
