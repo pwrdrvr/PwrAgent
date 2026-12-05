@@ -68,6 +68,7 @@ describe("NavigationWiggleTripwire", () => {
     expect(snap.countsByKind.subagents).toBe(1);
     expect(snap.events[0]).toMatchObject({
       kind: "subagents",
+      pattern: "drop-restore",
       backend: "claude",
       elapsedMs: 450,
       previousValue: 1,
@@ -76,6 +77,7 @@ describe("NavigationWiggleTripwire", () => {
       dropTrigger: "thread/subAgents/updated",
       restoreTrigger: "navigation/providerThreads/refreshed",
     });
+    expect(snap.countsByPattern).toEqual({ "drop-restore": 1, "bounce-back": 0 });
   });
 
   it("does not trigger when restoration happens outside windowMs", () => {
@@ -135,8 +137,105 @@ describe("NavigationWiggleTripwire", () => {
       title: 1,
       prs: 1,
       directory: 1,
+      reactions: 0,
+      settled: 0,
+      snooze: 0,
+      collapsed: 0,
+      unread: 0,
     });
+    expect(snap.countsByPattern).toEqual({ "drop-restore": 7, "bounce-back": 0 });
     expect(snap.total).toBe(7);
+  });
+
+  it("detects ghost resurrection (present -> absent -> present -> absent) and absent -> present -> absent bounce-backs", () => {
+    let clock = 5_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const present = makeRows([
+      makeThread("t1", {
+        pinnedRank: "100",
+        reactions: ["🔥"],
+        subthreadsCollapsed: false,
+        inbox: { inInbox: true },
+      }),
+      makeThread("t2"),
+    ], [makeDirectory("dir-a")]);
+    const removed = makeRows([
+      makeThread("t1", {
+        pinnedRank: undefined,
+        reactions: [],
+        subthreadsCollapsed: true,
+        settledAt: 5_100,
+        snoozedUntil: 99_999,
+        inbox: { inInbox: false },
+      }),
+    ], []);
+
+    tripwire.observeLoadedRows(undefined, present, "seed", "inbox");
+    // Optimistic remove/settle/unpin/emoji-clear/snooze/collapse.
+    clock += 50;
+    tripwire.observeLoadedRows(present, removed, "action", "inbox");
+    expect(tripwire.snapshot().total).toBe(0);
+
+    // Stale page resurrects every field and row!
+    clock += 100;
+    tripwire.observeLoadedRows(removed, present, "stale-page", "inbox");
+    const afterResurrect = tripwire.snapshot();
+    expect(afterResurrect.countsByPattern["drop-restore"]).toBeGreaterThan(0);
+    expect(afterResurrect.countsByPattern["bounce-back"]).toBeGreaterThan(0);
+
+    // Next refresh removes them again -> bounce-back recorded for the removed rows/fields.
+    clock += 100;
+    tripwire.observeLoadedRows(present, removed, "fresh-page", "inbox");
+    const snap = tripwire.snapshot();
+    expect(snap.countsByKind.row).toBe(2);
+    expect(snap.countsByKind.directory).toBe(2);
+    expect(snap.countsByKind.pin).toBe(2);
+    expect(snap.countsByKind.reactions).toBe(2);
+    expect(snap.countsByKind.unread).toBe(2);
+    expect(snap.countsByKind.settled).toBe(2);
+    expect(snap.countsByKind.snooze).toBe(2);
+    expect(snap.countsByKind.collapsed).toBe(2);
+    expect(snap.countsByPattern["drop-restore"]).toBe(8);
+    expect(snap.countsByPattern["bounce-back"]).toBe(8);
+    expect(snap.total).toBe(16);
+    expect(JSON.stringify(snap)).not.toContain("🔥");
+  });
+
+  it("detects pure absent -> present -> absent ghost flashes without firing on monotonic changes", () => {
+    let clock = 1_000;
+    const tripwire = new NavigationWiggleTripwire({ now: () => clock });
+    const empty = makeRows([]);
+    const ghost = makeRows([makeThread("ghost-1")]);
+    const growing1 = makeRows([makeThread("m1", { nativeSubAgentCount: 1, nativeSubAgentGroupPresent: true })]);
+    const growing2 = makeRows([makeThread("m1", { nativeSubAgentCount: 2, nativeSubAgentGroupPresent: true })]);
+    const growing3 = makeRows([makeThread("m1", { nativeSubAgentCount: 3, nativeSubAgentGroupPresent: true })]);
+
+    tripwire.observeLoadedRows(undefined, empty, "seed", "attention");
+    clock += 50;
+    tripwire.observeLoadedRows(empty, ghost, "stale-page", "attention");
+    expect(tripwire.snapshot().total).toBe(0);
+    clock += 50;
+    tripwire.observeLoadedRows(ghost, empty, "fresh-page", "attention");
+    const afterGhost = tripwire.snapshot();
+    expect(afterGhost.total).toBe(1);
+    expect(afterGhost.countsByKind.row).toBe(1);
+    expect(afterGhost.countsByPattern).toEqual({ "drop-restore": 0, "bounce-back": 1 });
+    expect(afterGhost.events[0]).toMatchObject({
+      kind: "row",
+      pattern: "bounce-back",
+      previousValue: 0,
+      droppedValue: 1,
+      restoredValue: 0,
+    });
+
+    // Monotonic sub-agent growth never fires.
+    tripwire.clear();
+    tripwire.observeLoadedRows(undefined, growing1, "seed", "inbox");
+    clock += 50;
+    tripwire.observeLoadedRows(growing1, growing2, "thread/subAgents/updated", "inbox");
+    clock += 50;
+    tripwire.observeLoadedRows(growing2, growing3, "thread/subAgents/updated", "inbox");
+    expect(tripwire.snapshot().total).toBe(0);
   });
 
   it("resets pending drops on owner switch without false positives", () => {

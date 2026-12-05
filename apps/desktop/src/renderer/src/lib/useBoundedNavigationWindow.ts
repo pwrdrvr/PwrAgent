@@ -330,13 +330,18 @@ export function useBoundedNavigationWindow(params: Demand & {
   const rebaseline = useCallback((id: string, anchor: NavigationQueryAnchor) => controllerRef.current?.rebaseline(id, anchor) ?? Promise.resolve(), []);
   const restart = useCallback((id: string) => controllerRef.current?.restart(id) ?? Promise.resolve(), []);
   const setVisibleAnchor = useCallback((id: string, anchor: NavigationQueryAnchor | undefined) => controllerRef.current?.setVisibleAnchor(id, anchor), []);
+  const snapshotReadSequences = useCallback(() => controllerRef.current?.snapshotReadSequences() ?? new Map(), []);
+  const readSequences: { snapshotReadSequences?: typeof snapshotReadSequences } = useMemo(
+    () => ({ snapshotReadSequences }),
+    [snapshotReadSequences],
+  );
   const selectionPresentation = useMemo<{ selectionAncestry?: NavigationQueryPage | null }>(
     () => ({ selectionAncestry: presentedSelection ?? null }), [presentedSelection]);
   const connectionError = !connected && connection?.target === targetKey ? connection.error : undefined;
   // The controller publishes immutable resource snapshots. Unrelated shell
   // state must not give every navigation consumer a new wrapper.
   return useMemo(() => ({ ...state, ...selectionPresentation, presentationReady, directories, selectedDirectoryKeys, connected,
-    ...(connectionError ? { connectionError } : {}), invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor }),
+    ...(connectionError ? { connectionError } : {}), invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor, ...readSequences }),
   [state, selectionPresentation, presentationReady, directories, selectedDirectoryKeys, connected, connectionError,
-    invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor]);
+    invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor, readSequences]);
 }

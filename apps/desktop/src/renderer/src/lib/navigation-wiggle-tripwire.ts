@@ -17,18 +17,32 @@ export const NAVIGATION_WIGGLE_KINDS = [
   "title",
   "prs",
   "directory",
+  "reactions",
+  "settled",
+  "snooze",
+  "collapsed",
+  "unread",
 ] as const;
 
 export type NavigationWiggleKind = typeof NAVIGATION_WIGGLE_KINDS[number];
+
+export const NAVIGATION_WIGGLE_PATTERNS = [
+  "drop-restore",
+  "bounce-back",
+] as const;
+
+export type NavigationWigglePattern = typeof NAVIGATION_WIGGLE_PATTERNS[number];
 
 export type NavigationWiggleEvent = {
   atMs: number;
   elapsedMs: number;
   kind: NavigationWiggleKind;
+  pattern: NavigationWigglePattern;
   subjectTag: number;
   backend?: string;
   scope?: string;
   previousValue: number;
+  /** Transient low value for `drop-restore`, or transient high/resurrected value for `bounce-back`. */
   droppedValue: number;
   restoredValue: number;
   dropTrigger?: string;
@@ -42,21 +56,25 @@ export type NavigationWiggleSnapshot = {
   capturedAtMs: number;
   total: number;
   countsByKind: Record<NavigationWiggleKind, number>;
+  countsByPattern: Record<NavigationWigglePattern, number>;
   events: NavigationWiggleEvent[];
 };
 
-type PendingDrop = {
+type PendingTransition = {
   atMs: number;
   kind: NavigationWiggleKind;
+  nextPattern: NavigationWigglePattern;
   subjectTag: number;
   backend?: string;
   scope?: string;
   previousValue: number;
-  droppedValue: number;
-  /** Ephemeral internal match key for non-numeric flips (title/parent); never exported. */
+  intermediateValue: number;
+  /** Ephemeral internal match key for non-numeric flips (title/parent/reactions); never exported. */
   matchToken?: string;
   dropTrigger?: string;
 };
+
+const ABSENT_TOKEN = "\0__absent__";
 
 const SAFE_SCOPES = new Set<string>([...NAVIGATION_BROWSE_MODES, "snoozed", "settled"]);
 
@@ -83,6 +101,12 @@ function effectivePrCount(row: NavigationPresentedThread): number {
   return row.prCount ?? row.prs?.length ?? 0;
 }
 
+function effectiveReactionsToken(row: NavigationPresentedThread): string | undefined {
+  const reactions = row.reactions;
+  if (!reactions || reactions.length === 0) return undefined;
+  return reactions.join("\0");
+}
+
 function emptyCountsByKind(): Record<NavigationWiggleKind, number> {
   return {
     subagents: 0,
@@ -93,6 +117,18 @@ function emptyCountsByKind(): Record<NavigationWiggleKind, number> {
     title: 0,
     prs: 0,
     directory: 0,
+    reactions: 0,
+    settled: 0,
+    snooze: 0,
+    collapsed: 0,
+    unread: 0,
+  };
+}
+
+function emptyCountsByPattern(): Record<NavigationWigglePattern, number> {
+  return {
+    "drop-restore": 0,
+    "bounce-back": 0,
   };
 }
 
@@ -122,10 +158,13 @@ export type NavigationWiggleTripwireOptions = {
 
 /**
  * Bounded, content-free, zero-timer detector for sidebar "wiggle":
- * a row, directory, disclosure, pin, parent link, title, child count, or PR
- * count disappearing/dropping and reappearing/restoring within `windowMs`.
+ * - `drop-restore`: a row, directory, disclosure, pin, parent link, title,
+ *   child count, PR count, reaction, or state marker dropping and restoring
+ *   within `windowMs` (`1 -> 0 -> 1`).
+ * - `bounce-back`: a ghost appearance or optimistic-removal resurrection
+ *   bouncing back within `windowMs` (`0 -> 1 -> 0` or `1 -> 0 -> 1 -> 0`).
  *
- * No thread IDs, titles, paths, or prompts ever enter the recorded events.
+ * No thread IDs, titles, paths, emojis, or prompts ever enter recorded events.
  */
 export class NavigationWiggleTripwire {
   private readonly now: () => number;
@@ -134,10 +173,11 @@ export class NavigationWiggleTripwire {
   private readonly maxPending: number;
   private readonly onWiggle?: (event: NavigationWiggleEvent) => void;
   private readonly ring: Array<NavigationWiggleEvent | undefined>;
-  private readonly pending = new Map<string, PendingDrop>();
+  private readonly pending = new Map<string, PendingTransition>();
   private readonly subjectTags = new Map<string, number>();
   private readonly lastWarnAt = new Map<string, number>();
   private countsByKind: Record<NavigationWiggleKind, number> = emptyCountsByKind();
+  private countsByPattern: Record<NavigationWigglePattern, number> = emptyCountsByPattern();
   private nextSubjectTag = 0;
   private nextSlot = 0;
   private ringSize = 0;
@@ -181,26 +221,28 @@ export class NavigationWiggleTripwire {
     }
   }
 
-  private recordDrop(
+  private recordPending(
     pendingKey: string,
     kind: NavigationWiggleKind,
+    nextPattern: NavigationWigglePattern,
     subjectKey: string,
     backend: string | undefined,
     scope: string | undefined,
     previousValue: number,
-    droppedValue: number,
+    intermediateValue: number,
     nowMs: number,
     trigger: string | undefined,
     matchToken?: string,
   ): void {
-    const entry: PendingDrop = {
+    const entry: PendingTransition = {
       atMs: nowMs,
       kind,
+      nextPattern,
       subjectTag: this.subjectTagFor(subjectKey),
       backend: safeBackendLabel(backend),
       ...(scope ? { scope } : {}),
       previousValue,
-      droppedValue,
+      intermediateValue,
       ...(matchToken !== undefined ? { matchToken } : {}),
       ...(trigger ? { dropTrigger: trigger } : {}),
     };
@@ -212,17 +254,18 @@ export class NavigationWiggleTripwire {
     }
   }
 
-  private emitWiggle(entry: PendingDrop, restoredValue: number, nowMs: number, restoreTrigger: string | undefined): void {
+  private emitWiggle(entry: PendingTransition, restoredValue: number, nowMs: number, restoreTrigger: string | undefined): void {
     const elapsedMs = Math.max(0, Math.round(nowMs - entry.atMs));
     const event: NavigationWiggleEvent = {
       atMs: Math.round(nowMs),
       elapsedMs,
       kind: entry.kind,
+      pattern: entry.nextPattern,
       subjectTag: entry.subjectTag,
       ...(entry.backend ? { backend: entry.backend } : {}),
       ...(entry.scope ? { scope: entry.scope } : {}),
       previousValue: entry.previousValue,
-      droppedValue: entry.droppedValue,
+      droppedValue: entry.intermediateValue,
       restoredValue,
       ...(entry.dropTrigger ? { dropTrigger: entry.dropTrigger } : {}),
       ...(restoreTrigger ? { restoreTrigger } : {}),
@@ -232,7 +275,12 @@ export class NavigationWiggleTripwire {
     this.ringSize = Math.min(this.ringSize + 1, this.capacity);
     this.total += 1;
     this.countsByKind[event.kind] += 1;
+    this.countsByPattern[event.pattern] += 1;
     this.onWiggle?.(event);
+  }
+
+  private isLive(entry: PendingTransition | undefined, nowMs: number): entry is PendingTransition {
+    return Boolean(entry && nowMs >= entry.atMs && nowMs - entry.atMs <= this.windowMs);
   }
 
   private checkNumericTransition(
@@ -246,50 +294,76 @@ export class NavigationWiggleTripwire {
     trigger: string | undefined,
   ): void {
     if (previousValue === nextValue) return;
-    const pendingKey = `${kind}:${subjectKey}`;
+    const dropKey = `drop:${kind}:${subjectKey}`;
+    const riseKey = `rise:${kind}:${subjectKey}`;
     if (nextValue < previousValue) {
-      this.recordDrop(pendingKey, kind, subjectKey, backend, scope, previousValue, nextValue, nowMs, trigger);
+      const priorRise = this.pending.get(riseKey);
+      if (this.isLive(priorRise, nowMs) && nextValue < priorRise.intermediateValue) {
+        this.pending.delete(riseKey);
+        this.emitWiggle(priorRise, nextValue, nowMs, trigger);
+      }
+      this.recordPending(dropKey, kind, "drop-restore", subjectKey, backend, scope, previousValue, nextValue, nowMs, trigger);
       return;
     }
-    const prior = this.pending.get(pendingKey);
-    if (prior && nowMs >= prior.atMs && nowMs - prior.atMs <= this.windowMs && nextValue > prior.droppedValue) {
-      this.pending.delete(pendingKey);
-      this.emitWiggle(prior, nextValue, nowMs, trigger);
+    const priorDrop = this.pending.get(dropKey);
+    if (this.isLive(priorDrop, nowMs) && nextValue > priorDrop.intermediateValue) {
+      this.pending.delete(dropKey);
+      this.emitWiggle(priorDrop, nextValue, nowMs, trigger);
     }
+    this.recordPending(riseKey, kind, "bounce-back", subjectKey, backend, scope, previousValue, nextValue, nowMs, trigger);
   }
 
   private checkTokenFlip(
-    kind: "parent" | "title",
+    kind: "parent" | "title" | "reactions",
     subjectKey: string,
     backend: string | undefined,
     scope: string | undefined,
     previousToken: string | undefined,
     nextToken: string | undefined,
+    previousValue: number,
+    nextValue: number,
     nowMs: number,
     trigger: string | undefined,
   ): void {
     if (previousToken === nextToken) return;
-    const pendingKey = `${kind}:${subjectKey}`;
+    const pendingKey = `flip:${kind}:${subjectKey}`;
+    const normalizedPrev = previousToken ?? ABSENT_TOKEN;
+    const normalizedNext = nextToken ?? ABSENT_TOKEN;
     const prior = this.pending.get(pendingKey);
-    if (prior && nowMs >= prior.atMs && nowMs - prior.atMs <= this.windowMs && nextToken === prior.matchToken) {
+    if (this.isLive(prior, nowMs) && normalizedNext === prior.matchToken) {
       this.pending.delete(pendingKey);
-      this.emitWiggle(prior, 1, nowMs, trigger);
-      return;
-    }
-    if (previousToken !== undefined) {
-      this.recordDrop(
+      this.emitWiggle(prior, nextValue, nowMs, trigger);
+      // Arm a follow-up bounce-back so `A -> B -> A -> B` records both the
+      // resurrection (`drop-restore`) and its subsequent removal (`bounce-back`).
+      this.recordPending(
         pendingKey,
         kind,
+        "bounce-back",
         subjectKey,
         backend,
         scope,
-        1,
-        nextToken === undefined ? 0 : 1,
+        previousValue,
+        nextValue,
         nowMs,
         trigger,
-        previousToken,
+        normalizedPrev,
       );
+      return;
     }
+    const nextPattern: NavigationWigglePattern = previousValue < nextValue ? "bounce-back" : "drop-restore";
+    this.recordPending(
+      pendingKey,
+      kind,
+      nextPattern,
+      subjectKey,
+      backend,
+      scope,
+      previousValue,
+      nextValue,
+      nowMs,
+      trigger,
+      normalizedPrev,
+    );
   }
 
   observeLoadedRows(
@@ -320,11 +394,16 @@ export class NavigationWiggleTripwire {
     this.pruneExpired(nowMs);
     const trigger = safeNavigationDiagnosticTrigger(rawTrigger);
 
-    // 1. Thread rows: disappearance, reappearance, and field drops/restores.
+    // 1. Thread rows: disappearance, reappearance, bounce-backs, and field flips.
     for (const [key, prevRow] of previous.threadRows) {
       const nextRow = next.threadRows.get(key);
       if (!nextRow) {
-        this.recordDrop(`row:${key}`, "row", key, prevRow.source, scope, 1, 0, nowMs, trigger);
+        const priorRise = this.pending.get(`rise:row:${key}`);
+        if (this.isLive(priorRise, nowMs)) {
+          this.pending.delete(`rise:row:${key}`);
+          this.emitWiggle(priorRise, 0, nowMs, trigger);
+        }
+        this.recordPending(`drop:row:${key}`, "row", "drop-restore", key, prevRow.source, scope, 1, 0, nowMs, trigger);
         continue;
       }
       if (prevRow === nextRow) continue;
@@ -332,7 +411,22 @@ export class NavigationWiggleTripwire {
       this.checkNumericTransition("children", key, nextRow.source, scope, effectiveChildCount(prevRow), effectiveChildCount(nextRow), nowMs, trigger);
       this.checkNumericTransition("pin", key, nextRow.source, scope, prevRow.pinnedRank ? 1 : 0, nextRow.pinnedRank ? 1 : 0, nowMs, trigger);
       this.checkNumericTransition("prs", key, nextRow.source, scope, effectivePrCount(prevRow), effectivePrCount(nextRow), nowMs, trigger);
-      this.checkTokenFlip("parent", key, nextRow.source, scope, prevRow.parentThreadId, nextRow.parentThreadId, nowMs, trigger);
+      this.checkNumericTransition("settled", key, nextRow.source, scope, prevRow.settledAt !== undefined ? 1 : 0, nextRow.settledAt !== undefined ? 1 : 0, nowMs, trigger);
+      this.checkNumericTransition("snooze", key, nextRow.source, scope, prevRow.snoozedUntil !== undefined ? 1 : 0, nextRow.snoozedUntil !== undefined ? 1 : 0, nowMs, trigger);
+      this.checkNumericTransition("collapsed", key, nextRow.source, scope, prevRow.subthreadsCollapsed ? 1 : 0, nextRow.subthreadsCollapsed ? 1 : 0, nowMs, trigger);
+      this.checkNumericTransition("unread", key, nextRow.source, scope, prevRow.inbox.inInbox ? 1 : 0, nextRow.inbox.inInbox ? 1 : 0, nowMs, trigger);
+      this.checkTokenFlip(
+        "parent",
+        key,
+        nextRow.source,
+        scope,
+        prevRow.parentThreadId,
+        nextRow.parentThreadId,
+        prevRow.parentThreadId !== undefined ? 1 : 0,
+        nextRow.parentThreadId !== undefined ? 1 : 0,
+        nowMs,
+        trigger,
+      );
       this.checkTokenFlip(
         "title",
         key,
@@ -340,44 +434,65 @@ export class NavigationWiggleTripwire {
         scope,
         `${prevRow.titleSource}:${prevRow.title}`,
         `${nextRow.titleSource}:${nextRow.title}`,
+        1,
+        1,
+        nowMs,
+        trigger,
+      );
+      this.checkTokenFlip(
+        "reactions",
+        key,
+        nextRow.source,
+        scope,
+        effectiveReactionsToken(prevRow),
+        effectiveReactionsToken(nextRow),
+        prevRow.reactions?.length ?? 0,
+        nextRow.reactions?.length ?? 0,
         nowMs,
         trigger,
       );
     }
     for (const [key, nextRow] of next.threadRows) {
       if (previous.threadRows.has(key)) continue;
-      const prior = this.pending.get(`row:${key}`);
-      if (prior && nowMs >= prior.atMs && nowMs - prior.atMs <= this.windowMs) {
-        this.pending.delete(`row:${key}`);
-        this.emitWiggle(prior, 1, nowMs, trigger);
+      const priorDrop = this.pending.get(`drop:row:${key}`);
+      if (this.isLive(priorDrop, nowMs)) {
+        this.pending.delete(`drop:row:${key}`);
+        this.emitWiggle(priorDrop, 1, nowMs, trigger);
       } else {
         // Also check sub-agents if a row was recreated freshly right after dropping.
-        const priorSub = this.pending.get(`subagents:${key}`);
+        const priorSub = this.pending.get(`drop:subagents:${key}`);
         const count = effectiveSubAgentCount(nextRow);
-        if (priorSub && nowMs >= priorSub.atMs && nowMs - priorSub.atMs <= this.windowMs && count > priorSub.droppedValue) {
-          this.pending.delete(`subagents:${key}`);
+        if (this.isLive(priorSub, nowMs) && count > priorSub.intermediateValue) {
+          this.pending.delete(`drop:subagents:${key}`);
           this.emitWiggle(priorSub, count, nowMs, trigger);
         }
       }
+      this.recordPending(`rise:row:${key}`, "row", "bounce-back", key, nextRow.source, scope, 0, 1, nowMs, trigger);
     }
 
-    // 2. Directory rows: disappearance and reappearance.
+    // 2. Directory rows: disappearance, reappearance, and bounce-backs.
     for (const [key] of previous.directoryRows) {
       if (!next.directoryRows.has(key)) {
-        this.recordDrop(`directory:${key}`, "directory", `dir:${key}`, undefined, scope, 1, 0, nowMs, trigger);
+        const priorRise = this.pending.get(`rise:directory:${key}`);
+        if (this.isLive(priorRise, nowMs)) {
+          this.pending.delete(`rise:directory:${key}`);
+          this.emitWiggle(priorRise, 0, nowMs, trigger);
+        }
+        this.recordPending(`drop:directory:${key}`, "directory", "drop-restore", `dir:${key}`, undefined, scope, 1, 0, nowMs, trigger);
       }
     }
     for (const [key] of next.directoryRows) {
       if (previous.directoryRows.has(key)) continue;
-      const prior = this.pending.get(`directory:${key}`);
-      if (prior && nowMs >= prior.atMs && nowMs - prior.atMs <= this.windowMs) {
-        this.pending.delete(`directory:${key}`);
-        this.emitWiggle(prior, 1, nowMs, trigger);
+      const priorDrop = this.pending.get(`drop:directory:${key}`);
+      if (this.isLive(priorDrop, nowMs)) {
+        this.pending.delete(`drop:directory:${key}`);
+        this.emitWiggle(priorDrop, 1, nowMs, trigger);
       }
+      this.recordPending(`rise:directory:${key}`, "directory", "bounce-back", `dir:${key}`, undefined, scope, 0, 1, nowMs, trigger);
     }
   }
 
-  /** Exposed only for unit tests verifying bounded pending-drop retention. */
+  /** Exposed only for unit tests verifying bounded pending-transition retention. */
   pendingCount(): number {
     return this.pending.size;
   }
@@ -396,6 +511,7 @@ export class NavigationWiggleTripwire {
       capturedAtMs: Math.round(this.now()),
       total: this.total,
       countsByKind: { ...this.countsByKind },
+      countsByPattern: { ...this.countsByPattern },
       events,
     };
   }
@@ -405,6 +521,7 @@ export class NavigationWiggleTripwire {
     this.pending.clear();
     this.lastWarnAt.clear();
     this.countsByKind = emptyCountsByKind();
+    this.countsByPattern = emptyCountsByPattern();
     this.nextSlot = 0;
     this.ringSize = 0;
     this.total = 0;

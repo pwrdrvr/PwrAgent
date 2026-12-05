@@ -328,6 +328,21 @@ export class NavigationWindowQueries {
   }
 
   getSnapshot = (): NavigationWindowQueriesState => this.snapshot;
+  /**
+   * Read the live per-resource `(request, pendingSequence)` watermarks directly
+   * from active controller resources, without waiting for React commits or
+   * loading publishes.
+   */
+  snapshotReadSequences = (): Map<string, { request: NavigationQueryRequest; sequence: number }> => {
+    const reads = new Map<string, { request: NavigationQueryRequest; sequence: number }>();
+    for (const [id, resource] of this.resources) {
+      reads.set(id, {
+        request: resource.value.state.request,
+        sequence: resource.value.state.pendingSequence,
+      });
+    }
+    return reads;
+  };
   /** Base demand keys survive refreshes and continuations without reserialization. */
   matchesDemand(demand: ReturnType<typeof prepareNavigationDemand>, snapshot: NavigationWindowQueriesState): boolean {
     if (snapshot !== this.snapshot || demand.admissionError || this.resources.size !== demand.entries.size) return false;
@@ -919,10 +934,15 @@ export class NavigationWindowQueries {
       const childRowChange = resource.value.state.request.query.kind === "children"
         && (method === "thread/pin/added" || method === "thread/pin/removed"
           || metadataRowChange);
+      const reactionFilteredLensChange = method === "thread/reactions/updated"
+        && resource.value.state.request.query.kind === "lens"
+        && Boolean(resource.value.state.request.query.reactions);
       // An instance-only summary notice can discover new mounted children.
       // Its pending replacement cannot use the old membership to exclude a
       // subsequent metadata change to one of those newly discovered rows.
-      if (!childRowChange && !metadataRowChange && navigationInvalidationMayChangeMembership(method)) resource.membershipUncertain = true;
+      if (!childRowChange && !metadataRowChange && (reactionFilteredLensChange || navigationInvalidationMayChangeMembership(method))) {
+        resource.membershipUncertain = true;
+      }
       if (method === "thread/pullRequests/updated" || method === "navigation/remoteThreadPins/changed") resource.prAttachmentsUncertain = true;
       // Pinning moves a root between two independent directory queries. Its
       // old section must stop using it as an anchor before the next read,
@@ -1276,7 +1296,10 @@ export class NavigationWindowQueries {
           (request.query.kind === "children" && navigationIdentitiesEqual(request.query.parent, ref))
           || this.hasThreadDependency(dependencies, navigationIdentityKey(ref)));
       }
-      if (dependencies && !navigationInvalidationMayChangeMembership(method) && typeof params.threadId === "string") {
+      const reactionFilteredLensChange = method === "thread/reactions/updated"
+        && request.query.kind === "lens"
+        && Boolean(request.query.reactions);
+      if (dependencies && !reactionFilteredLensChange && !navigationInvalidationMayChangeMembership(method) && typeof params.threadId === "string") {
         const ref = { backend: event.backend, threadId: params.threadId,
           ownerInstanceId: event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined };
         if (request.query.kind === "children" && navigationIdentitiesEqual(request.query.parent, ref)) {
