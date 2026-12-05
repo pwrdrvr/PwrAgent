@@ -1,7 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { MaterializeDirectoryLaunchpadResponse } from "@pwragent/shared/contracts/agent";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import type {
+  FactoryAutopilotProjectSnapshot,
+  FactoryLocalProjectPolicy,
+} from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT,
@@ -119,6 +122,353 @@ export function semiAutoPolicyPrPrompt(options: {
     "Keep the diff limited to `.pwragent/factory.toml`. Commit the change, push the branch, open a pull request targeting the default branch, and attach the PR to this thread with `attach_thread_pull_request`.",
     "Run any lightweight repository validation checks if applicable, obtain independent managed review if required, and wait for CI using durable waits. Check `get_thread_status` (`prAutomation.reviewReadiness`) and `list_todos` before raising cards: if PwrAgent already raised an open `merge_pull_request` offer for the PR head, do not duplicate it. Otherwise, once ready, raise one `add_todo` with a stable key and `action.type=merge_pull_request` for the opened PR URL (omit unchecked items so the merge action is unblocked), or a keyed blocker to-do if you need my input — never merge automatically. Mention that fetching the default branch and refreshing Factory after merge activates `semi_auto`.",
   ].join("\n\n");
+}
+
+const AUTOPILOT_MODE_HELP: Record<"off" | "observe" | "semi_auto", string> = {
+  off: "Factory only shows proof. Nothing runs without you.",
+  observe: "Agents propose fixes and reviews in the Observe ledger. Nothing is pushed.",
+  semi_auto: "Agents fix CI, start reviews and push to their own branches. Merging always stays with you.",
+};
+
+type ReviewPolicyPreset = "every" | "risky" | "github";
+
+const REVIEW_POLICY_PRESET_OPTIONS: readonly SelectOption<ReviewPolicyPreset>[] = [
+  { value: "every", label: "Managed review on every PR" },
+  { value: "risky", label: "Managed review unless low-risk" },
+  { value: "github", label: "GitHub approval only" },
+];
+
+const DEFAULT_BACKEND_OPTIONS: readonly SelectOption<string>[] = [
+  { value: "codex", label: "Codex · this Mac" },
+  { value: "claude", label: "Claude Code · this Mac" },
+];
+
+function inferReviewPolicyPreset(snapshot: FactoryAutopilotProjectSnapshot): ReviewPolicyPreset {
+  const routing = snapshot.policy.riskRouting;
+  if (routing?.allowLowRiskFastPath === false) return "every";
+  if (routing?.allowGithubApprovedReady !== false && snapshot.policy.review.maxRounds === 0) return "github";
+  return "risky";
+}
+
+export function formatFactoryProjectTomlExport(snapshot: FactoryAutopilotProjectSnapshot): string {
+  const { policy } = snapshot;
+  const lines = [
+    "[autopilot]",
+    `mode = "${policy.autopilot.mode}"`,
+    `daily_spend_usd = ${policy.autopilot.dailySpendUsd}`,
+    `max_concurrent_runs = ${policy.autopilot.maxConcurrentRuns}`,
+  ];
+  if (policy.riskRouting) {
+    lines.push(
+      "",
+      "[risk_routing]",
+      `allow_low_risk_fast_path = ${policy.riskRouting.allowLowRiskFastPath !== false}`,
+      `allow_github_approved_ready = ${policy.riskRouting.allowGithubApprovedReady !== false}`,
+    );
+  }
+  if (policy.intake.linearTeam) {
+    lines.push("", "[intake]", `linear_team = "${policy.intake.linearTeam}"`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function FactoryLocalAutopilotPanel(props: {
+  projects: readonly FactoryProjectOption[];
+  selectedProject: FactoryProjectOption;
+  selectedPrNumber?: number;
+  snapshot?: FactoryAutopilotProjectSnapshot;
+  busy?: boolean;
+  error?: string;
+  backendOptions?: readonly SelectOption<string>[];
+  onSelectProject: (projectKey: string) => void;
+  onUpdateLocalPolicy: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void> | void;
+  onOpenBacklog: () => void;
+}) {
+  const {
+    projects,
+    selectedProject,
+    selectedPrNumber,
+    snapshot,
+    busy,
+    error,
+    onSelectProject,
+    onUpdateLocalPolicy,
+    onOpenBacklog,
+  } = props;
+  const projectSelectId = useId();
+  const reviewPolicySelectId = useId();
+  const backendSelectId = useId();
+  const [showLedger, setShowLedger] = useState(false);
+
+  const projectOptions = useMemo<SelectOption<string>[]>(
+    () => projects.map((project) => ({ value: project.key, label: project.label })),
+    [projects],
+  );
+
+  const backendOptions = useMemo<SelectOption<string>[]>(() => {
+    const base = props.backendOptions && props.backendOptions.length > 0
+      ? [...props.backendOptions]
+      : [...DEFAULT_BACKEND_OPTIONS];
+    const current = snapshot?.policy.preferredBackend;
+    if (current && !base.some((option) => option.value === current)) {
+      base.push({ value: current, label: current });
+    }
+    return base;
+  }, [props.backendOptions, snapshot?.policy.preferredBackend]);
+
+  const effectiveMode: "off" | "observe" | "semi_auto" = snapshot?.policy.autopilot.mode === "observe"
+    ? "observe"
+    : snapshot?.policy.autopilot.mode === "semi_auto" || snapshot?.policy.autopilot.mode === "enforce"
+      ? "semi_auto"
+      : "off";
+  const allowLowRisk = snapshot?.policy.riskRouting?.allowLowRiskFastPath !== false;
+  const allowGithubApproved = snapshot?.policy.riskRouting?.allowGithubApprovedReady !== false;
+  const reviewPreset: ReviewPolicyPreset = snapshot ? inferReviewPolicyPreset(snapshot) : "risky";
+  const preferredBackend = snapshot?.policy.preferredBackend || backendOptions[0]?.value || "codex";
+  const policySource = snapshot?.policySource
+    ?? snapshot?.policy.policySource
+    ?? (snapshot?.repoTomlFound || snapshot?.policy.source.found ? "repo" : "local");
+  const isRepoOverride = policySource === "repo" || Boolean(snapshot?.repoTomlFound) || Boolean(snapshot?.policy.source.found);
+
+  const applyPatch = (patch: FactoryLocalProjectPolicy) => {
+    void onUpdateLocalPolicy(selectedProject.key, patch);
+  };
+
+  return (
+    <div className="factory-ap-local" data-testid="factory-local-autopilot">
+      {error ? <p className="factory-banner" role="alert">{error}</p> : null}
+
+      <div className="factory-ap-field">
+        <div className="factory-ap-field__head">
+          <label htmlFor={projectSelectId}>Project</label>
+          <span
+            className="factory-ap-source-pill"
+            data-source={isRepoOverride ? "repo" : "local"}
+            data-testid="factory-policy-source"
+          >
+            {isRepoOverride ? "Repo .pwragent/factory.toml" : "Profile"}
+          </span>
+        </div>
+        <Select
+          id={projectSelectId}
+          aria-label="Autopilot project"
+          value={selectedProject.key}
+          options={projectOptions}
+          disabled={projectOptions.length <= 1}
+          onChange={onSelectProject}
+        />
+        <div className="factory-ap-help">
+          {selectedPrNumber !== undefined
+            ? `Defaults to the selected PR’s project (#${selectedPrNumber}).`
+            : "Applies to this project in your local profile."}
+        </div>
+      </div>
+
+      {isRepoOverride ? (
+        <p className="factory-ap-override-note" role="status">
+          Team override in <code>.pwragent/factory.toml</code> takes precedence over profile defaults.
+        </p>
+      ) : null}
+
+      <div className="factory-ap-field">
+        <span className="factory-ap-field__label">Mode</span>
+        <div
+          className="factory-segmented factory-segmented--wide"
+          role="radiogroup"
+          aria-label="Autopilot mode"
+        >
+          {([
+            ["off", "Off"],
+            ["observe", "Observe"],
+            ["semi_auto", "Semi-auto"],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={effectiveMode === value}
+              disabled={busy}
+              onClick={() => applyPatch({ autopilotMode: value })}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="factory-ap-help">{AUTOPILOT_MODE_HELP[effectiveMode]}</div>
+      </div>
+
+      <div className="factory-ap-field">
+        <label htmlFor={reviewPolicySelectId}>Review policy</label>
+        <Select
+          id={reviewPolicySelectId}
+          aria-label="Review policy"
+          value={reviewPreset}
+          options={REVIEW_POLICY_PRESET_OPTIONS}
+          disabled={busy}
+          onChange={(nextPreset) => {
+            if (nextPreset === "every") {
+              applyPatch({
+                riskRouting: {
+                  allowLowRiskFastPath: false,
+                  allowGithubApprovedReady: allowGithubApproved,
+                },
+                reviewPolicy: { maxRounds: 2 },
+              });
+            } else if (nextPreset === "github") {
+              applyPatch({
+                riskRouting: {
+                  allowLowRiskFastPath: allowLowRisk,
+                  allowGithubApprovedReady: true,
+                },
+                reviewPolicy: { maxRounds: 0 },
+              });
+            } else {
+              applyPatch({
+                riskRouting: {
+                  allowLowRiskFastPath: true,
+                  allowGithubApprovedReady: allowGithubApproved,
+                },
+                reviewPolicy: { maxRounds: 2 },
+              });
+            }
+          }}
+        />
+      </div>
+
+      <div className="factory-ap-toggle">
+        <button
+          type="button"
+          className="factory-switch"
+          role="switch"
+          aria-checked={allowLowRisk}
+          aria-label="Low-risk fast path"
+          disabled={busy}
+          onClick={() => applyPatch({
+            riskRouting: {
+              allowLowRiskFastPath: !allowLowRisk,
+              allowGithubApprovedReady: allowGithubApproved,
+            },
+          })}
+        />
+        <div>
+          <div className="factory-ap-toggle__title">Low-risk fast path</div>
+          <div className="factory-ap-help">
+            Docs- or tests-only PRs with green CI go straight to Ready to land.
+          </div>
+        </div>
+      </div>
+
+      <div className="factory-ap-toggle">
+        <button
+          type="button"
+          className="factory-switch"
+          role="switch"
+          aria-checked={allowGithubApproved}
+          aria-label="Allow GitHub approvals"
+          disabled={busy}
+          onClick={() => applyPatch({
+            riskRouting: {
+              allowLowRiskFastPath: allowLowRisk,
+              allowGithubApprovedReady: !allowGithubApproved,
+            },
+          })}
+        />
+        <div>
+          <div className="factory-ap-toggle__title">Allow GitHub approvals</div>
+          <div className="factory-ap-help">
+            PRs approved on GitHub at the current head route directly to Ready to land.
+          </div>
+        </div>
+      </div>
+
+      <div className="factory-ap-field">
+        <label htmlFor={backendSelectId}>Backend</label>
+        <Select
+          id={backendSelectId}
+          aria-label="Backend"
+          value={preferredBackend}
+          options={backendOptions}
+          disabled={busy}
+          onChange={(nextBackend) => applyPatch({ preferredBackend: nextBackend })}
+        />
+      </div>
+
+      {effectiveMode !== "off" && snapshot ? (
+        <div className="factory-ap-field">
+          <span className="factory-ap-field__label">Daily budget</span>
+          <div className="factory-ap-help factory-num">
+            ${snapshot.dailySpendCapUsd.toFixed(0)} per day · Today ${snapshot.todaySpendUsd.toFixed(2)}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="factory-ap-field">
+        <span className="factory-ap-field__label">Delivery loop</span>
+        <div className="factory-ap-help factory-ap-inline-action">
+          <span>Linear intake and WIP now live in</span>
+          <button
+            type="button"
+            className="button button--ghost factory-btn--sm"
+            onClick={onOpenBacklog}
+          >
+            Backlog
+          </button>
+        </div>
+      </div>
+
+      {snapshot ? (
+        <div className="factory-ap-ledger-wrap">
+          <button
+            type="button"
+            className="button button--ghost factory-btn--sm"
+            aria-expanded={showLedger}
+            onClick={() => setShowLedger((open) => !open)}
+          >
+            {showLedger ? "Hide Observe ledger" : `Observe ledger (${snapshot.observeEntries.length})`}
+          </button>
+          {showLedger ? (
+            <div className="factory-ap-ledger-body">
+              <dl className="factory-kv">
+                <dt>Window</dt><dd className="factory-num">{snapshot.observeSummary.windowDays} days</dd>
+                <dt>Merged</dt><dd className="factory-num">{snapshot.observeSummary.mergedCount}</dd>
+                <dt>Reverted</dt><dd className="factory-num">{snapshot.observeSummary.revertedCount}</dd>
+              </dl>
+              {snapshot.observeSummary.rows.length > 0 ? (
+                <ul className="factory-gate-list">
+                  {snapshot.observeSummary.rows.map((row) => (
+                    <li key={row.step}>
+                      <span>{row.label}</span>
+                      <span className="factory-context factory-num">
+                        {row.agreedPercent !== undefined ? `${row.agreedPercent}%` : row.wouldHaveSummary}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {snapshot.observeEntries.length === 0 ? (
+                <p className="factory-ap-help">No observe ledger entries recorded yet.</p>
+              ) : (
+                <ul className="factory-gate-list">
+                  {snapshot.observeEntries.slice(0, 12).map((entry) => (
+                    <li key={entry.id}>
+                      <span>
+                        {entry.prNumber !== undefined ? <strong>#{entry.prNumber}</strong> : null}
+                        {entry.prNumber !== undefined ? " · " : null}
+                        {entry.wouldHaveAction}: {entry.wouldHaveDetail}
+                      </span>
+                      <span className="factory-context">
+                        {entry.agreed === true ? "Agreed" : entry.agreed === false ? "Diverged" : "Pending"}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function FactoryPolicyPanel(props: {

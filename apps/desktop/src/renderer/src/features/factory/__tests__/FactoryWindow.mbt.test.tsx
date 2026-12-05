@@ -136,11 +136,12 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
     });
 
     render(<FactoryWindow />);
-    // Narrow to Aster via the v3 project scope menu.
+    // Narrow to Aster via the v3.1 project scope menu.
     const scopeTrigger = await screen.findByTestId("factory-scope");
     await act(async () => { fireEvent.click(scopeTrigger); });
-    const asterOption = await screen.findByRole("menuitemradio", { name: /^Aster\b/ });
-    await act(async () => { fireEvent.click(asterOption); });
+    const asterFilter = await screen.findByTestId("factory-scope-filter");
+    await act(async () => { fireEvent.change(asterFilter, { target: { value: "Aster" } }); });
+    await act(async () => { fireEvent.keyDown(asterFilter, { key: "Enter" }); });
     await screen.findByText(/Autopilot · Enforce/);
 
     // Switch to Board to select PR #1 (active run is in background) and trigger Pause.
@@ -152,8 +153,9 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
 
     // Switch immediately to Boreal while Aster's post-action snapshot is STILL in flight.
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
-    const borealOption = await screen.findByRole("menuitemradio", { name: /^Boreal\b/ });
-    await act(async () => { fireEvent.click(borealOption); });
+    const borealFilter = await screen.findByTestId("factory-scope-filter");
+    await act(async () => { fireEvent.change(borealFilter, { target: { value: "Boreal" } }); });
+    await act(async () => { fireEvent.keyDown(borealFilter, { key: "Enter" }); });
 
     // Titlebar MUST NOT keep showing Aster's "Enforce" / "$12.00" while Boreal is loading!
     expect(screen.queryByText(/Autopilot · Enforce/)).toBeNull();

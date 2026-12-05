@@ -277,8 +277,8 @@ export function compareFactoryNeedsPriority(
   a: { priority: number; isBot: boolean; hasOwningThread: boolean; updatedAt: number },
   b: { priority: number; isBot: boolean; hasOwningThread: boolean; updatedAt: number },
 ): number {
-  return a.priority - b.priority
-    || Number(a.isBot && !a.hasOwningThread) - Number(b.isBot && !b.hasOwningThread)
+  return Number(a.isBot && !a.hasOwningThread) - Number(b.isBot && !b.hasOwningThread)
+    || a.priority - b.priority
     || b.updatedAt - a.updatedAt;
 }
 

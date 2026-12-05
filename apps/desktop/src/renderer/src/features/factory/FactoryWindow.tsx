@@ -20,6 +20,7 @@ import type {
   FactoryAutopilotCommand,
   FactoryAutopilotMode,
   FactoryAutopilotProjectSnapshot,
+  FactoryLocalProjectPolicy,
 } from "@pwragent/shared/factory-autopilot";
 import { factoryInventorySyncInputs } from "@pwragent/shared/factory-projection";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
@@ -47,6 +48,7 @@ import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type { NativeVoiceApi } from "../../../../shared/native-voice";
 import { Select } from "../../components/Select";
 import { LightningIcon } from "../../icons";
+import { copyText } from "../../lib/copy-text";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
@@ -58,16 +60,13 @@ import {
   useOperatorFocusPublisher,
 } from "../native-voice/DirectorVoice";
 import { isNativeVoiceApi } from "../native-voice/NativeVoice";
-import {
-  useUnsavedSettingsGuard,
-  type ConfirmSettingsLeave,
-} from "../settings/UnsavedSettingsChanges";
+import { useUnsavedSettingsGuard } from "../settings/UnsavedSettingsChanges";
 import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
-import { FactoryDeliveryLoopPanel, useFactoryDeliveryLoop } from "./FactoryDeliveryLoopPanel";
+import { useFactoryDeliveryLoop } from "./FactoryDeliveryLoopPanel";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
-import { FactoryPolicyPanel } from "./FactoryPolicyPanel";
+import { FactoryLocalAutopilotPanel, formatFactoryProjectTomlExport } from "./FactoryPolicyPanel";
 import { FactoryPrSummariesContext } from "./FactoryPrChip";
 import { boardPreparationItems, FactoryPreparation } from "./FactoryPreparation";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
@@ -88,6 +87,7 @@ import { factoryPrSummaries } from "./factory-pr-summary";
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
+  isQuietNeedsItem,
   isTombstonePhase,
   nextOpenQueueItemId,
   partitionFactoryQueue,
@@ -121,12 +121,11 @@ import "./factory.css";
 const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   off: "Off",
   observe: "Observe",
-  semi_auto: "Semi",
+  semi_auto: "Semi-auto",
   enforce: "Enforce",
 };
 
 type FactoryOverlay = "policy" | "brief" | "mergeAll" | "keys" | "prepare" | null;
-type PolicySlideoverTab = "autopilot" | "loop" | "ledger";
 
 export const REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS = 150;
 
@@ -139,8 +138,9 @@ export function FactoryWindow() {
   const [retry, setRetry] = useState(0);
   const [listing, setListing] = useState(true);
   const [titlebarSnapshot, setTitlebarSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
+  const [anyAutopilotActive, setAnyAutopilotActive] = useState(false);
   const [overlay, setOverlay] = useState<FactoryOverlay>(null);
-  const [policyTab, setPolicyTab] = useState<PolicySlideoverTab>("autopilot");
+  const [autopilotTargetProjectKey, setAutopilotTargetProjectKey] = useState<string | undefined>(undefined);
   const [factoryFocus, setFactoryFocus] = useState<OperatorFocusSnapshot>(() => ({
     view: "factory",
     factory: { mode: "board" },
@@ -294,14 +294,22 @@ export function FactoryWindow() {
     }
   }, [overlay, unsaved]);
 
-  const openPolicyOverlay = useCallback((tab: PolicySlideoverTab = "autopilot") => {
-    if (overlay === "policy" && policyTab === tab) {
+  const openPolicyOverlay = useCallback((targetProjectKey?: string) => {
+    if (overlay === "policy" && targetProjectKey === undefined) {
       unsaved.confirmLeave(() => setOverlay(null));
       return;
     }
-    setPolicyTab(tab);
+    setAutopilotTargetProjectKey(targetProjectKey);
     setOverlay("policy");
-  }, [overlay, policyTab, unsaved]);
+  }, [overlay, unsaved]);
+
+  const markProjectTracked = useCallback((projectKey: string) => {
+    setProjects((prev) => prev?.map((row) => (
+      row.key === projectKey
+        ? { ...row, tracked: true, requiresRegistration: undefined }
+        : row
+    )));
+  }, []);
 
   return unsaved.provide(
     <main className="document-window factory-window" aria-label="Factory" data-testid="factory-window">
@@ -313,8 +321,8 @@ export function FactoryWindow() {
         <div className="activity-titlebar__spacer" />
         {registeredProjects.length > 0 ? (
           <div className="factory-titlebar-status">
-            {titlebarSnapshot ? (
-              <span className="factory-titlebar-spend">
+            {anyAutopilotActive && titlebarSnapshot ? (
+              <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
                 Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
               </span>
             ) : null}
@@ -325,7 +333,7 @@ export function FactoryWindow() {
               aria-haspopup="dialog"
               aria-expanded={overlay === "policy"}
               data-testid="factory-autopilot-pill"
-              onClick={() => openPolicyOverlay("autopilot")}
+              onClick={() => openPolicyOverlay()}
             >
               <span className="factory-mode-dot" aria-hidden="true" />
               Autopilot · {MODE_LABELS[mode]}
@@ -353,13 +361,16 @@ export function FactoryWindow() {
           adding={adding}
           added={added}
           overlay={overlay}
-          policyTab={policyTab}
+          autopilotTargetProjectKey={autopilotTargetProjectKey}
           setOverlay={setOverlay}
-          setPolicyTab={setPolicyTab}
           closeOverlay={closeOverlay}
           openPolicyOverlay={openPolicyOverlay}
-          confirmLeave={unsaved.confirmLeave}
-          onAutopilotSnapshot={setTitlebarSnapshot}
+          onRefreshProjects={refreshProjects}
+          onMarkProjectTracked={markProjectTracked}
+          onAutopilotSnapshot={(snapshot, anyOn) => {
+            setTitlebarSnapshot(snapshot);
+            setAnyAutopilotActive(anyOn);
+          }}
           onFactoryFocusChange={setFactoryFocus}
           onRegisterCommandRunner={registerBoardCommandRunner}
         />
@@ -455,13 +466,13 @@ function FactoryWorkspace(props: {
   adding?: AddProjectState;
   added?: { key: string };
   overlay: FactoryOverlay;
-  policyTab: PolicySlideoverTab;
+  autopilotTargetProjectKey?: string;
   setOverlay: (overlay: FactoryOverlay) => void;
-  setPolicyTab: (tab: PolicySlideoverTab) => void;
   closeOverlay: () => void;
-  openPolicyOverlay: (tab?: PolicySlideoverTab) => void;
-  confirmLeave?: ConfirmSettingsLeave;
-  onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined) => void;
+  openPolicyOverlay: (targetProjectKey?: string) => void;
+  onRefreshProjects: () => void;
+  onMarkProjectTracked: (projectKey: string) => void;
+  onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined, anyAutopilotActive: boolean) => void;
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
 }) {
@@ -481,7 +492,23 @@ function FactoryWorkspace(props: {
     }
     return "all";
   });
+  const [selectedProjectKeys, setSelectedProjectKeys] = useState<Set<string> | null>(() => {
+    if (props.added?.key && props.projects.some((p) => p.key === props.added?.key)) {
+      return new Set([props.added.key]);
+    }
+    if (initialPrefs.scope !== "all" && props.projects.some((p) => p.key === initialPrefs.scope)) {
+      return new Set([initialPrefs.scope]);
+    }
+    return null;
+  });
+  const [trackingProjectKey, setTrackingProjectKey] = useState<string | undefined>(undefined);
+  const [hideBotsByScope, setHideBotsByScope] = useState<Record<string, boolean>>(
+    () => initialPrefs.hideBotsByScope ?? {},
+  );
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [autopilotSelectedKey, setAutopilotSelectedKey] = useState<string | undefined>(undefined);
+  const [autopilotSavedLabel, setAutopilotSavedLabel] = useState<string | undefined>(undefined);
+  const [closingPrId, setClosingPrId] = useState<string | undefined>(undefined);
   const [recentProjectKeys, setRecentProjectKeys] = useState<string[]>(() => {
     const stored = readRecentFactoryProjectKeys();
     const initial = props.added?.key ?? (initialPrefs.scope !== "all" ? initialPrefs.scope : undefined);
@@ -534,16 +561,30 @@ function FactoryWorkspace(props: {
     if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
   }, []);
 
-  // Resolve valid scope (if selected project was removed, fall back to All projects).
-  const activeScope: "all" | string = scope === "all" || props.projects.some((p) => p.key === scope) ? scope : "all";
+  // Resolve valid scope (if selected project was removed, fall back to All tracked).
+  const activeSelectedKeys = useMemo(() => {
+    if (!selectedProjectKeys) return null;
+    const valid = new Set<string>();
+    for (const key of selectedProjectKeys) {
+      if (props.projects.some((p) => p.key === key)) valid.add(key);
+    }
+    if (valid.size === 0 || valid.size === props.projects.length) return null;
+    return valid;
+  }, [props.projects, selectedProjectKeys]);
+
+  const activeScope: "all" | string = activeSelectedKeys
+    ? (activeSelectedKeys.size === 1 ? [...activeSelectedKeys][0]! : "all")
+    : (scope === "all" || props.projects.some((p) => p.key === scope) ? scope : "all");
   const singleProject = activeScope === "all"
     ? undefined
     : props.projects.find((p) => p.key === activeScope);
   const primaryProject = singleProject ?? props.projects.find((p) => p.origin) ?? props.projects[0];
-  const scopedProjects = useMemo(
-    () => (singleProject ? [singleProject] : props.projects),
-    [props.projects, singleProject],
-  );
+  const scopedProjects = useMemo(() => {
+    if (activeSelectedKeys) {
+      return props.projects.filter((p) => activeSelectedKeys.has(p.key));
+    }
+    return singleProject ? [singleProject] : props.projects;
+  }, [activeSelectedKeys, props.projects, singleProject]);
   const projectByKey = useMemo(
     () => new Map(props.projects.map((p) => [p.key, p])),
     [props.projects],
@@ -585,6 +626,7 @@ function FactoryWorkspace(props: {
     if (!match) return;
     handledAddedRef.current = props.added;
     setScope(match.key);
+    setSelectedProjectKeys(new Set([match.key]));
     writeFactoryViewPreferences({ scope: match.key });
     if (online) void fleet.readProjects([match]);
   }, [fleet, online, props.added, props.projects]);
@@ -709,37 +751,35 @@ function FactoryWorkspace(props: {
     };
   }, [api?.onSettingsRuntimeChanged, api?.readSettings]);
 
-  // Load Autopilot policy snapshots for primary project (and sync inventory).
+  // Load Autopilot policy snapshots for every tracked project (so multi-project modes & riskRouting are truthful on cold open).
   const primaryProjectKey = primaryProject?.key;
   const primaryProjectOriginRepo = primaryProject?.origin
     ? `${primaryProject.origin.owner}/${primaryProject.origin.repository}`
     : undefined;
-  const activeAutopilotSnapshot = primaryProjectKey ? autopilotSnapshots[primaryProjectKey] : undefined;
 
   useEffect(() => {
-    props.onAutopilotSnapshot(activeAutopilotSnapshot);
-  }, [activeAutopilotSnapshot, props.onAutopilotSnapshot]);
-
-  useEffect(() => {
-    if (!props.autopilot || !primaryProjectKey) return undefined;
+    if (!props.autopilot || props.projects.length === 0) return undefined;
     let active = true;
-    void props.autopilot({
-      action: "snapshot",
-      projectKey: primaryProjectKey,
-      repository: primaryProjectOriginRepo,
-    }).then(
-      (result) => {
-        if (!active) return;
-        setAutopilotSnapshots((prev) => ({
-          ...prev,
-          [primaryProjectKey]: result as FactoryAutopilotProjectSnapshot,
-        }));
-        setAutopilotError(undefined);
-      },
-      () => undefined,
-    );
+    for (const project of props.projects) {
+      const repo = project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
+      void props.autopilot({
+        action: "snapshot",
+        projectKey: project.key,
+        repository: repo,
+      }).then(
+        (result) => {
+          if (!active) return;
+          setAutopilotSnapshots((prev) => ({
+            ...prev,
+            [project.key]: result as FactoryAutopilotProjectSnapshot,
+          }));
+          setAutopilotError(undefined);
+        },
+        () => undefined,
+      );
+    }
     return () => { active = false; };
-  }, [props.autopilot, primaryProjectKey, primaryProjectOriginRepo, autopilotRefreshNonce]);
+  }, [props.autopilot, props.projects, autopilotRefreshNonce]);
 
   // Sync observed inventory into Autopilot runs (zero extra GitHub queries).
   useEffect(() => {
@@ -776,7 +816,7 @@ function FactoryWorkspace(props: {
   const deliveryLoopState = useFactoryDeliveryLoop({
     command: props.deliveryLoop,
     projectKey: primaryProjectKey,
-    linearTeamKey: activeAutopilotSnapshot?.policy.intake.linearTeam,
+    linearTeamKey: primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.intake.linearTeam : undefined,
     refreshNonce: autopilotRefreshNonce,
   });
 
@@ -863,12 +903,14 @@ function FactoryWorkspace(props: {
     };
   }, [autopilotSnapshots, fleet.entriesByProject, props.autopilot, props.projects]);
 
-  const scopedQueueItems = useMemo(
-    () => (activeScope === "all"
+  const scopedQueueItems = useMemo(() => {
+    if (activeSelectedKeys) {
+      return allQueueItems.filter((item) => activeSelectedKeys.has(item.projectKey));
+    }
+    return activeScope === "all"
       ? allQueueItems
-      : allQueueItems.filter((item) => item.projectKey === activeScope)),
-    [activeScope, allQueueItems],
-  );
+      : allQueueItems.filter((item) => item.projectKey === activeScope);
+  }, [activeScope, activeSelectedKeys, allQueueItems]);
 
   const snoozeRepoKeyForItem = useCallback((item: FactoryQueueItem): string | undefined => {
     const fromUrl = item.row.pr?.url ? canonicalRepositoryKeyFromPrUrl(item.row.pr.url) : undefined;
@@ -949,9 +991,50 @@ function FactoryWorkspace(props: {
     localInstanceId: federationTodos.localInstanceId,
   });
 
+  const referenceNow = useMemo(() => {
+    let latest = 0;
+    for (const project of scopedProjects) {
+      const observed = fleet.entriesByProject.get(project.key)?.inventory?.authority.observedAt;
+      if (observed && observed > latest) latest = observed;
+    }
+    return latest > 0 ? latest : snoozeClockNow;
+  }, [fleet.entriesByProject, scopedProjects, snoozeClockNow]);
+
+  const hideBots = Boolean(hideBotsByScope[activeScope]);
+
+  const handleToggleHideBots = useCallback((nextHide: boolean) => {
+    setHideBotsByScope((prev) => {
+      const next = { ...prev, [activeScope]: nextHide };
+      writeFactoryViewPreferences({ hideBotsByScope: next });
+      return next;
+    });
+  }, [activeScope]);
+
+  const visibleRailOrder = useMemo(() => {
+    const visibleNeeds = partition.needs.filter((item) => {
+      const rt = effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow);
+      const isTomb = isTombstonePhase(rt?.phase);
+      if (!isTomb && isQuietNeedsItem(item, referenceNow)) return false;
+      if (hideBots && item.isBot) return false;
+      return true;
+    });
+    return [...partition.ready, ...visibleNeeds];
+  }, [hideBots, mergedRuntimeById, partition.needs, partition.ready, referenceNow, snoozeClockNow]);
+
+  const hasMultipleVisibleRepos = useMemo(() => {
+    const repos = new Set<string>();
+    for (const item of scopedQueueItems) {
+      if (item.section === "ready" || item.section === "needs_you") {
+        repos.add(item.projectKey);
+        if (repos.size > 1) return true;
+      }
+    }
+    return false;
+  }, [scopedQueueItems]);
+
   const openQueueCount = useMemo(
-    () => partition.railOrder.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)).length,
-    [mergedRuntimeById, partition.railOrder, snoozeClockNow],
+    () => visibleRailOrder.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)).length,
+    [mergedRuntimeById, snoozeClockNow, visibleRailOrder],
   );
 
   const openReadyItems = useMemo(
@@ -1012,14 +1095,16 @@ function FactoryWorkspace(props: {
   }, [activeScope, deliveryLoopState.snapshot]);
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
 
-  // Keep selectedQueueId pointing at a valid rail item (defaults to first rail item).
+  // Keep selectedQueueId pointing at a valid rail item (defaults to first visible rail item).
   const activeQueueItem = useMemo(() => {
     if (selectedQueueId && itemById.has(selectedQueueId)) {
       const found = itemById.get(selectedQueueId);
-      if (found && partition.railOrder.some((entry) => entry.id === found.id)) return found;
+      if (found && partition.railOrder.some((entry) => entry.id === found.id)) {
+        if (!hideBots || !found.isBot) return found;
+      }
     }
-    return partition.railOrder[0];
-  }, [itemById, partition.railOrder, selectedQueueId]);
+    return visibleRailOrder[0] ?? partition.railOrder[0];
+  }, [hideBots, itemById, partition.railOrder, selectedQueueId, visibleRailOrder]);
 
   const boardSelectedPrRef = useRef<{ projectKey: string; prNumber: number } | undefined>(undefined);
   const activeBoardItem = useMemo(() => {
@@ -1040,6 +1125,46 @@ function FactoryWorkspace(props: {
     return undefined;
   }, [boardSelectedRowKey, itemByRowKey, scopedQueueItems]);
   const activeDrawerItem = homeView === "queue" ? activeQueueItem : homeView === "board" ? activeBoardItem : undefined;
+
+  // Bind titlebar & Autopilot default project to the currently selected PR's project (never silently locked to first repo).
+  const selectedPrProject = useMemo(
+    () => (activeDrawerItem ? projectByKey.get(activeDrawerItem.projectKey) : undefined)
+      ?? singleProject
+      ?? primaryProject,
+    [activeDrawerItem, primaryProject, projectByKey, singleProject],
+  );
+  const selectedPrAutopilotSnapshot = selectedPrProject ? autopilotSnapshots[selectedPrProject.key] : undefined;
+  const anyTrackedAutopilotActive = useMemo(
+    () => props.projects.some((project) => {
+      const mode = autopilotSnapshots[project.key]?.policy.autopilot.mode;
+      return Boolean(mode && mode !== "off");
+    }),
+    [autopilotSnapshots, props.projects],
+  );
+
+  useEffect(() => {
+    props.onAutopilotSnapshot(selectedPrAutopilotSnapshot, anyTrackedAutopilotActive);
+  }, [anyTrackedAutopilotActive, props.onAutopilotSnapshot, selectedPrAutopilotSnapshot]);
+
+  // Reset Autopilot drawer project selector whenever the slide-over opens fresh.
+  const prevOverlayRef = useRef<FactoryOverlay>(props.overlay);
+  useEffect(() => {
+    if (props.overlay === "policy" && prevOverlayRef.current !== "policy") {
+      setAutopilotSelectedKey(props.autopilotTargetProjectKey);
+      setAutopilotSavedLabel(undefined);
+    }
+    prevOverlayRef.current = props.overlay;
+  }, [props.autopilotTargetProjectKey, props.overlay]);
+
+  const effectiveAutopilotProject = useMemo(
+    () => (autopilotSelectedKey ? projectByKey.get(autopilotSelectedKey) : undefined)
+      ?? selectedPrProject
+      ?? primaryProject,
+    [autopilotSelectedKey, primaryProject, projectByKey, selectedPrProject],
+  );
+  const effectiveAutopilotSnapshot = effectiveAutopilotProject
+    ? autopilotSnapshots[effectiveAutopilotProject.key]
+    : undefined;
 
   // Auto-load PR detail (changed files + exact check receipts) for the selected item when missing.
   const activeDrawerKey = activeDrawerItem?.id;
@@ -1173,7 +1298,7 @@ function FactoryWorkspace(props: {
   }, [activeQueueItem, clearArmed, partition.railOrder]);
 
   const stepQueue = useCallback((delta: 1 | -1) => {
-    const order = partition.railOrder;
+    const order = visibleRailOrder;
     if (order.length === 0) return;
     const currentIndex = activeQueueItem ? order.findIndex((item) => item.id === activeQueueItem.id) : -1;
     const nextIndex = currentIndex === -1
@@ -1191,15 +1316,16 @@ function FactoryWorkspace(props: {
       rowEl.focus({ preventScroll: true });
       rowEl.scrollIntoView?.({ block: "nearest" });
     }
-  }, [activeQueueItem, clearArmed, partition.railOrder]);
+  }, [activeQueueItem, clearArmed, visibleRailOrder]);
 
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);
-    if (picked?.requiresRegistration) {
+    if (picked?.requiresRegistration && !picked.tracked) {
       props.adding?.addPath(picked.path);
       return;
     }
     setScope(nextScope);
+    setSelectedProjectKeys(nextScope === "all" ? null : new Set([nextScope]));
     writeFactoryViewPreferences({ scope: nextScope });
     if (nextScope !== "all") {
       setRecentProjectKeys(recordRecentFactoryProjectKey(nextScope));
@@ -1216,6 +1342,122 @@ function FactoryWorkspace(props: {
       void fleet.readProjects(targets);
     }
   }, [fleet, online, props.adding, props.pickerProjects, props.projects]);
+
+  const handleToggleScopeProject = useCallback((projectKey: string, included: boolean) => {
+    const current = new Set<string>(
+      activeSelectedKeys
+        ? activeSelectedKeys
+        : props.projects.map((p) => p.key),
+    );
+    if (included) current.add(projectKey);
+    else current.delete(projectKey);
+    if (current.size === 0) {
+      const fallbackKey = selectedPrProject?.key ?? props.projects[0]?.key;
+      if (fallbackKey) current.add(fallbackKey);
+    }
+    const isAll = current.size === props.projects.length;
+    const nextScope: "all" | string = isAll ? "all" : current.size === 1 ? [...current][0]! : "all";
+    setSelectedProjectKeys(isAll ? null : current);
+    setScope(nextScope);
+    writeFactoryViewPreferences({ scope: nextScope });
+    setPinnedRailOrder(undefined);
+    if (included && online) {
+      const target = projectByKey.get(projectKey);
+      if (target) void fleet.readProjects([target]);
+    }
+  }, [activeSelectedKeys, fleet, online, projectByKey, props.projects, selectedPrProject?.key]);
+
+  const handleTrackSidebarProject = useCallback((project: FactoryProjectOption) => {
+    if (trackingProjectKey) return;
+    if ((project.requiresRegistration && project.tracked !== false) || !props.autopilot) {
+      props.adding?.addPath(project.path);
+      return;
+    }
+    setTrackingProjectKey(project.key);
+    void props.autopilot({
+      action: "set_project_tracking",
+      projectKey: project.key,
+      tracked: true,
+    }).then(
+      () => {
+        props.onMarkProjectTracked(project.key);
+        setSelectedProjectKeys((prev) => {
+          if (!prev) return null;
+          const next = new Set(prev);
+          next.add(project.key);
+          return next;
+        });
+        const trackedProject: FactoryProjectOption = { ...project, tracked: true, requiresRegistration: undefined };
+        if (online) void fleet.readProjects([trackedProject]);
+        props.onRefreshProjects();
+        showToast(`Tracked ${project.label}`);
+      },
+      (cause) => {
+        setAutopilotError(cause instanceof Error ? cause.message : `Could not track ${project.label}.`);
+      },
+    ).finally(() => {
+      setTrackingProjectKey(undefined);
+    });
+  }, [fleet, online, props, showToast, trackingProjectKey]);
+
+  const handleUpdateLocalPolicy = useCallback(async (projectKey: string, patch: FactoryLocalProjectPolicy) => {
+    if (!props.autopilot) return;
+    setAutopilotBusy(true);
+    setAutopilotError(undefined);
+    try {
+      const result = await props.autopilot({
+        action: "update_local_policy",
+        projectKey,
+        patch,
+      }) as FactoryAutopilotProjectSnapshot | undefined;
+      if (result && typeof result.projectKey === "string") {
+        setAutopilotSnapshots((prev) => ({
+          ...prev,
+          [projectKey]: result,
+        }));
+      }
+      const label = projectByKey.get(projectKey)?.label ?? "profile";
+      setAutopilotSavedLabel(`✓ Saved to profile · ${label}`);
+    } catch (cause) {
+      setAutopilotError(cause instanceof Error ? cause.message : "Could not save project policy.");
+    } finally {
+      setAutopilotBusy(false);
+    }
+  }, [projectByKey, props.autopilot]);
+
+  const handleCloseBotPr = useCallback((item: FactoryQueueItem) => {
+    const pr = item.row.pr;
+    if (!pr || closingPrId) return;
+    if (!props.autopilot) {
+      if (pr.url) openExternalUrl(pr.url);
+      return;
+    }
+    setClosingPrId(item.id);
+    setAutopilotError(undefined);
+    void props.autopilot({
+      action: "close_pr_and_settle",
+      projectKey: item.projectKey,
+      runId: item.row.run?.id,
+      prNumber: pr.number,
+      prUrl: pr.url,
+      settleThread: false,
+    }).then(
+      () => {
+        patchRuntime(item.id, {
+          phase: "sent",
+          tombLabel: "PR closed",
+          liveLabel: `Closed #${pr.number} on GitHub`,
+        });
+        showToast(`Closed #${pr.number}`);
+        scheduleAutoAdvance(item.id);
+      },
+      (cause) => {
+        setAutopilotError(cause instanceof Error ? cause.message : `Could not close #${pr.number}.`);
+      },
+    ).finally(() => {
+      setClosingPrId(undefined);
+    });
+  }, [closingPrId, patchRuntime, props.autopilot, scheduleAutoAdvance, showToast]);
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
     homeViewRef.current = nextView;
@@ -1542,7 +1784,7 @@ function FactoryWorkspace(props: {
       void fleet.readPrDetail({ project: primaryProject, prNumber, compare });
     },
     onTogglePolicy: (show) => {
-      if (show) props.openPolicyOverlay("autopilot");
+      if (show) props.openPolicyOverlay();
       else props.closeOverlay();
     },
     onFactoryFocusChange: props.onFactoryFocusChange,
@@ -1580,6 +1822,9 @@ function FactoryWorkspace(props: {
       ? item.row.branch.workItem.number
       : undefined;
 
+    const itemAutopilotMode = autopilotSnapshots[item.projectKey]?.policy.autopilot.mode;
+    const itemAutopilotOff = Boolean(props.autopilot) && (!itemAutopilotMode || itemAutopilotMode === "off");
+
     return (
       <FactoryDecisionDrawer
         key={item.id}
@@ -1587,7 +1832,7 @@ function FactoryWorkspace(props: {
         queueItem={item}
         queueRuntime={rt}
         projectLabel={item.projectLabel}
-        showRepo={activeScope === "all"}
+        showRepo={hasMultipleVisibleRepos}
         closable={closable}
         evidence={detail?.evidence ?? item.evidence}
         expected={detail?.expected}
@@ -1611,6 +1856,10 @@ function FactoryWorkspace(props: {
         taskStarter={canStart && api && project ? () => factoryTaskStarter(api, project) : undefined}
         mergePullRequest={props.mergePr}
         markPullRequestReady={props.markReadyPr}
+        onClosePr={item.isBot && item.row.pr?.lifecycle === "open" ? () => handleCloseBotPr(item) : undefined}
+        closePrBusy={closingPrId === item.id}
+        autopilotOff={itemAutopilotOff}
+        onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
         feedbackOpen={feedbackOpen}
         onFeedbackOpenChange={setFeedbackOpen}
         onMergeStart={() => patchRuntime(item.id, { phase: "merging", error: undefined, currentHeadOid: undefined })}
@@ -1758,6 +2007,7 @@ function FactoryWorkspace(props: {
         <h1 className="factory-sr">Factory board</h1>
         <FactoryViewBar
           scope={activeScope}
+          selectedProjectKeys={activeSelectedKeys ?? undefined}
           projects={props.pickerProjects}
           projectItemCounts={projectItemCounts}
           projectReviewCounts={projectReviewCounts}
@@ -1767,6 +2017,9 @@ function FactoryWorkspace(props: {
           scopeOpen={scopeOpen}
           onToggleScopeMenu={setScopeOpen}
           onSelectScope={handleSelectScope}
+          onToggleScopeProject={handleToggleScopeProject}
+          onTrackProject={handleTrackSidebarProject}
+          trackingProjectKey={trackingProjectKey}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
           homeView={homeView}
@@ -1798,9 +2051,12 @@ function FactoryWorkspace(props: {
             <div className="factory-split">
               <FactoryQueueRail
                 partition={partition}
-                showRepo={activeScope === "all"}
+                showRepo={hasMultipleVisibleRepos}
                 selectedId={activeQueueItem?.id}
                 runtime={mergedRuntimeById}
+                hideBots={hideBots}
+                onToggleHideBots={handleToggleHideBots}
+                referenceNow={referenceNow}
                 failedProjects={failedProjects.filter((f) => activeScope === "all" || f.projectKey === activeScope)}
                 onRetryProject={(key) => {
                   const project = projectByKey.get(key);
@@ -1810,6 +2066,10 @@ function FactoryWorkspace(props: {
                 onMergeAll={() => props.setOverlay("mergeAll")}
                 onJumpBoard={(subView) => {
                   handleSelectBoardViewMode(subView);
+                  handleSelectHomeView("board");
+                }}
+                onAdoptDraft={(draft) => {
+                  setBoardSelectedRowKey(draft.row.key);
                   handleSelectHomeView("board");
                 }}
                 rowRefs={rowRefs}
@@ -1939,11 +2199,24 @@ function FactoryWorkspace(props: {
               startHostOptions={federationTodos.startHostOptions}
               deliveryLoopSnapshot={deliveryLoopState.snapshot}
               deliveryLoopBusy={deliveryLoopState.busy}
+              deliveryLoopProject={primaryProject}
+              linearTeamKey={autopilotSnapshots[primaryProjectKey ?? ""]?.policy.intake.linearTeam}
+              onChangeLinearTeam={primaryProjectKey && props.autopilot
+                ? (teamKey) => {
+                  void handleUpdateLocalPolicy(primaryProjectKey, { linearTeam: teamKey });
+                }
+                : undefined}
+              onJumpToPr={(prNumber) => {
+                const match = allQueueItems.find((entry) => entry.row.pr?.number === prNumber);
+                if (match) {
+                  setSelectedQueueId(match.id);
+                  handleSelectHomeView("queue");
+                }
+              }}
               onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               desktopApi={api ?? undefined}
               onPromoteToBrief={canStart && props.submit ? handlePromoteBacklogToBrief : undefined}
               onOpenThread={(ref) => void props.openThread(ref)}
-              onOpenDeliveryLoopSettings={() => props.openPolicyOverlay("loop")}
               onTodosRefresh={federationTodos.sharedTodos.refresh}
               threadStalenessByKey={factoryThreadStalenessByKey}
             />
@@ -2024,79 +2297,54 @@ function FactoryWorkspace(props: {
           </FactorySlideover>
         ) : null}
 
-        {props.overlay === "policy" ? (
+        {props.overlay === "policy" && effectiveAutopilotProject ? (
           <FactorySlideover
-            title="Autopilot & delivery"
+            title="Autopilot"
             titleId="factory-policy-title"
             testId="factory-policy-slideover"
             onClose={props.closeOverlay}
-            headerTabs={(
-              <div className="factory-slideover__tabbar" role="tablist" aria-label="Autopilot sections">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={props.policyTab === "autopilot"}
-                  onClick={() => props.setPolicyTab("autopilot")}
-                >
-                  Autopilot
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={props.policyTab === "loop"}
-                  onClick={() => props.setPolicyTab("loop")}
-                >
-                  Delivery loop
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={props.policyTab === "ledger"}
-                  onClick={() => props.setPolicyTab("ledger")}
-                >
-                  Observe ledger
-                </button>
-              </div>
+            footer={(
+              <>
+                <span className={autopilotSavedLabel ? "factory-ap-saved" : undefined} data-testid="factory-ap-save-status">
+                  {autopilotSavedLabel ?? "Changes save to this profile immediately."}
+                </span>
+                <span className="factory-sheet__spacer" />
+                {effectiveAutopilotSnapshot ? (
+                  <button
+                    type="button"
+                    className="button button--ghost factory-btn--sm"
+                    onClick={() => {
+                      void copyText(formatFactoryProjectTomlExport(effectiveAutopilotSnapshot)).then(
+                        () => showToast(`Copied .pwragent/factory.toml for ${effectiveAutopilotProject.label}`),
+                        () => undefined,
+                      );
+                    }}
+                  >
+                    Export .pwragent/factory.toml…
+                  </button>
+                ) : null}
+              </>
             )}
           >
-            {props.policyTab === "loop" ? (
-              deliveryLoopState.snapshot ? (
-                <FactoryDeliveryLoopPanel
-                  key={deliveryLoopState.snapshot.projectKey}
-                  projectLabel={primaryProject?.label ?? "this project"}
-                  snapshot={deliveryLoopState.snapshot}
-                  busy={deliveryLoopState.busy}
-                  error={deliveryLoopState.error}
-                  onCommand={deliveryLoopState.runCommand}
-                />
-              ) : (
-                <p className="factory-context">
-                  {props.deliveryLoop ? "Loading delivery loop…" : "Delivery loop is not configured for this project."}
-                </p>
-              )
-            ) : activeAutopilotSnapshot ? (
-              props.policyTab === "ledger" ? (
-                <ObserveLedgerSummary snapshot={activeAutopilotSnapshot} />
-              ) : (
-                <FactoryPolicyPanel
-                  embedded
-                  origin={primaryProject?.origin}
-                  project={primaryProject}
-                  api={api ?? undefined}
-                  snapshot={activeAutopilotSnapshot}
-                  onOpenDecisions={api?.listThreadTodos ? () => {
-                    const leave = () => {
-                      props.setOverlay(null);
-                      handleSelectHomeView("backlog");
-                    };
-                    if (props.confirmLeave) props.confirmLeave(leave);
-                    else leave();
-                  } : undefined}
-                />
-              )
-            ) : (
-              <p className="factory-context">Loading project policy…</p>
-            )}
+            <FactoryLocalAutopilotPanel
+              projects={props.projects}
+              selectedProject={effectiveAutopilotProject}
+              selectedPrNumber={activeDrawerItem?.projectKey === effectiveAutopilotProject.key
+                ? activeDrawerItem.row.pr?.number
+                : undefined}
+              snapshot={effectiveAutopilotSnapshot}
+              busy={autopilotBusy}
+              error={autopilotError}
+              onSelectProject={(nextKey) => {
+                setAutopilotSelectedKey(nextKey);
+                setAutopilotSavedLabel(undefined);
+              }}
+              onUpdateLocalPolicy={handleUpdateLocalPolicy}
+              onOpenBacklog={() => {
+                props.closeOverlay();
+                handleSelectHomeView("backlog");
+              }}
+            />
           </FactorySlideover>
         ) : null}
 
@@ -2148,38 +2396,6 @@ function FactoryWorkspace(props: {
         {toast ? <div className="factory-toast" role="status">{toast}</div> : null}
       </div>
     </FactoryPrSummariesContext.Provider>
-  );
-}
-
-function ObserveLedgerSummary({ snapshot }: { snapshot: FactoryAutopilotProjectSnapshot }) {
-  const { observeSummary, observeEntries } = snapshot;
-  return (
-    <div className="factory-ledger-summary">
-      <dl className="factory-kv">
-        <dt>Window</dt><dd className="factory-num">{observeSummary.windowDays} days</dd>
-        <dt>Merged</dt><dd className="factory-num">{observeSummary.mergedCount}</dd>
-        <dt>Reverted</dt><dd className="factory-num">{observeSummary.revertedCount}</dd>
-        <dt>Spend</dt><dd className="factory-num">${observeSummary.spendUsd.toFixed(2)} of ${observeSummary.capUsd.toFixed(0)}</dd>
-      </dl>
-      {observeEntries.length === 0 ? (
-        <p className="factory-context">No observe ledger entries recorded yet.</p>
-      ) : (
-        <ul className="factory-gate-list">
-          {observeEntries.slice(0, 20).map((entry) => (
-            <li key={entry.id}>
-              <span>
-                {entry.prNumber !== undefined ? <strong>#{entry.prNumber}</strong> : null}
-                {entry.prNumber !== undefined ? " · " : null}
-                {entry.wouldHaveAction}: {entry.wouldHaveDetail}
-              </span>
-              <span className="factory-context">
-                {entry.agreed === true ? "Agreed" : entry.agreed === false ? "Diverged" : "Pending"}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
   );
 }
 

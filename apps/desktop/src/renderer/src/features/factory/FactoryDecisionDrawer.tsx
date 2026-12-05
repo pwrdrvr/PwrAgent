@@ -64,7 +64,7 @@ import {
   readFactoryHandoffs,
   rememberFactoryHandoff,
 } from "./factory-handoffs";
-import { landingRisk, RISK_LABELS, type RiskBand } from "./factory-landing-risk";
+import { landingRisk } from "./factory-landing-risk";
 import type { factoryTaskStarter } from "./factory-start-task";
 import { FactoryDispatchAction } from "./FactoryDispatchAction";
 import {
@@ -158,6 +158,10 @@ export function FactoryDecisionDrawer(props: {
   onMethodChange?: (method: "squash" | "merge" | "rebase") => void;
   onNextItem?: () => void;
   onRevertBrief?: () => void;
+  onClosePr?: () => void;
+  closePrBusy?: boolean;
+  autopilotOff?: boolean;
+  onSetupSemiAuto?: () => void;
   feedbackOpen?: boolean;
   onFeedbackOpenChange?: (open: boolean) => void;
 }) {
@@ -693,6 +697,11 @@ export function FactoryDecisionDrawer(props: {
             <span className="factory-mono" title={currentHeadOid}>@ {currentHeadOid.slice(0, 7)}</span>
           ) : null}
           {contextInfo.issueKey ? <code className="factory-mono">{contextInfo.issueKey}</code> : null}
+          {derivedQueueItem.isBot ? (
+            <span className="factory-bot-pill">
+              bot{derivedQueueItem.author ? ` · ${derivedQueueItem.author.replace(/\[bot\]$/i, "")}` : ""}
+            </span>
+          ) : null}
           {derivedQueueItem.hostLabel ? (
             <span className="factory-rail-host" data-live={derivedQueueItem.live ? "true" : "false"}>
               {derivedQueueItem.hostLabel}
@@ -759,6 +768,10 @@ export function FactoryDecisionDrawer(props: {
           onRecheck={handleRecheckEvidence}
           onNextItem={props.onNextItem}
           onRevertBrief={props.onRevertBrief}
+          onClosePr={props.onClosePr}
+          closePrBusy={props.closePrBusy}
+          autopilotOff={props.autopilotOff}
+          onSetupSemiAuto={props.onSetupSemiAuto}
         />
 
         {navigationError ? (
@@ -785,6 +798,7 @@ export function FactoryDecisionDrawer(props: {
         >
           <OverviewTabPanel
             row={row}
+            queueItem={derivedQueueItem}
             evidence={evidence}
             change={props.change}
             currentHeadOid={currentHeadOid}
@@ -829,6 +843,7 @@ export function FactoryDecisionDrawer(props: {
           <EvidenceTabPanel
             row={row}
             evidence={evidence}
+            change={props.change}
             revision={revision}
             expected={expected}
             moved={moved}
@@ -868,6 +883,7 @@ export function FactoryDecisionDrawer(props: {
 
 function OverviewTabPanel(props: {
   row: FactoryRow;
+  queueItem: FactoryQueueItem;
   evidence?: FactoryEvidenceSnapshot;
   change?: FactoryChangeSummary;
   currentHeadOid?: string;
@@ -897,7 +913,7 @@ function OverviewTabPanel(props: {
   onApproveCommit?: () => void;
   onOpenThread: (reference: string) => void;
 }) {
-  const { row, evidence } = props;
+  const { row } = props;
   const run = row.run;
 
   const showReceiptOpenButton = Boolean(
@@ -1008,12 +1024,8 @@ function OverviewTabPanel(props: {
         </section>
       ) : null}
 
-      {row.pr && props.change ? (
-        <LandingRiskSection
-          change={props.change}
-          evidence={evidence}
-          rollupPassed={!!evidence && rollupPassedAtHead(row.pr, evidence)}
-        />
+      {row.pr ? (
+        <LandingRiskSection risk={props.queueItem.rollbackRisk} />
       ) : null}
     </>
   );
@@ -1046,6 +1058,7 @@ function SeatDetailsNote({ seats }: { seats: NonNullable<FactoryRun["seats"]> })
 function EvidenceTabPanel(props: {
   row: FactoryRow;
   evidence?: FactoryEvidenceSnapshot;
+  change?: FactoryChangeSummary;
   revision?: { headOid?: string; baseOid?: string };
   expected?: FactoryRevision;
   moved: boolean;
@@ -1144,6 +1157,17 @@ function EvidenceTabPanel(props: {
             heading="Reviews & observations"
           />
         ) : null}
+
+        {row.pr && props.change ? (() => {
+          const score = landingRisk(props.change, evidence, !!evidence && rollupPassedAtHead(row.pr, evidence));
+          const low = score.range.low.toFixed(2);
+          const high = score.range.high.toFixed(2);
+          return (
+            <p className="factory-evidence-score" data-testid="factory-raw-landing-score">
+              Model landing score {low === high ? low : `${low}–${high}`} of 3 (raw evidence; the Rollback &amp; risk tile is the decision surface).
+            </p>
+          );
+        })() : null}
 
         {row.branch ? (
           <div className="factory-sect">
@@ -1533,67 +1557,22 @@ function PostMergeSection({ run }: { run: FactoryRun }) {
   );
 }
 
-const BAND_LABEL: Record<RiskBand, string> = { low: "Low", medium: "Medium", high: "High" };
-
 function LandingRiskSection(props: {
-  change: FactoryChangeSummary;
-  evidence?: FactoryEvidenceSnapshot;
-  rollupPassed: boolean;
+  risk: FactoryQueueItem["rollbackRisk"];
 }) {
-  const risk = landingRisk(props.change, props.evidence, props.rollupPassed);
-  const [lower, upper] = risk.range.bands;
-  const band = lower === upper ? BAND_LABEL[lower] : `${BAND_LABEL[lower]} to ${BAND_LABEL[upper].toLowerCase()}`;
-  const low = risk.range.low.toFixed(2);
-  const high = risk.range.high.toFixed(2);
-  const leftPct = Math.max(0, Math.min(100, (risk.range.low / 3) * 100));
-  const widthPct = Math.max(4, Math.min(100 - leftPct, ((risk.range.high - risk.range.low) / 3) * 100));
-
+  const { risk } = props;
   return (
     <section className="factory-sect factory-risk-card" aria-label="Landing risk">
-      <div className="factory-sect__h">
-        <h3>Landing risk</h3>
-        <span className="factory-sect__aside factory-num">
-          {low === high ? low : `${low}–${high}`} of 3
-        </span>
+      <div className="factory-risk-head">
+        <h3 className="factory-risk-head__eyebrow">Landing risk</h3>
+        <strong className="factory-risk-head__word" data-tone={risk.tone}>{risk.word}</strong>
+        <span className="factory-risk-head__value">{risk.value}</span>
       </div>
-      <div className="factory-risk-band">
-        <strong>{band}</strong>
-        <span>Score {low === high ? low : `${low} to ${high}`} of 3</span>
-      </div>
-      <div
-        className="factory-risk__scale"
-        role="img"
-        aria-label={`Risk range ${low} to ${high} of 3`}
-      >
-        <span
-          className="factory-risk__range"
-          style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-        />
-      </div>
-      <div className="factory-risk__ticks" aria-hidden="true">
-        <span>Low</span>
-        <span>Medium</span>
-        <span>High</span>
-      </div>
-      <dl className="factory-risk">
-        {risk.findings.map((finding) => (
-          <div key={finding.category}>
-            <dt>{RISK_LABELS[finding.category]}</dt>
-            <dd>
-              <span className="factory-risk-verdict" data-points={finding.points}>{finding.verdict}</span>
-              {finding.reason}
-            </dd>
-          </div>
+      <ul className="factory-risk-reasons">
+        {risk.reasons.map((reason, index) => (
+          <li key={index}>{reason}</li>
         ))}
-      </dl>
-      {risk.sensitive.length ? (
-        <>
-          <h4 className="factory-risk__subhead">Sensitive paths</h4>
-          <ul className="factory-sensitive">
-            {risk.sensitive.map((entry) => <li key={entry.path}>{entry.path} · {entry.kind}</li>)}
-          </ul>
-        </>
-      ) : null}
+      </ul>
     </section>
   );
 }

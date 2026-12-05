@@ -12,8 +12,6 @@ import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
 
-const MENU_ITEM_SELECTOR = '[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"]';
-
 export function sortAndFilterFactoryScopeProjects(params: {
   projects: readonly FactoryProjectOption[];
   query: string;
@@ -77,6 +75,7 @@ export function sortAndFilterFactoryScopeProjects(params: {
 
 export interface FactoryViewBarProps {
   scope: "all" | string;
+  selectedProjectKeys?: ReadonlySet<string>;
   projects: readonly FactoryProjectOption[];
   projectItemCounts: ReadonlyMap<string, number>;
   projectReviewCounts?: ReadonlyMap<string, number>;
@@ -86,6 +85,9 @@ export interface FactoryViewBarProps {
   scopeOpen: boolean;
   onToggleScopeMenu: (open: boolean) => void;
   onSelectScope: (next: "all" | string) => void;
+  onToggleScopeProject?: (projectKey: string, included: boolean) => void;
+  onTrackProject?: (project: FactoryProjectOption) => void;
+  trackingProjectKey?: string;
   onAddProject?: () => void;
   addingProject?: boolean;
   homeView: FactoryHomeView;
@@ -105,6 +107,7 @@ export interface FactoryViewBarProps {
 export function FactoryViewBar(props: FactoryViewBarProps) {
   const {
     scope,
+    selectedProjectKeys,
     projects,
     projectItemCounts,
     projectReviewCounts,
@@ -114,6 +117,9 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     scopeOpen,
     onToggleScopeMenu,
     onSelectScope,
+    onToggleScopeProject,
+    onTrackProject,
+    trackingProjectKey,
     onAddProject,
     addingProject,
     homeView,
@@ -132,7 +138,6 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
   const [filterQuery, setFilterQuery] = useState("");
 
@@ -167,120 +172,102 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     };
   }, [scopeOpen]);
 
-  const sortedFilteredProjects = useMemo(
+  const { trackedProjects, untrackedGithubProjects, untrackableProjects } = useMemo(() => {
+    const tracked: FactoryProjectOption[] = [];
+    const untrackedGh: FactoryProjectOption[] = [];
+    const untrackable: FactoryProjectOption[] = [];
+    for (const project of projects) {
+      const isTracked = project.tracked ?? !project.requiresRegistration;
+      if (isTracked) tracked.push(project);
+      else if (project.origin || project.tracked === undefined) untrackedGh.push(project);
+      else untrackable.push(project);
+    }
+    return {
+      trackedProjects: tracked,
+      untrackedGithubProjects: untrackedGh,
+      untrackableProjects: untrackable,
+    };
+  }, [projects]);
+
+  const sortedFilteredTracked = useMemo(
     () => sortAndFilterFactoryScopeProjects({
-      projects,
+      projects: trackedProjects,
       query: filterQuery,
       projectReviewCounts,
       projectItemCounts,
       projectLastActivityAt,
       recentProjectKeys,
     }),
-    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, projects, recentProjectKeys],
+    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, trackedProjects],
   );
-  const trimmedQuery = filterQuery.trim().toLowerCase();
-  const showAllProjects = trimmedQuery.length === 0 || "all projects".includes(trimmedQuery);
 
-  const queryMenuItems = (): HTMLElement[] => {
-    const menu = menuRef.current;
-    if (!menu) return [];
-    return [...menu.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR)].filter(
-      (item) => !item.hasAttribute("disabled"),
-    );
+  const sortedFilteredUntracked = useMemo(
+    () => sortAndFilterFactoryScopeProjects({
+      projects: untrackedGithubProjects,
+      query: filterQuery,
+      projectReviewCounts,
+      projectItemCounts,
+      projectLastActivityAt,
+      recentProjectKeys,
+    }),
+    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, untrackedGithubProjects],
+  );
+
+  const sortedFilteredUntrackable = useMemo(
+    () => sortAndFilterFactoryScopeProjects({
+      projects: untrackableProjects,
+      query: filterQuery,
+      projectReviewCounts,
+      projectItemCounts,
+      projectLastActivityAt,
+      recentProjectKeys,
+    }),
+    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, untrackableProjects],
+  );
+
+  const trimmedQuery = filterQuery.trim().toLowerCase();
+
+  const isProjectSelected = (projectKey: string): boolean => {
+    if (selectedProjectKeys) return selectedProjectKeys.has(projectKey);
+    return scope === "all" || scope === projectKey;
   };
+
+  const allTrackedSelected = trackedProjects.length > 0
+    && trackedProjects.every((project) => isProjectSelected(project.key));
+
+  const selectedTrackedProjects = trackedProjects.filter((project) => isProjectSelected(project.key));
+
+  const scopeLabel = selectedTrackedProjects.length === 1 && (scope !== "all" || selectedProjectKeys !== undefined)
+    ? selectedTrackedProjects[0]!.label
+    : selectedTrackedProjects.length === trackedProjects.length
+      ? `All tracked · ${trackedProjects.length}`
+      : selectedTrackedProjects.length === 1
+        ? selectedTrackedProjects[0]!.label
+        : `${selectedTrackedProjects.length} of ${trackedProjects.length} tracked`;
 
   const handleFilterKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "ArrowDown") {
-      const items = queryMenuItems();
-      if (items.length > 0) {
-        event.preventDefault();
-        items[0]?.focus();
-      }
-      return;
-    }
-    if (event.key === "ArrowUp") {
-      const items = queryMenuItems();
-      if (items.length > 0) {
-        event.preventDefault();
-        items[items.length - 1]?.focus();
-      }
-      return;
-    }
     if (event.key === "Enter") {
       event.preventDefault();
-      if (trimmedQuery.length > 0 && sortedFilteredProjects.length > 0) {
-        onSelectScope(sortedFilteredProjects[0]!.key);
+      if (trimmedQuery.length > 0 && sortedFilteredTracked.length > 0) {
+        onSelectScope(sortedFilteredTracked[0]!.key);
         onToggleScopeMenu(false);
-      } else if (showAllProjects) {
+      } else if (trimmedQuery.length > 0 && sortedFilteredUntracked.length > 0) {
+        if (onTrackProject) onTrackProject(sortedFilteredUntracked[0]!);
+        else onSelectScope(sortedFilteredUntracked[0]!.key);
+        onToggleScopeMenu(false);
+      } else if (trimmedQuery.length === 0) {
         onSelectScope("all");
         onToggleScopeMenu(false);
-      } else if (sortedFilteredProjects.length > 0) {
-        onSelectScope(sortedFilteredProjects[0]!.key);
-        onToggleScopeMenu(false);
       }
       return;
     }
-    if (event.key === "Tab") {
-      triggerRef.current?.focus();
+    if (event.key === "Escape") {
+      event.preventDefault();
       onToggleScopeMenu(false);
+      triggerRef.current?.focus();
     }
   };
 
-  const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Tab") {
-      triggerRef.current?.focus();
-      onToggleScopeMenu(false);
-      return;
-    }
-    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-    const items = queryMenuItems();
-    const active = document.activeElement as HTMLElement | null;
-    const at = active ? items.indexOf(active) : -1;
-
-    if (event.key === "ArrowDown") {
-      if (items.length === 0) return;
-      event.preventDefault();
-      items[(at + 1) % items.length]?.focus();
-      return;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      if (at <= 0) {
-        filterInputRef.current?.focus();
-      } else {
-        items[at - 1]?.focus();
-      }
-      return;
-    }
-    if (event.key === "Home") {
-      if (items.length === 0) return;
-      event.preventDefault();
-      items[0]?.focus();
-      return;
-    }
-    if (event.key === "End") {
-      if (items.length === 0) return;
-      event.preventDefault();
-      items[items.length - 1]?.focus();
-      return;
-    }
-    if (event.key === "Backspace") {
-      event.preventDefault();
-      setFilterQuery((prev) => prev.slice(0, -1));
-      filterInputRef.current?.focus();
-      return;
-    }
-    if (event.key.length === 1 && event.key !== " ") {
-      event.preventDefault();
-      setFilterQuery((prev) => prev + event.key);
-      filterInputRef.current?.focus();
-    }
-  };
-
-  const activeProject = scope === "all"
-    ? undefined
-    : projects.find((project) => project.key === scope);
-  const scopeLabel = activeProject ? activeProject.label : "All projects";
   const freshnessText = busy
     ? "Refreshing…"
     : observedAt !== undefined
@@ -294,18 +281,29 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           ref={triggerRef}
           type="button"
           className="factory-scope-trigger"
-          aria-haspopup="menu"
+          aria-haspopup="dialog"
           aria-expanded={scopeOpen}
           data-testid="factory-scope"
           onClick={() => onToggleScopeMenu(!scopeOpen)}
         >
           <PackageIcon size={14} />
           <span className="factory-scope-trigger__label">{scopeLabel}</span>
+          {untrackedGithubProjects.length > 0 ? (
+            <span className="factory-scope-trigger__hint">
+              +{untrackedGithubProjects.length} untracked
+            </span>
+          ) : null}
           <ChevronDownIcon size={12} />
         </button>
 
         {scopeOpen ? (
-          <div ref={popoverRef} className="factory-scope-menu">
+          <div
+            ref={popoverRef}
+            className="factory-scope-menu factory-scope-menu--v31"
+            role="dialog"
+            aria-label="Projects in Factory"
+            data-testid="factory-scope-menu"
+          >
             <div className="factory-scope-menu__search">
               <SearchIcon size={13} className="factory-scope-menu__search-icon" aria-hidden="true" />
               <input
@@ -334,101 +332,135 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
               ) : null}
             </div>
 
+            <div className="factory-scope-menu__modes">
+              <label className="factory-scope-row factory-scope-row--all">
+                <input
+                  type="checkbox"
+                  checked={allTrackedSelected}
+                  onChange={() => {
+                    onSelectScope("all");
+                  }}
+                />
+                <span className="factory-scope-row__name">Show all tracked projects</span>
+                <span className="factory-scope-row__meta factory-num">{totalItemCount} PRs</span>
+              </label>
+            </div>
+
             <div
-              ref={menuRef}
-              className="factory-scope-menu__menu"
-              role="menu"
-              aria-label="Project scope"
-              tabIndex={-1}
-              onKeyDown={handleMenuKeyDown}
+              className="factory-scope-menu__list factory-scope-menu__list--v31"
+              data-testid="factory-scope-list"
             >
-              {showAllProjects ? (
+              <div className="factory-scope-menu__grp">
+                <span>Tracked · {trackedProjects.length}</span>
+                <span>shown in Queue</span>
+              </div>
+
+              {sortedFilteredTracked.length > 0 ? (
+                sortedFilteredTracked.map((project) => {
+                  const count = projectItemCounts.get(project.key) ?? 0;
+                  const checked = isProjectSelected(project.key);
+                  return (
+                    <label key={project.key} className="factory-scope-row">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(event) => {
+                          if (onToggleScopeProject) {
+                            onToggleScopeProject(project.key, event.target.checked);
+                          } else {
+                            onSelectScope(event.target.checked ? project.key : "all");
+                          }
+                        }}
+                      />
+                      <span className="factory-scope-row__name">{project.label}</span>{" "}
+                      <span
+                        className="factory-scope-row__meta factory-num"
+                        data-nonzero={count > 0 ? "true" : "false"}
+                      >
+                        {count} {count === 1 ? "PR" : "PRs"}
+                      </span>
+                    </label>
+                  );
+                })
+              ) : trimmedQuery ? (
+                <div className="factory-scope-menu__empty">
+                  No tracked projects match “{filterQuery.trim()}”
+                </div>
+              ) : null}
+
+              {sortedFilteredUntracked.length > 0 ? (
                 <>
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={scope === "all"}
-                    onClick={() => {
-                      onSelectScope("all");
-                      onToggleScopeMenu(false);
-                    }}
-                  >
-                    <PackageIcon size={14} />
-                    <span className="factory-scope-menu__label">All projects</span>
-                    <span
-                      className="factory-scope-menu__count"
-                      data-nonzero={totalItemCount > 0 ? "true" : "false"}
-                    >
-                      {totalItemCount}
-                    </span>
-                  </button>
-                  <hr />
+                  <div className="factory-scope-menu__grp">
+                    <span>In sidebar · not tracked · {sortedFilteredUntracked.length}</span>
+                    <span>check to track</span>
+                  </div>
+                  {sortedFilteredUntracked.map((project) => {
+                    const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "";
+                    const isTracking = trackingProjectKey === project.key;
+                    const knownCount = projectItemCounts.get(project.key);
+                    return (
+                      <label
+                        key={project.key}
+                        className="factory-scope-row"
+                        data-busy={isTracking ? "true" : undefined}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={false}
+                          disabled={isTracking}
+                          onChange={() => {
+                            if (onTrackProject) onTrackProject(project);
+                            else onSelectScope(project.key);
+                          }}
+                        />
+                        <span className="factory-scope-row__name">{project.label}</span>{" "}
+                        {slug ? <><span className="factory-scope-row__slug factory-mono">{slug}</span>{" "}</> : null}
+                        <span className="factory-scope-row__meta factory-num">
+                          {isTracking ? "Tracking…" : knownCount !== undefined ? `${knownCount} PRs` : "—"}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </>
               ) : null}
 
-              <div className="factory-scope-menu__eyebrow" role="presentation">
-                {trimmedQuery
-                  ? `Projects (${sortedFilteredProjects.length} of ${projects.length})`
-                  : "Projects"}
-              </div>
-
-              <div
-                className="factory-scope-menu__list"
-                role="group"
-                aria-label="Projects"
-                data-testid="factory-scope-list"
-              >
-                {sortedFilteredProjects.length > 0 ? (
-                  sortedFilteredProjects.map((project) => {
-                    const count = projectItemCounts.get(project.key) ?? 0;
-                    return (
-                      <button
-                        key={project.key}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={scope === project.key}
-                        onClick={() => {
-                          onSelectScope(project.key);
-                          onToggleScopeMenu(false);
-                        }}
-                      >
-                        <span aria-hidden="true" />
-                        <span className="factory-scope-menu__label">{project.label}</span>{" "}
-                        <span
-                          className="factory-scope-menu__count"
-                          data-nonzero={count > 0 ? "true" : "false"}
-                        >
-                          {count}
-                        </span>
-                      </button>
-                    );
-                  })
-                ) : (
-                  <div className="factory-scope-menu__empty" role="presentation">
-                    No projects match “{filterQuery.trim()}”
-                  </div>
-                )}
-              </div>
-
-              {onAddProject ? (
+              {sortedFilteredUntrackable.length > 0 ? (
                 <>
-                  <hr />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={addingProject}
-                    onClick={() => {
-                      onToggleScopeMenu(false);
-                      onAddProject();
-                    }}
-                  >
-                    <PlusIcon size={14} />
-                    <span className="factory-scope-menu__label">
-                      {addingProject ? "Adding project…" : "Add project…"}
-                    </span>
-                    <span aria-hidden="true" />
-                  </button>
+                  <div className="factory-scope-menu__grp">
+                    <span>Can&apos;t track · {sortedFilteredUntrackable.length}</span>
+                  </div>
+                  {sortedFilteredUntrackable.map((project) => (
+                    <div key={project.key} className="factory-scope-row" data-disabled="true">
+                      <input type="checkbox" disabled />
+                      <span className="factory-scope-row__name">{project.label}</span>
+                      <span className="factory-scope-row__meta">No GitHub remote</span>
+                    </div>
+                  ))}
                 </>
+              ) : null}
+
+              {sortedFilteredTracked.length === 0 && sortedFilteredUntracked.length === 0 && sortedFilteredUntrackable.length === 0 && trimmedQuery ? (
+                <div className="factory-scope-menu__empty">
+                  No projects match “{filterQuery.trim()}”
+                </div>
+              ) : null}
+            </div>
+
+            <div className="factory-scope-menu__foot">
+              <span>Tracking saves to this profile.</span>
+              {onAddProject ? (
+                <button
+                  type="button"
+                  className="button button--ghost factory-btn--sm"
+                  disabled={addingProject}
+                  onClick={() => {
+                    onToggleScopeMenu(false);
+                    onAddProject();
+                  }}
+                >
+                  <PlusIcon size={12} />
+                  {addingProject ? "Adding…" : "Add project…"}
+                </button>
               ) : null}
             </div>
           </div>
