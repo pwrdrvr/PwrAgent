@@ -201,6 +201,17 @@ function createFleetHarness(params: {
       return toplevel ? worktree(model, toNativePath(toplevel)) : { id: cwd, kind: "local" as const, label: "repo", path: cwd };
     }),
   });
+  // Normalize enriched worktree paths to native form (including Windows drive letter)
+  // so admission checks and realpath-based removal results agree on win32.
+  const baseEnrich = fixture.client.enrichArchiveCleanupThreads.getMockImplementation();
+  fixture.client.enrichArchiveCleanupThreads.mockImplementation(async (threads, params) => {
+    const enriched = baseEnrich ? await baseEnrich(threads, params) : threads;
+    return enriched.map((thread) => ({
+      ...thread,
+      linkedDirectories: thread.linkedDirectories.map((directory) =>
+        directory.worktreePath ? { ...directory, worktreePath: toNativePath(directory.worktreePath) } : directory),
+    }));
+  });
   // Make readArchiveCleanupThreadSummary respect optional directoryFilter so we can measure real Git discovery savings.
   fixture.client.readArchiveCleanupThreadSummary.mockImplementation(async (
     threadId: string,
@@ -216,7 +227,7 @@ function createFleetHarness(params: {
       return { ...row.thread, updatedAt: row.updatedAt, linkedDirectories: cwd ? [{ id: cwd, kind: "local" as const, label: "repo", path: cwd }] : [] };
     }
     fixture.counts.gitDiscoveries += 1;
-    return { ...row.thread, updatedAt: row.updatedAt, linkedDirectories: [worktree(cwd, cwd)] };
+    return { ...row.thread, updatedAt: row.updatedAt, linkedDirectories: [worktree(cwd, toNativePath(cwd))] };
   });
 
   cleanups.push(async () => {
