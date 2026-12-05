@@ -364,6 +364,86 @@ describe("UsagePaceCard", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not thrash readUsageActivity when UsagePaceCard and an all-backends consumer alternate within MIN_REREAD", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(NOW);
+    try {
+      const bothBackends = [
+        {
+          kind: "codex",
+          account: { type: "chatgpt", email: "user@example.com", planType: "pro" },
+          rateLimitsAccountKey: "openai-acct",
+          rateLimits: [{ ...WEEKLY, usedPercent: 40 }],
+        },
+        {
+          kind: "claude",
+          account: { type: "subscription", email: "user@example.com", planType: "max" },
+          rateLimitsAccountKey: "claude-acct",
+          rateLimits: [{ name: "Weekly limit", limitId: "seven_day", usedPercent: 25, resetAt: RESET_AT }],
+        },
+      ] as unknown as BackendSummary[];
+      const readUsageActivity = reader({
+        limitObservations: [
+          reading(40, NOW),
+          {
+            provider: "anthropic",
+            observedAt: NOW,
+            accountKey: "claude-acct",
+            planType: "max",
+            limits: [{ name: "Weekly limit", limitId: "seven_day", usedPercent: 25, resetAt: RESET_AT }],
+          },
+        ],
+      });
+      // Mount a UsagePaceCard (which passes Codex-only accountKey) alongside
+      // an all-backends consumer (ProviderStatusPanel / ProviderGaugePeek),
+      // then remount them repeatedly within MIN_REREAD.
+      const { useLocalUsagePace, usagePaceAccountKey } = await import(
+        "../../../federation-activity/useLocalUsagePace"
+      );
+      function AllBackendsProbe({ backends }: { backends: BackendSummary[] }) {
+        useLocalUsagePace(readUsageActivity, "all-key", usagePaceAccountKey(backends));
+        return null;
+      }
+
+      const first = render(
+        <>
+          <UsagePaceCard backends={bothBackends} desktopApi={{ openUsageActivity: vi.fn(), readUsageActivity }} />
+          <AllBackendsProbe backends={bothBackends} />
+        </>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const initialCalls = readUsageActivity.mock.calls.length;
+      first.unmount();
+
+      // Repeatedly alternate mounting the two views within the 60s throttle window.
+      for (let cycle = 0; cycle < 4; cycle++) {
+        vi.advanceTimersByTime(1_000);
+        const card = render(
+          <UsagePaceCard backends={bothBackends} desktopApi={{ openUsageActivity: vi.fn(), readUsageActivity }} />,
+        );
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        card.unmount();
+
+        vi.advanceTimersByTime(1_000);
+        const panel = render(<AllBackendsProbe backends={bothBackends} />);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        panel.unmount();
+      }
+
+      // Neither consumer should evict the other's cached pace and force
+      // immediate IPC rereads during the 60-second MIN_REREAD window.
+      expect(readUsageActivity.mock.calls.length).toBe(initialCalls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("ClaudeUsageLimits", () => {

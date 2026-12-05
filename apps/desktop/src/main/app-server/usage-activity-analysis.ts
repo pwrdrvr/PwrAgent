@@ -52,19 +52,27 @@ export async function analyzeUsageActivity(
   const modelBackend = usageAnalysisModelBackend(request);
   // Owner-local protocol reads only, never Federation fanout. A requested turn
   // is sought through at most MAX_TURN_PAGES pages of ten turns, newest first.
-  let response = await read({ backend: request.backend, threadId: request.threadId, limit: 10, viewOnly: true });
+  let response = await read({
+    backend: request.backend, threadId: request.threadId, limit: 10, viewOnly: true, includeAccounting: false,
+  });
   let pagesRead = 1;
   let turnEntries = request.turnId ? entriesOfTurn(response.replay.entries, request.turnId) : [];
   while (request.turnId && turnEntries.length === 0 && pagesRead < MAX_TURN_PAGES
     && response.replay.pagination.hasPreviousPage && response.replay.pagination.previousCursor) {
-    response = await read({ backend: request.backend, threadId: request.threadId, limit: 10, viewOnly: true,
-      before: response.replay.pagination.previousCursor });
+    response = await read({
+      backend: request.backend, threadId: request.threadId, limit: 10, viewOnly: true, includeAccounting: false,
+      before: response.replay.pagination.previousCursor,
+    });
     pagesRead += 1;
     turnEntries = entriesOfTurn(response.replay.entries, request.turnId);
   }
   if (request.turnId && turnEntries.length === 0) {
     // Not reachable within the bound: analyze the recent page and say so.
-    if (pagesRead > 1) response = await read({ backend: request.backend, threadId: request.threadId, limit: 10, viewOnly: true });
+    if (pagesRead > 1) {
+      response = await read({
+        backend: request.backend, threadId: request.threadId, limit: 10, viewOnly: true, includeAccounting: false,
+      });
+    }
   }
   const scope: "turn" | "recent" = turnEntries.length ? "turn" : "recent";
   const source = scope === "turn" ? turnEntries : response.replay.entries;

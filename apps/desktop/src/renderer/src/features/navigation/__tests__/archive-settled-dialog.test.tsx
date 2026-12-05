@@ -93,8 +93,9 @@ describe("Archive Settled menu and confirmation dialog", () => {
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     const items = within(menu).getAllByRole("menuitem");
     expect(items.map((item) => item.textContent)).toEqual([
+      "Older than 1 day…",
+      "Older than 3 days…",
       "Older than 7 days…",
-      "Older than 14 days…",
       "Older than 30 days…",
       "All settled…",
     ]);

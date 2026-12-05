@@ -1,4 +1,5 @@
 import type { ArchiveDisplayDemand } from "./archive-display-demand";
+import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import type { LivePricingLines } from "./live-pricing-lines";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
@@ -1470,6 +1471,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "markThreadToolInvocationsNoisy"
     | "setThreadSpendAlertPending"
     | "persistThreadToolInvocationBoundary"
+    | "upsertThreadToolInvocations"
     | "upsertThreadSubAgents"
     | "upsertThreadUsageLines"
     | "writeThreadGitWorkingStateCacheEntry"
@@ -1519,6 +1521,7 @@ export type PendingLiveThreadUsageLine = {
   line: ThreadUsageLineRecord;
   observationSequence: number;
   acpCompletion?: AcpUsageTurnCompletion;
+  limitObservation?: UsageLimitObservation;
 };
 
 export type LiveThreadUsageBatch = {

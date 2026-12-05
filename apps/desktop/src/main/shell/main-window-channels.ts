@@ -123,9 +123,10 @@ export function mainWindowEventChannels(
 }
 
 /**
- * Push channels subscribed by the Factory auxiliary window: appearance theme
- * updates, live Project to-dos changes, and runtime settings updates (such as
- * a custom worktree base directory).
+ * Push channels subscribed by the Factory auxiliary window: agent events
+ * (including Factory review-coverage updates and Director Voice turns),
+ * appearance theme updates, live Project to-dos changes, and runtime settings
+ * updates (such as a custom worktree base directory).
  */
 export const FACTORY_WINDOW_EVENT_CHANNELS = [
   AGENT_EVENT_CHANNEL,

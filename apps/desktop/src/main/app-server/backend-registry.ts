@@ -9851,6 +9851,7 @@ export class DesktopBackendRegistry {
         response = await this.readThread({
           backend: request.backend,
           ...(before ? { before } : {}),
+          includeAccounting: false,
           limit: 100,
           threadId: request.threadId,
           viewOnly: true,
@@ -27058,6 +27059,8 @@ export class DesktopBackendRegistry {
       const hasActiveCodexReviewTurn =
         event.backend === "codex" &&
         this.threadHasActiveCodexReviewTurn(threadId);
+      // A delayed non-active status notification from an earlier turn cannot
+      // tear down or fan out past a newer lifecycle watermark.
       if (
         event.backend === "codex"
         && delivery.codexStatusSequence !== undefined

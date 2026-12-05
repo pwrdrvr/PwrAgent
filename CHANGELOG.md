@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.4 - 2026-12-04
+
+- PDFs and Files - See covers for sent PDFs in transcripts across agent backends. Open sent PDFs in the Files window, including retained PDFs on Federation peers.
+- Factory - See next steps based on the PR's current state and start managed reviews when the owning backend supports them. Record OpenAI Decisions usage keep walkthrough focus and commands consistent, and refresh the board when pending review coverage resolves.
+- Attention and Star Map - Filter by emoji from the Attention hover card. Lens tabs have hover cards, with emoji on Updated, Created, and Drafts.
+- Transcripts - Update Find matches during streaming and preserve the active highlight as its row comes into view. Keep footnote labels stable, render images where Markdown places them, make Jump to latest reliable during an earlier scroll, and float the table toolbar above the table.
+- Threads and Providers - Release waits when settling a thread so its checkout can hibernate. Improve login-shell environment handling for ACP and runtimes, and select the default context window when choosing a paired Claude model.
+- Sidebar and Usage - Keep sidebar changes from being undone by stale updates, and reduce disk writes from usage collection and streamed tool output.
+
 ## v1.6.3 - 2026-12-03
 
 - Factory - Follow pull requests in a Timeline view, see active agents across hosts, and check how long work spends in each stage. The opt-in delivery loop can now run against connected Linear and GitHub accounts.

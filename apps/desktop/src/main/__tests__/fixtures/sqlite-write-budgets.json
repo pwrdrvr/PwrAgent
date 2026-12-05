@@ -1,5 +1,5 @@
 {
-  "thread-usage-replay-repeat-noop": {"commits": 1, "note": "Repeat hydration replay of an unchanged 40-turn thread with already-superseded live rows: 0 rows changed, 0 WAL frames.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 80},
+  "thread-usage-replay-repeat-noop": {"commits": 1, "note": "Repeat hydration replay of an unchanged 40-turn thread with already-superseded live rows: 0 rows changed, 0 WAL frames.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 40},
   "thread-usage-replay-first-batch": {"commits": 1, "note": "First batched hydration replay of a 40-turn thread superseding 40 live rows: 1 commit instead of 40.", "observedWalBytes": 103032, "rowsChanged": 120, "statements": 120},
   "factory-decisions-usage-batched": {"commits": 2, "note": "60 review-triage calls plus 4 review-coverage calls through the shared OpenAI Decisions batcher: 2 SQLite commits (at 50 calls and on flush) instead of 64, without dummy turn rows. ~113 KB WAL per large PR triage (~5.8 MB/day at 50 large triages/day); 0 commits idle.", "observedWalBytes": 115392, "rowsChanged": 4, "statements": 4},
   "factory-review-coverage-verdicts": {"commits": 2, "note": "One commit per Decision Model coverage verdict per (PR, head); zero commits for repeat board reads, exact-head and rebase-only fast passes, and a restarted owner reusing the stored verdict.", "observedWalBytes": 12392, "rowsChanged": 2, "statements": 2},
@@ -1383,13 +1383,7 @@
     "rowsChanged": 1,
     "statements": 16
   },
-  "streamed-command-output": {
-    "commits": 2,
-    "note": "500 streamed output deltas plus the completion for one command",
-    "observedWalBytes": 37080,
-    "rowsChanged": 2,
-    "statements": 2
-  },
+  "streamed-command-output": {"commits": 1, "note": "500 streamed output deltas plus the completion for one command", "observedWalBytes": 20632, "rowsChanged": 1, "statements": 1},
   "streamed-large-output-alert-boundary": {
     "commits": 1,
     "note": "five large streamed outputs and their first repeated-output alert",

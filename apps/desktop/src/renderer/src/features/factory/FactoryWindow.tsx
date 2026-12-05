@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { FactoryReviewCoverageUpdatedNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FactoryAutopilotCommand, FactoryAutopilotMode, FactoryAutopilotProjectSnapshot, FactoryAutopilotSyncPrInput, FactoryWalkthroughQueueId, FactoryWalkthroughReviewTiming } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
@@ -11,7 +13,7 @@ import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import type {
-  FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
+  FactoryBranchSelection, FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
 } from "@pwragent/shared/factory-projection";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
@@ -49,7 +51,7 @@ import {
 } from "../settings/UnsavedSettingsChanges";
 import { FactoryDeliveryLoopPanel, useFactoryDeliveryLoop, type FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
 import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
-import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
+import { FactoryBranchForm, FactoryProjectBar, type AddProjectState, type FactoryScope } from "./FactoryProjectForm";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryTrackView } from "./FactoryTrackView";
@@ -405,9 +407,99 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
 const FILTERS = ["All", ...FACTORY_LANES] as const;
 const EMPTY_PROJECT_ROWS: readonly FactoryRow[] = [];
 const INVENTORY_RETURN_REFRESH_MS = 15 * 60_000;
+export const REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS = 150;
 
 function shouldRefreshOnReturn(lastVisit: number | undefined): boolean {
   return lastVisit !== undefined && Date.now() - lastVisit >= INVENTORY_RETURN_REFRESH_MS;
+}
+
+function useFactoryReviewCoverageRefresh(params: {
+  onAgentEvent?: (listener: (event: AgentEvent) => void) => () => void;
+  scope?: FactoryScope;
+  online: boolean;
+  pending: boolean;
+  isBusy: () => boolean;
+  currentInventoryReadSeq: () => number;
+  lastSucceededInventorySeq: () => number;
+  readScope: (
+    scope: FactoryScope,
+    candidate?: FactoryBranchSelection,
+    options?: boolean | { refresh?: boolean; waitForReviewCoverage?: boolean },
+  ) => Promise<void>;
+}) {
+  const {
+    onAgentEvent, scope, online, pending, isBusy, currentInventoryReadSeq, lastSucceededInventorySeq, readScope,
+  } = params;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const readScopeRef = useRef(readScope);
+  readScopeRef.current = readScope;
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const isBusyRef = useRef(isBusy);
+  isBusyRef.current = isBusy;
+  const currentSeqRef = useRef(currentInventoryReadSeq);
+  currentSeqRef.current = currentInventoryReadSeq;
+  const succeededSeqRef = useRef(lastSucceededInventorySeq);
+  succeededSeqRef.current = lastSucceededInventorySeq;
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const queuedRefreshRef = useRef<{ projectKey: string; noticeSeq: number } | undefined>(undefined);
+  const scopeProjectKey = scope?.projectKey;
+  const scopeRepository = scope?.repository;
+
+  useEffect(() => {
+    if (!onAgentEvent || !scopeProjectKey || !scopeRepository) {
+      queuedRefreshRef.current = undefined;
+      return undefined;
+    }
+    const unsubscribe = onAgentEvent((event) => {
+      if (event.federationTarget?.scope === "remote") return;
+      if (event.notification.method !== "factory/reviewCoverage/updated") return;
+      const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
+      if (notification.params.projectKey !== scopeProjectKey) return;
+      const noticeSeq = currentSeqRef.current();
+      if (queuedRefreshRef.current?.projectKey === scopeProjectKey) {
+        queuedRefreshRef.current = { projectKey: scopeProjectKey, noticeSeq };
+      }
+      if (timerRef.current !== undefined) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = undefined;
+        const currentScope = scopeRef.current;
+        if (!currentScope || currentScope.projectKey !== scopeProjectKey) return;
+        // Skip if a newer inventory read started after this notification already succeeded.
+        if (succeededSeqRef.current() > noticeSeq) return;
+        if (!onlineRef.current || pendingRef.current || isBusyRef.current()) {
+          queuedRefreshRef.current = { projectKey: scopeProjectKey, noticeSeq };
+          return;
+        }
+        queuedRefreshRef.current = undefined;
+        void readScopeRef.current(currentScope, undefined, { waitForReviewCoverage: false });
+      }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+    });
+    return () => {
+      if (timerRef.current !== undefined) {
+        clearTimeout(timerRef.current);
+        timerRef.current = undefined;
+      }
+      queuedRefreshRef.current = undefined;
+      unsubscribe();
+    };
+  }, [onAgentEvent, scopeProjectKey, scopeRepository]);
+
+  useEffect(() => {
+    if (pending || isBusy() || !online || !scope) return;
+    const queued = queuedRefreshRef.current;
+    if (!queued || queued.projectKey !== scope.projectKey) return;
+    queuedRefreshRef.current = undefined;
+    if (lastSucceededInventorySeq() > queued.noticeSeq) return;
+    if (timerRef.current !== undefined) {
+      clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+    void readScope(scope, undefined, { waitForReviewCoverage: false });
+  }, [isBusy, lastSucceededInventorySeq, online, pending, readScope, scope]);
 }
 type Filter = (typeof FILTERS)[number];
 
@@ -436,7 +528,7 @@ function FactoryBoard(props: {
 }) {
   const api = useDesktopApi();
   const reads = useFactoryReads(props.read);
-  const { error, pending, readPr, readScope } = reads;
+  const { currentInventoryReadSeq, error, isBusy, lastSucceededInventorySeq, pending, readPr, readScope } = reads;
   const [recents, setRecents] = useState(readFactoryRecents);
   // Opens on the project last read here, so the board is never a blank form.
   const [selectedKey, setSelectedKey] = useState(() => props.projects.find((project) => project.key === props.added?.key)?.key
@@ -650,6 +742,17 @@ function FactoryBoard(props: {
     };
   }, [board, online, readScope, scope]);
 
+  useFactoryReviewCoverageRefresh({
+    onAgentEvent: api?.onAgentEvent,
+    scope,
+    online,
+    pending,
+    isBusy,
+    currentInventoryReadSeq,
+    lastSucceededInventorySeq,
+    readScope,
+  });
+
   useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
 
   const readSettings = api?.readSettings;
@@ -733,21 +836,21 @@ function FactoryBoard(props: {
   const canStart = Boolean(api?.getNavigationLaunchpadConfig && api.materializeDirectoryLaunchpad);
   const preparationItems = useMemo(() => task === "prepare" ? boardPreparationItems(rows, canStart, projectKey) : [], [rows, task, canStart, projectKey]);
   const walkthroughPartition = useMemo(
-    () => partitionWalkthroughQueues(rows.map(rowToWalkthroughCandidate), { now: Date.now(), passedKeys }),
-    [rows, passedKeys],
+    () => partitionWalkthroughQueues(activeProjectRows.map(rowToWalkthroughCandidate), { now: Date.now(), passedKeys }),
+    [activeProjectRows, passedKeys],
   );
   const repositoryId = board?.inventory?.repository.id;
   const requestedNumber = selection?.repositoryId === repositoryId ? selection?.number : undefined;
-  const selected = selection && rows.find((row) => row.key === selection.key
+  const selected = selection && activeProjectRows.find((row) => row.key === selection.key
     || (requestedNumber !== undefined && row.pr?.number === requestedNumber));
   useEffect(() => {
-    if (!selection || requestedNumber === undefined || !online || pending
+    if (!selection || requestedNumber === undefined || !online || pending || isBusy()
       || attempted.current === selection || board?.details.has(requestedNumber)) return;
     // One read at a time. If the operator changed rows during an earlier read,
     // start only the current selection when the owner becomes available.
     attempted.current = selection;
     void readPr(requestedNumber, false);
-  }, [board?.details, online, pending, readPr, requestedNumber, selection]);
+  }, [board?.details, isBusy, online, pending, readPr, requestedNumber, selection]);
   const prNumber = selected?.pr?.number;
   const detail = prNumber === undefined ? undefined : board?.details.get(prNumber);
   const workItem = selected?.branch?.workItem;
@@ -755,7 +858,6 @@ function FactoryBoard(props: {
     ? workItem : undefined;
   const trackedDetail = trackedPr && trackedPr.repositoryId === repositoryId
     ? board?.details.get(trackedPr.number) : undefined;
-  const open = Boolean(selected) && !props.showPolicy && !props.showDeliveryLoop;
   const activeWalkthroughRow = walkthroughQueue ? walkthroughPartition.queues[walkthroughQueue][0]?.row : undefined;
   const currentMode = resolveFactoryMode({
     showPolicy: props.showPolicy,
@@ -765,15 +867,22 @@ function FactoryBoard(props: {
   const currentRepositorySlug = board?.scope.projectKey === projectKey && board?.repository
     ? `${board.repository.owner}/${board.repository.name}`
     : projectOriginRepo;
-  const focusedRow = (currentMode === "board" || currentMode === "walkthrough")
-    ? (selected ?? activeWalkthroughRow)
-    : undefined;
   const queueRowsForFocus = useMemo(
-    () => (walkthroughQueue
+    () => (currentMode === "walkthrough" && walkthroughQueue
       ? walkthroughPartition.queues[walkthroughQueue].map((item) => item.row)
       : activeProjectRows),
-    [activeProjectRows, walkthroughPartition, walkthroughQueue],
+    [activeProjectRows, currentMode, walkthroughPartition, walkthroughQueue],
   );
+  const selectedWalkthroughRow = selected && queueRowsForFocus.some((row) => row.key === selected.key)
+    ? selected
+    : undefined;
+  const drawerRow = currentMode === "walkthrough" ? selectedWalkthroughRow : selected;
+  const open = Boolean(drawerRow) && !props.showPolicy && !props.showDeliveryLoop;
+  const focusedRow = currentMode === "walkthrough"
+    ? (selectedWalkthroughRow ?? activeWalkthroughRow)
+    : currentMode === "board"
+      ? selected
+      : undefined;
   const currentFocusSnapshot = useMemo(
     () => buildFactoryFocusSnapshot({
       projectKey,
@@ -790,6 +899,15 @@ function FactoryBoard(props: {
     onFactoryFocusChange(currentFocusSnapshot);
   }, [currentFocusSnapshot, onFactoryFocusChange]);
 
+  const markPassed = useCallback((rowKey: string) => {
+    setPassedKeys((prev) => {
+      const next = new Set(prev);
+      next.add(rowKey);
+      return next;
+    });
+    setSelection((prev) => (prev?.key === rowKey ? undefined : prev));
+  }, []);
+
   const uiCommandContextRef = useRef<FactoryUiCommandContext>({} as FactoryUiCommandContext);
   uiCommandContextRef.current = {
     projectOptions,
@@ -798,6 +916,7 @@ function FactoryBoard(props: {
     currentMode,
     rows: activeProjectRows,
     queueRows: queueRowsForFocus,
+    selectedRow: selected,
     focusedRow,
     walkthroughQueue,
     walkthroughPartition,
@@ -809,13 +928,7 @@ function FactoryBoard(props: {
     setTask,
     setWalkthroughQueue,
     setSelectedTodoId,
-    markPassed: (rowKey: string) => {
-      setPassedKeys((prev) => {
-        const next = new Set(prev);
-        next.add(rowKey);
-        return next;
-      });
-    },
+    markPassed,
     readPr,
     onTogglePolicy,
     onFactoryFocusChange,
@@ -1007,18 +1120,15 @@ function FactoryBoard(props: {
             onSetupSemiAuto={setupSemiAuto}
             actionMessage={autopilotNotice}
             actionError={autopilotError}
-            onSelectQueue={setWalkthroughQueue}
+            onSelectQueue={(next) => {
+              setSelection(undefined);
+              setWalkthroughQueue(next);
+            }}
             onBack={() => {
               setWalkthroughQueue(undefined);
               setAutopilotNotice(undefined);
             }}
-            onPass={(key) => {
-              setPassedKeys((prev) => {
-                const next = new Set(prev);
-                next.add(key);
-                return next;
-              });
-            }}
+            onPass={markPassed}
             onResetPassed={() => setPassedKeys(new Set())}
             onOpenThread={(threadRef) => void props.openThread(threadRef)}
             onOpenDrawer={(row) => select(row)}
@@ -1107,14 +1217,14 @@ function FactoryBoard(props: {
               }, "Cancelled client auto-merge");
             }}
           />
-          {selected ? (
-            <FactoryDecisionDrawer key={selection?.key} row={selected}
-              evidence={detail?.evidence ?? (selected.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
+          {selectedWalkthroughRow ? (
+            <FactoryDecisionDrawer key={selection?.key} row={selectedWalkthroughRow}
+              evidence={detail?.evidence ?? (selectedWalkthroughRow.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
               change={detail?.change}
               checks={detail?.checks} unavailable={detail?.unavailable ?? trackedDetail?.unavailable}
               observedAt={detail?.observedAt}
               trackedNumber={trackedPr?.number}
-              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
+              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selectedWalkthroughRow.pr && !selectedWalkthroughRow.branch}
               drawerRef={drawerRef} titleRef={titleRef} onClose={close}
               openThread={props.openThread}
               projectKey={projectKey}
@@ -1384,14 +1494,14 @@ function FactoryBoard(props: {
               </details>
             ) : null}
           </section>
-          {selected ? (
-            <FactoryDecisionDrawer key={selection?.key} row={selected}
-              evidence={detail?.evidence ?? (selected.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
+          {selectedWalkthroughRow ? (
+            <FactoryDecisionDrawer key={selection?.key} row={selectedWalkthroughRow}
+              evidence={detail?.evidence ?? (selectedWalkthroughRow.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
               change={detail?.change}
               checks={detail?.checks} unavailable={detail?.unavailable ?? trackedDetail?.unavailable}
               observedAt={detail?.observedAt}
               trackedNumber={trackedPr?.number}
-              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
+              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selectedWalkthroughRow.pr && !selectedWalkthroughRow.branch}
               drawerRef={drawerRef} titleRef={titleRef} onClose={close}
               openThread={props.openThread}
               projectKey={projectKey}
