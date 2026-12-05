@@ -2,9 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import type { FactoryReviewCoverageUpdatedNotification } from "@pwragent/shared/contracts/normalized-app-server";
-import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
-import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type {
+  OperatorFocusFactoryQueueSummary,
+  OperatorFocusSnapshot,
+} from "@pwragent/shared/contracts/star-map-tools";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
+import {
+  partitionThreadTodosByStaleness,
+  type ThreadTodoStalenessPrSummary,
+  type ThreadTodoStalenessThreadContext,
+} from "@pwragent/shared/thread-todo-staleness";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type {
   FactoryAutopilotCommand,
   FactoryAutopilotMode,
@@ -12,13 +23,18 @@ import type {
   FactoryAutopilotSyncPrInput,
 } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
-import type {
-  FactoryMergeRequest,
-  FactoryMergeResult,
-  FactoryProjectsBatchRequest,
-  FactoryProjectsBatchResult,
-  FactoryPullRequestAction,
-  FactoryReadyResult,
+import {
+  DEFAULT_FACTORY_QUEUE_SNOOZE_MS,
+  factoryQueueSnoozeKey,
+  isFactoryQueueSnoozeActive,
+  normalizeFactoryQueueSnoozeRepositoryKey,
+  type FactoryMergeRequest,
+  type FactoryMergeResult,
+  type FactoryProjectsBatchRequest,
+  type FactoryProjectsBatchResult,
+  type FactoryPullRequestAction,
+  type FactoryQueueSnoozeRecord,
+  type FactoryReadyResult,
 } from "@pwragent/shared/factory-proof";
 import type {
   FactoryEvidenceSnapshot,
@@ -57,7 +73,9 @@ import { boardPreparationItems, FactoryPreparation } from "./FactoryPreparation"
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryBranchForm, type AddProjectState } from "./FactoryProjectForm";
 import { FactoryQueueRail } from "./FactoryQueueView";
+import { FactoryRevertPrModal } from "./FactoryRevertPrModal";
 import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./FactorySlideover";
+import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
@@ -81,6 +99,8 @@ import { recordFactoryRecent } from "./factory-recents";
 import { factoryTaskStarter } from "./factory-start-task";
 import {
   readFactoryViewPreferences,
+  readRecentFactoryProjectKeys,
+  recordRecentFactoryProjectKey,
   writeFactoryViewPreferences,
   type FactoryHomeView,
   type FactoryViewMode,
@@ -449,6 +469,8 @@ function FactoryWorkspace(props: {
   const initialPrefs = useMemo(() => readFactoryViewPreferences(), []);
 
   const [homeView, setHomeView] = useState<FactoryHomeView>(initialPrefs.homeView);
+  const homeViewRef = useRef<FactoryHomeView>(homeView);
+  homeViewRef.current = homeView;
   const [boardViewMode, setBoardViewMode] = useState<FactoryViewMode>(initialPrefs.viewMode);
   const [scope, setScope] = useState<"all" | string>(() => {
     if (props.added?.key && props.projects.some((p) => p.key === props.added?.key)) {
@@ -460,9 +482,21 @@ function FactoryWorkspace(props: {
     return "all";
   });
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [recentProjectKeys, setRecentProjectKeys] = useState<string[]>(() => {
+    const stored = readRecentFactoryProjectKeys();
+    const initial = props.added?.key ?? (initialPrefs.scope !== "all" ? initialPrefs.scope : undefined);
+    if (initial && !stored.includes(initial)) {
+      return [initial, ...stored];
+    }
+    return stored;
+  });
   const [online, setOnline] = useState(() => navigator.onLine);
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
   const [runtimeById, setRuntimeById] = useState<Record<string, FactoryQueueRuntimeEntry | undefined>>({});
+  const [persistedSnoozesByKey, setPersistedSnoozesByKey] = useState<ReadonlyMap<string, FactoryQueueSnoozeRecord>>(() => new Map());
+  const [snoozeClockNow, setSnoozeClockNow] = useState<number>(() => Date.now());
+  const [revertModalTarget, setRevertModalTarget] = useState<{ item: FactoryQueueItem; mergeCommitSha?: string } | null>(null);
+  const { keepActiveIds: staleTodoKeepActiveIds } = useStaleTodoKeepActiveIds();
   const [pinnedRailOrder, setPinnedRailOrder] = useState<string[] | undefined>(undefined);
   const [selectedQueueId, setSelectedQueueId] = useState<string | undefined>(undefined);
   const [boardSelectedRowKey, setBoardSelectedRowKey] = useState<string | undefined>(undefined);
@@ -526,6 +560,22 @@ function FactoryWorkspace(props: {
     initialReadStartedRef.current = true;
     void fleet.readProjects(scopedProjects);
   }, [fleet, online, scopedProjects]);
+
+  // Hydrate persisted Queue snoozes from profile SQLite once on mount (0 SQLite writes).
+  useEffect(() => {
+    const listSnoozes = api?.listFactoryQueueSnoozes;
+    if (!listSnoozes) return;
+    let active = true;
+    void listSnoozes().then((records) => {
+      if (!active || !Array.isArray(records)) return;
+      const map = new Map<string, FactoryQueueSnoozeRecord>();
+      for (const record of records) {
+        map.set(factoryQueueSnoozeKey(record.repositoryKey, record.prNumber), record);
+      }
+      setPersistedSnoozesByKey(map);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [api?.listFactoryQueueSnoozes]);
 
   // Handle newly added project.
   const handledAddedRef = useRef(props.added);
@@ -745,9 +795,18 @@ function FactoryWorkspace(props: {
   });
 
   // Build rows & queue items across all loaded projects (O(projects * PRs), single pass!).
-  const { allQueueItems, projectItemCounts, totalProjectItemCount, failedProjects } = useMemo(() => {
+  const {
+    allQueueItems,
+    projectItemCounts,
+    projectReviewCounts,
+    projectLastActivityAt,
+    totalProjectItemCount,
+    failedProjects,
+  } = useMemo(() => {
     const items: FactoryQueueItem[] = [];
     const counts = new Map<string, number>();
+    const reviewCounts = new Map<string, number>();
+    const lastActivity = new Map<string, number>();
     const failed: { projectKey: string; label: string; error: string }[] = [];
     let total = 0;
 
@@ -758,6 +817,7 @@ function FactoryWorkspace(props: {
       }
       if (!entry?.inventory && !entry?.branch) {
         counts.set(project.key, 0);
+        reviewCounts.set(project.key, 0);
         continue;
       }
       const evidenceMap = new Map<number, FactoryEvidenceSnapshot>();
@@ -778,10 +838,12 @@ function FactoryWorkspace(props: {
         ? `${entry.repository.owner}/${entry.repository.name}`
         : project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
 
+      let projectReviews = 0;
+      let latestUpdatedAt = 0;
       for (const row of projectRows) {
         const prNum = row.pr?.number;
         const detail = prNum !== undefined ? entry.details.get(prNum) : undefined;
-        items.push(buildFactoryQueueItem({
+        const item = buildFactoryQueueItem({
           projectKey: project.key,
           projectLabel: project.label,
           repositorySlug: repoSlug,
@@ -791,13 +853,23 @@ function FactoryWorkspace(props: {
           body: detail?.change?.body,
           policyAlwaysHumanMatches: row.run?.seats?.alwaysHumanMatches,
           alwaysHumanPatterns: ap?.policy?.seats?.alwaysHuman,
-        }));
+        });
+        items.push(item);
+        if (item.section === "ready" || item.section === "needs_you") {
+          projectReviews += 1;
+        }
+        const updatedAt = row.pr?.activity?.updatedAt ?? row.run?.updatedAt ?? 0;
+        if (updatedAt > latestUpdatedAt) latestUpdatedAt = updatedAt;
       }
+      reviewCounts.set(project.key, projectReviews);
+      if (latestUpdatedAt > 0) lastActivity.set(project.key, latestUpdatedAt);
     }
 
     return {
       allQueueItems: items,
       projectItemCounts: counts,
+      projectReviewCounts: reviewCounts,
+      projectLastActivityAt: lastActivity,
       totalProjectItemCount: total,
       failedProjects: failed,
     };
@@ -810,9 +882,50 @@ function FactoryWorkspace(props: {
     [activeScope, allQueueItems],
   );
 
+  const snoozeRepoKeyForItem = useCallback((item: FactoryQueueItem): string | undefined => {
+    const fromUrl = item.row.pr?.url ? canonicalRepositoryKeyFromPrUrl(item.row.pr.url) : undefined;
+    if (fromUrl) return normalizeFactoryQueueSnoozeRepositoryKey(fromUrl);
+    if (item.repositorySlug) return normalizeFactoryQueueSnoozeRepositoryKey(`github.com/${item.repositorySlug}`);
+    return undefined;
+  }, []);
+
+  const mergedRuntimeById = useMemo<Record<string, FactoryQueueRuntimeEntry | undefined>>(() => {
+    const merged: Record<string, FactoryQueueRuntimeEntry | undefined> = { ...runtimeById };
+    for (const item of scopedQueueItems) {
+      if (merged[item.id] !== undefined) continue;
+      const prNumber = item.row.pr?.number;
+      const repoKey = prNumber !== undefined ? snoozeRepoKeyForItem(item) : undefined;
+      if (!repoKey || prNumber === undefined) continue;
+      const persisted = persistedSnoozesByKey.get(factoryQueueSnoozeKey(repoKey, prNumber));
+      if (!persisted) continue;
+      if (!isFactoryQueueSnoozeActive(persisted, item.headOid, snoozeClockNow)) continue;
+      merged[item.id] = {
+        phase: "snoozed",
+        snoozedHeadOid: persisted.headOid,
+        snoozedUntil: persisted.snoozedUntil,
+        tombLabel: "Snoozed until head changes",
+      };
+    }
+    return merged;
+  }, [persistedSnoozesByKey, runtimeById, scopedQueueItems, snoozeClockNow, snoozeRepoKeyForItem]);
+
+  // Wake expired snoozes automatically at the earliest snoozedUntil boundary (zero polling, zero SQLite writes).
+  useEffect(() => {
+    let earliest: number | undefined;
+    for (const entry of Object.values(mergedRuntimeById)) {
+      if (entry?.phase === "snoozed" && entry.snoozedUntil !== undefined && entry.snoozedUntil > snoozeClockNow) {
+        if (earliest === undefined || entry.snoozedUntil < earliest) earliest = entry.snoozedUntil;
+      }
+    }
+    if (earliest === undefined) return;
+    const delayMs = Math.max(50, Math.min(earliest - Date.now() + 50, 2_147_483_647));
+    const timer = window.setTimeout(() => setSnoozeClockNow(Date.now()), delayMs);
+    return () => window.clearTimeout(timer);
+  }, [mergedRuntimeById, snoozeClockNow]);
+
   const partition = useMemo(
-    () => partitionFactoryQueue(scopedQueueItems, runtimeById, pinnedRailOrder),
-    [pinnedRailOrder, runtimeById, scopedQueueItems],
+    () => partitionFactoryQueue(scopedQueueItems, mergedRuntimeById, pinnedRailOrder, snoozeClockNow),
+    [mergedRuntimeById, pinnedRailOrder, scopedQueueItems, snoozeClockNow],
   );
 
   const scopedRows = useMemo(() => scopedQueueItems.map(projectQueueItemToBoardRow), [scopedQueueItems]);
@@ -849,14 +962,46 @@ function FactoryWorkspace(props: {
   });
 
   const openQueueCount = useMemo(
-    () => partition.railOrder.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtimeById[item.id])?.phase)).length,
-    [partition.railOrder, runtimeById],
+    () => partition.railOrder.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)).length,
+    [mergedRuntimeById, partition.railOrder, snoozeClockNow],
   );
 
   const openReadyItems = useMemo(
-    () => partition.ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtimeById[item.id])?.phase)),
-    [partition.ready, runtimeById],
+    () => partition.ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)),
+    [mergedRuntimeById, partition.ready, snoozeClockNow],
   );
+
+  const factoryThreadStalenessByKey = useMemo(() => {
+    const map = new Map<string, ThreadTodoStalenessThreadContext>();
+    for (const item of allQueueItems) {
+      const pr = item.row.pr;
+      if (!pr) continue;
+      const prSummary: ThreadTodoStalenessPrSummary = {
+        number: pr.number,
+        lifecycleState: pr.lifecycle,
+        url: pr.url,
+      };
+      for (const linked of pr.localState?.threads ?? []) {
+        const parsed = parseThreadUrl(linked.threadRef);
+        if (!parsed?.backend) continue;
+        const key = parsed.instanceId
+          ? federatedThreadIdentityKey({
+              backend: parsed.backend,
+              threadId: parsed.threadId,
+              target: { scope: "remote", instanceId: parsed.instanceId },
+            })
+          : buildThreadIdentityKey(parsed.backend, parsed.threadId);
+        const existing = map.get(key);
+        if (existing) {
+          const prs = existing.prs ? [...existing.prs, prSummary] : [prSummary];
+          map.set(key, { ...existing, running: existing.running || linked.running, prs });
+        } else {
+          map.set(key, { threadKey: key, running: linked.running, prs: [prSummary] });
+        }
+      }
+    }
+    return map;
+  }, [allQueueItems]);
 
   const backlogTodos = useMemo(() => {
     const source = activeScope === "all"
@@ -864,13 +1009,20 @@ function FactoryWorkspace(props: {
       : federationTodos.projectTodos;
     return source.filter((todo) => (!todo.status || todo.status === "open") && todo.action?.type !== "merge_pull_request");
   }, [activeScope, federationTodos.projectTodos, federationTodos.sharedTodos.todos]);
+  const backlogStaleness = useMemo(
+    () => partitionThreadTodosByStaleness(backlogTodos, factoryThreadStalenessByKey, {
+      now: Date.now(),
+      keepActiveIds: staleTodoKeepActiveIds,
+    }),
+    [backlogTodos, factoryThreadStalenessByKey, staleTodoKeepActiveIds],
+  );
   const deliveryLoopOpenCount = useMemo(() => {
     const snap = deliveryLoopState.snapshot;
     if (!snap) return 0;
     if (activeScope !== "all" && snap.projectKey !== activeScope) return 0;
     return snap.issues.filter((i) => i.state !== "done").length;
   }, [activeScope, deliveryLoopState.snapshot]);
-  const backlogCount = backlogTodos.length + deliveryLoopOpenCount;
+  const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
 
   // Keep selectedQueueId pointing at a valid rail item (defaults to first rail item).
   const activeQueueItem = useMemo(() => {
@@ -938,18 +1090,73 @@ function FactoryWorkspace(props: {
     }));
   }, []);
 
+  const mergedRuntimeRef = useRef(mergedRuntimeById);
+  mergedRuntimeRef.current = mergedRuntimeById;
+
   const scheduleAutoAdvance = useCallback((fromId: string) => {
     if (homeView !== "queue") return;
     if (advanceTimerRef.current !== undefined) window.clearTimeout(advanceTimerRef.current);
     advanceTimerRef.current = window.setTimeout(() => {
       advanceTimerRef.current = undefined;
-      setRuntimeById((latestRuntime) => {
-        const nextId = nextOpenQueueItemId(partition.railOrder, latestRuntime, fromId);
-        if (nextId) setSelectedQueueId(nextId);
-        return latestRuntime;
-      });
+      const nextId = nextOpenQueueItemId(partition.railOrder, mergedRuntimeRef.current, fromId);
+      if (nextId) setSelectedQueueId(nextId);
     }, 700);
   }, [homeView, partition.railOrder]);
+
+  const snoozeItem = useCallback((item: FactoryQueueItem) => {
+    const now = Date.now();
+    const snoozedUntil = now + DEFAULT_FACTORY_QUEUE_SNOOZE_MS;
+    patchRuntime(item.id, {
+      phase: "snoozed",
+      snoozedHeadOid: item.headOid,
+      snoozedUntil,
+      tombLabel: "Snoozed until head changes",
+    });
+    const prNumber = item.row.pr?.number;
+    const repoKey = prNumber !== undefined ? snoozeRepoKeyForItem(item) : undefined;
+    if (repoKey && prNumber !== undefined && item.headOid) {
+      const record: FactoryQueueSnoozeRecord = {
+        repositoryKey: repoKey,
+        prNumber,
+        headOid: item.headOid,
+        snoozedUntil,
+        snoozedAt: now,
+      };
+      setPersistedSnoozesByKey((prev) => {
+        const next = new Map(prev);
+        next.set(factoryQueueSnoozeKey(repoKey, prNumber), record);
+        return next;
+      });
+      void api?.snoozeFactoryPullRequest?.({
+        repositoryKey: repoKey,
+        prNumber,
+        headOid: item.headOid,
+        snoozedUntil,
+      }).catch(() => undefined);
+    }
+    scheduleAutoAdvance(item.id);
+  }, [api, patchRuntime, scheduleAutoAdvance, snoozeRepoKeyForItem]);
+
+  const unsnoozeItem = useCallback((item: FactoryQueueItem) => {
+    setRuntimeById((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    const prNumber = item.row.pr?.number;
+    const repoKey = prNumber !== undefined ? snoozeRepoKeyForItem(item) : undefined;
+    if (repoKey && prNumber !== undefined) {
+      setPersistedSnoozesByKey((prev) => {
+        const key = factoryQueueSnoozeKey(repoKey, prNumber);
+        if (!prev.has(key)) return prev;
+        const next = new Map(prev);
+        next.delete(key);
+        return next;
+      });
+      void api?.unsnoozeFactoryPullRequest?.({ repositoryKey: repoKey, prNumber }).catch(() => undefined);
+    }
+    showToast(prNumber !== undefined ? `Unsnoozed #${prNumber}` : "Unsnoozed");
+  }, [api, showToast, snoozeRepoKeyForItem]);
 
   const clearArmed = useCallback((id?: string) => {
     if (armedTimerRef.current !== undefined) {
@@ -1006,6 +1213,9 @@ function FactoryWorkspace(props: {
     }
     setScope(nextScope);
     writeFactoryViewPreferences({ scope: nextScope });
+    if (nextScope !== "all") {
+      setRecentProjectKeys(recordRecentFactoryProjectKey(nextScope));
+    }
     setPinnedRailOrder(undefined);
     setRuntimeById({});
     setSelectedQueueId(undefined);
@@ -1020,6 +1230,7 @@ function FactoryWorkspace(props: {
   }, [fleet, online, props.adding, props.pickerProjects, props.projects]);
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
+    homeViewRef.current = nextView;
     setHomeView(nextView);
     writeFactoryViewPreferences({ homeView: nextView });
     setPinnedRailOrder(undefined);
@@ -1134,7 +1345,7 @@ function FactoryWorkspace(props: {
   const triggerKeyboardMerge = useCallback(() => {
     const item = activeDrawerItem;
     if (!item?.row.pr || !item.headOid || !props.mergePr) return;
-    const rt = effectiveQueueRuntimeEntry(item, runtimeById[item.id]);
+    const rt = effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow);
     if (rt?.phase === "merging" || isTombstonePhase(rt?.phase)) return;
     const mergeable = item.canDirectMerge && (!item.requiresAck || Boolean(rt?.ack));
     if (!mergeable) {
@@ -1155,17 +1366,17 @@ function FactoryWorkspace(props: {
       armedTimerRef.current = undefined;
       clearArmed(item.id);
     }, 4000);
-  }, [activeDrawerItem, clearArmed, patchRuntime, props.mergePr, runtimeById, showToast]);
+  }, [activeDrawerItem, clearArmed, mergedRuntimeById, patchRuntime, props.mergePr, showToast, snoozeClockNow]);
 
   // Keyboard-first triage (`HANDOFF.md §7`).
   useFactoryKeyboard({
     enabled: true,
-    overlayOpen: props.overlay !== null,
+    overlayOpen: props.overlay !== null || revertModalTarget !== null,
     scopeOpen,
     homeView,
     canMergeAll: openReadyItems.length >= 2 && Boolean(props.mergePr),
     isArmedMerge: Boolean(
-      activeDrawerItem && effectiveQueueRuntimeEntry(activeDrawerItem, runtimeById[activeDrawerItem.id])?.phase === "armed",
+      activeDrawerItem && effectiveQueueRuntimeEntry(activeDrawerItem, mergedRuntimeById[activeDrawerItem.id], snoozeClockNow)?.phase === "armed",
     ),
     boardDrawerOpen: Boolean(homeView === "board" && activeBoardItem),
     onStep: stepQueue,
@@ -1194,12 +1405,7 @@ function FactoryWorkspace(props: {
     },
     onSnooze: () => {
       if (!activeDrawerItem?.row.pr) return;
-      patchRuntime(activeDrawerItem.id, {
-        phase: "snoozed",
-        snoozedHeadOid: activeDrawerItem.headOid,
-        tombLabel: "Snoozed until head changes",
-      });
-      scheduleAutoAdvance(activeDrawerItem.id);
+      snoozeItem(activeDrawerItem);
     },
     onOpenThread: () => {
       const ref = activeDrawerItem?.row.linkedThread?.threadRef ?? activeDrawerItem?.row.pr?.localState?.threads[0]?.threadRef;
@@ -1237,11 +1443,55 @@ function FactoryWorkspace(props: {
   const currentVoiceMode = resolveFactoryMode({
     showPolicy: props.overlay === "policy",
     walkthroughActive: false,
-    task: props.overlay === "brief" ? "brief" : homeView === "backlog" ? "decisions" : undefined,
+    task: props.overlay === "brief" ? "brief" : props.overlay === "prepare" ? "prepare" : undefined,
+    homeView,
   });
   const currentRepoSlug = singleProject?.origin
     ? `${singleProject.origin.owner}/${singleProject.origin.repository}`
     : primaryProjectOriginRepo;
+  const voiceQueueSummary = useMemo<OperatorFocusFactoryQueueSummary>(() => {
+    let readyCount = 0;
+    let cantUndoCount = 0;
+    let blockedCount = 0;
+    let needsReviewCount = 0;
+    const seenReady = new Set<number>();
+    const seenNeeds = new Set<number>();
+    const readyPrNumbers: number[] = [];
+    const needsYouPrNumbers: number[] = [];
+    for (const item of partition.ready) {
+      if (isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)) {
+        continue;
+      }
+      readyCount += 1;
+      const num = item.row.pr?.number ?? item.row.run?.prNumber;
+      if (num !== undefined && Number.isSafeInteger(num) && num > 0 && !seenReady.has(num)) {
+        seenReady.add(num);
+        readyPrNumbers.push(num);
+      }
+    }
+    for (const item of partition.needs) {
+      if (isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)) {
+        continue;
+      }
+      if (item.reasonKind === "cant_undo") cantUndoCount += 1;
+      else if (item.reasonKind === "blocked") blockedCount += 1;
+      else needsReviewCount += 1;
+      const num = item.row.pr?.number ?? item.row.run?.prNumber;
+      if (num !== undefined && Number.isSafeInteger(num) && num > 0 && !seenNeeds.has(num)) {
+        seenNeeds.add(num);
+        needsYouPrNumbers.push(num);
+      }
+    }
+    return {
+      readyCount,
+      cantUndoCount,
+      blockedCount,
+      needsReviewCount,
+      backgroundCount: partition.background.length,
+      ...(readyPrNumbers.length > 0 ? { readyPrNumbers } : {}),
+      ...(needsYouPrNumbers.length > 0 ? { needsYouPrNumbers } : {}),
+    };
+  }, [mergedRuntimeById, partition.background.length, partition.needs, partition.ready, snoozeClockNow]);
   const focusSnapshot = useMemo(
     () => buildFactoryFocusSnapshot({
       projectKey: singleProject?.key ?? primaryProjectKey,
@@ -1249,8 +1499,9 @@ function FactoryWorkspace(props: {
       mode: currentVoiceMode,
       focusedRow: activeDrawerItem?.row,
       queueRows: partition.railOrder.map((i) => i.row),
+      queueSummary: voiceQueueSummary,
     }),
-    [activeDrawerItem?.row, currentRepoSlug, currentVoiceMode, partition.railOrder, primaryProjectKey, singleProject?.key],
+    [activeDrawerItem?.row, currentRepoSlug, currentVoiceMode, partition.railOrder, primaryProjectKey, singleProject?.key, voiceQueueSummary],
   );
   useEffect(() => {
     props.onFactoryFocusChange(focusSnapshot);
@@ -1270,10 +1521,12 @@ function FactoryWorkspace(props: {
     walkthroughPartition,
     selectedTodoId: undefined,
     repositoryId: primaryProjectKey ? fleet.entriesByProject.get(primaryProjectKey)?.inventory?.repository.id : undefined,
+    queueSummary: voiceQueueSummary,
+    setHomeView: handleSelectHomeView,
     selectProject: (project) => handleSelectScope(project.key),
     select: (row) => {
       const matched = itemByRowKey.get(row.key);
-      if (homeView === "queue" && matched) setSelectedQueueId(matched.id);
+      if (homeViewRef.current === "queue" && matched) setSelectedQueueId(matched.id);
       else setBoardSelectedRowKey(row.key);
     },
     setSelection: (sel) => {
@@ -1282,7 +1535,7 @@ function FactoryWorkspace(props: {
         return;
       }
       const matched = itemByRowKey.get(sel.key);
-      if (homeView === "queue" && matched) setSelectedQueueId(matched.id);
+      if (homeViewRef.current === "queue" && matched) setSelectedQueueId(matched.id);
       else setBoardSelectedRowKey(sel.key);
     },
     setTask: (task) => {
@@ -1291,7 +1544,9 @@ function FactoryWorkspace(props: {
       else if (task === "prepare") props.setOverlay("prepare");
       else props.setOverlay(null);
     },
-    setWalkthroughQueue: () => handleSelectHomeView("queue"),
+    setWalkthroughQueue: (queueId) => {
+      if (queueId !== undefined) handleSelectHomeView("queue");
+    },
     setSelectedTodoId: () => undefined,
     markPassed: () => undefined,
     readPr: (prNumber, compare) => {
@@ -1330,7 +1585,7 @@ function FactoryWorkspace(props: {
     const fleetEntry = fleet.entriesByProject.get(item.projectKey);
     const prNumber = item.row.pr?.number;
     const detail = prNumber !== undefined ? fleetEntry?.details.get(prNumber) : undefined;
-    const rt = effectiveQueueRuntimeEntry(item, runtimeById[item.id]);
+    const rt = effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow);
 
     const trackedNumber = item.row.branch && !item.row.pr && item.row.branch.workItem.provider === "github"
       && item.row.branch.workItem.kind === "pull_request"
@@ -1421,23 +1676,16 @@ function FactoryWorkspace(props: {
           patchRuntime(item.id, { phase: "sent", tombLabel, liveLabel });
           scheduleAutoAdvance(item.id);
         }}
-        onSnooze={() => {
-          patchRuntime(item.id, {
-            phase: "snoozed",
-            snoozedHeadOid: item.headOid,
-            tombLabel: "Snoozed until head changes",
-          });
-          scheduleAutoAdvance(item.id);
-        }}
+        onSnooze={() => snoozeItem(item)}
+        onUnsnooze={() => unsnoozeItem(item)}
         onAckChange={(checked) => patchRuntime(item.id, { ack: checked })}
         onMethodChange={(method) => patchRuntime(item.id, { method })}
         onNextItem={() => stepQueue(1)}
         onRevertBrief={() => {
-          const sha = rt?.mergeCommitSha?.slice(0, 7) ?? item.headOid?.slice(0, 7) ?? "";
-          openBriefForProject(
-            item.projectKey,
-            `Revert PR #${item.row.pr?.number ?? ""} (${item.row.title})${sha ? ` merged at ${sha}` : ""}.`,
-          );
+          setRevertModalTarget({
+            item,
+            mergeCommitSha: rt?.mergeCommitSha ?? detail?.evidence?.mergeCommitOid ?? item.evidence?.mergeCommitOid,
+          });
         }}
         onPauseRun={props.autopilot
           ? (runId) => {
@@ -1524,6 +1772,9 @@ function FactoryWorkspace(props: {
           scope={activeScope}
           projects={props.pickerProjects}
           projectItemCounts={projectItemCounts}
+          projectReviewCounts={projectReviewCounts}
+          projectLastActivityAt={projectLastActivityAt}
+          recentProjectKeys={recentProjectKeys}
           totalItemCount={totalProjectItemCount}
           scopeOpen={scopeOpen}
           onToggleScopeMenu={setScopeOpen}
@@ -1561,7 +1812,7 @@ function FactoryWorkspace(props: {
                 partition={partition}
                 showRepo={activeScope === "all"}
                 selectedId={activeQueueItem?.id}
-                runtime={runtimeById}
+                runtime={mergedRuntimeById}
                 failedProjects={failedProjects.filter((f) => activeScope === "all" || f.projectKey === activeScope)}
                 onRetryProject={(key) => {
                   const project = projectByKey.get(key);
@@ -1706,6 +1957,7 @@ function FactoryWorkspace(props: {
               onOpenThread={(ref) => void props.openThread(ref)}
               onOpenDeliveryLoopSettings={() => props.openPolicyOverlay("loop")}
               onTodosRefresh={federationTodos.sharedTodos.refresh}
+              threadStalenessByKey={factoryThreadStalenessByKey}
             />
           )}
         </div>
@@ -1885,6 +2137,25 @@ function FactoryWorkspace(props: {
         ) : null}
 
         {props.overlay === "keys" ? <FactoryShortcutsSheet onClose={props.closeOverlay} /> : null}
+
+        {revertModalTarget ? (
+          <FactoryRevertPrModal
+            item={revertModalTarget.item}
+            mergeCommitSha={revertModalTarget.mergeCommitSha}
+            project={projectByKey.get(revertModalTarget.item.projectKey)}
+            api={api ?? undefined}
+            existingRevertThreadRef={mergedRuntimeById[revertModalTarget.item.id]?.revertThreadRef}
+            onStarted={(threadRef) => {
+              patchRuntime(revertModalTarget.item.id, { revertThreadRef: threadRef });
+              showToast(`Started revert PR for #${revertModalTarget.item.row.pr?.number ?? ""}`);
+            }}
+            onOpenThread={(ref) => void props.openThread(ref)}
+            onOpenBriefFallback={(initialText) => {
+              openBriefForProject(revertModalTarget.item.projectKey, initialText);
+            }}
+            onClose={() => setRevertModalTarget(null)}
+          />
+        ) : null}
 
         {toast ? <div className="factory-toast" role="status">{toast}</div> : null}
       </div>

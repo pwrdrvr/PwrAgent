@@ -8,6 +8,8 @@ import {
   useState,
 } from "react";
 import type {
+  ResolveThreadTodoBatchItem,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   ThreadTodo,
@@ -45,6 +47,9 @@ export type ThreadTodosController = {
     resolution?: ResolveThreadTodoRequest["resolution"],
     options?: ThreadTodoResolveOptions,
   ) => Promise<ThreadTodo | undefined>;
+  resolveBatch: (
+    items: readonly ResolveThreadTodoBatchItem[],
+  ) => Promise<ResolveThreadTodoBatchResponse>;
   /**
    * Ticks or unticks one step. Not optimistic: the box follows the stored
    * card, which arrives in the change's delta.
@@ -77,6 +82,7 @@ type ThreadTodosApi = Pick<
   | "onThreadTodosChanged"
   | "onAgentEvent"
   | "resolveThreadTodo"
+  | "resolveThreadTodosBatch"
   | "runThreadTodoAction"
   | "setThreadTodoItemChecked"
   | "reviewThreadTodoCiDeployment"
@@ -248,6 +254,35 @@ export function useThreadTodos(
     [api],
   );
 
+  const resolveBatch = useCallback(
+    async (
+      items: readonly ResolveThreadTodoBatchItem[],
+    ): Promise<ResolveThreadTodoBatchResponse> => {
+      if (items.length === 0) return { todos: [] };
+      if (api?.resolveThreadTodosBatch) {
+        return await api.resolveThreadTodosBatch({ items: [...items] });
+      }
+      if (!api?.resolveThreadTodo) return { todos: [] };
+      const todos: ThreadTodo[] = [];
+      const failed: Array<{ id: string; error: string }> = [];
+      for (const item of items) {
+        try {
+          const response = await api.resolveThreadTodo({
+            id: item.id,
+            status: item.status,
+            ...(item.resolution ? { resolution: item.resolution } : {}),
+            ...(item.allowOpenItems ? { allowOpenItems: true } : {}),
+          });
+          if (response?.todo) todos.push(response.todo);
+        } catch (err) {
+          failed.push({ id: item.id, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      return { todos, ...(failed.length > 0 ? { failed } : {}) };
+    },
+    [api],
+  );
+
   const setItemChecked = useCallback(
     async (id: string, itemId: string, checked: boolean): Promise<ThreadTodo | undefined> =>
       (await api?.setThreadTodoItemChecked?.({ id, itemId, checked }))?.todo,
@@ -304,6 +339,7 @@ export function useThreadTodos(
       mergeMethods,
       runningIds,
       resolve,
+      resolveBatch,
       runAction,
       reviewCiDeployment,
       setItemChecked,
@@ -319,6 +355,7 @@ export function useThreadTodos(
       mergeMethods,
       runningIds,
       resolve,
+      resolveBatch,
       runAction,
       reviewCiDeployment,
       setItemChecked,

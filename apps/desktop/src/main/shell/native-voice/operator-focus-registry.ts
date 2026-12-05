@@ -82,6 +82,23 @@ function copyFocusFactory(factory: OperatorFocusFactory): OperatorFocusFactory {
     ...(factory.repository !== undefined ? { repository: factory.repository } : {}),
     ...(factory.focusedTodoId !== undefined ? { focusedTodoId: factory.focusedTodoId } : {}),
     ...(factory.queuePrNumbers !== undefined ? { queuePrNumbers: [...factory.queuePrNumbers] } : {}),
+    ...(factory.queueSummary
+      ? {
+          queueSummary: {
+            readyCount: factory.queueSummary.readyCount,
+            cantUndoCount: factory.queueSummary.cantUndoCount,
+            blockedCount: factory.queueSummary.blockedCount,
+            needsReviewCount: factory.queueSummary.needsReviewCount,
+            backgroundCount: factory.queueSummary.backgroundCount,
+            ...(factory.queueSummary.readyPrNumbers !== undefined
+              ? { readyPrNumbers: [...factory.queueSummary.readyPrNumbers] }
+              : {}),
+            ...(factory.queueSummary.needsYouPrNumbers !== undefined
+              ? { needsYouPrNumbers: [...factory.queueSummary.needsYouPrNumbers] }
+              : {}),
+          },
+        }
+      : {}),
     ...(factory.focusedPr
       ? {
           focusedPr: {

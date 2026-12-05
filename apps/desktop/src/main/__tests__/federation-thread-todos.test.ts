@@ -20,6 +20,7 @@ function operations() {
     readReviewAutoFix: vi.fn((_request?: unknown) => ({ status: { armedTurnIds: ["review-turn"], runs: {} } })),
     disarmReviewAutoFix: vi.fn((_request?: unknown) => ({ disarmed: true, status: { armedTurnIds: [], runs: {} } })),
     resolveTodo: vi.fn((_request?: unknown) => ({ todo: card })),
+    resolveTodosBatch: vi.fn((_request?: unknown) => ({ todos: [card] })),
     runAction: vi.fn(async (_request?: unknown) => ({ todo: card })),
     listProjects: vi.fn(async (_request?: unknown) => ({ projects: [] })),
     setItemChecked: vi.fn((_request?: unknown) => ({ todo: card })),

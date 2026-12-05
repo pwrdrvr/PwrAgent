@@ -33657,6 +33657,171 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   outline-offset: 1px;
 }
 
+.stale-todos-tray {
+  margin-top: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.stale-todos-tray__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.stale-todos-tray__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.stale-todos-tray__toggle:hover {
+  color: var(--text-primary);
+}
+
+.stale-todos-tray__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.stale-todos-tray__toggle .live-work-rail__chevron {
+  width: 6px;
+  height: 6px;
+  margin-inline: 1px 2px;
+}
+
+.stale-todos-tray__toggle[aria-expanded="false"] .live-work-rail__chevron {
+  transform: rotate(-45deg);
+}
+
+.stale-todos-tray__toggle[aria-expanded="true"] .live-work-rail__chevron {
+  transform: rotate(45deg);
+}
+
+.stale-todos-tray__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stale-todos-tray__tidy {
+  font-size: 11px;
+  padding: 3px 8px;
+  min-height: 24px;
+  white-space: nowrap;
+}
+
+.stale-todos-tray__error {
+  margin: 0 10px 8px;
+  font-size: 11.5px;
+  color: var(--status-error);
+}
+
+.stale-todos-tray__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.stale-todos-tray__item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.stale-todos-tray__item:first-child {
+  border-top: 0;
+}
+
+.stale-todos-tray__main {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.stale-todos-tray__row-top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stale-todos-tray__item-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.stale-todos-tray__thread-link,
+.stale-todos-tray__thread-name {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.stale-todos-tray__thread-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.stale-todos-tray__thread-link:hover {
+  color: var(--text-primary);
+}
+
+.stale-todos-tray__reason {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.stale-todos-tray__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.stale-todos-tray__btn {
+  font-size: 11px;
+  padding: 2px 7px;
+  min-height: 22px;
+}
+
+.thread-todo-stack__stale {
+  width: 100%;
+  max-width: 340px;
+}
+
 /* The rail tab's count. Sits where the actions tab's activity dot does. */
 .context-rail__activity--todos,
 .context-rail__activity--watches {

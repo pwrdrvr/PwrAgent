@@ -43,7 +43,13 @@ import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-p
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
-import type { FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest } from "@pwragent/shared/factory-proof";
+import type {
+  FactoryMergeRequest,
+  FactoryPullRequestAction,
+  FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRequest,
+  FactoryQueueUnsnoozeRequest,
+} from "@pwragent/shared/factory-proof";
 import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
 import { mergeFactoryGithubHead, performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
@@ -64,7 +70,10 @@ import {
   type FactoryReviewCoverageEvaluationRequest,
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
-import { createFactoryReviewCoverageStorage } from "../storage/factory-admission-storage";
+import {
+  createFactoryQueueSnoozeStorage,
+  createFactoryReviewCoverageStorage,
+} from "../storage/factory-admission-storage";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
@@ -4256,6 +4265,28 @@ class DesktopAppServerService {
 
   markFactoryPullRequestReady(request: FactoryPullRequestAction) {
     return performFactoryPullRequestAction("ready", request, this.factoryActionPorts());
+  }
+
+  async listFactoryQueueSnoozes() {
+    return createFactoryQueueSnoozeStorage().list(Date.now());
+  }
+
+  async snoozeFactoryPullRequest(request: FactoryQueueSnoozeRequest) {
+    return createFactoryQueueSnoozeStorage().snooze({
+      repositoryKey: request.repositoryKey,
+      prNumber: request.prNumber,
+      headOid: request.headOid,
+      ...(request.snoozedUntil !== undefined ? { snoozedUntil: request.snoozedUntil } : {}),
+    });
+  }
+
+  async unsnoozeFactoryPullRequest(request: FactoryQueueUnsnoozeRequest) {
+    return {
+      removed: createFactoryQueueSnoozeStorage().unsnooze({
+        repositoryKey: request.repositoryKey,
+        prNumber: request.prNumber,
+      }),
+    };
   }
 
   readFactoryProjectsBatch(request: FactoryProjectsBatchRequest) {

@@ -251,6 +251,7 @@ import {
   ThreadTodoCountsContext,
   useThreadTodos,
 } from "./features/thread-todos/useThreadTodos";
+import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-active";
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
 import { StackNavigationContext } from "./features/stacks/StackBody";
@@ -2773,6 +2774,11 @@ function DesktopAppShell(props: {
       threadSummaryIdentityKey(candidate) === threadKey),
     onUserRepliedToThread: reportUserRepliedToThread,
   });
+  const todoStaleness = useThreadTodoStaleness(
+    navigation.threads,
+    threadTodoController.openTodos,
+    threadTodoController.openByThreadKey,
+  );
   const threadTodosView = useMemo<ThreadTodosView | undefined>(() => {
     if (!listThreadTodos) return undefined;
     const showTodoThread = (todo: ThreadTodo): void => {
@@ -2807,6 +2813,12 @@ function DesktopAppShell(props: {
           ?? "Untitled thread",
       resolve: (todo, status, resolution, options) =>
         threadTodoController.resolve(todo.id, status, resolution, options),
+      resolveBatch: (items) => threadTodoController.resolveBatch(items),
+      threadStalenessByKey: todoStaleness.threadStalenessByKey,
+      keepActiveIds: todoStaleness.keepActiveIds,
+      keepActive: todoStaleness.markKeepActive,
+      staleIds: todoStaleness.staleIds,
+      staleEntries: todoStaleness.staleEntries,
       setItemChecked: (todo, itemId, checked) =>
         threadTodoController.setItemChecked(todo.id, itemId, checked),
       run: (todo, requested, hooks) => {
@@ -2884,6 +2896,7 @@ function DesktopAppShell(props: {
     threadTodoController,
     todoProjectMenu,
     todoHandoffInstances,
+    todoStaleness,
     todoLocalMachine,
     waitThreadTitle,
   ]);
@@ -4514,7 +4527,7 @@ function DesktopAppShell(props: {
   function renderAppLayout() {
     return (
       <FederationDisplayLabelsProvider health={liveFederationHealth}>
-      <ThreadTodoCountsContext.Provider value={threadTodoController.openByThreadKey}>
+      <ThreadTodoCountsContext.Provider value={todoStaleness.activeOpenByThreadKey}>
       <ThreadTodoRevealContext.Provider value={threadTodosView ? revealThreadTodos : undefined}>
       <StackRailContext.Provider value={openStackRail}>
       <StackNavigationContext.Provider value={stackNavigation}>

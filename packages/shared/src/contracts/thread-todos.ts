@@ -805,6 +805,24 @@ export type ResolveThreadTodoRequest = {
   allowOpenItems?: boolean;
 };
 
+export type ResolveThreadTodoBatchItem = {
+  id: string;
+  status: Exclude<ThreadTodoStatus, "open">;
+  resolution?: ThreadTodoResolution;
+  allowOpenItems?: boolean;
+};
+
+/** Resolve multiple open cards at once. Local cards commit in one SQLite transaction. */
+export type ResolveThreadTodoBatchRequest = {
+  federationTarget?: FederationRemoteTarget;
+  items: ResolveThreadTodoBatchItem[];
+};
+
+export type ResolveThreadTodoBatchResponse = {
+  todos: ThreadTodo[];
+  failed?: Array<{ id: string; error: string }>;
+};
+
 /** The operator ticks or unticks one step. One commit. */
 export type SetThreadTodoItemCheckedRequest = {
   federationTarget?: FederationRemoteTarget;
