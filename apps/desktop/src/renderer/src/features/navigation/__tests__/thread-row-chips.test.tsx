@@ -157,6 +157,12 @@ describe("ThreadRow chip flow", () => {
     return screen.getByRole("group", { name: /^Pull requests for/ });
   }
 
+  /** The list rows' chip labels, prefix span included. */
+  function listChipLabels(list: HTMLElement): string[] {
+    return [...list.querySelectorAll(".pr-rollup-popover__chip .pr-chip__label")]
+      .map((label) => label.textContent ?? "");
+  }
+
   function renderRow(
     overrides: Partial<React.ComponentProps<typeof ThreadRow>> = {},
   ) {
@@ -1243,8 +1249,9 @@ describe("ThreadRow chip flow", () => {
     });
 
     const list = openPrList();
-    expect(within(list).getByText("#3160")).toBeInTheDocument();
-    expect(within(list).getByText("pwrdrvr/PwrDisk#39")).toBeInTheDocument();
+    // Each row's chip draws the `org/repo` prefix as its own span, as the
+    // sidebar chip does, so read the whole label.
+    expect(listChipLabels(list)).toEqual(expect.arrayContaining(["#3160", "pwrdrvr/PwrDisk#39"]));
     const hasLocalBranch = (): boolean =>
       [...screen.getByRole("tooltip").querySelectorAll(".pr-status-card__section-title")]
         .some((title) => title.textContent === "Local branch");
@@ -1327,8 +1334,7 @@ describe("ThreadRow chip flow", () => {
     });
 
     const list = openPrList();
-    expect(within(list).getByText("#42")).toBeInTheDocument();
-    expect(within(list).getByText("pwrdrvr/PwrAgent#1024")).toBeInTheDocument();
+    expect(listChipLabels(list)).toEqual(expect.arrayContaining(["#42", "pwrdrvr/PwrAgent#1024"]));
   });
 
   it("dismisses the PR tooltip on window blur (cmd-tab away leaves no mouseleave)", () => {
