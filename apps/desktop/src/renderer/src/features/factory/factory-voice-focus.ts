@@ -170,6 +170,21 @@ export async function runFactoryUiCommand(
   let switchedProject = false;
   const summaries: string[] = [];
 
+  // Plan and validate the full transition before running any ctx mutators so
+  // failed compound commands leave UI state completely untouched.
+  let projectToSelect: FactoryProjectOption | undefined;
+  let policyUpdate: boolean | undefined;
+  let walkthroughQueueUpdate: { value: FactoryWalkthroughQueueId | undefined } | undefined;
+  let taskUpdate: { value: "prepare" | "decisions" | "brief" | undefined } | undefined;
+  let todoIdUpdate: { value: string | undefined } | undefined;
+  let selectionUpdate:
+    | { kind: "clear" }
+    | { kind: "row"; row: FactoryRow }
+    | { kind: "raw"; selection: { key: string; number?: number; repositoryId?: string } }
+    | undefined;
+  let passedRowKey: string | undefined;
+  let readPrNumber: number | undefined;
+
   if (args.projectKey !== undefined || args.repository !== undefined) {
     const matched = matchFactoryProjectOption(ctx.projectOptions, args);
     if (!matched) {
@@ -186,7 +201,7 @@ export async function runFactoryUiCommand(
       };
     }
     if (matched.key !== ctx.projectKey) {
-      ctx.selectProject(matched);
+      projectToSelect = matched;
       switchedProject = true;
       nextProjectKey = matched.key;
       nextRepository = matched.origin ? `${matched.origin.owner}/${matched.origin.repository}` : undefined;
@@ -201,46 +216,46 @@ export async function runFactoryUiCommand(
   if (args.mode !== undefined) {
     nextMode = args.mode;
     if (args.mode === "policy") {
-      ctx.onTogglePolicy(true);
-      ctx.setWalkthroughQueue(undefined);
-      ctx.setTask(undefined);
-      ctx.setSelection(undefined);
-      ctx.setSelectedTodoId(undefined);
+      policyUpdate = true;
+      walkthroughQueueUpdate = { value: undefined };
+      taskUpdate = { value: undefined };
+      selectionUpdate = { kind: "clear" };
+      todoIdUpdate = { value: undefined };
       nextFocusedRow = undefined;
       nextTodoId = undefined;
       nextQueueRows = switchedProject ? [] : ctx.rows;
     } else if (args.mode === "walkthrough") {
-      ctx.onTogglePolicy(false);
-      ctx.setTask(undefined);
-      ctx.setSelection(undefined);
-      ctx.setSelectedTodoId(undefined);
+      policyUpdate = false;
+      taskUpdate = { value: undefined };
+      selectionUpdate = { kind: "clear" };
+      todoIdUpdate = { value: undefined };
       nextTodoId = undefined;
       const targetQueue = switchedProject
         ? "needs_you"
         : (ctx.walkthroughQueue
           ?? FACTORY_WALKTHROUGH_QUEUES.find((id) => (ctx.walkthroughPartition.queues[id]?.length ?? 0) > 0)
           ?? "needs_you");
-      ctx.setWalkthroughQueue(targetQueue);
+      walkthroughQueueUpdate = { value: targetQueue };
       nextQueueRows = switchedProject ? [] : (ctx.walkthroughPartition.queues[targetQueue] ?? []).map((item) => item.row);
       nextFocusedRow = nextQueueRows[0];
     } else {
-      ctx.onTogglePolicy(false);
-      ctx.setWalkthroughQueue(undefined);
-      ctx.setTask(
-        args.mode === "prepare" ? "prepare"
+      policyUpdate = false;
+      walkthroughQueueUpdate = { value: undefined };
+      taskUpdate = {
+        value: args.mode === "prepare" ? "prepare"
           : args.mode === "todos" ? "decisions"
             : args.mode === "brief" ? "brief"
               : undefined,
-      );
+      };
       nextQueueRows = switchedProject ? [] : ctx.rows;
       if (args.mode === "board") {
         nextFocusedRow = switchedProject ? undefined : ctx.selectedRow;
       } else {
-        ctx.setSelection(undefined);
+        selectionUpdate = { kind: "clear" };
         nextFocusedRow = undefined;
       }
       if (args.mode !== "todos") {
-        ctx.setSelectedTodoId(undefined);
+        todoIdUpdate = { value: undefined };
         nextTodoId = undefined;
       }
     }
@@ -248,11 +263,11 @@ export async function runFactoryUiCommand(
   }
 
   if (args.todoId !== undefined) {
-    ctx.onTogglePolicy(false);
-    ctx.setWalkthroughQueue(undefined);
-    ctx.setTask("decisions");
-    ctx.setSelection(undefined);
-    ctx.setSelectedTodoId(args.todoId);
+    policyUpdate = false;
+    walkthroughQueueUpdate = { value: undefined };
+    taskUpdate = { value: "decisions" };
+    selectionUpdate = { kind: "clear" };
+    todoIdUpdate = { value: args.todoId };
     nextMode = "todos";
     nextFocusedRow = undefined;
     nextTodoId = args.todoId;
@@ -277,45 +292,48 @@ export async function runFactoryUiCommand(
         },
       };
     }
-    ctx.onTogglePolicy(false);
-    ctx.setSelectedTodoId(undefined);
+    policyUpdate = false;
+    todoIdUpdate = { value: undefined };
     nextTodoId = undefined;
     const inActiveWalkthrough = nextMode === "walkthrough"
       && nextQueueRows.some((row) => (row.pr?.number ?? row.run?.prNumber) === args.prNumber);
     if (!inActiveWalkthrough) {
-      ctx.setWalkthroughQueue(undefined);
-      ctx.setTask(undefined);
+      walkthroughQueueUpdate = { value: undefined };
+      taskUpdate = { value: undefined };
       nextMode = "board";
       nextQueueRows = switchedProject ? [] : ctx.rows;
     }
     if (targetRow) {
-      ctx.select(targetRow);
+      selectionUpdate = { kind: "row", row: targetRow };
       nextFocusedRow = targetRow;
     } else {
-      ctx.setSelection({
-        key: `pr:${args.prNumber}`,
-        number: args.prNumber,
-        ...(switchedProject ? {} : { repositoryId: ctx.repositoryId }),
-      });
+      selectionUpdate = {
+        kind: "raw",
+        selection: {
+          key: `pr:${args.prNumber}`,
+          number: args.prNumber,
+          ...(switchedProject ? {} : { repositoryId: ctx.repositoryId }),
+        },
+      };
       nextFocusedRow = undefined;
       nextFocusedPrOverride = {
         number: args.prNumber,
         ...(nextRepository ? { url: `https://github.com/${nextRepository}/pull/${args.prNumber}` } : {}),
       };
       if (!switchedProject && ctx.repositoryId) {
-        void ctx.readPr(args.prNumber, false);
+        readPrNumber = args.prNumber;
       }
     }
     summaries.push(`Focused PR #${args.prNumber}`);
   } else if (args.advance !== undefined) {
     const candidatePool = nextMode === "walkthrough"
       ? nextQueueRows
-      : (nextQueueRows.length > 0 ? nextQueueRows : (switchedProject ? [] : ctx.rows));
+      : (switchedProject ? [] : ctx.rows);
     const currentNum = nextFocusedRow?.pr?.number ?? nextFocusedRow?.run?.prNumber;
     if (nextMode === "walkthrough" && args.advance === "next" && nextFocusedRow) {
       const passedKey = nextFocusedRow.key;
-      ctx.markPassed(passedKey);
-      ctx.setSelection(undefined);
+      passedRowKey = passedKey;
+      selectionUpdate = { kind: "clear" };
       const remaining = candidatePool.filter((row) => row.key !== passedKey);
       nextQueueRows = remaining;
       nextFocusedRow = remaining[0];
@@ -336,18 +354,37 @@ export async function runFactoryUiCommand(
           },
         };
       }
-      ctx.onTogglePolicy(false);
-      ctx.setSelectedTodoId(undefined);
+      policyUpdate = false;
+      todoIdUpdate = { value: undefined };
       nextTodoId = undefined;
       if (nextMode !== "board" && nextMode !== "walkthrough") {
-        ctx.setTask(undefined);
+        walkthroughQueueUpdate = { value: undefined };
+        taskUpdate = { value: undefined };
         nextMode = "board";
+        nextQueueRows = switchedProject ? [] : ctx.rows;
       }
-      ctx.select(targetRow);
+      selectionUpdate = { kind: "row", row: targetRow };
       nextFocusedRow = targetRow;
       const targetNum = targetRow.pr?.number ?? targetRow.run?.prNumber;
       summaries.push(`Advanced ${args.advance} to PR #${targetNum}`);
     }
+  }
+
+  if (projectToSelect) ctx.selectProject(projectToSelect);
+  if (policyUpdate !== undefined) ctx.onTogglePolicy(policyUpdate);
+  if (walkthroughQueueUpdate) ctx.setWalkthroughQueue(walkthroughQueueUpdate.value);
+  if (taskUpdate) ctx.setTask(taskUpdate.value);
+  if (todoIdUpdate) ctx.setSelectedTodoId(todoIdUpdate.value);
+  if (passedRowKey) ctx.markPassed(passedRowKey);
+  if (selectionUpdate?.kind === "clear") {
+    ctx.setSelection(undefined);
+  } else if (selectionUpdate?.kind === "row") {
+    ctx.select(selectionUpdate.row);
+  } else if (selectionUpdate?.kind === "raw") {
+    ctx.setSelection(selectionUpdate.selection);
+  }
+  if (readPrNumber !== undefined) {
+    void ctx.readPr(readPrNumber, false);
   }
 
   const nextFocus = buildFactoryFocusSnapshot({

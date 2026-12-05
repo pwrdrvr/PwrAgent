@@ -45,6 +45,15 @@ type UiStep =
   | { kind: "focusPr"; prNumber: number }
   | { kind: "focusTodo"; todoId: string }
   | { kind: "advance"; direction: "next" | "previous" }
+  | { kind: "uiTogglePolicy"; show: boolean }
+  | {
+      kind: "compound";
+      projectKey?: string;
+      mode?: OperatorFocusFactoryMode;
+      todoId?: string;
+      prNumber?: number;
+      advance?: "next" | "previous";
+    }
   | { kind: "switchProject"; projectKey: string; mode?: OperatorFocusFactoryMode; prNumber?: number };
 
 const uiStepArb: fc.Arbitrary<UiStep> = fc.oneof(
@@ -52,9 +61,21 @@ const uiStepArb: fc.Arbitrary<UiStep> = fc.oneof(
     kind: fc.constant("mode" as const),
     mode: fc.constantFrom("board", "prepare", "todos", "walkthrough", "policy", "brief") as fc.Arbitrary<OperatorFocusFactoryMode>,
   }),
-  fc.record({ kind: fc.constant("focusPr" as const), prNumber: fc.constantFrom(1, 2) }),
+  fc.record({ kind: fc.constant("focusPr" as const), prNumber: fc.constantFrom(1, 2, 99) }),
   fc.record({ kind: fc.constant("focusTodo" as const), todoId: fc.constantFrom("todo-1", "todo-2") }),
   fc.record({ kind: fc.constant("advance" as const), direction: fc.constantFrom("next", "previous") }),
+  fc.record({ kind: fc.constant("uiTogglePolicy" as const), show: fc.boolean() }),
+  fc.record({
+    kind: fc.constant("compound" as const),
+    projectKey: fc.option(fc.constantFrom(PROJECT_A.key, PROJECT_B.key), { nil: undefined }),
+    mode: fc.option(
+      fc.constantFrom("board", "prepare", "todos", "walkthrough", "policy", "brief") as fc.Arbitrary<OperatorFocusFactoryMode>,
+      { nil: undefined },
+    ),
+    todoId: fc.option(fc.constantFrom("todo-1", "todo-2"), { nil: undefined }),
+    prNumber: fc.option(fc.constantFrom(1, 2, 99), { nil: undefined }),
+    advance: fc.option(fc.constantFrom("next" as const, "previous" as const), { nil: undefined }),
+  }),
   fc.record({
     kind: fc.constant("switchProject" as const),
     projectKey: fc.constantFrom(PROJECT_A.key, PROJECT_B.key),
@@ -97,14 +118,37 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
   }
 
   for (const [index, step] of steps.entries()) {
+    if (step.kind === "uiTogglePolicy") {
+      // Models clicking the Factory titlebar Policy pill, which toggles showPolicy
+      // without clearing walkthroughQueue (FactoryWindow.tsx lines 273-282).
+      showPolicy = step.show;
+      stepSnapshots.push(undefined);
+      continue;
+    }
+
     const mode = currentMode();
     const rows = currentRows();
     const wtRows = remainingWalkthroughRows();
-    const queueRows = walkthroughQueue ? wtRows : rows;
+    const queueRows = mode === "walkthrough" && walkthroughQueue ? wtRows : rows;
     const selectedRow = rows.find((r) => r.key === selectedKey);
-    const focusedRow = (mode === "board" || mode === "walkthrough")
-      ? (selectedRow ?? (walkthroughQueue ? wtRows[0] : undefined))
+    const selectedWalkthroughRow = selectedRow && queueRows.some((r) => r.key === selectedRow.key)
+      ? selectedRow
       : undefined;
+    const focusedRow = mode === "walkthrough"
+      ? (selectedWalkthroughRow ?? wtRows[0])
+      : mode === "board"
+        ? selectedRow
+        : undefined;
+
+    const beforeState = {
+      projectKey: project.key,
+      showPolicy,
+      task,
+      walkthroughQueue,
+      selectedKey,
+      selectedTodoId,
+      passedKeys: [...passedKeys].sort(),
+    };
 
     const ctx: FactoryUiCommandContext = {
       projectOptions: [PROJECT_A, PROJECT_B],
@@ -168,17 +212,36 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
           ? { todoId: step.todoId }
           : step.kind === "advance"
             ? { advance: step.direction }
-            : {
-                projectKey: step.projectKey,
-                ...(step.mode !== undefined ? { mode: step.mode } : {}),
-                ...(step.prNumber !== undefined ? { prNumber: step.prNumber } : {}),
-              };
+            : step.kind === "compound"
+              ? {
+                  ...(step.projectKey !== undefined ? { projectKey: step.projectKey } : {}),
+                  ...(step.mode !== undefined ? { mode: step.mode } : {}),
+                  ...(step.todoId !== undefined ? { todoId: step.todoId } : {}),
+                  ...(step.prNumber !== undefined ? { prNumber: step.prNumber } : {}),
+                  ...(step.advance !== undefined ? { advance: step.advance } : {}),
+                }
+              : {
+                  projectKey: step.projectKey,
+                  ...(step.mode !== undefined ? { mode: step.mode } : {}),
+                  ...(step.prNumber !== undefined ? { prNumber: step.prNumber } : {}),
+                };
 
     const previousProjectKey = project.key;
     publishedSnapshots = [];
     const result = await runFactoryUiCommand({ requestId: `req-${index}`, kind: "focus_item", args }, ctx);
 
     if (!result.response.ok) {
+      // Invariant 7: Failed commands must be atomic — zero UI mutations and no focus publish.
+      expect(publishedSnapshots).toEqual([]);
+      expect({
+        projectKey: project.key,
+        showPolicy,
+        task,
+        walkthroughQueue,
+        selectedKey,
+        selectedTodoId,
+        passedKeys: [...passedKeys].sort(),
+      }).toEqual(beforeState);
       stepSnapshots.push(undefined);
       continue;
     }
@@ -216,7 +279,7 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
     const postMode = currentMode();
     const postRows = didSwitchProject ? [] : currentRows();
     const postWtRows = didSwitchProject ? [] : remainingWalkthroughRows();
-    const postQueueRows = walkthroughQueue ? postWtRows : postRows;
+    const postQueueRows = postMode === "walkthrough" && walkthroughQueue ? postWtRows : postRows;
     const postSelectedRow = postRows.find((r) => r.key === selectedKey);
     const postSelectedWalkthroughRow = postSelectedRow && postQueueRows.some((r) => r.key === postSelectedRow.key)
       ? postSelectedRow
@@ -229,7 +292,7 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
     const postRepo = project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
     const requestedPrNumber = step.kind === "focusPr"
       ? step.prNumber
-      : step.kind === "switchProject"
+      : step.kind === "switchProject" || step.kind === "compound"
         ? step.prNumber
         : undefined;
     const unloadedPrOverride = requestedPrNumber !== undefined
@@ -404,6 +467,27 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
       expect(result.response.data.focus.factory?.focusedPr).toBeUndefined();
       expect(result.response.data.focus.factory?.queuePrNumbers).toBeUndefined();
     }
+  });
+
+  it("pinned: advancing from policy opened over walkthrough clears walkthroughQueue instead of snapping back to walkthrough", async () => {
+    const snapshots = await replayUiCommands(1, [
+      { kind: "mode", mode: "walkthrough" },
+      { kind: "advance", direction: "next" },
+      { kind: "uiTogglePolicy", show: true },
+      { kind: "advance", direction: "next" },
+    ]);
+    expect(snapshots[3]?.factory?.mode).toBe("board");
+    expect(snapshots[3]?.factory?.focusedPr?.number).toBe(1);
+    expect(snapshots[3]?.factory?.queuePrNumbers).toEqual([1]);
+  });
+
+  it("pinned: failed compound commands leave UI state untouched instead of partially mutating mode or project", async () => {
+    await replayUiCommands(1, [
+      { kind: "focusPr", prNumber: 1 },
+      { kind: "compound", mode: "walkthrough", prNumber: 99 },
+      { kind: "compound", projectKey: PROJECT_B.key, advance: "next" },
+      { kind: "compound", todoId: "todo-1", prNumber: 99 },
+    ]);
   });
 
   it("pinned: switching project with a PR number does not bind the old project's repositoryId", async () => {

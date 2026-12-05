@@ -868,10 +868,10 @@ function FactoryBoard(props: {
     ? `${board.repository.owner}/${board.repository.name}`
     : projectOriginRepo;
   const queueRowsForFocus = useMemo(
-    () => (walkthroughQueue
+    () => (currentMode === "walkthrough" && walkthroughQueue
       ? walkthroughPartition.queues[walkthroughQueue].map((item) => item.row)
       : activeProjectRows),
-    [activeProjectRows, walkthroughPartition, walkthroughQueue],
+    [activeProjectRows, currentMode, walkthroughPartition, walkthroughQueue],
   );
   const selectedWalkthroughRow = selected && queueRowsForFocus.some((row) => row.key === selected.key)
     ? selected
