@@ -1927,7 +1927,7 @@ export class ThreadUsageLedger {
     let contextDrop: ObservedContextWindowDrop | undefined;
     let observedReplays: ObservedContextReplayTally | undefined;
     let contextWindow: LiveThreadContextWindowObservation | undefined;
-    let requestTokenUsages: Readonly<LiveThreadRequestUsage["requests"]> | undefined;
+    let requestUsage: LiveThreadRequestUsage | undefined;
     let requestObservedAt: number | undefined;
     try {
       if (
@@ -1979,17 +1979,16 @@ export class ThreadUsageLedger {
         tokenUsage,
         turnId,
       });
-      const requestUsage = this.observeLiveThreadRequestUsage({
+      requestUsage = this.observeLiveThreadRequestUsage({
         backend: event.backend,
         observedAt: work.observedAt,
         threadId,
         tokenUsage,
         turnId,
       });
-      requestTokenUsages = requestUsage?.requests;
       if (usageRecords?.latestUsage) {
         const lastRequest = requestUsage?.cumulativeInputTokens === cumulativeUsage?.inputTokens
-          ? requestTokenUsages?.at(-1)
+          ? requestUsage?.latestRequest
           : undefined;
         requestObservedAt = lastRequest?.observedAt ?? work.observedAt;
       }
@@ -2091,7 +2090,7 @@ export class ThreadUsageLedger {
       model,
       observedReplays,
       reasoningEffort,
-      requestTokenUsages,
+      requestUsage,
       serviceTier,
       threadId,
       tokenUsage: derivedUsage.turnTokenUsage,
@@ -2126,11 +2125,11 @@ export class ThreadUsageLedger {
     const accountKey = await this.usageAccountForTurn(event.backend, threadId, turnId);
     if (accountKey) line.accountKey = accountKey;
     if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
-      logUnpricedThreadUsageLine(line);
       const batchesLiveUsage =
         typeof this.context.stores.usage.upsertThreadUsageLines === "function";
       if (!batchesLiveUsage) {
         await this.context.stores.usage.upsertThreadUsageLine({ line });
+        logUnpricedThreadUsageLine(line);
       }
       // Best-effort: a failure here must never block the load-bearing pricing
       // write/notification path. The bulk path prepares the rare fork baseline
@@ -2271,6 +2270,9 @@ export class ThreadUsageLedger {
           ? { limitObservations: Object.fromEntries(limitObservationEntries) }
           : {}),
       });
+      for (const { line } of pending) {
+        logUnpricedThreadUsageLine(line);
+      }
     } catch (error) {
       for (const entry of pending) {
         this.requeueFailedLiveThreadUsageLine(entry);
@@ -4437,7 +4439,6 @@ export class ThreadUsageLedger {
         artifact.gateUsageLine.usageLineId,
       )
     ) {
-      logUnpricedThreadUsageLine(artifact.gateUsageLine);
       if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
         this.bufferLiveThreadUsageLine({
           backend: entryBackend,
@@ -4448,6 +4449,7 @@ export class ThreadUsageLedger {
         await this.context.stores.usage.upsertThreadUsageLine({
           line: artifact.gateUsageLine,
         });
+        logUnpricedThreadUsageLine(artifact.gateUsageLine);
       }
     }
     const liveSubAgents = this.liveTokenMiserSubAgents.get(scopeKey)

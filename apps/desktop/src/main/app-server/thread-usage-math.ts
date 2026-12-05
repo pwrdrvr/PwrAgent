@@ -41,7 +41,9 @@ import {
   type ClaudeTurnTimes,
   type LiveCodexNativeSubAgentUsage,
   type LiveThreadContextWindowObservation,
+  type LiveThreadRequestPricingCache,
   type LiveThreadRequestUsage,
+  type LiveThreadRequestUsageEntry,
   type ObservedContextReplayCursor,
   type ObservedContextReplayTally,
   type ObservedContextWindowDrop,
@@ -596,6 +598,35 @@ export function readTaskMonitorTokenUsageRecords(
   return undefined;
 }
 
+function createLiveThreadRequestUsageNode(params: {
+  cumulativeInputTokens: number;
+  latestRequest: LiveThreadRequestUsageEntry;
+  previous?: LiveThreadRequestUsage;
+}): LiveThreadRequestUsage {
+  const requestTotal = addTaskMonitorTokenUsage(
+    params.previous?.requestTotal ?? {},
+    params.latestRequest.tokens,
+  ) ?? (params.previous?.requestTotal ?? {});
+  const node: LiveThreadRequestUsage = {
+    cumulativeInputTokens: params.cumulativeInputTokens,
+    latestRequest: params.latestRequest,
+    length: (params.previous?.length ?? 0) + 1,
+    ...(params.previous ? { previous: params.previous } : {}),
+    requestTotal,
+    get requests(): ReadonlyArray<LiveThreadRequestUsageEntry> {
+      const items: LiveThreadRequestUsageEntry[] = [];
+      let cursor: LiveThreadRequestUsage | undefined = node;
+      while (cursor) {
+        items.push(cursor.latestRequest);
+        cursor = cursor.previous;
+      }
+      items.reverse();
+      return items;
+    },
+  };
+  return node;
+}
+
 export function foldLiveThreadRequestUsage(params: {
   current: LiveThreadRequestUsage | undefined;
   observedAt: number;
@@ -623,7 +654,7 @@ export function foldLiveThreadRequestUsage(params: {
     params.current
     && normalizedCumulativeInputTokens === params.current.cumulativeInputTokens
   ) {
-    const priorRequest = params.current.requests.at(-1);
+    const priorRequest = params.current.latestRequest;
     const latestTokens = normalizeTaskMonitorPricingTokens(latestUsage);
     // Codex recomputes context size using an empty last-request breakdown
     // while retaining cumulative billed usage. Rate-limit notifications can
@@ -637,21 +668,20 @@ export function foldLiveThreadRequestUsage(params: {
     ) {
       return params.current;
     }
-    if (!priorRequest || taskMonitorTokenUsageEqual(priorRequest.tokens, latestUsage)) {
+    if (taskMonitorTokenUsageEqual(priorRequest.tokens, latestUsage)) {
       return params.current;
     }
-    return {
+    return createLiveThreadRequestUsageNode({
       cumulativeInputTokens: normalizedCumulativeInputTokens,
-      requests: [
-        ...params.current.requests.slice(0, -1),
-        { ...priorRequest, tokens: latestUsage },
-      ],
-    };
+      latestRequest: { ...priorRequest, tokens: latestUsage },
+      previous: params.current.previous,
+    });
   }
-  return {
+  return createLiveThreadRequestUsageNode({
     cumulativeInputTokens: normalizedCumulativeInputTokens,
-    requests: [...(params.current?.requests ?? []), { observedAt: params.observedAt, tokens: latestUsage }],
-  };
+    latestRequest: { observedAt: params.observedAt, tokens: latestUsage },
+    previous: params.current,
+  });
 }
 
 export function readTaskMonitorTokenBreakdownFromUnknown(
@@ -833,6 +863,192 @@ export function normalizeTaskMonitorPricingTokens(
     totalTokens,
     uncachedInputTokens,
   };
+}
+
+function extendLiveThreadRequestPricingCache(
+  previousCache: LiveThreadRequestPricingCache | undefined,
+  entry: LiveThreadRequestUsageEntry,
+  key: string,
+  settings: { fastMode?: boolean; model?: string; serviceTier?: string },
+): LiveThreadRequestPricingCache {
+  if (previousCache && !previousCache.valid) {
+    return { key, valid: false };
+  }
+  const request = {
+    ...normalizeTaskMonitorPricingTokens(entry.tokens),
+    at: entry.observedAt,
+    fastMode: settings.fastMode,
+    inputTokenScope: "request" as const,
+    model: settings.model,
+    serviceTier: settings.serviceTier,
+  };
+  const cost = estimateTokenUsageCost(request);
+  if (!cost) {
+    return { key, valid: false };
+  }
+  if (!previousCache) {
+    const credit = cost.provider === "openai"
+      ? estimateOpenAiCodexCreditUsage(request)
+      : undefined;
+    return {
+      key,
+      valid: true,
+      catalogId: cost.catalogId,
+      currency: cost.currency,
+      provider: cost.provider,
+      serviceTier: cost.serviceTier,
+      firstRateId: cost.rateId,
+      firstCatalogVersion: cost.catalogVersion,
+      apiRateIds: [cost.rateId],
+      catalogVersions: [cost.catalogVersion],
+      codexCreditsValid: cost.provider === "openai" && credit !== undefined,
+      codexCreditRateIds: credit ? [credit.rateId] : [],
+      codexCreditTotalMicros: credit ? credit.totalCreditMicros : 0,
+      cacheWriteInputCostMicros: cost.cacheWriteInputCostMicros,
+      cachedInputCostMicros: cost.cachedInputCostMicros,
+      outputCostMicros: cost.outputCostMicros,
+      totalCostMicros: cost.totalCostMicros,
+      uncachedInputCostMicros: cost.uncachedInputCostMicros,
+    };
+  }
+  if (
+    cost.catalogId !== previousCache.catalogId
+    || cost.currency !== previousCache.currency
+    || cost.provider !== previousCache.provider
+    || cost.serviceTier !== previousCache.serviceTier
+  ) {
+    return { key, valid: false };
+  }
+  const apiRateIds = previousCache.apiRateIds!.includes(cost.rateId)
+    ? previousCache.apiRateIds!
+    : [...previousCache.apiRateIds!, cost.rateId];
+  const catalogVersions = previousCache.catalogVersions!.includes(cost.catalogVersion)
+    ? previousCache.catalogVersions!
+    : [...previousCache.catalogVersions!, cost.catalogVersion];
+  let codexCreditsValid = previousCache.codexCreditsValid ?? false;
+  let codexCreditRateIds = previousCache.codexCreditRateIds ?? [];
+  let codexCreditTotalMicros = previousCache.codexCreditTotalMicros ?? 0;
+  if (codexCreditsValid) {
+    const credit = estimateOpenAiCodexCreditUsage(request);
+    if (!credit) {
+      codexCreditsValid = false;
+      codexCreditRateIds = [];
+      codexCreditTotalMicros = 0;
+    } else {
+      if (!codexCreditRateIds.includes(credit.rateId)) {
+        codexCreditRateIds = [...codexCreditRateIds, credit.rateId];
+      }
+      codexCreditTotalMicros += credit.totalCreditMicros;
+    }
+  }
+  return {
+    key,
+    valid: true,
+    catalogId: previousCache.catalogId,
+    currency: previousCache.currency,
+    provider: previousCache.provider,
+    serviceTier: previousCache.serviceTier,
+    firstRateId: previousCache.firstRateId,
+    firstCatalogVersion: previousCache.firstCatalogVersion,
+    apiRateIds,
+    catalogVersions,
+    codexCreditsValid,
+    codexCreditRateIds,
+    codexCreditTotalMicros,
+    cacheWriteInputCostMicros: (previousCache.cacheWriteInputCostMicros ?? 0) + cost.cacheWriteInputCostMicros,
+    cachedInputCostMicros: (previousCache.cachedInputCostMicros ?? 0) + cost.cachedInputCostMicros,
+    outputCostMicros: (previousCache.outputCostMicros ?? 0) + cost.outputCostMicros,
+    totalCostMicros: (previousCache.totalCostMicros ?? 0) + cost.totalCostMicros,
+    uncachedInputCostMicros: (previousCache.uncachedInputCostMicros ?? 0) + cost.uncachedInputCostMicros,
+  };
+}
+
+function requestComponentsCostFromCache(
+  cache: LiveThreadRequestPricingCache,
+): RequestComponentsCost | undefined {
+  if (!cache.valid) {
+    return undefined;
+  }
+  const apiRateIds = [...(cache.apiRateIds ?? [])];
+  const codexCredits = cache.codexCreditsValid
+    ? {
+        rateIds: [...(cache.codexCreditRateIds ?? [])],
+        totalCreditMicros: cache.codexCreditTotalMicros ?? 0,
+      }
+    : undefined;
+  return {
+    cacheWriteInputCostMicros: cache.cacheWriteInputCostMicros ?? 0,
+    cachedInputCostMicros: cache.cachedInputCostMicros ?? 0,
+    catalogId: cache.catalogId!,
+    ...(cache.catalogVersions?.length === 1 ? { catalogVersion: cache.firstCatalogVersion } : {}),
+    currency: cache.currency!,
+    outputCostMicros: cache.outputCostMicros ?? 0,
+    provider: cache.provider!,
+    ...(apiRateIds.length === 1 ? { rateId: cache.firstRateId } : {}),
+    requestPricing: { apiRateIds, ...(codexCredits ? { codexCredits } : {}) },
+    serviceTier: cache.serviceTier!,
+    totalCostMicros: cache.totalCostMicros ?? 0,
+    uncachedInputCostMicros: cache.uncachedInputCostMicros ?? 0,
+  };
+}
+
+export function estimateIncrementalRequestComponentsCost(params: {
+  fastMode?: boolean;
+  model?: string;
+  requestUsage: LiveThreadRequestUsage;
+  serviceTier?: string;
+  turnTokenUsage: TaskMonitorTokenUsageBreakdown;
+}): RequestComponentsCost | undefined {
+  const normalizedRequestTotal = normalizeTaskMonitorPricingTokens(
+    params.requestUsage.requestTotal,
+  );
+  const normalizedTurnTotal = normalizeTaskMonitorPricingTokens(
+    params.turnTokenUsage,
+  );
+  if (
+    normalizedRequestTotal.cacheWriteInputTokens
+      !== normalizedTurnTotal.cacheWriteInputTokens
+    || normalizedRequestTotal.cachedInputTokens
+      !== normalizedTurnTotal.cachedInputTokens
+    || normalizedRequestTotal.inputTokens !== normalizedTurnTotal.inputTokens
+    || normalizedRequestTotal.outputTokens !== normalizedTurnTotal.outputTokens
+    || normalizedRequestTotal.reasoningOutputTokens
+      !== normalizedTurnTotal.reasoningOutputTokens
+  ) {
+    return undefined;
+  }
+
+  const key = JSON.stringify([
+    params.model ?? null,
+    params.serviceTier ?? null,
+    params.fastMode ?? null,
+  ]);
+  if (params.requestUsage.pricingCache?.key === key) {
+    return requestComponentsCostFromCache(params.requestUsage.pricingCache);
+  }
+
+  const unpricedChain: LiveThreadRequestUsage[] = [];
+  let cursor: LiveThreadRequestUsage | undefined = params.requestUsage;
+  let state: LiveThreadRequestPricingCache | undefined;
+  while (cursor) {
+    if (cursor.pricingCache?.key === key) {
+      state = cursor.pricingCache;
+      break;
+    }
+    unpricedChain.push(cursor);
+    cursor = cursor.previous;
+  }
+  const settings = {
+    fastMode: params.fastMode,
+    model: params.model,
+    serviceTier: params.serviceTier,
+  };
+  for (let index = unpricedChain.length - 1; index >= 0; index -= 1) {
+    const node = unpricedChain[index]!;
+    state = extendLiveThreadRequestPricingCache(state, node.latestRequest, key, settings);
+    node.pricingCache = state;
+  }
+  return state ? requestComponentsCostFromCache(state) : undefined;
 }
 
 export function estimateRequestComponentsCost(params: {
@@ -1782,6 +1998,7 @@ export function buildLiveThreadUsageLine(params: {
   observedReplays?: ObservedContextReplayTally;
   reasoningEffort?: string;
   requestTokenUsages?: Readonly<LiveThreadRequestUsage["requests"]>;
+  requestUsage?: LiveThreadRequestUsage;
   serviceTier?: string;
   startedAt?: number;
   threadId: string;
@@ -1806,15 +2023,23 @@ export function buildLiveThreadUsageLine(params: {
     ? normalizeTaskMonitorPricingTokens(params.cumulativeTokenUsage)
     : undefined;
   const createdAt = params.createdAt ?? params.completedAt ?? Date.now();
-  const requestComponentsCost = params.requestTokenUsages
-    ? estimateRequestComponentsCost({
+  const requestComponentsCost = params.requestUsage
+    ? estimateIncrementalRequestComponentsCost({
         fastMode: params.fastMode,
         model: params.model,
-        requests: params.requestTokenUsages,
+        requestUsage: params.requestUsage,
         serviceTier: params.serviceTier,
         turnTokenUsage: tokens,
       })
-    : undefined;
+    : params.requestTokenUsages
+      ? estimateRequestComponentsCost({
+          fastMode: params.fastMode,
+          model: params.model,
+          requests: params.requestTokenUsages,
+          serviceTier: params.serviceTier,
+          turnTokenUsage: tokens,
+        })
+      : undefined;
   // Without a request breakdown (a missed snapshot, or a re-emitted total after
   // the per-request fold was dropped), the provider's context window still
   // bounds every request, so a turn-wide sum can select a band whose ceiling
