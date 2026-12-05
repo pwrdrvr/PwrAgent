@@ -623,7 +623,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const decisionHandler = createOpenAIDecisionsAgentToolsHandler({
     settings: getDesktopSettingsService(),
     recordUsageLines: async (lines) =>
-      await getDesktopBackendRegistry().recordOpenAIDecisionsUsageLines(lines),
+      await registry.recordOpenAIDecisionsUsageLines(lines),
     announceBatch: async (update) =>
       await getDesktopBackendRegistry().publishDecisionBatchUpdate(update),
     wakeThread: async (caller, wake) =>

@@ -3562,6 +3562,7 @@ export class DesktopBackendRegistry {
     if (lines.length === 0 || typeof this.overlayStore.upsertThreadUsageLines !== "function") return;
     // One transaction for the whole batch.
     await this.overlayStore.upsertThreadUsageLines({ lines });
+    if (this.closed) return;
     const threads = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
     for (const line of lines) {
       if (!isAppServerBackendKind(line.backend)) continue;

@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { rmSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
+import { buildPricingSpendByModel } from "@pwragent/shared/pricing-spend-by-model";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { OpenAIDecisionsUsageBatcher } from "../openai-decisions/openai-decisions-usage-batcher";
 import { buildOpenAIDecisionsUsageLine } from "../openai-decisions/openai-decisions-service";
@@ -333,6 +334,114 @@ describe("usage collection and reporting MBT and scaling regressions", () => {
       expect(claudeRollup.line.totalCostMicros).toBe(expectedClaudeCost);
       expect(usageRollupLabel(codexRollup.rollup!)).toBe("Token Miser, capture · 40 runs");
       expect(usageRollupLabel(claudeRollup.rollup!)).toBe("Token Miser, capture · 22 runs");
+    } finally {
+      db.close();
+    }
+  });
+
+  // Pinned cross-layer counterexample: mixed standard/long-context/unpriced
+  // batched gate rows, capture summarizer rows, and legacy pre-prefix rows on
+  // one thread must stay consistent across Usage Activity, PricingPage, and
+  // buildPricingSpendByModel without inflating subAgentCount or repricing batches.
+  it("preserves exact spend, rollup counts, and system-helper classification across mixed capture rows and PricingPage", async () => {
+    const db = openInMemoryStateDb();
+    try {
+      const store = new SqliteOverlayStore(db);
+      const batcher = new OpenAIDecisionsUsageBatcher({
+        write: async (lines) => { await store.upsertThreadUsageLines({ lines }); },
+        flushAtCount: 50,
+        flushAfterMs: 60_000,
+      });
+
+      const threadId = "thread-tm-mixed";
+      const standardGate = makeDecisionLine({
+        caller: { backend: "codex", threadId },
+        decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+        ts: BASE_HOUR + 1_000,
+        inputTokens: 1_000,
+        cachedTokens: 200,
+        id: "mix-std",
+      });
+      const longContextGate = makeDecisionLine({
+        caller: { backend: "codex", threadId },
+        decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+        ts: BASE_HOUR + 2_000,
+        inputTokens: 280_000,
+        cachedTokens: 10_000,
+        id: "mix-long",
+      });
+      const unpricedGate = buildOpenAIDecisionsUsageLine({
+        caller: { backend: "codex", threadId },
+        decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+        version: 1,
+        attempt: {
+          status: 200,
+          model: "gpt-6-luna",
+          usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 200 }, output_tokens: 1 },
+        },
+        accountKey: "acct-mbt-factory",
+        now: BASE_HOUR + 3_000,
+        fallbackId: "mix-unpriced",
+      });
+      expect(unpricedGate.priceStatus).toBe("unpriced");
+
+      batcher.add({ decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID, version: 1 }, standardGate);
+      batcher.add({ decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID, version: 1 }, longContextGate);
+      batcher.add({ decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID, version: 1 }, unpricedGate);
+
+      const summarizerLine: ThreadUsageLineRecord = {
+        usageLineId: "monitor:codex:thread-tm-mixed:sum-1",
+        provider: "anthropic",
+        backend: "codex",
+        threadId: "helper-sum-1",
+        parentThreadId: threadId,
+        sourceItemId: "system:token-miser-capture:sum-1",
+        scope: "monitor",
+        source: "monitor",
+        status: "finalized",
+        createdAt: BASE_HOUR + 4_000,
+        completedAt: BASE_HOUR + 4_000,
+        model: "claude-haiku-4-5",
+        inputTokens: 500,
+        cachedInputTokens: 100,
+        uncachedInputTokens: 400,
+        outputTokens: 30,
+        reasoningOutputTokens: 0,
+        totalTokens: 530,
+        currency: "USD",
+        priceStatus: "priced",
+        pricingBasis: "provider-reported",
+        uncachedInputCostMicros: 40,
+        cachedInputCostMicros: 5,
+        outputCostMicros: 15,
+        totalCostMicros: 60,
+      };
+      await store.upsertThreadUsageLine({ line: summarizerLine });
+      await batcher.flush();
+
+      const expectedCost = standardGate.totalCostMicros + longContextGate.totalCostMicros + summarizerLine.totalCostMicros;
+
+      // Usage Activity rolls up all 4 capture calls under token-miser-capture with 0 turn-cap rows.
+      const activity = await store.readUsageActivity({ from: BASE_HOUR, to: BASE_HOUR + HOUR_MS });
+      expect(activity.rows.filter((row) => row.rollup === undefined)).toHaveLength(0);
+      const rolled = activity.rows.filter((row) => row.rollup?.kind === "token-miser-capture");
+      expect(rolled.reduce((sum, row) => sum + (row.rollup?.count ?? 0), 0)).toBe(4);
+      const summary = summarizeUsageActivity(
+        activity.rows.map((r) => ({ ...r, owner: "local", target: { scope: "local" as const } })),
+        BASE_HOUR,
+        BASE_HOUR + HOUR_MS,
+      );
+      expect(summary.groups.reduce((sum, g) => sum + g.cost, 0)).toBe(expectedCost);
+
+      // PricingPage and buildPricingSpendByModel agree on exact spend and report 0 sub-agents.
+      const pricing = await store.readThreadPricing({ backend: "codex", threadId });
+      const spend = buildPricingSpendByModel({ lines: pricing.lines });
+      expect(spend.flatMap((g) => g.models).reduce((sum, m) => sum + m.subAgentCount, 0)).toBe(0);
+      expect(spend.reduce((sum, g) => sum + g.totalCostMicros, 0)).toBe(expectedCost);
+
+      const page = await store.readThreadPricingPage({ backend: "codex", threadId, offset: 0, limit: 20 });
+      expect(page!.spendByModel.flatMap((g) => g.models).reduce((sum, m) => sum + m.subAgentCount, 0)).toBe(0);
+      expect(page!.spendByModel.reduce((sum, g) => sum + g.totalCostMicros, 0)).toBe(expectedCost);
     } finally {
       db.close();
     }

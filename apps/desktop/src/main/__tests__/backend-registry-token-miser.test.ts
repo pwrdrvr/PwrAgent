@@ -985,6 +985,87 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     }
   });
 
+  it("drains late in-flight shared-runtime gate usage during disposeDesktopBackendRegistry without emitting closed pricing events", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-shared-dispose.db"));
+    store = new SqliteOverlayStore(stateDb);
+    const inFlightGate = Promise.withResolvers<Response>();
+    let releaseProducerClose!: () => void;
+    const producerCloseGate = new Promise<void>((resolve) => { releaseProducerClose = resolve; });
+    const ownedRegistry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    }));
+    registry = ownedRegistry;
+    const internals = ownedRegistry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      boundedCommandCapture: { close(): Promise<void> | void };
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const originalCaptureClose = internals.boundedCommandCapture.close.bind(internals.boundedCommandCapture);
+    vi.spyOn(internals.boundedCommandCapture, "close").mockImplementation(async () => {
+      await producerCloseGate;
+      await originalCaptureClose();
+    });
+    const pricingEvents: string[] = [];
+    ownedRegistry.onEvent((event) => {
+      if (event.notification.method === "thread/pricing/updated") pricingEvents.push(event.notification.method);
+    });
+    const caller = { backend: "codex" as const, threadId: "gate-shared-dispose-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-shared-dispose-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "shared-dispose-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    createOpenAIDecisionsAgentToolsHandler({
+      settings: service,
+      // Mirrors owner-services.ts: bound to the captured registry instance rather than the cleared singleton.
+      recordUsageLines: async (lines) => await ownedRegistry.recordOpenAIDecisionsUsageLines(lines),
+    });
+    const http = vi.spyOn(globalThis, "fetch").mockImplementationOnce(() => inFlightGate.promise);
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      const inFlightEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      // Mirror owner-services.ts shutdown: flushOpenAIDecisionsUsage() runs before disposeDesktopBackendRegistry().
+      await flushOpenAIDecisionsUsage();
+      const disposePromise = disposeDesktopBackendRegistry();
+      await Promise.resolve();
+      inFlightGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 240, output_tokens: 4, cached_tokens: 40 },
+      }, { headers: { "x-request-id": "late-shared-dispose" } }));
+      await inFlightEnrich;
+      releaseProducerClose();
+      await disposePromise;
+
+      const lines = (await store.readThreadPricing(caller)).lines;
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 240,
+        cachedInputTokens: 40,
+        outputTokens: 4,
+      });
+      expect(pricingEvents).toEqual([]);
+    } finally {
+      disposeOpenAIDecisionsRuntime();
+      await disposeDesktopBackendRegistry();
+      http.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
   it("releases previous originals on turn start, while completion leaves them readable", async () => {
     const tokenMiserStore = new TokenMiserStore(path.join(directory, "token-miser-objects"));
     const entry = await tokenMiserStore.store({
