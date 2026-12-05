@@ -45,7 +45,8 @@ type ToolbarReport = { floats: boolean; reservedRow: number; problems: string[] 
 /**
  * Hovers each table and checks the promises every toolbar keeps: it shows,
  * each button is the topmost element under its center, it ends at or above
- * the table's top edge, and it stays below its own message header. A table
+ * the table's top edge, and it never overlaps its own message header, which
+ * may sit above the message or float over its corner or under it. A table
  * with content before it (other than the quote's Copy button or a rule)
  * reserves no toolbar row. Reports are keyed by the table's first cell.
  */
@@ -73,9 +74,13 @@ async function toolbarReports(page: Page): Promise<Record<string, ToolbarReport>
         }
       }
       if (a.bottom > w.top + 0.5) problems.push(`toolbar overlaps the table by ${(a.bottom - w.top).toFixed(1)}px`);
-      const headerBottom = header?.getBoundingClientRect().bottom;
-      if (headerBottom !== undefined && a.top < headerBottom - 0.5) {
-        problems.push(`toolbar covers the message header by ${(headerBottom - a.top).toFixed(1)}px`);
+      const h = header?.getBoundingClientRect();
+      if (h && h.width > 0 && h.height > 0) {
+        const overlapX = Math.min(a.right, h.right) - Math.max(a.left, h.left);
+        const overlapY = Math.min(a.bottom, h.bottom) - Math.max(a.top, h.top);
+        if (overlapX > 0.5 && overlapY > 0.5) {
+          problems.push(`toolbar covers the message header by ${overlapY.toFixed(1)}px`);
+        }
       }
       let previous = node.previousElementSibling;
       if (previous?.matches(".transcript-copy-button--section")) previous = previous.previousElementSibling;

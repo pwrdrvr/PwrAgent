@@ -34644,26 +34644,14 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 /* An answer spends no line on an "Assistant" label (bb, orca, t3code and
-   Claude all leave it out): its time and copy control sit at the top right
-   and show on hover or keyboard focus. */
-.transcript-message--quiet-header,
-.transcript-message--quiet-header-below {
+   Claude all leave it out). Its time and copy float in the gap under it and
+   show on hover or keyboard focus, clear of the controls a table, code block
+   or quote keeps at its top corner. */
+.transcript-message--quiet-header {
   position: relative;
 }
 
 .transcript-message--quiet-header > .transcript-message__header {
-  position: absolute;
-  top: 4px;
-  inset-inline-end: 0;
-  padding-inline-start: 8px;
-  background: color-mix(in srgb, var(--bg-app) 92%, transparent);
-  opacity: 0;
-}
-
-/* An answer that opens with a table, code block, image grid or file row
-   keeps those controls at its top corner, so its own time and copy float in
-   the gap under it instead. */
-.transcript-message--quiet-header-below > .transcript-message__header {
   position: absolute;
   top: calc(100% + 2px);
   inset-inline-end: 0;
@@ -34674,14 +34662,11 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 .transcript-message--quiet-header:hover > .transcript-message__header,
-.transcript-message--quiet-header:focus-within > .transcript-message__header,
-.transcript-message--quiet-header-below:hover > .transcript-message__header,
-.transcript-message--quiet-header-below:focus-within > .transcript-message__header {
+.transcript-message--quiet-header:focus-within > .transcript-message__header {
   opacity: 1;
 }
 
-.transcript-message--quiet-header > .transcript-message__text,
-.transcript-message--quiet-header-below > .transcript-message__text {
+.transcript-message--quiet-header > .transcript-message__text {
   margin-top: 0;
 }
 
@@ -34696,8 +34681,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 /* Without hover the header stays in the flow, so its controls are reachable. */
 @media (hover: none) {
-  .transcript-message--quiet-header > .transcript-message__header,
-  .transcript-message--quiet-header-below > .transcript-message__header {
+  .transcript-message--quiet-header > .transcript-message__header {
     position: static;
     justify-content: flex-end;
     padding-inline-start: 0;
@@ -34705,8 +34689,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
     opacity: 1;
   }
 
-  .transcript-message--quiet-header > .transcript-message__text,
-  .transcript-message--quiet-header-below > .transcript-message__text {
+  .transcript-message--quiet-header > .transcript-message__text {
     margin-top: 4px;
   }
 

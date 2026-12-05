@@ -967,12 +967,10 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     );
   }
 
-  // An answer shows no label. Its time and copy float over its first line on
-  // hover; one that opens with a table, code block, image grid or file row
-  // keeps its own controls at that corner, so its time and copy float under
-  // it instead.
+  // An answer shows no label. Its time and copy float in the gap under it on
+  // hover, clear of the controls a table, code block or quote keeps at its
+  // top corner.
   const plainAnswer = props.message.role === "assistant" && !props.message.origin;
-  const answerHeaderFloats = plainAnswer && opensWithProse(messageSegments[0]);
   // A message you typed tucks its time into its last line.
   const tuckedAt = onYourSide && !props.message.origin ? props.message.createdAt : undefined;
   const lastIndex = messageSegments.length - 1;
@@ -1007,11 +1005,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
                 ? "transcript-message--table-wide"
                 : undefined,
               index > 0 ? "transcript-message--continuation" : undefined,
-              index === 0 && plainAnswer
-                ? answerHeaderFloats
-                  ? "transcript-message--quiet-header"
-                  : "transcript-message--quiet-header-below"
-                : undefined,
+              index === 0 && plainAnswer ? "transcript-message--quiet-header" : undefined,
             ]
               .filter(Boolean)
               .join(" ")}
@@ -1141,68 +1135,6 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
   return segments;
 }
 
-/**
- * Whether a segment opens with prose rather than a table or code block: the
- * first block `splitMarkdownTableBlocksFromLines` would return, skipping
- * reference definitions, is not a table. It reads only the opening lines, so
- * it costs the same at every length while a message streams.
- */
-export function opensWithProse(segment: MessagePartSegment | undefined): boolean {
-  if (segment?.type !== "text") {
-    return false;
-  }
-  const lines = markdownLines(segment.part.text);
-  let sawLine = false;
-  // A heading right above a table joins the table's block.
-  let headingAbove = false;
-  let current = lines.next();
-  while (!current.done) {
-    const line = current.value;
-    const next = lines.next();
-    if (line.trim() === "") {
-      current = next;
-      continue;
-    }
-    if (!sawLine) {
-      sawLine = true;
-      const opening = line.trimStart();
-      if (opening.startsWith("```") || opening.startsWith("~~~")) {
-        return false;
-      }
-    }
-    if (MARKDOWN_FENCE_PATTERN.test(line)) {
-      return true;
-    }
-    if (isMarkdownTableHeaderWithDelimiter(line, next.done ? "" : next.value)) {
-      return false;
-    }
-    if (headingAbove) {
-      if (!isMarkdownThematicBreak(line)) {
-        return true;
-      }
-    } else if (isMarkdownAtxHeading(line)) {
-      headingAbove = true;
-    } else if (!MARKDOWN_REF_DEF_PATTERN.test(line)) {
-      return true;
-    }
-    current = next;
-  }
-  return true;
-}
-
-/** The lines of `text`, as `text.split("\n")` would return them. */
-function* markdownLines(text: string): Generator<string> {
-  let start = 0;
-  for (;;) {
-    const end = text.indexOf("\n", start);
-    if (end === -1) {
-      yield text.slice(start);
-      return;
-    }
-    yield text.slice(start, end);
-    start = end + 1;
-  }
-}
 
 const MARKDOWN_FENCE_PATTERN = /^\s{0,3}(```+|~~~+)/;
 

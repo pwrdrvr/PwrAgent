@@ -100,8 +100,9 @@ describe("answers", () => {
     expect(answer?.querySelector("[aria-label='Copy message']")).not.toBeNull();
   });
 
-  // The floating header would cover the table's Copy, Pin and Expand row, or
-  // a code block's Copy control.
+  // The time and copy float under the answer, so they never cover the
+  // table's Copy, Pin and Expand row or a code block's Copy control at its
+  // top corner (the desktop E2E table-toolbar spec checks the geometry).
   it.each([
     ["a table", "| Check | Result |\n| --- | --- |\n| lint | passed |\n\nBoth checks passed.", ".thread-markdown__table-actions"],
     ["a code block", "```sh\npnpm lint\n```\n\nLint passed.", ".transcript-codeblock__copy"],
@@ -110,9 +111,8 @@ describe("answers", () => {
     expect(container.querySelector(corner)).not.toBeNull();
     expect(answerState(container).map((row) => [row.floats, row.roleHidden])).toEqual([
       [true, true],
-      [false, true],
+      [true, true],
     ]);
-    expect(container.querySelectorAll(".transcript-message--quiet-header-below")).toHaveLength(1);
   });
 });
 
