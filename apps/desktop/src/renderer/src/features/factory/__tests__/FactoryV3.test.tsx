@@ -137,7 +137,7 @@ function makeShowcaseProjections(): {
         revision: { headOid: HEAD_3, baseOid: BASE_OID },
         activity: { checks: "passed", updatedAt: OBSERVED_AT - 60_000 },
         localState: {
-          threads: [{ threadRef: "pwragent://thread/t503?backend=codex", running: false, snoozed: false, settled: false, title: "Compact density draft" }],
+          threads: [{ threadRef: "pwragent://thread/t503?backend=codex", running: false, snoozed: false, settled: false, title: "Compact density draft", updatedAt: Date.now() - 60_000 }],
           agentRunning: false,
           snoozed: false,
           settled: false,

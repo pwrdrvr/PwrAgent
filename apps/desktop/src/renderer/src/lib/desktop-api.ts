@@ -16,7 +16,7 @@ import type {
   SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
-import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
+import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import type { AgentPreset, ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
@@ -1635,7 +1635,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   markFactoryPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
   readFactoryProjectsBatch?: (request: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
-  factoryAutopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
+  factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   openFactoryThread?: (reference: string) => Promise<void>;
   onFactoryUiCommand?: (

@@ -2198,6 +2198,8 @@ export type DesktopSettingsConfigPatch = {
   /** `[factory]`; see `DesktopFactorySettingsSnapshot`. */
   factory?: {
     requireExactHeadReview?: boolean;
+    projectPolicy?: { projectKey: string; patch: import("../factory-autopilot").FactoryLocalProjectPolicy };
+    projectTracking?: { projectKey: string; tracked: boolean };
   };
   ui?: {
     sidebarHidden?: boolean;

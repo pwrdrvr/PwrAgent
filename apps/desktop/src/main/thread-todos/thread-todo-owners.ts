@@ -52,11 +52,14 @@ export async function listThreadTodosForAvailableOwners(
 
   const distinctOwners = new Map<string, TodoOwnerRef>();
   for (const todo of todos) {
+    if (todo.ownerKind === "project") continue;
     const key = buildThreadIdentityKey(todo.backend, todo.threadId);
     if (!distinctOwners.has(key)) {
       distinctOwners.set(key, { backend: todo.backend, threadId: todo.threadId });
     }
   }
+
+  if (!distinctOwners.size) return todos;
 
   const lookup: TodoOwnerLookup = typeof loadOwnersOrLookup === "function"
     ? { loadOwners: loadOwnersOrLookup }
@@ -69,7 +72,7 @@ export async function listThreadTodosForAvailableOwners(
     for (const key of managed) {
       distinctOwners.delete(key);
     }
-    if (distinctOwners.size === 0) return [];
+    if (distinctOwners.size === 0) return todos.filter((todo) => todo.ownerKind === "project");
   }
 
   const owners = new Map<string, TodoOwner>();
@@ -99,6 +102,7 @@ export async function listThreadTodosForAvailableOwners(
   }
 
   return todos.flatMap((todo) => {
+    if (todo.ownerKind === "project") return [todo];
     const owner = owners.get(buildThreadIdentityKey(todo.backend, todo.threadId));
     return owner ? [{ ...todo, threadTitle: owner.title }] : [];
   });

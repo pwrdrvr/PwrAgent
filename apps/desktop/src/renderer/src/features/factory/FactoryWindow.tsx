@@ -20,8 +20,8 @@ import type {
   FactoryAutopilotCommand,
   FactoryAutopilotMode,
   FactoryAutopilotProjectSnapshot,
-  FactoryAutopilotSyncPrInput,
 } from "@pwragent/shared/factory-autopilot";
+import { factoryInventorySyncInputs } from "@pwragent/shared/factory-projection";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
   DEFAULT_FACTORY_QUEUE_SNOOZE_MS,
@@ -134,7 +134,7 @@ export function FactoryWindow() {
   const api = useDesktopApi();
   const list = api?.listFactoryProjects;
   const [projects, setProjects] = useState<FactoryProjectOption[]>();
-  const registeredProjects = useMemo(() => projects?.filter((row) => !row.requiresRegistration) ?? [], [projects]);
+  const registeredProjects = useMemo(() => projects?.filter((row) => row.tracked ?? !row.requiresRegistration) ?? [], [projects]);
   const [listError, setListError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [listing, setListing] = useState(true);
@@ -751,26 +751,12 @@ function FactoryWorkspace(props: {
       const syncKey = `${inventory.projectKey}:${inventory.repository.id}:${inventory.authority.observedAt}:${inventory.pullRequests.length}:${autopilotRefreshNonce}`;
       if (syncedInventoryRef.current[project.key] === syncKey) continue;
       syncedInventoryRef.current[project.key] = syncKey;
-      const pullRequests: FactoryAutopilotSyncPrInput[] = inventory.pullRequests
-        .filter((pr) => pr.firstParty)
-        .map((pr) => ({
-          prNumber: pr.number,
-          title: pr.title,
-          url: pr.url,
-          headOid: pr.revision?.headOid,
-          baseOid: pr.revision?.baseOid,
-          draft: pr.draft,
-          firstParty: pr.firstParty,
-          lifecycle: pr.lifecycle,
-          checksState: pr.activity?.checks,
-          reviewDecision: pr.activity?.review,
-        }));
       void props.autopilot({
         action: "sync_inventory",
         projectKey: project.key,
         repository: `${inventory.repository.owner}/${inventory.repository.name}`,
         repositoryId: inventory.repository.id,
-        pullRequests,
+        pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
       }).then(
         (result) => {
           setAutopilotSnapshots((prev) => ({
@@ -853,6 +839,8 @@ function FactoryWorkspace(props: {
           body: detail?.change?.body,
           policyAlwaysHumanMatches: row.run?.seats?.alwaysHumanMatches,
           alwaysHumanPatterns: ap?.policy?.seats?.alwaysHuman,
+          riskRouting: ap?.policy?.riskRouting,
+          policyPending: Boolean(props.autopilot && !ap?.policy),
         });
         items.push(item);
         if (item.section === "ready" || item.section === "needs_you") {
@@ -873,7 +861,7 @@ function FactoryWorkspace(props: {
       totalProjectItemCount: total,
       failedProjects: failed,
     };
-  }, [autopilotSnapshots, fleet.entriesByProject, props.projects]);
+  }, [autopilotSnapshots, fleet.entriesByProject, props.autopilot, props.projects]);
 
   const scopedQueueItems = useMemo(
     () => (activeScope === "all"

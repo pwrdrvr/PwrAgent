@@ -467,6 +467,8 @@ export function threadTodoCiDeploymentReviewRequest(
 
 export type ThreadTodo = {
   id: string;
+  /** Project-owned operator reminder. Use sourceProject for navigation. */
+  ownerKind?: "project";
   /** A projected tracked review, whose status is owned by review tracking. */
   reviewId?: string;
   /** Present only on a viewer projection; state remains on the owner. */

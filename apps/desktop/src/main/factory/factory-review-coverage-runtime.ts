@@ -246,6 +246,10 @@ export class FactoryReviewCoverageRuntime {
     return this.ports.now?.() ?? Date.now();
   }
 
+  invalidatePolicy(projectDir: string): void {
+    this.policies.delete(projectDir);
+  }
+
   private async policy(projectDir: string | undefined) {
     if (!projectDir || !this.ports.readRepositoryPolicy) return { alwaysHuman: [] as readonly string[] };
     const cached = this.policies.get(projectDir);

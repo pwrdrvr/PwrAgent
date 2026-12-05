@@ -55,6 +55,9 @@ export interface FactoryAutopilotPostMerge {
   observeMainCommits(input: {
     projectKey: string;
     commits: readonly MainBranchCommit[];
+    effectiveMode?: "observe" | "semi_auto";
+    repository?: { slug: string; id: string };
+    active?: () => boolean;
   }): Promise<FactoryAutopilotTransitionResult[]>;
 }
 
@@ -124,7 +127,8 @@ export function createFactoryAutopilotPostMerge(
   const handledRevertEval = new Set<string>();
 
   async function executeEffect(run: FactoryRun, effect: FactoryAutopilotSideEffect): Promise<void> {
-    if (run.policy.autopilot.mode !== "enforce") return;
+    const mode = run.policy.autopilot.mode;
+    if (mode !== "enforce" && mode !== "semi_auto") return;
 
     if (effect.kind === "run_post_merge") {
       if (handledPostMerge.has(run.id)) return;
@@ -142,7 +146,7 @@ export function createFactoryAutopilotPostMerge(
         });
       }
       try {
-        changelogAppended = await ports.appendChangelog({ run, entry, prNumber: run.prNumber });
+        changelogAppended = mode === "enforce" && await ports.appendChangelog({ run, entry, prNumber: run.prNumber });
       } catch (error) {
         ports.onError?.("Factory Autopilot failed to append changelog after merge", {
           runId: run.id,
@@ -175,7 +179,7 @@ export function createFactoryAutopilotPostMerge(
       };
       const evalCase = buildManagedReviewRevertEvalCase(run, revert);
       try {
-        const recorded = await ports.recordRevertEvalCase({ run, evalCase, revert });
+        const recorded = mode === "enforce" ? await ports.recordRevertEvalCase({ run, evalCase, revert }) : undefined;
         if (recorded) {
           const updated = engine.applyEvent(run.projectKey, run.id, {
             kind: "main_revert_detected",
@@ -203,7 +207,6 @@ export function createFactoryAutopilotPostMerge(
   }
 
   async function handleTransition(transition: FactoryAutopilotTransitionResult): Promise<void> {
-    if (transition.run.policy.autopilot.mode !== "enforce") return;
     for (const effect of transition.effects) {
       if (effect.kind === "run_post_merge" || effect.kind === "record_revert_eval") {
         await executeEffect(transition.run, effect);
@@ -214,21 +217,28 @@ export function createFactoryAutopilotPostMerge(
   async function observeMainCommits(input: {
     projectKey: string;
     commits: readonly MainBranchCommit[];
+    effectiveMode?: "observe" | "semi_auto";
+    repository?: { slug: string; id: string };
+    active?: () => boolean;
   }): Promise<FactoryAutopilotTransitionResult[]> {
     if (input.commits.length === 0) return [];
     const runs = engine.listRuns(input.projectKey, 200);
     const mergedRuns = runs.filter((run) =>
       (run.prLifecycle === "merged" || Boolean(run.postMerge))
-      && !run.postMerge?.revertCommitOid);
+      && !run.postMerge?.revertCommitOid
+      && (!input.repository || (run.repository.toLowerCase() === input.repository.slug.toLowerCase()
+        && (run.source.kind !== "manual_pr" || run.source.repositoryId === input.repository.id))));
     if (mergedRuns.length === 0) return [];
 
     const transitions: FactoryAutopilotTransitionResult[] = [];
     for (const run of mergedRuns) {
+      if (input.active && !input.active()) break;
       for (const commit of input.commits) {
         const match = detectRevertCommitOnMain(commit, run);
         if (!match.matched) continue;
         const transition = engine.applyEvent(run.projectKey, run.id, {
           kind: "main_revert_detected",
+          effectiveMode: input.effectiveMode,
           revertCommitOid: commit.oid,
           revertSubject: commit.subject,
           revertBody: commit.body,

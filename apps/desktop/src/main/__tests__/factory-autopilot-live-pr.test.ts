@@ -418,6 +418,16 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
     expect(snap?.reviewComments[0]?.body).toBe("Guard empty cache key");
   });
 
+  it.each(["BEHIND", "UNSTABLE", "BLOCKED"])("holds %s heads and retains incomplete-file and repository evidence", async (state) => {
+    const snapshot = await fetchGithubPrLiveSnapshot({
+      repository: "org/repo", prNumber: 3,
+      requestGithub: async () => ({ data: { repository: { id: "repo-node", pullRequest: {
+        state: "OPEN", isDraft: false, headRefOid: HEAD_A, mergeable: "MERGEABLE", mergeStateStatus: state,
+      } } } }),
+    });
+    expect(snapshot).toMatchObject({ repositoryId: "repo-node", mergeableState: "blocked", changedFilesTruncated: true });
+  });
+
   it("maps FACTORY_PR_PRESET answers conservatively into LandingRiskJevOverrides", () => {
     const low = mapFactoryPrAssessmentToJevOverrides({
       answers: { impact: "limited", evidence_coverage: "comprehensive", regression_risk: "low" },

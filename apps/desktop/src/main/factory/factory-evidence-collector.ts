@@ -4,6 +4,7 @@ import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/cont
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import {
   FACTORY_PROJECT_PAGE_LIMIT,
+  normalizeGithubMergeableState,
   type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryLocalPullRequestState,
   type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
@@ -26,8 +27,8 @@ const REPOSITORY_CACHE_LIMIT = 32;
 
 const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
 // Read with the list so every row has a lane and safety/policy signals before it is opened.
-const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision body
-        files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path } }
+const ACTIVITY = `author { __typename login } mergeable mergeStateStatus updatedAt additions deletions changedFiles reviewDecision body
+        files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
         commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
@@ -214,20 +215,31 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
     : commit.statusCheckRollup === null ? "absent" : ROLLUP[String(record(commit.statusCheckRollup).state)];
   const review = REVIEW_DECISION[String(node.reviewDecision)];
   const filesPage = record(node.files);
-  const changedFiles = Array.isArray(filesPage.nodes)
-    ? filesPage.nodes.slice(0, FILE_LIMIT).flatMap((raw) => {
-      const filePath = text(record(raw).path, 4096);
-      return filePath ? [filePath] : [];
-    })
-    : undefined;
+  const changedFiles: string[] | undefined = Array.isArray(filesPage.nodes) ? [] : undefined;
+  const fileStats: FactoryChangeSummary["files"] = [];
+  if (changedFiles && Array.isArray(filesPage.nodes)) {
+    for (const raw of filesPage.nodes.slice(0, FILE_LIMIT)) {
+      const file = record(raw);
+      const path = text(file.path, 4096);
+      if (!path) continue;
+      changedFiles.push(path);
+      const added = count(file.additions);
+      const removed = count(file.deletions);
+      if (added !== undefined && removed !== undefined) fileStats.push({ path, additions: added, deletions: removed });
+    }
+  }
   const changedFilesTruncated = changedFiles !== undefined
-    ? (record(filesPage.pageInfo).hasNextPage === true || (files !== undefined && changedFiles.length < files))
+    ? (record(filesPage.pageInfo).hasNextPage !== false || (files !== undefined && changedFiles.length !== files)
+      || changedFiles.length !== (filesPage.nodes as unknown[]).length)
     : undefined;
   const rawBody = typeof node.body === "string" ? node.body.slice(0, 65_536) : undefined;
   const rollbackKind = changedFiles !== undefined || rawBody !== undefined
     ? classifyFactoryRollback({ changedFiles: changedFiles ?? [], body: rawBody }).kind
     : undefined;
   const activity: FactoryPullRequestActivity = {
+    isBot: record(node.author).__typename === "Bot" || /(?:\[bot\]$|^(?:dependabot|renovate)$)/i.test(author ?? ""),
+    mergeable: normalizeGithubMergeableState(node.mergeable, node.mergeStateStatus),
+    ...(changedFiles ? { files: fileStats } : {}),
     ...(author ? { author } : {}),
     ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
     ...(additions !== undefined && deletions !== undefined && files !== undefined ? { size: { additions, deletions, files } } : {}),
@@ -489,7 +501,7 @@ async function observeGithub(
 ): Promise<Observation> {
   const sampledAt = now();
   const response = record(await ports.github({ ...remote, provider: "github" }, {
-    path: "", graphql: true,
+    path: "", graphql: true, accept: "application/vnd.github.merge-info-preview+json",
     allowMissingSelectedPullRequest: selection !== undefined,
     body: {
       query: selection ? SELECTION_QUERY : PROJECT_QUERY,
@@ -598,7 +610,7 @@ function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | unde
     ...pr, revision, title: observed.title ?? pr.title,
     lifecycle: observed.lifecycleState ?? pr.lifecycle,
     draft: observed.reviewState ? observed.reviewState === "draft" : pr.draft,
-    activity: { ...activity, checks, ...(headMoved ? { size: undefined, review: undefined } : {}) },
+    activity: { ...activity, checks, ...(headMoved ? { size: undefined, review: undefined, changedFiles: undefined, files: undefined, changedFilesTruncated: true, rollbackKind: undefined, mergeable: undefined } : {}) },
   };
 }
 

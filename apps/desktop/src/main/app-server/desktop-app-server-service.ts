@@ -42,6 +42,7 @@ import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
+import { trackedFactoryPath } from "../factory/factory-local-authority";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import type {
   FactoryMergeRequest,
@@ -60,7 +61,7 @@ import {
   projectPersistedRemotePinForFactory,
   type FactoryLiveReviewRef,
 } from "../factory/factory-local-pr-state";
-import { createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
+import { effectiveFactoryPolicy, createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import {
   FactoryReviewCoverageRuntime,
@@ -457,6 +458,7 @@ import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thre
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { rankInboxThreadKeys } from "@pwragent/shared/inbox";
 import { resolveNewThreadBackend } from "@pwragent/shared/backend-selection";
+import { readLocalNavigationDirectoryIndex } from "./navigation-directory-index";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { readWorktreeImage } from "../app-server/worktree-image-reader";
 import {
@@ -607,6 +609,7 @@ import { selectDiscoveryDueThreadKeys, selectRecentPrDiscoveryThreads } from "..
 type PrStatusTransitionListener = (transition: PrStatusTransition) => void;
 import {
   getDesktopConfigStore,
+  getExistingDesktopConfigStore,
   getDesktopSettingsService,
 } from "../settings/desktop-settings-singleton";
 import { resolvePrAutomationConfig } from "../settings/config-store/config-domains";
@@ -4235,9 +4238,10 @@ class DesktopAppServerService {
   }
 
   private async resolveFactoryProject(directoryKey: string) {
+    const tracked = getExistingDesktopConfigStore()?.read("factory").tracking?.[directoryKey];
     const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
-    if (!project?.registeredAt || !project.directoryPath || project.federationTarget?.scope === "remote") return undefined;
-    return { path: project.directoryPath, origin: await readFactoryOrigin(project.directoryPath) };
+    const directory = trackedFactoryPath(directoryKey, tracked, project);
+    return directory ? { path: directory, origin: await readFactoryOrigin(directory) } : undefined;
   }
 
   private factoryActionPorts() {
@@ -4299,6 +4303,19 @@ class DesktopAppServerService {
     });
   }
 
+  /** Background observation reads forge facts only. Review evaluation belongs to a board/detail request. */
+  async readFactoryInventory(projectKey: string) {
+    const project = await this.resolveFactoryProject(projectKey);
+    if (project?.origin?.host !== "github.com" || project.origin.owner.includes("/")) return undefined;
+    return collectFactoryProject({ projectKey, repository: project.origin.repo, refresh: true }, {
+      forgeCache: this.factoryForgeCache,
+      resolveProject: async () => project,
+      cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      readReview: () => undefined,
+      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+    });
+  }
+
   readFactoryProject(request: unknown, fleetProject?: { path: string; origin?: GitHubRepoRef; activity: ReturnType<typeof createFactoryActivitySnapshot> }) {
     let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
     return collectFactoryProject(request, {
@@ -4327,8 +4344,8 @@ class DesktopAppServerService {
               ?? (info?.titleSource !== "fallback" ? info?.title : undefined);
             const title = rawTitle?.trim() || undefined;
             const model = cached?.model?.trim() || undefined;
-            if (!title && !model) return undefined;
-            return { ...(title ? { title } : {}), ...(model ? { model } : {}) };
+            if (!title && !model && !cached?.updatedAt) return undefined;
+            return { updatedAt: cached?.updatedAt, ...(title ? { title } : {}), ...(model ? { model } : {}) };
           },
           isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
           hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
@@ -4444,6 +4461,10 @@ class DesktopAppServerService {
    * Decision Model verdicts persisted per PR. Turn text comes only from the
    * owning backend's protocol read and is never stored.
    */
+  invalidateFactoryReviewPolicy(projectKey: string): void {
+    this.factoryReviewCoverageRuntime?.invalidatePolicy(projectKey.slice("directory:".length));
+  }
+
   private factoryReviewCoverage(): FactoryReviewCoverageRuntime {
     if (this.factoryReviewCoverageRuntime) return this.factoryReviewCoverageRuntime;
     const policyReader = createGitDefaultBranchPolicyReader();
@@ -4451,7 +4472,9 @@ class DesktopAppServerService {
     this.factoryReviewCoverageRuntime = new FactoryReviewCoverageRuntime({
       operatorRequiresExactHead: () => getDesktopSettingsService().resolveFactoryRequireExactHeadReview(),
       readRepositoryPolicy: async (projectDir) => {
-        const { policy } = await policyReader.readDefaultBranchPolicy(projectDir);
+        const repo = await policyReader.readDefaultBranchPolicy(projectDir);
+        const local = getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[`directory:${projectDir}`];
+        const { policy } = effectiveFactoryPolicy(repo, local);
         return {
           ...(policy.review.coverage ? { coverage: policy.review.coverage } : {}),
           alwaysHuman: policy.seats.alwaysHuman,
@@ -4566,15 +4589,36 @@ class DesktopAppServerService {
     return threads;
   }
 
+  async setFactoryProjectTracking(projectKey: string, tracked: boolean): Promise<void> {
+    const project = (await this.listFactoryProjects(true)).find((entry) => entry.key === projectKey);
+    if (!project || (tracked && project.requiresRegistration && !project.origin)) throw new Error("Select a local GitHub project.");
+    if (project.tracked === tracked) return;
+    await getDesktopSettingsService().writeConfigPatchTargeted({ factory: { projectTracking: { projectKey, tracked } } });
+  }
+
   async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const projects = launchpads.flatMap((project) =>
-      project.directoryKind === "directory" && project.registeredAt !== undefined
+      project.directoryKind === "directory" && !project.hiddenFromDirectoryList
         && project.directoryPath && project.federationTarget?.scope !== "remote"
-        ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath }]
+        ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath, registered: project.registeredAt !== undefined }]
         : [],
     );
+    const config = getExistingDesktopConfigStore();
+    const tracking = config?.read("factory").tracking;
+    const seen = new Set(launchpads.map((project) => project.directoryKey));
+    const sidebar = config
+      ? await readLocalNavigationDirectoryIndex() : this.lastDirectoriesByKey.values();
+    for (const row of sidebar) {
+      if (row.kind !== "directory" || !row.path || ("localAvailability" in row && row.localAvailability === "unconfigured") || seen.has(row.key) || !row.key.startsWith("directory:")) continue;
+      seen.add(row.key);
+      projects.push({ key: row.key, label: row.label, path: row.path, registered: false });
+    }
+    for (const [key, enabled] of Object.entries(tracking ?? {})) {
+      const folder = enabled && !seen.has(key) ? trackedFactoryPath(key, true) : undefined;
+      if (folder) projects.push({ key, label: path.basename(folder), path: folder, registered: false });
+    }
     // The operator picks a project, not a repository name: origin names it.
     // One `git remote get-url` per registered project, reused briefly, because
     // the list is read again whenever the Factory window regains focus. A read
@@ -4583,7 +4627,7 @@ class DesktopAppServerService {
     for (const [path, cached] of this.factoryOrigins) {
       if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(path);
     }
-    const registered = await Promise.all(projects.map(async (project) => {
+    const inspect = async (project: typeof projects[number]) => {
       let cached = this.factoryOrigins.get(project.path);
       if (!cached) {
         cached = { at: now, origin: readFactoryOrigin(project.path).catch(() => undefined) };
@@ -4602,26 +4646,35 @@ class DesktopAppServerService {
         ...(repositoryKey ? [repositoryKey] : []),
         ...(cachedRepo?.repositoryKeys ?? []),
       ])];
+      const tracked = tracking?.[project.key] ?? project.registered;
       return {
-        ...project,
+        key: project.key, label: project.label, path: project.path, tracked,
+        ...(!tracked ? { requiresRegistration: true as const } : {}),
         ...(githubOrigin ? { origin: githubOrigin } : {}),
         ...(repositoryKey ? { repositoryKey } : {}),
         ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),
       };
-    }));
-    if (!includePinned) return registered;
+    };
+    // Limit simultaneous Git subprocesses when a large sidebar opens cold.
+    const available: FactoryProjectOption[] = [];
+    for (let start = 0; start < projects.length; start += 4) {
+      const batch = await Promise.all(projects.slice(start, start + 4).map(inspect));
+      available.push(...batch.filter((row) => !row.requiresRegistration || row.origin));
+    }
+    if (!includePinned) return available;
 
     const byKey = new Map(launchpads.map((row) => [row.directoryKey, row]));
-    const options: FactoryProjectOption[] = [...registered];
+    const options: FactoryProjectOption[] = [...available];
+    const listed = new Set(available.map((row) => row.key));
     for (const pin of Object.values(await store.readAllDirectoryOverlays())) {
-      if (!pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
+      if (listed.has(pin.directoryKey) || !pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
       const row = byKey.get(pin.directoryKey);
       if (row && (row.registeredAt != null || row.hiddenFromDirectoryList
         || row.directoryKind !== "directory" || row.federationTarget?.scope === "remote")) continue;
       const folder = pin.directoryKey.slice("directory:".length);
       if (!path.isAbsolute(folder)) continue;
       options.push({ key: pin.directoryKey, label: row?.directoryLabel ?? path.basename(folder),
-        path: folder, requiresRegistration: true });
+        path: folder, tracked: false, requiresRegistration: true });
     }
     return options;
   }

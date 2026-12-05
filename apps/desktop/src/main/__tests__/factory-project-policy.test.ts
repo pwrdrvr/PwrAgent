@@ -1,0 +1,93 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import { factoryDispatchThread, resolveFactoryDispatchBackend } from "../factory/factory-dispatch-backend";
+import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
+import { performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
+import { applyDesktopSettingsPatch, readDesktopSettingsConfig } from "../settings/desktop-config";
+
+it("merges successive operator edits across profile reloads, then overlays only explicit repository fields", async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "factory-policy-"));
+  const config = path.join(directory, "config.toml");
+  const projectKey = "directory:/projects/a.b";
+  const source = { ref: "origin/main", commitOid: "a".repeat(40), found: false };
+  let toml: string | undefined;
+  let held = true;
+  const runtime = createOwnerFactoryAutopilot({
+    leaseHeld: () => held,
+    resolveProjectDir: async () => directory,
+    store: {
+      listRuns: () => [], listObserveEntries: () => [], readRun: () => undefined, readRunBySource: () => undefined,
+      saveRunAndObserveEntries: () => { throw new Error("Unexpected run write"); }, resolveObserveEntry: () => undefined,
+    },
+    policyReader: { readDefaultBranchPolicy: async () => ({
+      policy: defaultFactoryPolicy({ ...source, found: toml !== undefined, rawToml: toml }), warnings: [],
+    }) },
+    readLocalPolicy: (key) => readDesktopSettingsConfig(config).factory?.projectPolicies?.[key],
+    updateLocalPolicy: async (key, patch) => {
+      applyDesktopSettingsPatch(config, { factory: { projectPolicy: { projectKey: key, patch } } });
+    },
+  });
+  try {
+    writeFileSync(config, "[factory]\nrequire_exact_head_review = true\n");
+    const save = (patch: unknown) => runtime.command({ projectKey, action: "update_local_policy", patch });
+    expect(await runtime.command({ projectKey, action: "snapshot" })).toMatchObject({ policySource: "default", repoTomlFound: false });
+    await save({ autopilotMode: "semi_auto", linearTeam: "ENG", riskRouting: { lowRiskMaxFiles: 3 } });
+    const saved = await save({ preferredBackend: "claude", reviewPolicy: { coverage: "exact_head", requiredReviewers: { low: 1, high: 2 } }, riskRouting: { allowGithubApprovedReady: false } });
+    expect(saved).toMatchObject({ policySource: "local", repoTomlFound: false, policy: {
+      autopilot: { mode: "semi_auto" }, intake: { linearTeam: "ENG" }, preferredBackend: "claude",
+      review: { coverage: "exact_head" }, seats: { byBand: { low: 1, high: 2 } }, riskRouting: { lowRiskMaxFiles: 3, allowGithubApprovedReady: false },
+    } });
+    toml = '[autopilot]\nmode = "off"\n[seats]\nlow = 2\nalways_human = ["critical/**"]\n[risk_routing]\nlow_risk_max_files = 1\n';
+    const repo = await runtime.command({ projectKey, action: "snapshot" }) as FactoryAutopilotProjectSnapshot;
+    expect(repo).toMatchObject({ policySource: "repo", repoTomlFound: true, policy: {
+      autopilot: { mode: "off" }, intake: { linearTeam: "ENG" }, riskRouting: { lowRiskMaxFiles: 1, allowGithubApprovedReady: false },
+    } });
+    expect(repo.policy.seats.byBand.low).toBe(2);
+    expect(repo.policy.seats.alwaysHuman).toEqual(expect.arrayContaining(["critical/**", "AGENTS.md"]));
+    expect(readDesktopSettingsConfig(config).factory?.requireExactHeadReview).toBe(true);
+    await expect(save({ riskRouting: { lowRiskMaxFiles: -1 } })).rejects.toThrow();
+    held = false;
+    await expect(save({ autopilotMode: "observe" })).rejects.toThrow(/lease/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+it.each([
+  ["claude", "codex", false, "claude"],
+  ["unsupported", "claude", false, "claude"],
+  ["claude", "claude", true, "codex"],
+  [undefined, "unavailable", false, "codex"],
+] as const)("dispatches with preference %s, default %s and isolation %s", async (preferred, fallback, isolatedBuilder, expected) => {
+  const readDefault = vi.fn(async () => fallback);
+  const listAvailable = vi.fn(async () => new Set(["claude"] as const));
+  expect(await resolveFactoryDispatchBackend({ preferred, readDefault, listAvailable, isolatedBuilder })).toBe(expected);
+  expect(listAvailable.mock.calls.length).toBeLessThanOrEqual(1);
+  if (isolatedBuilder || preferred === expected) expect(readDefault).not.toHaveBeenCalled();
+});
+
+it("routes a follow-up to the thread's original provider and selects a compatible pinned-review host", () => {
+  const builder = "pwragent://thread/builder?backend=claude";
+  const reviewer = "pwragent://thread/reviewer?backend=codex";
+  expect(factoryDispatchThread([builder, reviewer])).toEqual({ backend: "claude", threadId: "builder", ref: builder });
+  expect(factoryDispatchThread([builder, reviewer], "codex")).toEqual({ backend: "codex", threadId: "reviewer", ref: reviewer });
+  expect(factoryDispatchThread([builder], "codex")).toBeUndefined();
+});
+
+it("holds an unacknowledged merge when the owner's always-human policy cannot be read", async () => {
+  const head = "a".repeat(40);
+  const merge = vi.fn(async () => { throw new Error("unexpected merge"); });
+  const result = await performFactoryPullRequestAction("merge", {
+    projectKey: "directory:/repo", expectedHeadOid: head, prNumber: 1, prUrl: "https://github.com/org/repo/pull/1",
+  }, {
+    enabled: () => true, origin: async () => ({ host: "github.com", owner: "org", repo: "repo" }),
+    alwaysHumanPatterns: async () => { throw new Error("policy unavailable"); },
+    requestGithub: async () => ({ data: { repository: { pullRequest: {
+      headRefOid: head, state: "OPEN", isDraft: false, files: { nodes: [{ path: "README.md" }], pageInfo: { hasNextPage: false } },
+    } } } }), merge, ready: async () => {}, invalidate: () => {},
+  });
+  expect(result).toMatchObject({ ok: false, code: "unavailable", message: "policy unavailable" });
+  expect(merge).not.toHaveBeenCalled();
+});

@@ -7,7 +7,10 @@ import type { FactoryProjectProjection } from "@pwragent/shared/factory-projecti
 const head = "a".repeat(40);
 const request = { projectKey: "directory:x", prNumber: 17, prUrl: "https://github.com/org/x/pull/17", expectedHeadOid: head };
 function setup(fields: Record<string, unknown> = {}) {
-  const snapshot = { headRefOid: head, state: "OPEN", isDraft: false, mergeable: "MERGEABLE", ...fields };
+  const snapshot = {
+    headRefOid: head, state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+    files: { nodes: [{ path: "src/a.ts" }], pageInfo: { hasNextPage: false } }, ...fields,
+  };
   return {
     enabled: () => true,
     requestGithub: vi.fn(async () => ({ data: { repository: { pullRequest: snapshot } } })),
@@ -82,7 +85,8 @@ it("retains the new head if GitHub refuses the pinned merge after preflight", as
   const ports = setup();
   ports.merge.mockImplementationOnce(async () => {
     ports.requestGithub.mockResolvedValueOnce({
-      data: { repository: { pullRequest: { state: "OPEN", headRefOid: "c".repeat(40), isDraft: false, mergeable: "MERGEABLE" } } },
+      data: { repository: { pullRequest: { state: "OPEN", headRefOid: "c".repeat(40), isDraft: false, mergeable: "MERGEABLE",
+        files: { nodes: [{ path: "src/a.ts" }], pageInfo: { hasNextPage: false } } } } },
     });
     throw new Error("GitHub rejected the head constraint.");
   });
@@ -132,6 +136,7 @@ it("refuses server-side merges touching always-human paths, migrations, irrevers
       name: "truncated >100 changed files",
       snapshot: { files: { pageInfo: { hasNextPage: true }, nodes: [{ path: "src/a.ts" }] } },
     },
+    { name: "unobserved changed files", snapshot: { files: null } },
   ];
 
   for (const testCase of gatedCases) {

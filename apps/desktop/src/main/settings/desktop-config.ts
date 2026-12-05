@@ -178,6 +178,7 @@ import {
   sanitizeMessagingContactLabel,
 } from "@pwragent/shared/messaging-contact-labels";
 import { DEFAULT_PASTED_IMAGE_MAX_PATCHES } from "../../shared/image-normalization";
+import { factoryProjectSettingsEdit, readFactoryProjectSettings } from "./factory-project-policy";
 import { resolveActiveProfilePath } from "../profile";
 import {
   ACP_AGENTS_ANTIGRAVITY_CLI_PATH_ENV,
@@ -311,6 +312,8 @@ export type DesktopSettingsConfig = {
   factory?: {
     /** `require_exact_head_review`: only an exact-head review covers a PR. */
     requireExactHeadReview?: boolean;
+    projectPolicies?: Record<string, import("@pwragent/shared/factory-autopilot").FactoryLocalProjectPolicy>;
+    tracking?: Record<string, boolean>;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -2561,6 +2564,14 @@ export function desktopSettingsPatchToEdits(
     set(["worktrees", "storage"], patch.worktrees.storage);
   }
   if (patch.worktrees) edits.push(...worktreeFolderEdits(patch.worktrees, currentTables));
+  const projectPolicy = patch.factory?.projectPolicy;
+  const projectTracking = patch.factory?.projectTracking;
+  if (projectPolicy || projectTracking) {
+    const policyEdit = projectPolicy && factoryProjectSettingsEdit(currentTables.factory?.projects, projectPolicy.projectKey, projectPolicy.patch);
+    if (projectTracking) {
+      edits.push(factoryProjectSettingsEdit(policyEdit?.value ?? currentTables.factory?.projects, projectTracking.projectKey, undefined, projectTracking.tracked));
+    } else if (policyEdit) edits.push(policyEdit);
+  }
   if (patch.factory?.requireExactHeadReview !== undefined) {
     edits.push({
       op: "set",
@@ -2968,6 +2979,7 @@ function normalizeDesktopConfig(
       ),
     },
     factory: {
+      ...readFactoryProjectSettings(factory?.projects),
       requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
     },
     ui: {
