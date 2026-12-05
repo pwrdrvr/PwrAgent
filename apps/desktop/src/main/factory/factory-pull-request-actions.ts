@@ -1,5 +1,11 @@
-import type {
-  FactoryActionFailure, FactoryMergeRequest, FactoryMergeResult, FactoryPullRequestAction, FactoryReadyResult,
+import {
+  classifyFactoryRollback,
+  summarizeFactoryBlastRadius,
+  type FactoryActionFailure,
+  type FactoryMergeRequest,
+  type FactoryMergeResult,
+  type FactoryPullRequestAction,
+  type FactoryReadyResult,
 } from "@pwragent/shared/factory-proof";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
@@ -18,6 +24,7 @@ export function mergeFactoryGithubHead(
 interface ActionPorts {
   enabled: () => boolean;
   origin: (projectKey: string) => Promise<GitHubRepoRef | undefined>;
+  alwaysHumanPatterns?: (projectKey: string) => Promise<readonly string[] | undefined>;
   requestGithub: GithubRequestFn;
   merge: typeof mergeFactoryGithubHead;
   ready: (url: string) => Promise<void>;
@@ -42,7 +49,8 @@ export async function performFactoryPullRequestAction(
     if (!request || typeof request.projectKey !== "string" || !request.projectKey.startsWith("directory:")
       || !Number.isSafeInteger(request.prNumber) || request.prNumber <= 0 || typeof request.prUrl !== "string"
       || typeof request.expectedHeadOid !== "string" || !/^[a-f0-9]{40}$/i.test(request.expectedHeadOid)
-      || (request.method !== undefined && !["merge", "squash", "rebase"].includes(request.method))) {
+      || (request.method !== undefined && !["merge", "squash", "rebase"].includes(request.method))
+      || (request.acknowledgeCantUndo !== undefined && typeof request.acknowledgeCantUndo !== "boolean")) {
       return failure("invalid_request", "Invalid Factory pull request action.");
     }
     const { prNumber, expectedHeadOid } = request;
@@ -66,6 +74,28 @@ export async function performFactoryPullRequestAction(
     }
     if (live.draft) return failure("draft", "Pull request is a draft.");
     if (live.mergeableState === "conflicting" || live.mergeableState === "dirty") return failure("conflicts", "Pull request has conflicts.");
+    if (request.acknowledgeCantUndo !== true) {
+      const alwaysHumanPatterns = await ports.alwaysHumanPatterns?.(request.projectKey).catch(() => undefined);
+      const blast = summarizeFactoryBlastRadius({
+        changedFiles: live.changedFiles,
+        alwaysHumanPatterns,
+      });
+      const rollback = classifyFactoryRollback({
+        changedFiles: live.changedFiles,
+        body: live.body,
+      });
+      if (blast.alwaysHumanMatches.length > 0 || rollback.kind !== "clean_revert" || live.changedFilesTruncated) {
+        const reason = blast.alwaysHumanMatches.length > 0
+          ? `touches always-human path ${blast.alwaysHumanMatches[0]}`
+          : rollback.kind !== "clean_revert"
+            ? rollback.label.toLowerCase()
+            : "changes more than 100 files";
+        return failure(
+          "requires_ack",
+          `Pull request ${reason} and requires explicit single-PR acknowledgement before merging.`,
+        );
+      }
+    }
     let result;
     try {
       result = await ports.merge(url, headOid, request.method ?? "squash", (target) => {

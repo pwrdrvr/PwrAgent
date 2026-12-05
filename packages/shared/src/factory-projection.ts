@@ -191,6 +191,12 @@ export interface FactoryPullRequestActivity {
   /** The check rollup of the head commit. Absent when GitHub reported it for another commit. */
   checks?: "passed" | "failed" | "pending" | "absent";
   review?: "approved" | "changes_requested" | "review_required";
+  /** Changed file paths observed in inventory so policy/rollback gates never fail open on unselected PRs. */
+  changedFiles?: string[];
+  /** True when GitHub reported more files than inventory returned. */
+  changedFilesTruncated?: boolean;
+  /** Rollback risk classified from inventory files and PR body without shipping raw bodies on list rows. */
+  rollbackKind?: "clean_revert" | "careful_migration" | "irreversible_ops";
 }
 
 /** The changed files and visual proof of a selected PR, the inputs to its landing risk. */

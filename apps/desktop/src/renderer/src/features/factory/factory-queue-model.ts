@@ -30,10 +30,10 @@ export type FactoryQueueSection = "ready" | "needs_you" | "background";
 
 export type FactoryQueueReasonKind = "cant_undo" | "blocked" | "needs_review";
 
-export type FactoryQueueTombstonePhase = "merged" | "sent" | "snoozed" | "marked_ready" | "approved";
+export type FactoryQueueTombstonePhase = "merged" | "queued" | "sent" | "snoozed" | "marked_ready" | "approved";
 
 export interface FactoryQueueRuntimeEntry {
-  phase: "idle" | "armed" | "merging" | "merged" | "failed" | "sent" | "snoozed" | "marked_ready" | "approved" | "taken" | "paused";
+  phase: "idle" | "armed" | "merging" | "merged" | "queued" | "failed" | "sent" | "snoozed" | "marked_ready" | "approved" | "taken" | "paused";
   tombLabel?: string;
   liveLabel?: string;
   mergeCommitSha?: string;
@@ -69,6 +69,8 @@ export interface FactoryQueueItem {
   ackFiles: string[];
   /** True when the item is open and requires the `Can't undo` acknowledgement checkbox. */
   requiresAck: boolean;
+  /** True when every non-Can't-undo landing gate (CI at head, covered review, confirmed mergeability, zero open findings) passes so single-PR merge can be offered. */
+  canDirectMerge: boolean;
   /** True when an agent turn or managed review is actively running. */
   live: boolean;
   /** Host label when remote or live. */
@@ -94,7 +96,7 @@ export interface FactoryQueuePartition {
 }
 
 export function isTombstonePhase(phase: FactoryQueueRuntimeEntry["phase"] | undefined): phase is FactoryQueueTombstonePhase {
-  return phase === "merged" || phase === "sent" || phase === "snoozed" || phase === "marked_ready" || phase === "approved";
+  return phase === "merged" || phase === "queued" || phase === "sent" || phase === "snoozed" || phase === "marked_ready" || phase === "approved";
 }
 
 function resolveChecksState(row: FactoryRow, evidence?: FactoryEvidenceSnapshot): FactoryQueueInput["checks"] {
@@ -103,7 +105,7 @@ function resolveChecksState(row: FactoryRow, evidence?: FactoryEvidenceSnapshot)
     if (evidence.receipts.some((r) => (r.kind === "test" || r.kind === "integration") && (r.status === "failed" || r.status === "conflict"))) {
       return "failed";
     }
-    if (evidence.ci === "passed" || evidence.ci === "absent" || rollupPassedAtHead(row.pr, evidence)) return "passed";
+    if (evidence.ci === "passed" || rollupPassedAtHead(row.pr, evidence)) return "passed";
     if (evidence.ci === "pending") return "pending";
     return "absent";
   }
@@ -120,8 +122,8 @@ function resolveMergeableState(row: FactoryRow): FactoryPrMergeableState {
   const local = row.pr?.localState?.mergeable;
   if (local === "conflicting") return "conflicting";
   if (local === "mergeable") return "clean";
-  // When a PR is open without conflict markers and checks/review pass, treat unknown
-  // local cache conservatively only when explicitly unknown and not already in Ready to land.
+  if (local === "unknown") return "unknown";
+  // When local cache has no explicit mergeability state yet, fall back to Ready-to-land heuristic.
   const column = factoryKanbanColumn(row);
   if (column === "Ready to land") return "clean";
   return "unknown";
@@ -209,6 +211,7 @@ function buildReasonLine(params: {
   }
   if (decision.reasonKind === "needs_review") {
     if (row.pr?.draft) return "CI green · agent finished";
+    if (decision.reasonLabel === "files not inspected") return "Inspect changed files before landing";
     const coverageReason = row.pr?.localState?.reviewCoverage?.reason;
     if (coverageReason) return coverageReason;
     return short ? `CI green · no review on ${short}` : "CI green · needs review";
@@ -225,6 +228,7 @@ export function buildFactoryQueueItem(params: {
   change?: FactoryChangeSummary;
   body?: string;
   policyAlwaysHumanMatches?: readonly string[];
+  alwaysHumanPatterns?: readonly string[];
   sentForHead?: boolean;
 }): FactoryQueueItem {
   const { projectKey, projectLabel, repositorySlug, row, change, body } = params;
@@ -233,7 +237,12 @@ export function buildFactoryQueueItem(params: {
   const run = row.run;
   const headOid = evidence?.revision?.headOid ?? pr?.revision?.headOid ?? run?.headOid;
   const baseRef = row.branch?.baseRef ?? "main";
-  const changedFiles = change?.files.map((file) => file.path) ?? run?.changedFiles ?? [];
+  const observedFiles = change
+    ? change.files.map((file) => file.path)
+    : (pr?.activity?.changedFiles ?? run?.changedFiles);
+  const filesTruncated = Boolean(change ? change.truncated : pr?.activity?.changedFilesTruncated);
+  const filesObserved = observedFiles !== undefined && !filesTruncated;
+  const changedFiles = observedFiles ?? [];
   const fileGroups = groupFactoryChangedFiles(change?.files ?? []);
   const effectiveBody = body ?? change?.body;
   const blast = summarizeFactoryBlastRadius({
@@ -241,8 +250,21 @@ export function buildFactoryQueueItem(params: {
     additions: change?.additions ?? pr?.activity?.size?.additions,
     deletions: change?.deletions ?? pr?.activity?.size?.deletions,
     alwaysHumanMatches: params.policyAlwaysHumanMatches,
+    alwaysHumanPatterns: params.alwaysHumanPatterns,
   });
-  const rollback = classifyFactoryRollback({ changedFiles, body: effectiveBody });
+  const computedRollback = classifyFactoryRollback({ changedFiles, body: effectiveBody });
+  const activityRollbackKind = pr?.activity?.rollbackKind;
+  const rollbackRank: Record<FactoryRollback["kind"], number> = {
+    clean_revert: 0,
+    careful_migration: 1,
+    irreversible_ops: 2,
+  };
+  const rollback: FactoryRollback = activityRollbackKind
+    && rollbackRank[activityRollbackKind] > rollbackRank[computedRollback.kind]
+    ? (activityRollbackKind === "irreversible_ops"
+      ? { kind: "irreversible_ops", label: "Irreversible operations", reason: "A revert may leave data or deployed releases changed." }
+      : { kind: "careful_migration", label: "Migration", reason: "Check schema and data compatibility before reverting." })
+    : computedRollback;
   const summary = extractFactoryUserSummary({
     title: row.title,
     body: effectiveBody,
@@ -299,6 +321,7 @@ export function buildFactoryQueueItem(params: {
     managedReviewRunning,
     alwaysHumanMatches: blast.alwaysHumanMatches,
     rollbackKind: rollback.kind,
+    filesObserved,
     awaitingApproval,
     postMergeFailure,
     queueEvicted,
@@ -316,6 +339,9 @@ export function buildFactoryQueueItem(params: {
     decision = { bucket: "background", priority: 4, reasonLabel: row.reason || "local branch" };
   } else {
     decision = classifyFactoryQueueBucket(queueInput);
+    if (filesTruncated && decision.bucket === "needs_you" && decision.reasonLabel === "files not inspected") {
+      decision = { bucket: "needs_you", priority: 0, reasonKind: "cant_undo", reasonLabel: "large diff (>100 files)" };
+    }
   }
 
   const section: FactoryQueueSection = decision.bucket === "ready_to_land"
@@ -329,11 +355,24 @@ export function buildFactoryQueueItem(params: {
     ...(rollback.kind !== "clean_revert"
       ? changedFiles.filter((file) => /migration|schema|\.sql$|release|publish|deploy|purge|destroy|wipe|truncate|drop/i.test(file))
       : []),
+    ...(filesTruncated ? ["the full diff (>100 files)"] : []),
   ])];
   const requiresAck = Boolean(
     pr && pr.lifecycle === "open" && !pr.draft
     && decision.reasonKind === "cant_undo"
-    && (blast.alwaysHumanMatches.length > 0 || rollback.kind !== "clean_revert"),
+    && (blast.alwaysHumanMatches.length > 0 || rollback.kind !== "clean_revert" || filesTruncated),
+  );
+  const canDirectMerge = Boolean(
+    pr && pr.lifecycle === "open" && !pr.draft && headOid && !inMergeQueue && pr.firstParty
+    && (decision.bucket === "ready_to_land"
+      || (requiresAck
+        && observedFiles !== undefined
+        && classifyFactoryQueueBucket({
+          ...queueInput,
+          alwaysHumanMatches: [],
+          rollbackKind: "clean_revert",
+          filesObserved: true,
+        }).bucket === "ready_to_land")),
   );
 
   const live = runningTurn || managedReviewRunning;
@@ -369,6 +408,7 @@ export function buildFactoryQueueItem(params: {
     fileGroups,
     ackFiles,
     requiresAck,
+    canDirectMerge,
     live,
     hostLabel: resolveHostLabel(row),
     sortTimestamp,

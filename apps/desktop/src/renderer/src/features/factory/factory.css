@@ -6755,7 +6755,9 @@
 }
 
 .factory-brow__host {
-  height: 28px;
+  min-height: 28px;
+  min-width: 112px;
+  max-width: 180px;
   padding: 0 8px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
@@ -6935,7 +6937,8 @@
   color: var(--accent-bright);
 }
 
-.factory-mrow__status[data-state="merged"] {
+.factory-mrow__status[data-state="merged"],
+.factory-mrow__status[data-state="merge_queued"] {
   color: var(--success-text);
 }
 

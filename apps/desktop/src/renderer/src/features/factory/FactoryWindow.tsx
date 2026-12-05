@@ -69,6 +69,7 @@ import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoff
 import { factoryPrSummaries } from "./factory-pr-summary";
 import {
   buildFactoryQueueItem,
+  effectiveQueueRuntimeEntry,
   isTombstonePhase,
   nextOpenQueueItemId,
   partitionFactoryQueue,
@@ -789,6 +790,7 @@ function FactoryWorkspace(props: {
           change: detail?.change,
           body: detail?.change?.body,
           policyAlwaysHumanMatches: row.run?.seats?.alwaysHumanMatches,
+          alwaysHumanPatterns: ap?.policy?.seats?.alwaysHuman,
         }));
       }
     }
@@ -847,23 +849,27 @@ function FactoryWorkspace(props: {
   });
 
   const openQueueCount = useMemo(
-    () => partition.railOrder.filter((item) => !isTombstonePhase(runtimeById[item.id]?.phase)).length,
+    () => partition.railOrder.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtimeById[item.id])?.phase)).length,
     [partition.railOrder, runtimeById],
   );
 
   const openReadyItems = useMemo(
-    () => partition.ready.filter((item) => !isTombstonePhase(runtimeById[item.id]?.phase)),
+    () => partition.ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtimeById[item.id])?.phase)),
     [partition.ready, runtimeById],
   );
 
-  const backlogTodos = useMemo(
-    () => (federationTodos.sharedTodos.todos ?? []).filter((todo) => todo.status === "open" && todo.action?.type !== "merge_pull_request"),
-    [federationTodos.sharedTodos.todos],
-  );
-  const deliveryLoopOpenCount = useMemo(
-    () => (deliveryLoopState.snapshot?.issues.filter((i) => i.state !== "done").length ?? 0),
-    [deliveryLoopState.snapshot],
-  );
+  const backlogTodos = useMemo(() => {
+    const source = activeScope === "all"
+      ? (federationTodos.sharedTodos.todos ?? [])
+      : federationTodos.projectTodos;
+    return source.filter((todo) => (!todo.status || todo.status === "open") && todo.action?.type !== "merge_pull_request");
+  }, [activeScope, federationTodos.projectTodos, federationTodos.sharedTodos.todos]);
+  const deliveryLoopOpenCount = useMemo(() => {
+    const snap = deliveryLoopState.snapshot;
+    if (!snap) return 0;
+    if (activeScope !== "all" && snap.projectKey !== activeScope) return 0;
+    return snap.issues.filter((i) => i.state !== "done").length;
+  }, [activeScope, deliveryLoopState.snapshot]);
   const backlogCount = backlogTodos.length + deliveryLoopOpenCount;
 
   // Keep selectedQueueId pointing at a valid rail item (defaults to first rail item).
@@ -1128,11 +1134,11 @@ function FactoryWorkspace(props: {
   const triggerKeyboardMerge = useCallback(() => {
     const item = activeDrawerItem;
     if (!item?.row.pr || !item.headOid || !props.mergePr) return;
-    const rt = runtimeById[item.id];
+    const rt = effectiveQueueRuntimeEntry(item, runtimeById[item.id]);
     if (rt?.phase === "merging" || isTombstonePhase(rt?.phase)) return;
-    const mergeable = item.section === "ready" || (item.requiresAck && Boolean(rt?.ack));
+    const mergeable = item.canDirectMerge && (!item.requiresAck || Boolean(rt?.ack));
     if (!mergeable) {
-      if (item.requiresAck && !rt?.ack) {
+      if (item.canDirectMerge && item.requiresAck && !rt?.ack) {
         showToast("Tick the acknowledgement checkbox before merging.");
       }
       return;
@@ -1158,7 +1164,9 @@ function FactoryWorkspace(props: {
     scopeOpen,
     homeView,
     canMergeAll: openReadyItems.length >= 2 && Boolean(props.mergePr),
-    isArmedMerge: Boolean(activeDrawerItem && runtimeById[activeDrawerItem.id]?.phase === "armed"),
+    isArmedMerge: Boolean(
+      activeDrawerItem && effectiveQueueRuntimeEntry(activeDrawerItem, runtimeById[activeDrawerItem.id])?.phase === "armed",
+    ),
     boardDrawerOpen: Boolean(homeView === "board" && activeBoardItem),
     onStep: stepQueue,
     onSetHomeView: handleSelectHomeView,
@@ -1322,7 +1330,7 @@ function FactoryWorkspace(props: {
     const fleetEntry = fleet.entriesByProject.get(item.projectKey);
     const prNumber = item.row.pr?.number;
     const detail = prNumber !== undefined ? fleetEntry?.details.get(prNumber) : undefined;
-    const rt = runtimeById[item.id];
+    const rt = effectiveQueueRuntimeEntry(item, runtimeById[item.id]);
 
     const trackedNumber = item.row.branch && !item.row.pr && item.row.branch.workItem.provider === "github"
       && item.row.branch.workItem.kind === "pull_request"
@@ -1362,17 +1370,39 @@ function FactoryWorkspace(props: {
         markPullRequestReady={props.markReadyPr}
         feedbackOpen={feedbackOpen}
         onFeedbackOpenChange={setFeedbackOpen}
-        onMergeStart={() => patchRuntime(item.id, { phase: "merging", error: undefined })}
+        onMergeStart={() => patchRuntime(item.id, { phase: "merging", error: undefined, currentHeadOid: undefined })}
         onMergeSuccess={(mergeCommitSha) => {
           patchRuntime(item.id, {
             phase: "merged",
             mergeCommitSha,
+            error: undefined,
+            currentHeadOid: undefined,
             tombLabel: `Merged into ${item.baseRef}`,
+          });
+          scheduleAutoAdvance(item.id);
+        }}
+        onMergeQueued={(message) => {
+          patchRuntime(item.id, {
+            phase: "queued",
+            error: undefined,
+            currentHeadOid: undefined,
+            tombLabel: "Queued in merge queue",
+            liveLabel: message,
           });
           scheduleAutoAdvance(item.id);
         }}
         onMergeRefused={(message, currentHeadOid) => {
           patchRuntime(item.id, { phase: "failed", error: message, currentHeadOid });
+        }}
+        onClearFailure={() => {
+          setRuntimeById((prev) => {
+            const cur = prev[item.id];
+            if (cur?.phase !== "failed") return prev;
+            const next = { ...cur, phase: "idle" as const };
+            delete next.error;
+            delete next.currentHeadOid;
+            return { ...prev, [item.id]: next };
+          });
         }}
         onMarkReadySuccess={() => {
           patchRuntime(item.id, {
@@ -1670,7 +1700,7 @@ function FactoryWorkspace(props: {
               startHostOptions={federationTodos.startHostOptions}
               deliveryLoopSnapshot={deliveryLoopState.snapshot}
               deliveryLoopBusy={deliveryLoopState.busy}
-              onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommand : undefined}
+              onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               desktopApi={api ?? undefined}
               onPromoteToBrief={canStart && props.submit ? handlePromoteBacklogToBrief : undefined}
               onOpenThread={(ref) => void props.openThread(ref)}
@@ -1691,7 +1721,18 @@ function FactoryWorkspace(props: {
               patchRuntime(itemId, {
                 phase: "merged",
                 mergeCommitSha,
+                error: undefined,
+                currentHeadOid: undefined,
                 tombLabel: `Merged into ${target?.baseRef ?? "main"}`,
+              });
+            }}
+            onQueued={(itemId, message) => {
+              patchRuntime(itemId, {
+                phase: "queued",
+                error: undefined,
+                currentHeadOid: undefined,
+                tombLabel: "Queued in merge queue",
+                liveLabel: message,
               });
             }}
             onRefused={(itemId, message, currentHeadOid) => {

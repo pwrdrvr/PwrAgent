@@ -31,7 +31,9 @@ const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $n
       mergeable
       mergeStateStatus
       reviewDecision
+      body
       files(first: 100) {
+        pageInfo { hasNextPage }
         nodes { path }
       }
       latestReviews(first: 50) {
@@ -83,7 +85,9 @@ export interface GithubPrLiveSnapshot {
   mergeCommitSha?: string;
   mergeableState: FactoryPrMergeableState;
   reviewDecision?: "approved" | "changes_requested" | "review_required";
+  body?: string;
   changedFiles: string[];
+  changedFilesTruncated?: boolean;
   humanApprovals: FactoryApprovalRecord[];
   reviewComments: FactoryReviewComment[];
 }
@@ -152,10 +156,13 @@ export async function fetchGithubPrLiveSnapshot(params: {
         ? "review_required"
         : undefined;
 
-  const filesNodes = ((pr.files as { nodes?: Array<{ path?: string }> } | undefined)?.nodes ?? []);
+  const filesPage = pr.files as { pageInfo?: { hasNextPage?: boolean }; nodes?: Array<{ path?: string }> } | undefined;
+  const filesNodes = filesPage?.nodes ?? [];
   const changedFiles = filesNodes
     .map((node) => (typeof node?.path === "string" ? node.path : ""))
     .filter(Boolean);
+  const changedFilesTruncated = filesPage?.pageInfo?.hasNextPage === true;
+  const body = typeof pr.body === "string" ? pr.body.slice(0, 65_536) : undefined;
 
   const reviewNodes = ((pr.latestReviews as {
     nodes?: Array<{
@@ -235,7 +242,9 @@ export async function fetchGithubPrLiveSnapshot(params: {
     ...(typeof (pr.mergeCommit as { oid?: unknown } | null)?.oid === "string"
       ? { mergeCommitSha: (pr.mergeCommit as { oid: string }).oid } : {}),
     reviewDecision,
+    ...(body ? { body } : {}),
     changedFiles,
+    ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
     humanApprovals,
     reviewComments,
   };

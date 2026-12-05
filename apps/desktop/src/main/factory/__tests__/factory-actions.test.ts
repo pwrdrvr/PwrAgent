@@ -97,3 +97,66 @@ it("rejects an oversized batch before reading any project", async () => {
   await expect(readFactoryProjectsBatch({ projects }, read)).rejects.toThrow("64");
   expect(read).not.toHaveBeenCalled();
 });
+
+it("refuses server-side merges touching always-human paths, migrations, irreversible ops, or >100 files unless explicitly acknowledged", async () => {
+  const gatedCases: Array<{
+    name: string;
+    snapshot: Record<string, unknown>;
+    alwaysHumanPatterns?: readonly string[];
+  }> = [
+    {
+      name: "built-in always-human AGENTS.md",
+      snapshot: { files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "AGENTS.md" }] } },
+    },
+    {
+      name: "SQLite migration file",
+      snapshot: { files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "packages/sqlite-storage/migrations/042_token.sql" }] } },
+    },
+    {
+      name: "irreversible purge script",
+      snapshot: { files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "scripts/purge-data.sh" }] } },
+    },
+    {
+      name: "DROP TABLE in PR body",
+      snapshot: {
+        body: "Cleanup legacy table with DROP TABLE old_metrics.",
+        files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "src/metrics.ts" }] },
+      },
+    },
+    {
+      name: "repo custom alwaysHuman pattern",
+      snapshot: { files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "config/prod/limits.toml" }] } },
+      alwaysHumanPatterns: ["config/prod/**"],
+    },
+    {
+      name: "truncated >100 changed files",
+      snapshot: { files: { pageInfo: { hasNextPage: true }, nodes: [{ path: "src/a.ts" }] } },
+    },
+  ];
+
+  for (const testCase of gatedCases) {
+    const ports = {
+      ...setup(testCase.snapshot),
+      ...(testCase.alwaysHumanPatterns
+        ? { alwaysHumanPatterns: async () => testCase.alwaysHumanPatterns }
+        : {}),
+    };
+    const refused = await performFactoryPullRequestAction("merge", request, ports);
+    expect(refused, testCase.name).toMatchObject({ ok: false, code: "requires_ack" });
+    expect(ports.merge, testCase.name).not.toHaveBeenCalled();
+    expect(ports.invalidate, testCase.name).not.toHaveBeenCalled();
+
+    const acked = await performFactoryPullRequestAction(
+      "merge",
+      { ...request, acknowledgeCantUndo: true },
+      ports,
+    );
+    expect(acked, testCase.name).toEqual({
+      ok: true,
+      headOid: head,
+      prNumber: 17,
+      mergeCommitSha: "b".repeat(40),
+    });
+    expect(ports.merge, testCase.name).toHaveBeenCalledTimes(1);
+  }
+});

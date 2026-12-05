@@ -16,6 +16,7 @@ type RowMergeStatus =
   | { state: "queued"; label: string }
   | { state: "merging"; label: string }
   | { state: "merged"; label: string; mergeCommitSha?: string }
+  | { state: "merge_queued"; label: string }
   | { state: "skipped"; label: string; currentHeadOid?: string }
   | { state: "failed"; label: string }
   | { state: "stopped"; label: string };
@@ -26,6 +27,7 @@ export interface FactoryMergeAllSheetProps {
   method?: "squash" | "merge" | "rebase";
   mergePullRequest: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
   onMerged: (itemId: string, mergeCommitSha: string) => void;
+  onQueued?: (itemId: string, message: string) => void;
   onRefused: (itemId: string, error: string, currentHeadOid?: string) => void;
   onClose: () => void;
 }
@@ -37,6 +39,7 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
     method = "squash",
     mergePullRequest,
     onMerged,
+    onQueued,
     onRefused,
     onClose,
   } = props;
@@ -64,6 +67,7 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
 
   const included = snapshotItems.filter((item) => !excluded[item.id]);
   const mergedCount = Object.values(statuses).filter((s) => s.state === "merged").length;
+  const mergeQueuedCount = Object.values(statuses).filter((s) => s.state === "merge_queued").length;
   const skippedOrFailedCount = Object.values(statuses).filter((s) => s.state === "skipped" || s.state === "failed").length;
   const remainingCount = included.filter((item) => {
     const st = statuses[item.id]?.state;
@@ -109,37 +113,52 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
           expectedHeadOid: item.headOid,
           method,
         });
-        if (unmountedRef.current) return;
         if (result.ok) {
-          setStatuses((prev) => ({
-            ...prev,
-            [item.id]: { state: "merged", label: "Merged ✓", mergeCommitSha: result.mergeCommitSha },
-          }));
           onMerged(item.id, result.mergeCommitSha);
+          if (!unmountedRef.current) {
+            setStatuses((prev) => ({
+              ...prev,
+              [item.id]: { state: "merged", label: "Merged ✓", mergeCommitSha: result.mergeCommitSha },
+            }));
+          }
+        } else if (result.code === "queued") {
+          const message = result.message || `Queued in merge queue for ${item.baseRef}`;
+          onQueued?.(item.id, message);
+          if (!unmountedRef.current) {
+            setStatuses((prev) => ({
+              ...prev,
+              [item.id]: { state: "merge_queued", label: "Queued in merge queue ✓" },
+            }));
+          }
         } else if (result.code === "head_changed") {
           const short = result.currentHeadOid.slice(0, 7);
           const msg = `Skipped: head moved to ${short}`;
-          setStatuses((prev) => ({
-            ...prev,
-            [item.id]: { state: "skipped", label: msg, currentHeadOid: result.currentHeadOid },
-          }));
           onRefused(item.id, `Head moved to ${short} after review. Nothing was merged.`, result.currentHeadOid);
+          if (!unmountedRef.current) {
+            setStatuses((prev) => ({
+              ...prev,
+              [item.id]: { state: "skipped", label: msg, currentHeadOid: result.currentHeadOid },
+            }));
+          }
         } else {
           const msg = `Failed: ${result.message}`;
-          setStatuses((prev) => ({
-            ...prev,
-            [item.id]: { state: "failed", label: msg },
-          }));
           onRefused(item.id, result.message);
+          if (!unmountedRef.current) {
+            setStatuses((prev) => ({
+              ...prev,
+              [item.id]: { state: "failed", label: msg },
+            }));
+          }
         }
-      } catch (cause) {
         if (unmountedRef.current) return;
+      } catch (cause) {
         const message = cause instanceof Error ? cause.message : "Could not merge pull request.";
+        onRefused(item.id, message);
+        if (unmountedRef.current) return;
         setStatuses((prev) => ({
           ...prev,
           [item.id]: { state: "failed", label: `Failed: ${message}` },
         }));
-        onRefused(item.id, message);
       }
     }
 
@@ -176,7 +195,11 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
           <MergeIcon size={16} />
           <h2 id="factory-merge-all-title">
             {done
-              ? `Merged ${mergedCount} of ${included.length}`
+              ? (mergeQueuedCount > 0 && mergedCount === 0
+                ? `Queued ${mergeQueuedCount} of ${included.length} in merge queue`
+                : mergeQueuedCount > 0
+                  ? `Merged ${mergedCount}, queued ${mergeQueuedCount} of ${included.length}`
+                  : `Merged ${mergedCount} of ${included.length}`)
               : `Merge ${included.length} ready ${included.length === 1 ? "pull request" : "pull requests"}`}
           </h2>
           <span className="factory-sheet__hint">Each merge is pinned to the head shown</span>

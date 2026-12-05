@@ -147,7 +147,9 @@ export function FactoryDecisionDrawer(props: {
   markPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
   onMergeStart?: () => void;
   onMergeSuccess?: (mergeCommitSha: string) => void;
+  onMergeQueued?: (message: string) => void;
   onMergeRefused?: (error: string, currentHeadOid?: string) => void;
+  onClearFailure?: () => void;
   onMarkReadySuccess?: () => void;
   onActionSent?: (action: FactoryPrActionKind, liveLabel: string) => void;
   onSnooze?: () => void;
@@ -328,9 +330,9 @@ export function FactoryDecisionDrawer(props: {
   async function handleDirectMerge() {
     if (!row.pr || !props.mergePullRequest || !props.projectKey || !currentHeadOid) return;
     if (effectiveRuntime.phase === "merging") return;
-    setNavigationError("");
+    if (mountedRef.current) setNavigationError("");
     if (props.onMergeStart) props.onMergeStart();
-    else setLocalRuntime((prev) => ({ ...prev, phase: "merging", error: undefined }));
+    else if (mountedRef.current) setLocalRuntime((prev) => ({ ...prev, phase: "merging", error: undefined }));
     try {
       const result = await props.mergePullRequest({
         projectKey: props.projectKey,
@@ -338,37 +340,59 @@ export function FactoryDecisionDrawer(props: {
         prUrl: row.pr.url,
         expectedHeadOid: currentHeadOid,
         method: effectiveRuntime.method ?? "squash",
+        ...(derivedQueueItem.requiresAck && effectiveRuntime.ack ? { acknowledgeCantUndo: true } : {}),
       });
-      if (!mountedRef.current) return;
       if (result.ok) {
         if (props.onMergeSuccess) props.onMergeSuccess(result.mergeCommitSha);
-        else setLocalRuntime((prev) => ({
-          ...prev,
-          phase: "merged",
-          mergeCommitSha: result.mergeCommitSha,
-          tombLabel: `Merged into ${derivedQueueItem.baseRef}`,
-        }));
+        else if (mountedRef.current) {
+          setLocalRuntime((prev) => ({
+            ...prev,
+            phase: "merged",
+            mergeCommitSha: result.mergeCommitSha,
+            tombLabel: `Merged into ${derivedQueueItem.baseRef}`,
+          }));
+        }
+      } else if (result.code === "queued") {
+        const message = result.message || `Queued in GitHub merge queue for ${derivedQueueItem.baseRef}`;
+        if (props.onMergeQueued) props.onMergeQueued(message);
+        else if (mountedRef.current) {
+          setLocalRuntime((prev) => ({
+            ...prev,
+            phase: "queued",
+            error: undefined,
+            currentHeadOid: undefined,
+            tombLabel: "Queued in merge queue",
+            liveLabel: message,
+          }));
+        }
       } else if (result.code === "head_changed") {
         const short = result.currentHeadOid.slice(0, 7);
         const message = `Head moved to ${short} after review. Nothing was merged.`;
         if (props.onMergeRefused) props.onMergeRefused(message, result.currentHeadOid);
-        else setLocalRuntime((prev) => ({ ...prev, phase: "failed", error: message, currentHeadOid: result.currentHeadOid }));
+        else if (mountedRef.current) {
+          setLocalRuntime((prev) => ({ ...prev, phase: "failed", error: message, currentHeadOid: result.currentHeadOid }));
+        }
       } else {
         if (props.onMergeRefused) props.onMergeRefused(result.message);
-        else setLocalRuntime((prev) => ({ ...prev, phase: "failed", error: result.message }));
+        else if (mountedRef.current) {
+          setLocalRuntime((prev) => ({ ...prev, phase: "failed", error: result.message }));
+        }
       }
     } catch (cause) {
-      if (!mountedRef.current) return;
       const message = formatFactoryError(cause, "Could not merge pull request.");
       if (props.onMergeRefused) props.onMergeRefused(message);
-      else setLocalRuntime((prev) => ({ ...prev, phase: "failed", error: message }));
+      else if (mountedRef.current) {
+        setLocalRuntime((prev) => ({ ...prev, phase: "failed", error: message }));
+      }
     }
   }
 
   async function handleMarkReady() {
     if (!row.pr || !props.markPullRequestReady || !props.projectKey || !currentHeadOid || prepBusy) return;
-    setPrepBusy(true);
-    setNavigationError("");
+    if (mountedRef.current) {
+      setPrepBusy(true);
+      setNavigationError("");
+    }
     try {
       const result = await props.markPullRequestReady({
         projectKey: props.projectKey,
@@ -376,17 +400,18 @@ export function FactoryDecisionDrawer(props: {
         prUrl: row.pr.url,
         expectedHeadOid: currentHeadOid,
       });
-      if (!mountedRef.current) return;
       if (result.ok) {
-        setSentHere({ headOid: currentHeadOid, action: "mark_ready" });
+        if (mountedRef.current) setSentHere({ headOid: currentHeadOid, action: "mark_ready" });
         if (props.onMarkReadySuccess) props.onMarkReadySuccess();
-        else setLocalRuntime((prev) => ({
-          ...prev,
-          phase: "marked_ready",
-          tombLabel: "Marked ready",
-          liveLabel: "Ready for review on GitHub · checks and review starting…",
-        }));
-      } else {
+        else if (mountedRef.current) {
+          setLocalRuntime((prev) => ({
+            ...prev,
+            phase: "marked_ready",
+            tombLabel: "Marked ready",
+            liveLabel: "Ready for review on GitHub · checks and review starting…",
+          }));
+        }
+      } else if (mountedRef.current) {
         setNavigationError(result.message);
       }
     } catch (cause) {
@@ -407,10 +432,11 @@ export function FactoryDecisionDrawer(props: {
         ...effectiveTarget,
         input: [{ type: "text", text: `${prefix}${note}` }],
       });
-      if (!mountedRef.current) return;
-      setPrepFeedback("");
-      setFeedbackOpen(false);
       props.onActionSent?.("fix_findings", `Feedback sent to ${effectiveHostLabel ?? "owning thread"}…`);
+      if (mountedRef.current) {
+        setPrepFeedback("");
+        setFeedbackOpen(false);
+      }
     } catch (cause) {
       if (mountedRef.current) setNavigationError(formatFactoryError(cause, "Could not send feedback."));
     } finally {
@@ -514,6 +540,14 @@ export function FactoryDecisionDrawer(props: {
     }
   }
 
+  function handleRecheckEvidence() {
+    setLocalRuntime((prev) => (prev.phase === "failed"
+      ? { ...prev, phase: "idle", error: undefined, currentHeadOid: undefined }
+      : prev));
+    props.onClearFailure?.();
+    props.onRefresh();
+  }
+
   function handleCopyLink() {
     if (!contextInfo.prUrl) return;
     void navigator.clipboard?.writeText(contextInfo.prUrl).catch(() => undefined);
@@ -596,7 +630,7 @@ export function FactoryDecisionDrawer(props: {
               aria-label={row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
               data-tooltip={row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
               disabled={props.busy || ((!!row.pr || props.trackedNumber !== undefined) && !props.online)}
-              onClick={() => props.onRefresh()}
+              onClick={handleRecheckEvidence}
             >
               <RefreshIcon size={14} className={props.busy ? "factory-spin" : undefined} />
             </button>
@@ -716,7 +750,7 @@ export function FactoryDecisionDrawer(props: {
             }));
           }}
           onOpenThread={ownerThread?.threadRef ? () => open(ownerThread.threadRef) : undefined}
-          onRecheck={() => props.onRefresh()}
+          onRecheck={handleRecheckEvidence}
           onNextItem={props.onNextItem}
           onRevertBrief={props.onRevertBrief}
         />

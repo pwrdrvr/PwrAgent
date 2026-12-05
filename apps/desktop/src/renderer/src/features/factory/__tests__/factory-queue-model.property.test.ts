@@ -222,7 +222,11 @@ describe("factory-queue-model invariants", () => {
   });
 
   it("wakes up a session-snoozed PR automatically as soon as headOid advances", () => {
-    const prHeadA = makePr({ number: 10, revision: { headOid: HEAD_A, baseOid: BASE_OID } });
+    const prHeadA = makePr({
+      number: 10,
+      revision: { headOid: HEAD_A, baseOid: BASE_OID },
+      activity: { checks: "passed", review: "approved", updatedAt: 1_790_000_000_000, changedFiles: ["src/a.ts"] },
+    });
     const itemA = buildFactoryQueueItem({
       projectKey: "directory:/example/aster",
       projectLabel: "Aster",
@@ -240,6 +244,7 @@ describe("factory-queue-model invariants", () => {
     const prHeadB = makePr({
       number: 10,
       revision: { headOid: HEAD_B, baseOid: BASE_OID },
+      activity: { checks: "passed", review: "approved", updatedAt: 1_790_000_000_000, changedFiles: ["src/a.ts"] },
       localState: {
         ...prHeadA.localState!,
         reviewCoverage: {
@@ -262,7 +267,7 @@ describe("factory-queue-model invariants", () => {
     const items = [1, 2, 3].map((n) => buildFactoryQueueItem({
       projectKey: "directory:/example/aster",
       projectLabel: "Aster",
-      row: makeRow(makePr({ number: n, activity: { checks: "passed", updatedAt: 1000 * n } })),
+      row: makeRow(makePr({ number: n, activity: { checks: "passed", updatedAt: 1000 * n, changedFiles: [`src/file-${n}.ts`] } })),
     }));
     const pinned = [items[2]!.id, items[0]!.id, items[1]!.id];
     const runtime: Record<string, FactoryQueueRuntimeEntry | undefined> = {
@@ -434,6 +439,132 @@ describe("factory-queue-model invariants", () => {
         }
       }),
       { numRuns: 100 },
+    );
+  });
+
+  it("never fails open on unobserved/truncated files or unselected policy/migration PRs, and gates Can't-undo direct merge on passing CI, covered review, and confirmed mergeability", () => {
+    // 1. Unselected PR without changedFiles observed fails closed out of Ready to land and Batch Merge.
+    const unobservedPr = makePr({
+      number: 801,
+      activity: { checks: "passed", review: "approved", updatedAt: 1_790_000_000_000 },
+    });
+    const unobservedItem = buildFactoryQueueItem({
+      projectKey: "directory:/example/aster",
+      projectLabel: "Aster",
+      row: makeRow(unobservedPr),
+    });
+    expect(unobservedItem.section).toBe("needs_you");
+    expect(unobservedItem.canDirectMerge).toBe(false);
+    expect(partitionFactoryQueue([unobservedItem], {}).batchPlan.eligible).toHaveLength(0);
+
+    // 2. Truncated (>100 files) PR fails closed into Can't-undo (held from Ready/Batch Merge, ackable single-PR when gates pass).
+    const truncatedPr = makePr({
+      number: 802,
+      activity: {
+        checks: "passed",
+        review: "approved",
+        updatedAt: 1_790_000_000_000,
+        changedFiles: ["src/a.ts"],
+        changedFilesTruncated: true,
+      },
+    });
+    const truncatedItem = buildFactoryQueueItem({
+      projectKey: "directory:/example/aster",
+      projectLabel: "Aster",
+      row: makeRow(truncatedPr),
+    });
+    expect(truncatedItem.section).toBe("needs_you");
+    expect(truncatedItem.reasonKind).toBe("cant_undo");
+    expect(truncatedItem.requiresAck).toBe(true);
+    expect(truncatedItem.canDirectMerge).toBe(true);
+    expect(partitionFactoryQueue([truncatedItem], {}).batchPlan.eligible).toHaveLength(0);
+
+    // 3. Unselected PR with always-human or migration path in activity.changedFiles (no detail fetched) is Can't-undo across all views.
+    const unselectedMigration = buildFactoryQueueItem({
+      projectKey: "directory:/example/aster",
+      projectLabel: "Aster",
+      row: makeRow(makePr({
+        number: 803,
+        activity: {
+          checks: "passed",
+          review: "approved",
+          updatedAt: 1_790_000_000_000,
+          changedFiles: ["packages/sqlite-storage/migrations/042_token.sql"],
+        },
+      })),
+    });
+    expect(unselectedMigration.section).toBe("needs_you");
+    expect(unselectedMigration.reasonKind).toBe("cant_undo");
+    expect(factoryKanbanColumn(projectQueueItemToBoardRow(unselectedMigration))).toBe("Needs you");
+    expect(partitionFactoryQueue([unselectedMigration], {}).batchPlan.eligible).toHaveLength(0);
+
+    // 4. Property: Can't-undo PRs NEVER allow direct merge when CI is non-passing (including current evidence failure),
+    //    review is uncovered/missing, open findings exist, or mergeability is unknown/conflicting.
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"passed" | "pending" | "failed" | "absent">("passed", "pending", "failed", "absent"),
+        fc.constantFrom<"none" | "failed_evidence" | "passed_evidence">("none", "failed_evidence", "passed_evidence"),
+        fc.boolean(),
+        fc.constantFrom<"mergeable" | "conflicting" | "unknown">("mergeable", "conflicting", "unknown"),
+        fc.boolean(),
+        (activityChecks, evidenceMode, reviewCovered, mergeable, hasOpenFindings) => {
+          const pr = makePr({
+            number: 804,
+            activity: {
+              checks: activityChecks,
+              updatedAt: 1_790_000_000_000,
+              changedFiles: ["packages/sqlite-storage/migrations/042_token.sql"],
+            },
+            localState: {
+              threads: [],
+              agentRunning: false,
+              snoozed: false,
+              settled: false,
+              mergeable,
+              managedReview: hasOpenFindings ? "open_findings" : reviewCovered ? "settled" : undefined,
+              openReviewFindings: hasOpenFindings ? 1 : 0,
+              reviewCoverage: reviewCovered
+                ? {
+                  mode: "substantial",
+                  verdict: "covered",
+                  reasonCode: "exact_head",
+                  reason: "Managed review covers current head.",
+                  reviewedHead: HEAD_A,
+                  currentHead: HEAD_A,
+                  judgedBy: "exact",
+                }
+                : undefined,
+            },
+          });
+          const evidence = evidenceMode === "none"
+            ? undefined
+            : {
+              pullRequest: pr,
+              revision: pr.revision!,
+              revisionState: "current" as const,
+              ci: evidenceMode === "failed_evidence" ? "failed" as const : "passed" as const,
+              review: "absent" as const,
+              reviewCoverage: "complete" as const,
+              candidate: { kind: "none" as const },
+              digest: "ev-804",
+              receipts: [],
+            };
+          const item = buildFactoryQueueItem({
+            projectKey: "directory:/example/aster",
+            projectLabel: "Aster",
+            row: makeRow(pr),
+            evidence,
+          });
+          const effectiveCiPassed = evidenceMode === "failed_evidence"
+            ? false
+            : evidenceMode === "passed_evidence"
+              ? true
+              : activityChecks === "passed";
+          const expectedDirectMerge = effectiveCiPassed && reviewCovered && mergeable === "mergeable" && !hasOpenFindings;
+          expect(item.canDirectMerge).toBe(expectedDirectMerge);
+        },
+      ),
+      { numRuns: 80 },
     );
   });
 });

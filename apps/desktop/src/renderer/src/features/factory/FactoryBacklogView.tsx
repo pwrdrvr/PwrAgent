@@ -17,11 +17,13 @@ import {
   MoreHorizontalIcon,
   TodoIcon,
 } from "../../icons";
+import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
+import type { FactoryDeliveryLoopCommandOutcome } from "./FactoryDeliveryLoopPanel";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
   buildBacklogStartRequest,
@@ -152,7 +154,9 @@ export interface FactoryBacklogViewProps {
   startHostOptions: readonly BacklogStartHostOption[];
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
   deliveryLoopBusy?: boolean;
-  onDeliveryLoopCommand?: (command: FactoryDeliveryLoopCommand) => Promise<boolean | void>;
+  onDeliveryLoopCommand?: (
+    command: FactoryDeliveryLoopCommand,
+  ) => Promise<FactoryDeliveryLoopCommandOutcome | boolean | void>;
   desktopApi?: DesktopApi;
   onPromoteToBrief?: (card: ThreadTodo) => void;
   onOpenThread: (reference: string) => void;
@@ -357,10 +361,39 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     setBusyId(row.id);
     setActionError("");
     try {
-      await onDeliveryLoopCommand({
+      const outcome = await onDeliveryLoopCommand({
         action: "evaluate_tick",
         projectKey: deliveryLoopSnapshot.projectKey,
+        issues: [row.issue],
       });
+      if (outcome === false) {
+        setActionError(`Could not dispatch ${row.issue.key}. Check Delivery loop settings.`);
+        return;
+      }
+      if (outcome && typeof outcome === "object") {
+        if (!outcome.ok) {
+          setActionError(outcome.error || `Could not dispatch ${row.issue.key}.`);
+          return;
+        }
+        const snap = outcome.snapshot;
+        const updatedIssue = snap.issues.find((entry) => entry.id === row.issue!.id);
+        const plannedAction = snap.lastTick?.actions.find((entry) => entry.issueId === row.issue!.id);
+        const actuallyDispatched = !snap.lastTick?.dryRun && Boolean(
+          updatedIssue?.liveTask?.status === "running"
+          || updatedIssue?.state === "in_progress"
+          || plannedAction?.action.startsWith("dispatch_"),
+        );
+        if (!actuallyDispatched) {
+          if (snap.lastTick?.dryRun || snap.config.mode === "dry_run") {
+            setActionError(`Delivery loop is in dry-run mode — enable Live mode in Delivery loop settings to dispatch ${row.issue.key}.`);
+          } else if (plannedAction?.reason) {
+            setActionError(`${row.issue.key} was not dispatched: ${plannedAction.reason}`);
+          } else {
+            setActionError(`${row.issue.key} was not dispatched. Check Delivery loop settings or concurrency caps.`);
+          }
+          return;
+        }
+      }
       setDispatchedIds((prev) => ({ ...prev, [row.id]: true }));
     } catch (cause) {
       setActionError(formatFactoryError(cause, "Could not dispatch delivery-loop issue."));
@@ -411,7 +444,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           </div>
         ) : (
           visibleRows.map((row) => {
-            const dispatched = Boolean(dispatchedIds[row.id]);
+            const dispatched = Boolean(
+              dispatchedIds[row.id]
+              || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
+            );
             const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
             const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : undefined;
             return (
@@ -442,26 +478,22 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 </div>
                 <div className="factory-brow__act">
                   {row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
-                    <select
+                    <Select
                       className="factory-brow__host"
                       aria-label={`Start host for ${row.title}`}
                       value={
                         selectedHostByTodoId[row.todo.id]
                         && startHostOptions.some((opt) => opt.key === selectedHostByTodoId[row.todo!.id])
-                          ? selectedHostByTodoId[row.todo.id]
+                          ? selectedHostByTodoId[row.todo.id]!
                           : (startHostOptions.some((opt) => opt.key === todoOwnerKey(row.todo!))
                             ? todoOwnerKey(row.todo!)
                             : startHostOptions[0]?.key ?? "")
                       }
-                      onChange={(event) => {
-                        const val = event.target.value;
+                      options={startHostOptions.map((opt) => ({ value: opt.key, label: opt.label }))}
+                      onChange={(val) => {
                         setSelectedHostByTodoId((prev) => ({ ...prev, [row.todo!.id]: val }));
                       }}
-                    >
-                      {startHostOptions.map((opt) => (
-                        <option key={opt.key} value={opt.key}>{opt.label}</option>
-                      ))}
-                    </select>
+                    />
                   ) : null}
                   {dispatched ? (
                     <span className="factory-rail-row__receipt">

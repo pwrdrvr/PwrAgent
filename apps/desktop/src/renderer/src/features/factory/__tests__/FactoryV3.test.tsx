@@ -1,6 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type {
   FactoryMergeRequest,
   FactoryMergeResult,
@@ -59,7 +61,17 @@ function makeShowcaseProjections(): {
         draft: false,
         firstParty: true,
         revision: { headOid: HEAD_1, baseOid: BASE_OID },
-        activity: { checks: "passed", review: "approved", updatedAt: OBSERVED_AT - 120_000, size: { additions: 64, deletions: 18, files: 3 } },
+        activity: {
+          checks: "passed",
+          review: "approved",
+          updatedAt: OBSERVED_AT - 120_000,
+          size: { additions: 64, deletions: 18, files: 3 },
+          changedFiles: [
+            "apps/desktop/src/renderer/src/features/factory/FactoryQueueView.tsx",
+            "apps/desktop/src/renderer/src/features/factory/__tests__/FactoryV3.test.tsx",
+            "docs/design/factory-v3/HANDOFF.md",
+          ],
+        },
         localState: {
           threads: [{ threadRef: "pwragent://thread/t501?backend=codex", running: false, snoozed: false, settled: false, title: "Stabilize queue focus" }],
           agentRunning: false,
@@ -86,7 +98,17 @@ function makeShowcaseProjections(): {
         draft: false,
         firstParty: true,
         revision: { headOid: HEAD_2, baseOid: BASE_OID },
-        activity: { checks: "passed", review: "approved", updatedAt: OBSERVED_AT - 90_000, size: { additions: 88, deletions: 6, files: 3 } },
+        activity: {
+          checks: "passed",
+          review: "approved",
+          updatedAt: OBSERVED_AT - 90_000,
+          size: { additions: 88, deletions: 6, files: 3 },
+          changedFiles: [
+            "packages/sqlite-storage/migrations/042_token_accounting.sql",
+            "apps/desktop/src/main/storage/token-accounting.ts",
+          ],
+          rollbackKind: "careful_migration",
+        },
         localState: {
           threads: [{ threadRef: "pwragent://thread/t502?backend=codex", running: false, snoozed: false, settled: false, title: "Add migration 042" }],
           agentRunning: false,
@@ -157,7 +179,13 @@ function makeShowcaseProjections(): {
         draft: false,
         firstParty: true,
         revision: { headOid: HEAD_5, baseOid: BASE_OID },
-        activity: { checks: "passed", review: "approved", updatedAt: OBSERVED_AT - 100_000, size: { additions: 42, deletions: 11, files: 2 } },
+        activity: {
+          checks: "passed",
+          review: "approved",
+          updatedAt: OBSERVED_AT - 100_000,
+          size: { additions: 42, deletions: 11, files: 2 },
+          changedFiles: ["src/packfile-index.ts", "src/__tests__/packfile-index.test.ts"],
+        },
         localState: {
           threads: [{ threadRef: "pwragent://thread/t112?backend=codex", running: false, snoozed: false, settled: false, title: "Cache packfile index" }],
           agentRunning: false,
@@ -187,6 +215,9 @@ function stubFleetApi(overrides?: {
   markReadyPr?: (req: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
   readBatch?: (req: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
   readProject?: (req: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
+  deliveryLoop?: (req: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
+  todos?: ThreadTodo[];
+  peers?: Array<{ id: string; label: string; status: "connected" | "disconnected"; capabilities: string[] }>;
 }) {
   const { pwragent, pwrgit } = makeShowcaseProjections();
   const byKey = new Map<string, FactoryProjectProjection>([
@@ -272,6 +303,8 @@ function stubFleetApi(overrides?: {
 
   const submitThreadReply = vi.fn(async () => ({ queueStatus: "started" as const }));
 
+  const factoryDeliveryLoop = overrides?.deliveryLoop ? vi.fn(overrides.deliveryLoop) : undefined;
+
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [pwragentProject, pwrgitProject],
     openFactoryThread: vi.fn(async () => {}),
@@ -280,7 +313,28 @@ function stubFleetApi(overrides?: {
     mergeFactoryPullRequest,
     markFactoryPullRequestReady,
     submitThreadReply,
-    listThreadTodos: vi.fn(async () => ({ todos: [] })),
+    listThreadTodos: vi.fn(async () => ({ todos: overrides?.todos ?? [] })),
+    ...(overrides?.peers
+      ? {
+        readFederationHealth: vi.fn(async () => ({
+          health: {
+            instanceId: "inst-local",
+            localLabel: "MacBook Pro",
+            peers: overrides.peers,
+          },
+        })),
+        listThreadTodoProjects: vi.fn(async () => ({
+          projects: [
+            {
+              key: pwragentProject.key,
+              label: pwragentProject.label,
+              repositoryKey: "github.com/pwrdrvr/pwragnt",
+            },
+          ],
+        })),
+      }
+      : {}),
+    ...(factoryDeliveryLoop ? { factoryDeliveryLoop } : {}),
     getNavigationLaunchpadConfig: vi.fn(async () => ({ backend: "codex" as const, model: "gpt-5" })),
     materializeDirectoryLaunchpad: vi.fn(async () => ({ backend: "codex" as const, threadId: "t-brief" })),
   });
@@ -291,6 +345,7 @@ function stubFleetApi(overrides?: {
     mergeFactoryPullRequest,
     markFactoryPullRequestReady,
     submitThreadReply,
+    factoryDeliveryLoop,
   };
 }
 
@@ -325,7 +380,8 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(screen.queryByRole("tab", { name: /^Kanban/ })).toBeNull();
 
     // Queue shows both PwrAgent and PwrGit PRs with repo pills and sticky Merge all ready CTA.
-    expect(await screen.findByTestId("factory-merge-all")).toHaveTextContent(/Merge all ready \(3\)/);
+    // Migration PR #502 is immediately classified as Can't undo on inventory load, leaving 2 clean Ready PRs (#501, #112).
+    expect(await screen.findByTestId("factory-merge-all")).toHaveTextContent(/Merge all ready \(2\)/);
     expect(screen.queryByText(/Ready for your final merge decision on GitHub/)).toBeNull();
 
     // Proof Strip & Direct Squash merge button render for the selected Ready PR.
@@ -492,14 +548,19 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     });
 
     const sheet = await screen.findByTestId("factory-merge-all-sheet");
-    expect(within(sheet).getByRole("heading", { name: /Merge 3 ready pull requests/i })).toBeVisible();
-    // Held-back summary explains non-ready PRs.
-    expect(within(sheet).getByTestId("factory-merge-all-held")).toHaveTextContent(/held/i);
+    expect(within(sheet).getByRole("heading", { name: /Merge 2 ready pull requests/i })).toBeVisible();
+    // Held-back summary explicitly holds migration PR #502 BEFORE it is ever clicked.
+    expect(within(sheet).getByTestId("factory-merge-all-held")).toHaveTextContent(/#502 migration/i);
+    expect(within(sheet).queryByRole("checkbox", { name: /Include #502/i })).toBeNull();
 
-    // Exclude PR #502 via its checkbox so only #501 and #112 run.
-    const checkbox502 = within(sheet).getByRole("checkbox", { name: /Include #502/i });
+    // Verify per-PR exclusion toggle works before running both #501 and #112.
+    const checkbox112 = within(sheet).getByRole("checkbox", { name: /Include #112/i });
     await act(async () => {
-      fireEvent.click(checkbox502);
+      fireEvent.click(checkbox112);
+    });
+    expect(within(sheet).getByTestId("factory-merge-all-confirm")).toHaveTextContent(/Squash merge 1 into main/);
+    await act(async () => {
+      fireEvent.click(checkbox112);
     });
 
     const runBtn = within(sheet).getByTestId("factory-merge-all-confirm");
@@ -511,7 +572,11 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     await waitFor(() => {
       expect(api.mergeFactoryPullRequest).toHaveBeenCalledTimes(2);
     });
-    // #502 was excluded, #501 skipped due to head_changed, #112 merged cleanly — never double-merged.
+    // Batch merge NEVER passes acknowledgeCantUndo: true.
+    for (const call of api.mergeFactoryPullRequest.mock.calls) {
+      expect(call[0]?.acknowledgeCantUndo).toBeUndefined();
+    }
+    // #501 skipped due to head_changed, #112 merged cleanly — never double-merged.
     expect(within(sheet).getByText(/Skipped: head moved to fffffff/)).toBeVisible();
     expect(within(sheet).getByText(/Merged ✓/)).toBeVisible();
     expect(within(sheet).getByRole("heading", { name: "Merged 1 of 2" })).toBeVisible();
@@ -614,5 +679,324 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(screen.getByTestId("factory-scope")).toHaveTextContent("PwrGit");
     expect(screen.getAllByText(/Cache packfile index lookups per worktree/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/Stabilize renderer queue keyboard focus/)).toBeNull();
+  });
+
+  it("keeps in-flight merge settling cleanly after navigating away (unmounting the drawer) and clears failed phase on Re-check evidence", async () => {
+    const firstMerge = Promise.withResolvers<FactoryMergeResult>();
+    const api = stubFleetApi({
+      mergePr: async (req) => {
+        if (req.prNumber === 501) return firstMerge.promise;
+        return { ok: false, code: "head_changed", currentHeadOid: HEAD_MOVED, message: "Head moved" };
+      },
+    });
+    render(<FactoryWindow />);
+    await screen.findByTestId("factory-merge-all");
+
+    // Start merging PR #501, then immediately press `j` to unmount PR #501's drawer before merge resolves.
+    const drawer = within(await screen.findByRole("complementary"));
+    await act(async () => {
+      fireEvent.click(drawer.getByTestId("factory-decision-primary"));
+    });
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: "j" });
+    });
+    expect(await screen.findByRole("heading", { name: /Cache packfile index lookups per worktree/ })).toBeVisible();
+
+    // Now resolve PR #501's merge while its drawer is unmounted!
+    await act(async () => {
+      firstMerge.resolve({ ok: true, prNumber: 501, headOid: HEAD_1, mergeCommitSha: "e".repeat(40) });
+      await Promise.resolve();
+    });
+
+    // Navigate back to PR #501: MUST show "Merged into main", NOT stuck in "Merging…"!
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: "k" });
+    });
+    expect(await within(screen.getByRole("complementary")).findByText(/Merged into main/)).toBeVisible();
+    // And Merge all ready button is gone because only 1 open ready PR (#112) remains!
+    expect(screen.queryByTestId("factory-merge-all")).toBeNull();
+
+    // Now trigger refused merge on #112, then click "Re-check evidence" and verify failed phase clears!
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: "j" });
+    });
+    const drawer112 = within(screen.getByRole("complementary"));
+    await act(async () => {
+      fireEvent.click(drawer112.getByTestId("factory-decision-primary"));
+    });
+    expect(await drawer112.findByText(/Not merged/)).toBeVisible();
+    await act(async () => {
+      fireEvent.click(drawer112.getByRole("button", { name: /Re-check evidence/i }));
+    });
+    await waitFor(() => {
+      expect(within(screen.getByRole("complementary")).queryByText(/^Not merged$/)).toBeNull();
+    });
+    expect(api.readFactoryProject).toHaveBeenCalled();
+  });
+
+  it("handles GitHub merge-queue acceptance (code: 'queued') as queued rather than failed in both single-PR and batch merge", async () => {
+    stubFleetApi({
+      mergePr: async () => ({ ok: false, code: "queued", message: "Added to GitHub merge queue for main." }),
+    });
+    render(<FactoryWindow />);
+
+    // 1. Batch Merge all ready with merge-queue acceptance.
+    const mergeAllTrigger = await screen.findByTestId("factory-merge-all");
+    await act(async () => {
+      fireEvent.click(mergeAllTrigger);
+    });
+    const sheet = await screen.findByTestId("factory-merge-all-sheet");
+    await act(async () => {
+      fireEvent.click(within(sheet).getByTestId("factory-merge-all-confirm"));
+    });
+    await waitFor(() => {
+      expect(within(sheet).getByRole("heading", { name: /Queued 2 of 2 in merge queue/i })).toBeVisible();
+    });
+    expect(within(sheet).getAllByText(/Queued in merge queue ✓/)).toHaveLength(2);
+    expect(within(sheet).queryByText(/Failed:/i)).toBeNull();
+    expect(within(sheet).queryByText(/skipped stay in Needs you/i)).toBeNull();
+    await act(async () => {
+      fireEvent.click(within(sheet).getByRole("button", { name: "Done" }));
+    });
+
+    // 2. Drawer for #501 shows positive "Queued in merge queue" card, NOT "Not merged".
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.getByText(/Queued in merge queue/i)).toBeVisible();
+    expect(drawer.queryByText(/^Not merged$/)).toBeNull();
+  });
+
+  it("wakes snoozed Ready PRs consistently across Queue tab badge, Merge all ready, and keyboard merge when head advances", async () => {
+    const { pwragent, pwrgit } = makeShowcaseProjections();
+    let headFor501 = HEAD_1;
+    const makeBatch = (): FactoryProjectsBatchResult => {
+      const updatedPwrAgent: FactoryProjectProjection = {
+        ...pwragent,
+        pullRequests: pwragent.pullRequests.map((pr) => (
+          pr.number === 501
+            ? {
+              ...pr,
+              revision: { headOid: headFor501, baseOid: BASE_OID },
+              localState: {
+                ...pr.localState!,
+                reviewCoverage: {
+                  ...pr.localState!.reviewCoverage!,
+                  reviewedHead: headFor501,
+                  currentHead: headFor501,
+                },
+              },
+            }
+            : pr
+        )),
+      };
+      return [
+        { projectKey: pwragentProject.key, ok: true, projection: updatedPwrAgent },
+        { projectKey: pwrgitProject.key, ok: true, projection: pwrgit },
+      ];
+    };
+    const api = stubFleetApi({
+      readBatch: async () => makeBatch(),
+      readProject: async (req) => {
+        const entry = makeBatch().find((item) => item.projectKey === req.projectKey);
+        return entry && entry.ok ? entry.projection : pwragent;
+      },
+    });
+    render(<FactoryWindow />);
+    expect(await screen.findByTestId("factory-merge-all")).toHaveTextContent(/Merge all ready \(2\)/);
+
+    // Snooze #501 at HEAD_1: drops Merge all ready button (only 1 open ready PR left).
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: "s" });
+    });
+    await waitFor(() => expect(screen.queryByTestId("factory-merge-all")).toBeNull());
+
+    // Advance #501 head to HEAD_MOVED and refresh: snooze auto-wakes everywhere!
+    headFor501 = HEAD_MOVED;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Refresh pull requests$/ }));
+    });
+    expect(await screen.findByTestId("factory-merge-all")).toHaveTextContent(/Merge all ready \(2\)/);
+
+    // Open Merge all ready modal: both #501 and #112 appear!
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-merge-all"));
+    });
+    const sheet = await screen.findByTestId("factory-merge-all-sheet");
+    expect(within(sheet).getByRole("heading", { name: /Merge 2 ready pull requests/i })).toBeVisible();
+    await act(async () => {
+      fireEvent.click(within(sheet).getByRole("button", { name: "Cancel" }));
+    });
+
+    // Select #501 and press `m` `m`: keyboard merge arms & fires pinned to HEAD_MOVED!
+    const row501 = screen.getByRole("button", { name: /#501.*Stabilize renderer queue keyboard focus/i });
+    await act(async () => {
+      fireEvent.click(row501);
+    });
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: "m" });
+    });
+    expect(screen.getByTestId("factory-decision-primary")).toHaveTextContent(/Press M again to merge/);
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: "m" });
+    });
+    await waitFor(() => {
+      expect(api.mergeFactoryPullRequest).toHaveBeenCalledWith(expect.objectContaining({
+        prNumber: 501,
+        expectedHeadOid: HEAD_MOVED,
+      }));
+    });
+  });
+
+  it("refuses direct merge on Can't-undo PRs lacking CI/review, surfaces Backlog dispatch errors, uses custom Select, and scopes Backlog badge", async () => {
+    const { pwragent, pwrgit } = makeShowcaseProjections();
+    // Make migration PR #502 have pending CI so Can't-undo MUST NOT offer direct merge.
+    pwragent.pullRequests = pwragent.pullRequests.map((pr) => (
+      pr.number === 502 ? { ...pr, activity: { ...pr.activity!, checks: "pending" } } : pr
+    ));
+    const dryRunSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwragentProject.key,
+      linearConnected: true,
+      liveExecutionAvailable: true,
+      config: {
+        projectKey: pwragentProject.key,
+        enrolled: true,
+        mode: "dry_run",
+        releaseLabel: "factory-ready",
+        preflightEnabled: true,
+        ownerLogins: ["alex"],
+        requiredChecks: [],
+        ignoredChecks: [],
+        reviewGateEnabled: true,
+        requireExplicitBranchName: false,
+        tickIntervalMs: 120_000,
+        caps: {
+          implement: 5,
+          ciFix: 5,
+          reviewFix: 5,
+          mergeQueueFix: 5,
+          noCiTicks: 3,
+          totalAttempts: 25,
+          reviewerBootRetries: 2,
+          infraFailures: 5,
+          perTick: { implement: 2, fix: 3, reviewer: 3, preflight: 3, notifications: 5 },
+        },
+        updatedAt: OBSERVED_AT,
+      },
+      issues: [
+        {
+          id: "iss-412",
+          key: "PWR-412",
+          title: "Add keyboard navigation for federated pins",
+          state: "todo",
+          labels: [],
+          updatedAt: OBSERVED_AT - 3600_000,
+          blockedBy: [],
+          preflightStatus: "none",
+          attempts: {
+            implement: 0,
+            ciFix: 0,
+            reviewFix: 0,
+            mergeQueueFix: 0,
+            noCiTicks: 0,
+            reviewerBootRetries: 0,
+            total: 0,
+            infra: 0,
+            refundedTotal: 0,
+            refundedBy: {},
+            failureLog: [],
+            resetCount: 0,
+          },
+        },
+      ],
+      lastTick: {
+        dryRun: true,
+        evaluatedAt: OBSERVED_AT,
+        actions: [],
+        controls: { ok: true, issuesRead: 1, errors: [] },
+        tickBudgetUsed: { implement: 0, fix: 0, reviewer: 0, preflight: 0, notifications: 0 },
+        cycleGroups: [],
+      },
+    };
+
+    const todos: ThreadTodo[] = [
+      {
+        id: "todo-agent-1",
+        threadId: "t1",
+        backend: "codex",
+        kind: "handoff",
+        title: "Add OAuth refresh jitter",
+        status: "open",
+        createdAt: OBSERVED_AT - 10_000,
+        updatedAt: OBSERVED_AT - 10_000,
+        targetProject: { key: pwragentProject.key, label: "PwrAgent", path: pwragentProject.path },
+        action: { type: "start_thread", prompt: "Add jitter", workMode: "worktree" },
+      },
+      {
+        id: "todo-git-1",
+        threadId: "t2",
+        backend: "codex",
+        kind: "handoff",
+        title: "Prune stale packfile refs",
+        status: "open",
+        createdAt: OBSERVED_AT - 20_000,
+        updatedAt: OBSERVED_AT - 20_000,
+        targetProject: { key: pwrgitProject.key, label: "PwrGit", path: pwrgitProject.path },
+        action: { type: "start_thread", prompt: "Prune refs", workMode: "worktree" },
+      },
+    ];
+
+    const api = stubFleetApi({
+      readBatch: async () => [
+        { projectKey: pwragentProject.key, ok: true, projection: pwragent },
+        { projectKey: pwrgitProject.key, ok: true, projection: pwrgit },
+      ],
+      readProject: async (req) => (req.projectKey === pwragentProject.key ? pwragent : pwrgit),
+      deliveryLoop: async () => dryRunSnap,
+      todos,
+      peers: [{ id: "inst-remote", label: "Mac Studio", status: "connected", capabilities: ["thread_detail"] }],
+    });
+
+    render(<FactoryWindow />);
+    await screen.findByTestId("factory-merge-all");
+
+    // 1. Can't-undo PR #502 with pending CI MUST NOT offer direct merge!
+    const row502 = screen.getByRole("button", { name: /#502.*Add SQLite migration/i });
+    await act(async () => {
+      fireEvent.click(row502);
+    });
+    expect(within(screen.getByRole("complementary")).queryByRole("button", { name: /Squash merge #502/i })).toBeNull();
+
+    // 2. Backlog badge shows fleet count (2 todos + 1 loop issue = 3) in All projects,
+    //    and narrows to PwrGit's count (1 todo + 0 loop issues = 1) when scoped to PwrGit!
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveTextContent("3");
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name: /^PwrGit\b/ })); });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveTextContent("1");
+    });
+
+    // Switch back to All projects and open Backlog view.
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name: /^All projects/ })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /^Backlog/ }));
+    });
+
+    const backlog = await screen.findByTestId("factory-backlog");
+    // 3. Multi-host start_thread to-do renders custom <Select> combobox, ZERO native <select> elements!
+    expect(backlog.querySelectorAll("select")).toHaveLength(0);
+    expect(within(backlog).getAllByRole("combobox", { name: /Start host for/i }).length).toBeGreaterThan(0);
+
+    // 4. Clicking Dispatch on Linear PWR-412 sends targeted issues:[issue], sees dry-run mode, shows alert, and does NOT falsely mark Dispatched!
+    const linearRow = within(backlog).getByText("Add keyboard navigation for federated pins").closest('[role="listitem"]')!;
+    await act(async () => {
+      fireEvent.click(within(linearRow as HTMLElement).getByRole("button", { name: "Dispatch" }));
+    });
+    expect(api.factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({
+      action: "evaluate_tick",
+      projectKey: pwragentProject.key,
+      issues: [expect.objectContaining({ id: "iss-412" })],
+    }));
+    expect(await within(backlog).findByRole("alert")).toHaveTextContent(/dry-run mode/i);
+    expect(within(linearRow as HTMLElement).queryByText(/Dispatched · in Board/i)).toBeNull();
   });
 });

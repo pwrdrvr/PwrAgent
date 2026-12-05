@@ -4232,9 +4232,16 @@ class DesktopAppServerService {
   }
 
   private factoryActionPorts() {
+    const policyReader = createGitDefaultBranchPolicyReader();
     return {
       enabled: () => getDesktopSettingsService().isForgeEnabled("github"),
       origin: async (key: string) => (await this.resolveFactoryProject(key))?.origin,
+      alwaysHumanPatterns: async (key: string) => {
+        const project = await this.resolveFactoryProject(key);
+        if (!project?.path) return undefined;
+        const { policy } = await policyReader.readDefaultBranchPolicy(project.path);
+        return policy.seats.alwaysHuman;
+      },
       requestGithub: (...args: Parameters<ReturnType<typeof this.getForgeCiClient>["requestGithub"]>) =>
         this.getForgeCiClient().requestGithub(...args),
       merge: mergeFactoryGithubHead,

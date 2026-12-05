@@ -284,16 +284,23 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
   }
 
   // 3. Queued in GitHub merge queue
-  if (nextAction?.type === "status" && nextAction.status === "in_merge_queue") {
+  if (phase === "queued" || (nextAction?.type === "status" && nextAction.status === "in_merge_queue")) {
     return (
       <section className="factory-decision-v3" data-kind="merge_queue" aria-label="Decision" aria-live="polite" data-testid="factory-decision-card">
         <div className="factory-decision-v3__eyebrow">Queued in merge queue</div>
         <div className="factory-decision-v3__live">
           <FactoryScanner />
-          <span>GitHub is testing the merge group against {item.baseRef}</span>
+          <span>{runtime?.liveLabel || `GitHub is testing the merge group against ${item.baseRef}`}</span>
         </div>
-        <EffectStrip parts={["GitHub tests the merge group against main before landing"]} />
-        {secondaryRow}
+        <EffectStrip parts={[`GitHub tests the merge group against ${item.baseRef} before landing`]} />
+        <div className="factory-decision-v3__secondary">
+          {onNextItem ? (
+            <button type="button" className="button button--ghost factory-btn--sm" onClick={onNextItem}>
+              Next item <span className="factory-kbd" aria-hidden="true">J</span>
+            </button>
+          ) : null}
+          {openThreadButton}
+        </div>
       </section>
     );
   }
@@ -460,15 +467,9 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     );
   }
 
-  // 7. Direct Merge (Ready to land OR mergeable Can't-undo with ack gate)
+  // 7. Direct Merge (Ready to land OR Can't-undo with all other landing gates passed + ack gate)
   const isReadyOrAckableMerge = Boolean(
-    pr && pr.lifecycle === "open" && !pr.draft && item.headOid && canMerge
-    && (item.section === "ready"
-      || (item.requiresAck
-        && item.decision.reasonKind === "cant_undo"
-        && item.row.pr?.activity?.checks !== "failed"
-        && item.row.pr?.localState?.mergeable !== "conflicting"
-        && item.row.pr?.localState?.managedReview !== "open_findings")),
+    pr && item.canDirectMerge && canMerge,
   );
 
   if (isReadyOrAckableMerge && pr) {

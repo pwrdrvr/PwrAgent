@@ -8,6 +8,7 @@ import {
   type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
+import { classifyFactoryRollback } from "@pwragent/shared/factory-proof";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -24,8 +25,9 @@ const FILE_LIMIT = 100;
 const REPOSITORY_CACHE_LIMIT = 32;
 
 const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
-// Read with the list so every row has a lane before it is opened.
-const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision
+// Read with the list so every row has a lane and safety/policy signals before it is opened.
+const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision body
+        files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path } }
         commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
@@ -211,12 +213,29 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
   const checks = !commit || !headOid || oid(commit.oid) !== headOid ? undefined
     : commit.statusCheckRollup === null ? "absent" : ROLLUP[String(record(commit.statusCheckRollup).state)];
   const review = REVIEW_DECISION[String(node.reviewDecision)];
+  const filesPage = record(node.files);
+  const changedFiles = Array.isArray(filesPage.nodes)
+    ? filesPage.nodes.slice(0, FILE_LIMIT).flatMap((raw) => {
+      const filePath = text(record(raw).path, 4096);
+      return filePath ? [filePath] : [];
+    })
+    : undefined;
+  const changedFilesTruncated = changedFiles !== undefined
+    ? (record(filesPage.pageInfo).hasNextPage === true || (files !== undefined && changedFiles.length < files))
+    : undefined;
+  const rawBody = typeof node.body === "string" ? node.body.slice(0, 65_536) : undefined;
+  const rollbackKind = changedFiles !== undefined || rawBody !== undefined
+    ? classifyFactoryRollback({ changedFiles: changedFiles ?? [], body: rawBody }).kind
+    : undefined;
   const activity: FactoryPullRequestActivity = {
     ...(author ? { author } : {}),
     ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
     ...(additions !== undefined && deletions !== undefined && files !== undefined ? { size: { additions, deletions, files } } : {}),
     ...(checks ? { checks } : {}),
     ...(review ? { review } : {}),
+    ...(changedFiles !== undefined ? { changedFiles } : {}),
+    ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
+    ...(rollbackKind ? { rollbackKind } : {}),
   };
   return { ...row, activity };
 }

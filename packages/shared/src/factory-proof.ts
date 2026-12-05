@@ -17,6 +17,7 @@ export interface FactoryBlastRadiusInput {
   additions?: number;
   deletions?: number;
   alwaysHumanMatches?: readonly string[];
+  alwaysHumanPatterns?: readonly string[];
 }
 
 export interface FactoryUserSummaryInput {
@@ -56,6 +57,8 @@ export interface FactoryQueueInput {
   managedReviewRunning?: boolean;
   alwaysHumanMatches: readonly string[];
   rollbackKind: FactoryRollback["kind"];
+  /** False when the PR's changed file list has not been observed (or was truncated); prevents failing open into Ready to land. */
+  filesObserved?: boolean;
   awaitingApproval?: boolean;
   postMergeFailure?: boolean;
   queueEvicted?: boolean;
@@ -78,6 +81,8 @@ export interface FactoryPullRequestAction {
 
 export interface FactoryMergeRequest extends FactoryPullRequestAction {
   method?: "squash" | "merge" | "rebase";
+  /** Explicit operator acknowledgement for single-PR merges of Can't-undo / always-human PRs. Never set for batch merges. */
+  acknowledgeCantUndo?: boolean;
 }
 
 export type BatchMergeCandidate = FactoryPullRequestAction;
@@ -96,7 +101,7 @@ export interface FactoryBatchMergePlan {
 export type FactoryActionFailure = {
   ok: false;
   code: "invalid_request" | "unavailable" | "draft" | "closed" | "conflicts"
-    | "queued" | "not_draft" | "merge_unconfirmed";
+    | "queued" | "not_draft" | "merge_unconfirmed" | "requires_ack";
   message: string;
 } | {
   ok: false;
@@ -183,6 +188,9 @@ export function summarizeFactoryBlastRadius(input: FactoryBlastRadiusInput): Fac
   const areas = new Map<string, number>();
   const flags = new Set<string>();
   const matches = new Set(input.alwaysHumanMatches);
+  const matcher = input.alwaysHumanPatterns?.length
+    ? createReviewCoveragePolicyMatcher(input.alwaysHumanPatterns)
+    : policy;
   for (const file of files) {
     counts[classifyReviewCoveragePath(file)]++;
     const area = productArea(file);
@@ -192,7 +200,7 @@ export function summarizeFactoryBlastRadius(input: FactoryBlastRadiusInput): Fac
     if (domain === "secrets" || /secret|credential|(?:^|\/)\.env(?:\.|$)/i.test(file)) flags.add("secrets");
     if (changesMigration(file)) flags.add("migrations");
     if (file.startsWith(".github/workflows/")) flags.add("ci-workflows");
-    const matchesPolicy = policy(file);
+    const matchesPolicy = matcher(file);
     if (matchesPolicy) matches.add(file);
     if (matchesPolicy || /polic(?:y|ies)/i.test(file)) flags.add("policy");
   }
@@ -255,6 +263,7 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
     return human("needs_review", "needs review");
   }
   if (input.mergeableState !== "clean" && input.mergeableState !== "mergeable") return human("blocked", "mergeability unconfirmed");
+  if (input.filesObserved === false) return human("needs_review", "files not inspected");
   return { bucket: "ready_to_land", reasonLabel: "ready to land", priority: 3 };
 }
 
