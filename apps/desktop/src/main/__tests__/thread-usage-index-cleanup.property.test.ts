@@ -9,6 +9,17 @@ import { createTempStateDb, openFreshStateDb, openInMemoryStateDb, removeTempSta
 
 const EPOCH = Date.UTC(2026, 10, 1, 12, 0, 0);
 
+function walCommitFrameCount(wal: Buffer): number {
+  let commits = 0;
+  if (wal.length >= 32) {
+    const frameSize = wal.readUInt32BE(8) + 24;
+    for (let offset = 32; offset + frameSize <= wal.length; offset += frameSize) {
+      if (wal.readUInt32BE(offset + 4) !== 0) commits += 1;
+    }
+  }
+  return commits;
+}
+
 function writtenWalPages(wal: Buffer): number[] {
   const pages: number[] = [];
   if (wal.length >= 32) {
@@ -222,36 +233,54 @@ describe("thread_usage_lines v90 index and trigger cleanup", () => {
     }
   });
 
-  it("eliminates full-table scans on readUsageActivity and bounds scan work as historical rows grow 10x", async () => {
+  it("eliminates full-table and unbounded open-index scans on readUsageActivity as finalized and live history grow 10x", async () => {
     const measureScan = async (historyCount: number) => {
       const db = openInMemoryStateDb();
       try {
         const store = new SqliteOverlayStore(db);
+        const insertTurn = db.raw.prepare(`INSERT INTO thread_usage_turns
+          (usage_turn_id, provider, backend, thread_id, started_at, completed_at, observed_at, updated_at)
+          VALUES (?, 'openai', 'codex', ?, ?, ?, ?, ?)`);
         const insertLine = db.raw.prepare(`INSERT INTO thread_usage_lines
           (usage_line_id, usage_turn_id, backend, thread_id, parent_thread_id, provider, source, source_item_id,
            scope, status, created_at, completed_at, updated_at, input_tokens, cached_input_tokens,
            uncached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
            price_status, currency, uncached_input_cost_micros, cached_input_cost_micros,
            output_cost_micros, total_cost_micros)
-          VALUES (?, ?, 'codex', ?, NULL, 'openai', 'live', ?, ?, ?, ?, ?, ?,
+          VALUES (?, ?, 'codex', ?, ?, 'openai', 'live', ?, ?, ?, ?, ?, ?,
             10, 2, 8, 3, 1, 13, 'priced', 'USD', 8, 2, 3, 13)`);
         db.raw.transaction(() => {
+          // Seed a realistic mix of historical finalized turns, historical completed live root turns
+          // (thread_usage_lines.completed_at IS NULL, thread_usage_turns.completed_at < EPOCH), and
+          // historical live child turns (both completed_at NULL, updated_at < EPOCH).
           for (let i = 0; i < historyCount; i++) {
             const ts = EPOCH - (i + 120) * 60_000;
-            insertLine.run(`hist-${i}`, null, `thread-${i}`, `hist-${i}`, "turn", "finalized", ts, ts + 1_000, ts + 1_000);
+            const kind = i % 3;
+            if (kind === 0) {
+              insertLine.run(`hist-fin-${i}`, null, `thread-${i}`, null, `hist-fin-${i}`, "turn", "finalized", ts, ts + 1_000, ts + 1_000);
+            } else if (kind === 1) {
+              const turnId = `hist-live-turn-${i}`;
+              insertTurn.run(turnId, `thread-${i}`, ts, ts + 1_000, ts, ts + 1_000);
+              insertLine.run(`hist-live-${i}`, turnId, `thread-${i}`, null, `hist-live-${i}`, "turn", "pending", ts, null, ts + 500);
+            } else {
+              const turnId = `hist-child-turn-${i}`;
+              insertTurn.run(turnId, `child-${i}`, ts, null, ts, ts + 500);
+              insertLine.run(`hist-child-${i}`, turnId, `child-${i}`, `parent-${i}`, `hist-child-${i}`, "turn", "pending", ts, null, ts + 500);
+            }
           }
-          insertLine.run("in-window", null, "active-thread", "in-window", "turn", "finalized", EPOCH + 1_000, EPOCH + 2_000, EPOCH + 2_000);
-          insertLine.run("open-live", null, "live-thread", "open-live", "turn", "pending", EPOCH - 60_000, null, EPOCH + 3_000);
-          db.raw.prepare(`INSERT INTO thread_usage_turns
-            (usage_turn_id, provider, backend, thread_id, started_at, completed_at, observed_at, updated_at)
-            VALUES ('span-turn', 'openai', 'codex', 'span-thread', ?, ?, ?, ?)`)
-            .run(EPOCH - 86_400_000, EPOCH + 5_000, EPOCH, EPOCH);
-          insertLine.run("span-line", "span-turn", "span-thread", "span-line", "turn", "pending", EPOCH - 86_400_000, EPOCH - 86_400_000, EPOCH - 86_400_000);
+          insertLine.run("in-window", null, "active-thread", null, "in-window", "turn", "finalized", EPOCH + 1_000, EPOCH + 2_000, EPOCH + 2_000);
+          insertLine.run("open-live", null, "live-thread", null, "open-live", "turn", "pending", EPOCH - 60_000, null, EPOCH + 3_000);
+          insertTurn.run("span-turn", "span-thread", EPOCH - 86_400_000, EPOCH + 5_000, EPOCH, EPOCH);
+          insertLine.run("span-line", "span-turn", "span-thread", null, "span-line", "turn", "pending", EPOCH - 86_400_000, EPOCH - 86_400_000, EPOCH - 86_400_000);
+          // Cross-identity late completion: line updated_at < EPOCH and thread_id differs from turn's thread_id,
+          // while turn.completed_at >= EPOCH (requires idx_thread_usage_lines_completion_turn branch).
+          insertTurn.run("cross-id-turn", "owner-thread", EPOCH - 120_000, EPOCH + 4_000, EPOCH - 120_000, EPOCH + 4_000);
+          insertLine.run("cross-id-line", "cross-id-turn", "reassigned-thread", null, "cross-id-line", "turn", "pending", EPOCH - 120_000, null, EPOCH - 60_000);
         })();
 
         const plans: string[][] = [];
         const prepare = db.raw.prepare.bind(db.raw);
-        let vmRowsVisited = 0;
+        let candidateRowCount = -1;
         vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
           const stmt = prepare(sql);
           if (/LIMIT 5001/.test(sql)) {
@@ -260,9 +289,13 @@ describe("thread_usage_lines v90 index and trigger cleanup", () => {
               plans.push(
                 (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((row) => row.detail),
               );
-              const result = all(...args);
-              vmRowsVisited = (prepare(`SELECT COUNT(*) AS n FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_activity_completed WHERE status != 'superseded' AND (completed_at IS NOT NULL OR (scope = 'monitor' AND status = 'finalized')) AND COALESCE(completed_at, created_at) >= ?`).get(EPOCH) as { n: number }).n;
-              return result;
+              // Measure the exact candidate_line_rowids cardinality produced by the dispatched SQL.
+              const windowedIndex = sql.indexOf("windowed AS MATERIALIZED");
+              expect(windowedIndex).toBeGreaterThan(0);
+              const candidateSql = `${sql.slice(0, windowedIndex).replace(/,\s*$/, "")}\nSELECT COUNT(*) AS n FROM candidate_line_rowids`;
+              const bindParam = (args[0] ?? {}) as Record<string, unknown>;
+              candidateRowCount = (prepare(candidateSql).get({ from: bindParam.from }) as { n: number }).n;
+              return all(...args);
             });
           }
           return stmt;
@@ -270,29 +303,30 @@ describe("thread_usage_lines v90 index and trigger cleanup", () => {
 
         const snapshot = await store.readUsageActivity({ from: EPOCH, to: EPOCH + 10_000 });
         expect(snapshot.rows.map((row) => row.line.usageLineId).sort()).toEqual([
+          "cross-id-line",
           "in-window",
           "open-live",
           "span-line",
         ]);
         expect(plans).toHaveLength(1);
         const plan = plans[0]!;
-        expect(plan.some((d) => d.includes("idx_thread_usage_lines_activity_completed"))).toBe(true);
-        expect(plan.some((d) => d.includes("idx_thread_usage_lines_activity_open"))).toBe(true);
-        expect(plan.some((d) => d.includes("idx_thread_usage_turns_activity_completed"))).toBe(true);
-        expect(plan.some((d) => /\bSCAN (?:thread_usage_lines|l)\b(?! USING (?:COVERING )?INDEX idx_thread_usage_lines_activity_open)/.test(d))).toBe(false);
+        expect(plan.some((d) => d.includes("SEARCH thread_usage_lines USING INDEX idx_thread_usage_lines_activity_completed"))).toBe(true);
+        expect(plan.some((d) => d.includes("SEARCH thread_usage_lines USING INDEX idx_thread_usage_lines_activity_open (updated_at>?)"))).toBe(true);
+        expect(plan.some((d) => d.includes("SEARCH thread_usage_turns USING COVERING INDEX idx_thread_usage_turns_activity_completed (completed_at>?)"))).toBe(true);
+        expect(plan.some((d) => /\bSCAN (?:thread_usage_lines|l)\b/.test(d))).toBe(false);
         expect(plan.some((d) => /\bSCAN (?:thread_usage_turns|t)\b/.test(d))).toBe(false);
-        return vmRowsVisited;
+        return candidateRowCount;
       } finally {
         vi.restoreAllMocks();
         db.close();
       }
     };
 
-    const visited2k = await measureScan(2_000);
-    const visited20k = await measureScan(20_000);
-    // Indexed completed-window scan visits only in-window rows regardless of 10x historical growth.
-    expect(visited2k).toBe(1);
-    expect(visited20k).toBe(1);
+    const candidates2k = await measureScan(2_000);
+    const candidates20k = await measureScan(20_000);
+    // Candidate set stays strictly bounded to in-window rows regardless of 10x finalized + live history growth.
+    expect(candidates2k).toBe(4);
+    expect(candidates20k).toBe(4);
   });
 
   it("matches the full-table-scan oracle for readUsageActivity across randomized ledger shapes", async () => {
@@ -410,9 +444,11 @@ describe("thread_usage_lines v90 index and trigger cleanup", () => {
           CREATE TRIGGER thread_pricing_summary_delta_update AFTER UPDATE OF total_cost_micros, updated_at ON thread_usage_lines BEGIN SELECT 1; END;
           PRAGMA user_version = ${startVersion};
         `);
+        db.raw.pragma("wal_checkpoint(TRUNCATE)");
         db.close();
 
         db = StateDb.open(fixture.dbPath);
+        expect(walCommitFrameCount(readFileSync(`${fixture.dbPath}-wal`))).toBe(1);
         expect(db.raw.pragma("user_version", { simple: true })).toBe(Math.max(startVersion, CURRENT_STATE_DB_USER_VERSION));
         expect(db.raw.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'idx_thread_usage_lines_identity'").get()).toBeUndefined();
         expect(
@@ -421,6 +457,20 @@ describe("thread_usage_lines v90 index and trigger cleanup", () => {
         expect(
           (db.raw.prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_thread_usage_lines_summary_parent'").get() as { sql: string }).sql,
         ).toContain("parent_thread_id IS NOT NULL");
+        expect(
+          db.raw.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_thread_usage_lines_activity_completed'").get(),
+        ).toBeDefined();
+        expect(
+          (db.raw.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_thread_usage_lines_activity_open'").get() as { sql: string }).sql,
+        ).toContain("updated_at DESC");
+        expect(
+          db.raw.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_thread_usage_turns_activity_completed'").get(),
+        ).toBeDefined();
+        const triggerSql = (
+          db.raw.prepare("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'thread_pricing_summary_delta_update'").get() as { sql: string }
+        ).sql;
+        expect(triggerSql).toContain("OLD.total_tokens IS NOT NEW.total_tokens");
+        expect(triggerSql.split("ON thread_usage_lines")[0]).not.toContain("updated_at");
         db.close();
 
         const reopen = await measureSqliteWrites(() => StateDb.open(fixture.dbPath));

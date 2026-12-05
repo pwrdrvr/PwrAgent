@@ -1163,16 +1163,17 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_parent
   WHERE parent_thread_id IS NOT NULL AND status != 'superseded';
 `;
 
-// Window-friendly activity indexes without mutable updated_at keys, so live
-// streaming updates add zero WAL frames while bounded window reads skip
-// historical finalized/monitor rows and completed turns.
+// Window-friendly activity indexes for readUsageActivity: finalized/monitor
+// lines key on immutable completion/creation time (zero updated_at writes),
+// uncompleted live lines key on updated_at DESC so historical live turns are
+// skipped with a range seek, and completed turns key on completed_at DESC.
 const THREAD_USAGE_ACTIVITY_READ_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_activity_completed
   ON thread_usage_lines(COALESCE(completed_at, created_at) DESC, usage_line_id)
   WHERE status != 'superseded'
     AND (completed_at IS NOT NULL OR (scope = 'monitor' AND status = 'finalized'));
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_activity_open
-  ON thread_usage_lines(usage_line_id)
+  ON thread_usage_lines(updated_at DESC, usage_line_id)
   WHERE status != 'superseded'
     AND completed_at IS NULL
     AND NOT (scope = 'monitor' AND status = 'finalized');
@@ -4074,9 +4075,11 @@ function hasThreadUsageIndexCleanupV90(db: BetterSqlite3.Database): boolean {
   const summaryParentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_summary_parent");
   if (!summaryParentSql || !summaryParentSql.includes("parent_thread_id IS NOT NULL")) return false;
   if (tableExists(db, "thread_usage_turns")) {
+    const openActivitySql = schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_open");
     if (
       schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_completed") === undefined
-      || schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_open") === undefined
+      || !openActivitySql
+      || !openActivitySql.includes("updated_at DESC")
       || schemaObjectSql(db, "index", "idx_thread_usage_turns_activity_completed") === undefined
     ) {
       return false;
@@ -4107,6 +4110,10 @@ function ensureThreadUsageIndexCleanupV90(db: BetterSqlite3.Database): void {
       }
       db.exec(THREAD_USAGE_LINE_PARTIAL_PARENT_INDEXES);
       if (tableExists(db, "thread_usage_turns")) {
+        const openActivitySql = schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_open");
+        if (openActivitySql && !openActivitySql.includes("updated_at DESC")) {
+          db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_activity_open");
+        }
         db.exec(THREAD_USAGE_ACTIVITY_READ_INDEXES);
       }
       if (tableExists(db, "thread_pricing_summaries") && !hasGuardedThreadPricingSummaryUpdateTrigger(db)) {

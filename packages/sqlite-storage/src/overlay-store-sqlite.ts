@@ -3768,6 +3768,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         WHERE status != 'superseded'
           AND completed_at IS NULL
           AND NOT (scope = 'monitor' AND status = 'finalized')
+          AND updated_at >= @from
         UNION
         SELECT l.rowid
         FROM candidate_turn_ids ct
