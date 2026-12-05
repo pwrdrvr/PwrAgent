@@ -5134,7 +5134,9 @@ export class DesktopBackendRegistry {
       enrichDirectories: false,
       forceRefresh: true,
     };
-    const threads = await this.listThreadsForResolution({ ...lookup, backend: params.backend, archived: false }, lookupThreadId);
+    const threads = await this.listThreadsForResolution({
+      ...lookup, backend: params.backend, archived: false, cacheOnlyArchivedMetadata: true,
+    }, lookupThreadId);
     const thread = this.findThreadListRow(threads, threadId);
     if (thread || (params.backend && params.backend !== "codex")
       || !this.retainedOwnerThreadStorage?.has(threadId)) return thread;
