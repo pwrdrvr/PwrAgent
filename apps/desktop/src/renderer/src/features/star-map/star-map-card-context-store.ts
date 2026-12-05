@@ -15,6 +15,7 @@ import type { EditedFileGroup } from "../thread-detail/edited-file-groups";
 export type StarMapCardContextSnapshot = {
   activeTurnId?: string;
   artifacts?: ThreadArtifactRecord[];
+  artifactsRevealKey?: number;
   editedFileGroups?: EditedFileGroup[];
   pricing?: AppServerReadThreadResponse["pricing"];
 };

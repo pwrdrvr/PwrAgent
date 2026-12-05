@@ -789,7 +789,9 @@ function renderDetailLabel(params: {
               : "Opened an artifact"
             : artifactDetail.title
               ? `Published ${artifactDetail.title}`
-              : displayLabel;
+              : artifactDetail.change === "unchanged" || artifactDetail.change === "created"
+                ? "Published an artifact"
+                : displayLabel;
       return (
         <span className="transcript-activity__detail-label transcript-activity__artifact-detail">
           <a

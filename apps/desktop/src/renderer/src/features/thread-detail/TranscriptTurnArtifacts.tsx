@@ -153,13 +153,19 @@ export const TranscriptTurnArtifacts = memo(function TranscriptTurnArtifacts(
         );
       })}
       {overflowCount > 0 ? (
-        <button
-          type="button"
-          className="transcript-artifact-card__more"
-          onClick={props.onOpenInDetails}
-        >
-          {`${overflowCount} more in Details`}
-        </button>
+        props.onOpenInDetails ? (
+          <button
+            type="button"
+            className="transcript-artifact-card__more"
+            onClick={props.onOpenInDetails}
+          >
+            {`${overflowCount} more in Details`}
+          </button>
+        ) : (
+          <span className="transcript-artifact-card__more transcript-artifact-card__more--static">
+            {`${overflowCount} more in Details`}
+          </span>
+        )
       ) : null}
     </aside>
   );

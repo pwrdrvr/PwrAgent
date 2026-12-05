@@ -579,12 +579,16 @@ type MutableTurnArtifact = {
   version?: string;
   pageName?: string;
   firstOrder: number;
+  lastPublishOrder: number;
+  lastTitleOrder: number;
 };
 
 type KnownArtifactMetadata = {
   id?: string;
   url?: string;
+  knownUrls: Set<string>;
   title?: string;
+  titleOrder: number;
 };
 
 /**
@@ -606,6 +610,35 @@ export function collectTurnArtifactsByTurn(
   const result = new Map<string, TurnArtifactItem[]>();
   const knownById = new Map<string, KnownArtifactMetadata>();
   const knownByUrl = new Map<string, KnownArtifactMetadata>();
+  let knownOrder = 0;
+
+  const findOrBridgeKnown = (
+    id: string | undefined,
+    urlKey: string | undefined,
+  ): KnownArtifactMetadata | undefined => {
+    const fromId = id ? knownById.get(id) : undefined;
+    const fromUrl = urlKey ? knownByUrl.get(urlKey) : undefined;
+    if (fromId && fromUrl && fromId !== fromUrl) {
+      fromId.id = fromId.id ?? fromUrl.id;
+      fromId.url = pickPreferredArtifactUrl(fromId.url, fromUrl.url);
+      if (
+        fromUrl.title
+        && (!fromId.title || fromUrl.titleOrder >= fromId.titleOrder)
+      ) {
+        fromId.title = fromUrl.title;
+        fromId.titleOrder = fromUrl.titleOrder;
+      }
+      for (const known of fromUrl.knownUrls) {
+        fromId.knownUrls.add(known);
+        knownByUrl.set(known, fromId);
+      }
+      if (fromUrl.id) {
+        knownById.set(fromUrl.id, fromId);
+      }
+      return fromId;
+    }
+    return fromId ?? fromUrl;
+  };
 
   const rememberKnown = (
     id: string | undefined,
@@ -613,8 +646,11 @@ export function collectTurnArtifactsByTurn(
     urlKey: string | undefined,
     title: string | undefined,
   ): KnownArtifactMetadata | undefined => {
-    const existing = (id ? knownById.get(id) : undefined) ?? (urlKey ? knownByUrl.get(urlKey) : undefined);
-    const meta: KnownArtifactMetadata = existing ?? {};
+    const existing = findOrBridgeKnown(id, urlKey);
+    const meta: KnownArtifactMetadata = existing ?? {
+      knownUrls: new Set(),
+      titleOrder: 0,
+    };
     if (id) {
       meta.id = meta.id ?? id;
       knownById.set(id, meta);
@@ -623,10 +659,12 @@ export function collectTurnArtifactsByTurn(
       meta.url = pickPreferredArtifactUrl(meta.url, url);
     }
     if (urlKey) {
+      meta.knownUrls.add(urlKey);
       knownByUrl.set(urlKey, meta);
     }
     if (title) {
       meta.title = title;
+      meta.titleOrder = ++knownOrder;
     }
     return meta;
   };
@@ -668,14 +706,24 @@ export function collectTurnArtifactsByTurn(
       if (target.id) {
         acc.byId.set(target.id, target);
       }
-      if (!target.hasExplicitTitle && donor.hasExplicitTitle) {
+      if (
+        donor.hasExplicitTitle
+        && (!target.hasExplicitTitle || donor.lastTitleOrder > target.lastTitleOrder)
+      ) {
         target.title = donor.title;
         target.hasExplicitTitle = true;
+        target.lastTitleOrder = donor.lastTitleOrder;
       }
-      if (!target.verb && donor.verb) {
+      if (
+        donor.verb
+        && (!target.verb || donor.lastPublishOrder > target.lastPublishOrder)
+      ) {
         target.verb = donor.verb;
-        target.version = donor.version;
+        target.version = donor.version ?? (donor.verb === "new" ? undefined : target.version);
         target.pageName = donor.pageName;
+        target.lastPublishOrder = donor.lastPublishOrder;
+      } else if (target.verb === "updated" && !target.version && donor.version) {
+        target.version = donor.version;
       }
       const idx = acc.rows.indexOf(donor);
       if (idx >= 0) {
@@ -714,8 +762,7 @@ export function collectTurnArtifactsByTurn(
     for (const ref of refs) {
       const { id, url, urlKey } = resolveArtifactIdentity(ref);
       const explicitTitle = ref.title?.trim() || undefined;
-      const priorKnown = (id ? knownById.get(id) : undefined)
-        ?? (urlKey ? knownByUrl.get(urlKey) : undefined);
+      const priorKnown = findOrBridgeKnown(id, urlKey);
       const resolvedId = id ?? priorKnown?.id;
 
       if (ref.change !== "deleted") {
@@ -751,6 +798,7 @@ export function collectTurnArtifactsByTurn(
       const resolvedUrl = pickPreferredArtifactUrl(priorKnown?.url, url) ?? url;
       const resolvedTitle = explicitTitle ?? priorKnown?.title;
 
+      const eventOrder = ++acc.order;
       if (existing) {
         if (resolvedId) {
           existing.id = existing.id ?? resolvedId;
@@ -764,18 +812,22 @@ export function collectTurnArtifactsByTurn(
         if (explicitTitle) {
           existing.title = explicitTitle;
           existing.hasExplicitTitle = true;
+          existing.lastTitleOrder = eventOrder;
         } else if (!existing.hasExplicitTitle && resolvedTitle) {
           existing.title = resolvedTitle;
           existing.hasExplicitTitle = true;
+          existing.lastTitleOrder = eventOrder;
         }
         if (ref.change === "created") {
           existing.verb = "new";
           existing.version = version;
           existing.pageName = pageName;
+          existing.lastPublishOrder = eventOrder;
         } else if (ref.change === "updated") {
           existing.verb = "updated";
           existing.version = version ?? existing.version;
           existing.pageName = pageName;
+          existing.lastPublishOrder = eventOrder;
         }
         // `opened` on an already-present row keeps its publish verb/version.
       } else {
@@ -788,7 +840,9 @@ export function collectTurnArtifactsByTurn(
           verb: ref.change === "created" ? "new" : ref.change === "updated" ? "updated" : undefined,
           version: ref.change === "opened" ? undefined : version,
           pageName: ref.change === "opened" ? undefined : pageName,
-          firstOrder: ++acc.order,
+          firstOrder: eventOrder,
+          lastPublishOrder: ref.change === "opened" ? 0 : eventOrder,
+          lastTitleOrder: resolvedTitle ? eventOrder : 0,
         };
         acc.rows.push(row);
         if (resolvedId) {

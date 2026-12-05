@@ -70141,6 +70141,15 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   background: var(--surface-overlay-hover);
 }
 
+.transcript-artifact-card__more--static {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.transcript-artifact-card__more--static:hover {
+  background: transparent;
+}
+
 .transcript-artifact-card__more:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;

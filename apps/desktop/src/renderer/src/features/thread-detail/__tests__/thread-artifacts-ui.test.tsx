@@ -4,6 +4,7 @@ import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized
 import type { ThreadArtifactRecord, TurnArtifactItem } from "@pwragent/shared/thread-artifacts";
 import { TranscriptActivity } from "../TranscriptActivity";
 import { TranscriptTurnArtifacts } from "../TranscriptTurnArtifacts";
+import { buildLiveToolDetails, mergeActivityDetails } from "../live-transcript-activity";
 import { buildTranscriptRenderItems } from "../transcript-render-items";
 import { ThreadArtifactsSection } from "../context-panels/ThreadArtifactsSection";
 
@@ -354,5 +355,120 @@ describe("TranscriptActivity artifact work row", () => {
 
     expect(screen.getByText("Deleted Draft Sidebar Notes")).toBeTruthy();
     expect(screen.queryByRole("link", { name: /Draft Sidebar Notes/i })).toBeNull();
+  });
+
+  it("does not duplicate '· no changes' on untitled unchanged artifact publish work rows", () => {
+    render(
+      <TranscriptActivity
+        expanded
+        entry={{
+          type: "activity",
+          id: "tools-unchanged",
+          summary: "Published an artifact · no changes",
+          status: "completed",
+          details: [
+            {
+              id: "d-unchanged",
+              kind: "write",
+              label: "Published an artifact · no changes",
+              url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+              status: "completed",
+              artifact: {
+                url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+                change: "unchanged",
+              },
+            },
+          ],
+        }}
+      />,
+    );
+
+    const link = screen.getByRole("link", { name: "Published an artifact" });
+    expect(link.getAttribute("href")).toBe("https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk");
+    expect(link.parentElement?.textContent).toBe("Published an artifact · no changes");
+  });
+
+  it("replaces started tool command detail on live artifact completion and retains operator output on touched actions", () => {
+    const publishStarted = buildLiveToolDetails({
+      id: "pub-1",
+      type: "dynamicToolCall",
+      tool: "Publishing PwrGit",
+      status: "in_progress",
+      arguments: { file_path: "/repo/compat.json" },
+    }, undefined, "item/started");
+    expect(publishStarted[0]?.command).toBeDefined();
+
+    const publishCompleted = buildLiveToolDetails({
+      id: "pub-1",
+      type: "dynamicToolCall",
+      tool: "Updated PwrGit · v49",
+      status: "completed",
+      artifactUrl: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+      artifact: {
+        id: "483c1a30-1111-4222-8333-444444444444",
+        url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+        title: "PwrGit",
+        version: "v49",
+        pageName: "Overview",
+        change: "updated",
+      },
+    }, undefined, "item/completed");
+    const mergedPublish = mergeActivityDetails(publishStarted, publishCompleted);
+    expect(mergedPublish[0]?.command).toBeUndefined();
+    expect(mergedPublish[0]?.artifact?.change).toBe("updated");
+
+    const { unmount } = render(
+      <TranscriptActivity
+        expanded
+        entry={{
+          type: "activity",
+          id: "live-pub",
+          summary: "Used 1 tool",
+          status: "completed",
+          details: mergedPublish,
+        }}
+      />,
+    );
+    expect(screen.getByRole("link", { name: "Updated PwrGit" })).toBeTruthy();
+    expect(screen.getByText("Overview")).toBeTruthy();
+    unmount();
+
+    const commentsStarted = buildLiveToolDetails({
+      id: "comments-1",
+      type: "dynamicToolCall",
+      tool: "Reading artifact comments",
+      status: "in_progress",
+      arguments: { action: "comments", url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk" },
+    }, undefined, "item/started");
+    const commentsCompleted = buildLiveToolDetails({
+      id: "comments-1",
+      type: "dynamicToolCall",
+      tool: "Read artifact comments",
+      status: "completed",
+      artifactUrl: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+      artifact: {
+        url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+        change: "touched",
+      },
+      contentItems: [{ type: "inputText", text: "1. Looks good" }],
+    }, undefined, "item/completed");
+    const mergedComments = mergeActivityDetails(commentsStarted, commentsCompleted);
+    expect(mergedComments[0]?.command?.output).toContain("1. Looks good");
+    expect(mergedComments[0]?.artifact?.change).toBe("touched");
+  });
+
+  it("renders non-interactive overflow text when onOpenInDetails is not supplied", () => {
+    render(
+      <TranscriptTurnArtifacts
+        artifacts={[
+          { key: "1", url: "https://claude.ai/artifact/a", title: "A", verb: "new" },
+          { key: "2", url: "https://claude.ai/artifact/b", title: "B", verb: "new" },
+          { key: "3", url: "https://claude.ai/artifact/c", title: "C", verb: "new" },
+          { key: "4", url: "https://claude.ai/artifact/d", title: "D", verb: "new" },
+        ]}
+      />,
+    );
+    expect(screen.getByText("1 more in Details")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "1 more in Details" })).toBeNull();
   });
 });

@@ -3750,7 +3750,10 @@ export class ClaudeBackend {
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.hasCompletedToolActivity = true;
         if (launchedTask) continue;
-        await this.emit({ method: "item/completed", params: { threadId, turnId, item: claudeActivityItem(entry, output, images) } });
+        await this.emit({
+          method: "item/completed",
+          params: { threadId, turnId, item: claudeActivityItem(entry, hideOutput ? undefined : output, images) },
+        });
       }
     }
   }

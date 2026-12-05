@@ -546,4 +546,129 @@ describe("thread artifacts", () => {
       ),
     );
   });
+
+  it("preserves prior title and newer publish verb/version/page when bridging two URL forms in turn cards", () => {
+    const uuid = "483c1a30-1111-4222-8333-444444444444";
+    const codeUrl = `https://claude.ai/code/artifact/${uuid}`;
+    const canonicalUrl = "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk";
+
+    // Case 1: Earlier turn reads canonical URL with a title and another read
+    // touches `/code/artifact/{uuid}` without a title; a later untitled open
+    // carrying both id and canonical URL bridges them without losing the title.
+    const crossTurnEntries: AppServerThreadEntry[] = [
+      {
+        type: "activity",
+        id: "r-canon",
+        summary: "Read PwrGit",
+        createdAt: 100,
+        status: "completed",
+        details: [],
+        artifacts: [{ url: canonicalUrl, title: "PwrGit", change: "read", touchedAt: 100 }],
+        turn: { id: "t1", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "r-code",
+        summary: "Read an artifact",
+        createdAt: 200,
+        status: "completed",
+        details: [],
+        artifacts: [{ url: codeUrl, change: "read", touchedAt: 200 }],
+        turn: { id: "t1", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "open-bridge",
+        summary: "Opened an artifact",
+        createdAt: 300,
+        status: "completed",
+        details: [],
+        artifacts: [{ id: uuid, url: canonicalUrl, change: "opened", touchedAt: 300 }],
+        turn: { id: "t2", status: "completed" },
+      },
+    ];
+    const crossTurn = collectTurnArtifactsByTurn(crossTurnEntries).get("t2");
+    expect(crossTurn).toEqual([{
+      key: uuid,
+      id: uuid,
+      url: canonicalUrl,
+      title: "PwrGit",
+    }]);
+
+    // Case 2: Within one turn, an earlier created publish on `/code/artifact/{uuid}`
+    // and a newer updated publish on canonical URL (without id) are bridged by an
+    // opened call carrying both id and canonical URL; the merged row keeps the
+    // earlier first-touched slot while adopting the newer publish's verb/version/page/title.
+    const sameTurnEntries: AppServerThreadEntry[] = [
+      {
+        type: "activity",
+        id: "pub-1",
+        summary: "Published Draft",
+        createdAt: 100,
+        status: "completed",
+        details: [],
+        artifacts: [{ url: codeUrl, title: "Draft", change: "created", touchedAt: 100 }],
+        turn: { id: "t3", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "other-open",
+        summary: "Opened Other",
+        createdAt: 150,
+        status: "completed",
+        details: [],
+        artifacts: [{
+          url: "https://claude.ai/artifact/other123",
+          title: "Other",
+          change: "opened",
+          touchedAt: 150,
+        }],
+        turn: { id: "t3", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "pub-2",
+        summary: "Updated PwrGit",
+        createdAt: 200,
+        status: "completed",
+        details: [],
+        artifacts: [{
+          url: canonicalUrl,
+          title: "PwrGit",
+          version: "v49",
+          pageName: "Overview",
+          change: "updated",
+          touchedAt: 200,
+        }],
+        turn: { id: "t3", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "open-2",
+        summary: "Opened PwrGit",
+        createdAt: 250,
+        status: "completed",
+        details: [],
+        artifacts: [{ id: uuid, url: canonicalUrl, change: "opened", touchedAt: 250 }],
+        turn: { id: "t3", status: "completed" },
+      },
+    ];
+    const sameTurn = collectTurnArtifactsByTurn(sameTurnEntries).get("t3");
+    expect(sameTurn).toEqual([
+      {
+        key: uuid,
+        id: uuid,
+        url: canonicalUrl,
+        title: "PwrGit",
+        verb: "updated",
+        version: "v49",
+        pageName: "Overview",
+      },
+      {
+        key: "https://claude.ai/artifact/other123",
+        url: "https://claude.ai/artifact/other123",
+        title: "Other",
+      },
+    ]);
+  });
 });
