@@ -32,11 +32,22 @@ export type ArchiveSettledAgeOption = {
   days?: number;
 };
 
+function ageOption(id: ArchiveSettledAgeOptionId, days: number): ArchiveSettledAgeOption {
+  const span = `${days} ${days === 1 ? "day" : "days"}`;
+  return {
+    id,
+    label: `older than ${span}`,
+    menuLabel: `Older than ${span}…`,
+    days,
+    minAgeMs: days * DAY_MS,
+  };
+}
+
 export const ARCHIVE_SETTLED_AGE_OPTIONS: readonly ArchiveSettledAgeOption[] = [
-  { id: "1d", label: "older than 1 day", menuLabel: "Older than 1 day…", days: 1, minAgeMs: DAY_MS },
-  { id: "3d", label: "older than 3 days", menuLabel: "Older than 3 days…", days: 3, minAgeMs: 3 * DAY_MS },
-  { id: "7d", label: "older than 7 days", menuLabel: "Older than 7 days…", days: 7, minAgeMs: 7 * DAY_MS },
-  { id: "30d", label: "older than 30 days", menuLabel: "Older than 30 days…", days: 30, minAgeMs: 30 * DAY_MS },
+  ageOption("1d", 1),
+  ageOption("3d", 3),
+  ageOption("7d", 7),
+  ageOption("30d", 30),
   { id: "all", label: "all settled", menuLabel: "All settled…" },
 ];
 
