@@ -138,6 +138,22 @@ it("both displays reuse a completed passive owner index and start one archive wa
   } finally { await f.close(); }
 });
 
+it.each(["codex", undefined] as const)("routes a cached display to the active read after a %s ownership miss", async backend => {
+  const f = await fixture();
+  try {
+    f.overlay.initializeNavigationUnreadBaseline([]);
+    await f.service.startOwnerNavigation();
+    expect(await f.registry.resolveThread({ backend, threadId: "missing" })).toBeUndefined();
+    expect(f.cursors()).toEqual([]);
+    const lists = f.lists.mock.calls.length;
+    expect((await f.display("Federation")).entries.map(({ row }) => row.id)).toEqual(["target"]);
+    await flushAsync();
+    expect(f.lists.mock.calls).toHaveLength(lists);
+    expect(f.cursors()).toEqual([undefined, "50"]);
+    expect(f.schedules.mock.calls.map(([, diagnostics]) => diagnostics?.callerReason)).toEqual(["federation-navigation-query"]);
+  } finally { await f.close(); }
+});
+
 it("a restore before active pages arrive leaves archive scheduling to a display of the new generation", async () => {
   const f = await fixture();
   try {

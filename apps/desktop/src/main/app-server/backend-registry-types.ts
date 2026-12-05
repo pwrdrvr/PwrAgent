@@ -1175,6 +1175,7 @@ export type ArchivedMetadataObservation = {
 export type ThreadListCacheState = {
   archived: boolean;
   forceRefresh?: boolean;
+  requiresSuccessfulCodexRead?: boolean;
   backend?: AppServerBackendKind;
   /** An aggregate cache entry forwards display demand to its nested Codex observation. */
   codexArchiveDisplay?: ArchiveDisplayDemand;

@@ -1,5 +1,6 @@
 import { createOverlayStoreMock, flushAsync } from "./helpers/backend-registry-fixture";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { ArchiveDisplayDemand } from "../app-server/archive-display-demand";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
@@ -89,4 +90,46 @@ it("takes fresh ownership evidence across a pending non-forced cache-only read",
   expect((await older).map(row => row.id)).toEqual(["target"]);
   expect(await registry.resolveThread({ backend: "codex", threadId: "target" })).toBeUndefined();
   expect(transport.listings.filter(page => page.archived)).toHaveLength(0);
+});
+
+it.each(["codex", undefined] as const)("resolves %s ownership independently of a failing startup read", async backend => {
+  const { registry, client } = await fixture(false);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(client, "listThreads").mockImplementation(async () => {
+    started.resolve();
+    await release.promise;
+    throw new Error("Codex unavailable");
+  });
+  const claude = { source: "claude" as const, id: "other-owner", title: "Other owner",
+    titleSource: "explicit" as const, linkedDirectories: [] };
+  vi.spyOn(registry["claudeBackend"], "listThreads").mockResolvedValue([claude]);
+  const startup = expect(registry.listThreads({ backend: "codex", forceRefresh: true,
+    enrichDirectories: false, cacheOnlyArchivedMetadata: true, callerReason: "startup-provider-refresh",
+  })).rejects.toThrow("Codex unavailable");
+  await started.promise;
+  const lookup = registry.resolveThread({ backend, threadId: claude.id });
+  try {
+    await flushAsync();
+  } finally {
+    release.resolve();
+  }
+  await startup;
+  expect((await lookup)?.source).toBe(backend ? undefined : "claude");
+});
+
+it("keeps a cached display bound when a full passive inventory follows a retained point lookup", async () => {
+  const { client, registry, transport } = await fixture(true);
+  const schedule = vi.spyOn(client, "scheduleArchivedThreadMetadataRefresh");
+  const display = new ArchiveDisplayDemand();
+  const params = { backend: "codex" as const, enrichDirectories: false, cacheOnlyArchivedMetadata: true };
+  await registry.listThreads({ ...params, archiveDisplay: display });
+  expect(await registry.resolveThread({ backend: "codex", threadId: "missing" })).toBeUndefined();
+  await registry.listThreads(params);
+  expect(transport.listings.filter(page => page.archived)).toHaveLength(0);
+  display.request("federation-navigation-query");
+  await Promise.resolve();
+  expect(schedule).toHaveBeenCalledTimes(1);
+  await transport.whenListing(true);
+  expect(transport.listings.filter(page => page.archived)).toHaveLength(1);
 });

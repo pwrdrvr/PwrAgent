@@ -4,7 +4,7 @@ import type { ProviderThreadSnapshot } from "@pwragent/owner-core/provider-threa
 import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { readLocalNavigationDirectoryIndex } from "../app-server/navigation-directory-index";
-import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
@@ -123,6 +123,24 @@ it("honors the first sidebar display after startup publishes the aggregate inven
     expect({ beforeDisplay, final: f.pages }).toEqual({
       beforeDisplay: { active: 1, worker: 1, archive: 0 }, final: { active: 1, worker: 1, archive: 2 },
     });
+  } finally { await f.close(); }
+});
+
+it.each(["sidebar", "snapshot"])("honors a cached %s display after a durable ownership miss advances the Codex fence", async display => {
+  const f = await startupFixture();
+  try {
+    f.publish.resolve();
+    await f.start();
+    await loadSidebarNavigationQueryIndex({ backend: "all", callerReason: "owner-navigation-metadata" });
+    expect(await f.registry.resolveThread({ backend: "codex", threadId: "missing" }, "durable-turn-ownership")).toBeUndefined();
+    await flushAsync();
+    const beforeDisplay = { ...f.pages };
+    expect(beforeDisplay.archive).toBe(0);
+    const rows = display === "sidebar" ? (await f.sidebar()).entries.map(({ row }) => row)
+      : await f.registry.listThreads({ callerReason: "navigation-snapshot" });
+    expect(rows.map(row => row.id)).toEqual(["active-1"]);
+    await flushAsync();
+    expect(f.pages).toEqual({ ...beforeDisplay, archive: 2 });
   } finally { await f.close(); }
 });
 
