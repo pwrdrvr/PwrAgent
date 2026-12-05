@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
+import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
@@ -4028,4 +4030,236 @@ it("does not drop a waiting PR detail fetch when a queued review-coverage refres
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("closes the walkthrough drawer on pass, queue switch, or snooze, and keeps project switches isolated from previous walkthrough rows", async () => {
+  const beaconKey = "directory:/example/beacon";
+  const beacon = {
+    key: beaconKey,
+    label: "Beacon",
+    path: "/example/beacon",
+    origin: { owner: "northwind-labs", repository: "Beacon" },
+  };
+  const asterModel: FactoryProjectProjection = {
+    projectKey,
+    repository: repo,
+    authority: { source: "local_owner_github", observedAt },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: [
+      {
+        number: 1,
+        title: "Fix retry backoff",
+        url: "https://github.com/northwind-labs/Aster/pull/1",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { author: "alice", checks: "failed", review: "changes_requested", size: { additions: 12, deletions: 4, files: 2 } },
+      },
+      {
+        number: 2,
+        title: "Tighten SQLite cache",
+        url: "https://github.com/northwind-labs/Aster/pull/2",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { author: "bob", checks: "passed", review: "approved", size: { additions: 30, deletions: 8, files: 3 } },
+      },
+    ],
+  };
+  const semiAutoPolicy = {
+    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+    autopilot: { mode: "semi_auto" as const, dailySpendUsd: 30, maxConcurrentRuns: 3 },
+    intake: { label: "factory", redMain: true },
+    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+    verify: { commands: [], uiPaths: [] },
+    review: { maxRounds: 3, laterRounds: "new_diff" as const },
+    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
+  };
+
+  let run2SnoozedUntil: number | undefined;
+  const buildAsterAutopilot = () => ({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    policy: semiAutoPolicy,
+    policyWarnings: [],
+    todaySpendUsd: 1.5,
+    dailySpendCapUsd: 30,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs: [
+      {
+        id: "run-1",
+        projectKey,
+        repository: "northwind-labs/Aster",
+        sourceKey: "pr:repo-A:1",
+        source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 1, url: "https://github.com/northwind-labs/Aster/pull/1" },
+        title: "Fix retry backoff",
+        referenceLabel: "#1",
+        policy: semiAutoPolicy,
+        stage: "verify" as const,
+        status: "needs_you" as const,
+        prNumber: 1,
+        prUrl: "https://github.com/northwind-labs/Aster/pull/1",
+        prLifecycle: "open" as const,
+        headOid,
+        baseOid,
+        changedFiles: ["src/retry.ts"],
+        spec: { required: false, approved: true },
+        review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+        threads: {},
+        steps: [],
+        spendUsd: 0.75,
+        revision: 1,
+        createdAt: observedAt,
+        updatedAt: observedAt,
+      },
+      {
+        id: "run-2",
+        projectKey,
+        repository: "northwind-labs/Aster",
+        sourceKey: "pr:repo-A:2",
+        source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 2, url: "https://github.com/northwind-labs/Aster/pull/2" },
+        title: "Tighten SQLite cache",
+        referenceLabel: "#2",
+        policy: semiAutoPolicy,
+        stage: "land" as const,
+        status: "waiting" as const,
+        prNumber: 2,
+        prUrl: "https://github.com/northwind-labs/Aster/pull/2",
+        prLifecycle: "open" as const,
+        mergeableState: "clean" as const,
+        snoozedUntil: run2SnoozedUntil,
+        headOid,
+        baseOid,
+        changedFiles: ["src/cache.ts"],
+        spec: { required: false, approved: true },
+        review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: true, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+        threads: {},
+        steps: [],
+        spendUsd: 0.75,
+        revision: 1,
+        createdAt: observedAt,
+        updatedAt: observedAt,
+      },
+    ],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 1.5, capUsd: 270 },
+    observeEntries: [],
+    observedAt,
+  });
+
+  let commandHandler: ((command: FactoryUiCommand) => void) | undefined;
+  const reportedResults: FactoryUiCommandResult[] = [];
+  const publishedSnapshots: OperatorFocusSnapshot[] = [];
+  let resolveBeaconRead: ((value: FactoryProjectProjection) => void) | undefined;
+
+  const readFactoryProject = vi.fn((req: FactoryProjectReadRequest) => {
+    if (req.projectKey === beaconKey) {
+      return new Promise<FactoryProjectProjection>((resolve) => {
+        resolveBeaconRead = resolve;
+      });
+    }
+    return Promise.resolve(asterModel);
+  });
+  const factoryAutopilot = vi.fn(async (cmd: { action: string; projectKey?: string; snoozedUntil?: number }) => {
+    if (cmd.projectKey === beaconKey) {
+      return {
+        ...buildAsterAutopilot(),
+        projectKey: beaconKey,
+        repository: "northwind-labs/Beacon",
+        runs: [],
+      };
+    }
+    if (cmd.action === "snooze_run") {
+      run2SnoozedUntil = Date.now() + 2 * 60 * 60 * 1000;
+    }
+    return buildAsterAutopilot();
+  });
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, beacon],
+    readFactoryProject,
+    factoryAutopilot,
+    openFactoryThread: vi.fn(),
+    onFactoryUiCommand: (listener: (command: FactoryUiCommand) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult: vi.fn(async (result: FactoryUiCommandResult) => {
+      reportedResults.push(result);
+    }),
+    publishOperatorFocus: vi.fn(async (snapshot: OperatorFocusSnapshot) => {
+      publishedSnapshots.push(snapshot);
+    }),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+  expect(await screen.findByRole("button", { name: /Autopilot · Semi-auto/ })).toBeVisible();
+
+  // Launch walkthrough and open the Full evidence drawer on PR #1.
+  const walkthroughBar = screen.getByRole("group", { name: "Semi-auto walkthrough" });
+  await click(within(walkthroughBar).getByRole("button", { name: /Review needs you/ }));
+  await click(screen.getByRole("button", { name: "Full evidence" }));
+  expect(await screen.findByRole("complementary")).toBeVisible();
+
+  // Passing the focused PR closes the open decision drawer.
+  await click(screen.getByRole("button", { name: "Pass for now" }));
+  expect(screen.queryByRole("complementary")).toBeNull();
+
+  // Switch to Ready to merge, open Full evidence on PR #2, then switch queues -> drawer closes.
+  const queueSwitcher = screen.getByRole("group", { name: "Walkthrough queues" });
+  await click(within(queueSwitcher).getByRole("button", { name: /Ready to merge/ }));
+  await click(screen.getByRole("button", { name: "Full evidence" }));
+  expect(await screen.findByRole("complementary")).toBeVisible();
+  await click(within(queueSwitcher).getByRole("button", { name: /Needs you/ }));
+  expect(screen.queryByRole("complementary")).toBeNull();
+
+  // Reopen Full evidence on Ready to merge (PR #2) and snooze it out of the active queue -> drawer closes.
+  await click(within(queueSwitcher).getByRole("button", { name: /Ready to merge/ }));
+  await click(screen.getByRole("button", { name: "Full evidence" }));
+  expect(await screen.findByRole("complementary")).toBeVisible();
+  await click(screen.getByRole("button", { name: "Snooze 2h" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("complementary")).toBeNull();
+  });
+
+  // Switch to Beacon and enter walkthrough in one command while Beacon's readFactoryProject is still pending.
+  publishedSnapshots.length = 0;
+  expect(commandHandler).toBeDefined();
+  await act(async () => {
+    commandHandler!({
+      requestId: "req-switch-beacon-wt",
+      kind: "focus_item",
+      args: { projectKey: beaconKey, mode: "walkthrough" },
+    });
+  });
+  await waitFor(() => {
+    expect(reportedResults.some((result) => result.requestId === "req-switch-beacon-wt")).toBe(true);
+  });
+
+  // Walkthrough panel and published focus for Beacon must never leak Aster's PRs while Beacon is loading.
+  expect(screen.queryByRole("heading", { name: "Fix retry backoff" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Tighten SQLite cache" })).toBeNull();
+  const beaconSnapshots = publishedSnapshots.filter((snap) => snap.factory?.projectKey === beaconKey);
+  expect(beaconSnapshots.length).toBeGreaterThan(0);
+  for (const snap of beaconSnapshots) {
+    expect(snap.factory?.focusedPr).toBeUndefined();
+    expect(snap.factory?.queuePrNumbers).toBeUndefined();
+  }
+
+  // Resolve the pending Beacon read cleanly before unmount.
+  await act(async () => {
+    resolveBeaconRead?.({
+      projectKey: beaconKey,
+      repository: { host: "github.com", owner: "northwind-labs", name: "Beacon", id: "repo-B" },
+      authority: { source: "local_owner_github", observedAt },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: [],
+    });
+  });
 });
