@@ -1,0 +1,530 @@
+import { createRoot } from "react-dom/client";
+import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+} from "@pwragent/shared/factory-projection";
+
+type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
+import "../src/renderer/src/styles/app.css";
+import "../src/renderer/src/features/factory/factory.css";
+
+const NOW = 1_790_000_000_000;
+const MIN = 60_000;
+const DAY = 86_400_000;
+const BASE_OID = "a".repeat(40);
+const HEAD_OID = (n: number) => `${n}`.padStart(40, "c");
+
+const params = new URLSearchParams(window.location.search);
+const theme = params.get("theme") === "light" ? "light" : "dark";
+document.documentElement.setAttribute("data-theme", theme);
+document.documentElement.setAttribute("data-platform", "darwin");
+window.localStorage.clear();
+
+const pwrAgnt: FactoryProjectOption = {
+  key: "directory:/Users/harold/pwrdrvr/PwrAgnt",
+  label: "PwrAgnt",
+  path: "/Users/harold/pwrdrvr/PwrAgnt",
+  origin: { owner: "pwrdrvr", repository: "PwrAgnt" },
+  tracked: true,
+};
+
+const docsSite: FactoryProjectOption = {
+  key: "directory:/Users/harold/pwrdrvr/docs.pwragent.ai",
+  label: "docs.pwragent.ai",
+  path: "/Users/harold/pwrdrvr/docs.pwragent.ai",
+  origin: { owner: "pwrdrvr", repository: "docs.pwragent.ai" },
+  tracked: true,
+};
+
+const untrackedRepos: FactoryProjectOption[] = [
+  {
+    key: "directory:/Users/harold/pwrdrvr/pwragent-site",
+    label: "pwragent-site",
+    path: "/Users/harold/pwrdrvr/pwragent-site",
+    origin: { owner: "pwrdrvr", repository: "pwragent-site" },
+    tracked: false,
+  },
+  {
+    key: "directory:/Users/harold/pwrdrvr/pwrsuite-lab",
+    label: "pwrsuite-lab",
+    path: "/Users/harold/pwrdrvr/pwrsuite-lab",
+    origin: { owner: "pwrdrvr", repository: "pwrsuite-lab" },
+    tracked: false,
+  },
+  {
+    key: "directory:/Users/harold/pwrdrvr/runpod-mcp",
+    label: "runpod-mcp",
+    path: "/Users/harold/pwrdrvr/runpod-mcp",
+    origin: { owner: "pwrdrvr", repository: "runpod-mcp" },
+    tracked: false,
+  },
+];
+
+const untrackableDir: FactoryProjectOption = {
+  key: "directory:/Users/harold/notes/scratch-notes",
+  label: "scratch-notes",
+  path: "/Users/harold/notes/scratch-notes",
+  tracked: false,
+};
+
+function pr(
+  repo: string,
+  overrides: Partial<FactoryPullRequestProjection> & { number: number; title: string },
+): FactoryPullRequestProjection {
+  const { number, title, ...rest } = overrides;
+  return {
+    number,
+    title,
+    url: `https://github.com/${repo}/pull/${number}`,
+    lifecycle: "open",
+    firstParty: true,
+    draft: false,
+    revision: { headOid: HEAD_OID(number), baseOid: BASE_OID },
+    activity: {
+      checks: "passed",
+      updatedAt: NOW - 10 * MIN,
+      author: "huntharo",
+      isBot: false,
+      files: [{ path: "apps/desktop/src/renderer/src/features/factory/FactoryQueueView.tsx", additions: 28, deletions: 9 }],
+      changedFiles: ["apps/desktop/src/renderer/src/features/factory/FactoryQueueView.tsx"],
+    },
+    localState: {
+      threads: [],
+      agentRunning: false,
+      snoozed: false,
+      settled: false,
+      mergeable: "mergeable",
+    },
+    ...rest,
+  };
+}
+
+const pwrAgntPrs: FactoryPullRequestProjection[] = [
+  // Ready 1: Low-risk docs PR
+  pr("pwrdrvr/PwrAgnt", {
+    number: 5084,
+    title: "docs(factory): clarify local profile policy precedence over repo factory.toml",
+    activity: {
+      checks: "passed",
+      updatedAt: NOW - 12 * MIN,
+      author: "huntharo",
+      files: [{ path: "docs/factory-autopilot.md", additions: 34, deletions: 8 }],
+      changedFiles: ["docs/factory-autopilot.md"],
+    },
+  }),
+  // Ready 2: GitHub Approved PR
+  pr("pwrdrvr/PwrAgnt", {
+    number: 5082,
+    title: "fix(desktop): deduplicate Factory inventory reads when regaining window focus",
+    activity: {
+      checks: "passed",
+      review: "approved",
+      updatedAt: NOW - 35 * MIN,
+      author: "huntharo",
+      files: [
+        { path: "apps/desktop/src/main/factory/projection-service.ts", additions: 19, deletions: 6 },
+        { path: "apps/desktop/src/main/__tests__/factory-projection.test.ts", additions: 42, deletions: 0 },
+      ],
+      changedFiles: [
+        "apps/desktop/src/main/factory/projection-service.ts",
+        "apps/desktop/src/main/__tests__/factory-projection.test.ts",
+      ],
+    },
+  }),
+  // Ready 3: Managed-review covered PR
+  pr("pwrdrvr/PwrAgnt", {
+    number: 5080,
+    title: "feat(factory): persist tracked sidebar projects in local profile configuration",
+    activity: {
+      checks: "passed",
+      updatedAt: NOW - 55 * MIN,
+      author: "huntharo",
+      files: [
+        { path: "packages/owner-core/src/factory/local-policy.ts", additions: 64, deletions: 11 },
+        { path: "packages/owner-core/src/__tests__/factory-local-policy.test.ts", additions: 88, deletions: 0 },
+      ],
+      changedFiles: [
+        "packages/owner-core/src/factory/local-policy.ts",
+        "packages/owner-core/src/__tests__/factory-local-policy.test.ts",
+      ],
+    },
+    localState: {
+      threads: [{ threadRef: "pwragent://thread/t-5080?backend=codex", running: false, snoozed: false, settled: false }],
+      agentRunning: false,
+      snoozed: false,
+      settled: false,
+      mergeable: "mergeable",
+      managedReview: "settled",
+      reviewCoverage: {
+        mode: "substantial",
+        verdict: "covered",
+        reasonCode: "exact_head",
+        reason: "Managed review covers current head.",
+        reviewedHead: HEAD_OID(5080),
+        currentHead: HEAD_OID(5080),
+        judgedBy: "exact",
+      },
+    },
+  }),
+  // Needs you 1: Fresh human failure (5m ago)
+  pr("pwrdrvr/PwrAgnt", {
+    number: 5083,
+    title: "feat(factory): widen queue rail to two-line titles and unify rollback risk assessment",
+    activity: {
+      checks: "failed",
+      updatedAt: NOW - 5 * MIN,
+      author: "huntharo",
+      files: [
+        { path: "apps/desktop/src/renderer/src/features/factory/FactoryQueueView.tsx", additions: 96, deletions: 24 },
+        { path: "apps/desktop/src/renderer/src/features/factory/FactoryProofStrip.tsx", additions: 54, deletions: 18 },
+        { path: "apps/desktop/src/renderer/src/features/factory/__tests__/FactoryV31.test.tsx", additions: 140, deletions: 0 },
+      ],
+      changedFiles: [
+        "apps/desktop/src/renderer/src/features/factory/FactoryQueueView.tsx",
+        "apps/desktop/src/renderer/src/features/factory/FactoryProofStrip.tsx",
+        "apps/desktop/src/renderer/src/features/factory/__tests__/FactoryV31.test.tsx",
+      ],
+    },
+    localState: {
+      threads: [{ threadRef: "pwragent://thread/t-5083?backend=codex", running: false, snoozed: false, settled: false }],
+      agentRunning: false,
+      snoozed: false,
+      settled: false,
+      mergeable: "mergeable",
+    },
+  }),
+  // Needs you 2: Dependabot failed PR (4d ago) with package.json + pnpm-lock.yaml
+  pr("pwrdrvr/PwrAgnt", {
+    number: 4255,
+    title: "build(deps): bump react and react-dom from 18.3.1 to 19.0.0",
+    activity: {
+      checks: "failed",
+      updatedAt: NOW - 4 * DAY,
+      author: "dependabot[bot]",
+      isBot: true,
+      files: [
+        { path: "package.json", additions: 1, deletions: 1 },
+        { path: "pnpm-lock.yaml", additions: 184, deletions: 172 },
+      ],
+      changedFiles: ["package.json", "pnpm-lock.yaml"],
+    },
+  }),
+  // Needs you 3: Dependabot review-needed PR (6d ago)
+  pr("pwrdrvr/PwrAgnt", {
+    number: 4219,
+    title: "build(deps-dev): bump @types/node from 22.10.1 to 22.13.4",
+    activity: {
+      checks: "passed",
+      updatedAt: NOW - 6 * DAY,
+      author: "dependabot[bot]",
+      isBot: true,
+      files: [
+        { path: "package.json", additions: 1, deletions: 1 },
+        { path: "pnpm-lock.yaml", additions: 22, deletions: 18 },
+      ],
+      changedFiles: ["package.json", "pnpm-lock.yaml"],
+    },
+  }),
+  // Quiet 10d+ rows (collapsed by default)
+  pr("pwrdrvr/PwrAgnt", {
+    number: 3910,
+    title: "chore(storage): drop legacy migration compatibility shim",
+    activity: {
+      checks: "passed",
+      updatedAt: NOW - 14 * DAY,
+      author: "huntharo",
+      files: [{ path: "packages/sqlite-storage/src/compat.ts", additions: 4, deletions: 62 }],
+      changedFiles: ["packages/sqlite-storage/src/compat.ts"],
+    },
+  }),
+  pr("pwrdrvr/PwrAgnt", {
+    number: 3892,
+    title: "refactor(federation): tighten peer capability advertisement payload",
+    activity: {
+      checks: "passed",
+      updatedAt: NOW - 19 * DAY,
+      author: "huntharo",
+      files: [{ path: "packages/federation/src/capabilities.ts", additions: 18, deletions: 31 }],
+      changedFiles: ["packages/federation/src/capabilities.ts"],
+    },
+  }),
+  // Stale unowned drafts (moved to footer Drafts popover)
+  pr("pwrdrvr/PwrAgnt", {
+    number: 3801,
+    title: "WIP: exploratory SQLite WAL checkpoint scheduler",
+    draft: true,
+    activity: {
+      checks: "pending",
+      updatedAt: NOW - 12 * DAY,
+      author: "huntharo",
+      files: [{ path: "packages/sqlite-storage/src/checkpoint.ts", additions: 44, deletions: 0 }],
+      changedFiles: ["packages/sqlite-storage/src/checkpoint.ts"],
+    },
+  }),
+  pr("pwrdrvr/PwrAgnt", {
+    number: 3774,
+    title: "WIP: spike headless Linux tray icon fallback",
+    draft: true,
+    activity: {
+      checks: "pending",
+      updatedAt: NOW - 21 * DAY,
+      author: "huntharo",
+      files: [{ path: "apps/desktop/src/main/tray.ts", additions: 25, deletions: 3 }],
+      changedFiles: ["apps/desktop/src/main/tray.ts"],
+    },
+  }),
+];
+
+const docsPrs: FactoryPullRequestProjection[] = [
+  pr("pwrdrvr/docs.pwragent.ai", {
+    number: 94,
+    title: "docs: add Factory v3.1 Semi-auto quickstart without factory.toml",
+    activity: {
+      checks: "passed",
+      review: "approved",
+      updatedAt: NOW - 22 * MIN,
+      author: "huntharo",
+      files: [{ path: "content/docs/factory/semi-auto.mdx", additions: 72, deletions: 14 }],
+      changedFiles: ["content/docs/factory/semi-auto.mdx"],
+    },
+  }),
+];
+
+const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
+  [pwrAgnt.key]: {
+    projectKey: pwrAgnt.key,
+    repository: "pwrdrvr/PwrAgnt",
+    policySource: "local",
+    repoTomlFound: false,
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/factory.toml", found: false },
+      autopilot: { mode: "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true, linearTeam: "PWR" },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" },
+      seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
+      riskRouting: { allowLowRiskFastPath: true, allowGithubApprovedReady: true },
+      preferredBackend: "codex",
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs: [],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+    observeEntries: [],
+    observedAt: NOW,
+  },
+  [docsSite.key]: {
+    projectKey: docsSite.key,
+    repository: "pwrdrvr/docs.pwragent.ai",
+    policySource: "local",
+    repoTomlFound: false,
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/factory.toml", found: false },
+      autopilot: { mode: "off", dailySpendUsd: 30, maxConcurrentRuns: 2 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" },
+      seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
+      riskRouting: { allowLowRiskFastPath: true, allowGithubApprovedReady: true },
+      preferredBackend: "codex",
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 30,
+    activeRunCount: 0,
+    maxConcurrentRuns: 2,
+    linkedThreadsByPrUrl: {},
+    runs: [],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 270 },
+    observeEntries: [],
+    observedAt: NOW,
+  },
+};
+
+const sampleTodos: ThreadTodo[] = [
+  {
+    id: "todo-1",
+    backend: "codex",
+    threadId: "t-5083",
+    kind: "reminder",
+    title: "Add keyboard shortcut to collapse Quiet 10d+ rows",
+    detail: "Allow pressing Q in the Queue rail to toggle quiet PRs older than 10 days.",
+    status: "open",
+    action: { type: "start_thread", prompt: "Add keyboard shortcut Q for Quiet 10d+ toggle." },
+    sourceProject: {
+      key: pwrAgnt.key,
+      label: pwrAgnt.label,
+      path: pwrAgnt.path,
+      repositoryKey: "github.com/pwrdrvr/pwragnt",
+    },
+    createdAt: NOW - 2 * DAY,
+    updatedAt: NOW - 2 * DAY,
+  },
+];
+
+let projectsList = [pwrAgnt, docsSite, ...untrackedRepos, untrackableDir];
+
+const makeProjection = (projectKey: string): FactoryProjectProjection => {
+  const isDocs = projectKey === docsSite.key;
+  return {
+    projectKey,
+    repository: {
+      host: "github.com",
+      owner: "pwrdrvr",
+      name: isDocs ? "docs.pwragent.ai" : "PwrAgnt",
+    },
+    authority: { source: "local_owner_github", observedAt: NOW },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: isDocs ? docsPrs : projectKey === pwrAgnt.key ? pwrAgntPrs : [],
+  };
+};
+
+const api: Partial<DesktopApi> = {
+  listFactoryProjects: async () => projectsList,
+  readFactoryProjectsBatch: async (req) => req.projects.map((p) => ({
+    projectKey: p.projectKey,
+    ok: true as const,
+    projection: makeProjection(p.projectKey),
+  })),
+  readFactoryProject: async (req) => makeProjection(req.projectKey),
+  openFactoryThread: async () => undefined,
+  factoryAutopilot: (async (req) => {
+    if (req.action === "set_project_tracking") {
+      projectsList = projectsList.map((p) => (p.key === req.projectKey ? { ...p, tracked: req.tracked } : p));
+      return { ok: true, projectKey: req.projectKey, tracked: req.tracked };
+    }
+    const existing = snapshots[req.projectKey] ?? snapshots[pwrAgnt.key]!;
+    if (req.action === "update_local_policy") {
+      const nextMode = req.patch.autopilotMode ?? existing.policy.autopilot.mode;
+      const updated: FactoryAutopilotProjectSnapshot = {
+        ...existing,
+        policy: {
+          ...existing.policy,
+          autopilot: {
+            ...existing.policy.autopilot,
+            mode: nextMode,
+          },
+          riskRouting: {
+            allowLowRiskFastPath: req.patch.riskRouting?.allowLowRiskFastPath ?? existing.policy.riskRouting?.allowLowRiskFastPath ?? true,
+            allowGithubApprovedReady: req.patch.riskRouting?.allowGithubApprovedReady ?? existing.policy.riskRouting?.allowGithubApprovedReady ?? true,
+          },
+          preferredBackend: req.patch.preferredBackend ?? existing.policy.preferredBackend,
+        },
+      };
+      snapshots[req.projectKey] = updated;
+      return updated;
+    }
+    return existing;
+  }) as DesktopApi["factoryAutopilot"],
+  factoryDeliveryLoop: async (req) => {
+    const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "PWR" });
+    return {
+      projectKey: req.projectKey,
+      linearConnected: true,
+      liveExecutionAvailable: true,
+      config: {
+        ...baseCfg,
+        enrolled: true,
+        caps: { ...baseCfg.caps, perTick: { ...baseCfg.caps.perTick, implement: 2 } },
+      },
+      issues: [
+        {
+          id: "iss-1",
+          key: "PWR-418",
+          title: "Unify Rollback & risk tile with Overview landing verdict",
+          state: "in_progress",
+          url: "https://linear.app/pwrdrvr/issue/PWR-418",
+          labels: ["factory"],
+          updatedAt: NOW - 15 * MIN,
+          preflightStatus: "none",
+          attempts: { implement: 1, ciFix: 0, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 1, infra: 0, refundedTotal: 0, refundedBy: {}, failureLog: [], resetCount: 0 },
+          blockedBy: [],
+          pr: {
+            number: 5083,
+            url: "https://github.com/pwrdrvr/PwrAgnt/pull/5083",
+            title: "feat(factory): widen queue rail to two-line titles and unify rollback risk assessment",
+            state: "open",
+            headBranch: "feat/pr-5083",
+            headOid: HEAD_OID(5083),
+            mergeableState: "clean",
+            autoMergeArmed: false,
+            checks: [],
+            reviews: [],
+            reviewThreads: [],
+          },
+        },
+        {
+          id: "iss-2",
+          key: "PWR-419",
+          title: "Add 1-click project tracking checkboxes to Factory scope picker",
+          state: "in_progress",
+          url: "https://linear.app/pwrdrvr/issue/PWR-419",
+          labels: ["factory"],
+          updatedAt: NOW - 30 * MIN,
+          preflightStatus: "none",
+          attempts: { implement: 1, ciFix: 0, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 1, infra: 0, refundedTotal: 0, refundedBy: {}, failureLog: [], resetCount: 0 },
+          blockedBy: [],
+          pr: {
+            number: 5080,
+            url: "https://github.com/pwrdrvr/PwrAgnt/pull/5080",
+            title: "feat(factory): persist tracked sidebar projects in local profile configuration",
+            state: "open",
+            headBranch: "feat/pr-5080",
+            headOid: HEAD_OID(5080),
+            mergeableState: "clean",
+            autoMergeArmed: false,
+            checks: [],
+            reviews: [],
+            reviewThreads: [],
+          },
+        },
+        {
+          id: "iss-3",
+          key: "PWR-422",
+          title: "Expose local-first Semi-auto spend budget alert threshold",
+          state: "todo",
+          url: "https://linear.app/pwrdrvr/issue/PWR-422",
+          labels: ["factory"],
+          updatedAt: NOW - 2 * DAY,
+          preflightStatus: "none",
+          attempts: { implement: 0, ciFix: 0, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 0, infra: 0, refundedTotal: 0, refundedBy: {}, failureLog: [], resetCount: 0 },
+          blockedBy: [],
+        },
+        {
+          id: "iss-4",
+          key: "PWR-425",
+          title: "Persist Hide bots preference per tracked workspace scope",
+          state: "todo",
+          url: "https://linear.app/pwrdrvr/issue/PWR-425",
+          labels: ["factory"],
+          updatedAt: NOW - 3 * DAY,
+          preflightStatus: "none",
+          attempts: { implement: 0, ciFix: 0, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 0, infra: 0, refundedTotal: 0, refundedBy: {}, failureLog: [], resetCount: 0 },
+          blockedBy: [],
+        },
+      ],
+    };
+  },
+  listThreadTodos: async () => ({
+    todos: sampleTodos,
+    mergeMethods: { defaultMethod: "squash", byProject: {} },
+  }),
+  copyText: async () => undefined,
+};
+
+const host = window as unknown as { pwragent?: Partial<DesktopApi> };
+host.pwragent = api;
+
+createRoot(document.getElementById("root")!).render(<FactoryWindow />);

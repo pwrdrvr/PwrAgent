@@ -41,6 +41,7 @@ export interface FactoryLinkedThreadInfo {
   threadId: string;
   threadRef: string;
   title?: string;
+  updatedAt?: number;
   running: boolean;
   snoozedUntil?: number;
   settledAt?: number;
@@ -84,7 +85,28 @@ export interface FactoryPolicySource {
   rawToml?: string;
 }
 
+export interface FactoryLocalProjectPolicy {
+  autopilotMode?: "off" | "observe" | "semi_auto";
+  reviewPolicy?: Partial<FactoryPolicy["review"]> & {
+    /** Human approval seats by assessed risk band. A scalar applies to all bands. */
+    requiredReviewers?: FactorySeatCount | Partial<Record<FactoryRiskBand, FactorySeatCount>>;
+  };
+  riskRouting?: FactoryRiskRouting;
+  linearTeam?: string;
+  preferredBackend?: string;
+}
+
+export interface FactoryRiskRouting {
+  allowGithubApprovedReady?: boolean;
+  allowLowRiskFastPath?: boolean;
+  lowRiskMaxLines?: number;
+  lowRiskMaxFiles?: number;
+}
+
 export interface FactoryPolicy {
+  riskRouting?: FactoryRiskRouting;
+  preferredBackend?: string;
+  policySource?: "local" | "repo" | "default";
   source: FactoryPolicySource;
   autopilot: {
     mode: FactoryAutopilotMode;
@@ -170,6 +192,12 @@ export type FactoryRunSource =
     runId?: string;
     url?: string;
   };
+
+export function factoryRunMatchesRepository(run: FactoryRun, repository: string, repositoryId: string): boolean {
+  return run.repository.toLowerCase() === repository.toLowerCase()
+    && (run.source.kind !== "manual_pr" || run.source.repositoryId === repositoryId
+      || run.source.repositoryId.toLowerCase() === repository.toLowerCase() || repositoryId === repository);
+}
 
 export type FactoryRunStepKind =
   | "attached_pr"
@@ -399,7 +427,7 @@ export interface FactoryRun {
   source: FactoryRunSource;
   title: string;
   referenceLabel: string;
-  /** Policy frozen from the default branch when the run started. */
+  /** Effective policy at run creation. PR observations refresh the live operator mode. */
   policy: FactoryPolicy;
   stage: FactoryAutopilotStage;
   status: FactoryRunStatus;
@@ -411,6 +439,7 @@ export interface FactoryRun {
   prUrl?: string;
   prDraft?: boolean;
   prFirstParty?: boolean;
+  prFilesIncomplete?: boolean;
   prLifecycle?: "open" | "closed" | "merged";
   mergeableState?: FactoryPrMergeableState;
   headOid?: string;
@@ -485,6 +514,8 @@ export interface FactoryAutopilotProjectSnapshot {
   projectKey: string;
   repository?: string;
   policy: FactoryPolicy;
+  policySource?: "local" | "repo" | "default";
+  repoTomlFound?: boolean;
   policyWarnings: string[];
   todaySpendUsd: number;
   dailySpendCapUsd: number;
@@ -504,6 +535,8 @@ export interface FactoryAutopilotSyncPrInput {
   url: string;
   headOid?: string;
   baseOid?: string;
+  mergeCommitOid?: string;
+  filesIncomplete?: boolean;
   draft?: boolean;
   firstParty?: boolean;
   lifecycle?: "open" | "closed" | "merged";
@@ -513,7 +546,14 @@ export interface FactoryAutopilotSyncPrInput {
   reviewDecision?: "approved" | "changes_requested" | "review_required";
 }
 
+export type FactoryAutopilotCommandResult<C extends FactoryAutopilotCommand> =
+  C extends { action: "snapshot" | "update_local_policy" } ? FactoryAutopilotProjectSnapshot
+    : C extends { action: "set_project_tracking" } ? { tracked: boolean }
+    : unknown;
+
 export type FactoryAutopilotCommand =
+  | { action: "update_local_policy"; projectKey: string; patch: FactoryLocalProjectPolicy }
+  | { action: "set_project_tracking"; projectKey: string; tracked: boolean }
   | { action: "snapshot"; projectKey: string; repository?: string }
   | {
     action: "sync_inventory";

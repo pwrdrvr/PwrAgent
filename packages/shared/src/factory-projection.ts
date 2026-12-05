@@ -1,12 +1,21 @@
 import type { FederationConnectionState } from "./contracts/federation";
+import type { FactoryAutopilotSyncPrInput, FactoryPrMergeableState } from "./factory-autopilot";
 import type { FactoryReviewCoverageSummary } from "./factory-review-coverage";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 /** Read-only inventory and evidence for one operator-selected local project. */
 export const FACTORY_PROJECT_PAGE_LIMIT = 25;
 
+export function normalizeGithubMergeableState(mergeable: unknown, status: unknown): FactoryPrMergeableState {
+  if (mergeable === "CONFLICTING" || status === "DIRTY") return "conflicting";
+  if (status === "BLOCKED" || status === "BEHIND" || status === "UNSTABLE" || status === "DRAFT") return "blocked";
+  if (status === "CLEAN") return "clean";
+  return mergeable === "MERGEABLE" ? "mergeable" : "unknown";
+}
+
 export interface FactoryProjectOption {
-  /** Local pin offered for explicit registration by the desktop picker. */
+  /** Present in current owner snapshots. Older owners used requiresRegistration alone. */
+  tracked?: boolean;
   requiresRegistration?: true;
   key: string;
   label: string;
@@ -68,6 +77,7 @@ export interface FactoryBranchSelection {
 export interface FactoryLinkedThreadSummary {
   /** Navigation-only pwragent://thread/<id>?backend=<kind>[&instanceId=<id>] link. */
   threadRef: string;
+  updatedAt?: number;
   /** True when the thread currently has an active turn running. */
   running: boolean;
   /** True when the thread is actively snoozed (now < snoozedUntil and not settled). */
@@ -186,6 +196,9 @@ export interface FactoryProjectPullRequest {
  */
 export interface FactoryPullRequestActivity {
   author?: string;
+  isBot?: boolean;
+  mergeable?: FactoryPrMergeableState;
+  files?: FactoryChangeSummary["files"];
   updatedAt?: number;
   size?: { additions: number; deletions: number; files: number };
   /** The check rollup of the head commit. Absent when GitHub reported it for another commit. */
@@ -196,7 +209,26 @@ export interface FactoryPullRequestActivity {
   /** True when GitHub reported more files than inventory returned. */
   changedFilesTruncated?: boolean;
   /** Rollback risk classified from inventory files and PR body without shipping raw bodies on list rows. */
-  rollbackKind?: "clean_revert" | "careful_migration" | "irreversible_ops";
+  rollbackKind?: "clean_revert" | "careful_deps" | "careful_migration" | "irreversible_ops";
+}
+
+/** One inventory projection feeds both the local board and unattended owner polls. */
+export function factoryInventorySyncInputs(pullRequests: readonly FactoryProjectPullRequest[]): FactoryAutopilotSyncPrInput[] {
+  return pullRequests.filter((pr) => pr.firstParty).map((pr) => ({
+    prNumber: pr.number,
+    title: pr.title,
+    url: pr.url,
+    headOid: pr.revision?.headOid,
+    baseOid: pr.revision?.baseOid,
+    firstParty: pr.firstParty,
+    draft: pr.draft,
+    lifecycle: pr.lifecycle,
+    checksState: pr.activity?.checks,
+    reviewDecision: pr.activity?.review,
+    mergeableState: pr.activity?.mergeable,
+    filesIncomplete: !pr.activity?.changedFiles || pr.activity.changedFilesTruncated === true,
+    changedFiles: pr.activity?.changedFiles ?? [],
+  }));
 }
 
 /** The changed files and visual proof of a selected PR, the inputs to its landing risk. */

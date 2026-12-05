@@ -81,7 +81,9 @@ export async function openFactoryBoard(
   await expect(scopeTrigger).toBeVisible();
   if ((options?.scope ?? "aster") === "aster") {
     await scopeTrigger.click();
-    await factory.getByRole("menuitemradio", { name: /^Aster\b/ }).click();
+    const scopeFilter = factory.getByTestId("factory-scope-filter");
+    await scopeFilter.fill("Aster");
+    await scopeFilter.press("Enter");
     await expect(scopeTrigger).toContainText("Aster");
   }
   const homeView = options?.homeView ?? "board";

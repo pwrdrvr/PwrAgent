@@ -137,7 +137,7 @@ function makeShowcaseProjections(): {
         revision: { headOid: HEAD_3, baseOid: BASE_OID },
         activity: { checks: "passed", updatedAt: OBSERVED_AT - 60_000 },
         localState: {
-          threads: [{ threadRef: "pwragent://thread/t503?backend=codex", running: false, snoozed: false, settled: false, title: "Compact density draft" }],
+          threads: [{ threadRef: "pwragent://thread/t503?backend=codex", running: false, snoozed: false, settled: false, title: "Compact density draft", updatedAt: Date.now() - 60_000 }],
           agentRunning: false,
           snoozed: false,
           settled: false,
@@ -371,8 +371,8 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     render(<FactoryWindow />);
 
     await waitFor(() => expect(api.readFactoryProjectsBatch).toHaveBeenCalledTimes(1));
-    // Default 2-row shell: Queue active, All projects scope, no retired v2 top-level tabs.
-    expect(screen.getByTestId("factory-scope")).toHaveTextContent("All projects");
+    // Default 2-row shell: Queue active, All tracked scope, no retired v2 top-level tabs.
+    expect(screen.getByTestId("factory-scope")).toHaveTextContent("All tracked · 2");
     expect(screen.getByRole("tab", { name: /^Queue/ })).toHaveAttribute("aria-selected", "true");
     expect(screen.queryByRole("tab", { name: /^Prepare/ })).toBeNull();
     expect(screen.queryByRole("tab", { name: /^Walkthrough/ })).toBeNull();
@@ -661,9 +661,17 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
 
     // Rapidly switch scope to PwrAgent (slow), then immediately to PwrGit (fast).
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
-    await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name: /^PwrAgent\b/ })); });
+    await act(async () => {
+      const filter = screen.getByTestId("factory-scope-filter");
+      fireEvent.change(filter, { target: { value: "PwrAgent" } });
+      fireEvent.keyDown(filter, { key: "Enter" });
+    });
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
-    await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name: /^PwrGit\b/ })); });
+    await act(async () => {
+      const filter = screen.getByTestId("factory-scope-filter");
+      fireEvent.change(filter, { target: { value: "PwrGit" } });
+      fireEvent.keyDown(filter, { key: "Enter" });
+    });
 
     // Resolve PwrGit first, then resolve stale PwrAgent AFTER it.
     await act(async () => {
@@ -965,18 +973,23 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     });
     expect(within(screen.getByRole("complementary")).queryByRole("button", { name: /Squash merge #502/i })).toBeNull();
 
-    // 2. Backlog badge shows fleet count (2 todos + 1 loop issue = 3) in All projects,
+    // 2. Backlog badge shows fleet count (2 todos + 1 loop issue = 3) in All tracked,
     //    and narrows to PwrGit's count (1 todo + 0 loop issues = 1) when scoped to PwrGit!
     expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveTextContent("3");
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
-    await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name: /^PwrGit\b/ })); });
+    await act(async () => {
+      const filter = screen.getByTestId("factory-scope-filter");
+      fireEvent.change(filter, { target: { value: "PwrGit" } });
+      fireEvent.keyDown(filter, { key: "Enter" });
+    });
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveTextContent("1");
     });
 
-    // Switch back to All projects and open Backlog view.
+    // Switch back to All tracked and open Backlog view.
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
-    await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name: /^All projects/ })); });
+    await act(async () => { fireEvent.click(screen.getByRole("checkbox", { name: /Show all tracked projects/i })); });
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
     await act(async () => {
       fireEvent.click(screen.getByRole("tab", { name: /^Backlog/ }));
     });

@@ -402,6 +402,25 @@ export class ThreadTodoService {
     return result;
   }
 
+  /** One durable reminder per Factory event, including after dismissal or a process restart. */
+  raiseFactoryNotice(params: {
+    owner?: { backend: AppServerBackendKind; threadId: string };
+    sourceProject: ThreadTodoProject;
+    key: string;
+    title: string;
+    detail: string;
+  }): void {
+    const { sourceProject, key, title, detail, owner } = params;
+    // Project reminders share the existing table and feed. Their grouping key
+    // is the project key and never identifies a harness thread.
+    const scope = owner ?? { backend: "codex" as const, threadId: sourceProject.key };
+    const dependencyId = `factory-notice:${key}`;
+    const result = this.store.transaction(() => this.raiseForDependency({
+      ...scope, sourceProject, cwd: sourceProject.path, key, title, detail, dependencyId,
+    }));
+    if (result.created) this.publish(result.todo);
+  }
+
   /**
    * The card a thread dependency raises for the operator. Synchronous so it
    * can share the dependency's claim transaction, and silent until
