@@ -1334,10 +1334,12 @@ describe("scan steps and progress", () => {
     await fc.assert(fc.asyncProperty(
       fc.array(fc.record({ folders: fc.nat({ max: 3 }), ticks: fc.nat({ max: 6 }), inspectTicks: fc.nat({ max: 6 }) }), { minLength: 1, maxLength: 14 }),
       async (specs) => {
-        const targets = specs.map((_, index) => `/w/t${index}`);
+        // Native paths: checkout owners are matched on resolved paths, so a
+        // POSIX-only fixture path would match no owner on Windows.
+        const targets = specs.map((_, index) => path.resolve(`/w/t${index}`));
         const targetOf = new Map(targets.map((target, index) => [`Thread t${index}`, target]));
         const specOf = new Map(targets.map((target, index) => [target, specs[index]!]));
-        const { service } = harness(targets.map((cwd) => candidate(cwd.slice(3), { cwd })), {
+        const { service } = harness(targets.map((cwd, index) => candidate(`t${index}`, { cwd })), {
           hibernation: {
             getPolicy: () => policy,
             keepReason: (row) => ({ target: row.thread.linkedDirectories[0]!.worktreePath! }),
@@ -1347,7 +1349,7 @@ describe("scan steps and progress", () => {
           buildOutputs: { scan: async (roots, _signal, report) => {
             const spec = specOf.get(roots[0]!)!;
             for (let folder = 0; folder < spec.folders; folder++) {
-              report?.({ detail: "Finding Cargo build profiles", root: `${roots[0]}/crate-${folder}`, found: 0 });
+              report?.({ detail: "Finding Cargo build profiles", root: path.join(roots[0]!, `crate-${folder}`), found: 0 });
               await yieldTicks(spec.ticks);
             }
             return { items: [], kept: [] };
@@ -1364,7 +1366,7 @@ describe("scan steps and progress", () => {
           expect(new Set(lanes.map((lane) => lane.slot)).size).toBe(lanes.length);
           expect(lanes.every((lane) => lane.slot >= 0 && lane.slot < 6)).toBe(true);
           for (const lane of lanes) {
-            if (lane.root) expect(lane.root.startsWith(`${targetOf.get(lane.name)}/`)).toBe(true);
+            if (lane.root) expect(lane.root.startsWith(`${targetOf.get(lane.name)}${path.sep}`)).toBe(true);
             expect(slotOf.get(lane.name) ?? lane.slot).toBe(lane.slot);
             slotOf.set(lane.name, lane.slot);
           }
