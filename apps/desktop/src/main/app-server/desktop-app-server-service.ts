@@ -4900,7 +4900,7 @@ class DesktopAppServerService {
       const isScope = scope && thread.source === scope.backend && thread.id === scope.threadId;
       return {
         ...thread, linkedDirectories: attachment?.workspace?.linkedDirectories ?? thread.linkedDirectories,
-        prs: this.canonicalizePrs(isScope ? scope.prs : attachment?.prs ?? attached[index] ?? []),
+        prs: this.canonicalizePrs(isScope ? scope.prs : attached[index] ?? []),
       };
     });
     return { rows, knownPrs: this.knownStackPullRequests() };

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -10,6 +10,11 @@ import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnost
 import { StackReader, StackReadObservation, type StackThreadActivity } from "../stacks/stack-reader";
 import { forgetGithubForgeStacks, recordGithubForgeStack } from "../stacks/github-forge-stacks";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, lstat: vi.fn(fs.lstat) };
+});
 
 let restoreGit: (() => void) | undefined;
 
@@ -364,23 +369,35 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     const dangling = path.join(sandbox, "dangling");
     await symlink(path.join(sandbox, "unresolved"), dangling);
     const attached = path.join(sandbox, "attached");
+    const provenance = path.join(sandbox, "provenance");
+    const other = path.join(sandbox, "other");
+    const sibling = path.join(sandbox, "sibling");
     const unrelatedPr: PrSummary = { provider: "github.com", org: "fixture", repo: "other", number: 1,
-      state: "passing", url: "https://github.com/fixture/other/pull/1" };
-    const other = row(path.join(sandbox, "other"), "other");
-    const multi = { ...other, linkedDirectories: [...other.linkedDirectories, ...row(attached, "attached").linkedDirectories] };
+      state: "passing", url: "https://github.com/fixture/other/pull/1", linkedDirectoryPaths: [provenance] };
+    const multi = row(other, "multi");
+    multi.linkedDirectories.push(...row(sibling, "sibling").linkedDirectories);
     const rows = [row(stacked, "anchor"), row(missing, "missing"), row(dangling, "dangling"),
-      row(dangling + "/", "unresolved-with-slash"), row(attached, "plain"), multi,
-      { ...row(attached, "also-attached"), prs: [unrelatedPr] }];
+      row(dangling + "/", "unresolved-with-slash"), row(provenance, "provenance"), multi,
+      { ...row(attached, "attached"), prs: [unrelatedPr] }];
     const launches = vi.spyOn(gitSubprocessDiagnostics, "startGit");
     onTestFinished(() => launches.mockRestore());
     const checkouts = () => launches.mock.calls.flatMap(([cwd, , purpose]) => purpose === "stack-checkout" ? [cwd] : []);
-    const read = (activity?: () => Promise<StackThreadActivity>) => new StackReader().read(rows, [], [stacked], activity,
+    const reader = new StackReader();
+    const read = (activity?: () => Promise<StackThreadActivity>) => reader.read(rows, [], [stacked], activity,
       new StackReadObservation({}, { source: "auto-fix" }));
 
     const live = await new StackReader().read(rows, [], [stacked]);
     launches.mockClear();
+    vi.mocked(lstat).mockClear();
     expect(await read()).toEqual(live);
-    expect(checkouts().sort()).toEqual([stacked, dangling, dangling + "/", attached, other.linkedDirectories[0]!.path].sort());
+    expect(checkouts().sort()).toEqual([stacked, dangling, dangling + "/", attached, provenance, other, sibling].sort());
+    const missingProbes = () => vi.mocked(lstat).mock.calls.filter(([file]) => file === missing).length;
+    expect(missingProbes()).toBe(2);
+    launches.mockClear();
+    vi.mocked(lstat).mockClear();
+    expect(await read()).toEqual(live);
+    expect(checkouts()).not.toContain(missing);
+    expect(missingProbes()).toBe(2);
     launches.mockClear();
 
     let restored = false;

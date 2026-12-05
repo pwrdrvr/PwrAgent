@@ -1700,14 +1700,15 @@ export class StackReader {
     const missingPaths = new Set<string>();
     let requiredPaths: Set<string> | undefined;
     const scan = new IterableMapper(paths, async (cwd) => {
-      const found = anchorPaths.has(cwd) ? undefined : await hints.possibleCommonDirs(cwd);
+      const hint = anchorPaths.has(cwd) ? undefined : await hints.checkoutPathHint(cwd);
+      const found = hint?.commonDirs;
       // A trailing slash or component such as ".." can make lstat follow
       // a symlink. Use only an unambiguous absolute spelling for this proof.
-      if (checkMissingPaths && found?.length === 0 && path.resolve(cwd) === cwd) {
+      if (checkMissingPaths && hint?.missing && path.resolve(cwd) === cwd) {
         requiredPaths ??= attachmentAndMultiDirectoryPaths(local);
-        if (!requiredPaths.has(cwd) && await checkoutPathIsMissing(cwd, inventoryDemand)) {
+        if (!requiredPaths.has(cwd)) {
           missingPaths.add(cwd);
-          return [cwd, found] as const;
+          return [cwd, hint.commonDirs] as const;
         }
       }
       // The background sidebar can rule out absent or unrelated checkouts
