@@ -1224,6 +1224,33 @@ export type AppServerThreadImageGenerationDetail = {
   failureMessage?: string;
 };
 
+export type AppServerThreadArtifactChange =
+  | "created"
+  | "updated"
+  | "unchanged"
+  | "read"
+  | "opened"
+  | "deleted"
+  | "touched";
+
+export type AppServerThreadArtifactDetail = {
+  id?: string;
+  url: string;
+  title?: string;
+  version?: string;
+  change: AppServerThreadArtifactChange;
+  pageName?: string;
+};
+
+/**
+ * Entry-level artifact ref carried on an activity entry so turn-end artifact
+ * cards and Details › Changes › Artifacts stay complete even when collapsed
+ * history arrives with `detailsRef` and no inline details.
+ */
+export type AppServerThreadArtifactRef = AppServerThreadArtifactDetail & {
+  touchedAt?: number;
+};
+
 export type AppServerThreadActivityDetail = {
   id: string;
   kind: "read" | "write" | "command";
@@ -1238,6 +1265,7 @@ export type AppServerThreadActivityDetail = {
   browserUse?: AppServerThreadBrowserUseDetail;
   guardianReview?: AppServerThreadGuardianReviewDetail;
   imageGeneration?: AppServerThreadImageGenerationDetail;
+  artifact?: AppServerThreadArtifactDetail;
 };
 
 export type AppServerThreadActivityEntry = {
@@ -1248,6 +1276,8 @@ export type AppServerThreadActivityEntry = {
   tone?: "warning";
   status?: AppServerThreadActivityStatus;
   details: AppServerThreadActivityDetail[];
+  /** Artifact refs touched by this activity; survives collapsed `detailsRef`. */
+  artifacts?: AppServerThreadArtifactRef[];
   /** Enriched Codex Browser Use presentation for transcript rendering. */
   browserUse?: AppServerThreadBrowserUsePresentation;
   /** Exact provider item IDs for a group that can be reloaded independently. */

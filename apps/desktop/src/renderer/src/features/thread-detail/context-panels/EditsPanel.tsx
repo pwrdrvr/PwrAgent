@@ -3,6 +3,7 @@ import type {
   AppServerBackendKind,
   AppServerThreadActivityDetail,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadArtifactRecord } from "@pwragent/shared/thread-artifacts";
 import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
 import type {
   EditGroupCommitState,
@@ -42,10 +43,15 @@ import {
   type ImageDiffController,
 } from "../image-diff/ImageDiffPreview";
 import { ImageDiffLightbox } from "../image-diff/ImageDiffLightbox";
+import { ThreadArtifactsSection } from "./ThreadArtifactsSection";
 
 type EditsPanelProps = {
   backend?: AppServerBackendKind;
   threadId?: string;
+  /** Published, updated, read, and deleted artifacts for the open thread (newest first). */
+  artifacts?: readonly ThreadArtifactRecord[];
+  /** Incremented when a turn-card overflow link asks to jump to the Artifacts section. */
+  artifactsRevealKey?: number;
   /** Newest-first accumulated edited-file groups for the open thread. */
   groups: EditedFileGroup[];
   /** Git commit lifecycle per group key, from `useEditCommitStates`. */
@@ -62,6 +68,7 @@ type EditsPanelProps = {
   onDockChange: (dock: EditedFilesDock) => void;
   desktopApi?: Pick<
     DesktopApi,
+    | "copyText"
     | "listWorktreeOtherChanges"
     | "getWorktreeOtherChangeDiff"
     | "listWorktreeUnpublishedCommits"
@@ -480,8 +487,20 @@ function useImageDiffs(params: {
  */
 export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
   const [view, setView] = useState<EditedFileGroupView>("turns");
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const artifacts = props.artifacts ?? [];
+  const hasArtifacts = artifacts.length > 0;
   const hasGroups = props.groups.length > 0;
   const showViewToggle = props.groups.length > 1;
+  useEffect(() => {
+    if (!props.artifactsRevealKey) return;
+    const target = bodyRef.current?.querySelector<HTMLElement>('[data-details-section="artifacts"]');
+    if (target) {
+      target.scrollIntoView?.({ block: "start" });
+    } else if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, [props.artifactsRevealKey]);
   const dockTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   // Icon-only toggle (the full label would crowd the header at narrow rail
   // widths): an up arrow that fills with the accent when the edits are also
@@ -563,7 +582,14 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
         </button>
         {dockTooltip.tooltipNode}
       </div>
-      <div className="edits-panel__body">
+      <div ref={bodyRef} className="edits-panel__body">
+        {hasArtifacts ? (
+          <ThreadArtifactsSection
+            artifacts={artifacts}
+            desktopApi={props.desktopApi}
+            onScrollToTurn={props.onScrollToTurn}
+          />
+        ) : null}
         {hasUnpublishedCommits ? (
           <UnpublishedCommitsSection
             backend={props.backend}
@@ -599,7 +625,8 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
             showSingleGroupHeader
           />
         ) : (
-          !hasOtherChanges
+          !hasArtifacts
+          && !hasOtherChanges
           && !hasUnpublishedCommits
           && !otherChanges.loading
           && !unpublishedCommits.loading ? (

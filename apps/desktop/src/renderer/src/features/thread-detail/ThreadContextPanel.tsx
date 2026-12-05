@@ -26,6 +26,7 @@ import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/cont
 import type { EditGroupCommitState, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadPricingSummary, ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { countChangesArtifacts, type ThreadArtifactRecord } from "@pwragent/shared/thread-artifacts";
 import type { ToolOutputIncidentExplorerLens } from "@pwragent/shared/contracts/tool-output-incidents";
 import { isThreadPendingWakeLive } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
@@ -238,6 +239,10 @@ type ThreadContextPanelProps = {
   onActiveTabChange: (tab: ContextTabId) => void;
   /** What the Details › Thread view needs from the thread's window. */
   detailsControls?: DetailsThreadControls;
+  /** Published, updated, read, and deleted artifacts for the Changes tab (newest first). */
+  artifacts?: readonly ThreadArtifactRecord[];
+  /** Incremented when a turn-card overflow link asks to reveal Artifacts in Changes. */
+  artifactsRevealKey?: number;
   /** Accumulated edited-file groups for the Edits tab (newest first). */
   editedFileGroups?: EditedFileGroup[];
   editedFileCommitStates?: Record<string, EditGroupCommitState>;
@@ -286,10 +291,15 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
     () => props.editedFileGroups ?? [],
     [props.editedFileGroups],
   );
+  const artifacts = useMemo(
+    () => props.artifacts ?? [],
+    [props.artifacts],
+  );
   const actionRuns = useMemo(() => props.actionRuns ?? [], [props.actionRuns]);
   // The rail renders on every streamed delta; the edit groups keep their
   // identity until an edit lands, so the Changes count is walked only then.
   const changedFiles = useMemo(() => countChangedFiles(editedFileGroups), [editedFileGroups]);
+  const countedArtifacts = useMemo(() => countChangesArtifacts(artifacts), [artifacts]);
   // The Pull requests tab counts what wakes this thread: this instance's own
   // list for a local thread, the owner's projection for a peer's, plus the
   // merge build watches its card lists from Continue After.
@@ -1172,6 +1182,11 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       prCount ? `${prCount} pull request${prCount === 1 ? "" : "s"}` : undefined,
       prWatchCount ? `${prWatchCount} watch${prWatchCount === 1 ? "" : "es"} waking this thread` : undefined,
     ].filter(Boolean).join(" · ");
+    const changesCount = changedFiles + countedArtifacts;
+    const changesDescription = [
+      changedFiles ? `${changedFiles} file${changedFiles === 1 ? "" : "s"} changed` : undefined,
+      countedArtifacts ? `${countedArtifacts} artifact${countedArtifacts === 1 ? "" : "s"}` : undefined,
+    ].filter(Boolean).join(" · ") || undefined;
     return (
       <DetailsPanel
         segment={detailsSegment}
@@ -1179,8 +1194,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
         revealKey={activeTab}
         badges={{
           changes: {
-            count: changedFiles,
-            description: changedFiles ? `${changedFiles} file${changedFiles === 1 ? "" : "s"} changed` : undefined,
+            count: changesCount,
+            description: changesDescription,
           },
           prs: { count: prCount, description: prDescription || undefined },
           jobs: {
@@ -1229,6 +1244,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
         return (
           <EditsPanel
             backend={thread.source}
+            artifacts={artifacts}
+            artifactsRevealKey={props.artifactsRevealKey}
             groups={editedFileGroups}
             commitStatesByKey={props.editedFileCommitStates}
             worktreeRoot={editsWorktreeRoot}

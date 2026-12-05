@@ -726,7 +726,9 @@ describe("buildTranscriptRenderItems and turn-usage anchoring with launched to-d
     return items.map((item) => (
       item.type === "workPhaseGroup"
         ? `group[${item.label}:${item.defaultExpanded ? "open" : "closed"}](${item.entries.map((entry) => entry.id).join(",")})`
-        : `entry:${item.entry.id}`
+        : item.type === "turnArtifacts"
+          ? `artifacts:${item.turnId}:${item.artifacts.length}`
+          : `entry:${item.entry.id}`
     ));
   }
 

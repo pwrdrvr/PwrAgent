@@ -331,6 +331,9 @@ function renderSignature(items: TranscriptRenderItem[]): string[] {
     if (item.type === "workPhaseGroup") {
       return `group:${item.label}:${item.entries.length}:${item.defaultExpanded ? "open" : "closed"}`;
     }
+    if (item.type === "turnArtifacts") {
+      return `artifacts:${item.turnId}:${item.artifacts.length}`;
+    }
     if (item.entry.type === "message") {
       return `msg:${item.entry.role}:${item.entry.phase ?? "none"}:${item.entry.id}`;
     }
@@ -351,7 +354,7 @@ function collectEditDetailIds(items: TranscriptRenderItem[]): string[] {
   for (const item of items) {
     if (item.type === "entry") {
       visit(item.entry);
-    } else {
+    } else if (item.type === "workPhaseGroup") {
       for (const entry of item.entries) {
         visit(entry);
       }

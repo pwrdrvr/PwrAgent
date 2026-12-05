@@ -102,6 +102,7 @@ import { TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
+import { TranscriptTurnArtifacts } from "./TranscriptTurnArtifacts";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
 import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
 import type { AsyncQuestionDraft } from "./async-question-drafts";
@@ -145,6 +146,7 @@ type TranscriptListProps = {
   launchedTodos?: readonly ThreadTodo[];
   /** Child threads launched from this thread via agent tools (`handoff_task`, `create_instance_thread`). */
   launchedThreads?: readonly ThreadLaunchedThread[];
+  onOpenArtifactsInDetails?: () => void;
   onOpenLaunchedTodoThread?: (todo: ThreadTodo) => void;
   /** Undo for the latest rewind, where its provider kept the removed turns. */
   rewindUndo?: {
@@ -423,10 +425,11 @@ export function transcriptItemBox(item: Element): Element {
 }
 
 type WorkPhaseGroup = Extract<TranscriptRenderItem, { type: "workPhaseGroup" }>;
+type TurnArtifactsItem = Extract<TranscriptRenderItem, { type: "turnArtifacts" }>;
 type WorkPhaseRow = WorkPhaseGroup & { rowKey: number };
 type WorkPhaseRows = {
   threadId?: string;
-  items: Array<Extract<TranscriptRenderItem, { type: "entry" }> | WorkPhaseRow>;
+  items: Array<Extract<TranscriptRenderItem, { type: "entry" }> | TurnArtifactsItem | WorkPhaseRow>;
   groups: WorkPhaseRow[];
   nextKey: number;
 };
@@ -446,7 +449,7 @@ function reconcileWorkPhaseRows(
     let nextKey = previous.nextKey;
     const groups: WorkPhaseRow[] = [];
     const added = appended.map(item => {
-      if (item.type === "entry") return item;
+      if (item.type !== "workPhaseGroup") return item;
       const row = { ...item, rowKey: nextKey++ };
       groups.push(row);
       return row;
@@ -926,7 +929,11 @@ export function TranscriptList(props: TranscriptListProps) {
   const projectedRows = snapshot.rows;
   const transcriptRenderItems = projectedRows.items;
   const pendingRowIndex = useMemo(() => pendingPosition && transcriptRenderItems.findIndex(item =>
-    item.type === "entry" ? item.entry === pendingPosition : item.entries.includes(pendingPosition)),
+    item.type === "entry"
+      ? item.entry === pendingPosition
+      : item.type === "workPhaseGroup"
+        ? item.entries.includes(pendingPosition)
+        : false),
   [pendingPosition, transcriptRenderItems]);
   const visibleItemCount =
     transcriptEntries.length +
@@ -1081,6 +1088,9 @@ export function TranscriptList(props: TranscriptListProps) {
         ? [entry.id, ...questions.map((_, i) => codexAsyncQuestionItemId(entry.id, i))]
         : [entry.id];
     }
+    if (item.type === "turnArtifacts") {
+      return [item.id];
+    }
     const group = workPhaseGroupDescriptors.get(item.id) ?? item;
     return [workPhaseGroupToggleKey(group), workPhaseGroupLegacyToggleKey(group), ...item.entries.map(entry => entry.id)];
   }, [transcriptRenderItems, workPhaseGroupDescriptors]);
@@ -1101,19 +1111,33 @@ export function TranscriptList(props: TranscriptListProps) {
     const { occurrences, groupOccurrences } = counts;
     const changed = append ? transcriptRenderItems.slice(prior.items.length) : transcriptRenderItems;
     const added = changed.map(item => {
-      const key = item.type === "workPhaseGroup" ? item.rowKey : item.entry.id;
+      const key =
+        item.type === "workPhaseGroup"
+          ? item.rowKey
+          : item.type === "turnArtifacts"
+            ? item.id
+            : item.entry.id;
       const occurrence = occurrences.get(key) ?? 0;
       occurrences.set(key, occurrence + 1);
       const groupOccurrence = item.type === "workPhaseGroup" ? groupOccurrences.get(item.id) ?? 0 : 0;
       if (item.type === "workPhaseGroup") groupOccurrences.set(item.id, groupOccurrence + 1);
-      const turn = item.type === "workPhaseGroup" ? item.entries[0]?.turn : item.entry.turn;
+      const turn =
+        item.type === "workPhaseGroup"
+          ? item.entries[0]?.turn
+          : item.type === "turnArtifacts"
+            ? item.turn
+            : item.entry.turn;
       return {
         id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
-        key: item.type === "entry" ? JSON.stringify(["entry", item.entry.id, occurrence])
-          : JSON.stringify(["group", item.id, groupOccurrence]),
+        key:
+          item.type === "entry"
+            ? JSON.stringify(["entry", item.entry.id, occurrence])
+            : item.type === "turnArtifacts"
+              ? JSON.stringify(["turnArtifacts", item.id, occurrence])
+              : JSON.stringify(["group", item.id, groupOccurrence]),
         searchIdentity: item.type === "entry" ? item.entry : item,
         entryId: item.type === "entry" ? item.entry.id : undefined,
-        turnId: turn?.id,
+        turnId: item.type === "turnArtifacts" ? item.turnId : turn?.id,
         turnTime: turn?.completedAt ?? turn?.startedAt,
       };
     });
@@ -1154,6 +1178,12 @@ export function TranscriptList(props: TranscriptListProps) {
           onActivityExpandedChange={setActivityExpanded}
           onOpenImage={props.onOpenImage}
           onToggle={toggleCommentaryGroup}
+        />
+      ) : item.type === "turnArtifacts" ? (
+        <TranscriptTurnArtifacts
+          artifacts={item.artifacts}
+          desktopApi={props.desktopApi}
+          onOpenInDetails={props.onOpenArtifactsInDetails}
         />
       ) : isRewindMarkerEntry(item.entry) && item.entry.type === "activity" ? (
         <TranscriptRewindMarker
@@ -1255,10 +1285,10 @@ export function TranscriptList(props: TranscriptListProps) {
         className="transcript-list__item"
         role="listitem"
         data-entry-id={
-          item.type === "workPhaseGroup" ? undefined : item.entry.id
+          item.type === "entry" ? item.entry.id : undefined
         }
         data-linked-message={
-          item.type !== "workPhaseGroup"
+          item.type === "entry"
           && item.entry.id === highlightedMessageId
             ? "true"
             : undefined
@@ -1269,7 +1299,7 @@ export function TranscriptList(props: TranscriptListProps) {
         }
       >
         {body}
-        {item.type !== "workPhaseGroup"
+        {item.type === "entry"
         && item.entry.id === openRewindMessageId
           ? rewindConfirmation
           : null}
@@ -1280,7 +1310,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.applications, stableDirectoryPaths, props.desktopApi, props.fileViewerContext,
     props.parentThreadId, props.parentThreadBackend, skills, props.subAgents, props.threadLinkSource,
     expandedCommentaryGroupIds, controlledExpandedActivityIds, setActivityExpanded, toggleCommentaryGroup,
-    props.onOpenImage, pendingLinkSource, launchedRecordById, onOpenStartedThread,
+    props.onOpenImage, props.onOpenArtifactsInDetails, pendingLinkSource, launchedRecordById, onOpenStartedThread,
     asyncQuestionReplies, props.sentAsyncQuestionAnswers, props.dismissedAsyncQuestionMessageIds,
     props.onAnswerAsyncQuestions, props.onAsyncQuestionsDismissedChange,
     undoableRewind, rewindUndo, rewindMessageIds, onOpenRewind, rewindDisabledReason,

@@ -81,7 +81,9 @@ function shape(items: TranscriptRenderItem[]): string[] {
   return items.map((item) =>
     item.type === "workPhaseGroup"
       ? `group[${item.label}](${item.entries.map((entry) => entry.id).join(",")})`
-      : `entry:${item.entry.id}`
+      : item.type === "turnArtifacts"
+        ? `artifacts:${item.turnId}:${item.artifacts.length}`
+        : `entry:${item.entry.id}`
   );
 }
 
@@ -89,7 +91,7 @@ function itemHolding(items: TranscriptRenderItem[], id: string): number {
   return items.findIndex((item) =>
     item.type === "workPhaseGroup"
       ? item.entries.some((entry) => entry.id === id)
-      : item.entry.id === id
+      : item.type === "entry" && item.entry.id === id
   );
 }
 

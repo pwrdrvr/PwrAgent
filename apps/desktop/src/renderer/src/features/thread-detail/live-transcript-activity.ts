@@ -809,6 +809,15 @@ export function buildLiveToolDetails(
           readToolArgument(item, "displayCommand")
         : undefined;
   const isExecFunctionCall = itemType === "functioncall" && toolName === "exec_command";
+  const artifactRecord = itemType === "dynamictoolcall" ? readRecord(item.artifact) : undefined;
+  const artifact =
+    artifactRecord
+    && typeof artifactRecord.url === "string"
+    && typeof artifactRecord.change === "string"
+      ? artifactRecord as AppServerThreadActivityDetail["artifact"]
+      : undefined;
+  const artifactUrl = itemType === "dynamictoolcall" ? readString(item, "artifactUrl") : undefined;
+  const usesDedicatedArtifactRow = Boolean(artifact && artifact.change !== "touched");
   const commandDetail =
     itemType === "commandexecution" || isExecFunctionCall
       ? buildLiveCommandDetail(item, command, elapsedMs)
@@ -816,7 +825,7 @@ export function buildLiveToolDetails(
         ? buildCollabAgentCommandDetail(item, toolName, readStringArray(item.receiverThreadIds))
         : itemType === "mcptoolcall"
           ? buildLiveMcpToolCommandDetail(item, toolName, elapsedMs)
-          : itemType === "dynamictoolcall"
+          : itemType === "dynamictoolcall" && !usesDedicatedArtifactRow
             ? buildLiveDynamicToolCommandDetail(item, toolName, elapsedMs)
         : undefined;
   const browserUse =
@@ -835,19 +844,27 @@ export function buildLiveToolDetails(
             ? "command"
           : itemType === "websearch" || toolName.startsWith("search_")
             ? "read"
-            : "command",
+            : artifact?.change === "read" || artifact?.change === "opened"
+              ? "read"
+              : artifact
+                ? "write"
+                : "command",
       label: [
-        browserUse
+        artifact
+          ? toolName
+          : browserUse
           ? formatCodexBrowserUseDetailLabel(browserUse, title)
           : buildLiveToolLabel(item, itemType, status, toolName),
         elapsedMs && !commandUsesDedicatedRenderer ? ` (${formatElapsedMs(elapsedMs)})` : "",
         query ? `: ${query}` : "",
         // A result one click away in the call's detail is not repeated in its label.
-        preview && !commandUsesDedicatedRenderer && !(itemType === "dynamictoolcall" && commandDetail)
+        preview && !commandUsesDedicatedRenderer && !usesDedicatedArtifactRow && !(itemType === "dynamictoolcall" && commandDetail)
           ? ` - ${preview}`
           : "",
       ].join(""),
       ...(itemType === "commandexecution" && typeof item.path === "string" ? { path: item.path } : {}),
+      ...(artifactUrl ? { url: artifactUrl } : {}),
+      ...(artifact ? { artifact } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(commandDetail ? { command: commandDetail } : {}),
       ...(browserUse ? { browserUse } : {}),
@@ -1137,7 +1154,15 @@ export function mergeActivityDetails(
         merged[existingIndex] = detail;
         continue;
       }
+      // A completed artifact call without command output owns the row so
+      // `item/started`'s generic tool command detail does not suppress the
+      // structured artifact work-row renderer until replay.
+      if (detail.artifact && !detail.command) {
+        merged[existingIndex] = detail;
+        continue;
+      }
       const command = mergeCommandDetail(existing?.command, detail.command);
+      const artifact = detail.artifact ?? existing?.artifact;
       const browserUse = detail.browserUse ?? existing?.browserUse;
       const guardianReview = detail.guardianReview ?? existing?.guardianReview;
       const imageGeneration = detail.imageGeneration ?? existing?.imageGeneration;
@@ -1152,6 +1177,7 @@ export function mergeActivityDetails(
             : detail.kind,
         label: preferSpecificActivityDetailLabel(existing?.label, detail.label),
         ...(command ? { command } : {}),
+        ...(artifact ? { artifact } : {}),
         ...(browserUse ? { browserUse } : {}),
         ...(guardianReview ? { guardianReview } : {}),
         ...(imageGeneration ? { imageGeneration } : {}),

@@ -100,7 +100,11 @@ describe("buildTranscriptRenderItems active-turn grouping properties", () => {
 
           // Every entry appears exactly once in its original order.
           const flattened = items.flatMap((item) =>
-            item.type === "workPhaseGroup" ? item.entries : [item.entry],
+            item.type === "workPhaseGroup"
+              ? item.entries
+              : item.type === "entry"
+                ? [item.entry]
+                : [],
           );
           expect(flattened).toEqual(entries);
 
@@ -459,10 +463,15 @@ function normalizeRenderItemShape(
           label: item.label,
           entryIds: item.entries.map((entry) => norm(entry.id)),
         }
-      : {
-          type: "entry" as const,
-          entryId: norm(item.entry.id),
-        },
+      : item.type === "turnArtifacts"
+        ? {
+            type: "turnArtifacts" as const,
+            turnId: item.turnId,
+          }
+        : {
+            type: "entry" as const,
+            entryId: norm(item.entry.id),
+          },
   );
 }
 

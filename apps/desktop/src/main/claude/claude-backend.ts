@@ -508,7 +508,7 @@ type RunningTurn = {
   /** Each successful file edit's diff, in order: the turn's live diff. */
   fileDiffs: string[];
   /** Each artifact tool call's action, by tool-use id: its result carries the page's link. */
-  artifactCalls: Map<string, string>;
+  artifactCalls: Map<string, { action: string; input: Record<string, unknown> }>;
   /** Only top-level REPL calls may expose their direct tools here. */
   codeToolUseIds: Set<string>;
   ending?: boolean;
@@ -3648,7 +3648,9 @@ export class ClaudeBackend {
           createdAt: Date.now(), turn: { id: turnId },
         };
         turn.entries.set(block.id, activity);
-        if (CLAUDE_ARTIFACT_TOOLS.has(block.name)) turn.artifactCalls.set(block.id, claudeArtifactAction(block.name, input));
+        if (CLAUDE_ARTIFACT_TOOLS.has(block.name)) {
+          turn.artifactCalls.set(block.id, { action: claudeArtifactAction(block.name, input), input });
+        }
         // A task this call starts can outlive the turn.
         live.toolRows.set(block.id, { entry: activity, turnId });
         await this.appendTurnEntries(threadId, turn, [activity]);
@@ -3700,15 +3702,24 @@ export class ClaudeBackend {
         const toolCall = entry.details[0].command?.source === "tool" ? entry.details[0] : undefined;
         // A successful publish links to its page, and a successful edit shows
         // its diff, instead of the tool's acknowledgement.
-        const artifactAction = turn.artifactCalls.get(block.tool_use_id);
-        const artifact = artifactAction !== undefined && !block.is_error
-          ? claudeArtifactResult(entry.details[0], artifactAction, message.tool_use_result) : undefined;
+        const artifactCall = turn.artifactCalls.get(block.tool_use_id);
+        const artifactAction = artifactCall?.action;
+        const artifact = artifactCall !== undefined && !block.is_error
+          ? claudeArtifactResult(entry.details[0], artifactCall.action, message.tool_use_result, artifactCall.input) : undefined;
         // An artifact result written for the model stays out of the row.
         const hideOutput = artifactAction !== undefined && !block.is_error
           && !claudeArtifactShowsOutput(artifactAction, message.tool_use_result);
         const edit = entry.details[0].kind === "write" && !block.is_error && artifactAction === undefined
           ? claudeFileDiff(message.tool_use_result, live.session.cwd) : undefined;
-        if (artifact) entry.summary = artifact.label;
+        if (artifact) {
+          entry.summary = artifact.label;
+          if (artifact.artifact) {
+            entry.artifacts = [{
+              ...artifact.artifact,
+              ...(typeof entry.createdAt === "number" ? { touchedAt: entry.createdAt } : {}),
+            }];
+          }
+        }
         // The invocation was recorded while the call ran; it takes the call's final status.
         entry.details = [{ ...artifact ?? entry.details[0], status: entry.status }, ...entry.details.slice(1)];
         if (command !== undefined) {
@@ -3739,7 +3750,10 @@ export class ClaudeBackend {
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.hasCompletedToolActivity = true;
         if (launchedTask) continue;
-        await this.emit({ method: "item/completed", params: { threadId, turnId, item: claudeActivityItem(entry, output, images) } });
+        await this.emit({
+          method: "item/completed",
+          params: { threadId, turnId, item: claudeActivityItem(entry, hideOutput ? undefined : output, images) },
+        });
       }
     }
   }
@@ -4529,6 +4543,8 @@ function claudeActivityItem(entry: AppServerThreadActivityEntry, output?: string
     ...(detail?.kind === "read" && detail.path
       ? { commandAction: "read" as const, arguments: { file_path: detail.path } }
       : args ? { arguments: args } : {}),
+    ...(detail?.url ? { artifactUrl: detail.url } : {}),
+    ...(detail?.artifact ? { artifact: detail.artifact } : {}),
     ...(contentItems.length ? { contentItems } : {}),
   };
 }

@@ -23,6 +23,10 @@ import {
   type AppServerThreadImagePart,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  createThreadArtifactsCollector,
+  type ThreadArtifactsCollector,
+} from "../thread-detail/thread-artifacts-collector";
 import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
 import {
@@ -757,15 +761,51 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       thread.forkSourceThreadId,
     ],
   );
+  const artifactsCollectorRef = useRef<ThreadArtifactsCollector>(undefined);
+  artifactsCollectorRef.current ??= createThreadArtifactsCollector();
+  const artifactsCollector = artifactsCollectorRef.current;
+  const artifacts = useMemo(
+    () =>
+      contextDemand
+        ? artifactsCollector.collect({ entries: session.entries })
+        : undefined,
+    [artifactsCollector, contextDemand, session.entries],
+  );
+  const contextOpen = Boolean(props.contextOpen);
+  const onToggleContext = props.onToggleContext;
+  const [artifactsRevealKey, setArtifactsRevealKey] = useState(0);
+  const prevContextOpenRef = useRef(contextOpen);
+  useEffect(() => {
+    if (prevContextOpenRef.current && !contextOpen) {
+      setArtifactsRevealKey(0);
+    }
+    prevContextOpenRef.current = contextOpen;
+  }, [contextOpen]);
+  const showArtifactsInDetails = useCallback(() => {
+    if (!contextOpen) {
+      onToggleContext(cardKey);
+    }
+    setArtifactsRevealKey((current) => current + 1);
+  }, [cardKey, contextOpen, onToggleContext]);
   const pricing = session.response?.pricing;
   useEffect(() => {
     if (!contextDemand) return;
     publishStarMapCardContext(cardKey, {
       activeTurnId: session.activeTurnId,
+      artifacts,
+      artifactsRevealKey,
       editedFileGroups,
       pricing,
     });
-  }, [cardKey, contextDemand, editedFileGroups, pricing, session.activeTurnId]);
+  }, [
+    artifacts,
+    artifactsRevealKey,
+    cardKey,
+    contextDemand,
+    editedFileGroups,
+    pricing,
+    session.activeTurnId,
+  ]);
   useEffect(() => () => clearStarMapCardContext(cardKey), [cardKey]);
 
   /**
@@ -2242,6 +2282,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             loading={session.loading}
             loadingMore={session.loadingMore}
             onLoadOlder={transcriptWindow.loadOlder}
+            onOpenArtifactsInDetails={showArtifactsInDetails}
             onOpenImage={setExpandedImage}
             pagination={transcriptWindow.visiblePagination}
             parentThreadId={thread.id}
