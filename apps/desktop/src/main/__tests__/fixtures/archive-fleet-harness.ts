@@ -139,13 +139,15 @@ export function buildFleetRegistry(fs: ArchiveFleetFs, fleet: Fleet, checkpoint:
     return { ...row, linkedDirectories: [toplevel ? worktree(cwd, toplevel) : { id: cwd, kind: "local" as const, label: "repo", path: cwd }] };
   }));
   const listPage = async (params: {
-    archived: boolean; cursor?: string; limit: number; checkpoint: () => Promise<void>;
+    archived: boolean; cwd?: string; cursor?: string; limit: number; checkpoint: () => Promise<void>;
     directoryObservations?: Map<string, Promise<unknown>>;
     directoryFilter?: (cwd: string | undefined) => Promise<boolean>;
     sortKey?: "created_at" | "updated_at";
   }) => {
     counts.providerPages += 1;
-    const all = [...fleet.rows.values()].filter((row) => row.archived === params.archived);
+    const all = [...fleet.rows.values()].filter((row) =>
+      row.archived === params.archived
+      && (!params.cwd || row.thread.projectKey === params.cwd));
     if (params.sortKey === "updated_at") all.sort((left, right) => right.updatedAt - left.updatedAt);
     const offset = Number(params.cursor ?? 0);
     const page = all.slice(offset, offset + params.limit);
@@ -161,7 +163,9 @@ export function buildFleetRegistry(fs: ArchiveFleetFs, fleet: Fleet, checkpoint:
       row.updatedAt = (clock += 1);
       return { threadId };
     }),
-    listThreads: vi.fn(async () => { throw new Error("Aggregate discovery is outside the archive budget."); }),
+    listThreads: vi.fn(async (_params?: { archived?: boolean; enrichDirectories?: boolean }): Promise<AppServerThreadSummary[]> => {
+      throw new Error("Aggregate discovery is outside the archive budget.");
+    }),
     listArchiveCleanupThreadsPage: vi.fn(listPage),
     archiveCleanupRecencyReads: true,
     readArchiveCleanupThreadSummary: vi.fn(async (threadId: string) => {

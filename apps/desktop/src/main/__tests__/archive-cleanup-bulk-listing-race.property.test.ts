@@ -1,0 +1,518 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fc from "fast-check";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
+import { registryModules } from "../app-server/backend-registry-wiring";
+import { ARCHIVE_CLEANUP_PAUSE_MS } from "../app-server/archive-cleanup-queue";
+import type { ClaudeSession } from "../claude/claude-session-store";
+import type { ArchiveCleanupCheckpointStore } from "../state/archive-cleanup-checkpoint";
+import { buildFleetRegistry, raw, worktree, type Fleet } from "./fixtures/archive-fleet-harness";
+
+const fsModel = vi.hoisted(() => ({
+  removed: new Set<string>(),
+  aliases: new Map<string, string>(),
+  realpathCalls: 0,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const path = await import("node:path");
+  const toModel = (value: string) => process.platform === "win32"
+    ? value.replace(/^[A-Za-z]:/, "").replace(/\\/g, "/").toLowerCase() : value;
+  const toNative = (value: string) => process.platform === "win32" ? path.resolve(value) : value;
+  const resolveAlias = (value: string) => {
+    for (const [alias, target] of fsModel.aliases) {
+      if (value === alias || value.startsWith(alias + "/")) return target + value.slice(alias.length);
+    }
+    return value;
+  };
+  return {
+    ...actual,
+    realpath: vi.fn(async (filePath: Parameters<typeof actual.realpath>[0]) => {
+      if (typeof filePath === "string" && toModel(filePath).startsWith("/contrived")) {
+        fsModel.realpathCalls += 1;
+        const resolved = resolveAlias(toModel(filePath));
+        if (fsModel.removed.has(resolved)) throw Object.assign(new Error("Removed"), { code: "ENOENT" });
+        return toNative(resolved);
+      }
+      return await actual.realpath(filePath);
+    }),
+    stat: vi.fn(async (filePath: Parameters<typeof actual.stat>[0], options?: Parameters<typeof actual.stat>[1]) => {
+      if (typeof filePath === "string" && toModel(filePath).startsWith("/contrived")) {
+        if (fsModel.removed.has(resolveAlias(toModel(filePath)))) throw Object.assign(new Error("Removed"), { code: "ENOENT" });
+        return { isDirectory: () => true } as Awaited<ReturnType<typeof actual.stat>>;
+      }
+      return await actual.stat(filePath, options);
+    }),
+  };
+});
+
+const registryLog = vi.hoisted(() => ({ debug() {}, info() {}, warn() {}, error() {} }));
+vi.mock("../log", () => ({ getMainLogger: () => registryLog }));
+vi.mock("../app-server/worktree-container-service", () => ({ WorktreeContainerService: class {
+  async containerPath(): Promise<undefined> { return undefined; }
+  comparisonPaths(containerPath: string): string[] { return [containerPath]; }
+  worktreeComparisonPaths(worktreePath: string): string[] { return [worktreePath]; }
+} }));
+vi.mock("../app-server/thread-assets", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../app-server/thread-assets")>(),
+  deleteThreadAssets: vi.fn(async () => {}),
+}));
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+  vi.useRealTimers();
+});
+
+function createMemoryCheckpoint(): ArchiveCleanupCheckpointStore {
+  return {
+    save: vi.fn(),
+    recover: vi.fn(() => []),
+  } as unknown as ArchiveCleanupCheckpointStore;
+}
+
+type Step =
+  | { kind: "startList"; enriched: boolean }
+  | { kind: "finishList" }
+  | { kind: "archiveNext"; emitProviderArchived: boolean }
+  | { kind: "tickPacer"; steps: number }
+  | { kind: "staleObserve"; targetIndex: number; enriched: boolean }
+  | { kind: "externalRestore"; targetIndex: number };
+
+const stepArb: fc.Arbitrary<Step> = fc.oneof(
+  fc.record({ kind: fc.constant("startList" as const), enriched: fc.boolean() }),
+  fc.constant({ kind: "finishList" as const }),
+  fc.record({ kind: fc.constant("archiveNext" as const), emitProviderArchived: fc.boolean() }),
+  fc.record({ kind: fc.constant("tickPacer" as const), steps: fc.integer({ min: 1, max: 3 }) }),
+  fc.record({ kind: fc.constant("externalRestore" as const), targetIndex: fc.integer({ min: 0, max: 11 }) }),
+);
+
+type Scenario = {
+  targetCount: number;
+  unrelatedCount: number;
+  steps: Step[];
+};
+
+const scenarioArb: fc.Arbitrary<Scenario> = fc.record({
+  targetCount: fc.integer({ min: 3, max: 12 }),
+  unrelatedCount: fc.integer({ min: 2, max: 10 }),
+  steps: fc.array(stepArb, { minLength: 6, maxLength: 28, size: "max" }),
+});
+
+type CompletionRecord = {
+  threadId: string;
+  error?: string;
+  cleanup: Array<{ removedWorktree: boolean; skippedReason?: string; error?: string; worktreePath?: string }>;
+};
+
+async function replay(scenario: Scenario) {
+  vi.useFakeTimers();
+  fsModel.removed.clear();
+  fsModel.aliases.clear();
+  const fleet: Fleet = {
+    rows: new Map(),
+    overlays: new Map<string, ThreadOverlayState>(),
+    targets: [],
+    checkouts: new Set(),
+  };
+  const targetIds: string[] = [];
+  for (let index = 0; index < scenario.targetCount; index += 1) {
+    const id = `settled-${index}`;
+    const wt = `/contrived/worktrees/${id}`;
+    targetIds.push(id);
+    fleet.targets.push(id);
+    fleet.checkouts.add(wt);
+    fleet.rows.set(id, { thread: raw(id, wt, 1_000 + index), archived: false, updatedAt: 1_000 + index });
+  }
+  for (let index = 0; index < scenario.unrelatedCount; index += 1) {
+    const id = `unrelated-${index}`;
+    const cwd = `/contrived/projects/${id}`;
+    fleet.rows.set(id, { thread: raw(id, cwd, 500 + index), archived: false, updatedAt: 500 + index });
+  }
+
+  const removals: Array<{ checkout: string; users: string[]; threadId: string }> = [];
+  const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint(), {
+    onRemove: (checkout, params) => {
+      const users = [...fleet.rows].filter(([, row]) => !row.archived && row.thread.projectKey === checkout).map(([id]) => id);
+      removals.push({ checkout, users, threadId: params.threadId });
+    },
+  });
+
+  // Wire `listThreads` to snapshot active rows when called and pause until `finishList` releases it,
+  // reproducing a sidebar/navigation refresh that starts before an archive and finishes after it.
+  const parkedLists: Array<{ release: () => void; promise: Promise<AppServerThreadSummary[]> }> = [];
+  fixture.client.listThreads.mockImplementation((params?: { archived?: boolean; enrichDirectories?: boolean }) => {
+    const archived = params?.archived === true;
+    const enriched = params?.enrichDirectories !== false;
+    const snapshot = [...fleet.rows.values()]
+      .filter((row) => row.archived === archived)
+      .map((row) => {
+        const cwd = row.thread.projectKey;
+        const isWt = cwd?.startsWith("/contrived/worktrees/");
+        return {
+          ...row.thread,
+          updatedAt: row.updatedAt,
+          linkedDirectories: cwd
+            ? [enriched && isWt ? worktree(cwd, cwd) : { id: cwd, kind: "local" as const, label: "repo", path: cwd }]
+            : [],
+        };
+      });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const result = gate.then(() => snapshot);
+    parkedLists.push({ release, promise: result });
+    return result;
+  });
+
+  const completions = new Map<string, CompletionRecord>();
+  fixture.registry.onEvent((event: AgentEvent) => {
+    if (event.notification.method !== "thread/archiveCleanup/completed") return;
+    const params = event.notification.params as CompletionRecord;
+    completions.set(params.threadId, params);
+  });
+
+  const coordinator = registryModules(fixture.registry).threadArchiveCoordinator;
+  const archivedIds: string[] = [];
+  const externallyRestoredIds = new Set<string>();
+  const pendingListCalls: Promise<unknown>[] = [];
+  let nextTarget = 0;
+  let externalRestoreClock = 2_000_000;
+
+  const advancePacerSteps = async (steps: number) => {
+    for (let index = 0; index < steps; index += 1) {
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+    }
+  };
+
+  try {
+    for (const step of scenario.steps) {
+      if (step.kind === "startList") {
+        const call = fixture.registry.listThreads({
+          backend: "codex",
+          archived: false,
+          callerReason: "navigation-snapshot",
+          enrichDirectories: step.enriched,
+          forceRefresh: true,
+        });
+        pendingListCalls.push(call);
+        // Let the registry reach `client.listThreads` and take its pre-archive snapshot.
+        await Promise.resolve();
+        await Promise.resolve();
+      } else if (step.kind === "finishList") {
+        const parked = parkedLists.shift();
+        if (parked) {
+          parked.release();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        }
+      } else if (step.kind === "archiveNext") {
+        if (nextTarget >= targetIds.length) continue;
+        const threadId = targetIds[nextTarget++]!;
+        await fixture.registry.archiveThread({ backend: "codex", threadId, backgroundCleanup: true });
+        archivedIds.push(threadId);
+        if (step.emitProviderArchived) {
+          await fixture.receiveProviderNotification({ method: "thread/archived", params: { threadId } });
+        }
+      } else if (step.kind === "tickPacer") {
+        await advancePacerSteps(step.steps);
+      } else if (step.kind === "staleObserve") {
+        const id = targetIds[step.targetIndex % targetIds.length]!;
+        const row = fleet.rows.get(id)!;
+        const cwd = row.thread.projectKey!;
+        coordinator.observeActiveThreadWorkspace(
+          {
+            ...row.thread,
+            updatedAt: row.updatedAt,
+            linkedDirectories: [step.enriched ? worktree(cwd, cwd) : { id: cwd, kind: "local", label: "repo", path: cwd }],
+          },
+          step.enriched,
+        );
+      } else if (step.kind === "externalRestore") {
+        const id = targetIds[step.targetIndex % targetIds.length]!;
+        const row = fleet.rows.get(id)!;
+        if (!row.archived) continue;
+        // Externally restore only if its cleanup has not already completed removal.
+        if (completions.has(id) || fsModel.removed.has(row.thread.projectKey!)) continue;
+        // Codex `thread/unarchive` advances `updated_at` (protocol-captured behavior
+        // relied upon by `readArchiveFleetCodexDelta`).
+        row.archived = false;
+        row.updatedAt = (externalRestoreClock += 1);
+        externallyRestoredIds.add(id);
+      }
+    }
+
+    // Archive any remaining targets sequentially, as bulk Archive Settled does.
+    while (nextTarget < targetIds.length) {
+      const threadId = targetIds[nextTarget++]!;
+      await fixture.registry.archiveThread({ backend: "codex", threadId, backgroundCleanup: true });
+      archivedIds.push(threadId);
+    }
+
+    // Release any still-parked lists while cleanups drain.
+    while (parkedLists.length > 0) {
+      parkedLists.shift()!.release();
+      await advancePacerSteps(1);
+    }
+    await Promise.all(pendingListCalls);
+
+    // Drain every background cleanup to completion.
+    const expectedCompletions = archivedIds.length;
+    const maxTicks = Math.max(500, expectedCompletions * 6);
+    for (let guard = 0; guard < maxTicks && completions.size < expectedCompletions; guard += 1) {
+      await advancePacerSteps(1);
+    }
+    expect(completions.size).toBe(expectedCompletions);
+
+    // Safety oracle: no removal may ever happen while an active provider row uses the checkout.
+    for (const removal of removals) {
+      expect(removal.users, `removed ${removal.checkout} while active users held it`).toEqual([]);
+    }
+
+    // Liveness & fidelity oracle: every thread that remained archived in the provider must
+    // complete cleanup without "Archived thread metadata was not found..." and remove its worktree.
+    for (const id of archivedIds) {
+      const completion = completions.get(id)!;
+      const wt = `/contrived/worktrees/${id}`;
+      if (externallyRestoredIds.has(id)) {
+        expect(fsModel.removed.has(wt), `externally restored ${id} worktree must be kept`).toBe(false);
+        continue;
+      }
+      expect(completion.error, `${id} cleanup error`).toBeUndefined();
+      expect(completion.cleanup, `${id} cleanup results`).toHaveLength(1);
+      expect(completion.cleanup[0]!.skippedReason, `${id} skippedReason`).toBeUndefined();
+      expect(completion.cleanup[0]!.error, `${id} worktree error`).toBeUndefined();
+      expect(completion.cleanup[0]!.removedWorktree, `${id} removedWorktree`).toBe(true);
+      expect(fsModel.removed.has(wt), `${id} worktree removed`).toBe(true);
+    }
+  } finally {
+    await fixture.registry.close();
+  }
+}
+
+describe("bulk archive background cleanup with overlapping active listings", () => {
+  // Pinned regression: in-flight unenriched active listThreads resolves after queued threads are
+  // already indexed as archived in ArchiveFleetIndex.
+  it("completes cleanup when an in-flight active listThreads resolves after queued threads are indexed as archived", async () => {
+    await replay({
+      targetCount: 10,
+      unrelatedCount: 4,
+      steps: [
+        // Archive targets 0 and 1, then advance the pacer so the fleet index finishes building
+        // (target 0 completes while target 1 keeps the batch alive).
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 10 },
+        // Start an active listThreads while targets 2..9 are still active.
+        { kind: "startList", enriched: false },
+        // Archive targets 2..9 sequentially (> ARCHIVE_CLEANUP_CONCURRENCY=4), then let workers
+        // flush the dirty "archived" marks into the fleet index while later targets are still queued.
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 4 },
+        // Now the stale listThreads resolves containing targets 2..9 as active!
+        { kind: "finishList" },
+      ],
+    });
+  });
+
+  // Pinned regression: direct stale active observation arrives for a queued thread that is still
+  // archived in the provider (verifies provider-checked membership in ArchiveCleanupInventory).
+  it("completes cleanup when a stale direct active observation arrives for a queued thread that is still archived in the provider", async () => {
+    await replay({
+      targetCount: 10,
+      unrelatedCount: 3,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 10 },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 4 },
+        // settled-7 is archived and already in the fleet index, still waiting for a cleanup worker.
+        { kind: "staleObserve", targetIndex: 7, enriched: true },
+      ],
+    });
+  });
+
+  // Pinned shrunk counterexample (seed 1280647387): stale active observation arrives mid-flight
+  // while settled-0 is between initial metadata discovery and its worktree revision refresh.
+  it("completes cleanup when a stale active observation arrives mid-flight during a cleanup job", async () => {
+    await replay({
+      targetCount: 3,
+      unrelatedCount: 2,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 3 },
+        { kind: "tickPacer", steps: 2 },
+        { kind: "tickPacer", steps: 1 },
+        { kind: "tickPacer", steps: 1 },
+        { kind: "staleObserve", targetIndex: 0, enriched: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "externalRestore", targetIndex: 1 },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "startList", enriched: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+      ],
+    });
+  });
+
+  // Pinned shrunk counterexample (seed -991992489): an in-flight enriched active listThreads
+  // resolves while settled-1 is in removal admission; it must not write stale directory overlays
+  // onto settled-1 and abort its removal admission.
+  it("does not reconcile stale directory overlays onto an archiving thread during removal admission", async () => {
+    await replay({
+      targetCount: 3,
+      unrelatedCount: 2,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 3 },
+        { kind: "tickPacer", steps: 2 },
+        { kind: "tickPacer", steps: 2 },
+        { kind: "startList", enriched: true },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 3 },
+        { kind: "tickPacer", steps: 3 },
+        { kind: "startList", enriched: false },
+        { kind: "startList", enriched: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+      ],
+    });
+  });
+
+  // Safety oracle: a thread genuinely restored externally (with an old updatedAt) and observed by
+  // a fresh active listThreads started after archive must still keep its worktree.
+  it("keeps the worktree when a thread is genuinely restored externally and revealed by a fresh active listing", async () => {
+    await replay({
+      targetCount: 6,
+      unrelatedCount: 3,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        // Externally restore settled-5 before its queued cleanup reaches worktree removal.
+        { kind: "externalRestore", targetIndex: 5 },
+        // A fresh active listThreads starts AFTER the archive and reveals settled-5 as active.
+        { kind: "startList", enriched: false },
+        { kind: "finishList" },
+      ],
+    });
+  });
+
+  // Large-batch overflow regression (> ARCHIVE_CLEANUP_QUEUE_LIMIT = 256): mirrors bulk Archive
+  // Settled where late threads sit in archiveCleanupOverflow while earlier workers index them as
+  // archived and overlapping active listThreads calls resolve.
+  it("completes cleanup for a bulk batch past the 256-slot queue limit with overlapping active listings", async () => {
+    await replay({
+      targetCount: 270,
+      unrelatedCount: 8,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 15 },
+        { kind: "startList", enriched: false },
+        ...Array.from({ length: 20 }, () => ({ kind: "archiveNext" as const, emitProviderArchived: false })),
+        // Let a worker flush the dirty archived marks for settled-2..21 into the fleet index
+        // before the overlapping pre-archive listThreads resolves.
+        { kind: "tickPacer", steps: 30 },
+        { kind: "finishList" },
+        { kind: "startList", enriched: true },
+        ...Array.from({ length: 248 }, () => ({ kind: "archiveNext" as const, emitProviderArchived: false })),
+        { kind: "tickPacer", steps: 6 },
+        { kind: "finishList" },
+      ],
+    });
+  });
+
+  // Backend coverage: a stale direct active observation on a Claude thread still archived in
+  // ClaudeSessionStore must verify against Claude's listing rather than flipping it to active.
+  it("verifies stale active observations against the Claude provider before flipping archived membership", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const claudeId = "11111111-1111-4111-8111-111111111111";
+    const claudeWt = "/contrived/worktrees/claude-target";
+    const codexSeeds = Array.from({ length: 6 }, (_, index) => `codex-seed-${index}`);
+    const fleet: Fleet = {
+      rows: new Map(codexSeeds.map((id, index) => [id, { thread: raw(id, `/contrived/worktrees/${id}`, 1_000 + index), archived: false, updatedAt: 1_000 + index }])),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: codexSeeds,
+      checkouts: new Set([...codexSeeds.map((id) => `/contrived/worktrees/${id}`), claudeWt]),
+    };
+    const sessions: ClaudeSession[] = [
+      { cwd: claudeWt, thread: { ...raw(claudeId, claudeWt, 1_000), source: "claude", linkedDirectories: [worktree(claudeWt, claudeWt)] } },
+    ];
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint());
+    vi.spyOn(fixture.claudeStore, "changeToken").mockResolvedValue("steady");
+    vi.spyOn(fixture.claudeStore, "withMutation").mockImplementation(async (_id, work) => await work());
+    vi.mocked(fixture.claudeStore.list).mockImplementation(async () => sessions);
+    vi.spyOn(fixture.claudeStore, "read").mockImplementation(async (threadId) => {
+      const entry = sessions.find((item) => item.thread.id === threadId);
+      if (!entry) throw new Error(`Claude session not found: ${threadId}`);
+      return entry;
+    });
+    vi.spyOn(fixture.claudeStore, "save").mockImplementation(async (session) => {
+      const index = sessions.findIndex((item) => item.thread.id === session.thread.id);
+      if (index >= 0) sessions[index] = session;
+      else sessions.push(session);
+    });
+    const completions = new Map<string, CompletionRecord>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method !== "thread/archiveCleanup/completed") return;
+      const params = event.notification.params as CompletionRecord;
+      completions.set(params.threadId, params);
+    });
+    const coordinator = registryModules(fixture.registry).threadArchiveCoordinator;
+    try {
+      // Queue 6 Codex threads (> ARCHIVE_CLEANUP_CONCURRENCY=4) ahead of claudeId, let the
+      // fleet index build with claudeId archived, then inject a stale active observation while
+      // claudeId is still waiting for a cleanup worker.
+      for (const id of codexSeeds) {
+        await fixture.registry.archiveThread({ backend: "codex", threadId: id, backgroundCleanup: true });
+      }
+      await fixture.registry.archiveThread({ backend: "claude", threadId: claudeId, backgroundCleanup: true });
+      for (let tick = 0; tick < 8; tick += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(completions.has(claudeId)).toBe(false);
+      coordinator.observeActiveThreadWorkspace(
+        { ...raw(claudeId, claudeWt, 1_000), source: "claude", linkedDirectories: [worktree(claudeWt, claudeWt)] },
+        true,
+      );
+      for (let guard = 0; guard < 200 && !completions.has(claudeId); guard += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      const result = completions.get(claudeId);
+      expect(result?.error).toBeUndefined();
+      expect(result?.cleanup[0]?.skippedReason).toBeUndefined();
+      expect(result?.cleanup[0]?.removedWorktree).toBe(true);
+      expect(fsModel.removed.has(claudeWt)).toBe(true);
+    } finally {
+      await fixture.registry.close();
+    }
+  });
+
+  it("property: bulk background archive cleanups never misclassify still-archived threads as active under interleaved listings and restores", async () => {
+    await fc.assert(fc.asyncProperty(scenarioArb, replay), {
+      numRuns: Number(process.env.MBT_RUNS ?? 5),
+    });
+  });
+});

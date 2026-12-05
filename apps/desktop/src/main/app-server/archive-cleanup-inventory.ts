@@ -370,7 +370,9 @@ export class ArchiveCleanupInventory {
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);
     const existing = index.get(key);
     if (!existing || existing.archived) {
-      index.markDirty(key, "active");
+      // A sidebar listing can arrive late or from a cached snapshot; verify
+      // active membership with the provider rather than overwriting an archive.
+      index.markDirty(key, "observed-active");
       return;
     }
     const normalizedPaths = paths.map(normalizeWorktreePathForComparison);
@@ -526,8 +528,9 @@ export class ArchiveCleanupInventory {
         continue;
       }
       let archived = membership ? membership === "archived" : prior?.archived ?? false;
+      const verifyObservedActive = changes.has("observed-active") && membership !== "active";
       // Archive membership and overlay links do not move the provider's cwd.
-      let base = changes.has("provider") || !prior ? undefined : prior.base;
+      let base = verifyObservedActive || changes.has("provider") || !prior ? undefined : prior.base;
       if (!base) {
         if (isAcpBackendId(backend)) {
           const session = this.context.providers.acp.getSession(backend, threadId);
@@ -536,12 +539,15 @@ export class ArchiveCleanupInventory {
           base = session ? this.context.providers.acp.sessionToThreadSummary(session)
             : { id: threadId, source: backend, title: "", titleSource: "explicit", linkedDirectories: [] };
           if (session) archived = Boolean(session.archivedAt);
+          else if (verifyObservedActive) archived = false;
         } else if (backend === "claude") {
           if (!claude) {
             claude = new Map();
             for (const isArchived of [false, true]) {
               await checkpoint();
-              for (const thread of await this.context.providers.claude.listThreads({ archived: isArchived })) claude.set(thread.id, { thread, archived: isArchived });
+              for (const thread of await this.context.providers.claude.listThreads({ archived: isArchived })) {
+                if (!claude.has(thread.id)) claude.set(thread.id, { thread, archived: isArchived });
+              }
             }
           }
           const found = claude.get(threadId);
@@ -554,8 +560,10 @@ export class ArchiveCleanupInventory {
           archived = found.archived;
         } else if (backend === "codex") {
           const pending = this.host().pendingStartedThreads.get(key);
-          if (pending && !archived) base = pending;
-          else if (this.context.providers.codex.readArchiveCleanupThreadSummary) {
+          if (pending && (!archived || verifyObservedActive)) {
+            base = pending;
+            archived = false;
+          } else if (this.context.providers.codex.readArchiveCleanupThreadSummary) {
             // An unreadable owner protects every checkout until it is read.
             // The fleet index stores identity-only rows; related scopes are
             // enriched during admission in `buildArchiveFleetLists`.
@@ -563,6 +571,28 @@ export class ArchiveCleanupInventory {
               ? this.context.providers.codex.readArchiveCleanupThreadSummary(threadId, checkpoint, { directoryFilter: async () => false })
               : this.context.providers.codex.readArchiveCleanupThreadSummary(threadId, checkpoint)).catch(() => undefined)
               ?? { id: threadId, source: "codex", title: "", titleSource: "explicit", linkedDirectories: [] };
+            if (verifyObservedActive) {
+              const cwd = base.projectKey;
+              if (!cwd || !this.context.providers.codex.listArchiveCleanupThreadsPage) {
+                index.requestRebuild("observed active thread without workspace cwd");
+                return;
+              }
+              await checkpoint();
+              const page = await this.context.providers.codex.listArchiveCleanupThreadsPage({
+                archived: false, cwd, limit: 100, checkpoint, directoryFilter: async () => false,
+              });
+              const activeRow = page.threads.find((row) => row.id === threadId);
+              if (activeRow) {
+                base = activeRow;
+                archived = false;
+              } else if (page.nextCursor?.trim()) {
+                index.requestRebuild("observed active thread outside bounded workspace read");
+                return;
+              } else if (!prior?.archived && membership !== "archived") {
+                index.requestRebuild("observed active thread missing from workspace active list");
+                return;
+              }
+            }
           } else {
             index.requestRebuild("provider row reads unavailable");
             return;
