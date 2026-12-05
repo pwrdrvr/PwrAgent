@@ -18,7 +18,7 @@ const DAY_MS = 86_400_000;
 /** The most settled roots one Archive Settled pass reads and plans. */
 export const ARCHIVE_SETTLED_MAX_ROOTS = 1_000;
 
-export type ArchiveSettledAgeOptionId = "7d" | "14d" | "30d" | "all";
+export type ArchiveSettledAgeOptionId = "1d" | "3d" | "7d" | "30d" | "all";
 
 export type ArchiveSettledAgeOption = {
   id: ArchiveSettledAgeOptionId;
@@ -33,8 +33,9 @@ export type ArchiveSettledAgeOption = {
 };
 
 export const ARCHIVE_SETTLED_AGE_OPTIONS: readonly ArchiveSettledAgeOption[] = [
+  { id: "1d", label: "older than 1 day", menuLabel: "Older than 1 day…", days: 1, minAgeMs: DAY_MS },
+  { id: "3d", label: "older than 3 days", menuLabel: "Older than 3 days…", days: 3, minAgeMs: 3 * DAY_MS },
   { id: "7d", label: "older than 7 days", menuLabel: "Older than 7 days…", days: 7, minAgeMs: 7 * DAY_MS },
-  { id: "14d", label: "older than 14 days", menuLabel: "Older than 14 days…", days: 14, minAgeMs: 14 * DAY_MS },
   { id: "30d", label: "older than 30 days", menuLabel: "Older than 30 days…", days: 30, minAgeMs: 30 * DAY_MS },
   { id: "all", label: "all settled", menuLabel: "All settled…" },
 ];
