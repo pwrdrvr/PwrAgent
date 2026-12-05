@@ -3180,12 +3180,9 @@ function DesktopAppShell(props: {
   const canMaintainThreads = Boolean(desktopApi?.scanThreadMaintenance) && !readRendererFederationTarget();
   // Archive Settled runs as part of Thread Maintenance. Its run lives in
   // App, so closing, minimizing or changing tabs never drops one still archiving.
-  const settledRun = useThreadMaintenanceArchiveSettled({
-    threadMaintenance, canMaintainThreads, loadedThreads: navigation.threads, directories: navigation.directories,
-    backends: windowBackendSummaries.backends, remoteBackends: remoteSidebarBackends,
-    archiveThreads: navigation.archiveThreads, cleanup: navigation.archiveCleanupProgress,
-  });
-  const openThreadMaintenance = settledRun.openThreadMaintenance;
+  const settledRun = useThreadMaintenanceArchiveSettled(
+    threadMaintenance, canMaintainThreads, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
+  const { openThreadMaintenance } = settledRun;
   useEffect(() => {
     if (!canMaintainThreads || !desktopApi?.onOpenThreadMaintenanceRequested) return;
     return desktopApi.onOpenThreadMaintenanceRequested((request) => {
@@ -5307,9 +5304,7 @@ function DesktopAppShell(props: {
                 onDismiss: navigation.dismissArchiveCleanupSummaryNotice,
               },
               {
-                // An Archive Settled run draws this progress in its own view
-                // and notice, so one batch never shows two cards.
-                notice: settledRun.cleanupNoticeHidden ? undefined : navigation.archiveCleanupProgressNotice,
+                notice: settledRun.cleanupNotice,
                 onDismiss: navigation.dismissArchiveCleanupProgressNotice,
               },
               {

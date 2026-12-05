@@ -17,6 +17,7 @@ import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog
 import { ArchiveSettledLedger, type ArchiveSettledRunView } from "./archive-settled-run";
 import type { ArchiveCleanupProgress } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ArchiveCleanupSlots } from "../../lib/archive-cleanup-notice";
+import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import type { ThreadMaintenanceLaunchRequest, ThreadMaintenanceSessionController } from "./thread-maintenance-session";
 
 /** The owner's cleanup queue, as the archive cleanup notice draws it. */
@@ -214,21 +215,27 @@ export function archiveSettledArchiving(state: ArchiveSettledState): boolean {
  * and the dialog's `settled` prop. Kept out of the app shell so the shell
  * stays inside its render-function budget.
  */
-export function useThreadMaintenanceArchiveSettled(params: {
-  threadMaintenance: ThreadMaintenanceSessionController;
-  canMaintainThreads: boolean;
-  loadedThreads: readonly NavigationThreadSummary[];
-  directories: readonly { key: string; kind: string; label: string }[];
-  backends: readonly BackendSummary[];
-  remoteBackends?: ReadonlyMap<string, readonly BackendSummary[]>;
-  archiveThreads?: (threads: NavigationThreadSummary[], options?: ArchiveThreadOptions) => Promise<ArchivedThreadRef[]>;
-  cleanup?: ArchiveSettledCleanup;
-}) {
-  const { threadMaintenance, canMaintainThreads } = params;
-  const canArchive = useMemo(
-    () => settledThreadArchivable(params.backends, params.remoteBackends),
-    [params.backends, params.remoteBackends],
-  );
+export function useThreadMaintenanceArchiveSettled(
+  threadMaintenance: ThreadMaintenanceSessionController,
+  canMaintainThreads: boolean,
+  /** The shell's thread navigation, passed whole to keep the shell small. */
+  navigation: {
+    threads: readonly NavigationThreadSummary[];
+    directories: readonly { key: string; kind: string; label: string }[];
+    archiveThreads?: (threads: NavigationThreadSummary[], options?: ArchiveThreadOptions) => Promise<ArchivedThreadRef[]>;
+    archiveCleanupProgress?: ArchiveSettledCleanup;
+    archiveCleanupProgressNotice?: AppNoticeToastNotice;
+  },
+  backends: readonly BackendSummary[],
+  remoteBackends?: ReadonlyMap<string, readonly BackendSummary[]>,
+) {
+  const params = {
+    loadedThreads: navigation.threads,
+    directories: navigation.directories,
+    archiveThreads: navigation.archiveThreads,
+    cleanup: navigation.archiveCleanupProgress,
+  };
+  const canArchive = useMemo(() => settledThreadArchivable(backends, remoteBackends), [backends, remoteBackends]);
   // The shell's Undo is declared after this hook; it is read when a run ends.
   const offerArchiveUndoRef = useRef<(archived: ArchivedThreadRef[], details: { title?: string }) => void>(undefined);
   const archiveSettled = useArchiveSettledRun({
@@ -280,8 +287,9 @@ export function useThreadMaintenanceArchiveSettled(params: {
   };
   return {
     archiveSettled, openThreadMaintenance, offerArchiveUndoRef, dialogSettled,
-    /** The run draws the cleanup queue itself, so its own card stays hidden. */
-    cleanupNoticeHidden: archiveSettledBusy(archiveSettled.state),
+    /** The cleanup card, hidden while the run draws the queue itself, so one
+     * batch never shows two cards. */
+    cleanupNotice: archiveSettledBusy(archiveSettled.state) ? undefined : navigation.archiveCleanupProgressNotice,
     noticeProps: { settled: archiveSettled, ...(params.cleanup ? { cleanup: params.cleanup } : {}) },
   };
 }
