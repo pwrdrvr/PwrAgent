@@ -62,8 +62,12 @@ export async function seedFactoryBoard(homeRoot: string) {
   return { worktree, head, base, mergeBase };
 }
 
-/** Opens Factory from View, then picks Aster from the picker a first run opens with. */
-export async function openFactoryBoard(app: { window: Page; electronApp: ElectronApplication }, entry: "menu" | "sidebar" = "menu") {
+/** Opens Factory from View or sidebar, selects Aster in the scope menu, and opens Board view. */
+export async function openFactoryBoard(
+  app: { window: Page; electronApp: ElectronApplication },
+  entry: "menu" | "sidebar" = "menu",
+  options?: { scope?: "all" | "aster"; homeView?: "queue" | "board" | "backlog" },
+) {
   const sidebarButton = app.window.getByRole("button", { name: "Open Factory", exact: true });
   if (entry === "sidebar") await expect(sidebarButton).toBeVisible();
   const [factory] = await Promise.all([
@@ -73,10 +77,18 @@ export async function openFactoryBoard(app: { window: Page; electronApp: Electro
   await expect(factory).toHaveURL(/#factory$/);
   // The titlebar names Factory; the board heading is visually hidden for screen readers.
   await expect(factory.getByRole("heading", { name: "Factory board" })).toBeAttached();
-  const picker = factory.getByRole("dialog", { name: "Project picker", exact: true });
-  await picker.getByRole("option", { name: /^Aster\b/ }).click();
-  await expect(factory.getByRole("button", { name: "Project: Aster", exact: true })).toBeVisible();
-  await expect(factory.getByText(`${factoryRepositoryOwner}/${factoryRepositoryName}`, { exact: true })).toBeVisible();
+  const scopeTrigger = factory.getByTestId("factory-scope");
+  await expect(scopeTrigger).toBeVisible();
+  if ((options?.scope ?? "aster") === "aster") {
+    await scopeTrigger.click();
+    await factory.getByRole("menuitemradio", { name: /^Aster\b/ }).click();
+    await expect(scopeTrigger).toContainText("Aster");
+  }
+  const homeView = options?.homeView ?? "board";
+  if (homeView !== "queue") {
+    const tabName = homeView === "board" ? /^Board/ : /^Backlog/;
+    await factory.getByTestId("factory-views").getByRole("tab", { name: tabName }).click();
+  }
   return factory;
 }
 

@@ -62,11 +62,11 @@ function heldReads() {
 
 /** The rows that sit above the board and so decide where it starts. */
 function chromeAboveBoard(): string[] {
-  const screenRoot = document.querySelector(".factory-screen");
+  const screenRoot = document.querySelector(".factory-v3-shell");
   if (!screenRoot) throw new Error("Factory screen is not mounted.");
   const rows: string[] = [];
   for (const child of Array.from(screenRoot.children)) {
-    if (child.classList.contains("factory-workspace")) break;
+    if (child.classList.contains("factory-v3-body")) break;
     rows.push(`${child.tagName.toLowerCase()}.${child.className}[${child.getAttribute("role") ?? ""}]`);
   }
   return rows;
@@ -82,6 +82,10 @@ async function click(element: HTMLElement) {
 }
 
 async function mountLoaded() {
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
   const reads = heldReads();
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [aster],
@@ -89,7 +93,6 @@ async function mountLoaded() {
     readFactoryProject: reads.read,
   });
   render(<FactoryWindow />);
-  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
   await waitFor(() => expect(reads.pending).toBe(1));
   await reads.release();
   await screen.findAllByText("Improve cache 1");
@@ -140,6 +143,10 @@ afterEach(() => {
 });
 
 it("says a project's first read is running where its board will appear", async () => {
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
   const reads = heldReads();
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [aster],
@@ -147,16 +154,12 @@ it("says a project's first read is running where its board will appear", async (
     readFactoryProject: reads.read,
   });
   render(<FactoryWindow />);
-  const option = await screen.findByRole("option", { name: /^Aster\b/ });
-  const status = screen.getByTestId("factory-refresh-status").querySelector("[aria-live]");
-  await click(option);
   await waitFor(() => expect(reads.pending).toBe(1));
-  expect(screen.getByText("Reading pull requests…")).toBeInTheDocument();
-  // The live region existed before the read began, so the read is announced.
-  expect(screen.getByTestId("factory-refresh-status").querySelector("[aria-live]")).toBe(status);
+  const status = screen.getByTestId("factory-refresh-status").querySelector("[aria-live]");
   expect(status).toHaveTextContent("Refreshing…");
   await reads.release();
-  expect(screen.queryByText("Reading pull requests…")).toBeNull();
+  expect(screen.getByTestId("factory-refresh-status").querySelector("[aria-live]")).toBe(status);
+  expect(status).toHaveTextContent("");
   await screen.findAllByText("Improve cache 1");
 });
 

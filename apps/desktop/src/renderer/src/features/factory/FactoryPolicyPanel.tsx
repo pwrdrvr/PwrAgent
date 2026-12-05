@@ -126,9 +126,10 @@ export function FactoryPolicyPanel(props: {
   origin?: { owner: string; repository: string };
   project?: FactoryProjectOption;
   api?: DesktopApi;
+  embedded?: boolean;
   onSaveReviewPolicy?: (next: FactoryReviewPolicyConfig) => Promise<void> | void;
   onOpenDecisions?: () => void;
-  onBack: () => void;
+  onBack?: () => void;
 }) {
   const { policy, policyWarnings, observeSummary, observeEntries } = props.snapshot;
   const projectKey = props.snapshot.projectKey;
@@ -371,18 +372,23 @@ export function FactoryPolicyPanel(props: {
   }
 
   return (
-    <section className="factory-policy-panel" aria-label="Policy and observe ledger">
+    <section
+      className={props.embedded ? "factory-policy-panel factory-policy-panel--embedded" : "factory-policy-panel"}
+      aria-label="Policy and observe ledger"
+    >
       <div className="factory-policy-header">
         <div>
-          <h2>Autopilot policy &amp; observe ledger</h2>
+          {props.embedded ? <h3>Autopilot policy &amp; observe ledger</h3> : <h2>Autopilot policy &amp; observe ledger</h2>}
           <p className="factory-context">
             Read from default branch <code>{policy.source.ref}</code> @ <code>{shortOid}</code>
             {policy.source.found ? " · .pwragent/factory.toml" : " · defaults (no .pwragent/factory.toml on default branch)"}
           </p>
         </div>
-        <button className="button button--secondary" type="button" onClick={props.onBack}>
-          Back to board
-        </button>
+        {!props.embedded && props.onBack ? (
+          <button className="button button--secondary" type="button" onClick={props.onBack}>
+            Back to board
+          </button>
+        ) : null}
       </div>
 
       {policyWarnings.length ? (

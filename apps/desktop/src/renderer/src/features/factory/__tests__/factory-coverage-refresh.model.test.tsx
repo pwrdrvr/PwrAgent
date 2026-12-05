@@ -219,9 +219,11 @@ async function replay(commands: readonly Command[]): Promise<void> {
   };
 
   try {
+    // Start on Board view so auto-selection in Queue doesn't preempt the test's explicit select_pr commands.
+    window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
     render(<FactoryWindow />);
     await act(async () => { await Promise.resolve(); });
-    await act(async () => { fireEvent.click(screen.getByRole("option", { name: /^Aster\b/ })); });
+    await act(async () => { await Promise.resolve(); });
     await finishActiveRead(true);
 
     let selectedPr: 1 | 2 | undefined;
@@ -327,10 +329,10 @@ async function replay(commands: readonly Command[]): Promise<void> {
       for (const pr of [1, 2] as const) {
         if (verdicts[pr] === "covered") {
           if (!detailLoaded.has(pr)) {
-            expect(screen.getByText(`Checks passed · PR #${pr} covered by model`)).toBeVisible();
+            expect(screen.getAllByText(new RegExp(`PR #${pr} covered by model`))[0]).toBeVisible();
           }
         } else if (verdicts[pr] === "rejected") {
-          expect(screen.getByText(`PR #${pr} needs re-review`)).toBeVisible();
+          expect(screen.getAllByText(new RegExp(`PR #${pr} needs re-review`))[0]).toBeVisible();
         }
       }
     }

@@ -155,9 +155,10 @@ describe("FactoryWindow backend review capability sharing", () => {
     });
 
     render(<FactoryWindow />);
-    const projectOption = await screen.findByRole("option", { name: /^Aster\b/ });
+    await screen.findAllByText(/Codex PR/);
+    // Switch to Board so we can click individual PR cards by button name.
     await act(async () => {
-      fireEvent.click(projectOption);
+      fireEvent.click(screen.getByRole("tab", { name: /^Board/ }));
     });
     await screen.findByRole("button", { name: /^Codex PR\b/ });
 
@@ -189,9 +190,12 @@ describe("FactoryWindow backend review capability sharing", () => {
     expect(within(screen.getByRole("complementary")).queryByRole("button", { name: "Start managed review" })).toBeNull();
     expect(within(screen.getByRole("complementary")).getByText("Start managed review from its thread")).toBeVisible();
 
-    // Switching to Prepare while still loading issues no extra listBackends calls.
+    // Switch to Board batch sheet while still loading issues no extra listBackends calls.
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Prepare" }));
+      fireEvent.click(screen.getByRole("tab", { name: /^Board/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-board-batch"));
     });
     const prep = screen.getByRole("region", { name: "Prepare pull requests" });
     expect(within(prep).getByRole("checkbox", { name: "#1 Codex PR" })).toBeEnabled();
@@ -231,9 +235,9 @@ describe("FactoryWindow backend review capability sharing", () => {
     expect(within(prep).getByRole("checkbox", { name: "#2 Kimi PR" })).toBeDisabled();
     expect(within(prep).getByRole("checkbox", { name: "#4 Remote Kimi PR" })).toBeDisabled();
 
-    // Switching back to Board and opening drawers uses the shared summaries with zero extra IPC reads.
+    // Close the batch sheet (already on Board) and opening drawers uses the shared summaries with zero extra IPC reads.
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Board" }));
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
     });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /^Claude PR\b/ }));
@@ -312,18 +316,10 @@ describe("FactoryWindow backend review capability sharing", () => {
     });
 
     render(<FactoryWindow />);
-    const projectOption = await screen.findByRole("option", { name: /^Aster\b/ });
-    await act(async () => {
-      fireEvent.click(projectOption);
-    });
-    const card = await screen.findByRole("button", { name: /^Remote Claude PR\b/ });
     await waitFor(() => {
       expect(listBackends).toHaveBeenCalledTimes(2);
     });
-    await act(async () => {
-      fireEvent.click(card);
-    });
-    const drawer = within(screen.getByRole("complementary"));
+    const drawer = within(await screen.findByRole("complementary"));
     expect(drawer.queryByRole("button", { name: "Start managed review" })).toBeNull();
     expect(drawer.getByText("Start managed review from its thread")).toBeVisible();
   });

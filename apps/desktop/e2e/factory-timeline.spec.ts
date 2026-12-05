@@ -41,8 +41,8 @@ test("switches to Timeline, supports keyboard/hover-card/collapse, zooms 55+ PRs
     await factory.getByRole("button", { name: "Refresh pull requests", exact: true }).click();
 
     // Switch to Timeline view
-    const boardViewGroup = factory.getByRole("group", { name: "Board view", exact: true });
-    await boardViewGroup.getByRole("button", { name: "Timeline", exact: true }).click();
+    const boardViewGroup = factory.getByTestId("factory-board-mode");
+    await boardViewGroup.getByRole("tab", { name: "Timeline", exact: true }).click();
     const timeline = factory.getByTestId("factory-timeline-view");
     await expect(timeline).toBeVisible();
 
@@ -125,13 +125,10 @@ test("switches to Timeline, supports keyboard/hover-card/collapse, zooms 55+ PRs
     expect(Math.abs(stickyCheck.axisTop - stickyCheck.gridTop)).toBeLessThanOrEqual(2);
     expect(stickyCheck.nowTop).toBeGreaterThanOrEqual(stickyCheck.gridTop);
 
-    // Task tabs (e.g. Prepare) keep vertical scrolling even while Timeline is the selected viewMode
-    await factory.getByRole("button", { name: "Prepare", exact: true }).click();
-    const prepareOverflowY = await factory.locator(".factory-queue").evaluate(
-      (el) => getComputedStyle(el).overflowY,
-    );
-    expect(prepareOverflowY).toBe("auto");
-    await factory.getByRole("group", { name: "Project view" }).getByRole("button", { name: "Board", exact: true }).click();
+    // Switching to Backlog keeps vertical scrolling even while Timeline is the selected board mode
+    await factory.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+    await expect(factory.getByTestId("factory-backlog")).toBeVisible();
+    await factory.getByTestId("factory-views").getByRole("tab", { name: /^Board/ }).click();
     await expect(timeline).toBeVisible();
 
     // Hover/focus portal card renders directly inside document.body and links aria-describedby
@@ -208,8 +205,8 @@ for (const theme of (captureDir ? ["dark", "light"] : ["light"]) as ("dark" | "l
         return;
       }
 
-      const boardViewGroup = factory.getByRole("group", { name: "Board view", exact: true });
-      await boardViewGroup.getByRole("button", { name: "Timeline", exact: true }).click();
+      const boardViewGroup = factory.getByTestId("factory-board-mode");
+      await boardViewGroup.getByRole("tab", { name: "Timeline", exact: true }).click();
       const timeline = factory.getByTestId("factory-timeline-view");
       await expect(timeline).toBeVisible();
 

@@ -400,6 +400,7 @@ export function FactoryPreparation(props: {
             });
             return;
           }
+          if (action === "merge" || action === "mark_ready") return;
           const target = retryTarget ?? resolvedTarget;
           if (!target) throw new Error("Choose an owning thread for this pull request.");
           const result = action === "start_thread"

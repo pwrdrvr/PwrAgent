@@ -93,7 +93,28 @@ describe("factoryPrNextAction", () => {
   it("never offers preparation for a PR that is ready to land", () => {
     fc.assert(fc.property(stateArb, (state) => {
       fc.pre(state.readyToLand || (state.ci === "passed" && state.review === "settled" && !state.conflicting));
-      expect(factoryPrNextAction(state).type).toBe("status");
+      const next = factoryPrNextAction(state);
+      expect(next.type === "status" || next.action === "merge").toBe(true);
+    }));
+  });
+
+  it("offers a direct merge action for every open ready-to-land PR with a known head when direct merge is enabled", () => {
+    fc.assert(fc.property(idleAttachedArb, (idle) => {
+      const state: FactoryPrState = {
+        ...idle,
+        open: true,
+        headOid: "a".repeat(40),
+        ci: "passed",
+        failingChecks: [],
+        conflicting: false,
+        review: "settled",
+        readyToLand: true,
+        inMergeQueue: false,
+        canMerge: true,
+      } as FactoryPrState;
+      const next = factoryPrNextAction(state);
+      expect(next.type).toBe("dispatch");
+      expect(next.type === "dispatch" && next.action).toBe("merge");
     }));
   });
 

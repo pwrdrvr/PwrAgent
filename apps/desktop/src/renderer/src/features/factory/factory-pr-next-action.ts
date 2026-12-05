@@ -81,10 +81,18 @@ export type FactoryPrCiState = "passed" | "failed" | "pending" | "unknown";
  */
 export type FactoryPrReviewState = "settled" | "missing" | "running" | "open_findings" | "unknown";
 
-export type FactoryPrActionKind = "start_review" | "fix_ci" | "rebase" | "fix_findings" | "check_ci" | "start_thread";
+export type FactoryPrActionKind =
+  | "start_review"
+  | "fix_ci"
+  | "rebase"
+  | "fix_findings"
+  | "check_ci"
+  | "start_thread"
+  | "merge"
+  | "mark_ready";
 
 const ACTION_KINDS: ReadonlySet<string> = new Set<FactoryPrActionKind>([
-  "start_review", "fix_ci", "rebase", "fix_findings", "check_ci", "start_thread",
+  "start_review", "fix_ci", "rebase", "fix_findings", "check_ci", "start_thread", "merge", "mark_ready",
 ]);
 
 export function isFactoryPrActionKind(value: unknown): value is FactoryPrActionKind {
@@ -110,6 +118,8 @@ export type FactoryPrThreadState =
 export interface FactoryPrState {
   /** Open, first-party, and confirmed by GitHub. */
   open: boolean;
+  draft?: boolean;
+  prNumber?: number;
   headOid?: string;
   baseRef?: string;
   ci: FactoryPrCiState;
@@ -126,6 +136,12 @@ export interface FactoryPrState {
   agentRunning?: boolean;
   /** The step Factory already sent for this PR at `headOid`, read from the persisted handoffs. */
   sentForHead?: FactoryPrActionKind;
+  /** True on surfaces wired to `mergeFactoryPullRequest` (drawer / decision queue). */
+  canMerge?: boolean;
+  /** True on surfaces wired to `markFactoryPullRequestReady` (drawer / decision queue). */
+  canMarkReady?: boolean;
+  /** Preferred merge method for the repository. */
+  mergeMethod?: "squash" | "merge" | "rebase";
 }
 
 /** A PR's gates without the thread that would act on them. */
@@ -148,7 +164,22 @@ export type FactoryPrNextAction =
   | { type: "status"; status: FactoryPrStatusKind; label: string; live?: boolean };
 
 /** What a thread-less PR still needs, in the order a new thread works them. */
-export type FactoryPrNeed = Exclude<FactoryPrActionKind, "start_thread">;
+export type FactoryPrNeed = Exclude<FactoryPrActionKind, "start_thread" | "merge" | "mark_ready">;
+
+export function mergeMethodVerb(method: "squash" | "merge" | "rebase" = "squash"): string {
+  switch (method) {
+    case "merge": return "Merge";
+    case "rebase": return "Rebase";
+    default: return "Squash";
+  }
+}
+
+export function factoryPrMergeLabel(state: Pick<FactoryPrState, "prNumber" | "baseRef" | "mergeMethod">): string {
+  const verb = mergeMethodVerb(state.mergeMethod);
+  const pr = state.prNumber !== undefined ? ` #${state.prNumber}` : "";
+  const base = state.baseRef?.trim() || "main";
+  return `${verb} merge${pr} into ${base}`;
+}
 
 function shortOid(oid: string | undefined): string | undefined {
   return oid ? oid.slice(0, 7) : undefined;
@@ -204,6 +235,9 @@ function wantedForAttached(
   if (state.ci === "failed") return step("fix_ci");
   if (state.review === "open_findings") return step("fix_findings");
   if (state.readyToLand || (state.ci === "passed" && state.review === "settled")) {
+    if (state.canMerge && state.headOid) {
+      return { type: "dispatch", action: "merge", label: factoryPrMergeLabel(state) };
+    }
     return { type: "status", status: "ready_to_land", label: "Ready to land" };
   }
   if (state.ci === "pending") return { type: "status", status: "checks_running", label: "Checks running…", live: true };
@@ -218,6 +252,9 @@ function wantedForNewThread(
   thread: Extract<FactoryPrThreadState, { kind: "none" }>,
 ): FactoryPrNextAction {
   if (state.readyToLand || (state.ci === "passed" && state.review === "settled")) {
+    if (state.canMerge && state.headOid) {
+      return { type: "dispatch", action: "merge", label: factoryPrMergeLabel(state) };
+    }
     return { type: "status", status: "ready_to_land", label: "Ready to land" };
   }
   const needs = factoryPrNeeds(state);
@@ -238,6 +275,8 @@ function sentLabel(action: FactoryPrActionKind, headOid: string | undefined): st
   switch (action) {
     case "start_review": return `Review requested${forHead}`;
     case "start_thread": return `Thread started${forHead}`;
+    case "merge": return `Merge sent${forHead}`;
+    case "mark_ready": return `Marked ready${forHead}`;
     default: return `Sent${forHead}`;
   }
 }
@@ -259,6 +298,14 @@ export function factoryPrNextAction(state: FactoryPrState): FactoryPrNextAction 
   }
   if (state.agentRunning) return { type: "status", status: "turn_running", label: "Agent running…", live: true };
   if (state.inMergeQueue) return { type: "status", status: "in_merge_queue", label: "In merge queue", live: true };
+  if (state.draft) {
+    if (state.sentForHead === "mark_ready") {
+      return { type: "status", status: "sent", label: sentLabel("mark_ready", state.headOid) };
+    }
+    if (state.canMarkReady && state.headOid) {
+      return { type: "dispatch", action: "mark_ready", label: "Mark ready for review" };
+    }
+  }
   // A thread started for this head was asked for everything; it owns the rest.
   if (state.sentForHead === "start_thread") {
     return { type: "status", status: "sent", label: sentLabel("start_thread", state.headOid) };
@@ -268,7 +315,7 @@ export function factoryPrNextAction(state: FactoryPrState): FactoryPrNextAction 
     return {
       type: "status",
       status: "sent",
-      label: wanted.action === "start_review"
+      label: wanted.action === "start_review" || wanted.action === "merge" || wanted.action === "mark_ready"
         ? sentLabel(wanted.action, state.headOid)
         : `${wanted.label} · ${sentLabel(wanted.action, state.headOid)}`,
     };
@@ -276,9 +323,9 @@ export function factoryPrNextAction(state: FactoryPrState): FactoryPrNextAction 
   return wanted;
 }
 
-/** True when `action` would message an agent rather than start PwrAgent's own review. */
-export function isFactoryPromptAction(action: FactoryPrActionKind): boolean {
-  return action !== "start_review";
+/** True when `action` would message an agent rather than invoke a native review or GitHub mutation. */
+export function isFactoryPromptAction(action: FactoryPrActionKind): action is Exclude<FactoryPrActionKind, "start_review" | "merge" | "mark_ready"> {
+  return action !== "start_review" && action !== "merge" && action !== "mark_ready";
 }
 
 const LEAVE_MERGE = "Leave the merge to me.";
@@ -315,7 +362,7 @@ function needLine(need: FactoryPrNeed, state: FactoryPrState): string {
  * `start_review` goes through PwrAgent's own review.
  */
 export function factoryPrActionPrompt(
-  action: Exclude<FactoryPrActionKind, "start_review">,
+  action: Exclude<FactoryPrActionKind, "start_review" | "merge" | "mark_ready">,
   prUrl: string,
   state: FactoryPrState,
   feedback?: string,
@@ -406,6 +453,8 @@ export function factoryRowPrGates(row: FactoryRow, rowEvidence?: FactoryEvidence
   const headOid = evidence?.revision?.headOid ?? pr?.revision?.headOid;
   return {
     open: Boolean(pr && pr.lifecycle === "open" && pr.firstParty),
+    ...(pr?.draft ? { draft: true } : {}),
+    ...(pr?.number !== undefined ? { prNumber: pr.number } : {}),
     ...(headOid ? { headOid } : {}),
     ci: rowCi(row, evidence),
     failingChecks: rowFailingChecks(evidence),

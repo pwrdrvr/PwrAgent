@@ -326,13 +326,14 @@ for (const theme of themes) {
         await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-kanban-${theme}-after.png`) });
       }
 
-      const prepare = queue.getByRole("button", { name: "Prepare", exact: true });
+      const prepare = factory.getByTestId("factory-board-batch");
       await prepare.click();
-      await queue.getByRole("checkbox", { name: /#401 Fix queue retry/ }).check();
+      const prepareSheet = factory.getByTestId("factory-prepare-sheet");
+      await prepareSheet.getByRole("checkbox", { name: /#401 Fix queue retry/ }).check();
       // A running thread and a PR ready to land have no step to send.
-      await expect(queue.getByRole("checkbox", { name: /#403 Stream sub-agent terminal output/ })).toBeDisabled();
-      await expect(queue.getByRole("checkbox", { name: /#407 Add live Kanban/ })).toBeDisabled();
-      await queue.getByLabel("Note for #401").fill("Cover the rate-limit retry path.");
+      await expect(prepareSheet.getByRole("checkbox", { name: /#403 Stream sub-agent terminal output/ })).toBeDisabled();
+      await expect(prepareSheet.getByRole("checkbox", { name: /#407 Add live Kanban/ })).toBeDisabled();
+      await prepareSheet.getByLabel("Note for #401").fill("Cover the rate-limit retry path.");
       if (captureDir) {
         await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-prepare-${theme}.png`) });
       }
@@ -343,11 +344,10 @@ for (const theme of themes) {
           threadId: request.threadId, backend: "codex", queueStatus: "queued", queueEntryId: `fixture-${request.threadId}`,
         }));
       }, AGENT_SUBMIT_THREAD_REPLY_CHANNEL));
-      await queue.getByRole("button", { name: "Send 1 next step", exact: true }).click();
-      await expect(queue.getByText("Queued in thread", { exact: true })).toHaveCount(1);
-      // Board, not a second Prepare click, returns from a task view.
-      await queue.getByRole("group", { name: "Project view" }).getByRole("button", { name: "Board", exact: true }).click();
-      await expect(prepare).toHaveAttribute("aria-pressed", "false");
+      await prepareSheet.getByRole("button", { name: "Send 1 next step", exact: true }).click();
+      await expect(prepareSheet.getByText("Queued in thread", { exact: true })).toHaveCount(1);
+      await prepareSheet.getByRole("button", { name: "Close", exact: true }).click();
+      await expect(prepareSheet).toBeHidden();
 
       // Expand Snoozed / Intake and verify PR #409 appears.
       await snoozedToggle.click();
@@ -377,14 +377,11 @@ for (const theme of themes) {
       await drawer.getByRole("button", { name: "Close and return to the board", exact: true }).click();
       await expect(readyCard).toBeFocused();
 
-      // Switch to List view (for before/after parity) and back to Kanban.
-      const viewSwitch = factory.getByRole("group", { name: "Board view", exact: true });
-      await viewSwitch.getByRole("button", { name: "List", exact: true }).click();
-      await expect(queue.getByRole("group", { name: "Show lanes", exact: true })).toBeVisible();
-      if (captureDir) {
-        await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-list-${theme}-before.png`) });
-      }
-      await viewSwitch.getByRole("button", { name: "Kanban", exact: true }).click();
+      // Switch to Timeline view and back to Kanban (List view was retired in Factory v3).
+      const viewSwitch = factory.getByTestId("factory-board-mode");
+      await viewSwitch.getByRole("tab", { name: "Timeline", exact: true }).click();
+      await expect(factory.getByTestId("factory-timeline-view")).toBeVisible();
+      await viewSwitch.getByRole("tab", { name: "Kanban", exact: true }).click();
 
       // Narrow window check: 440px width must have zero horizontal overflow in Kanban view.
       await app.electronApp.evaluate(({ BrowserWindow }) => {
