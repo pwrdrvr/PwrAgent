@@ -109,7 +109,7 @@ it("persists changing live usage without rewriting stable turn or identity pages
     db.pragma("wal_autocheckpoint=0");
     await store.upsertThreadUsageLines({ lines: [initial] });
     const stable = new Set((db.prepare(
-      "SELECT pageno FROM dbstat WHERE name IN ('thread_usage_turns', 'idx_thread_usage_lines_identity', 'idx_thread_usage_lines_thread')",
+      "SELECT pageno FROM dbstat WHERE name IN ('thread_usage_turns', 'idx_thread_usage_lines_turn', 'idx_thread_usage_lines_thread')",
     ).all() as Array<{ pageno: number }>).map(({ pageno }) => pageno));
     expect(stable.size).toBeGreaterThan(0);
     db.pragma("wal_checkpoint(TRUNCATE)");

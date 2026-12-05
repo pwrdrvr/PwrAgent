@@ -30,37 +30,29 @@ export const GAP_CEILING = `CASE WHEN ${POSSIBLE_PRICED_GAP} THEN MAX(0,
   COALESCE(cumulative_cached_input_tokens, 0), COALESCE(cumulative_output_tokens, 0),
   COALESCE(cumulative_reasoning_output_tokens, 0)) ELSE 0 END`;
 
-// Update only initialized buckets. The store materializes new buckets so a
-// native child's usage does not gain a separate visible summary. Match both
-// identities on existing buckets, once when the thread is its own parent.
-const THREAD_PRICING_SUMMARY_DELTAS = `
-CREATE TRIGGER IF NOT EXISTS thread_pricing_summary_delta_insert
-AFTER INSERT ON thread_usage_lines
-WHEN NEW.status != 'superseded'
-BEGIN
-  UPDATE thread_pricing_summaries SET
-    usage_line_count = usage_line_count + 1,
-    priced_usage_line_count = priced_usage_line_count + (NEW.price_status = 'priced'),
-    unpriced_usage_line_count = unpriced_usage_line_count + (NEW.price_status != 'priced'),
-    input_tokens = input_tokens + NEW.input_tokens,
-    cached_input_tokens = cached_input_tokens + NEW.cached_input_tokens,
-    uncached_input_tokens = uncached_input_tokens + NEW.uncached_input_tokens,
-    output_tokens = output_tokens + NEW.output_tokens,
-    reasoning_output_tokens = reasoning_output_tokens + NEW.reasoning_output_tokens,
-    total_tokens = total_tokens + NEW.total_tokens,
-    total_cost_micros = total_cost_micros + CASE WHEN NEW.price_status = 'priced' THEN NEW.total_cost_micros ELSE 0 END,
-    updated_at = NEW.updated_at
-  WHERE ledger_delta_ready = 1
-    AND provider = NEW.provider AND backend = NEW.backend AND currency = NEW.currency
-    AND thread_id IN (NEW.thread_id, NEW.parent_thread_id);
-END;
-
+const THREAD_PRICING_SUMMARY_DELTA_UPDATE = `
 CREATE TRIGGER IF NOT EXISTS thread_pricing_summary_delta_update
 AFTER UPDATE OF provider, backend, currency, thread_id, parent_thread_id, status, price_status,
   input_tokens, cached_input_tokens, uncached_input_tokens, output_tokens,
-  reasoning_output_tokens, total_tokens, total_cost_micros, updated_at
+  reasoning_output_tokens, total_tokens, total_cost_micros
 ON thread_usage_lines
-WHEN OLD.status != 'superseded' OR NEW.status != 'superseded'
+WHEN (OLD.status != 'superseded' OR NEW.status != 'superseded')
+  AND (
+    (OLD.status != 'superseded') != (NEW.status != 'superseded')
+    OR OLD.provider IS NOT NEW.provider
+    OR OLD.backend IS NOT NEW.backend
+    OR OLD.currency IS NOT NEW.currency
+    OR OLD.thread_id IS NOT NEW.thread_id
+    OR OLD.parent_thread_id IS NOT NEW.parent_thread_id
+    OR (OLD.price_status = 'priced') != (NEW.price_status = 'priced')
+    OR OLD.input_tokens IS NOT NEW.input_tokens
+    OR OLD.cached_input_tokens IS NOT NEW.cached_input_tokens
+    OR OLD.uncached_input_tokens IS NOT NEW.uncached_input_tokens
+    OR OLD.output_tokens IS NOT NEW.output_tokens
+    OR OLD.reasoning_output_tokens IS NOT NEW.reasoning_output_tokens
+    OR OLD.total_tokens IS NOT NEW.total_tokens
+    OR (NEW.price_status = 'priced' AND OLD.total_cost_micros IS NOT NEW.total_cost_micros)
+  )
 BEGIN
   UPDATE thread_pricing_summaries SET
     (usage_line_count, priced_usage_line_count, unpriced_usage_line_count,
@@ -99,7 +91,35 @@ BEGIN
     AND provider = OLD.provider AND backend = OLD.backend AND currency = OLD.currency
     AND thread_id IN (OLD.thread_id, OLD.parent_thread_id);
 END;
+`;
 
+// Update only initialized buckets. The store materializes new buckets so a
+// native child's usage does not gain a separate visible summary. Match both
+// identities on existing buckets, once when the thread is its own parent.
+const THREAD_PRICING_SUMMARY_DELTA_INSERT = `
+CREATE TRIGGER IF NOT EXISTS thread_pricing_summary_delta_insert
+AFTER INSERT ON thread_usage_lines
+WHEN NEW.status != 'superseded'
+BEGIN
+  UPDATE thread_pricing_summaries SET
+    usage_line_count = usage_line_count + 1,
+    priced_usage_line_count = priced_usage_line_count + (NEW.price_status = 'priced'),
+    unpriced_usage_line_count = unpriced_usage_line_count + (NEW.price_status != 'priced'),
+    input_tokens = input_tokens + NEW.input_tokens,
+    cached_input_tokens = cached_input_tokens + NEW.cached_input_tokens,
+    uncached_input_tokens = uncached_input_tokens + NEW.uncached_input_tokens,
+    output_tokens = output_tokens + NEW.output_tokens,
+    reasoning_output_tokens = reasoning_output_tokens + NEW.reasoning_output_tokens,
+    total_tokens = total_tokens + NEW.total_tokens,
+    total_cost_micros = total_cost_micros + CASE WHEN NEW.price_status = 'priced' THEN NEW.total_cost_micros ELSE 0 END,
+    updated_at = NEW.updated_at
+  WHERE ledger_delta_ready = 1
+    AND provider = NEW.provider AND backend = NEW.backend AND currency = NEW.currency
+    AND thread_id IN (NEW.thread_id, NEW.parent_thread_id);
+END;
+`;
+
+const THREAD_PRICING_SUMMARY_DELTA_DELETE = `
 CREATE TRIGGER IF NOT EXISTS thread_pricing_summary_delta_delete
 AFTER DELETE ON thread_usage_lines
 WHEN OLD.status != 'superseded'
@@ -125,6 +145,28 @@ BEGIN
     AND thread_id IN (OLD.thread_id, OLD.parent_thread_id);
 END;
 `;
+
+const THREAD_PRICING_SUMMARY_DELTAS =
+  THREAD_PRICING_SUMMARY_DELTA_INSERT
+  + THREAD_PRICING_SUMMARY_DELTA_UPDATE
+  + THREAD_PRICING_SUMMARY_DELTA_DELETE;
+
+export function hasGuardedThreadPricingSummaryUpdateTrigger(db: Database.Database): boolean {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'thread_pricing_summary_delta_update'")
+    .get() as { sql: string | null } | undefined;
+  const header = row?.sql?.split("ON thread_usage_lines")[0] ?? "";
+  return Boolean(
+    row?.sql
+    && row.sql.includes("OLD.total_tokens IS NOT NEW.total_tokens")
+    && !header.includes("updated_at"),
+  );
+}
+
+export function replaceThreadPricingSummaryUpdateTrigger(db: Database.Database): void {
+  db.exec("DROP TRIGGER IF EXISTS thread_pricing_summary_delta_update");
+  db.exec(THREAD_PRICING_SUMMARY_DELTA_UPDATE);
+}
 
 export function ensureThreadPricingSummaryDeltas(db: Database.Database): void {
   const columns = db.prepare("PRAGMA table_info(thread_pricing_summaries)").all() as Array<{ name: string }>;

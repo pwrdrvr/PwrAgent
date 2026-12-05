@@ -212,7 +212,7 @@ it("upgrades v81 FTS keys without rebuilding rows and keeps them valid after reo
     const store = new ThreadSearchStore(db);
     store.upsertThreads([summary("one"), summary("two", "acp:gemini")]);
     const before = db.raw.prepare("SELECT rowid, * FROM thread_search_fts ORDER BY rowid").all();
-    db.raw.exec("DROP TABLE thread_search_fts_rows; DROP INDEX idx_thread_usage_lines_identity; PRAGMA user_version = 81");
+    db.raw.exec("DROP TABLE thread_search_fts_rows; DROP INDEX IF EXISTS idx_thread_usage_lines_identity; PRAGMA user_version = 81");
     db.close();
     db = StateDb.open(temp.dbPath);
     expect(db.raw.prepare("SELECT rowid, * FROM thread_search_fts ORDER BY rowid").all()).toEqual(before);

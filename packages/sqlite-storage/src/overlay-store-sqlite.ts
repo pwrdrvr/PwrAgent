@@ -3751,7 +3751,38 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     // scan so they cannot spend the 5,000-row bound meant for turns and only
     // one representative ledger row per group crosses into JS.
     const combined = this.stateDb.raw.prepare(`
-      WITH windowed AS MATERIALIZED (
+      WITH candidate_turn_ids(usage_turn_id, backend, thread_id) AS MATERIALIZED (
+        SELECT usage_turn_id, backend, thread_id
+        FROM thread_usage_turns INDEXED BY idx_thread_usage_turns_activity_completed
+        WHERE completed_at IS NOT NULL AND completed_at >= @from
+      ),
+      candidate_line_rowids(line_rowid) AS MATERIALIZED (
+        SELECT rowid
+        FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_activity_completed
+        WHERE status != 'superseded'
+          AND (completed_at IS NOT NULL OR (scope = 'monitor' AND status = 'finalized'))
+          AND COALESCE(completed_at, created_at) >= @from
+        UNION
+        SELECT rowid
+        FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_activity_open
+        WHERE status != 'superseded'
+          AND completed_at IS NULL
+          AND NOT (scope = 'monitor' AND status = 'finalized')
+        UNION
+        SELECT l.rowid
+        FROM candidate_turn_ids ct
+        CROSS JOIN thread_usage_lines l INDEXED BY idx_thread_usage_lines_completion_turn
+          ON l.usage_turn_id = ct.usage_turn_id
+        WHERE l.source = 'live' AND l.scope = 'turn' AND l.parent_thread_id IS NULL
+          AND l.status != 'superseded' AND l.usage_turn_id IS NOT NULL
+        UNION
+        SELECT l.rowid
+        FROM candidate_turn_ids ct
+        CROSS JOIN thread_usage_lines l INDEXED BY idx_thread_usage_lines_gate_usage_turn
+          ON l.backend = ct.backend AND l.thread_id = ct.thread_id AND l.usage_turn_id = ct.usage_turn_id
+        WHERE l.status != 'superseded' AND l.usage_turn_id IS NOT NULL
+      ),
+      windowed AS MATERIALIZED (
         SELECT l.usage_line_id, l.backend, l.provider, l.thread_id, l.parent_thread_id,
           l.source, l.source_item_id, l.scope, l.status, l.model, l.price_status, l.currency,
           l.account_key, l.updated_at,
@@ -3767,8 +3798,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             AND COALESCE(l.source_item_id, '') LIKE 'system:%'
             AND COALESCE(t.started_at, l.created_at) >= @from
             AND COALESCE(t.completed_at, l.completed_at, l.created_at) < @to) AS is_helper
-        FROM thread_usage_lines l
-          LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
+        FROM candidate_line_rowids c
+        CROSS JOIN thread_usage_lines l ON l.rowid = c.line_rowid
+        LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
         WHERE l.status != 'superseded'
           AND activity_started_at < @to
           AND CASE WHEN activity_completed_at IS NULL THEN l.updated_at >= @from
