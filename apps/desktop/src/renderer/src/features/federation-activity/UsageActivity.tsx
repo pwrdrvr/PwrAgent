@@ -693,6 +693,7 @@ export function UsageActivity({ desktopApi, initialProvider }: {
       cleanup();
       // A click without a drag leaves a list that fills the window as it was.
       if (latest !== undefined) {
+        applyLiveHeight();
         if (mounted.current) setResultsHeight(latest);
         writeStoredUsageResultsHeight(latest);
       }

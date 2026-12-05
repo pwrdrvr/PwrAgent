@@ -1455,4 +1455,23 @@ it("coalesces resize pointermove drags through requestAnimationFrame without re-
   expect(results).toHaveStyle({ height: "380px" });
   expect(JSON.parse(window.localStorage.getItem("pwragent.usageActivity.layout") ?? "{}")).toEqual({ resultsHeight: 380 });
   expect(stripSpy).toHaveBeenCalledTimes(stripsAfterLoad);
+
+  // Drag away from the committed height (380px), paint an intermediate frame, then return to 380px and release
+  // before the next frame runs: DOM height and aria-valuenow must still flush back to 380px even when React bails out.
+  vi.spyOn(results, "getBoundingClientRect").mockReturnValue({
+    height: 380, width: 800, top: 0, left: 0, bottom: 380, right: 800, x: 0, y: 0, toJSON: () => ({}),
+  });
+  fireEvent.pointerDown(grip, { clientY: 480, pointerId: 2 });
+  fireEvent.pointerMove(grip, { clientY: 540, pointerId: 2 });
+  const [[, midFrame]] = [...pendingFrames.entries()];
+  pendingFrames.clear();
+  act(() => { midFrame(32); });
+  expect(results).toHaveStyle({ height: "440px" });
+  expect(grip).toHaveAttribute("aria-valuenow", "440");
+
+  fireEvent.pointerMove(grip, { clientY: 480, pointerId: 2 });
+  fireEvent.pointerUp(grip, { clientY: 480, pointerId: 2 });
+  expect(results).toHaveStyle({ height: "380px" });
+  expect(grip).toHaveAttribute("aria-valuenow", "380");
+  expect(JSON.parse(window.localStorage.getItem("pwragent.usageActivity.layout") ?? "{}")).toEqual({ resultsHeight: 380 });
 });
