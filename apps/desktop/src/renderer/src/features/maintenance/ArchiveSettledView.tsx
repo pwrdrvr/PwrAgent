@@ -34,6 +34,9 @@ const ALL_PROJECTS = "all-projects:";
 /** Root rows a project shows in the full review before "Show all". */
 const PROJECT_ROWS = 3;
 
+/** Rows an open outcome group draws. */
+const OUTCOME_ROWS = 100;
+
 function plural(count: number, one: string, many = `${one}s`): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
@@ -68,7 +71,7 @@ export function archiveSettledStatus(controller: ArchiveSettledController): Thre
 
 /** The run's counts, said once for the dialog, the notice and Copy. */
 export function archiveSettledCounts(run: ArchiveSettledRunView): { status: string; message: string } {
-  const kept = run.outcomes.filter((outcome) => outcome.kind === "kept").length;
+  const kept = run.kept;
   const parts = [
     run.archivingDone ? `${run.cleaned.toLocaleString()} of ${run.archived.toLocaleString()} cleaned up` : `${run.cleaned.toLocaleString()} cleaned up`,
     ...(kept ? [`${kept} kept`] : []),
@@ -394,12 +397,9 @@ function ProjectGroup(props: {
 /** Kept and failed threads, grouped by reason, closed until opened. A count
  * goes up as results arrive; nothing else moves. */
 function Outcomes(props: { run: ArchiveSettledRunView; onOpenThread?: (thread: { backend: string; threadId: string }) => void }) {
-  const groups = [
-    ...groupOutcomes(props.run.outcomes, "failed").map((group) => ({ ...group, kind: "failed" as const })),
-    ...groupOutcomes(props.run.outcomes, "kept").map((group) => ({ ...group, kind: "kept" as const })),
-  ];
+  const groups = [...groupOutcomes(props.run, "failed"), ...groupOutcomes(props.run, "kept")];
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
-  if (!groups.length && !props.run.notArchived) return null;
+  if (!groups.length && !props.run.notArchived && !props.run.otherGroups.groups) return null;
   return (
     <div className="archive-settled__outcomes">
       {groups.map((group) => {
@@ -417,16 +417,37 @@ function Outcomes(props: { run: ArchiveSettledRunView; onOpenThread?: (thread: {
               <span aria-hidden="true" className={`archive-settled__dot is-${group.kind}`} />
               <b>{group.kind === "kept" ? "Worktree kept" : "Not archived"}</b>
               <span className="archive-settled__outcome-reason">{group.reason}</span>
-              <span className="archive-settled__outcome-count">{group.items.length}</span>
+              <span className="archive-settled__outcome-count">{group.count}</span>
             </button>
             {isOpen ? (
               <ul className="archive-settled__outcome-rows">
-                {group.items.map((item) => <OutcomeRow key={item.key} item={item} onOpenThread={props.onOpenThread} />)}
+                {/* An open group re-renders as results arrive, so it draws a
+                    bounded number of rows; Copy details lists them all. */}
+                {group.items.slice(0, Math.min(group.count, OUTCOME_ROWS)).map((item) => (
+                  // A thread with several kept worktrees has several rows.
+                  <OutcomeRow key={item.order} item={item} onOpenThread={props.onOpenThread} />
+                ))}
+                {group.count > OUTCOME_ROWS ? (
+                  <li className="archive-settled__item archive-settled__more">
+                    {`${(group.count - OUTCOME_ROWS).toLocaleString()} more. Copy details lists every thread.`}
+                  </li>
+                ) : null}
               </ul>
             ) : null}
           </section>
         );
       })}
+      {props.run.otherGroups.groups ? (
+        <section className="archive-settled__outcome">
+          <div className="archive-settled__outcome-head is-static">
+            <span aria-hidden="true" className="archive-settled__caret is-none" />
+            <span aria-hidden="true" className="archive-settled__dot is-kept" />
+            <b>{`${props.run.otherGroups.groups.toLocaleString()} other reasons`}</b>
+            <span className="archive-settled__outcome-reason">Copy details lists every thread</span>
+            <span className="archive-settled__outcome-count">{props.run.otherGroups.outcomes}</span>
+          </div>
+        </section>
+      ) : null}
       {props.run.notArchived ? (
         <section className="archive-settled__outcome">
           <div className="archive-settled__outcome-head is-static">

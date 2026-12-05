@@ -11,6 +11,17 @@ export type ArchiveSettledOutcome = {
   threadId: string;
   reason: string;
   worktreePath?: string;
+  /** Arrival order across the whole run. */
+  order: number;
+};
+
+/** Outcomes sharing a kind and a reason. `items` is the ledger's own list,
+ * which only grows: read its first `count` entries. */
+export type ArchiveSettledOutcomeGroup = {
+  kind: ArchiveSettledOutcome["kind"];
+  reason: string;
+  count: number;
+  items: readonly ArchiveSettledOutcome[];
 };
 
 /** The run as its views draw it. */
@@ -31,8 +42,24 @@ export type ArchiveSettledRunView = {
   /** Left unarchived once archiving is done: a stop, or a tray whose
    * sub-thread failed. Zero while archiving. */
   notArchived: number;
-  outcomes: readonly ArchiveSettledOutcome[];
+  /** Archived threads whose worktree stayed on disk. */
+  kept: number;
+  /** The largest groups by kind and reason, at most `OUTCOME_GROUPS`. The
+   * run publishes a view per thread report, so a view never copies outcomes
+   * or every reason: its cost stays constant however many threads report. */
+  groups: readonly ArchiveSettledOutcomeGroup[];
+  /** Groups past the largest few, and the outcomes in them. */
+  otherGroups: { groups: number; outcomes: number };
+  /** Every group, oldest reason first. The ledger's own list, never copied:
+   * for Copy, which walks the whole run once. */
+  allGroups: readonly ArchiveSettledOutcomeGroup[];
 };
+
+/** Groups a view carries. Reasons are usually a handful; when each thread
+ * fails differently, the rest are counted, not drawn. */
+export const OUTCOME_GROUPS = 12;
+
+type Group = { kind: ArchiveSettledOutcome["kind"]; reason: string; items: ArchiveSettledOutcome[]; count: number };
 
 type ThreadRef = { id: string; source: string; title?: string };
 type Completion = { cleanup: readonly ArchiveThreadCleanupResult[]; error?: string };
@@ -51,7 +78,14 @@ export class ArchiveSettledLedger {
   private readonly early = new Map<string, Completion>();
   private readonly settledKeys = new Set<string>();
   private readonly titles = new Map<string, ThreadRef>();
-  private readonly outcomes: ArchiveSettledOutcome[] = [];
+  private readonly groups = new Map<string, Group>();
+  private readonly groupList: Group[] = [];
+  /** The largest groups, largest first; a group only grows, so a group that
+   * leaves this list never needs to come back ahead of the one that took
+   * its place. */
+  private readonly top: Group[] = [];
+  private outcomeCount = 0;
+  private keptCount = 0;
   private archivingDone = false;
   private stopRequested = false;
 
@@ -85,7 +119,7 @@ export class ArchiveSettledLedger {
     // failing (a viewer pin, a refresh) is not a failed archive.
     if (this.archivedKeys.has(key) || this.failedKeys.has(key)) return;
     this.failedKeys.add(key);
-    this.outcomes.push({ key, kind: "failed", title: thread.title || thread.id, backend: thread.source, threadId: thread.id, reason: message });
+    this.record({ key, kind: "failed", title: thread.title || thread.id, backend: thread.source, threadId: thread.id, reason: message });
   }
 
   stop(): void {
@@ -113,8 +147,36 @@ export class ArchiveSettledLedger {
       stopRequested: this.stopRequested,
       finished: this.archivingDone && this.pending.size === 0,
       notArchived: this.archivingDone ? Math.max(0, this.total - archived - failed) : 0,
-      outcomes: [...this.outcomes],
+      kept: this.keptCount,
+      groups: this.top.map(({ kind, reason, items, count }) => ({ kind, reason, count, items })),
+      otherGroups: {
+        groups: this.groupList.length - this.top.length,
+        outcomes: this.outcomeCount - this.top.reduce((sum, group) => sum + group.count, 0),
+      },
+      allGroups: this.groupList,
     };
+  }
+
+  private record(outcome: Omit<ArchiveSettledOutcome, "order">): void {
+    const groupKey = `${outcome.kind}\n${outcome.reason}`;
+    let group = this.groups.get(groupKey);
+    if (!group) {
+      group = { kind: outcome.kind, reason: outcome.reason, items: [], count: 0 };
+      this.groups.set(groupKey, group);
+      this.groupList.push(group);
+    }
+    group.items.push({ ...outcome, order: this.outcomeCount++ });
+    group.count += 1;
+    if (outcome.kind === "kept") this.keptCount += 1;
+    const top = this.top;
+    if (!top.includes(group)) {
+      if (top.length < OUTCOME_GROUPS) top.push(group);
+      else if (group.count > top[top.length - 1]!.count) top[top.length - 1] = group;
+      else return;
+    }
+    // At most OUTCOME_GROUPS entries; a stable sort keeps the earlier reason
+    // first on a tie.
+    top.sort((left, right) => right.count - left.count);
   }
 
   private settle(key: string, completion: Completion): void {
@@ -123,11 +185,11 @@ export class ArchiveSettledLedger {
     const thread = this.titles.get(key);
     const base = { key, kind: "kept" as const, title: thread?.title || thread?.id || key, backend: thread?.source ?? "", threadId: thread?.id ?? key };
     if (completion.error) {
-      this.outcomes.push({ ...base, reason: completion.error });
+      this.record({ ...base, reason: completion.error });
       return;
     }
     for (const problem of archiveCleanupProblems([...completion.cleanup])) {
-      this.outcomes.push({
+      this.record({
         ...base,
         reason: archiveCleanupProblemReason(problem),
         ...(problem.worktreePath ? { worktreePath: problem.worktreePath } : {}),
@@ -136,22 +198,21 @@ export class ArchiveSettledLedger {
   }
 }
 
-/** Outcomes of one kind grouped by reason, largest group first, so a reason
- * shared by hundreds of threads reads as one line. */
+/** One kind's groups, largest first, so a reason shared by hundreds of
+ * threads reads as one line. */
 export function groupOutcomes(
-  outcomes: readonly ArchiveSettledOutcome[],
+  view: Pick<ArchiveSettledRunView, "groups">,
   kind: ArchiveSettledOutcome["kind"],
-): { reason: string; items: ArchiveSettledOutcome[] }[] {
-  const groups = new Map<string, ArchiveSettledOutcome[]>();
-  for (const outcome of outcomes) {
-    if (outcome.kind !== kind) continue;
-    const items = groups.get(outcome.reason);
-    if (items) items.push(outcome);
-    else groups.set(outcome.reason, [outcome]);
-  }
-  return [...groups.entries()]
-    .map(([reason, items]) => ({ reason, items }))
-    .sort((left, right) => right.items.length - left.items.length || left.reason.localeCompare(right.reason));
+): ArchiveSettledOutcomeGroup[] {
+  return view.groups
+    .filter((group) => group.kind === kind)
+    .sort((left, right) => right.count - left.count || left.reason.localeCompare(right.reason));
+}
+
+/** Every outcome in the order it arrived. For Copy and tests: it walks the
+ * whole run, so views draw groups instead. */
+export function allOutcomes(view: Pick<ArchiveSettledRunView, "allGroups">): ArchiveSettledOutcome[] {
+  return view.allGroups.flatMap((group) => group.items.slice(0, group.count)).sort((left, right) => left.order - right.order);
 }
 
 /** Plain text of a finished run, for Copy. */
@@ -162,9 +223,9 @@ export function archiveSettledRunText(view: ArchiveSettledRunView, scope: string
   ];
   if (view.notArchived) lines.push(`${view.notArchived} stayed in Settled`);
   for (const kind of ["failed", "kept"] as const) {
-    for (const group of groupOutcomes(view.outcomes, kind)) {
+    for (const group of groupOutcomes({ groups: view.allGroups }, kind)) {
       lines.push("", `${kind === "kept" ? "Worktree kept" : "Not archived"}: ${group.reason}`);
-      for (const item of group.items) lines.push(`  ${item.title}${item.worktreePath ? ` (${item.worktreePath})` : ""}`);
+      for (const item of group.items.slice(0, group.count)) lines.push(`  ${item.title}${item.worktreePath ? ` (${item.worktreePath})` : ""}`);
     }
   }
   return lines.join("\n");

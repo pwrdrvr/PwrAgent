@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ArchiveThreadCleanupResult } from "@pwragent/shared/contracts/normalized-app-server";
-import { ArchiveSettledLedger } from "../../features/maintenance/archive-settled-run";
+import { allOutcomes, ArchiveSettledLedger } from "../../features/maintenance/archive-settled-run";
 import type { ThreadActionErrorEvent } from "../../features/notifications/thread-action-error-notice";
 import type { DesktopApi } from "../desktop-api";
 import { useThreadNavigation, type ArchiveBatchReporter } from "../useThreadNavigation";
@@ -80,7 +80,7 @@ async function bulkArchive(fates: readonly { fate: Fate; timing: Timing }[]) {
     expect(view.archived).toBe(fates.length - count("throws"));
     expect(view.cleaned).toBe(view.archived);
     expect(view.finished).toBe(true);
-    expect(view.outcomes.filter((outcome) => outcome.kind === "kept")).toHaveLength(count("skipped", "pendingSkipped", "pendingError"));
+    expect(view.kept).toBe(count("skipped", "pendingSkipped", "pendingError"));
     return view;
   } finally { hook.unmount(); }
 }
@@ -94,7 +94,7 @@ it("reports a mixed bulk archive to its reporter and raises no notice per thread
     { fate: "pendingError", timing: "afterBatch" },
     { fate: "clean", timing: "afterBatch" },
   ]);
-  expect(view.outcomes.map((outcome) => outcome.title)).toEqual([
+  expect(allOutcomes(view).map((outcome) => outcome.title)).toEqual([
     "Settled thread 0", "Settled thread 1", "Settled thread 3", "Settled thread 2", "Settled thread 4",
   ]);
 });

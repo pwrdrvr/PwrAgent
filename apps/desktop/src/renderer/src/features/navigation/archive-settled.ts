@@ -280,19 +280,31 @@ function threadBelongsToDirectory(
   return directoryKey === "unlinked" && thread.linkedDirectories.length === 0 && !thread.checkoutProject;
 }
 
-function collectLoadedDescendantsPostOrder(
-  root: NavigationThreadSummary,
-  loadedThreads: readonly NavigationThreadSummary[],
-  byKey: ReadonlyMap<string, NavigationThreadSummary>,
-): NavigationThreadSummary[] {
+/** Loaded threads by identity and by parent, built once per search. One
+ * search reads many projects and many roots; rebuilding these for each made
+ * it projects × loaded threads, and roots × loaded threads per project. */
+export type LoadedThreadIndex = {
+  byKey: ReadonlyMap<string, NavigationThreadSummary>;
+  childrenByParent: ReadonlyMap<string, readonly NavigationThreadSummary[]>;
+};
+
+export function indexLoadedThreads(loadedThreads: readonly NavigationThreadSummary[]): LoadedThreadIndex {
+  const byKey = new Map(loadedThreads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
   const childrenByParent = new Map<string, NavigationThreadSummary[]>();
   for (const thread of loadedThreads) {
     const parentKey = resolveThreadParentKey(thread, byKey);
     if (!parentKey) continue;
-    const list = childrenByParent.get(parentKey) ?? [];
-    list.push(thread);
-    childrenByParent.set(parentKey, list);
+    const list = childrenByParent.get(parentKey);
+    if (list) list.push(thread);
+    else childrenByParent.set(parentKey, [thread]);
   }
+  return { byKey, childrenByParent };
+}
+
+function collectLoadedDescendantsPostOrder(
+  root: NavigationThreadSummary,
+  { childrenByParent }: LoadedThreadIndex,
+): NavigationThreadSummary[] {
   const result: NavigationThreadSummary[] = [];
   const visited = new Set<string>([threadSummaryIdentityKey(root)]);
   const visit = (parentKey: string, depth: number): void => {
@@ -326,10 +338,14 @@ export async function discoverArchiveSettledPlan(params: {
   now: number;
   windowTarget?: FederationTarget;
   loadedThreads: readonly NavigationThreadSummary[];
+  /** `indexLoadedThreads(loadedThreads)`, shared by a search over many
+   * projects. Built here when absent. */
+  loadedIndex?: LoadedThreadIndex;
   canArchive: (thread: NavigationThreadSummary) => boolean;
 }): Promise<ArchiveSettledSelection> {
   const { api, directoryKey, option, now, windowTarget, loadedThreads, canArchive } = params;
-  const loadedByKey = new Map(loadedThreads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+  const loadedIndex = params.loadedIndex ?? indexLoadedThreads(loadedThreads);
+  const loadedByKey = loadedIndex.byKey;
 
   let roots: NavigationThreadSummary[];
   const rootsWithOwnerChildren = new Set<string>();
@@ -448,7 +464,7 @@ export async function discoverArchiveSettledPlan(params: {
           .map((member) => archiveMemberToSummary(member, loadedByKey)),
       );
     } else {
-      const loadedDescendants = collectLoadedDescendantsPostOrder(root, loadedThreads, loadedByKey);
+      const loadedDescendants = collectLoadedDescendantsPostOrder(root, loadedIndex);
       if (loadedDescendants.length > 0) {
         descendantsByRootKey.set(rootKey, loadedDescendants);
       }

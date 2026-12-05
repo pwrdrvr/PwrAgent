@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { ArchiveSettledLedger, archiveSettledRunText, groupOutcomes } from "../archive-settled-run";
+import { allOutcomes, ArchiveSettledLedger, archiveSettledRunText, groupOutcomes, OUTCOME_GROUPS } from "../archive-settled-run";
 
 const KEPT = { removedWorktree: false, deletedBranch: false, worktreePath: "/contrived/kept", skippedReason: "Uncommitted changes over the snapshot limit." };
 
@@ -38,7 +38,7 @@ describe("ArchiveSettledLedger", () => {
       expect(view.cleaning).toBe(0);
       expect(view.finished).toBe(true);
       expect(view.notArchived).toBe(0);
-      expect(view.outcomes.filter((outcome) => outcome.kind === "kept").map((outcome) => outcome.key).sort())
+      expect(allOutcomes(view).filter((outcome) => outcome.kind === "kept").map((outcome) => outcome.key).sort())
         .toEqual(archived.filter((plan) => plan.kept).map((plan) => plan.key).sort());
     }));
   });
@@ -53,7 +53,7 @@ describe("ArchiveSettledLedger", () => {
     ledger.cleanupCompleted("codex:a", { cleanup: [], error: "Cleanup worker exited." });
     const view = ledger.view();
     expect(view.finished).toBe(true);
-    expect(groupOutcomes(view.outcomes, "kept").map((group) => [group.reason, group.items.length])).toEqual([
+    expect(groupOutcomes(view, "kept").map((group) => [group.reason, group.count])).toEqual([
       ["Cleanup worker exited.", 1], ["Uncommitted changes over the snapshot limit.", 1],
     ]);
     expect(archiveSettledRunText(view, "PwrAgnt")).toContain("2 stayed in Settled");
@@ -64,6 +64,56 @@ describe("ArchiveSettledLedger", () => {
     const thread = { id: "a", source: "codex" as const, title: "A" };
     ledger.archived(thread, { key: "codex:a", cleanup: [], cleanupPending: false });
     ledger.failed("codex:a", thread, "Removing the viewer pin failed.");
-    expect(ledger.view()).toMatchObject({ archived: 1, failed: 0, outcomes: [] });
+    expect(ledger.view()).toMatchObject({ archived: 1, failed: 0, kept: 0, groups: [] });
+  });
+});
+
+// Each thread report publishes a view. Copying every outcome into each one
+// made a run of N kept worktrees copy N²/2 rows (400 threads: 80,200).
+describe("ArchiveSettledLedger view cost", () => {
+  it("never copies outcomes, and carries only the largest few groups", () => {
+    const ledger = new ArchiveSettledLedger(400);
+    for (let index = 0; index < 400; index += 1) {
+      ledger.archived({ id: `t${index}`, source: "codex", title: `T${index}` }, {
+        key: `codex:t${index}`, cleanupPending: false,
+        // A shared reason for most, a unique one for every fifth thread.
+        cleanup: [{ ...KEPT, skippedReason: index % 5 ? "Shared reason." : `Unique reason ${index}.` }],
+      });
+      const view = ledger.view();
+      expect(view.groups.length).toBeLessThanOrEqual(OUTCOME_GROUPS);
+    }
+    const view = ledger.view();
+    expect(view.groups[0]).toMatchObject({ reason: "Shared reason.", count: 320 });
+    expect(view.groups[0]!.items).toBe(ledger.view().groups[0]!.items);
+    expect(view.otherGroups).toEqual({ groups: 80 - (OUTCOME_GROUPS - 1), outcomes: 80 - (OUTCOME_GROUPS - 1) });
+    expect(allOutcomes(view)).toHaveLength(400);
+  });
+
+  // Shrunk from the property: a reason that arrives after the list is full
+  // and then grows must replace the smallest group, not stay counted as other.
+  it("promotes a late reason that grows past a smaller one", () => {
+    const reasons = [...Array.from({ length: OUTCOME_GROUPS }, (_, index) => index), 99, 99];
+    const ledger = new ArchiveSettledLedger(reasons.length);
+    reasons.forEach((reason, index) => ledger.archived({ id: `t${index}`, source: "codex" }, {
+      key: `codex:t${index}`, cleanupPending: false, cleanup: [{ ...KEPT, skippedReason: `Reason ${reason}.` }],
+    }));
+    expect(ledger.view().groups[0]).toMatchObject({ reason: "Reason 99.", count: 2 });
+  });
+
+  it("keeps the largest groups as counts change, whatever order reasons arrive in", () => {
+    // Enough entries and reasons to overflow the cap, so a reason arriving
+    // late and growing has to be promoted past an earlier, smaller one.
+    fc.assert(fc.property(fc.array(fc.nat({ max: 30 }), { minLength: 40, maxLength: 200, size: "max" }), (reasons) => {
+      const ledger = new ArchiveSettledLedger(reasons.length);
+      reasons.forEach((reason, index) => ledger.archived({ id: `t${index}`, source: "codex" }, {
+        key: `codex:t${index}`, cleanupPending: false, cleanup: [{ ...KEPT, skippedReason: `Reason ${reason}.` }],
+      }));
+      const view = ledger.view();
+      // Oracle: count every reason, then compare the counts of the largest.
+      const counts = [...new Set(reasons)].map((reason) => reasons.filter((value) => value === reason).length)
+        .sort((left, right) => right - left);
+      expect(view.groups.map((group) => group.count)).toEqual(counts.slice(0, OUTCOME_GROUPS));
+      expect(view.otherGroups.outcomes).toBe(counts.slice(OUTCOME_GROUPS).reduce((sum, count) => sum + count, 0));
+    }));
   });
 });

@@ -9,6 +9,7 @@ import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels"
 import {
   ARCHIVE_SETTLED_AGE_OPTIONS,
   discoverArchiveSettledPlan,
+  indexLoadedThreads,
   settledThreadArchivable,
   type ArchiveSettledAgeOption,
   type ArchiveSettledSelection,
@@ -98,6 +99,7 @@ export function useArchiveSettledRun(params: {
     setState({ phase: "finding", scope, checked: 0 });
     // Frozen for this search: the review acts on exactly what it found.
     const { loadedThreads, canArchive } = inputs.current;
+    const loadedIndex = indexLoadedThreads(loadedThreads);
     const now = Date.now();
     const results: ArchiveSettledProjectPlan[] = [];
     let next = 0;
@@ -107,7 +109,7 @@ export function useArchiveSettledRun(params: {
         try {
           const plan = await discoverArchiveSettledPlan({
             api: getDesktopApi(), directoryKey: directory.key, option: scope.option, now,
-            windowTarget: readRendererFederationTarget(), loadedThreads, canArchive,
+            windowTarget: readRendererFederationTarget(), loadedThreads, loadedIndex, canArchive,
           });
           results.push({ directory, plan });
         } catch (error) {
