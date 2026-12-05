@@ -388,7 +388,7 @@ type Inventory = {
 };
 type Observation = { inventory: Inventory; detail?: Detail };
 type CachedDetail = Detail & { order: number; checksInvalidated?: true };
-type RepositoryCache = { inventory: Inventory; order: number; details: Map<number, CachedDetail> };
+type RepositoryCache = { invalidated?: boolean; inventory: Inventory; order: number; details: Map<number, CachedDetail> };
 
 function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
   map.delete(key);
@@ -399,8 +399,18 @@ function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
 /** Provider observations shared by Factory windows and operator reads for this owner. */
 export class FactoryForgeCache {
   private readonly repositories = new Map<string, RepositoryCache>();
-  private readonly pending = new Map<string, Promise<RepositoryCache>>();
+  private readonly pending = new Map<string, Map<string, Promise<RepositoryCache>>>();
   private order = 0;
+
+  invalidatePullRequest(origin: GitHubRepoRef, number: number) {
+    const key = repositoryKey({ ...origin, provider: "github" });
+    const entry = this.repositories.get(key);
+    if (entry) {
+      entry.invalidated = true;
+      entry.details.delete(number);
+    }
+    this.pending.delete(key);
+  }
 
   get(key: string) {
     const entry = this.repositories.get(key);
@@ -410,10 +420,16 @@ export class FactoryForgeCache {
 
   fetch(key: string, selection: Selection | undefined, guarded: boolean, load: () => Promise<Observation>): Promise<RepositoryCache> {
     const requestKey = JSON.stringify([key, selection?.repositoryId, selection?.number, guarded]);
-    const pending = this.pending.get(requestKey);
+    let requests = this.pending.get(key);
+    if (!requests) {
+      requests = new Map();
+      this.pending.set(key, requests);
+    }
+    const pending = requests.get(requestKey);
     if (pending) return pending;
     const order = ++this.order;
-    const request = load().then(({ inventory, detail }) => {
+    const request: Promise<RepositoryCache> = load().then(({ inventory, detail }) => {
+      if (this.pending.get(key) !== requests) throw new Error("Factory observation invalidated by a pull request action. Refresh the project.");
       const current = this.repositories.get(key);
       const sameRepository = current?.inventory.repository.id === inventory.repository.id;
       if (current && !sameRepository && current.order > order) return current;
@@ -434,8 +450,11 @@ export class FactoryForgeCache {
       }
       putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
       return entry;
-    }).finally(() => this.pending.delete(requestKey));
-    this.pending.set(requestKey, request);
+    }).finally(() => {
+      requests.delete(requestKey);
+      if (!requests.size && this.pending.get(key) === requests) this.pending.delete(key);
+    });
+    requests.set(requestKey, request);
     return request;
   }
 }
@@ -649,7 +668,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       detail = undefined;
     }
   }
-  if (refresh || !entry || (selection && !detail)) {
+  if (refresh || !entry || entry.invalidated || (selection && !detail)) {
     entry = await ports.forgeCache.fetch(key, selection, !!retry, async () => {
       const next = await observeGithub(ports, remote, selection, now);
       // A cache-miss read for an already known revision can lag behind that

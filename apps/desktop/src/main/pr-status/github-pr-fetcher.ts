@@ -343,6 +343,10 @@ export class GithubPrFetcher {
     }));
   }
 
+  async markPullRequestReady(url: string): Promise<void> {
+    await this.runGhCommand(await this.resolveGhCommand(), ["pr", "ready", url], { timeout: 30_000 });
+  }
+
   /**
    * Merge one PR with the operator's gh, by `method`. Run only from an
    * explicit operator click (a thread to-do's confirmed merge). `pullRequest` is

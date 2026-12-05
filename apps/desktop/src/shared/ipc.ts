@@ -1144,6 +1144,9 @@ export const NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL = "navigation:mark-directory
 export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-attention-view";
 
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
+export const FACTORY_MERGE_PR_CHANNEL = "factory:mergeFactoryPullRequest";
+export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
+export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";

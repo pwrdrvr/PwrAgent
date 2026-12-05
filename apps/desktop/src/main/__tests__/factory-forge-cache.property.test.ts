@@ -51,6 +51,7 @@ function fixture() {
   };
   return {
     github,
+    invalidate: () => ports.forgeCache.invalidatePullRequest({ host: "github.com", owner: "example", repo: scope.repository }, selection.number),
     read: (action: "list" | "select" | "refresh" | "refreshDetail") => collectFactoryProject({
       ...scope,
       ...(action === "select" || action === "refreshDetail" ? { selection: { ...selection, repositoryId, requiredChecks: ["build"] } } : {}),
@@ -281,4 +282,28 @@ it.each([8, 16, 32])("keeps provider requests flat across %s warm refocus and re
     await app.read("select");
   }
   expect(app.github.mock.calls).toHaveLength(2);
+});
+
+it("a pre-mutation response cannot repopulate or evict the refreshed PR cache", async () => {
+  const app = fixture();
+  await app.read("select");
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const fetch = app.github.getMockImplementation()!;
+  app.github.mockImplementationOnce(async (...args) => {
+    const old = await fetch(...args);
+    entered.resolve();
+    await resume.promise;
+    return old;
+  });
+  const before = app.read("refreshDetail");
+  await entered.promise;
+  app.invalidate();
+  app.push();
+  const after = await app.read("select");
+  resume.resolve();
+  await expect(before).rejects.toThrow("invalidated");
+  expect(after.pullRequests[0]?.revision?.headOid).toBe(heads[1]);
+  expect((await app.read("select")).pullRequests).toEqual(after.pullRequests);
+  expect(app.github).toHaveBeenCalledTimes(3);
 });

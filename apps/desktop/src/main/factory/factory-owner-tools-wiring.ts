@@ -14,7 +14,7 @@ import { getMainLogger } from "../log";
 import type { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
 import { readDecisionProvidersReadiness } from "../openai-decisions/decision-provider-targets";
 import type { OwnerHostServices } from "../owner-host";
-import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
+import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import type { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
@@ -328,14 +328,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         summary: `PR #${params.prNumber} head moved from ${params.headOid.slice(0, 7)} to ${live.headOid?.slice(0, 7) ?? "unknown"} before merge.`,
       };
     }
-    const fetcher = new GithubPrFetcher();
-    const result = await fetcher.mergePullRequest({
-      pullRequest: params.prUrl,
-      method: params.method,
-      expectedHeadSha: params.headOid,
-      assertCanMerge: () => {},
-      checkStackOrder: true,
-    });
+    const result = await mergeFactoryGithubHead(params.prUrl, params.headOid, params.method, () => {});
     if (result.queued) {
       return { merged: false, queued: true, summary: result.summary };
     }

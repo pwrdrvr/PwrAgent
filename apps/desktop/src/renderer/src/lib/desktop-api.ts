@@ -1,4 +1,8 @@
 import type {
+  FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+} from "@pwragent/shared/factory-proof";
+import type {
   UndoThreadPlacementRequest,
   UndoThreadPlacementResponse,
   SetThreadSettledRequest,
@@ -1618,6 +1622,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
   openFactoryWindow?: () => Promise<void>;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
+  mergeFactoryPullRequest?: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
+  markFactoryPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
+  readFactoryProjectsBatch?: (request: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   factoryAutopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;

@@ -26,6 +26,7 @@ const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $n
       state
       isDraft
       headRefOid
+      mergeCommit { oid }
       baseRefOid
       mergeable
       mergeStateStatus
@@ -79,6 +80,7 @@ export interface GithubPrLiveSnapshot {
   draft: boolean;
   headOid?: string;
   baseOid?: string;
+  mergeCommitSha?: string;
   mergeableState: FactoryPrMergeableState;
   reviewDecision?: "approved" | "changes_requested" | "review_required";
   changedFiles: string[];
@@ -127,6 +129,7 @@ export async function fetchGithubPrLiveSnapshot(params: {
   const pr = data?.repository?.pullRequest;
   if (!pr || typeof pr !== "object") return undefined;
 
+  if (typeof pr.isDraft !== "boolean" || !["OPEN", "CLOSED", "MERGED"].includes(String(pr.state).toUpperCase())) return undefined;
   const stateStr = typeof pr.state === "string" ? pr.state.toUpperCase() : "OPEN";
   const lifecycle: "open" | "closed" | "merged" = stateStr === "MERGED"
     ? "merged"
@@ -229,6 +232,8 @@ export async function fetchGithubPrLiveSnapshot(params: {
     headOid,
     baseOid,
     mergeableState,
+    ...(typeof (pr.mergeCommit as { oid?: unknown } | null)?.oid === "string"
+      ? { mergeCommitSha: (pr.mergeCommit as { oid: string }).oid } : {}),
     reviewDecision,
     changedFiles,
     humanApprovals,
