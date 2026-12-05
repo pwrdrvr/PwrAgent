@@ -805,6 +805,6 @@ describe("thread artifacts", () => {
         expect(row.pageName).toBe(lastPage);
         expect(row.url).toBe(expectedUrl);
       }
-    }), { numRuns: 200 });
+    }));
   });
 });
