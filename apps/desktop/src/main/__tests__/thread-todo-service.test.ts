@@ -14,6 +14,7 @@ import {
   ThreadTodoService,
   type ThreadTodoActionRunners,
 } from "../thread-todos/thread-todo-service";
+import { raiseFactoryRunNotice } from "../factory/factory-run-notice";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -55,6 +56,32 @@ describe("ThreadTodoService", () => {
     if (previousMetrics === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
     else process.env[SQLITE_WRITE_METRICS_ENV] = previousMetrics;
     removeTempStateDbDir(tempDir);
+  });
+
+  it("publishes one project card per Factory merge or revert", async () => {
+    const todos = createService();
+    const run = { id: "run", repository: "org/repo", projectKey: "directory:/repo", threads: { builder: "pwragent://thread/thread-a?backend=claude" } };
+    const { writes } = await measureSqliteWrites(() => {
+      for (const key of ["merged", "reverted"]) {
+        const source = key === "merged" ? run : { ...run, threads: {} };
+        for (let delivery = 0; delivery < 2; delivery += 1) {
+          expect(raiseFactoryRunNotice(todos, source, { key, title: key, detail: "org/repo#42" })).toBe(true);
+        }
+      }
+    });
+    expect(todos.list({ backend: "claude", threadId: "thread-a" }).map((row) => row.key).sort()).toEqual(["merged"]);
+    expect(todos.list().find((row) => row.key === "reverted")).toMatchObject({ ownerKind: "project", sourceProject: { key: run.projectKey } });
+    expect(events).toHaveLength(2);
+    expectSqliteWriteBudget({ scenario: "factory-operator-notices", writes,
+      note: "One to-do insert per merge or revert notice, with its existing queue change event." });
+  });
+
+  it("routes a Factory event to the project when its recorded thread is unavailable", () => {
+    const todos = createService();
+    const source = { id: "run", repository: "org/repo", projectKey: "directory:/repo",
+      threads: { builder: "pwragent://thread/archived?backend=claude" } };
+    raiseFactoryRunNotice(todos, source, { key: "merged-archived", title: "Merged", detail: "#42" }, undefined, () => false);
+    expect(todos.list()[0]).toMatchObject({ ownerKind: "project", sourceProject: { key: source.projectKey } });
   });
 
   it("adds, lists newest first, and survives a reopen", () => {

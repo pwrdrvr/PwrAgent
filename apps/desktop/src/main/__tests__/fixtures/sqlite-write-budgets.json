@@ -1,4 +1,7 @@
 {
+  "factory-profile-tracking": {"commits": 0, "note": "Tracking, repeating and untracking a sidebar project only changes profile preferences.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "factory-headless-unchanged-poll": {"commits": 0, "note": "Repeated identical GitHub inventory at the owner scheduler entry point performs zero commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "factory-operator-notices": {"commits": 2, "note": "One to-do insert per merge or revert notice, with its existing queue change event.", "observedWalBytes": 57712, "rowsChanged": 2, "statements": 2},
   "thread-todo-stale-tidy-batch-25": {"commits": 1, "note": "Batch tidying 25 local stale cards + idempotent repeat commits once in one IMMEDIATE transaction", "observedWalBytes": 12360, "rowsChanged": 25, "statements": 25},
   "thread-todo-stale-scan-8000-threads": {"commits": 0, "note": "Pure stale-todo scan over 8,000 dormant threads + open cards performs 0 SQLite commits (0 MB/day)", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-queue-snooze-reads-and-wake": {"commits": 0, "note": "50 persisted Queue snooze reads + head-advance/expiry wake checks perform 0 SQLite commits (0 MB/day)", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

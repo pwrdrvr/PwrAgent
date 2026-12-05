@@ -394,6 +394,8 @@ function rowToThreadTodo(row: ThreadTodoRow): ThreadTodo {
     threadId: row.thread_id,
     ...(row.todo_key ? { key: row.todo_key } : {}),
     ...(row.dependency_id ? { dependencyId: row.dependency_id } : {}),
+    ...(row.dependency_id?.startsWith("factory-notice:") && row.thread_id === sourceProject?.key && !action
+      ? { ownerKind: "project" as const } : {}),
     kind: row.kind,
     status: isThreadTodoStatus(row.status) ? row.status : "open",
     title: row.title,

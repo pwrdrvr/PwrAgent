@@ -568,3 +568,14 @@ describe("factory-queue-model invariants", () => {
     );
   });
 });
+
+it("ranks owned and human failures ahead of unowned bots even across rail refreshes", () => {
+  const make = (number: number, isBot: boolean, updatedAt: number) => buildFactoryQueueItem({
+    projectKey: "directory:/aster", projectLabel: "Aster",
+    row: makeRow(makePr({ number, activity: { isBot, updatedAt, checks: "failed" } })),
+  });
+  const bot = make(4255, true, 100);
+  const human = make(5083, false, 200);
+  expect(bot.isBot).toBe(true);
+  expect(partitionFactoryQueue([bot, human], {}, [bot.id, human.id]).needs.map((item) => item.id)).toEqual([human.id, bot.id]);
+});

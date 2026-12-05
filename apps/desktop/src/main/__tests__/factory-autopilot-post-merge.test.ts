@@ -21,7 +21,7 @@ afterEach(async () => {
   }
 });
 
-async function setupHarness(mode: "enforce" | "observe") {
+async function setupHarness(mode: "enforce" | "observe" | "semi_auto") {
   const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-post-merge-"));
   const db = StateDb.open(path.join(dir, "state.db"));
   const changelogPath = path.join(dir, "CHANGELOG.md");
@@ -160,19 +160,20 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
     expect(repeat).toHaveLength(0);
   });
 
-  it("never notifies, edits CHANGELOG.md, or writes eval cases in observe mode", async () => {
-    const { engine, policy, changelogPath, nextTick } = await setupHarness("observe");
+  it.each(["observe", "semi_auto"] as const)("routes %s merge and revert notifications without editing the repository", async (mode) => {
+    const { engine, policy, changelogPath, nextTick } = await setupHarness(mode);
     const projectKey = "directory:/example/aster";
     const headA = "1".repeat(40);
     const mergeOid = "5".repeat(40);
     const revertOid = "6".repeat(40);
 
     const notifyRequester = vi.fn(async () => true);
+    const notifyRevert = vi.fn(async () => {});
     const appendChangelog = vi.fn(async () => true);
     const recordRevertEvalCase = vi.fn(async () => ({ evalCaseId: "should-not-run" }));
 
     const postMerge = createFactoryAutopilotPostMerge(engine, {
-      notifyRequester,
+      notifyRequester, notifyRevert,
       appendChangelog,
       recordRevertEvalCase,
       now: nextTick,
@@ -205,13 +206,14 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
       commits: [{ oid: revertOid, subject: 'Revert "Observe post-merge only" (#612)', body: `This reverts commit ${mergeOid}.` }],
     });
 
-    expect(notifyRequester).not.toHaveBeenCalled();
+    expect(notifyRequester).toHaveBeenCalledTimes(mode === "observe" ? 0 : 1);
+    expect(notifyRevert).toHaveBeenCalledTimes(mode === "observe" ? 0 : 1);
     expect(appendChangelog).not.toHaveBeenCalled();
     expect(recordRevertEvalCase).not.toHaveBeenCalled();
     const changelogContent = await readFile(changelogPath, "utf8");
     expect(changelogContent).not.toContain("#612");
 
     const snapshot = engine.readProjectSnapshot({ projectKey, policy, policyWarnings: [] });
-    expect(snapshot.observeEntries.filter((entry) => entry.step === "post_merge")).toHaveLength(2);
+    expect(snapshot.observeEntries.filter((entry) => entry.step === "post_merge")).toHaveLength(mode === "observe" ? 2 : 0);
   });
 });

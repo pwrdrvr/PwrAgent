@@ -159,15 +159,14 @@ describe("Director Voice Morning Decision Queue integration", () => {
     expect(queue.needsYou.map((item) => [item.number, item.tag])).toEqual([
       [519, "cant_undo"],
       [521, "blocked"],
-      [524, "draft_ready"],
     ]);
     expect(queue.summary).toEqual({
       readyCount: 1,
       cantUndoCount: 1,
       blockedCount: 1,
       needsReviewCount: 0,
-      draftReadyCount: 1,
-      backgroundCount: 0,
+      draftReadyCount: 0,
+      backgroundCount: 1,
     });
   });
 
@@ -373,11 +372,11 @@ describe("Director Voice Morning Decision Queue integration", () => {
     };
     expect(queue.readyToLand).toEqual([]);
     expect(queue.needsYou.map((item) => [item.number, item.tag])).toEqual([
-      [601, "needs_review"],
       [602, "cant_undo"],
       [603, "cant_undo"],
       [604, "cant_undo"],
       [605, "blocked"],
+      [601, "needs_review"],
     ]);
     expect(queue.backgroundCount).toBe(2);
   });

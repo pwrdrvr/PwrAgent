@@ -44,6 +44,18 @@ describe("ThreadTodoFeed", () => {
     }
   });
 
+  it("publishes and resolves project reminders even when the profile has no harness threads", async () => {
+    const project = card("merge", "directory:/repo", 1, { ownerKind: "project" });
+    const { feed, cards, source } = harness([project, card("unavailable", "t", 2)], []);
+    expect((await feed.snapshot()).todos).toEqual([project]);
+    source.loadOwners.mockClear();
+    cards.delete(project.id);
+    feed.cardsChanged({ backend: project.backend, threadId: project.threadId });
+    await feed.idle();
+    expect((await feed.snapshot()).todos).toEqual([]);
+    expect(source.loadOwners).not.toHaveBeenCalled();
+  });
+
   it("does no work before the first snapshot", () => {
     const { feed, source } = harness([], [owner("t")]);
     feed.cardsChanged({ backend: "codex", threadId: "t" });

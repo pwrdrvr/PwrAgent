@@ -167,7 +167,7 @@ import {
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
 } from "../shared/ipc";
-import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
+import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../shared/ipc";
@@ -2957,7 +2957,7 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_LANDING_CHANNEL, request),
   factoryAdmission: async (request: unknown): Promise<unknown> =>
     await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
-  factoryAutopilot: async (request: FactoryAutopilotCommand): Promise<unknown> =>
+  factoryAutopilot: async <C extends FactoryAutopilotCommand>(request: C): Promise<FactoryAutopilotCommandResult<C>> =>
     await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
   factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
