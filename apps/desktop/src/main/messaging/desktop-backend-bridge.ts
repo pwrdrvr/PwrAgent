@@ -1603,7 +1603,13 @@ function buildAdmissionThreadSummary(params: {
   return {
     ...summary,
     inbox: "inbox" in summary ? summary.inbox : { inInbox: false },
-    executionMode: overlay?.executionMode ?? summary.executionMode,
+    // Match registry selected-detail/resolveThread: these modes belong to
+    // the applied session. Overlay metadata can retain an older selection.
+    executionMode: summary.source === "acp:antigravity" || summary.source === "acp:grok"
+      ? summary.executionMode
+      : summary.source === "claude"
+        ? summary.executionMode ?? overlay?.executionMode
+        : overlay?.executionMode ?? summary.executionMode,
     fastMode: overlay?.fastMode ?? summary.fastMode,
     gitBranch: overlay?.gitBranch ?? summary.gitBranch,
     linkedDirectories:

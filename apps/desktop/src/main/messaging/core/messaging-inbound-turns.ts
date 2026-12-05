@@ -1598,6 +1598,17 @@ export class MessagingInboundTurns {
         ...inboundTiming,
         ...stageTiming,
       });
+      // Re-resolve the sender after asynchronous preparation/policy work.
+      // Inheriting an existing Full Access session still requires that grant;
+      // a lower per-turn override is not a safe substitute on every backend.
+      const dispatchEvent = params.event ?? startingOrigin?.event;
+      if (turnSettings.executionMode === "full-access") {
+        if (!dispatchEvent
+          || !await this.context.host().requirePermission(dispatchEvent, "message.reply", "message:reply", { notify: false })
+          || !await this.context.host().requirePermission(dispatchEvent, "thread.execution.full_access", "message:full-access")) {
+          return "failed";
+        }
+      }
       const started = await this.context.backend.startTurn({
         backend: params.binding.backend,
         federationTarget: federationTargetForBinding(params.binding),
