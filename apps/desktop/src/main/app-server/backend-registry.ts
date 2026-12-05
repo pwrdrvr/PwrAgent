@@ -9409,6 +9409,7 @@ export class DesktopBackendRegistry {
       request.threadId,
       replay.threadStatus,
       codexStatusObservationSequence,
+      "read",
     );
 
     if (
@@ -17856,11 +17857,12 @@ export class DesktopBackendRegistry {
     threadId: string,
     status: string | undefined,
     sequence = this.reserveCodexThreadStatusObservationSequence(),
+    source: "lifecycle" | "read" = "lifecycle",
   ): void {
     if (!isAppServerThreadStatus(status)) {
       return;
     }
-    this.context.turnState.observeStatus(threadId, status, sequence);
+    this.context.turnState.observeStatus(threadId, status, sequence, source);
   }
 
   private reserveCodexThreadStatusObservationSequence(): number {
@@ -26604,7 +26606,7 @@ export class DesktopBackendRegistry {
     delivery.event = this.withEmbeddedFileChangeApprovalContext(delivery.event);
   }
 
-  private async observeTurnThreadState(delivery: TurnEventDelivery): Promise<void> {
+  private async observeTurnThreadState(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
     if (event.backend === "codex" && event.notification.method === "thread/name/updated") {
       const { threadId, threadName, titleSource } = event.notification.params;
@@ -26637,21 +26639,29 @@ export class DesktopBackendRegistry {
         });
       }
     }
-    this.rememberThreadTitleFromEvent(event);
-    if (this.shouldInvalidateThreadListCacheForNotification(event.notification)) {
-      // Reconciled turn status does not certify the provider's activity timestamp.
-      this.invalidateThreadListCache(event.backend);
-    }
-
     if (
       event.backend === "codex" &&
       event.notification.method === "thread/status/changed"
     ) {
+      const threadId = event.notification.params.threadId;
+      const statusType = readStatusType(event.notification.params.status);
+      const staleLifecycleStatus =
+        delivery.codexStatusSequence !== undefined
+        && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(threadId);
       this.reconcileBackendCodexThreadStatus(
-        event.notification.params.threadId,
-        readStatusType(event.notification.params.status),
+        threadId,
+        statusType,
         delivery.codexStatusSequence,
       );
+      if (staleLifecycleStatus && statusType !== "systemError") {
+        return false;
+      }
+    }
+
+    this.rememberThreadTitleFromEvent(event);
+    if (this.shouldInvalidateThreadListCacheForNotification(event.notification)) {
+      // Reconciled turn status does not certify the provider's activity timestamp.
+      this.invalidateThreadListCache(event.backend);
     }
 
     if (
@@ -27044,15 +27054,16 @@ export class DesktopBackendRegistry {
       readStatusType(event.notification.params.status) !== "active"
     ) {
       const threadId = event.notification.params.threadId;
+      const statusType = readStatusType(event.notification.params.status);
       const hasActiveCodexReviewTurn =
         event.backend === "codex" &&
         this.threadHasActiveCodexReviewTurn(threadId);
       if (
         event.backend === "codex"
         && delivery.codexStatusSequence !== undefined
-        && delivery.codexStatusSequence < this.context.turnState.statusWatermark(threadId)
+        && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(threadId)
       ) {
-        return hasActiveCodexReviewTurn ? false : undefined;
+        return statusType !== "systemError" || hasActiveCodexReviewTurn ? false : undefined;
       }
       const endedTurnIds = new Set<string>();
       const genericKeyPrefix = `${event.backend}:${event.notification.params.threadId}:`;

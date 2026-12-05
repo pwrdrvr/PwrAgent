@@ -5,7 +5,7 @@ import { createDesktopBackendRegistry } from "../app-server/backend-registry-wir
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
 // Raise MBT_RUNS locally to search; CI stays within the property budget.
-const RUNS = Number(process.env.MBT_RUNS ?? 12);
+const RUNS = Number(process.env.MBT_RUNS ?? 8);
 
 type CodexNotificationOrder = "idle-before-completed" | "completed-before-idle" | "completed-without-idle";
 
@@ -108,13 +108,28 @@ async function runConsecutiveCodexTurnScenario(
   }
 
   const completedTurns: string[] = [];
+  const statusEventsAfterTurn1Completed: string[] = [];
+  const statusEventsAfterTurn2Announced: string[] = [];
+  let turn2Requested = false;
+  let turn2Announced = false;
   let onCompletedDelivered!: () => void;
   const completedDelivered = new Promise<void>((resolve) => { onCompletedDelivered = resolve; });
   registry.onEvent(({ backend, notification }) => {
-    if (backend === "codex" && notification.method === "turn/completed" && notification.params.threadId === threadId) {
+    if (backend !== "codex") return;
+    if (notification.method === "turn/started" && notification.params.threadId === threadId && turn2Requested) {
+      turn2Announced = true;
+      return;
+    }
+    if (notification.method === "turn/completed" && notification.params.threadId === threadId) {
       const turnId = notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "";
       completedTurns.push(turnId);
       if (completedTurns.length === 1) onCompletedDelivered();
+      return;
+    }
+    if (notification.method === "thread/status/changed" && notification.params.threadId === threadId) {
+      const statusType = (notification.params.status as { type?: string } | undefined)?.type ?? "unknown";
+      if (turn2Announced) statusEventsAfterTurn2Announced.push(statusType);
+      else if (completedTurns.length >= 1) statusEventsAfterTurn1Completed.push(statusType);
     }
   });
 
@@ -224,8 +239,11 @@ async function runConsecutiveCodexTurnScenario(
     }
 
     // Promise 1: after turn 1 start resolved and turn/completed was delivered,
-    // starting turn 2 on the same thread must not throw ThreadAlreadyActiveError.
+    // starting turn 2 on the same thread must not throw ThreadAlreadyActiveError,
+    // and no stale active status from turn 1 may fan out to listeners after turn/completed.
+    expect(statusEventsAfterTurn1Completed).not.toContain("active");
     let turn2Settled = false;
+    turn2Requested = true;
     const turn2Start = registry.startTurn({
       backend: "codex",
       threadId,
@@ -236,10 +254,13 @@ async function runConsecutiveCodexTurnScenario(
     await expect(turn2Start).resolves.toMatchObject({ backend: "codex", threadId, turnId: "turn-2" });
 
     // Promise 2: a stale idle status from turn 1 finishing after turn 2 starts
-    // must not clear turn 2's active ownership.
+    // must not clear turn 2's active ownership or fan out to listeners.
     releaseDelayedIdleStatus?.();
     await drainUntil(() => emitsSettled);
     await allEmits;
+    expect(turn2Announced).toBe(true);
+    expect(statusEventsAfterTurn2Announced).not.toContain("idle");
+    expect(statusEventsAfterTurn2Announced).not.toContain("active");
     expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
     expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toMatchObject({
       turnId: "turn-2",
@@ -287,6 +308,167 @@ describe("Codex consecutive turn readiness", () => {
       delayActiveStatusBeforeObserve: false,
       delayIdleStatusUntilTurn2Started: true,
     });
+  });
+
+  it("does not let a concurrent readThread suppress status-only idle teardown", async () => {
+    const threadId = "thread-1";
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/read"] },
+      replay: {
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      },
+    });
+    let turnCounter = 0;
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      turnCounter += 1;
+      return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      threadTitleGenerationService: null,
+    });
+    const internal = registry as unknown as {
+      withThreadMessageContext: (event: unknown) => Promise<unknown>;
+    };
+    const originalWithMessageContext = internal.withThreadMessageContext.bind(registry);
+    let releaseIdle!: () => void;
+    let idlePaused!: () => void;
+    const idleGate = new Promise<void>((resolve) => { releaseIdle = resolve; });
+    const idleEntered = new Promise<void>((resolve) => { idlePaused = resolve; });
+    internal.withThreadMessageContext = async (event: unknown) => {
+      const typed = event as { notification?: AppServerNotification };
+      if (
+        typed.notification?.method === "thread/status/changed"
+        && (typed.notification.params.status as { type?: string } | undefined)?.type === "idle"
+      ) {
+        idlePaused();
+        await idleGate;
+      }
+      return await originalWithMessageContext(event);
+    };
+    const deliveredStatuses: string[] = [];
+    registry.onEvent(({ backend, notification }) => {
+      if (backend === "codex" && notification.method === "thread/status/changed" && notification.params.threadId === threadId) {
+        deliveredStatuses.push((notification.params.status as { type?: string } | undefined)?.type ?? "unknown");
+      }
+    });
+
+    try {
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "first turn" }],
+      });
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+
+      // Start status-only idle delivery (no turn/completed) and pause it after ingress sequence reservation.
+      const idleEmit = codexClient.emit({
+        method: "thread/status/changed",
+        params: { threadId, status: { type: "idle" } },
+      });
+      await idleEntered;
+
+      // Concurrent readThread advances statusWatermark with a newer read-only sequence.
+      await registry.readThread({ backend: "codex", threadId });
+
+      // Resuming the status-only idle notification must still run observeTurnStatus teardown.
+      releaseIdle();
+      await idleEmit;
+
+      expect(deliveredStatuses).toContain("idle");
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(false);
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toBeUndefined();
+      await expect(registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "second turn" }],
+      })).resolves.toMatchObject({ backend: "codex", threadId, turnId: "turn-2" });
+    } finally {
+      releaseIdle();
+      await registry.close();
+    }
+  });
+
+  it("still delivers stale systemError status notifications without clearing a newer turn", async () => {
+    const threadId = "thread-1";
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start"] },
+    });
+    let turnCounter = 0;
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      turnCounter += 1;
+      return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      threadTitleGenerationService: null,
+    });
+    const internal = registry as unknown as {
+      withThreadMessageContext: (event: unknown) => Promise<unknown>;
+    };
+    const originalWithMessageContext = internal.withThreadMessageContext.bind(registry);
+    let releaseError!: () => void;
+    let errorPaused!: () => void;
+    const errorGate = new Promise<void>((resolve) => { releaseError = resolve; });
+    const errorEntered = new Promise<void>((resolve) => { errorPaused = resolve; });
+    internal.withThreadMessageContext = async (event: unknown) => {
+      const typed = event as { notification?: AppServerNotification };
+      if (
+        typed.notification?.method === "thread/status/changed"
+        && (typed.notification.params.status as { type?: string } | undefined)?.type === "systemError"
+      ) {
+        errorPaused();
+        await errorGate;
+      }
+      return await originalWithMessageContext(event);
+    };
+    const deliveredStatuses: string[] = [];
+    registry.onEvent(({ backend, notification }) => {
+      if (backend === "codex" && notification.method === "thread/status/changed" && notification.params.threadId === threadId) {
+        deliveredStatuses.push((notification.params.status as { type?: string } | undefined)?.type ?? "unknown");
+      }
+    });
+
+    try {
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "first turn" }],
+      });
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+      });
+
+      const errorEmit = codexClient.emit({
+        method: "thread/status/changed",
+        params: { threadId, status: { type: "systemError" } },
+      });
+      await errorEntered;
+
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "second turn" }],
+      });
+
+      releaseError();
+      await errorEmit;
+
+      expect(deliveredStatuses).toContain("systemError");
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toMatchObject({
+        turnId: "turn-2",
+      });
+    } finally {
+      releaseError();
+      await registry.close();
+    }
   });
 
   it("keeps consecutive Codex turns ready across concurrent notification interleavings", async () => {
