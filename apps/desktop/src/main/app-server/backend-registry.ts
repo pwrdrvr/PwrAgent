@@ -26642,27 +26642,29 @@ export class DesktopBackendRegistry {
     }
     if (
       event.backend === "codex" &&
-      event.notification.method === "thread/status/changed"
+      event.notification.method === "thread/status/changed" &&
+      delivery.codexStatusSequence !== undefined &&
+      delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(event.notification.params.threadId) &&
+      readStatusType(event.notification.params.status) !== "systemError"
     ) {
-      const threadId = event.notification.params.threadId;
-      const statusType = readStatusType(event.notification.params.status);
-      const staleLifecycleStatus =
-        delivery.codexStatusSequence !== undefined
-        && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(threadId);
-      this.reconcileBackendCodexThreadStatus(
-        threadId,
-        statusType,
-        delivery.codexStatusSequence,
-      );
-      if (staleLifecycleStatus && statusType !== "systemError") {
-        return false;
-      }
+      return false;
     }
 
     this.rememberThreadTitleFromEvent(event);
     if (this.shouldInvalidateThreadListCacheForNotification(event.notification)) {
       // Reconciled turn status does not certify the provider's activity timestamp.
       this.invalidateThreadListCache(event.backend);
+    }
+
+    if (
+      event.backend === "codex" &&
+      event.notification.method === "thread/status/changed"
+    ) {
+      this.reconcileBackendCodexThreadStatus(
+        event.notification.params.threadId,
+        readStatusType(event.notification.params.status),
+        delivery.codexStatusSequence,
+      );
     }
 
     if (
