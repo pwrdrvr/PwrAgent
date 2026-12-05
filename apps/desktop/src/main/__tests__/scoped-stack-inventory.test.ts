@@ -343,12 +343,13 @@ it.each(["pending", "complete"])("uses the new checkout when the scoped picker r
   expect(f.pages.workers).toBe(2);
 });
 
-it("serves repeated selected details from the projected observation", async () => {
-  const f = await fixture(1, 1);
+it.each([false, true])("serves selected details from the projected observation (saved Claude view first=%s)", async savedFirst => {
+  const f = await fixture(1, 1, target.threadId, savedFirst);
   const choice = [{ id: "display", name: "Display", sourcePath: cwd, actions: [] }];
   vi.spyOn(environments, "listBackgroundCodexEnvironmentOptions").mockResolvedValue(choice);
   const explicit = vi.spyOn(environments, "listCodexEnvironmentOptions").mockResolvedValue([]);
   await f.readPublication();
+  if (savedFirst) await f.registry.readSavedNavigationThreads("claude");
   await f.registry.listThreads({ callerReason: "ipc-list-threads" });
   const service = new NavigationDetailService(f.registry);
   for (let i = 0; i < 2; i++) {
@@ -383,6 +384,58 @@ it("keeps non-Codex saved views independent of a pending Codex picker", async ()
   expect((await all)?.[0]).toHaveProperty("codexEnvironmentOptions", choice);
   expect(membership).toHaveBeenCalledTimes(1);
   expect(options).toHaveBeenCalledTimes(1);
+});
+
+it("shares saved membership with a display arriving during picker discovery", async () => {
+  const f = await fixture(1, 1, "other", true);
+  await f.readPublication();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(environments, "listBackgroundCodexEnvironmentOptions").mockImplementation(async () => {
+    started.resolve();
+    await release.promise;
+    return [];
+  });
+  const membership = vi.spyOn(f.registry["providerThreadSnapshotStore"]!, "list");
+  const all = f.registry.readSavedNavigationThreads();
+  await started.promise;
+  const scoped = f.registry.readSavedNavigationThreads("codex");
+  release.resolve();
+  expect(await scoped).toEqual(await all);
+  expect(membership).toHaveBeenCalledTimes(1);
+  await f.registry.readSavedNavigationThreads();
+  expect(membership).toHaveBeenCalledTimes(2);
+});
+
+it.each(["expiry", "restore"])("reads the new saved membership when %s overtakes the overlay read", async cause => {
+  const f = await fixture(1, 1, "other", true);
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  vi.spyOn(environments, "listBackgroundCodexEnvironmentOptions").mockImplementation(async (path = "") =>
+    [{ id: path, name: path, sourcePath: path, actions: [] }]);
+  await f.readPublication();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readOverlays = f.overlay.getThreadListingOverlayStates.bind(f.overlay);
+  vi.spyOn(f.overlay, "getThreadListingOverlayStates").mockImplementationOnce(async params => {
+    const overlays = await readOverlays(params);
+    started.resolve();
+    await release.promise;
+    return overlays;
+  });
+  const oldRead = f.registry.readSavedNavigationThreads();
+  try {
+    await started.promise;
+    if (cause === "expiry") now += 300_000;
+    else await f.restore();
+    f.workspace.path = "/fixture/moved";
+    await f.readPublication();
+    const next = f.registry.readSavedNavigationThreads("codex");
+    release.resolve();
+    expect((await next)?.[0]).toMatchObject({ codexEnvironmentOptions: [{ id: f.workspace.path }] });
+  } finally { release.resolve(); }
+  expect((await oldRead)?.[0]).toMatchObject({ codexEnvironmentOptions: [{ id: cwd }] });
+  expect(f.registry.getCachedThreadSummary(target)).toMatchObject({ codexEnvironmentOptions: [{ id: f.workspace.path }] });
 });
 
 it("stops saved hydration before storage access when the owner closes during picker discovery", async () => {

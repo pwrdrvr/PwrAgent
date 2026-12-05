@@ -1,8 +1,11 @@
+import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
 import {
   type AppServerBackendKind,
   type AppServerThreadSummary,
   type AppServerThreadTitleSource,
 } from "@pwragent/shared/contracts/normalized-app-server";
+
+export type ThreadWithEnvironmentOptions = AppServerThreadSummary & { codexEnvironmentOptions?: CodexEnvironmentOption[] };
 
 /**
  * Where a piece of thread information came from. Higher-trust sources are not
@@ -60,6 +63,7 @@ type ThreadInfoSummaryEntry = {
   enriched: boolean;
   observationSequence: number;
   value: AppServerThreadSummary;
+  environmentSource?: AppServerThreadSummary;
 };
 
 type ThreadInfoEntry = {
@@ -180,6 +184,7 @@ function projectKnownTitle(
  * the render path and unaffected by clock adjustment.
  */
 export class ThreadInfoStore {
+  private readonly environmentProjections = new WeakMap<AppServerThreadSummary, ThreadWithEnvironmentOptions>();
   private readonly entries = new Map<string, ThreadInfoEntry>();
   private readonly summaryInvalidations = new Map<
     string,
@@ -356,6 +361,7 @@ export class ThreadInfoStore {
     identity: ThreadInfoIdentity;
     observationSequence: number;
     summary: AppServerThreadSummary;
+    environmentSource?: AppServerThreadSummary;
   }): void {
     const threadId = params.identity.threadId.trim();
     if (!threadId) {
@@ -378,6 +384,7 @@ export class ThreadInfoStore {
       enriched: params.enriched,
       observationSequence: params.observationSequence,
       value: params.summary,
+      environmentSource: params.environmentSource,
     };
     const invalidation = this.summaryInvalidations.get(key);
     if (params.observationSequence <= (invalidation?.observationSequence ?? 0)) {
@@ -406,11 +413,15 @@ export class ThreadInfoStore {
     this.entries.set(key, entry);
   }
 
-  /** Attach a completed projection only to slots still holding that exact provider row. */
-  replaceSummaryProjection(original: AppServerThreadSummary, projected: AppServerThreadSummary): void {
-    const entry = this.entries.get(identityKey({ backend: original.source, threadId: original.id.trim() }));
-    if (entry?.summary?.value === original) entry.summary.value = projected;
-    if (entry?.enrichedSummary?.value === original) entry.enrichedSummary.value = projected;
+  /** A saved overlay can copy a live row before or after its picker finishes. */
+  rememberEnvironmentProjection(original: AppServerThreadSummary, projected: ThreadWithEnvironmentOptions): void {
+    this.environmentProjections.set(original, projected);
+  }
+
+  withEnvironmentProjection(row: ThreadWithEnvironmentOptions, source: AppServerThreadSummary = row): ThreadWithEnvironmentOptions {
+    const projected = this.environmentProjections.get(source);
+    if (!projected || projected.codexEnvironmentOptions === row.codexEnvironmentOptions) return row;
+    return row === source ? projected : { ...row, codexEnvironmentOptions: projected.codexEnvironmentOptions };
   }
 
   /**
@@ -466,6 +477,7 @@ export class ThreadInfoStore {
     ) {
       return undefined;
     }
+    summary.value = this.withEnvironmentProjection(summary.value, summary.environmentSource);
     const title = entry.fields.title;
     if (!title) {
       return summary.value;

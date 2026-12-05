@@ -693,6 +693,7 @@ import {
   ThreadInfoStore,
   type ThreadInfo,
   type ThreadInfoIdentity,
+  type ThreadWithEnvironmentOptions,
 } from "./thread-info-store";
 import {
   type ProviderThreadSnapshotStorage,
@@ -1132,8 +1133,6 @@ function logBackendLifecycleNotification(
   }
 }
 
-type ThreadWithEnvironmentOptions = AppServerThreadSummary & { codexEnvironmentOptions?: CodexEnvironmentOption[] };
-
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 /** A thread read at least this slow is logged, so a slow open can be traced. */
 const SLOW_THREAD_READ_MS = 500;
@@ -1516,7 +1515,11 @@ export class DesktopBackendRegistry {
   private readonly providerThreadSnapshotStore?: ProviderThreadSnapshotStorage;
   private readonly retainedOwnerThreadStorage?: RetainedOwnerThreadStorage;
   private durableStartupThreadHydrationAttempted = false;
-  private savedStartupThreadRead?: Promise<AppServerThreadSummary[]>;
+  private savedStartupThreadRead?: {
+    source?: ThreadListCacheState;
+    membership?: Promise<AppServerThreadSummary[]>;
+    display?: Promise<AppServerThreadSummary[]>;
+  };
   private savedStartupThreadMetadataHydrated = false;
   private savedDisplayArchiveGeneration?: number;
   private startupArchiveMetadataCacheKey?: string;
@@ -6296,13 +6299,34 @@ export class DesktopBackendRegistry {
     if (state?.deferredArchiveMetadata === "startup") this.scheduleArchiveForObservation({ callerReason }, key, state, state.threads);
   }
 
+  private liveSavedCodexInventory(): ThreadListCacheState | undefined {
+    const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
+    const cached = this.threadListCache.get(key);
+    return cached?.threads && (cached.expiresAt ?? 0) > Date.now() && !this.isIncompleteThreadList(cached.threads)
+      ? cached : undefined;
+  }
+
   private async hydrateSavedStartupThreads(sequence?: number, includeCodexOptions = true): Promise<AppServerThreadSummary[]> {
-    this.savedStartupThreadRead ??= this.readSavedStartupThreads(sequence ?? this.reserveThreadInfoObservation()).finally(() => {
-      this.savedStartupThreadRead = undefined;
-    });
-    const rows = await this.savedStartupThreadRead;
-    if (this.closed) return [];
-    return includeCodexOptions ? this.readDeferredThreadEnvironments(rows) : rows;
+    const source = this.liveSavedCodexInventory();
+    if (!this.savedStartupThreadRead || this.savedStartupThreadRead.source !== source) {
+      this.savedStartupThreadRead = { source };
+    }
+    const state = this.savedStartupThreadRead;
+    try {
+      if (includeCodexOptions && state.display) return await state.display;
+      state.membership ??= this.readSavedStartupThreads(sequence ?? this.reserveThreadInfoObservation()).finally(() => {
+        state.membership = undefined;
+      });
+      if (!includeCodexOptions) return await state.membership;
+      // Display joiners share both phases. A filtered saved view can still read
+      // fresh local membership while the Codex workspace filesystem is pending.
+      state.display = state.membership.then(rows => this.closed ? [] : this.readDeferredThreadEnvironments(rows)).finally(() => {
+        state.display = undefined;
+      });
+      return await state.display;
+    } finally {
+      if (!state.membership && !state.display && this.savedStartupThreadRead === state) this.savedStartupThreadRead = undefined;
+    }
   }
 
   markStartupProviderRefreshPending(): void {
@@ -6323,10 +6347,7 @@ export class DesktopBackendRegistry {
     // A completed live listing can contribute threads created by this owner
     // during startup, including a completed To-do read. Pending starts cover
     // local creation before that listing.
-    const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
-    const cached = this.threadListCache.get(key);
-    const liveCodex = cached?.threads && (cached.expiresAt ?? 0) > Date.now() && !this.isIncompleteThreadList(cached.threads)
-      ? cached.threads : undefined;
+    const liveCodex = this.liveSavedCodexInventory()?.threads;
     const nativeThreads = [...(liveCodex ?? savedCodex.filter((thread) => thread.archivedAt === undefined)), ...claudeThreads, ...acpThreads]
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
     const archivedNativeIds = new Set(savedCodex.filter((thread) => thread.archivedAt !== undefined).map((thread) => thread.id));
@@ -6334,25 +6355,31 @@ export class DesktopBackendRegistry {
     const threads = await this.applySavedCodexOverlays(retained);
     if (this.closed) return [];
     this.inheritThreadEnvironmentRetry(threads, liveCodex ? [acpThreads, liveCodex] : [acpThreads]);
+    const projectLive = liveCodex && this.deferredThreadEnvironments.get(liveCodex);
+    const environmentSources = projectLive && new Map(liveCodex.map(row => [row.id, row]));
+    // A pending start can replace the listed checkout before saved overlays run.
+    if (environmentSources) {
+      for (const row of retained) {
+        if (row.source === "codex" && row !== environmentSources.get(row.id)) environmentSources.delete(row.id);
+      }
+    }
     if (!this.savedStartupThreadMetadataHydrated) {
       this.savedStartupThreadMetadataHydrated = true;
-      this.rememberThreadListContexts(threads, displayMetadataObservationSequence, false, false);
+      this.rememberThreadListContexts(threads, displayMetadataObservationSequence, false, false, environmentSources);
       backendRegistryLog.info("startup thread list hydrated from durable providers", {
         providerCount: snapshots.length,
         threadCount: threads.length,
       });
     }
-    const projectLive = liveCodex && this.deferredThreadEnvironments.get(liveCodex);
-    if (projectLive) {
+    if (projectLive && environmentSources) {
       // Saved membership and overlays are shared by every view. Only a
       // consumer returning Codex rows waits on that observation's picker.
       this.deferThreadEnvironmentOptions(threads, undefined, async () => {
         const projected = await projectLive();
         if (this.closed) return [];
-        const options = new Map(projected.map(row => [row.id, row.codexEnvironmentOptions]));
         const displayed = threads.map(row => {
-          const choices = row.source === "codex" && options.get(row.id);
-          return choices ? this.projectThreadEnvironmentOptions(row, choices, true) : row;
+          const source = row.source === "codex" && environmentSources.get(row.id);
+          return source ? this.threadInfoStore.withEnvironmentProjection(row, source) : row;
         });
         return this.inheritThreadListReadState(displayed, projected);
       });
@@ -7329,7 +7356,7 @@ export class DesktopBackendRegistry {
     const projected = { ...thread, codexEnvironmentOptions: choices };
     // A stack listing remembers its summary before the display reads the
     // picker. A newer listing or workspace invalidation may have overtaken it.
-    if (wasListed) this.threadInfoStore.replaceSummaryProjection(thread, projected);
+    if (wasListed) this.threadInfoStore.rememberEnvironmentProjection(thread, projected);
     return projected;
   }
 
@@ -21134,6 +21161,7 @@ export class DesktopBackendRegistry {
 
   private evictThreadListCache(backend?: AppServerBackendKind): void {
     this.threadListCacheRevision++;
+    this.savedStartupThreadRead = undefined;
     if (!backend || backend === "codex") this.pendingOppositeMembership.clear();
     if (!backend) {
       this.threadListCache.clear();
@@ -25808,6 +25836,7 @@ export class DesktopBackendRegistry {
     displayMetadataObservationSequence: number,
     enriched: boolean,
     listedArchived: boolean | undefined,
+    codexEnvironmentSources?: ReadonlyMap<string, AppServerThreadSummary>,
   ): void {
     for (const thread of threads) {
       const identity = { backend: thread.source, threadId: thread.id };
@@ -25835,6 +25864,7 @@ export class DesktopBackendRegistry {
         identity,
         observationSequence: displayMetadataObservationSequence,
         summary: thread,
+        environmentSource: thread.source === "codex" ? codexEnvironmentSources?.get(thread.id) : undefined,
       });
     }
   }
