@@ -21,7 +21,7 @@ let current: { service: CodexUserUpdateService; unsubscribe: () => void } | unde
 
 function broadcast(state: CodexUserUpdateState): void {
   for (const webContents of subscribersForChannel(CODEX_USER_UPDATE_EVENT_CHANNEL)) {
-    if (!webContents.isDestroyed()) {
+    if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
       webContents.send(CODEX_USER_UPDATE_EVENT_CHANNEL, state);
     }
   }

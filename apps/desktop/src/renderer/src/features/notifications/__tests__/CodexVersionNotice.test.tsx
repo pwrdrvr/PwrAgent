@@ -702,5 +702,44 @@ describe("CodexVersionNotice", () => {
       await screen.findByTestId("managed-progress-openai-codex");
       expect(screen.queryByRole("button", { name: "Install latest Codex" })).not.toBeInTheDocument();
     });
+
+    it("stays silent and skips local Codex update reads in a federation viewer window", async () => {
+      const win = window as typeof window & {
+        __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+      };
+      win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
+      try {
+        const readCodexUserUpdate = vi.fn(async () => userUpdateState(true));
+        const onCodexUserUpdate = vi.fn(() => () => {});
+        const readManagedRuntimeProgress = vi.fn(async () => [
+          { runtime: "openai-codex" as const, phase: "unpacking" as const, tag: "0.160.0", updatedAt: Date.now() },
+        ]);
+        const onManagedRuntimeProgress = vi.fn(() => () => {});
+        const onNoticeChanged = vi.fn();
+        render(
+          <CodexVersionNotice
+            desktopApi={{
+              readCodexUserUpdate,
+              onCodexUserUpdate,
+              readManagedRuntimeProgress,
+              onManagedRuntimeProgress,
+              refreshCodexDiscovery: vi.fn(),
+              startCodexUserUpdate: vi.fn(),
+            }}
+            snapshot={userSnapshot()}
+            onNoticeChanged={onNoticeChanged}
+            onOpenCodexSettings={vi.fn()}
+          />,
+        );
+        await act(async () => {});
+        expect(readCodexUserUpdate).not.toHaveBeenCalled();
+        expect(onCodexUserUpdate).not.toHaveBeenCalled();
+        expect(readManagedRuntimeProgress).not.toHaveBeenCalled();
+        expect(onManagedRuntimeProgress).not.toHaveBeenCalled();
+        expect(onNoticeChanged.mock.calls.some(([notice]) => notice !== undefined)).toBe(false);
+      } finally {
+        delete win.__pwragentFederationTarget;
+      }
+    });
   });
 });

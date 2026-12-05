@@ -175,11 +175,9 @@ export function registerGrokSetupIpc(options: {
     if (!event.senderFrame || event.senderFrame.parent) {
       return failed("Grok Build setup requires the main window.");
     }
-    // Both act on this machine's Grok; a Federation viewer reads nothing.
-    if (
-      (request?.action === "read-external-update" || request?.action === "update-external")
-      && isFederationWindowWebContents(event.sender)
-    ) {
+    // Every Grok setup action reads or mutates this machine's Grok install;
+    // a Federation viewer window fronts a remote peer and must never touch it.
+    if (isFederationWindowWebContents(event.sender)) {
       return failed("A remote window cannot update this machine's Grok.");
     }
     try {

@@ -129,4 +129,28 @@ describe("xAI Grok CLI update notice", () => {
     await waitFor(() => expect(lastNotice(onNoticeChanged)?.id).toBe("acp-update:acp:grok:1.0.97"));
     expect(lastNotice(onNoticeChanged)?.body).toBeUndefined();
   });
+
+  it("stays silent and touches no local Grok setup APIs in a federation viewer window", async () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
+    try {
+      const { api, grokSetup } = noticeApi(async () => ({
+        ok: true,
+        runtime: { status: "installed", runtime: { command: "/local/grok", version: "1.0.103" } },
+        release: { latestVersion: "1.0.104", checkedAt: 1 },
+      }));
+      const onNoticeChanged = vi.fn();
+      render(<GrokCliUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} />);
+      await act(async () => {
+        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+      });
+      expect(api.listAcpAgents).not.toHaveBeenCalled();
+      expect(grokSetup).not.toHaveBeenCalled();
+      expect(onNoticeChanged.mock.calls.some(([notice]) => notice !== undefined)).toBe(false);
+    } finally {
+      delete win.__pwragentFederationTarget;
+    }
+  });
 });

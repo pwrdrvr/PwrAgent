@@ -129,4 +129,29 @@ describe("Antigravity startup notice", () => {
     await act(async () => undefined);
     expect(onNoticeChanged.mock.calls.some(([notice]) => notice?.id === "antigravity-update:1.5.16")).toBe(false);
   });
+
+  it("stays silent and touches no local Antigravity setup APIs in a federation viewer window", async () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
+    try {
+      const { api, antigravitySetup } = noticeApi({
+        activeCommand: `${ROOT}/active`,
+        setup: async (request) => request.action === "check-update"
+          ? { ...installed("1.5.15"), release: { latestVersion: "1.5.16", checkedAt: 1 } }
+          : installed("1.5.15"),
+      });
+      const onNoticeChanged = vi.fn();
+      render(<AntigravityUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} onOpenSettings={vi.fn()} />);
+      await act(async () => {
+        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+      });
+      expect(api.listAcpAgents).not.toHaveBeenCalled();
+      expect(antigravitySetup).not.toHaveBeenCalled();
+      expect(onNoticeChanged.mock.calls.some(([notice]) => notice !== undefined)).toBe(false);
+    } finally {
+      delete win.__pwragentFederationTarget;
+    }
+  });
 });

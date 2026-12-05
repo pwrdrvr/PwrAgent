@@ -5,6 +5,7 @@ import type {
 } from "../../../../shared/managed-runtime-progress";
 import { ProgressStrip } from "../../components/ProgressStrip";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import {
   MANAGED_RUNTIME_READY_LINGER_MS,
   isManagedRuntimeProgressVisible,
@@ -36,6 +37,7 @@ export function useManagedRuntimeProgress(
     checkingStartsInstall?: boolean;
   },
 ): ManagedRuntimeProgress | undefined {
+  const isViewerWindow = isFederationViewerWindow();
   const [progress, setProgress] = useState<ManagedRuntimeProgress>();
   // Visibility depends on the clock, so a render is forced when the ready
   // strip is due to expire; the clock itself is read at render.
@@ -50,6 +52,7 @@ export function useManagedRuntimeProgress(
   if (install.on !== installing) setInstall({ on: installing, at: Date.now() });
 
   useEffect(() => {
+    if (isViewerWindow) return;
     let cancelled = false;
     // An event that lands before the read resolves is newer than the read.
     let sawEvent = false;
@@ -66,7 +69,7 @@ export function useManagedRuntimeProgress(
       cancelled = true;
       unsubscribe?.();
     };
-  }, [desktopApi, runtime]);
+  }, [desktopApi, isViewerWindow, runtime]);
 
   // A finished strip hands back to the ordinary status line on its own.
   useEffect(() => {
@@ -84,6 +87,7 @@ export function useManagedRuntimeProgress(
     [runtime, install.at],
   );
 
+  if (isViewerWindow) return undefined;
   if (installing) {
     const settledEarlier = progress !== undefined
       && (progress.phase === "ready" || progress.phase === "failed")

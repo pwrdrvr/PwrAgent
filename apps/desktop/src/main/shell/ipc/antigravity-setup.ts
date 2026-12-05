@@ -11,6 +11,7 @@ import {
 import { resolveAntigravityCommandPath } from "../../acp/antigravity-runtime-retention";
 import { AntigravitySignIn, ANTIGRAVITY_SIGN_IN_TIMEOUT_MS, type AntigravitySignInAttempt } from "../../acp/antigravity-sign-in";
 import { createManagedRuntimeProgressReporter } from "../../managed-runtime-progress";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 
 /** Opening Settings, or a window starting, reuses a check this recent. */
 export const ANTIGRAVITY_RELEASE_CHECK_MAX_AGE_MS = 15 * 60_000;
@@ -222,6 +223,11 @@ export function registerAntigravitySetupIpc(options: {
   ipcMain.removeHandler(ANTIGRAVITY_SETUP_CHANNEL);
   ipcMain.handle(ANTIGRAVITY_SETUP_CHANNEL, async (event, request: AntigravitySetupRequest) => {
     if (!event.senderFrame || event.senderFrame.parent) return failed("Antigravity setup requires the main window.");
+    // Every Antigravity setup action reads or mutates this machine's install;
+    // a Federation viewer window fronts a remote peer and must never touch it.
+    if (isFederationWindowWebContents(event.sender)) {
+      return failed("A remote window cannot update this machine's Antigravity.");
+    }
     try {
       return await handle(event.sender, request);
     } catch (error) {

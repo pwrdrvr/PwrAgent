@@ -3301,5 +3301,48 @@ describe("settings ipc", () => {
 
       expect(invalidateProviderRuntimeSelectionsMock).not.toHaveBeenCalled();
     });
+
+    it("isolates local harness setup, progress, and update handlers from federation viewer windows", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const {
+        ACP_AGENTS_LIST_CHANNEL,
+        ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
+        MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
+        SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
+      } = await import("../../shared/ipc");
+      const unregister = registerFederationWindowWebContents(9123, {
+        scope: "remote",
+        instanceId: "pwr_m4_mini",
+      });
+      const viewerEvent = { sender: { id: 9123 } };
+      try {
+        await expect(
+          handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(viewerEvent, { refresh: false }),
+        ).resolves.toEqual({ fetchedAt: 0, entries: [] });
+        await expect(
+          handlers.get(ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL)?.(viewerEvent, {
+            action: "dismiss",
+            backendId: "acp:grok",
+            latestVersion: "1.0.104",
+          }),
+        ).resolves.toEqual({ applied: false });
+        expect(handlers.get(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL)?.(viewerEvent)).toEqual([]);
+        await expect(
+          handlers.get(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL)?.(viewerEvent),
+        ).resolves.toBeUndefined();
+        await expect(
+          handlers.get(channel)?.(viewerEvent, {
+            discoveryIntent: "settings-user-action",
+            installOpenAiCodex: true,
+          }),
+        ).rejects.toThrow("A remote window cannot refresh or install this machine's Codex.");
+      } finally {
+        unregister();
+      }
+    });
   });
 });

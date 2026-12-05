@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../shared/antigravity-setup";
 import { ANTIGRAVITY_RELEASE_CHECK_MAX_AGE_MS, registerAntigravitySetupIpc } from "../shell/ipc/antigravity-setup";
+import { registerFederationWindowWebContents } from "../shell/federation-window-registry";
 
 type Sender = { sender: EventEmitter; senderFrame: { parent: null } };
 type Handler = (event: Sender, request: AntigravitySetupRequest) => Promise<AntigravitySetupResult>;
@@ -209,6 +210,51 @@ it("refreshes billing mode on demand and invokes onSignInCompleted after Google 
     });
     expect(onSignInCompleted).toHaveBeenCalledExactlyOnceWith("/example/verified-agy");
   } finally {
+    dispose();
+  }
+});
+
+it("refuses every Antigravity setup action from a Federation viewer window", async () => {
+  const refresh = vi.fn(async () => launch);
+  const readBillingStatus = vi.fn(() => ({
+    billingMode: "consumer_oauth" as const,
+    source: "sign_in" as const,
+    detectedAt: 100,
+    canRefresh: true,
+  }));
+  const refreshBillingStatus = vi.fn(async () => ({
+    billingMode: "api_billing" as const,
+    source: "cli_probe" as const,
+    detectedAt: 200,
+    canRefresh: true,
+  }));
+  const dispose = registerAntigravitySetupIpc({ refresh, readBillingStatus, refreshBillingStatus });
+  const unregister = registerFederationWindowWebContents(777, { scope: "remote", instanceId: "pwr_m4_mini" });
+  try {
+    const call = mock.handle.mock.calls[0]![1];
+    const viewer = { sender: Object.assign(new EventEmitter(), { id: 777 }), senderFrame: { parent: null } };
+    for (const request of [
+      { action: "read" as const },
+      { action: "check-update" as const },
+      { action: "install" as const },
+      { action: "refresh-billing-mode" as const },
+      { action: "start" as const, attemptId },
+      { action: "install-guide" as const },
+    ]) {
+      await expect(call(viewer, request)).resolves.toEqual({
+        ok: false,
+        message: "A remote window cannot update this machine's Antigravity.",
+      });
+    }
+    expect(mock.read).not.toHaveBeenCalled();
+    expect(mock.check).not.toHaveBeenCalled();
+    expect(mock.install).not.toHaveBeenCalled();
+    expect(mock.start).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(readBillingStatus).not.toHaveBeenCalled();
+    expect(refreshBillingStatus).not.toHaveBeenCalled();
+  } finally {
+    unregister();
     dispose();
   }
 });
