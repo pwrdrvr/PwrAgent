@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import type { ThreadMaintenanceProblem, ThreadMaintenanceRunItem } from "@pwragent/shared/thread-maintenance";
 import {
+  assignLanes,
   outcomeText,
   problemsWithoutItems,
   runItemCounts,
@@ -185,5 +186,37 @@ describe("problems beside items", () => {
     const items = [item({ action: "removeCheckout", step: "checkouts", object: "/w/a/repo", path: "/w/a/repo", status: "failed" })];
     expect(problemsWithoutItems([problem({ step: "checkouts", kind: "failed", object: "kiln", path: "/w/a/repo" })], items)).toEqual([]);
     expect(problemsWithoutItems([problem({ step: "checkouts", kind: "failed", object: "kiln", path: "/w/b/repo" })], items)).toHaveLength(1);
+  });
+});
+
+// Model: a run's items in flight, one lane each, over a sequence of
+// snapshots in which items finish and new ones start (at most `width` at
+// once, as main bounds them). Every snapshot gives each item in flight its
+// own lane below `width`; an item never changes lane while in flight; and a
+// new item takes the lowest lane free.
+describe("assignLanes", () => {
+  it("keeps each item in flight in one lane, and fills the lowest free lane", () => {
+    fc.assert(fc.property(fc.integer({ min: 1, max: 6 }), fc.array(fc.array(fc.boolean(), { maxLength: 6 }), { maxLength: 30 }),
+      (width, steps) => {
+        let next = 0;
+        let inFlight: string[] = [];
+        let lanes = new Map<string, number>();
+        for (const finishes of steps) {
+          inFlight = inFlight.filter((_, index) => !finishes[index]);
+          while (inFlight.length < width) inFlight.push(`item-${next++}`);
+          const previous = lanes;
+          lanes = assignLanes(previous, inFlight);
+          expect([...lanes.keys()].sort()).toEqual([...inFlight].sort());
+          expect(new Set(lanes.values()).size).toBe(inFlight.length);
+          for (const [id, lane] of lanes) {
+            expect(lane).toBeLessThan(width);
+            if (previous.has(id)) expect(lane).toBe(previous.get(id));
+          }
+          const kept = new Set(inFlight.filter((id) => previous.has(id)).map((id) => lanes.get(id)!));
+          const fresh = inFlight.filter((id) => !previous.has(id)).map((id) => lanes.get(id)!);
+          const free = Array.from({ length: width }, (_, lane) => lane).filter((lane) => !kept.has(lane));
+          expect(fresh).toEqual(free.slice(0, fresh.length));
+        }
+      }), { numRuns: 100, examples: [[4, [[false, false, false, false], [true, false, false, false], [false, true, true, false]]]] });
   });
 });

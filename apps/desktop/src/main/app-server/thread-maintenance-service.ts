@@ -24,6 +24,7 @@ import {
   type ThreadMaintenanceRunItem,
   type ThreadMaintenanceRunStage,
   type ThreadMaintenanceScan,
+  type ThreadMaintenanceScanLane,
   type ThreadMaintenanceScanProgress,
   type ThreadMaintenanceScanStep,
   type ThreadMaintenanceStep,
@@ -453,11 +454,12 @@ export class ThreadMaintenanceService {
     type Evaluated = { root: ThreadArchiveCandidate; family: ThreadArchiveCandidate[]; project?: string;
       settledAt?: number; reason?: string; workspace?: ThreadMaintenanceWorkspace; worktreePath?: string };
     progress.check("threads", roots.length);
-    const evaluated = await mapLimit(roots, INSPECT_CONCURRENCY, progress.track((root) => root.thread.title, async (root): Promise<Evaluated | undefined> => {
+    const evaluated = await mapLimit(roots, INSPECT_CONCURRENCY, progress.track((root) => root.thread.title, async (root, lane): Promise<Evaluated | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       const family = groupFor(root);
       let project: string | undefined;
       try {
+        lane({ detail: "Finding its project" });
         project = await this.deps.resolveProject(root) ?? undefined;
         retained.projects.set(buildThreadIdentityKey(root.thread.source, root.thread.id), project);
       } catch (error) {
@@ -468,6 +470,7 @@ export class ThreadMaintenanceService {
       const listed = familyKeepReason(family, now, reviewPolicy, this.deps.isBusy);
       if (listed) return { root, family, project, reason: listed };
       try {
+        lane({ detail: "Reading Git status" });
         const inspection = await this.inspectFamily(family, rules);
         if (inspection.keep !== undefined) return { root, family, project, reason: inspection.keep };
         const settledAt = effectiveCandidateSettledAt(root, candidateByKey);
@@ -627,12 +630,13 @@ export class ThreadMaintenanceService {
     });
     const onDisk = listedRoots.filter((item) => item !== undefined);
     progress.check("hibernate", onDisk.length);
-    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }) => {
+    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }, lane) => {
       if (this.abort.signal.aborted) return undefined;
       try {
-        const space = await this.ownedCheckoutSpace(target, checkoutOwners.owners(target), retained, progress);
+        const space = await this.ownedCheckoutSpace(target, checkoutOwners.owners(target), retained, lane);
         measuredPaths.set(target, space);
         if (reason) { exclude(reason, target); return { keep: reason }; }
+        lane({ detail: "Reading changes to save" });
         const inspection = await deps.inspect(target, policy, this.abort.signal);
         if (inspection.keep !== undefined) { exclude(inspection.keep, target); return { keep: inspection.keep }; }
         const directory = candidate.thread.linkedDirectories.find((item) => item.worktreePath === target);
@@ -745,20 +749,21 @@ export class ThreadMaintenanceService {
       : audit.candidates;
     progress.check("checkouts", paths.length);
     progress.discovery({ detail: "Measuring checkout allocation on disk", found: paths.length });
-    await mapLimit(paths, INSPECT_CONCURRENCY, progress.track((target) => target, async (target) => {
-      measuredPaths.set(target, await this.ownedCheckoutSpace(target, ownership.get(target)?.candidates ?? [], retained, progress));
+    await mapLimit(paths, INSPECT_CONCURRENCY, progress.track((target) => target, async (target, lane) => {
+      measuredPaths.set(target, await this.ownedCheckoutSpace(target, ownership.get(target)?.candidates ?? [], retained, lane));
     }));
     const inspect = this.deps.inspectWorkspace ?? inspectMaintenanceWorkspace;
     const kept = { ...audit.kept };
     const excludedReasons = new Map(audit.inventory?.keptPaths?.map((item) => [item.path, item.reason]));
     progress.check("checkouts", candidates.length);
-    const items = await mapLimit(candidates, INSPECT_CONCURRENCY, progress.track((candidate) => candidate.worktreePath, async (candidate): Promise<ThreadMaintenanceArchivedCheckout | undefined> => {
+    const items = await mapLimit(candidates, INSPECT_CONCURRENCY, progress.track((candidate) => candidate.worktreePath, async (candidate, lane): Promise<ThreadMaintenanceArchivedCheckout | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       try {
         const missingRepository = await missingWorktreeRepository(candidate.worktreePath);
         if (missingRepository) {
           return { ...candidate, kind: "repositoryGone" as const, missingRepositoryPath: missingRepository };
         }
+        lane({ detail: "Reading Git status" });
         const inspection = await inspect(candidate.worktreePath, {
           signal: this.abort.signal, limitBytes: this.deps.snapshotLimitBytes,
           rebuildableOutputIsClean: rules.rebuildableOutputIsClean,
@@ -805,7 +810,8 @@ export class ThreadMaintenanceService {
   /** Classification is attached to an already identified checkout; its size
    * never changes the thread's idle or protection rules. */
   private async ownedCheckoutSpace(target: string, owners: ThreadArchiveCandidate[], retained: RetainedScan,
-    progress: ScanProgress): Promise<ThreadMaintenanceSpace | undefined> {
+    lane: ScanLaneReport): Promise<ThreadMaintenanceSpace | undefined> {
+    lane({ detail: "Measuring allocation" });
     const allocation = await this.allocation(target, retained);
     owners = owners.filter((owner) => !owner.unreadable);
     if (!owners.length || !this.deps.buildOutputs) return allocation;
@@ -814,7 +820,7 @@ export class ThreadMaintenanceService {
       classification = (async () => {
         const totals = new Map<"cargo", { kind: "cargo"; allocatedBytes?: number; lowerBound?: boolean }>();
         try {
-          const outputs = await this.deps.buildOutputs!.scan([target], this.abort.signal, (update) => progress.discovery(update));
+          const outputs = await this.deps.buildOutputs!.scan([target], this.abort.signal, lane);
           if (outputs.kept.length) totals.set("cargo", { kind: "cargo", lowerBound: true });
           const seen = new Set<string>();
           for (const item of outputs.items) {
@@ -1435,18 +1441,24 @@ function allocationCoverage(
     }) };
 }
 
+/** What one item in flight is doing now; it reaches only that item's lane. */
+type ScanLaneReport = (update: MaintenanceDiscoveryProgress) => void;
+
 /** Tracks where a scan is and tells the listener on every change. A step
  * starts "listing" while it reads what to check, then counts items as they
- * finish. Items in flight are named, in the order they started. */
+ * finish. Items in flight are named, in the order they started, and each
+ * holds the lowest free lane until it ends, so its row never moves. */
 class ScanProgress {
   private step: ThreadMaintenanceScanStep;
   private stage: ScanProgressSnapshot["stage"] = "listing";
   private processed = 0;
   private total = 0;
   private readonly inFlight: string[] = [];
+  private readonly lanes: (ThreadMaintenanceScanLane | undefined)[] = [];
   private discoveryState: MaintenanceDiscoveryProgress = {};
 
-  constructor(private readonly steps: ThreadMaintenanceScanStep[], private readonly listener?: (progress: ScanProgressSnapshot) => void) {
+  constructor(private readonly steps: ThreadMaintenanceScanStep[], private readonly listener?: (progress: ScanProgressSnapshot) => void,
+    private readonly laneCount = INSPECT_CONCURRENCY, private readonly now: () => number = Date.now) {
     this.step = steps[0] ?? "threads";
   }
 
@@ -1463,17 +1475,36 @@ class ScanProgress {
     this.emit();
   }
 
-  /** Wraps one item's work so it is named while it runs and counted when it ends. */
-  track<T, R>(label: (item: T) => string, work: (item: T) => Promise<R>): (item: T) => Promise<R> {
+  /** Wraps one item's work so it is named in its own lane while it runs and
+   * counted when it ends. What the work reports through its lane stays on
+   * that lane; it never replaces the step's own words. */
+  track<T, R>(label: (item: T) => string, work: (item: T, lane: ScanLaneReport) => Promise<R>): (item: T) => Promise<R> {
     return async (item) => {
       const name = label(item);
       this.inFlight.push(name);
+      let slot = this.lanes.findIndex((lane) => lane === undefined);
+      if (slot < 0) slot = this.lanes.length;
+      const lane: ThreadMaintenanceScanLane = { slot, name, startedAt: this.now() };
+      this.lanes[slot] = lane;
+      let open = true;
       this.emit();
       try {
-        return await work(item);
+        return await work(item, (update) => {
+          // A late report from work that already ended, or from before a
+          // step reset, has no lane to land on.
+          if (!open || this.lanes[slot] !== lane) return;
+          delete lane.detail;
+          delete lane.root;
+          if (update.detail) lane.detail = update.detail;
+          if (update.root) lane.root = update.root;
+          this.emit();
+        });
       } finally {
+        open = false;
         const index = this.inFlight.indexOf(name);
         if (index >= 0) this.inFlight.splice(index, 1);
+        if (this.lanes[slot] === lane) this.lanes[slot] = undefined;
+        while (this.lanes.length && this.lanes.at(-1) === undefined) this.lanes.pop();
         this.processed += 1;
         this.emit();
       }
@@ -1486,6 +1517,7 @@ class ScanProgress {
     this.processed = 0;
     this.total = total;
     this.inFlight.length = 0;
+    this.lanes.length = 0;
     this.discoveryState = {};
     this.emit();
   }
@@ -1494,6 +1526,8 @@ class ScanProgress {
     this.listener?.({
       steps: [...this.steps], step: this.step, stage: this.stage,
       processed: this.processed, total: this.total, inFlight: [...this.inFlight],
+      laneCount: this.laneCount,
+      lanes: this.lanes.filter((lane) => lane !== undefined).map((lane) => ({ ...lane })),
       ...this.discoveryState,
     });
   }

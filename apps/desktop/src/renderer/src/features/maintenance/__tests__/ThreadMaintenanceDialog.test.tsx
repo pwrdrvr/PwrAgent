@@ -396,9 +396,31 @@ describe("ThreadMaintenanceDialog", () => {
     expect(within(dialog).getByText("now: Price the cart drawer · Stream progress to the TTY")).toBeInTheDocument();
     expect(within(dialog).getByRole("listitem", { current: "step" })).toHaveTextContent("Idle checkoutsscanning 16 of 141");
 
+    // Each item in flight gets its own row, saying what it alone is doing;
+    // the step's line keeps the step's words, and free rows say so.
+    const startedAt = Date.now();
+    emit({ step: "hibernate", stage: "checking", processed: 17, total: 141, laneCount: 4,
+      inFlight: ["Price the cart drawer", "Stream progress to the TTY"],
+      lanes: [
+        { slot: 0, name: "Price the cart drawer", startedAt: startedAt - 45_000, detail: "Finding Cargo build profiles",
+          root: "/home/.pwragent/worktrees/a1b2/shop/crates/cart/src" },
+        { slot: 2, name: "Stream progress to the TTY", startedAt: startedAt - 2_000, detail: "Measuring allocation" },
+      ] });
+    const lanes = within(dialog).getByRole("list", { name: "Checking now: 2 of 4" });
+    const rows = within(lanes).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringMatching(/^Price the cart drawerFinding Cargo build profiles · …\/crates\/cart\/src4\ds$/),
+      "free",
+      expect.stringMatching(/^Stream progress to the TTYMeasuring allocation\ds$/),
+      "free",
+    ]);
+    expect(rows[0]!.querySelector(".thread-maintenance__lane-elapsed")).toHaveClass("is-slow");
+    expect(rows[2]!.querySelector(".thread-maintenance__lane-elapsed")).not.toHaveClass("is-slow");
+    expect(within(dialog).queryByText(/^now:/)).toBeNull();
+
     // Another window's (or an earlier) scan never moves this card.
     emit({ step: "checkouts", stage: "checking", processed: 3, total: 9, inFlight: [] }, "someone-else");
-    expect(within(dialog).getByText("16 of 141")).toBeInTheDocument();
+    expect(within(dialog).getByText("17 of 141")).toBeInTheDocument();
 
     emit({ step: "checkouts", stage: "checking", processed: 2, total: 10, inFlight: ["/home/.pwragent/worktrees/q8d2/kiln-cli"] });
     expect(within(dialog).getByRole("status")).toHaveTextContent("Checking archived checkouts");

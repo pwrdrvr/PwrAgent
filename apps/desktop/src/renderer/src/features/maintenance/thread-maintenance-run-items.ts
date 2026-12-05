@@ -197,3 +197,22 @@ export function itemAfterUnlockAndRemove(
   }
   return { ...finished, status: "failed", reason: "Removal failed", detail: outcome.message };
 }
+
+/**
+ * The row each item in flight holds, given the rows held before. An item
+ * keeps its row while it stays in flight; a new item takes the lowest free
+ * row, in the order given. Items no longer in flight give their rows up.
+ */
+export function assignLanes(previous: ReadonlyMap<string, number>, ids: readonly string[]): Map<string, number> {
+  const present = new Set(ids);
+  const next = new Map([...previous].filter(([id]) => present.has(id)));
+  const taken = new Set(next.values());
+  for (const id of ids) {
+    if (next.has(id)) continue;
+    let slot = 0;
+    while (taken.has(slot)) slot += 1;
+    next.set(id, slot);
+    taken.add(slot);
+  }
+  return next;
+}

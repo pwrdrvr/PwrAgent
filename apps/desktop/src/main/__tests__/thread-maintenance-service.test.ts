@@ -1308,9 +1308,65 @@ describe("scan steps and progress", () => {
     const { service } = setup();
     const progress: ScanProgressSnapshot[] = [];
     await service.scan({ steps: ["threads", "checkouts"] }, { onProgress: (next) => progress.push(next) });
-    expect(progress[0]).toEqual({ steps: ["threads", "checkouts"], step: "threads", stage: "listing", processed: 0, total: 0, inFlight: [] });
+    expect(progress[0]).toEqual({ steps: ["threads", "checkouts"], step: "threads", stage: "listing", processed: 0, total: 0, inFlight: [],
+      laneCount: 6, lanes: [] });
     const named = new Set(progress.flatMap((item) => item.inFlight));
     expect(named).toEqual(new Set(["Thread a", "Thread b", "Thread c", "/w/x"]));
+  });
+
+  // Model: every item in flight holds one lane from its start to its end; no
+  // two items share a lane; and what an item reports reaches only its own
+  // lane. Before lanes, the step's one detail line took whichever item spoke
+  // last, so one thread's "Finding Cargo build profiles" sat beside the
+  // titles of others.
+  it("keeps each item's report in that item's own lane", async () => {
+    const yieldTicks = async (ticks: number) => { for (let tick = 0; tick < ticks; tick++) await Promise.resolve(); };
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.record({ folders: fc.nat({ max: 3 }), ticks: fc.nat({ max: 6 }), inspectTicks: fc.nat({ max: 6 }) }), { minLength: 1, maxLength: 14 }),
+      async (specs) => {
+        const targets = specs.map((_, index) => `/w/t${index}`);
+        const targetOf = new Map(targets.map((target, index) => [`Thread t${index}`, target]));
+        const specOf = new Map(targets.map((target, index) => [target, specs[index]!]));
+        const { service } = harness(targets.map((cwd) => candidate(cwd.slice(3), { cwd })), {
+          hibernation: {
+            getPolicy: () => policy,
+            keepReason: (row) => ({ target: row.thread.linkedDirectories[0]!.worktreePath! }),
+            inspect: async (target) => { await yieldTicks(specOf.get(target)!.inspectTicks); return { files: 0, bytes: 0 }; },
+            hibernate: async () => true,
+          },
+          buildOutputs: { scan: async (roots, _signal, report) => {
+            const spec = specOf.get(roots[0]!)!;
+            for (let folder = 0; folder < spec.folders; folder++) {
+              report?.({ detail: "Finding Cargo build profiles", root: `${roots[0]}/crate-${folder}`, found: 0 });
+              await yieldTicks(spec.ticks);
+            }
+            return { items: [], kept: [] };
+          }, remove: async () => ({}) },
+        });
+        const progress: ScanProgressSnapshot[] = [];
+        await service.scan({ steps: ["hibernate"] }, { onProgress: (next) => progress.push(next) });
+        const checking = progress.filter((item) => item.stage === "checking");
+        const slotOf = new Map<string, number>();
+        for (const snapshot of checking) {
+          const lanes = snapshot.lanes!;
+          expect(snapshot.laneCount).toBe(6);
+          expect(lanes.map((lane) => lane.name).sort()).toEqual([...snapshot.inFlight].sort());
+          expect(new Set(lanes.map((lane) => lane.slot)).size).toBe(lanes.length);
+          expect(lanes.every((lane) => lane.slot >= 0 && lane.slot < 6)).toBe(true);
+          for (const lane of lanes) {
+            if (lane.root) expect(lane.root.startsWith(`${targetOf.get(lane.name)}/`)).toBe(true);
+            expect(slotOf.get(lane.name) ?? lane.slot).toBe(lane.slot);
+            slotOf.set(lane.name, lane.slot);
+          }
+          // An item's words never stand in for the step's.
+          expect(snapshot.detail).not.toBe("Finding Cargo build profiles");
+        }
+        expect(slotOf.size).toBe(targets.length);
+        expect(checking.at(-1)!.lanes).toEqual([]);
+        if (specs.some((spec) => spec.folders > 0)) {
+          expect(checking.some((snapshot) => snapshot.lanes!.some((lane) => lane.detail === "Finding Cargo build profiles"))).toBe(true);
+        }
+      }), { numRuns: 40, examples: [[[{ folders: 2, ticks: 1, inspectTicks: 0 }, { folders: 1, ticks: 0, inspectTicks: 2 }]]] });
   });
 
   it("reads every step when none are named, as the agent tool asks", async () => {

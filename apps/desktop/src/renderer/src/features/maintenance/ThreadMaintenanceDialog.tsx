@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   defaultThreadMaintenanceRules,
+  THREAD_MAINTENANCE_RUN_CONCURRENCY,
   THREAD_MAINTENANCE_SCAN_STEPS,
   type ThreadMaintenanceArchivedCheckout,
   type ThreadMaintenanceBuildOutput,
@@ -14,6 +15,7 @@ import {
   type ThreadMaintenanceRun,
   type ThreadMaintenanceRunItem,
   type ThreadMaintenanceScan,
+  type ThreadMaintenanceScanLane,
   type ThreadMaintenanceScanProgress,
   type ThreadMaintenanceScanStep,
   type ThreadMaintenanceSpace,
@@ -29,7 +31,7 @@ import {
 } from "@pwragent/shared/thread-archive-policy";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { PendingSpinner } from "../../components/PendingSpinner";
-import { CloseIcon, MinimizeIcon } from "../../icons";
+import { CloseIcon, JumpToIcon, MinimizeIcon } from "../../icons";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -70,6 +72,7 @@ import {
   type ThreadMaintenanceStoredPhase,
 } from "./thread-maintenance-run-state";
 import {
+  assignLanes,
   hasRunItems,
   itemAfterUnlockAndRemove,
   offersUnlockAndRemove,
@@ -566,8 +569,9 @@ function scanTitle(progress: ThreadMaintenanceScanProgress): string {
   }
 }
 
-/** The scan's live status: the step, how far it is, and what it is reading
- * now. Its height never changes, so the rows under it stay put. */
+/** The scan's live status: the step, how far it is, and one row per item
+ * it checks at once, each saying what that item alone is doing. Its height
+ * never changes within a scan, so the rows under it stay put. */
 function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMaintenanceScanProgress; startedAt?: number }) {
   const { progress } = props;
   const title = progress ? scanTitle(progress) : "Starting the scan…";
@@ -577,10 +581,16 @@ function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMain
   const count = checking ? `${progress.processed} of ${progress.total}`
     : progress?.found !== undefined ? `${progress.found} found`
       : `step ${stepNumber} of ${props.steps.length}`;
-  // What it reads now: the items in flight, else the listing's own words.
-  const now = progress?.inFlight.length ? `${progress.detail ? `${progress.detail} · ` : ""}now: ${progress.inFlight.join(" · ")}`
+  // The lane rows a scan has shown stay, so the card never shrinks mid-scan.
+  const laneRows = useRef(0);
+  laneRows.current = Math.max(laneRows.current, progress?.laneCount ?? 0, progress?.lanes?.length ?? 0);
+  // The step's own words; the items in flight speak in their lanes. A sender
+  // without lanes still names its items on this line. Above the lanes an
+  // empty line is left out; without them it holds the card's height.
+  const now = !progress?.lanes && progress?.inFlight.length
+    ? `${progress.detail ? `${progress.detail} · ` : ""}now: ${progress.inFlight.join(" · ")}`
     : progress?.detail || progress?.root ? [progress.detail, progress.root].filter(Boolean).join(" · ")
-      : "\u00a0";
+      : laneRows.current ? undefined : "\u00a0";
   return (
     <div className="thread-maintenance__scan-card">
       <div className="thread-maintenance__progress-top">
@@ -596,9 +606,94 @@ function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMain
       <div aria-hidden="true" className={`thread-maintenance__bar${checking ? "" : " is-waiting"}`}>
         <span style={{ width: `${Math.round(100 * fraction)}%` }} />
       </div>
-      <p className="thread-maintenance__path thread-maintenance__scan-now">{now}</p>
+      {now !== undefined ? <p className="thread-maintenance__path thread-maintenance__scan-now">{now}</p> : null}
+      {laneRows.current ? <ScanLanes rows={laneRows.current} lanes={progress?.lanes ?? []} /> : null}
     </div>
   );
+}
+
+/** A scan lane running this long reads as slow, so a stuck checkout stands
+ * out. A scan item usually takes seconds. */
+const SLOW_SCAN_LANE_MS = 30_000;
+/** A run item saves a snapshot and often takes most of a minute, so a run
+ * lane reads as slow only well past that. */
+const SLOW_RUN_LANE_MS = 120_000;
+
+/** The folder a lane reads, cut to its last segments: the start of the path
+ * is the checkout the row already names. */
+function laneFolder(root: string): string {
+  const parts = root.split(/[\\/]+/).filter(Boolean);
+  return parts.length > 3 ? `…/${parts.slice(-3).join("/")}` : root;
+}
+
+/** One row per item the scan checks at once. An item keeps its row from start
+ * to end; a free row says so. Not a live region: the step title announces. */
+function ScanLanes(props: { rows: number; lanes: readonly ThreadMaintenanceScanLane[] }) {
+  const rows = Math.max(props.rows, ...props.lanes.map((lane) => lane.slot + 1));
+  const slots: (Lane | undefined)[] = Array.from({ length: rows }, () => undefined);
+  for (const lane of props.lanes) {
+    slots[lane.slot] = { key: `${lane.slot}:${lane.name}`, name: lane.name, doing: lane.detail, folder: lane.root, startedAt: lane.startedAt };
+  }
+  return <LaneList label={`Checking now: ${props.lanes.length} of ${rows}`} slots={slots} slowAfterMs={SLOW_SCAN_LANE_MS} />;
+}
+
+/** One item in a lane row: what it is, what it is doing, since when, and an
+ * optional action at the end of the row. */
+type Lane = { key: string; name: string; doing?: string; folder?: string; startedAt?: number; action?: ReactNode };
+
+/** Fixed rows for work running in parallel, one line each, so many items
+ * read at a glance and nothing jumps as items finish. Scan and run share it. */
+function LaneList(props: { label: string; slots: readonly (Lane | undefined)[]; slowAfterMs: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const actions = props.slots.some((lane) => lane?.action);
+  return (
+    <ol className={`thread-maintenance__lanes${actions ? " has-actions" : ""}`} aria-label={props.label}>
+      {props.slots.map((lane, slot) => {
+        if (!lane) {
+          return (
+            <li key={`free-${slot}`} className="thread-maintenance__lane is-idle">
+              <span aria-hidden="true" className="thread-maintenance__lane-dot" />
+              <span className="thread-maintenance__lane-name">free</span>
+            </li>
+          );
+        }
+        const elapsed = lane.startedAt !== undefined ? Math.max(0, now - lane.startedAt) : undefined;
+        const doing = [lane.doing, lane.folder ? laneFolder(lane.folder) : undefined].filter(Boolean).join(" · ");
+        return (
+          <li key={lane.key} className="thread-maintenance__lane" title={[lane.name, lane.doing, lane.folder].filter(Boolean).join("\n")}>
+            <span aria-hidden="true" className="thread-maintenance__lane-dot" />
+            <span className="thread-maintenance__lane-name">{lane.name}</span>
+            <span className="thread-maintenance__lane-doing">{doing}</span>
+            <span className={`thread-maintenance__lane-elapsed${elapsed !== undefined && elapsed >= props.slowAfterMs ? " is-slow" : ""}`}>
+              {elapsed !== undefined ? formatElapsed(elapsed) : ""}
+            </span>
+            {actions ? <span className="thread-maintenance__lane-action">{lane.action}</span> : null}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/**
+ * Gives each item a row it keeps until it leaves the list: a new item takes
+ * the lowest free row, so the items still running never move.
+ */
+function useStableSlots<T>(items: readonly T[], key: (item: T) => string, rows: number): (T | undefined)[] {
+  const ids = items.map(key);
+  const [assigned, setAssigned] = useState(() => assignLanes(new Map(), ids));
+  // Derive during render, as React does for state from props: the next
+  // assignment builds on the last one, never on a fresh map.
+  const current = ids.length === assigned.size && ids.every((id) => assigned.has(id)) ? assigned : assignLanes(assigned, ids);
+  if (current !== assigned) setAssigned(current);
+  const length = Math.max(rows, ...[...current.values()].map((slot) => slot + 1));
+  const slots: (T | undefined)[] = Array.from({ length }, () => undefined);
+  items.forEach((item, index) => { slots[current.get(ids[index]!)!] = item; });
+  return slots;
 }
 
 /** Time since `since`, counting up once a second, so a long step reads as
@@ -1711,11 +1806,37 @@ function RunItemGroup(props: {
       <div className="thread-maintenance__run-head">
         <p className="thread-maintenance__eyebrow">{props.title}</p>
       </div>
-      <ul className="thread-maintenance__run-rows">
-        {props.items.map((item) => <RunItemRow key={item.itemId} item={item} onOpenThread={props.onOpenThread}
-          unlock={props.unlock} />)}
-      </ul>
+      {props.tone === "active" ? <RunLanes items={props.items} onOpenThread={props.onOpenThread} /> : (
+        <ul className="thread-maintenance__run-rows">
+          {props.items.map((item) => <RunItemRow key={item.itemId} item={item} onOpenThread={props.onOpenThread}
+            unlock={props.unlock} />)}
+        </ul>
+      )}
     </section>
+  );
+}
+
+/** The items a run works on now, one lane each, like the scan's: its stage
+ * and the end of its path on one line, with its own time. */
+function RunLanes(props: { items: ThreadMaintenanceRunItem[]; onOpenThread?: OpenThread }) {
+  const slots = useStableSlots(props.items, (item) => item.itemId, THREAD_MAINTENANCE_RUN_CONCURRENCY);
+  return (
+    <LaneList label={`Working now: ${props.items.length} of ${slots.length}`} slowAfterMs={SLOW_RUN_LANE_MS} slots={slots.map((item) => item && {
+      key: item.itemId,
+      name: item.object,
+      doing: stageText(item),
+      ...(item.path && item.path !== item.object ? { folder: item.path } : {}),
+      ...(item.startedAt !== undefined ? { startedAt: item.startedAt } : {}),
+      ...(props.onOpenThread && item.backend && item.threadId ? {
+        action: (
+          <button aria-label={`Open thread ${item.object}`} className="thread-maintenance__lane-open tooltip-target"
+            data-tooltip="Open thread" type="button"
+            onClick={() => props.onOpenThread!({ backend: item.backend!, threadId: item.threadId! })}>
+            <JumpToIcon size={13} />
+          </button>
+        ),
+      } : {}),
+    })} />
   );
 }
 
