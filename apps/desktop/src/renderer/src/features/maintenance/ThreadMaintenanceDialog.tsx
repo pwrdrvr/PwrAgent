@@ -582,15 +582,16 @@ function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMain
     : progress?.found !== undefined ? `${progress.found} found`
       : `step ${stepNumber} of ${props.steps.length}`;
   // The lane rows a scan has shown stay, so the card never shrinks mid-scan.
-  const laneRows = useRef(0);
-  laneRows.current = Math.max(laneRows.current, progress?.laneCount ?? 0, progress?.lanes?.length ?? 0);
+  const [laneRows, setLaneRows] = useState(0);
+  const rows = Math.max(laneRows, progress?.laneCount ?? 0, progress?.lanes?.length ?? 0);
+  if (rows !== laneRows) setLaneRows(rows);
   // The step's own words; the items in flight speak in their lanes. A sender
   // without lanes still names its items on this line. Above the lanes an
   // empty line is left out; without them it holds the card's height.
   const now = !progress?.lanes && progress?.inFlight.length
     ? `${progress.detail ? `${progress.detail} · ` : ""}now: ${progress.inFlight.join(" · ")}`
     : progress?.detail || progress?.root ? [progress.detail, progress.root].filter(Boolean).join(" · ")
-      : laneRows.current ? undefined : "\u00a0";
+      : rows ? undefined : "\u00a0";
   return (
     <div className="thread-maintenance__scan-card">
       <div className="thread-maintenance__progress-top">
@@ -607,7 +608,7 @@ function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMain
         <span style={{ width: `${Math.round(100 * fraction)}%` }} />
       </div>
       {now !== undefined ? <p className="thread-maintenance__path thread-maintenance__scan-now">{now}</p> : null}
-      {laneRows.current ? <ScanLanes rows={laneRows.current} lanes={progress?.lanes ?? []} /> : null}
+      {rows ? <ScanLanes rows={rows} lanes={progress?.lanes ?? []} /> : null}
     </div>
   );
 }
@@ -623,7 +624,9 @@ const SLOW_RUN_LANE_MS = 120_000;
  * is the checkout the row already names. */
 function laneFolder(root: string): string {
   const parts = root.split(/[\\/]+/).filter(Boolean);
-  return parts.length > 3 ? `…/${parts.slice(-3).join("/")}` : root;
+  // Keep the path's own separator, so a Windows path still reads as one.
+  const separator = root.includes("\\") && !root.includes("/") ? "\\" : "/";
+  return parts.length > 3 ? `…${separator}${parts.slice(-3).join(separator)}` : root;
 }
 
 /** One row per item the scan checks at once. An item keeps its row from start

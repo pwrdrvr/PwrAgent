@@ -1312,6 +1312,16 @@ describe("scan steps and progress", () => {
       laneCount: 6, lanes: [] });
     const named = new Set(progress.flatMap((item) => item.inFlight));
     expect(named).toEqual(new Set(["Thread a", "Thread b", "Thread c", "/w/x"]));
+    // Each step's items say what they are doing in their own lanes, and each
+    // step ends with every lane free.
+    const said = (step: ThreadMaintenanceScanStep) =>
+      new Set(progress.filter((item) => item.step === step).flatMap((item) => item.lanes ?? []).map((lane) => lane.detail));
+    expect(said("threads")).toContain("Finding its project");
+    expect(said("threads")).toContain("Reading Git status");
+    expect(said("checkouts")).toContain("Reading Git status");
+    for (const step of ["threads", "checkouts"] as const) {
+      expect(progress.filter((item) => item.step === step && item.stage === "checking").at(-1)!.lanes).toEqual([]);
+    }
   });
 
   // Model: every item in flight holds one lane from its start to its end; no

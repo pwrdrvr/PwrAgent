@@ -404,14 +404,16 @@ describe("ThreadMaintenanceDialog", () => {
       lanes: [
         { slot: 0, name: "Price the cart drawer", startedAt: startedAt - 45_000, detail: "Finding Cargo build profiles",
           root: "/home/.pwragent/worktrees/a1b2/shop/crates/cart/src" },
-        { slot: 2, name: "Stream progress to the TTY", startedAt: startedAt - 2_000, detail: "Measuring allocation" },
+        { slot: 2, name: "Stream progress to the TTY", startedAt: startedAt - 2_000, detail: "Measuring allocation",
+          root: "C:\\Users\\me\\worktrees\\q8d2\\tty\\src" },
       ] });
     const lanes = within(dialog).getByRole("list", { name: "Checking now: 2 of 4" });
     const rows = within(lanes).getAllByRole("listitem");
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringMatching(/^Price the cart drawerFinding Cargo build profiles · …\/crates\/cart\/src4\ds$/),
       "free",
-      expect.stringMatching(/^Stream progress to the TTYMeasuring allocation\ds$/),
+      // A Windows folder keeps its own separator.
+      expect.stringMatching(/^Stream progress to the TTYMeasuring allocation · …\\q8d2\\tty\\src\ds$/),
       "free",
     ]);
     expect(rows[0]!.querySelector(".thread-maintenance__lane-elapsed")).toHaveClass("is-slow");
