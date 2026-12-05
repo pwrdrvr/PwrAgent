@@ -817,9 +817,9 @@ describe("paginated multi-turn transcript order", () => {
 
   // Shrunk counterexample (seed -580924303): a local review + reasoning turn
   // finishes while switched away, then a later turn completes on a 1-turn
-  // paginated page. Retained review cards stay above turn 1 without pulling
-  // turn 0's pruned reasoning or usage below turn 1.
-  it("drops earlier-turn reasoning and keeps retained reviews above a later paginated turn", async () => {
+  // paginated page. When the paginated refresh skips turn 0 behind its cursor,
+  // turn 0's pre-capture reasoning and review are both pruned.
+  it("drops earlier-turn reasoning and skipped-turn reviews when a paginated read advances past turn 0", async () => {
     await replayScenario(
       {
         remote: false,
@@ -844,6 +844,36 @@ describe("paginated multi-turn transcript order", () => {
         if (lastTurn0Index !== -1) {
           expect(lastTurn0Index).toBeLessThan(firstTurn1Index);
         }
+      },
+    );
+  });
+
+  // Review finding 2: a skipped earlier turn's review card must be pruned when
+  // a paginated refresh jumps ahead to turn 2, so it neither leaks onto the
+  // turn 2 page nor resurfaces below turn 1 when loadOlder fetches turn 1.
+  it("prunes skipped-turn optimistic reviews so loadOlder never places turn 0 below turn 1", async () => {
+    await replayScenario(
+      {
+        remote: true,
+        pageSizeTurns: 1,
+        viewerClockSkewMs: 0,
+        commands: [
+          { kind: "startTurn" },
+          { kind: "item", itemKind: "review" },
+          { kind: "disconnect" },
+          { kind: "completeTurn", withOutput: true },
+          { kind: "startTurn" },
+          { kind: "completeTurn", withOutput: true },
+          { kind: "startTurn" },
+          { kind: "completeTurn", withOutput: true },
+          { kind: "reconnect" },
+          { kind: "loadOlder" },
+        ],
+      },
+      (entries) => {
+        expect(entries.map((entry) => entry.turn?.id)).not.toContain("turn-0");
+        expect(entries.map((entry) => entry.turn?.id)).toContain("turn-1");
+        expect(entries.map((entry) => entry.turn?.id)).toContain("turn-2");
       },
     );
   });
@@ -874,22 +904,27 @@ describe("paginated multi-turn transcript order", () => {
     );
   });
 
-  // In-flight read race: live reasoning and tool rows observed after a read
-  // was issued — even if their turn completes under negative viewer clock skew
-  // before the stale read lands — must survive when that stale read resolves.
+  // Review finding 4 (in-flight read race): live reasoning and tool rows
+  // observed after a paginated read was issued must survive even when a later
+  // turn also finishes during the read (making latestResponseTurnId !== turn-2
+  // and createdAt <= latestResponseCreatedAt under negative clock skew).
   it("keeps live reasoning and tool rows observed while a history read is in flight", async () => {
     await replayScenario(
       {
         remote: true,
         pageSizeTurns: 1,
-        viewerClockSkewMs: -5_000,
+        viewerClockSkewMs: -120_000,
         commands: [
+          { kind: "startTurn" },
+          { kind: "completeTurn", withOutput: true },
           { kind: "startTurn" },
           { kind: "completeTurn", withOutput: true },
           { kind: "startInFlightRead" },
           { kind: "startTurn" },
           { kind: "item", itemKind: "reasoning" },
           { kind: "item", itemKind: "tool" },
+          { kind: "completeTurn", withOutput: true },
+          { kind: "startTurn" },
           { kind: "completeTurn", withOutput: true },
           { kind: "resolveInFlightRead" },
         ],
@@ -900,10 +935,179 @@ describe("paginated multi-turn transcript order", () => {
             ? [entry.id, ...entry.details.map((detail) => detail.id)]
             : [entry.id],
         );
-        expect(ids).toContain("reasoning:msg_1_0:0");
-        expect(ids).toContain("tool_1_1");
+        expect(ids).toContain("reasoning:msg_2_0:0");
+        expect(ids).toContain("tool_2_1");
       },
     );
+  });
+
+  // Review finding 1: a lagging paginated read that ends at turn 1 while turn 2
+  // is still active must not prune turn 2's pre-capture live rows, and entries
+  // inserted via upsertLiveTranscriptEntry during an in-flight paginated read
+  // must survive when that read resolves.
+  it("keeps live rows of an active turn on a lagging paginated read and keeps in-flight upserted live entries", async () => {
+    const owner = new PaginatedOwnerModel(true, 1, 0);
+    vi.useFakeTimers();
+    vi.spyOn(Date, "now").mockImplementation(() => owner.viewerNow());
+
+    let returnLaggingSnapshot = false;
+    let deferredRead: ((response: AppServerReadThreadResponse) => void) | undefined;
+    const listeners = new Set<(event: AgentEvent) => void>();
+    owner.emit = (event) => {
+      for (const listener of listeners) listener(event);
+    };
+    const readThread = vi.fn<NonNullable<DesktopApi["readThread"]>>(async (request) => {
+      if (request.display?.resource === "accounting") {
+        return owner.readAccounting(request.display.turns ?? []);
+      }
+      if (returnLaggingSnapshot) {
+        returnLaggingSnapshot = false;
+        // Lagging paginated snapshot ending at turn-1 while turn-2 is active.
+        const page = owner.readPage("user:turn-2");
+        const lagging: AppServerReadThreadResponse = {
+          ...page,
+          threadStatus: "active",
+        };
+        return await new Promise<AppServerReadThreadResponse>((resolve) => {
+          deferredRead = resolve;
+        }).then(() => lagging);
+      }
+      return owner.readPage(request.before);
+    });
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      readThread,
+    };
+
+    const { result, unmount } = renderHook(
+      () => useThreadSessionState({ desktopApi, thread: buildThread(1_000, true) }),
+    );
+    const settle = async () => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    };
+    try {
+      await settle();
+      act(() => {
+        owner.startTurn();
+        owner.completeTurn(true);
+        owner.startTurn();
+        owner.completeTurn(true);
+        // Active turn-2 emits reasoning and tool BEFORE the lagging read starts.
+        owner.startTurn();
+        owner.emitItem("reasoning");
+        owner.emitItem("tool");
+      });
+      await settle();
+
+      returnLaggingSnapshot = true;
+      act(() => { void result.current.reload(); });
+      await act(async () => { await Promise.resolve(); });
+
+      // While the paginated read is in flight, upsert a live entry for turn-2.
+      act(() => {
+        result.current.upsertLiveTranscriptEntry({
+          type: "activity",
+          id: "live-subagent-turn-2",
+          summary: "Subagent active",
+          status: "in_progress",
+          createdAt: owner.viewerNow(),
+          details: [{ id: "live-subagent-turn-2:detail", kind: "read", label: "Checking", status: "in_progress" }],
+          turn: { id: "turn-2", status: "in_progress" },
+        });
+      });
+
+      await act(async () => {
+        deferredRead?.(owner.readPage());
+        await Promise.resolve();
+      });
+      await settle();
+
+      const ids = result.current.entries.flatMap((entry) =>
+        entry.type === "activity"
+          ? [entry.id, ...entry.details.map((detail) => detail.id)]
+          : [entry.id],
+      );
+      expect(ids).toContain("reasoning:msg_2_0:0");
+      expect(ids).toContain("tool_2_1");
+      expect(ids).toContain("live-subagent-turn-2");
+    } finally {
+      unmount();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  // Review finding 5: an earlier completed turn whose rows exist only in
+  // optimisticEntries (no replay message row in settled) must still be retired
+  // during warm-observer prefix retirement instead of jumping below later turns.
+  it("retires earlier completed optimistic-only turns during warm-observer prefix retirement", async () => {
+    const owner = new PaginatedOwnerModel(true, 2, 0);
+    vi.useFakeTimers();
+    vi.spyOn(Date, "now").mockImplementation(() => owner.viewerNow());
+
+    const listeners = new Set<(event: AgentEvent) => void>();
+    owner.emit = (event) => {
+      for (const listener of listeners) listener(event);
+    };
+    const readThread = vi.fn<NonNullable<DesktopApi["readThread"]>>(async (request) =>
+      request.display?.resource === "accounting"
+        ? owner.readAccounting(request.display.turns ?? [])
+        : owner.readPage(request.before),
+    );
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      readThread,
+    };
+
+    const { result, unmount } = renderHook(
+      () => useThreadSessionState({ desktopApi, thread: buildThread(1_000, true) }),
+    );
+    const settle = async () => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    };
+    try {
+      await settle();
+      // Insert a completed row for an earlier turn that has no replay message
+      // row in settled (only in retainedLiveEntriesRef / optimisticEntries),
+      // then run 85 turns to trigger warm-observer prefix retirement.
+      owner.turnIndexById.set("turn-only-live", 0);
+      act(() => {
+        result.current.upsertLiveTranscriptEntry({
+          type: "activity",
+          id: "live-only-earlier-turn",
+          summary: "Background check completed",
+          status: "completed",
+          createdAt: owner.viewerNow(),
+          details: [{ id: "live-only-earlier-turn:d", kind: "read", label: "Checked", status: "completed" }],
+          turn: { id: "turn-only-live", status: "completed", completedAt: owner.viewerNow() },
+        });
+      });
+      owner.ownerNow += 1_000;
+      for (let i = 0; i < 85; i += 1) {
+        act(() => {
+          const turn = owner.startTurn();
+          owner.turnIndexById.set(turn.id, turn.index + 1);
+          owner.completeTurn(true);
+        });
+      }
+      await settle();
+
+      assertTranscriptInvariants("optimistic-only prefix retirement", result.current.entries, owner);
+      const retiredIndex = result.current.entries.findIndex((entry) => entry.id === "live-only-earlier-turn");
+      const firstLaterTurnIndex = result.current.entries.findIndex((entry) => entry.turn?.id === "turn-0");
+      expect(retiredIndex).toBeGreaterThanOrEqual(0);
+      expect(retiredIndex).toBeLessThan(firstLaterTurnIndex);
+    } finally {
+      unmount();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 
   it("preserves monotonic turn order across paginated reads, live reasoning, and reconnects", async () => {
