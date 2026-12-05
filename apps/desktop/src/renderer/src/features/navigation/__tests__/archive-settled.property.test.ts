@@ -83,6 +83,27 @@ describe("selectArchiveSettledCandidates", () => {
     expect(allSettled.skippedCount).toBe(2);
   });
 
+  it("matches each age option exactly at its day threshold", () => {
+    const ages = [0.5, 1, 2, 3, 5, 7, 20, 30, 45];
+    const roots = ages.map((days) => makeThread(`settled-${days}d`, { settledAt: NOW - days * DAY_MS }));
+    const matchedIds = (id: ArchiveSettledAgeOption["id"]) =>
+      selectArchiveSettledCandidates({
+        roots,
+        now: NOW,
+        option: optionById(id),
+        canArchive: () => true,
+      }).matchedRoots.map((entry) => entry.root.id).sort();
+    const idsAtLeast = (days: number) =>
+      ages.filter((age) => age >= days).map((age) => `settled-${age}d`).sort();
+
+    expect(ARCHIVE_SETTLED_AGE_OPTIONS.map((option) => option.id)).toEqual(["1d", "3d", "7d", "30d", "all"]);
+    expect(matchedIds("1d")).toEqual(idsAtLeast(1));
+    expect(matchedIds("3d")).toEqual(idsAtLeast(3));
+    expect(matchedIds("7d")).toEqual(idsAtLeast(7));
+    expect(matchedIds("30d")).toEqual(idsAtLeast(30));
+    expect(matchedIds("all")).toEqual(idsAtLeast(0));
+  });
+
   it("skips a settled root when any descendant in its tray is busy or unarchivable", () => {
     const parent = makeThread("p", { settledAt: NOW - 15 * DAY_MS });
     const workingChild = makeThread("c", { parentThreadId: "p", threadStatus: "active" });
