@@ -4617,11 +4617,14 @@ class DesktopAppServerService {
     }))];
   }
 
-  private async listScopedStackThreads(): Promise<AppServerThreadSummary[]> {
+  private async listScopedStackThreads(source?: StackCheckoutSource): Promise<AppServerThreadSummary[]> {
     const threads = await getDesktopBackendRegistry().listThreads({
       callerReason: "stack-inventory",
       cacheOnlyArchivedMetadata: true,
     });
+    // Auto-fix joins live PR attachments below and reads pending repairs per
+    // bound layer. Its stack decision consumes no archive-retention fields.
+    if (source === "auto-fix") return threads;
     return await hydrateRetainedThreadOverlayData(this.getOverlayStore(), threads);
   }
 
@@ -4645,7 +4648,7 @@ class DesktopAppServerService {
       const observation = new StackReadObservation(demand, { source });
       let projection: ReturnType<StackReader["read"]> | undefined;
       const project = async () => {
-        const threads = await (listing ??= this.listScopedStackThreads());
+        const threads = await (listing ??= this.listScopedStackThreads(source));
         await observation.revalidateAfterListing();
         return await this.projectScopedStackInventory(
           directories, observation, inventory ??= this.readScopedStackInventory(threads), undefined, observeActivity,

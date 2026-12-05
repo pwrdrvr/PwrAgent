@@ -7,7 +7,7 @@ import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contra
 import * as gitExecutable from "../app-server/git-executable";
 import { bundledGitDirectory, bundledGitExecutable, configureBundledGit } from "../bundled-git";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
-import { StackReader, StackReadObservation } from "../stacks/stack-reader";
+import { StackReader, StackReadObservation, type StackThreadActivity } from "../stacks/stack-reader";
 import { forgetGithubForgeStacks, recordGithubForgeStack } from "../stacks/github-forge-stacks";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
 
@@ -351,6 +351,49 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     expect((await reader.read(unrelatedRows, [])).stacks).toEqual([]);
     await writeCatalog(unrelated, "unrelated");
     expect((await reader.read(unrelatedRows, [])).stacks[0]?.repository).toBe("github.com:fixture/unrelated");
+  });
+
+  it.skipIf(process.platform === "win32")("budgets absent Auto-fix checkouts and rechecks a path restored during admission", async () => {
+    const { sandbox, executable } = await packagedGitFixture();
+    vi.stubEnv("PWRAGENT_GIT_PATH", executable);
+    const stacked = path.join(sandbox, "stacked");
+    await mkdir(stacked);
+    initialize(stacked);
+    await writeCatalog(stacked, "stacked");
+    const missing = path.join(sandbox, "missing");
+    const dangling = path.join(sandbox, "dangling");
+    await symlink(path.join(sandbox, "unresolved"), dangling);
+    const attached = path.join(sandbox, "attached");
+    const unrelatedPr: PrSummary = { provider: "github.com", org: "fixture", repo: "other", number: 1,
+      state: "passing", url: "https://github.com/fixture/other/pull/1" };
+    const other = row(path.join(sandbox, "other"), "other");
+    const multi = { ...other, linkedDirectories: [...other.linkedDirectories, ...row(attached, "attached").linkedDirectories] };
+    const rows = [row(stacked, "anchor"), row(missing, "missing"), row(dangling, "dangling"),
+      row(dangling + "/", "unresolved-with-slash"), row(attached, "plain"), multi,
+      { ...row(attached, "also-attached"), prs: [unrelatedPr] }];
+    const launches = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    onTestFinished(() => launches.mockRestore());
+    const checkouts = () => launches.mock.calls.flatMap(([cwd, , purpose]) => purpose === "stack-checkout" ? [cwd] : []);
+    const read = (activity?: () => Promise<StackThreadActivity>) => new StackReader().read(rows, [], [stacked], activity,
+      new StackReadObservation({}, { source: "auto-fix" }));
+
+    const live = await new StackReader().read(rows, [], [stacked]);
+    launches.mockClear();
+    expect(await read()).toEqual(live);
+    expect(checkouts().sort()).toEqual([stacked, dangling, dangling + "/", attached, other.linkedDirectories[0]!.path].sort());
+    launches.mockClear();
+
+    let restored = false;
+    const admission = await read(async () => {
+      if (!restored) {
+        await symlink(stacked, missing);
+        restored = true;
+      }
+      return {};
+    });
+    expect(restored).toBe(true);
+    expect(checkouts()).toContain(missing);
+    expect(admission).toEqual(await new StackReader().read(rows, [], [stacked]));
   });
 
   it("prunes unrelated and absent sidebar checkouts with a configured Git", async () => {
