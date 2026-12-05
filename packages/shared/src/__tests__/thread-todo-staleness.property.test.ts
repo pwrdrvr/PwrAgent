@@ -283,4 +283,20 @@ describe("thread-todo-staleness classifier properties & examples", () => {
     expect(result.active.length + result.stale.length).toBe(300);
     expect(elapsedMs).toBeLessThan(250);
   });
+
+  it("preserves the completed-checklist grace window when card updatedAt is ahead of local now (clock skew)", () => {
+    const skewedTodo = makeTodo({
+      id: "remote-clock-skew",
+      items: makeSteps(4, 4),
+      createdAt: NOW - 60_000,
+      updatedAt: NOW + 15_000, // remote peer clock 15s ahead of local clock
+    });
+    const ordinaryIdleCtx: ThreadTodoStalenessThreadContext = {
+      threadKey: threadTodoThreadKey(skewedTodo),
+      running: false,
+    };
+
+    const result = classifyThreadTodoStaleness(skewedTodo, ordinaryIdleCtx, { now: NOW });
+    expect(result.stale).toBe(false);
+  });
 });

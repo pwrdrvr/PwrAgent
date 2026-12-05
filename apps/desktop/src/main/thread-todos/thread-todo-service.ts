@@ -770,6 +770,10 @@ export class ThreadTodoService {
       if (current.status === item.status) {
         return false;
       }
+      if (current.status !== "open") {
+        failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
+        return false;
+      }
       if (this.running.has(current.id)) {
         failed.push({ id: item.id, error: "This to-do's action is running now." });
         return false;
@@ -797,6 +801,10 @@ export class ThreadTodoService {
           continue;
         }
         if (current.status === item.status) continue;
+        if (current.status !== "open") {
+          failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
+          continue;
+        }
         if (this.running.has(current.id)) {
           failed.push({ id: item.id, error: "This to-do's action is running now." });
           continue;

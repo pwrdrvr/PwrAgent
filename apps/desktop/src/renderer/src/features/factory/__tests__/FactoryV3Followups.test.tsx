@@ -19,7 +19,14 @@ import { ThreadTodosPanel } from "../../thread-todos/ThreadTodosPanel";
 import type { ThreadTodosView } from "../../thread-todos/thread-todos-view";
 import { FactoryWindow } from "../FactoryWindow";
 import { buildFactoryRevertPrompt } from "../FactoryRevertPrModal";
-import { runFactoryUiCommand, type FactoryUiCommandContext } from "../factory-voice-focus";
+import {
+  isOperatorFocusFactory,
+  MAX_FACTORY_QUEUE_PRS,
+  type FactoryUiCommand,
+  type FactoryUiCommandResult,
+} from "@pwragent/shared/contracts/factory-tools";
+import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+import { buildFactoryFocusSnapshot, runFactoryUiCommand, type FactoryUiCommandContext } from "../factory-voice-focus";
 
 const HEAD_1 = "1".repeat(40);
 const HEAD_2 = "2".repeat(40);
@@ -563,5 +570,150 @@ describe("Feature 3: Director Voice runFactoryUiCommand in Queue mode", () => {
     );
     expect(backlogRes.response.ok).toBe(true);
     expect(setHomeView).toHaveBeenCalledWith("backlog");
+  });
+
+  it("FactoryWindow voice command runner switches to board/backlog without clobbering back to queue and updates the right selection on compound commands", async () => {
+    const pr518 = {
+      number: 518,
+      title: "First ready PR",
+      url: "https://github.com/northwind-labs/aster/pull/518",
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid: HEAD_1, baseOid: BASE_OID },
+      activity: { checks: "passed" as const, review: "approved" as const, changedFiles: ["src/health.ts"] },
+      localState: {
+        mergeable: "mergeable" as const,
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        openReviewFindings: 0,
+        reviewCoverage: {
+          verdict: "covered" as const,
+          mode: "exact_head" as const,
+          currentHead: HEAD_1,
+          reviewedHead: HEAD_1,
+          reasonCode: "exact_head" as const,
+          reason: "Reviewed",
+          judgedBy: "exact" as const,
+        },
+        threads: [],
+      },
+    };
+    const pr519 = {
+      number: 519,
+      title: "Second PR needing review",
+      url: "https://github.com/northwind-labs/aster/pull/519",
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid: HEAD_2, baseOid: BASE_OID },
+      activity: { checks: "passed" as const, review: "review_required" as const, changedFiles: ["src/retry.ts"] },
+      localState: {
+        mergeable: "mergeable" as const,
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        openReviewFindings: 0,
+        threads: [],
+      },
+    };
+
+    const focusSnapshots: OperatorFocusSnapshot[] = [];
+    const commandResults: FactoryUiCommandResult[] = [];
+    let emitCommand: ((command: FactoryUiCommand) => void) | undefined;
+    const snoozes: FactoryQueueSnoozeRecord[] = [
+      {
+        repositoryKey: "github.com/northwind-labs/aster",
+        prNumber: 518,
+        headOid: HEAD_1,
+        snoozedUntil: Date.now() + 60 * 60 * 1000,
+        snoozedAt: Date.now(),
+      },
+    ];
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [asterProject],
+      readFactoryProject: makePrProjection([pr518, pr519]),
+      openFactoryThread: vi.fn(async () => undefined),
+      listFactoryQueueSnoozes: vi.fn(async () => snoozes),
+      snoozeFactoryPullRequest: vi.fn(async () => snoozes[0]!),
+      unsnoozeFactoryPullRequest: vi.fn(async () => ({ removed: true })),
+      onFactoryUiCommand: (listener: (command: FactoryUiCommand) => void) => {
+        emitCommand = listener;
+        return () => { emitCommand = undefined; };
+      },
+      reportFactoryUiCommandResult: (result: FactoryUiCommandResult) => {
+        commandResults.push(result);
+      },
+      publishOperatorFocus: vi.fn(async (snapshot: OperatorFocusSnapshot) => {
+        focusSnapshots.push(snapshot);
+      }),
+    });
+
+    render(<FactoryWindow />);
+
+    await waitFor(() => {
+      expect(emitCommand).toBeDefined();
+      expect(screen.getByRole("tab", { name: /^Queue/ })).toHaveAttribute("aria-selected", "true");
+      // PR #518 is hydrated as snoozed, so voiceQueueSummary must exclude it from readyCount / readyPrNumbers.
+      const latest = focusSnapshots.at(-1)?.factory;
+      expect(latest?.mode).toBe("queue");
+      expect(latest?.queueSummary?.readyCount).toBe(0);
+      expect(latest?.queueSummary?.readyPrNumbers).toBeUndefined();
+      expect(latest?.queueSummary?.needsYouPrNumbers).toEqual([519]);
+    });
+
+    // Switching to Board must NOT be clobbered back to Queue by setWalkthroughQueue(undefined).
+    act(() => {
+      emitCommand!({ requestId: "cmd-board", kind: "focus_item", args: { mode: "board" } });
+    });
+    await waitFor(() => {
+      expect(commandResults.find((r) => r.requestId === "cmd-board")?.response.ok).toBe(true);
+      expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+    });
+
+    // Switching to Backlog must NOT be clobbered back to Queue.
+    act(() => {
+      emitCommand!({ requestId: "cmd-backlog", kind: "focus_item", args: { mode: "backlog" } });
+    });
+    await waitFor(() => {
+      expect(commandResults.find((r) => r.requestId === "cmd-backlog")?.response.ok).toBe(true);
+      expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+    });
+
+    // Compound switch from Backlog -> Queue + PR #519 must switch to Queue AND select PR #519 in the Queue drawer.
+    act(() => {
+      emitCommand!({ requestId: "cmd-queue-pr", kind: "focus_item", args: { mode: "queue", prNumber: 519 } });
+    });
+    await waitFor(() => {
+      expect(commandResults.find((r) => r.requestId === "cmd-queue-pr")?.response.ok).toBe(true);
+      expect(screen.getByRole("tab", { name: /^Queue/ })).toHaveAttribute("aria-selected", "true");
+      expect(focusSnapshots.at(-1)?.factory?.mode).toBe("queue");
+      expect(focusSnapshots.at(-1)?.factory?.focusedPr?.number).toBe(519);
+    });
+  });
+
+  it("buildFactoryFocusSnapshot bounds queueSummary PR arrays to MAX_FACTORY_QUEUE_PRS and keeps isOperatorFocusFactory valid", () => {
+    const oversized = Array.from({ length: MAX_FACTORY_QUEUE_PRS + 50 }, (_, idx) => idx + 1);
+    const snapshot = buildFactoryFocusSnapshot({
+      projectKey: asterProject.key,
+      repository: "northwind-labs/aster",
+      mode: "queue",
+      queueRows: [],
+      queueSummary: {
+        readyCount: oversized.length,
+        cantUndoCount: 0,
+        blockedCount: 0,
+        needsReviewCount: oversized.length,
+        backgroundCount: 0,
+        readyPrNumbers: [0, -5, 1, 1, ...oversized],
+        needsYouPrNumbers: [-1, ...oversized],
+      },
+    });
+    expect(isOperatorFocusFactory(snapshot.factory)).toBe(true);
+    expect(snapshot.factory?.queueSummary?.readyPrNumbers).toHaveLength(MAX_FACTORY_QUEUE_PRS);
+    expect(snapshot.factory?.queueSummary?.needsYouPrNumbers).toHaveLength(MAX_FACTORY_QUEUE_PRS);
+    expect(snapshot.factory?.queueSummary?.readyPrNumbers?.[0]).toBe(1);
   });
 });

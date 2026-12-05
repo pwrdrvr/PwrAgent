@@ -37,7 +37,7 @@ describe("Director Voice Morning Decision Queue integration", () => {
           draft: false,
           firstParty: true,
           revision: { headOid: HEAD_A, baseOid: BASE_SHA },
-          activity: { checks: "passed", review: "approved" },
+          activity: { checks: "passed", review: "approved", changedFiles: ["src/health.ts"] },
           localState: {
             mergeable: "mergeable",
             agentRunning: false,
@@ -64,7 +64,7 @@ describe("Director Voice Morning Decision Queue integration", () => {
           draft: false,
           firstParty: true,
           revision: { headOid: HEAD_B, baseOid: BASE_SHA },
-          activity: { checks: "passed", review: "approved" },
+          activity: { checks: "passed", review: "approved", changedFiles: ["migrations/042_audit.sql"] },
           localState: {
             mergeable: "mergeable",
             agentRunning: false,
@@ -230,5 +230,155 @@ describe("Director Voice Morning Decision Queue integration", () => {
     });
     expect(refusedStale.allowed).toBe(false);
     if (!refusedStale.allowed) expect(refusedStale.code).toBe("stale_head");
+  });
+
+  it("read_factory_state fails closed for unobserved/truncated files, alwaysHuman paths, migration rollbackKind, open_findings, and routes external/merge-queued PRs to background", async () => {
+    const baseCovered = (headOid: string) => ({
+      verdict: "covered" as const,
+      mode: "exact_head" as const,
+      currentHead: headOid,
+      reviewedHead: headOid,
+      reasonCode: "exact_head" as const,
+      reason: "Reviewed at head",
+      judgedBy: "exact" as const,
+    });
+    const projection: FactoryProjectProjection = {
+      projectKey: PROJECT_KEY,
+      authority: { source: "local_owner_github", observedAt: 1_800_000_000_000 },
+      inventory: "observed",
+      repository: { host: "github.com", id: "R_aster", owner: "northwind-labs", name: "aster" },
+      truncated: false,
+      pullRequests: [
+        // 601: unobserved changedFiles -> must NOT enter readyToLand
+        {
+          number: 601,
+          title: "Minor utility helper",
+          url: `https://github.com/${REPO_SLUG}/pull/601`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved" },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, reviewCoverage: baseCovered(HEAD_A), threads: [] },
+        },
+        // 602: truncated changedFiles (>100 files) -> cant_undo
+        {
+          number: 602,
+          title: "Large refactor",
+          url: `https://github.com/${REPO_SLUG}/pull/602`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved", changedFiles: ["src/a.ts"], changedFilesTruncated: true },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, reviewCoverage: baseCovered(HEAD_A), threads: [] },
+        },
+        // 603: touches policy alwaysHuman path -> cant_undo
+        {
+          number: 603,
+          title: "Update auth middleware",
+          url: `https://github.com/${REPO_SLUG}/pull/603`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved", changedFiles: ["security/auth-policy.ts"] },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, reviewCoverage: baseCovered(HEAD_A), threads: [] },
+        },
+        // 604: activity.rollbackKind flags careful_migration despite benign title/path -> cant_undo
+        {
+          number: 604,
+          title: "Adjust index definition",
+          url: `https://github.com/${REPO_SLUG}/pull/604`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved", changedFiles: ["src/store.ts"], rollbackKind: "careful_migration" },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, reviewCoverage: baseCovered(HEAD_A), threads: [] },
+        },
+        // 605: managedReview open_findings with undefined count -> blocked
+        {
+          number: 605,
+          title: "Refactor parser",
+          url: `https://github.com/${REPO_SLUG}/pull/605`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved", changedFiles: ["src/parser.ts"] },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, managedReview: "open_findings", reviewCoverage: baseCovered(HEAD_A), threads: [] },
+        },
+        // 606: external contributor PR -> background
+        {
+          number: 606,
+          title: "Community typo fix",
+          url: `https://github.com/${REPO_SLUG}/pull/606`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: false,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved", changedFiles: ["README.md"] },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, reviewCoverage: baseCovered(HEAD_A), threads: [] },
+        },
+        // 607: already queued in GitHub merge queue -> background
+        {
+          number: 607,
+          title: "Queued telemetry fix",
+          url: `https://github.com/${REPO_SLUG}/pull/607`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved", changedFiles: ["src/telemetry.ts"] },
+          localState: { mergeable: "mergeable", mergeQueueState: "queued", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, reviewCoverage: baseCovered(HEAD_A), threads: [] },
+        },
+      ],
+    };
+
+    const basePolicy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+    const policy = {
+      ...basePolicy,
+      seats: {
+        ...basePolicy.seats,
+        alwaysHuman: [...basePolicy.seats.alwaysHuman, "security/**"],
+      },
+    };
+
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [project],
+      readProject: async () => projection,
+      readPolicy: async () => policy,
+      readFocus: () => undefined,
+      sendUiCommand: vi.fn(),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      resolveDecisionAuthority: vi.fn(),
+      invokeFactoryAssessment: vi.fn(),
+      dispatchFollowUp: vi.fn(),
+      mergePullRequest: vi.fn(),
+    });
+
+    const response = await handler({
+      operation: "read_factory_state",
+      context: { now: 1_800_000_000_000 },
+      args: { projectKey: PROJECT_KEY },
+    });
+
+    expect(response.ok).toBe(true);
+    if (!response.ok) return;
+    const queue = response.data.queue as {
+      readyToLand: Array<{ number: number; tag: string }>;
+      needsYou: Array<{ number: number; tag: string; reason: string }>;
+      backgroundCount: number;
+    };
+    expect(queue.readyToLand).toEqual([]);
+    expect(queue.needsYou.map((item) => [item.number, item.tag])).toEqual([
+      [601, "needs_review"],
+      [602, "cant_undo"],
+      [603, "cant_undo"],
+      [604, "cant_undo"],
+      [605, "blocked"],
+    ]);
+    expect(queue.backgroundCount).toBe(2);
   });
 });

@@ -181,7 +181,7 @@ export type FactoryUiCommandResult = {
 };
 
 const MAX_FACTORY_TEXT = 500;
-const MAX_FACTORY_QUEUE_PRS = 200;
+export const MAX_FACTORY_QUEUE_PRS = 200;
 
 function isBoundedString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_FACTORY_TEXT;

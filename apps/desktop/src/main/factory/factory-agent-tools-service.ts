@@ -22,7 +22,10 @@ import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-ris
 import {
   classifyFactoryQueueBucket,
   classifyFactoryRollback,
+  summarizeFactoryBlastRadius,
+  type FactoryQueueDecision,
   type FactoryQueueInput,
+  type FactoryRollback,
 } from "@pwragent/shared/factory-proof";
 import type {
   FactoryLinkedThreadSummary,
@@ -808,27 +811,88 @@ export function createFactoryAgentToolsHandler(
           : "unknown";
       const threads = pr.localState?.threads ?? [];
       const ownerOffline = threads.length > 0 && threads.every((t) => t.instanceId && t.peerStatus && t.peerStatus !== "connected");
-      const rollback = classifyFactoryRollback({ changedFiles: [], body: pr.title });
-      const awaitingApproval = Boolean(
-        (run?.spec.required && !run.spec.approved)
-        || (run?.seats && !run.seats.satisfied),
-      );
-      const decision = classifyFactoryQueueBucket({
-        lifecycle: pr.lifecycle,
-        draft: pr.draft,
-        headOid,
-        checksHeadOid: checks === "passed" || checks === "failed" ? headOid : undefined,
-        checks,
-        mergeableState,
-        reviewCoverage: pr.localState?.reviewCoverage,
-        openFindings: pr.localState?.openReviewFindings ?? run?.review.openBlockers ?? 0,
-        runningTurn: pr.localState?.agentRunning ?? false,
-        managedReviewRunning: pr.localState?.managedReview === "running",
-        ownerOffline,
-        alwaysHumanMatches: [],
-        rollbackKind: rollback.kind,
-        awaitingApproval,
+      const observedFiles = pr.activity?.changedFiles ?? run?.changedFiles;
+      const filesTruncated = Boolean(pr.activity?.changedFilesTruncated);
+      const filesObserved = observedFiles !== undefined && !filesTruncated;
+      const changedFiles = observedFiles ?? [];
+      const alwaysHumanPatterns = policy.seats.alwaysHuman ?? [];
+      const blast = summarizeFactoryBlastRadius({
+        changedFiles,
+        additions: pr.activity?.size?.additions,
+        deletions: pr.activity?.size?.deletions,
+        alwaysHumanMatches: matchAlwaysHumanPaths(changedFiles, policy),
+        alwaysHumanPatterns,
       });
+      const computedRollback = classifyFactoryRollback({ changedFiles, body: pr.title });
+      const activityRollbackKind = pr.activity?.rollbackKind;
+      const rollbackRank: Record<FactoryRollback["kind"], number> = {
+        clean_revert: 0,
+        careful_migration: 1,
+        irreversible_ops: 2,
+      };
+      const effectiveRollbackKind: FactoryRollback["kind"] = activityRollbackKind
+        && rollbackRank[activityRollbackKind] > rollbackRank[computedRollback.kind]
+        ? activityRollbackKind
+        : computedRollback.kind;
+      const openFindings = pr.localState?.managedReview === "open_findings"
+        ? Math.max(1, pr.localState.openReviewFindings ?? 1)
+        : (run?.review.openBlockers ?? 0);
+      const runningTurn = Boolean(
+        threads.some((t) => t.running)
+        || (pr.localState?.agentRunning && pr.localState.managedReview !== "running")
+        || run?.status === "active",
+      );
+      const managedReviewRunning = pr.localState?.managedReview === "running";
+      const awaitingSpec = Boolean(run?.spec.required && !run.spec.approved && run.stage === "spec");
+      const awaitingCommit = Boolean(run?.seats && !run.seats.satisfied && run.headOid === run.seats.commitOid);
+      const awaitingApproval = awaitingSpec || awaitingCommit;
+      const queueEvicted = pr.localState?.mergeQueueState === "unmergeable" || pr.localState?.mergeQueueState === "removed";
+      const inMergeQueue = pr.localState?.mergeQueueState === "queued"
+        || pr.localState?.mergeQueueState === "group_checks_running"
+        || pr.localState?.mergeQueueState === "merging"
+        || Boolean(run?.queuedInMergeQueue);
+      const postMergeFailure = Boolean(run?.postMerge?.revertCommitOid);
+      const reviewCoverage = pr.localState?.reviewCoverage
+        ?? (pr.localState?.managedReview === "settled" && headOid
+          ? {
+            mode: "substantial" as const,
+            verdict: "covered" as const,
+            reasonCode: "exact_head" as const,
+            reason: "Managed review covers current head.",
+            reviewedHead: headOid,
+            currentHead: headOid,
+            judgedBy: "exact" as const,
+          }
+          : undefined);
+      let decision: FactoryQueueDecision;
+      if (inMergeQueue) {
+        decision = { bucket: "background", priority: 4, reasonLabel: "in merge queue" };
+      } else if (!pr.firstParty) {
+        decision = { bucket: "background", priority: 4, reasonLabel: "external PR" };
+      } else {
+        decision = classifyFactoryQueueBucket({
+          lifecycle: pr.lifecycle,
+          draft: pr.draft,
+          headOid,
+          checksHeadOid: headOid && checks !== "absent" ? headOid : undefined,
+          checks,
+          mergeableState,
+          reviewCoverage,
+          openFindings,
+          runningTurn,
+          managedReviewRunning,
+          ownerOffline,
+          alwaysHumanMatches: blast.alwaysHumanMatches,
+          rollbackKind: effectiveRollbackKind,
+          filesObserved,
+          awaitingApproval,
+          postMergeFailure,
+          queueEvicted,
+        });
+        if (filesTruncated && decision.bucket === "needs_you" && decision.reasonLabel === "files not inspected") {
+          decision = { bucket: "needs_you", priority: 0, reasonKind: "cant_undo", reasonLabel: "large diff (>100 files)" };
+        }
+      }
 
       if (decision.bucket === "ready_to_land") {
         queueReadyToLand.push({

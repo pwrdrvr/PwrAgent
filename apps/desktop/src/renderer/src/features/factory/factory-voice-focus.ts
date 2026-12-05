@@ -5,11 +5,12 @@ import type {
   OperatorFocusFactoryQueueSummary,
   OperatorFocusSnapshot,
 } from "@pwragent/shared/contracts/star-map-tools";
-import type {
-  FactoryAdvanceDirection,
-  FactoryUiCommand,
-  FactoryUiCommandResult,
-  FocusFactoryItemToolArgs,
+import {
+  MAX_FACTORY_QUEUE_PRS,
+  type FactoryAdvanceDirection,
+  type FactoryUiCommand,
+  type FactoryUiCommandResult,
+  type FocusFactoryItemToolArgs,
 } from "@pwragent/shared/contracts/factory-tools";
 import type { FactoryWalkthroughQueueId } from "@pwragent/shared/factory-autopilot";
 import { FACTORY_WALKTHROUGH_QUEUES, type FactoryWalkthroughPartition } from "@pwragent/shared/factory-walkthrough";
@@ -18,6 +19,36 @@ import type { FactoryRow } from "./factory-board";
 import type { WalkthroughRowItem } from "./FactoryWalkthroughPanel";
 
 const MAX_QUEUE_PR_NUMBERS = 100;
+
+function sanitizePositivePrNumbers(numbers: readonly number[] | undefined, cap: number): number[] | undefined {
+  if (!numbers || numbers.length === 0) return undefined;
+  const seen = new Set<number>();
+  const bounded: number[] = [];
+  for (const num of numbers) {
+    if (!Number.isSafeInteger(num) || num <= 0 || seen.has(num)) continue;
+    seen.add(num);
+    bounded.push(num);
+    if (bounded.length >= cap) break;
+  }
+  return bounded.length > 0 ? bounded : undefined;
+}
+
+function sanitizeQueueSummary(
+  summary: OperatorFocusFactoryQueueSummary | undefined,
+): OperatorFocusFactoryQueueSummary | undefined {
+  if (!summary) return undefined;
+  const readyPrNumbers = sanitizePositivePrNumbers(summary.readyPrNumbers, MAX_FACTORY_QUEUE_PRS);
+  const needsYouPrNumbers = sanitizePositivePrNumbers(summary.needsYouPrNumbers, MAX_FACTORY_QUEUE_PRS);
+  return {
+    readyCount: Math.max(0, Math.trunc(summary.readyCount)),
+    cantUndoCount: Math.max(0, Math.trunc(summary.cantUndoCount)),
+    blockedCount: Math.max(0, Math.trunc(summary.blockedCount)),
+    needsReviewCount: Math.max(0, Math.trunc(summary.needsReviewCount)),
+    backgroundCount: Math.max(0, Math.trunc(summary.backgroundCount)),
+    ...(readyPrNumbers ? { readyPrNumbers } : {}),
+    ...(needsYouPrNumbers ? { needsYouPrNumbers } : {}),
+  };
+}
 
 export function resolveFactoryMode(params: {
   showPolicy: boolean;
@@ -74,11 +105,12 @@ export function buildFactoryFocusSnapshot(params: {
   const queuePrNumbers: number[] = [];
   for (const row of params.queueRows) {
     const num = row.pr?.number ?? row.run?.prNumber;
-    if (num === undefined || seen.has(num)) continue;
+    if (num === undefined || !Number.isSafeInteger(num) || num <= 0 || seen.has(num)) continue;
     seen.add(num);
     queuePrNumbers.push(num);
     if (queuePrNumbers.length >= MAX_QUEUE_PR_NUMBERS) break;
   }
+  const queueSummary = sanitizeQueueSummary(params.queueSummary);
   const factory: OperatorFocusFactory = {
     mode: params.mode,
     ...(params.projectKey ? { projectKey: params.projectKey.slice(0, 500) } : {}),
@@ -86,7 +118,7 @@ export function buildFactoryFocusSnapshot(params: {
     ...(focusedPr ? { focusedPr } : {}),
     ...(focusedTodoId ? { focusedTodoId: focusedTodoId.slice(0, 500) } : {}),
     ...(queuePrNumbers.length > 0 ? { queuePrNumbers } : {}),
-    ...(params.queueSummary ? { queueSummary: params.queueSummary } : {}),
+    ...(queueSummary ? { queueSummary } : {}),
   };
   return { view: "factory", factory };
 }

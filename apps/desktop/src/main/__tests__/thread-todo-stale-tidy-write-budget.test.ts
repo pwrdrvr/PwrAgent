@@ -122,9 +122,63 @@ it("adds zero SQLite commits when scanning 8,000 threads and 200 cards for stale
   expect(batchMeasurement.writes.commits).toBe(1);
 });
 
-it("routes mixed local + federated stale tidy cleanly to each card's owning host", async () => {
+it("preserves already-resolved cards when resolveBatch submits the opposite terminal status (0 writes)", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("pwragent-stale-todo-conflict-");
+  const db = StateDb.open(dbPath);
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+  let clock = NOW;
+  const store = new ThreadTodoStore(db);
+  const service = new ThreadTodoService({
+    store,
+    now: () => ++clock,
+  });
+  const doneCard = store.insert({
+    id: "conflict-done-1",
+    backend: "codex",
+    threadId: "thread-conflict-1",
+    kind: "reminder",
+    title: "Already finished card",
+    now: ++clock,
+  });
+  const finished = service.resolve({ id: doneCard.id, status: "done", resolution: "handled_elsewhere" });
+  const dismissedCard = store.insert({
+    id: "conflict-dismissed-2",
+    backend: "codex",
+    threadId: "thread-conflict-2",
+    kind: "reminder",
+    title: "Already dismissed card",
+    now: ++clock,
+  });
+  const dismissed = service.resolve({ id: dismissedCard.id, status: "dismissed" });
+
+  const measurement = await measureSqliteWrites(() => {
+    const result = service.resolveBatch([
+      { id: doneCard.id, status: "dismissed", allowOpenItems: true },
+      { id: dismissedCard.id, status: "done", allowOpenItems: true },
+    ]);
+    expect(result.todos).toEqual([]);
+    expect(result.failed).toEqual([
+      { id: doneCard.id, error: "To-do is already done." },
+      { id: dismissedCard.id, error: "To-do is already dismissed." },
+    ]);
+  });
+
+  expect(measurement.writes.commits).toBe(0);
+  expect(store.get(doneCard.id)).toEqual(finished);
+  expect(store.get(dismissedCard.id)).toEqual(dismissed);
+});
+
+it("batches remote cards per peer via resolveTodosBatch and falls back to resolveTodo only on method_not_found", async () => {
   const localCalls: Array<{ ids: string[] }> = [];
-  const remoteCalls: Array<{ instanceId: string; id: string; status: string }> = [];
+  const remoteBatchCalls: Array<{ instanceId: string; ids: string[] }> = [];
+  const remoteFallbackCalls: Array<{ instanceId: string; id: string; status: string }> = [];
 
   const localOps = {
     resolveTodosBatch: (req: { items: Array<{ id: string; status: "done" | "dismissed" }> }) => {
@@ -147,17 +201,39 @@ it("routes mixed local + federated stale tidy cleanly to each card's owning host
   const federated = new FederatedThreadTodoService({
     local: localOps,
     remote: async (target, operation, req) => {
+      if (operation === "resolveTodosBatch") {
+        const batchReq = req as { items: Array<{ id: string; status: "done" | "dismissed" }> };
+        if (target.instanceId === "peer-legacy") {
+          throw Object.assign(new Error("Method not found"), { code: "method_not_found" });
+        }
+        remoteBatchCalls.push({ instanceId: target.instanceId, ids: batchReq.items.map((item) => item.id) });
+        const okItems = batchReq.items.filter((item) => item.id !== "card-missing");
+        const failedItems = batchReq.items.filter((item) => item.id === "card-missing");
+        return {
+          todos: okItems.map((item) => ({
+            id: item.id,
+            backend: "codex" as const,
+            threadId: "remote-1",
+            kind: "reminder" as const,
+            status: item.status,
+            title: "Remote stale",
+            createdAt: NOW,
+            updatedAt: NOW,
+          })),
+          failed: failedItems.map((item) => ({ id: item.id, error: "To-do not found." })),
+        } as never;
+      }
       expect(operation).toBe("resolveTodo");
       const r = req as { id: string; status: "done" | "dismissed" };
-      remoteCalls.push({ instanceId: target.instanceId, id: r.id, status: r.status });
+      remoteFallbackCalls.push({ instanceId: target.instanceId, id: r.id, status: r.status });
       return {
         todo: {
           id: r.id,
           backend: "codex" as const,
-          threadId: "remote-1",
+          threadId: "remote-legacy",
           kind: "reminder" as const,
           status: r.status,
-          title: "Remote stale",
+          title: "Legacy remote stale",
           createdAt: NOW,
           updatedAt: NOW,
         },
@@ -166,16 +242,26 @@ it("routes mixed local + federated stale tidy cleanly to each card's owning host
     mountedThreads: async () => [],
   });
 
-  const remoteId = remoteThreadTodoId({ scope: "remote", instanceId: "peer-studio" }, "card-remote-9");
+  const remoteA1 = remoteThreadTodoId({ scope: "remote", instanceId: "peer-studio" }, "card-remote-9");
+  const remoteA2 = remoteThreadTodoId({ scope: "remote", instanceId: "peer-studio" }, "card-remote-10");
+  const remoteMissing = remoteThreadTodoId({ scope: "remote", instanceId: "peer-studio" }, "card-missing");
+  const remoteLegacy = remoteThreadTodoId({ scope: "remote", instanceId: "peer-legacy" }, "card-old-1");
   const result = await federated.request("resolveTodosBatch", {
     items: [
       { id: "card-local-1", status: "done", allowOpenItems: true },
       { id: "card-local-2", status: "dismissed", allowOpenItems: true },
-      { id: remoteId, status: "done", allowOpenItems: true },
+      { id: remoteA1, status: "done", allowOpenItems: true },
+      { id: remoteA2, status: "dismissed", allowOpenItems: true },
+      { id: remoteMissing, status: "done", allowOpenItems: true },
+      { id: remoteLegacy, status: "done", allowOpenItems: true },
     ],
   });
 
   expect(localCalls).toEqual([{ ids: ["card-local-1", "card-local-2"] }]);
-  expect(remoteCalls).toEqual([{ instanceId: "peer-studio", id: "card-remote-9", status: "done" }]);
-  expect(result.todos.map((t) => t.id)).toEqual(["card-local-1", "card-local-2", remoteId]);
+  // All 3 cards on peer-studio went in ONE batched RPC (not 3 resolveTodo calls).
+  expect(remoteBatchCalls).toEqual([{ instanceId: "peer-studio", ids: ["card-remote-9", "card-remote-10", "card-missing"] }]);
+  // Only the older peer returning method_not_found fell back to per-item resolveTodo.
+  expect(remoteFallbackCalls).toEqual([{ instanceId: "peer-legacy", id: "card-old-1", status: "done" }]);
+  expect(result.todos.map((t) => t.id)).toEqual(["card-local-1", "card-local-2", remoteA1, remoteA2, remoteLegacy]);
+  expect(result.failed).toEqual([{ id: remoteMissing, error: "To-do not found." }]);
 });

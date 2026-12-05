@@ -281,7 +281,7 @@ export function classifyThreadTodoStaleness(
     const hasTerminalSignal = Boolean(
       thread?.locked || thread?.archived || thread?.settled || prInfo.allPrsTerminal,
     );
-    const elapsedSinceUpdate = cardUpdatedAt > 0 && now >= cardUpdatedAt ? now - cardUpdatedAt : completedGraceMs;
+    const elapsedSinceUpdate = cardUpdatedAt > 0 ? Math.max(0, now - cardUpdatedAt) : completedGraceMs;
     if (hasTerminalSignal || elapsedSinceUpdate >= completedGraceMs) {
       const stepsLabel = totalItems === 1 ? "All 1 step checked" : `All ${totalItems} steps checked`;
       const reason = terminalPrTag && thread?.locked

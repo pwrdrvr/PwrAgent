@@ -20,6 +20,7 @@ import {
   resolveThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
 import { expectedNavigationReadFailure } from "../../shared/navigation-ipc-result";
+import { hasFederationErrorCode } from "./federation-rpc";
 import type { FederationRouter } from "./federation-router";
 import type { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 
@@ -325,26 +326,81 @@ export class FederatedThreadTodoService {
     }
 
     if (remoteItems.length > 0) {
-      const remoteSettled = await Promise.all(remoteItems.map(async ({ target, item, originalId }) => {
-        try {
-          const response = await this.options.remote(target, "resolveTodo", {
-            id: item.id,
-            status: item.status,
-            ...(item.resolution ? { resolution: item.resolution } : {}),
-            ...(item.allowOpenItems ? { allowOpenItems: true } : {}),
+      const groupsByPeer = new Map<
+        string,
+        {
+          target: FederationRemoteTarget;
+          entries: Array<{ item: ResolveThreadTodoBatchItem; originalId: string }>;
+        }
+      >();
+      for (const entry of remoteItems) {
+        const existing = groupsByPeer.get(entry.target.instanceId);
+        if (existing) existing.entries.push({ item: entry.item, originalId: entry.originalId });
+        else {
+          groupsByPeer.set(entry.target.instanceId, {
+            target: entry.target,
+            entries: [{ item: entry.item, originalId: entry.originalId }],
           });
-          return { ok: true as const, todo: projectTodo(response.todo, target) };
-        } catch (error) {
+        }
+      }
+
+      const peerResults = await Promise.all([...groupsByPeer.values()].map(async ({ target, entries }) => {
+        const originalIdByRemoteId = new Map<string, string>();
+        for (const entry of entries) {
+          if (!originalIdByRemoteId.has(entry.item.id)) {
+            originalIdByRemoteId.set(entry.item.id, entry.originalId);
+          }
+        }
+        try {
+          const response = await this.options.remote(target, "resolveTodosBatch", {
+            items: entries.map((entry) => entry.item),
+          });
           return {
-            ok: false as const,
-            id: originalId,
-            error: error instanceof Error ? error.message : String(error),
+            todos: response.todos.map((todo) => projectTodo(todo, target)),
+            failed: (response.failed ?? []).map((entry) => ({
+              id: originalIdByRemoteId.get(entry.id) ?? sharedRemoteThreadTodoId(target, entry.id),
+              error: entry.error,
+            })),
           };
+        } catch (error) {
+          if (!hasFederationErrorCode(error, "method_not_found")) {
+            const message = error instanceof Error ? error.message : String(error);
+            return {
+              todos: [] as ThreadTodo[],
+              failed: entries.map((entry) => ({ id: entry.originalId, error: message })),
+            };
+          }
+          // Older remote peers without `threadTodos.resolveBatch`: fall back per item.
+          const fallbackSettled = await Promise.all(entries.map(async ({ item, originalId }) => {
+            try {
+              const response = await this.options.remote(target, "resolveTodo", {
+                id: item.id,
+                status: item.status,
+                ...(item.resolution ? { resolution: item.resolution } : {}),
+                ...(item.allowOpenItems ? { allowOpenItems: true } : {}),
+              });
+              return { ok: true as const, todo: projectTodo(response.todo, target) };
+            } catch (fallbackError) {
+              return {
+                ok: false as const,
+                id: originalId,
+                error: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+              };
+            }
+          }));
+          const peerTodos: ThreadTodo[] = [];
+          const peerFailed: Array<{ id: string; error: string }> = [];
+          for (const settled of fallbackSettled) {
+            if (settled.ok) peerTodos.push(settled.todo);
+            else peerFailed.push({ id: settled.id, error: settled.error });
+          }
+          return { todos: peerTodos, failed: peerFailed };
         }
       }));
-      for (const entry of remoteSettled) {
-        if (entry.ok) todos.push(entry.todo);
-        else failed.push({ id: entry.id, error: entry.error });
+
+      for (const peerResult of peerResults) {
+        todos.push(...peerResult.todos);
+        failed.push(...peerResult.failed);
       }
     }
 

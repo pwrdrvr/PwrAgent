@@ -467,6 +467,8 @@ function FactoryWorkspace(props: {
   const initialPrefs = useMemo(() => readFactoryViewPreferences(), []);
 
   const [homeView, setHomeView] = useState<FactoryHomeView>(initialPrefs.homeView);
+  const homeViewRef = useRef<FactoryHomeView>(homeView);
+  homeViewRef.current = homeView;
   const [boardViewMode, setBoardViewMode] = useState<FactoryViewMode>(initialPrefs.viewMode);
   const [scope, setScope] = useState<"all" | string>(() => {
     if (props.added?.key && props.projects.some((p) => p.key === props.added?.key)) {
@@ -1193,6 +1195,7 @@ function FactoryWorkspace(props: {
   }, [fleet, online, props.adding, props.pickerProjects, props.projects]);
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
+    homeViewRef.current = nextView;
     setHomeView(nextView);
     writeFactoryViewPreferences({ homeView: nextView });
     setPinnedRailOrder(undefined);
@@ -1412,24 +1415,40 @@ function FactoryWorkspace(props: {
     ? `${singleProject.origin.owner}/${singleProject.origin.repository}`
     : primaryProjectOriginRepo;
   const voiceQueueSummary = useMemo<OperatorFocusFactoryQueueSummary>(() => {
+    let readyCount = 0;
     let cantUndoCount = 0;
     let blockedCount = 0;
     let needsReviewCount = 0;
+    const seenReady = new Set<number>();
+    const seenNeeds = new Set<number>();
     const readyPrNumbers: number[] = [];
     const needsYouPrNumbers: number[] = [];
     for (const item of partition.ready) {
+      if (isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)) {
+        continue;
+      }
+      readyCount += 1;
       const num = item.row.pr?.number ?? item.row.run?.prNumber;
-      if (num !== undefined) readyPrNumbers.push(num);
+      if (num !== undefined && Number.isSafeInteger(num) && num > 0 && !seenReady.has(num)) {
+        seenReady.add(num);
+        readyPrNumbers.push(num);
+      }
     }
     for (const item of partition.needs) {
+      if (isTombstonePhase(effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow)?.phase)) {
+        continue;
+      }
       if (item.reasonKind === "cant_undo") cantUndoCount += 1;
       else if (item.reasonKind === "blocked") blockedCount += 1;
       else needsReviewCount += 1;
       const num = item.row.pr?.number ?? item.row.run?.prNumber;
-      if (num !== undefined) needsYouPrNumbers.push(num);
+      if (num !== undefined && Number.isSafeInteger(num) && num > 0 && !seenNeeds.has(num)) {
+        seenNeeds.add(num);
+        needsYouPrNumbers.push(num);
+      }
     }
     return {
-      readyCount: partition.ready.length,
+      readyCount,
       cantUndoCount,
       blockedCount,
       needsReviewCount,
@@ -1437,7 +1456,7 @@ function FactoryWorkspace(props: {
       ...(readyPrNumbers.length > 0 ? { readyPrNumbers } : {}),
       ...(needsYouPrNumbers.length > 0 ? { needsYouPrNumbers } : {}),
     };
-  }, [partition.background.length, partition.needs, partition.ready]);
+  }, [mergedRuntimeById, partition.background.length, partition.needs, partition.ready, snoozeClockNow]);
   const focusSnapshot = useMemo(
     () => buildFactoryFocusSnapshot({
       projectKey: singleProject?.key ?? primaryProjectKey,
@@ -1472,7 +1491,7 @@ function FactoryWorkspace(props: {
     selectProject: (project) => handleSelectScope(project.key),
     select: (row) => {
       const matched = itemByRowKey.get(row.key);
-      if (homeView === "queue" && matched) setSelectedQueueId(matched.id);
+      if (homeViewRef.current === "queue" && matched) setSelectedQueueId(matched.id);
       else setBoardSelectedRowKey(row.key);
     },
     setSelection: (sel) => {
@@ -1481,7 +1500,7 @@ function FactoryWorkspace(props: {
         return;
       }
       const matched = itemByRowKey.get(sel.key);
-      if (homeView === "queue" && matched) setSelectedQueueId(matched.id);
+      if (homeViewRef.current === "queue" && matched) setSelectedQueueId(matched.id);
       else setBoardSelectedRowKey(sel.key);
     },
     setTask: (task) => {
@@ -1490,7 +1509,9 @@ function FactoryWorkspace(props: {
       else if (task === "prepare") props.setOverlay("prepare");
       else props.setOverlay(null);
     },
-    setWalkthroughQueue: () => handleSelectHomeView("queue"),
+    setWalkthroughQueue: (queueId) => {
+      if (queueId !== undefined) handleSelectHomeView("queue");
+    },
     setSelectedTodoId: () => undefined,
     markPassed: () => undefined,
     readPr: (prNumber, compare) => {
