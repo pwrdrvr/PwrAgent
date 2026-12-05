@@ -534,12 +534,17 @@ export async function collectFactoryLocalPrStates(
           matching.push(review);
         }
       }
-      const covering = matching.filter((review) => reviewCoversHead(review, head));
+      const covering = matching.filter((review) => !review.couldNotRun && reviewCoversHead(review, head));
       const openCount = covering.reduce((total, review) => total + openFindingCount(review), 0);
       if (openCount > 0) return { managedReview: "open_findings", openReviewFindings: openCount };
       // A handled review of this exact head decides, as it always has.
       // Otherwise the newest review of the PR is the anchor.
-      const exactHandled = covering.find((review) => review.status === "handled" && !review.couldNotRun);
+      let exactHandled: ThreadReview | undefined;
+      for (const review of covering) {
+        if (review.status === "handled" && (!exactHandled || review.createdAt > exactHandled.createdAt)) {
+          exactHandled = review;
+        }
+      }
       const anchor = (exactHandled ? selectReviewCoverageAnchor([exactHandled]) : undefined)
         ?? selectReviewCoverageAnchor(matching);
       if (!anchor) return {};

@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
   readDecisionProvidersReadiness: vi.fn(),
   addTodo: vi.fn(),
   listTodos: vi.fn(() => []),
-  iterateThreadReviews: vi.fn((): ThreadReview[] => []),
+  iterateThreadReviews: vi.fn((_query?: { backend: string; threadId: string; status?: string }): ThreadReview[] => []),
 }));
 
 vi.mock("../pr-status/github-pr-fetcher", () => ({
@@ -44,7 +44,7 @@ vi.mock("../thread-todos/thread-todo-runtime", () => ({
 
 vi.mock("../storage/desktop-runtime-storage", () => ({
   createThreadReviewStorage: () => ({
-    iterate: () => mocks.iterateThreadReviews(),
+    iterate: (query?: { backend: string; threadId: string; status?: string }) => mocks.iterateThreadReviews(query),
   }),
 }));
 
@@ -992,6 +992,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(serviceEvaluator).not.toHaveBeenCalled();
     expect(observedRequests.at(-1)).toEqual({ projectDir: "/example/aster", agentRunning: true });
     expect(modelAsk).not.toHaveBeenCalled();
+    expect(submitReview).not.toHaveBeenCalled();
     expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
 
     // 2. While a live managed review is running on the PR, even a rebase-only head does NOT auto-merge
@@ -1000,7 +1001,6 @@ describe("wireOwnerFactoryTools production wiring", () => {
     liveReviewRunning = true;
     readDeltaMode = "rebase_only";
     customRuntime = buildCustomRuntime();
-    submitReview.mockClear();
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
     expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(submitReview).not.toHaveBeenCalled();
@@ -1013,5 +1013,205 @@ describe("wireOwnerFactoryTools production wiring", () => {
       expectedHeadSha: HEAD_B,
     }));
     expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.status).toBe("merged");
+  });
+
+  // Pinned MBT counterexamples (Bug M7) + Scaling regressions (S2, S3):
+  // - Live review in progress never poisons triggeredReviews after it finishes uncovered.
+  // - Gate's isolated thread is always included when reading linked reviews even if omitted from prRow.localState.threads.
+  // - resolveProjectDirForCoverage negative-caches & deduplicates listFactoryProjects() across repeated misses.
+  // - readThreadReviewsForPr deduplicates repeated local linkedThreads entries.
+  it("preserves conditional merge trigger liveness after live review, reads isolated gate thread reviews, and bounds project/thread lookups", async () => {
+    const { dbPath, tempDir } = createTempStateDb("pwragent-wiring-liveness-scaling-");
+    const db = StateDb.open(dbPath);
+    cleanups.push(async () => {
+      db.close();
+      await rm(tempDir, { recursive: true, force: true });
+    });
+
+    let clock = 1_790_000_000_000;
+    const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+    const engine = new FactoryAutopilotEngine(new SqliteFactoryAutopilotStore(db), { now: () => ++clock });
+    const settledGateReview: ThreadReview = {
+      id: "rev-isolated-gate",
+      backend: "codex",
+      threadId: "t-isolated",
+      sourceKey: "review:rev-isolated-gate",
+      title: "Managed review",
+      status: "handled",
+      items: [],
+      createdAt: 2_000,
+      updatedAt: 3_000,
+      context: {
+        workspacePath: "/example/aster",
+        headCommit: HEAD_B,
+        pullRequest: {
+          provider: "github.com",
+          org: "northwind-labs",
+          repo: "Aster",
+          number: 42,
+          url: `https://github.com/${REPO}/pull/42`,
+        },
+      },
+    };
+
+    let gateThreadHasSettledReview = false;
+    const iteratedThreads: string[] = [];
+    mocks.iterateThreadReviews.mockImplementation(((query?: { backend: string; threadId: string }) => {
+      if (query) iteratedThreads.push(`${query.backend}:${query.threadId}`);
+      if (query?.threadId === "t-isolated" && gateThreadHasSettledReview) return [settledGateReview];
+      return [];
+    }) as never);
+    mocks.readDecisionProvidersReadiness.mockResolvedValue({ providers: [] });
+    mocks.ghMergePullRequest.mockResolvedValue({ queued: false, summary: "Merged #42" });
+
+    let liveReviewInProgress = true;
+    const submitReview = vi.fn(async () => ({}));
+    const listFactoryProjects = vi.fn(async () => []);
+    const customRuntime = new FactoryReviewCoverageRuntime({
+      operatorRequiresExactHead: () => false,
+      readDelta: async () => ({
+        files: [{ path: "apps/desktop/src/main/factory/other.ts", added: 5, deleted: 1 }],
+        reviewedFootprint: ["apps/desktop/src/main/factory/voice.ts"],
+        interdiff: [],
+      }),
+    });
+
+    const wired = wireOwnerFactoryTools({
+      host: {
+        starMap: { sendCommand: vi.fn(), readFocus: () => undefined },
+        factory: { sendCommand: vi.fn(), readFocus: () => undefined },
+      } as never,
+      registry: {
+        onEvent: () => () => {},
+        setPwrAgentFactoryHandler: () => {},
+        reviewsInProgress: () => liveReviewInProgress
+          ? [{
+              parentBackend: "codex",
+              parentThreadId: "t-old",
+              context: {
+                headCommit: HEAD_A,
+                pullRequest: {
+                  provider: "github.com",
+                  org: "northwind-labs",
+                  repo: "Aster",
+                  number: 42,
+                },
+              },
+            }]
+          : [],
+        submitReview,
+        submitTurn: vi.fn(),
+        startThread: vi.fn(),
+      } as never,
+      service: {
+        listFactoryProjects,
+        readFactoryProject: async (): Promise<FactoryProjectProjection> => ({
+          projectKey: "directory:/unmatched",
+          repository: { host: "github.com", id: "repo-1", owner: "northwind-labs", name: "Aster" },
+          authority: { source: "local_owner_github", observedAt: clock },
+          inventory: "observed",
+          pullRequests: [{
+            number: 42,
+            title: "PR 42",
+            url: `https://github.com/${REPO}/pull/42`,
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+            revision: { headOid: HEAD_B, baseOid: BASE_SHA },
+            activity: { checks: "passed" },
+            localState: {
+              // Deliberately includes duplicate t-old entries and omits t-isolated.
+              threads: [
+                { threadRef: "pwragent://thread/t-old?backend=codex", running: false, snoozed: false, settled: false },
+                { threadRef: "pwragent://thread/t-old?backend=codex", running: false, snoozed: false, settled: false },
+              ],
+              agentRunning: liveReviewInProgress,
+              snoozed: false,
+              settled: false,
+              ...(liveReviewInProgress ? { managedReview: "running" as const } : {}),
+            },
+          }],
+          truncated: false,
+        }),
+        getForgeCiClient: () => ({
+          requestGithub: async (_slug: unknown, req: { graphql?: boolean }) => req.graphql
+            ? {
+                data: {
+                  repository: {
+                    pullRequest: {
+                      state: "OPEN",
+                      isDraft: false,
+                      headRefOid: HEAD_B,
+                      baseRefOid: BASE_SHA,
+                      mergeable: "MERGEABLE",
+                      mergeStateStatus: "CLEAN",
+                      reviewDecision: null,
+                      files: { nodes: [{ path: "apps/desktop/src/main/factory/voice.ts" }] },
+                      reviews: { nodes: [] },
+                    },
+                  },
+                },
+              }
+            : undefined,
+        }),
+        onPrStatusTransition: () => () => {},
+      } as never,
+      settings: { isForgeEnabled: () => true } as never,
+      federationRuntime: {
+        onRemoteBackendEvent: () => () => {},
+        remoteBackend: () => ({ startTurn: vi.fn(), startReview: vi.fn() }),
+      } as never,
+      decisionHandler: { invokeFactoryAssessment: vi.fn(async () => ({})) } as never,
+      factoryAutopilot: { engine, readPolicy: async () => ({ policy }) } as never,
+      evaluateReviewCoverage: (req) => customRuntime.evaluate(req),
+      recordTerminalPrLifecycle: vi.fn(),
+      ownerSubscriptions: new Set(),
+    });
+
+    const armed = await wired.conditionalMerge!.armGate({
+      projectKey: "directory:/unmatched",
+      repository: REPO,
+      repositoryId: "repo-1",
+      prNumber: 42,
+      prUrl: `https://github.com/${REPO}/pull/42`,
+      prTitle: "PR 42",
+      initialHeadOid: HEAD_A,
+      threadRef: "pwragent://thread/t-isolated?backend=codex",
+      threadBackend: "codex",
+      threadId: "t-isolated",
+      turnId: "turn-1",
+      method: "squash",
+      instructions: "Polish",
+      requestedSkills: [],
+      policy,
+    });
+
+    // Step 1: Turn completes while older live review is running -> waits without submitting duplicate review.
+    iteratedThreads.length = 0;
+    await wired.conditionalMerge!.observeTurnEvent({
+      backend: "codex",
+      threadId: "t-isolated",
+      turnId: "turn-1",
+      status: "completed",
+    });
+    expect(submitReview).not.toHaveBeenCalled();
+    // Scaling S3: duplicate t-old entries iterated once, plus t-isolated once.
+    expect(iteratedThreads).toEqual(["codex:t-old", "codex:t-isolated"]);
+
+    // Step 2: Older live review ends without covering HEAD_B -> MUST now trigger independent review!
+    liveReviewInProgress = false;
+    await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
+    expect(submitReview).toHaveBeenCalledTimes(1);
+
+    // Step 3: Repeated evaluation while waiting still does not duplicate review or re-scan listFactoryProjects.
+    await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
+    expect(submitReview).toHaveBeenCalledTimes(1);
+
+    // Step 4: Review settles on t-isolated (omitted from prRow.localState.threads) -> merges!
+    gateThreadHasSettledReview = true;
+    await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
+    expect(engine.readRun("directory:/unmatched", armed.run.id)?.conditionalMergeGate?.status).toBe("merged");
+    // Scaling S2: 4 evaluations for unmatched projectKey triggered listFactoryProjects only once.
+    expect(listFactoryProjects).toHaveBeenCalledTimes(1);
   });
 });

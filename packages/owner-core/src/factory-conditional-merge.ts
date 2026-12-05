@@ -265,6 +265,10 @@ export interface ConditionalMergeObservation {
   reviewDecision?: "approved" | "changes_requested" | "review_required";
   independentReviewCoversHead?: boolean;
   openReviewBlockers?: number;
+  /** True while a live managed review is already running on this PR. */
+  liveReviewRunning?: boolean;
+  /** True while another linked agent turn is actively modifying this PR. */
+  agentRunning?: boolean;
   changedFiles?: readonly string[];
   assessmentImpact?: "limited" | "disruptive" | "severe" | "unknown";
   riskBand?: FactoryRiskBand;
@@ -488,7 +492,26 @@ export function evaluateConditionalMergeGate(input: {
     };
   }
 
+  if (observation.liveReviewRunning) {
+    return {
+      outcome: "wait",
+      nextStatus: "waiting_review_and_ci",
+      targetHeadOid: targetHead,
+      needsIndependentReview: false,
+      reason: `Waiting for running independent review on PR #${gate.prNumber} to settle.`,
+    };
+  }
+
   if (!observation.independentReviewCoversHead) {
+    if (observation.agentRunning) {
+      return {
+        outcome: "wait",
+        nextStatus: "waiting_review_and_ci",
+        targetHeadOid: targetHead,
+        needsIndependentReview: false,
+        reason: `Waiting for active agent work on PR #${gate.prNumber} to finish before checking review coverage at ${targetHead.slice(0, 7)}.`,
+      };
+    }
     return {
       outcome: "wait",
       nextStatus: "waiting_review_and_ci",
