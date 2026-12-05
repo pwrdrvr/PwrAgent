@@ -1,6 +1,6 @@
 import { flushAsync, waitForCondition } from "./helpers/backend-registry-fixture";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -80,7 +80,7 @@ async function fixture() {
     });
     return { result: { data, nextCursor: end < total ? String(end) : null } };
   };
-  return { client, registry, transport, pages, preflight, projection,
+  return { client, registry, transport, pages, preflight, projection, overlay,
     readWatch: () => appServerService["readPrWatchStackHold"](pr, watch),
     readPublication: () => appServerService["readScopedStacks"]([cwd], undefined, undefined, [pr]),
   };
@@ -114,6 +114,31 @@ it.each(["watch", "publication"] as const)("reads %s inventory without starting 
   const providerCalls = listingDiagnostics.snapshot().events.filter(event =>
     event.stage === "provider-rpc" && event.phase === "start" && event.page);
   expect(providerCalls.map(event => event.caller)).toEqual(Array(16).fill("stack-inventory"));
+});
+
+it("reads current PR attachments on each Auto-fix guard with zero retained-overlay rows", async () => {
+  const { overlay, projection, pages } = await fixture();
+  const open = { ...pr, lifecycleState: "open" as const };
+  await overlay.setThreadPullRequests({ ...target, prs: [open] });
+  appServerService["setThreadPrAttachment"](buildThreadIdentityKey(target.backend, target.threadId), {
+    backend: target.backend, primaryRepoKey: "github.com/fixture/project", prs: [open],
+  });
+  const retained = vi.spyOn(overlay, "getThreadListingOverlayStates");
+  const attachments = vi.spyOn(overlay, "readNavigationPullRequests");
+  const read = () => appServerService.automationStackHold({ ...target, context: { workspacePath: cwd, pullRequest: open } });
+  await read();
+  await overlay.setThreadPullRequests({ ...target, prs: [] });
+  await read();
+
+  expect(projection.mock.calls.map(([rows]) => rows.find(row => row.id === target.threadId)?.prs?.map(pr => pr.number)))
+    .toEqual([[pr.number], []]);
+  expect(attachments.mock.calls.map(([rows]) => rows.length)).toEqual([750, 750]);
+  // The provider listing and the shared display environment projection each
+  // read the cold inventory once. Auto-fix adds no retention pass per guard.
+  expect(retained.mock.calls.reduce((count, [request]) => count + request.threadIds.length, 0)).toBeLessThanOrEqual(1500);
+  expect(retained.mock.calls.filter(([request]) => request.withPrAutoDispatchPending)
+    .map(([request]) => request.threadIds.length)).toEqual([]);
+  expect(pages.archive).toBe(0);
 });
 
 it.each(["before", "during", "after"] as const)(

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.6 - 2026-12-05
+
+- Factory Decision Queue - Start the morning with a queue that shows which PRs are ready to land, which finished drafts are ready for review, and why other PRs are held. Queue, Kanban, and Timeline agree on what's ready.
+- Factory Merging - Merge an eligible PR from its drawer or squash-merge ready PRs across repositories in one review sheet. Factory checks CI, review coverage, and mergeability for the current PR commit and shows when GitHub accepts a PR into its merge queue. Policy-held and hard-to-undo changes stay out of bulk merge.
+- Factory Review and Backlog - See a change summary in the Proof Strip, refresh evidence from the drawer, and dispatch the selected Linear issue from Backlog.
+- Desktop - Reduce usage writes during streaming reviews and task monitors. Keep inline code and image overlays below sticky table headers and pinned columns.
+
 ## v1.6.5 - 2026-12-05
 
 - Claude Artifacts - See artifacts at the end of a turn and find them again in Details under Changes. Keep superseded reasoning out of paginated transcript history.

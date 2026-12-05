@@ -30,6 +30,8 @@ function hasRelativeConfigRoot(env: NodeJS.ProcessEnv): boolean {
     && (!path.isAbsolute(root) || (process.platform === "win32" && !/^(?:[a-z]:|[\\/]{2})/i.test(root))));
 }
 
+type CheckoutPathHint = { commonDirs: readonly string[]; missing: boolean };
+
 /**
  * Filesystem evidence can rule out stack demand. It cannot admit a checkout.
  * Keep enclosing .git candidates because Git can skip an invalid directory
@@ -56,7 +58,7 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
     ? createHash("sha256").update(JSON.stringify([configuredGit, Object.entries(process.env).sort()])).digest("hex")
     : undefined;
   const ancestors = new Map<string, Promise<readonly string[] | undefined>>();
-  const paths = new Map<string, Promise<readonly string[] | undefined>>();
+  const paths = new Map<string, Promise<CheckoutPathHint | undefined>>();
   const markerPresence = new Map<string, Promise<boolean>>();
 
   function possiblyLossyPath(value: string): boolean {
@@ -121,11 +123,16 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
     return enclosing && marker.commonDir ? [marker.commonDir, ...enclosing] : enclosing;
   }
 
-  async function observePath(cwd: string): Promise<readonly string[] | undefined> {
+  async function observePath(cwd: string): Promise<CheckoutPathHint | undefined> {
     if ((requiresGitDiscovery && !installedGitVersion && !usePackagedRecoveryHints) || !path.isAbsolute(cwd)) return undefined;
     try {
+      let missing = false;
       const directory = await probe(async (signal) => {
-        const info = await status(cwd);
+        const info = await lstat(cwd).catch((error: NodeJS.ErrnoException) => {
+          missing = error.code === "ENOENT";
+          if (!missing && error.code !== "ENOTDIR") throw error;
+          return null;
+        });
         if (!info || (!info.isDirectory() && !info.isSymbolicLink())) return null;
         signal.throwIfAborted();
         const resolved = await realpath(cwd);
@@ -136,14 +143,14 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
       });
       const possible = directory ? await find(directory) : [];
       demand.signal?.throwIfAborted();
-      return possible;
+      return possible && { commonDirs: possible, missing };
     } catch {
       demand.signal?.throwIfAborted();
       return undefined;
     }
   }
 
-  function possibleCommonDirs(cwd: string): Promise<readonly string[] | undefined> {
+  function checkoutPathHint(cwd: string): Promise<CheckoutPathHint | undefined> {
     demand.signal?.throwIfAborted();
     let observed = paths.get(cwd);
     if (!observed) {
@@ -151,6 +158,10 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
       paths.set(cwd, observed);
     }
     return observed;
+  }
+
+  async function possibleCommonDirs(cwd: string): Promise<readonly string[] | undefined> {
+    return (await checkoutPathHint(cwd))?.commonDirs;
   }
 
   function hasMarker(commonDir: string, marker = "gh-stack"): Promise<boolean> {
@@ -208,6 +219,7 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
         };
       }, demand);
     },
+    checkoutPathHint,
     possibleCommonDirs,
     hasMarker,
     async markerCandidates(directories: readonly string[], marker = "gh-stack"): Promise<string[]> {

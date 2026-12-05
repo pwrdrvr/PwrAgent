@@ -13001,9 +13001,14 @@ describe("app server ipc", () => {
     const service = appServerService as unknown as {
       setThreadPrAttachment: (key: string, attachment: { backend: AppServerBackendKind; primaryRepoKey: string; prs: PrSummary[] }) => void;
     };
-    const attach = (rows: PrSummary[]) => service.setThreadPrAttachment(`codex:${thread.threadId}`, {
-      backend: thread.backend, primaryRepoKey: "github.com/fixture/review-stack-read", prs: rows,
-    });
+    const stored = new Map<string, PrSummary[]>();
+    readNavigationPullRequests.mockImplementation(refs => refs.map(({ threadId }) => stored.get(threadId) ?? []));
+    const attach = (rows: PrSummary[], owner: { backend: AppServerBackendKind; threadId: string } = thread) => {
+      stored.set(owner.threadId, rows);
+      service.setThreadPrAttachment(buildThreadIdentityKey(owner.backend, owner.threadId), {
+        backend: owner.backend, primaryRepoKey: "github.com/fixture/review-stack-read", prs: rows,
+      });
+    };
     const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
     const listing = vi.spyOn(getDesktopBackendRegistry(), "listThreads").mockResolvedValue([{
       id: thread.threadId, source: thread.backend, title: "Stacked review", titleSource: "explicit",
@@ -13040,9 +13045,7 @@ describe("app server ipc", () => {
     // activity clears, the same PRs and Git refs allow the upper review.
     await runGitCommand(cwd, ["switch", "lower"]);
     const lowerKey = buildThreadIdentityKey("claude", "review-stack-lower");
-    service.setThreadPrAttachment(lowerKey, {
-      backend: "claude", primaryRepoKey: "github.com/fixture/review-stack-read", prs: [prs[0]!],
-    });
+    attach([prs[0]!], { backend: "claude", threadId: "review-stack-lower" });
     attach([{ ...prs[1]!, linkedDirectoryPaths: [linked] }]);
     listing.mockResolvedValue([{
       id: thread.threadId, source: thread.backend, title: "Upper review", titleSource: "explicit",

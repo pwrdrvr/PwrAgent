@@ -707,6 +707,25 @@ function threadDirectories(thread: StackThreadRow): string[] {
   return (thread.linkedDirectories ?? []).map((directory) => directory.worktreePath ?? directory.path);
 }
 
+// A path shared with a PR attachment or a multi-directory row can affect
+// clone attribution even when another row lists it as its sole directory.
+function attachmentAndMultiDirectoryPaths(rows: readonly StackThreadRow[]): Set<string> {
+  const paths = new Set<string>();
+  for (const row of rows) {
+    if (row.linkedDirectories?.length === 1 && !row.prs?.length) continue;
+    for (const cwd of threadDirectories(row)) paths.add(cwd);
+    for (const pr of row.prs ?? []) {
+      for (const cwd of pr.linkedDirectoryPaths ?? []) paths.add(cwd);
+    }
+  }
+  return paths;
+}
+
+async function checkoutPathIsMissing(cwd: string, demand: PrMetadataDemand): Promise<boolean> {
+  return await runPrMetadataFileProbe(() => lstat(cwd).then(() => false,
+    (error: NodeJS.ErrnoException) => error.code === "ENOENT"), demand) === true;
+}
+
 function rosteredCheckoutRoots(checkouts: ReadonlyMap<string, Checkout>, observation: StackReadObservation) {
   const roots = new Map<string, RosterMember & { checkout: Checkout }>();
   for (const checkout of checkouts.values()) {
@@ -1677,8 +1696,21 @@ export class StackReader {
         this.deferredTtlRevalidations.delete(cwd);
       }
     }
+    const checkMissingPaths = directories && observation.source === "auto-fix" && hintVersion;
+    const missingPaths = new Set<string>();
+    let requiredPaths: Set<string> | undefined;
     const scan = new IterableMapper(paths, async (cwd) => {
-      const found = anchorPaths.has(cwd) ? undefined : await hints.possibleCommonDirs(cwd);
+      const hint = anchorPaths.has(cwd) ? undefined : await hints.checkoutPathHint(cwd);
+      const found = hint?.commonDirs;
+      // A trailing slash or component such as ".." can make lstat follow
+      // a symlink. Use only an unambiguous absolute spelling for this proof.
+      if (checkMissingPaths && hint?.missing && path.resolve(cwd) === cwd) {
+        requiredPaths ??= attachmentAndMultiDirectoryPaths(local);
+        if (!requiredPaths.has(cwd)) {
+          missingPaths.add(cwd);
+          return [cwd, hint.commonDirs] as const;
+        }
+      }
       // The background sidebar can rule out absent or unrelated checkouts
       // from disk even with configured Git. Inference still needs the clone
       // identified by Git before admitting possible stack participants.
@@ -1944,6 +1976,8 @@ export class StackReader {
         || attachmentWitnesses.has(checkout) || observation.rosterMember(checkout));
     if (!await observation.checkoutsStillMatch(witnessedCheckouts) || !await observation.rostersStillMatch(checkouts.values())
       || (validatedAny && !await attachments!.unchanged())
+      || (missingPaths.size && !await inventoryStillMatches(missingPaths, demand.signal,
+        cwd => checkoutPathIsMissing(cwd, inventoryDemand)))
       || (hintVersion && hintVersion !== readHintVersion())) {
       return await retryProjection();
     }
