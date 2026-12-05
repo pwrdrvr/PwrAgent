@@ -4,7 +4,11 @@ import { openAIDecisionSafetyMaterial } from "@pwragent/shared/openai-decisions"
 import type { TokenMiserGateProvider } from "@pwragent/shared/contracts/settings";
 import { HELPER_MODEL_AUTOMATIC_ORDER } from "@pwragent/shared/helper-models";
 import type { BackendClient } from "../app-server/backend-registry-types";
-import { boundedCommandHelper, type CaptureEvidence } from "../token-miser/bounded-command-helper";
+import {
+  boundedCommandHelper,
+  TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+  type CaptureEvidence,
+} from "../token-miser/bounded-command-helper";
 
 const evidence: CaptureEvidence = { command: "git diff", exitCode: 0, bytes: 0, lines: 0, repeatedLines: 0,
   zeroTests: false, intent: "Check what changed", sample: "", detail: "" };
@@ -24,7 +28,7 @@ function fixture(gate: TokenMiserGateProvider, summarize: boolean) {
       async () => ({ status: "ok", object: { summary: "Footer offset changed." } }),
     ),
   };
-  const route = { origin: "codex" as const, threadId: "parent", claude, decisions: { profileId: "test", recordUsageLines: vi.fn() } };
+  const route = { origin: "codex" as const, threadId: "parent", claude, decisions: { profileId: "test", recordUsage: vi.fn() } };
   const run = (bytes: number) => boundedCommandHelper(settings, {}, undefined, route)?.enrich({ ...evidence, bytes }, new AbortController().signal);
   return { run, settings, claude, route };
 }
@@ -38,8 +42,14 @@ it("routes every capture by the named scores, independently of size and response
   try {
     for (const missed of [0, 0.699, 0.7, 1]) for (const needed of [0, 0.699, 0.7, 1]) for (const bytes of [0, 8191, 8192]) {
       miss = missed; need = needed; noise = bytes === 0 ? 0 : 1;
-      const { run, claude } = fixture("openai", true);
+      const { run, claude, route } = fixture("openai", true);
       const result = await run(bytes);
+      expect(route.decisions.recordUsage).toHaveBeenCalledWith(expect.objectContaining({
+        caller: { backend: "codex", threadId: "parent" },
+        decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+        version: 1,
+        apiKey: "synthetic-openai",
+      }));
       if (miss >= 0.7) expect(result).toContain("missed its mark");
       else if (need >= 0.7) expect(result).toContain("Footer offset changed.");
       else expect(result).toBeUndefined();

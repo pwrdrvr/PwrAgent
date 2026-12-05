@@ -2181,6 +2181,8 @@ export class DesktopBackendRegistry {
   private codexModelProviderPublication: Promise<void> = Promise.resolve();
   private readonly resolvePdfAnalysisEnabledFn: () => boolean;
   private readonly resolveBoundedCommandHelper: RegistryDependencies["resolveBoundedCommandHelper"];
+  private readonly flushBoundedCommandDecisionsUsageFn?: RegistryDependencies["flushBoundedCommandDecisionsUsageFn"];
+  private readonly closeBoundedCommandDecisionsUsageFn?: RegistryDependencies["closeBoundedCommandDecisionsUsageFn"];
   private readonly resolveTokenMiserBoundedCommands: () => boolean;
   private readonly resolveTokenMiserEnabledFn: () => boolean;
   private readonly acpSessionIdleCloseMs: number;
@@ -2331,6 +2333,8 @@ export class DesktopBackendRegistry {
     this.acpSessionIdleCloseMs = dependencies.acpSessionIdleCloseMs;
     this.resolveTokenMiserBoundedCommands = dependencies.resolveTokenMiserBoundedCommands;
     this.resolveBoundedCommandHelper = dependencies.resolveBoundedCommandHelper;
+    this.flushBoundedCommandDecisionsUsageFn = dependencies.flushBoundedCommandDecisionsUsageFn;
+    this.closeBoundedCommandDecisionsUsageFn = dependencies.closeBoundedCommandDecisionsUsageFn;
     this.resolveTokenMiserEnabledFn = dependencies.resolveTokenMiserEnabledFn;
     this.resolveTokenMiserDefaultEnabledFn = dependencies.resolveTokenMiserDefaultEnabledFn;
     this.resolveTokenMiserPollingReviewsEnabledFn = dependencies.resolveTokenMiserPollingReviewsEnabledFn;
@@ -3541,6 +3545,14 @@ export class DesktopBackendRegistry {
   }
 
   /**
+   * Flushes pending batched OpenAI Decisions usage for bounded command gates
+   * without closing the batcher (explicit flush hook for tests).
+   */
+  async flushBoundedCommandDecisionsUsage(): Promise<void> {
+    await this.flushBoundedCommandDecisionsUsageFn?.();
+  }
+
+  /**
    * Persists one OpenAI Decisions usage line and refreshes the calling
    * thread's pricing card. The line is its own provider and account (the
    * OpenAI API project), so no parent-turn counter or Codex subscription
@@ -3550,6 +3562,7 @@ export class DesktopBackendRegistry {
     if (lines.length === 0 || typeof this.overlayStore.upsertThreadUsageLines !== "function") return;
     // One transaction for the whole batch.
     await this.overlayStore.upsertThreadUsageLines({ lines });
+    if (this.closed) return;
     const threads = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
     for (const line of lines) {
       if (!isAppServerBackendKind(line.backend)) continue;
@@ -19467,6 +19480,11 @@ export class DesktopBackendRegistry {
       await this.tokenMiserStore?.flushAll();
     } catch (error) {
       failures.push({ name: "token-miser-replay", reason: error });
+    }
+    try {
+      await this.closeBoundedCommandDecisionsUsageFn?.();
+    } catch (error) {
+      failures.push({ name: "bounded-command-decisions-usage", reason: error });
     }
     if (failures.length > 0) {
       throw new AggregateError(

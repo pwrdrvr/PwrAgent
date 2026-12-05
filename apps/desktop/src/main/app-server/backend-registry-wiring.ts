@@ -88,6 +88,16 @@ import { TOKEN_MISER_DIAGNOSTICS_DIRNAME } from "../token-miser/token-miser-type
 import { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
 import { generateAcpStructuredObject } from "./acp-structured-generation";
 import { boundedCommandHelper, BOUNDED_HELPER_TIMEOUT_MS } from "../token-miser/bounded-command-helper";
+import {
+  flushPendingOpenAIDecisionsUsage,
+  hasOpenAIDecisionsUsageRuntime,
+  recordOpenAIDecisionsAttemptsUsage,
+} from "../openai-decisions/openai-decisions-runtime";
+import {
+  enqueueOpenAIDecisionsAttemptsUsage,
+  type OpenAIDecisionsUsageRecorder,
+} from "../openai-decisions/openai-decisions-service";
+import { OpenAIDecisionsUsageBatcher } from "../openai-decisions/openai-decisions-usage-batcher";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { createScratchProjectDirectory as defaultCreateScratchProjectDirectory } from "./scratch-projects";
@@ -226,6 +236,37 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   ownerAdmission = options?.ownerAdmission;
   // A marked folder stays marked; check the marker once per folder, not on
   // every ownership question maintenance asks.
+  let fallbackOpenAIDecisionsUsageBatcher: OpenAIDecisionsUsageBatcher | undefined;
+  let boundedCommandDecisionsUsageClosed = false;
+  const recordBoundedCommandDecisionsUsage: OpenAIDecisionsUsageRecorder = (params) => {
+    if (boundedCommandDecisionsUsageClosed) return;
+    if (hasOpenAIDecisionsUsageRuntime()) {
+      recordOpenAIDecisionsAttemptsUsage(params);
+      return;
+    }
+    fallbackOpenAIDecisionsUsageBatcher ??= new OpenAIDecisionsUsageBatcher({
+      write: (lines) => ports.recordOpenAIDecisionsUsageLines(lines),
+      onWriteError: (error, lines, requests) => backendRegistryLog.warn("Token Miser decision usage batch not recorded", {
+        lines,
+        requests,
+        error: error instanceof Error ? error.name : "unknown",
+      }),
+    });
+    enqueueOpenAIDecisionsAttemptsUsage(fallbackOpenAIDecisionsUsageBatcher, params);
+  };
+  const flushBoundedCommandDecisionsUsageFn = async (): Promise<void> => {
+    await Promise.all([
+      fallbackOpenAIDecisionsUsageBatcher?.flush(),
+      flushPendingOpenAIDecisionsUsage(),
+    ]);
+  };
+  const closeBoundedCommandDecisionsUsageFn = async (): Promise<void> => {
+    boundedCommandDecisionsUsageClosed = true;
+    await Promise.all([
+      fallbackOpenAIDecisionsUsageBatcher?.close(),
+      flushPendingOpenAIDecisionsUsage(),
+    ]);
+  };
   const markedWorktreeFolders = new Set<string>();
   const managedMaintenanceRoots = options?.managedWorktreeRoots
     ?? (async () => {
@@ -2090,7 +2131,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           }, caller.backend);
         }, {
           origin, threadId: caller.threadId,
-          decisions: { profileId: resolveActiveProfileName(), recordUsageLines: ports.recordOpenAIDecisionsUsageLines },
+          decisions: { profileId: resolveActiveProfileName(), recordUsage: recordBoundedCommandDecisionsUsage },
           grokEnabled: grokHelperEnabled,
           grok: { generateStructuredObject: async (request) => {
             const accountKey = await ports.captureUsageAccount("acp:grok");
@@ -2118,6 +2159,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         return undefined;
       }
     },
+    flushBoundedCommandDecisionsUsageFn,
+    closeBoundedCommandDecisionsUsageFn,
     resolveTokenMiserEnabledFn,
     resolveTokenMiserDefaultEnabledFn,
     resolveTokenMiserPollingReviewsEnabledFn,

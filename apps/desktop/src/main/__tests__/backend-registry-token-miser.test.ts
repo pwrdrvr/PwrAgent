@@ -1,5 +1,10 @@
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
-import { boundedCommandHelper } from "../token-miser/bounded-command-helper";
+import { boundedCommandHelper, TOKEN_MISER_CAPTURE_USAGE_DECISION_ID } from "../token-miser/bounded-command-helper";
+import {
+  createOpenAIDecisionsAgentToolsHandler,
+  disposeOpenAIDecisionsRuntime,
+  flushOpenAIDecisionsUsage,
+} from "../openai-decisions/openai-decisions-runtime";
 import { boundedCommandTools } from "../agent-tools/bounded-command-tool";
 import { buildOpenAIDecisionsUsageLine } from "../openai-decisions/openai-decisions-service";
 import type { TokenMiserServiceOptions } from "../token-miser/token-miser-service";
@@ -351,7 +356,7 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       status: "ok", object: {}, model: "gpt-6-luna", tokenUsage: { inputTokens: 4600, outputTokens: 100, totalTokens: 4700 },
     } }, "codex");
     const decision = buildOpenAIDecisionsUsageLine({
-      caller: { backend: "codex", threadId }, decisionId: "system-token-miser-capture", version: 1,
+      caller: { backend: "codex", threadId }, decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID, version: 1,
       attempt: { requestId: "fixture", usage: { input_tokens: 3840, cached_tokens: 0, output_tokens: 64 } },
       accountKey: "fixture", now: Date.now(), fallbackId: "fallback",
     });
@@ -750,7 +755,6 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       }
       if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: stateDb.raw.name });
       const { result, writes } = await measureSqliteWrites(select);
-      const { lines } = await store.readThreadPricing(caller);
       expect(result).toBe(target === "acp:grok" ? "Summary: footer changed" : undefined);
       if (target === "openai") {
         expect(http).toHaveBeenCalledTimes(1);
@@ -758,18 +762,24 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
           profileId: resolveActiveProfileName(), backend: caller.backend, threadId: caller.threadId,
         })).digest("hex");
         expect(JSON.parse(String(http.mock.calls[0]![1]?.body)).safety_identifier).toBe(safetyId);
-        expect(lines.map(line => line.sourceItemId).sort()).toEqual(["system-token-miser-capture:1:retry"]);
+        // Gate usage stays buffered in memory until the batcher flushes.
+        expect((await store.readThreadPricing(caller)).lines).toHaveLength(0);
+        await registry.flushBoundedCommandDecisionsUsage();
+        const { lines } = await store.readThreadPricing(caller);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]!.sourceItemId).toMatch(/^system:token-miser-capture:1:batch:[^:]+:1$/);
         for (const line of lines) expect(line).toMatchObject({ accountKey: codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, apiKey),
           parentThreadId: caller.threadId, provider: "openai_decisions", pricingBasis: "decisions-output-uncharged",
           priceStatus: "priced", inputTokens: 17, cachedInputTokens: 3, outputTokens: 2, outputCostMicros: 0 });
       } else {
+        const { lines } = await store.readThreadPricing(caller);
         expect(lines).toHaveLength(1);
         expect(lines[0]).toMatchObject({ accountKey: usageAccountKey(undefined, group), parentThreadId: caller.threadId,
           model, inputTokens: 17, outputTokens: 2, priceStatus: "priced" });
         if (target === "claude") expect(lines[0]).toMatchObject({ totalCostMicros: 21000, pricingBasis: "provider-reported" });
       }
       expectSqliteWriteBudget({ scenario: `bounded-command-${target === "acp:grok" ? "grok" : target}-capture-usage`,
-        writes, note: target === "openai" ? "One billed gate request is recorded even when the provider fails."
+        writes, note: target === "openai" ? "One billed gate request buffers in OpenAIDecisionsUsageBatcher with zero immediate SQLite commits, even when the provider fails."
           : "One capture inference writes one usage line on its parent thread using the executing account." });
       if (target === "claude") {
         await service.writeConfigPatchTargeted({ experimental: { tokenMiserGate: "openai" } });
@@ -781,15 +791,276 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
         const combined = internals.resolveBoundedCommandHelper(parent)!;
         const both = await measureSqliteWrites(() => combined.enrich(capturedEvidence, new AbortController().signal));
         expect(both.result).toBeUndefined(); // Claude's metered error still leaves the digest available.
+        expect((await store.readThreadPricing(parent)).lines.map(line => line.provider)).toEqual(["anthropic"]);
+        await registry.flushBoundedCommandDecisionsUsage();
         const pricing = await store.readThreadPricing(parent);
         expect(pricing.lines.map(line => line.provider).sort()).toEqual(["anthropic", "openai_decisions"]);
+        expect(pricing.lines.find(line => line.provider === "openai_decisions")?.sourceItemId)
+          .toMatch(/^system:token-miser-capture:1:batch:[^:]+:1$/);
         expectSqliteWriteBudget({ scenario: "bounded-command-gate-and-summary", writes: both.writes,
-          note: "One billed Decisions gate and one metered Claude summary write their own account-attributed usage lines." });
+          note: "One billed Decisions gate stays batched while one metered Claude summary writes its own account-attributed usage line." });
       }
     } finally {
       http.mockRestore();
       grok.mockRestore();
       claude.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
+  it("batches OpenAI Decisions gate usage and rolls it up under system:token-miser-capture with call counts preserved", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-rollup.db"));
+    store = new SqliteOverlayStore(stateDb);
+    registry = createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    });
+    const internals = registry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const caller = { backend: "codex" as const, threadId: "gate-rollup-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-rollup-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "rollup-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    let callSeq = 0;
+    const http = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      model: OPENAI_DECISIONS_MODEL,
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "summary", probability: 0.1 },
+        { type: "score", name: "noise", score: 0.2 },
+      ],
+      usage: { input_tokens: 100, output_tokens: 2, cached_tokens: 20 },
+    }, { headers: { "x-request-id": `gate-req-${callSeq += 1}` } }));
+    const fixedNow = Date.UTC(2026, 10, 15, 12, 7, 30);
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: stateDb.raw.name });
+      const duringGates = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 3; i += 1) {
+          await helper.enrich(capturedEvidence, new AbortController().signal);
+        }
+      });
+      expect(duringGates.writes.commits).toBe(0);
+      expect((await store.readThreadPricing(caller)).lines).toHaveLength(0);
+
+      const flushed = await measureSqliteWrites(async () => {
+        await registry.flushBoundedCommandDecisionsUsage();
+      });
+      expect(flushed.writes.commits).toBe(1);
+      expect((await measureSqliteWrites(() => registry.flushBoundedCommandDecisionsUsage())).writes.commits).toBe(0);
+
+      // When the shared OpenAI Decisions runtime is installed (as in startOwnerServices),
+      // gate calls flow into it and flushOpenAIDecisionsUsage() writes them on shutdown.
+      createOpenAIDecisionsAgentToolsHandler({
+        settings: service,
+        recordUsageLines: (lines) => registry.recordOpenAIDecisionsUsageLines(lines),
+      });
+      const duringShared = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 2; i += 1) {
+          await helper.enrich(capturedEvidence, new AbortController().signal);
+        }
+      });
+      expect(duringShared.writes.commits).toBe(0);
+      const sharedFlushed = await measureSqliteWrites(flushOpenAIDecisionsUsage);
+      expect(sharedFlushed.writes.commits).toBe(1);
+
+      const activity = await store.readUsageActivity({ from: fixedNow - 60_000, to: fixedNow + 60_000 });
+      const gateRows = activity.rows.filter((row) => row.line.threadId === caller.threadId);
+      expect(gateRows).toHaveLength(1);
+      expect(gateRows[0]!.rollup).toMatchObject({ kind: "token-miser-capture", count: 5 });
+      expect(gateRows[0]!.line).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 500,
+        cachedInputTokens: 100,
+        outputTokens: 10,
+      });
+    } finally {
+      nowSpy.mockRestore();
+      disposeOpenAIDecisionsRuntime();
+      http.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
+  it("flushes bounded-command decision usage after producers close and ignores post-close calls without arming timers", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-close-order.db"));
+    store = new SqliteOverlayStore(stateDb);
+    const inFlightGate = Promise.withResolvers<Response>();
+    let releaseProducerClose!: () => void;
+    const producerCloseGate = new Promise<void>((resolve) => { releaseProducerClose = resolve; });
+    registry = createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    });
+    const internals = registry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      boundedCommandCapture: { close(): Promise<void> | void };
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const originalCaptureClose = internals.boundedCommandCapture.close.bind(internals.boundedCommandCapture);
+    vi.spyOn(internals.boundedCommandCapture, "close").mockImplementation(async () => {
+      await producerCloseGate;
+      await originalCaptureClose();
+    });
+    const caller = { backend: "codex" as const, threadId: "gate-close-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-close-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "close-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    const postCloseGate = Promise.withResolvers<Response>();
+    const http = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => inFlightGate.promise)
+      .mockImplementationOnce(() => postCloseGate.promise);
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      const inFlightEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      // Start closing the registry while the producer is still open and a gate call is in flight.
+      const closePromise = registry.close();
+      await Promise.resolve();
+      // The in-flight gate settles BEFORE boundedCommandCapture finishes closing: its usage must flush on close.
+      inFlightGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 120, output_tokens: 3, cached_tokens: 10 },
+      }, { headers: { "x-request-id": "in-flight-close" } }));
+      await inFlightEnrich;
+      releaseProducerClose();
+      await closePromise;
+
+      const flushedLines = (await store.readThreadPricing(caller)).lines;
+      expect(flushedLines).toHaveLength(1);
+      expect(flushedLines[0]).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 120,
+        cachedInputTokens: 10,
+        outputTokens: 3,
+      });
+
+      // A late gate call after registry.close() must not create a batcher, arm a 60s timer, or write to SQLite.
+      const timersBefore = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 60_000).length;
+      const lateEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      postCloseGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 999, output_tokens: 9, cached_tokens: 0 },
+      }, { headers: { "x-request-id": "post-close" } }));
+      await lateEnrich;
+      const timersAfter = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 60_000).length;
+      expect(timersAfter).toBe(timersBefore);
+      expect((await store.readThreadPricing(caller)).lines).toHaveLength(1);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      http.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
+  it("drains late in-flight shared-runtime gate usage during disposeDesktopBackendRegistry without emitting closed pricing events", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-shared-dispose.db"));
+    store = new SqliteOverlayStore(stateDb);
+    const inFlightGate = Promise.withResolvers<Response>();
+    let releaseProducerClose!: () => void;
+    const producerCloseGate = new Promise<void>((resolve) => { releaseProducerClose = resolve; });
+    const ownedRegistry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    }));
+    registry = ownedRegistry;
+    const internals = ownedRegistry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      boundedCommandCapture: { close(): Promise<void> | void };
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const originalCaptureClose = internals.boundedCommandCapture.close.bind(internals.boundedCommandCapture);
+    vi.spyOn(internals.boundedCommandCapture, "close").mockImplementation(async () => {
+      await producerCloseGate;
+      await originalCaptureClose();
+    });
+    const pricingEvents: string[] = [];
+    ownedRegistry.onEvent((event) => {
+      if (event.notification.method === "thread/pricing/updated") pricingEvents.push(event.notification.method);
+    });
+    const caller = { backend: "codex" as const, threadId: "gate-shared-dispose-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-shared-dispose-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "shared-dispose-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    createOpenAIDecisionsAgentToolsHandler({
+      settings: service,
+      // Mirrors owner-services.ts: bound to the captured registry instance rather than the cleared singleton.
+      recordUsageLines: async (lines) => await ownedRegistry.recordOpenAIDecisionsUsageLines(lines),
+    });
+    const http = vi.spyOn(globalThis, "fetch").mockImplementationOnce(() => inFlightGate.promise);
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      const inFlightEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      // Mirror owner-services.ts shutdown: flushOpenAIDecisionsUsage() runs before disposeDesktopBackendRegistry().
+      await flushOpenAIDecisionsUsage();
+      const disposePromise = disposeDesktopBackendRegistry();
+      await Promise.resolve();
+      inFlightGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 240, output_tokens: 4, cached_tokens: 40 },
+      }, { headers: { "x-request-id": "late-shared-dispose" } }));
+      await inFlightEnrich;
+      releaseProducerClose();
+      await disposePromise;
+
+      const lines = (await store.readThreadPricing(caller)).lines;
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 240,
+        cachedInputTokens: 40,
+        outputTokens: 4,
+      });
+      expect(pricingEvents).toEqual([]);
+    } finally {
+      disposeOpenAIDecisionsRuntime();
+      await disposeDesktopBackendRegistry();
+      http.mockRestore();
       settings.mockRestore();
       await service.closeCommandDiscovery();
     }
