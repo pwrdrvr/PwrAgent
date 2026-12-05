@@ -12,8 +12,10 @@ afterEach(cleanup);
 
 // The rules, for every message shape the transcript draws:
 // - a message shows its time exactly once;
-// - a message you typed shows no visible label, and keeps its time and
-//   controls in the row under its bubble, never in a header;
+// - a message you typed shows no visible label, and keeps its time out of
+//   any header: tucked into its text, or with its floating controls;
+// - rewind and copy on your side never sit in a header, where they would set
+//   its height;
 // - a message from anywhere else keeps a visible provenance label;
 // - an answer shows no visible "Assistant" label.
 
@@ -103,9 +105,13 @@ function check(input: Shape) {
       expect({ input, timeInHeader: container.querySelector(".transcript-message__header time") !== null })
         .toEqual({ input, timeInHeader: false });
     }
-    if (input.role === "user" && input.timed) {
-      expect({ input, inMeta: times[0]?.closest(".transcript-message-meta") !== null })
-        .toEqual({ input, inMeta: true });
+    if (yours && input.timed) {
+      expect({ input, placed: times[0]?.closest(".transcript-message__tuck, .transcript-message__controls") !== null })
+        .toEqual({ input, placed: true });
+    }
+    if (input.role === "user") {
+      expect({ input, buttonsInHeader: container.querySelector(".transcript-message__header button") !== null })
+        .toEqual({ input, buttonsInHeader: false });
     }
     if (input.role === "user" && injected) {
       expect({ input, labelled: visibleRoles.length > 0 }).toEqual({ input, labelled: true });
@@ -122,6 +128,12 @@ function check(input: Shape) {
 // took the no-segments path, which still drew the visible "User" header.
 it.each([false, true])("draws no label for an empty message you typed (timed: %s)", (timed) => {
   check({ role: "user", origin: "none", text: "empty", images: 0, timed, rewind: false });
+});
+
+// Shrunk while building the clock-in-the-bubble layout: an empty answer took
+// the no-segments path, which still drew the visible "Assistant" label.
+it("draws no label for an empty answer", () => {
+  check({ role: "assistant", origin: "none", text: "empty", images: 0, timed: false, rewind: false });
 });
 
 it("shows each message's time once, and labels only messages you did not type", () => {

@@ -54,9 +54,7 @@ describe("TranscriptList", () => {
   }
 
   function mockMessageBox(list: HTMLElement, id: string, top: () => number) {
-    // A user message's reading block is its bubble, inside the turn wrapper.
-    const item = list.querySelector(`[data-entry-id="${id}"]`)!;
-    const box = item.querySelector(":scope > .transcript-user-turn > article") ?? item.firstElementChild!;
+    const box = list.querySelector(`[data-entry-id="${id}"]`)!.firstElementChild!;
     vi.spyOn(box, "getBoundingClientRect")
       .mockImplementation(() => new DOMRect(0, top() - list.scrollTop, 160, 60));
   }
