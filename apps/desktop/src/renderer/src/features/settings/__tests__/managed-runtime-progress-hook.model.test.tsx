@@ -264,4 +264,35 @@ describe("useManagedRuntimeProgress model", () => {
     // found each pinned case above on its broken variant.
     await fc.assert(fc.asyncProperty(scenarioArb, replay), { numRuns: 5 });
   });
+
+  it("skips local progress subscriptions and returns undefined in a federation viewer window", async () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
+    try {
+      const onManagedRuntimeProgress = vi.fn(() => () => undefined);
+      const readManagedRuntimeProgress = vi.fn(async (): Promise<ManagedRuntimeProgress[]> => [
+        { runtime: "grok", phase: "downloading", tag: "1.0.104", updatedAt: Date.now() },
+      ]);
+      const outputs: Array<ManagedRuntimeProgress | undefined> = [];
+      function Probe() {
+        outputs.push(
+          useManagedRuntimeProgress(
+            { onManagedRuntimeProgress, readManagedRuntimeProgress },
+            "grok",
+            { installing: true },
+          ),
+        );
+        return null;
+      }
+      render(<Probe />);
+      await act(async () => {});
+      expect(onManagedRuntimeProgress).not.toHaveBeenCalled();
+      expect(readManagedRuntimeProgress).not.toHaveBeenCalled();
+      expect(outputs.at(-1)).toBeUndefined();
+    } finally {
+      delete win.__pwragentFederationTarget;
+    }
+  });
 });
