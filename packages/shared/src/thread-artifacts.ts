@@ -152,6 +152,27 @@ function pickPreferredArtifactUrl(
   return safeIncoming;
 }
 
+/**
+ * Like `pickPreferredArtifactUrl`, for an event that does not change the page
+ * a publish named (a read, a touch, an open): a link to that page, such as a
+ * design canvas's `#page-…`, stays when the event brings the same artifact's
+ * link without one.
+ */
+function keepArtifactPageLink(
+  existing: string | undefined,
+  incoming: string | undefined,
+): string | undefined {
+  const preferred = pickPreferredArtifactUrl(existing, incoming);
+  if (!existing || !preferred || preferred === existing) {
+    return preferred;
+  }
+  return existing.includes("#")
+    && !preferred.includes("#")
+    && normalizeArtifactUrlKey(existing) === normalizeArtifactUrlKey(preferred)
+    ? existing
+    : preferred;
+}
+
 /** Formats a version token as `vN` without doubling a leading `v`. */
 export function formatArtifactVersion(version: string | undefined): string | undefined {
   const trimmed = version?.trim();
@@ -416,7 +437,7 @@ export function collectThreadArtifacts(
         }
         registerThreadRecordKeys(existing, byId, byUrl, id, urlKey);
         if (url) {
-          existing.url = pickPreferredArtifactUrl(existing.url, url);
+          existing.url = keepArtifactPageLink(existing.url, url);
         }
         if (explicitTitle && !existing.hasExplicitTitle) {
           existing.title = explicitTitle;
@@ -473,7 +494,7 @@ export function collectThreadArtifacts(
           if (existing.state === "deleted") {
             continue;
           }
-          existing.url = pickPreferredArtifactUrl(existing.url, url);
+          existing.url = keepArtifactPageLink(existing.url, url);
           if (explicitTitle && !existing.hasExplicitTitle) {
             existing.title = explicitTitle;
             existing.hasExplicitTitle = true;
@@ -836,7 +857,9 @@ export function collectTurnArtifactsByTurn(
           existing.knownUrls.add(urlKey);
           acc.byUrl.set(urlKey, existing);
         }
-        existing.url = pickPreferredArtifactUrl(existing.url, resolvedUrl) ?? existing.url;
+        existing.url = (ref.change === "opened"
+          ? keepArtifactPageLink(existing.url, resolvedUrl)
+          : pickPreferredArtifactUrl(existing.url, resolvedUrl)) ?? existing.url;
         if (explicitTitle) {
           existing.title = explicitTitle;
           existing.hasExplicitTitle = true;

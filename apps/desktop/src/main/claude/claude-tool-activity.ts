@@ -55,13 +55,13 @@ function normalizeForTitleMatch(value: string): string {
 /**
  * Page a publish changed, for its meta line, work row and link: only when the
  * publish sent exactly one `.html` file (`file_path` or a `files` key) other
- * than the artifact's own page. `name` drops `.html` or `.dc.html`; `file` is
- * the file's basename.
+ * than the artifact's own page. `file` is the file's basename; `name` drops
+ * `.html` or `.dc.html`, and is absent when it only repeats the title.
  */
 function publishedArtifactPage(
   input: Record<string, unknown> | undefined,
   title: string | undefined,
-): { name: string; file: string } | undefined {
+): { name?: string; file: string } | undefined {
   if (!input) return undefined;
   const htmlFromFiles: string[] = [];
   const files = input.files;
@@ -92,29 +92,42 @@ function publishedArtifactPage(
   const normalizedTitle = title ? normalizeForTitleMatch(title) : undefined;
   const seen = new Set<string>();
   const pages: { name: string; file: string }[] = [];
+  const titled: { file: string }[] = [];
   for (const candidate of rawCandidates) {
     const file = path.basename(candidate);
     const stripped = stripHtmlExtension(file);
     if (!stripped) continue;
     const norm = normalizeForTitleMatch(stripped);
-    if (!norm || norm === "index" || (normalizedTitle && norm === normalizedTitle)) continue;
-    if (!seen.has(norm)) {
-      seen.add(norm);
+    if (!norm || norm === "index" || seen.has(norm)) continue;
+    seen.add(norm);
+    // A page named like the artifact is still the page to link to.
+    if (normalizedTitle && norm === normalizedTitle) {
+      titled.push({ file });
+    } else {
       pages.push({ name: stripped, file });
     }
   }
-  return pages.length === 1 ? pages[0] : undefined;
+  if (pages.length === 1) return pages[0];
+  return pages.length === 0 && titled.length === 1 ? titled[0] : undefined;
 }
 
 /**
  * A design canvas opens on its entry page, so a link to the page a publish
  * changed needs the canvas's `#page-<name>` fragment: the page's file name
- * without `.dc.html`, every other character as `-`. Other artifacts keep
- * their link, since a fragment there is the page's own.
+ * without `.html` or `.dc.html`, every other character as `-`. A canvas page
+ * is a `.dc.html` file, or any `.html` file published with the canvas's page
+ * list (`compat.json`). Other artifacts keep their link, since a fragment
+ * there is the page's own.
  */
-function artifactPageUrl(url: string, page: { file: string } | undefined): string {
-  if (!page || !/\.dc\.html$/iu.test(page.file)) return url;
-  const slug = page.file.replace(/\.dc\.html$/iu, "").replace(/[^A-Za-z0-9]/gu, "-");
+function artifactPageUrl(
+  url: string,
+  page: { file: string } | undefined,
+  input: Record<string, unknown> | undefined,
+): string {
+  if (!page) return url;
+  const pageList = path.basename(stringField(input ?? {}, "file_path") ?? "") === "compat.json";
+  if (!pageList && !/\.dc\.html$/iu.test(page.file)) return url;
+  const slug = page.file.replace(/(?:\.dc)?\.html$/iu, "").replace(/[^A-Za-z0-9]/gu, "-");
   if (!/[A-Za-z0-9]/u.test(slug)) return url;
   const hash = url.indexOf("#");
   return `${hash < 0 ? url : url.slice(0, hash)}#page-${slug}`;
@@ -369,7 +382,7 @@ export function claudeArtifactResult(
       ?? (input ? stringField(input, "title") ?? htmlFileBasename(stringField(input, "file_path")) : undefined);
     const page = publishedArtifactPage(input, title);
     const pageName = page?.name;
-    const pageUrl = artifactPageUrl(url, page);
+    const pageUrl = artifactPageUrl(url, page, input);
     const artifact: AppServerThreadArtifactDetail = {
       ...(id ? { id } : {}),
       url: pageUrl,

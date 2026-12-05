@@ -222,6 +222,21 @@ describe("Claude tool activity", () => {
       expect(matched).toEqual([page]);
     }
 
+    // A migrated canvas's page can be a plain `.html` file, published with the page list.
+    const plainPage = claudeArtifactResult(detail, "publish", { url: canvas, title: "PwrGit", updated: true }, {
+      file_path: "/w/project/compat.json",
+      files: { "project/Sign Up Flow.html": "project/Sign Up Flow.html" },
+    });
+    expect(plainPage?.artifact).toMatchObject({ url: `${canvas}#page-Sign-Up-Flow`, pageName: "Sign Up Flow" });
+
+    // A page named like the canvas is still linked, though the meta line does not repeat its name.
+    const titledPage = claudeArtifactResult(detail, "publish", { url: canvas, title: "PwrGit", updated: true }, {
+      file_path: "/w/project/compat.json",
+      files: { "project/PwrGit.dc.html": "project/PwrGit.dc.html" },
+    });
+    expect(titledPage?.artifact?.url).toBe(`${canvas}#page-PwrGit`);
+    expect(titledPage?.artifact?.pageName).toBeUndefined();
+
     // Other artifacts keep their own link: a fragment there would be the page's own.
     expect(claudeArtifactResult(detail, "publish", { url: canvas, title: "Site", updated: true }, {
       file_path: "/w/index.html",

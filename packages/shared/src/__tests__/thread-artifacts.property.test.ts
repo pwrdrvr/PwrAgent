@@ -749,4 +749,62 @@ describe("thread artifacts", () => {
     expect(collectThreadArtifacts(upgradedEntries)[0]?.title).toBe("claude.ai/artifact/9vMQK…");
     expect(collectTurnArtifactsByTurn(upgradedEntries).get("t1")?.[0]?.title).toBe("claude.ai/artifact/9vMQK…");
   });
+
+  it("property: a page link from the latest publish survives later reads, touches and opens of the same artifact", () => {
+    const canvas = canonicalUrlFor(0);
+    const pages = ["Upstream-Tags", "Published-Tags"] as const;
+    type CanvasOp =
+      | { kind: "publish"; page?: (typeof pages)[number] }
+      | { kind: "read" | "touched" | "opened" };
+    const opArb: fc.Arbitrary<CanvasOp> = fc.oneof(
+      fc.record({ kind: fc.constant("publish" as const), page: fc.option(fc.constantFrom(...pages), { nil: undefined }) }),
+      fc.record({ kind: fc.constantFrom("read" as const, "touched" as const, "opened" as const) }),
+    );
+    const entryFor = (op: CanvasOp, seq: number): AppServerThreadActivityEntry => {
+      const page = op.kind === "publish" ? op.page : undefined;
+      const url = page ? `${canvas}#page-${page}` : canvas;
+      const change: AppServerThreadArtifactChange = op.kind === "publish" ? "updated" : op.kind;
+      const ref: AppServerThreadArtifactRef = {
+        id: UUIDS[0],
+        url,
+        title: "PwrGit",
+        change,
+        ...(page ? { pageName: page } : {}),
+        touchedAt: 1_700_000_000_000 + seq * 1_000,
+      };
+      return {
+        type: "activity",
+        id: `act-${seq}`,
+        summary: `${change} PwrGit`,
+        createdAt: 1_700_000_000_000 + seq * 1_000,
+        status: "completed",
+        details: [],
+        artifacts: [ref],
+        turn: { id: "t1", status: "completed", startedAt: 1_700_000_000_000, completedAt: 1_700_000_100_000 },
+      };
+    };
+
+    fc.assert(fc.property(fc.array(opArb, { minLength: 1, maxLength: 8 }), (ops) => {
+      const entries = ops.map(entryFor);
+      const publishes = ops.filter((op): op is Extract<CanvasOp, { kind: "publish" }> => op.kind === "publish");
+      const lastPage = publishes.at(-1)?.page;
+      // The link names the page the latest publish named, and nothing else.
+      const expectedUrl = lastPage ? `${canvas}#page-${lastPage}` : canvas;
+
+      const record = collectThreadArtifacts(entries)[0];
+      if (publishes.length > 0) {
+        expect(record?.pageName).toBe(lastPage);
+        expect(record?.url).toBe(expectedUrl);
+      } else if (record) {
+        // A touch alone records nothing; a read or open records the bare link.
+        expect(record.url).toBe(canvas);
+      }
+
+      const row = collectTurnArtifactsByTurn(entries).get("t1")?.[0];
+      if (row && publishes.length > 0) {
+        expect(row.pageName).toBe(lastPage);
+        expect(row.url).toBe(expectedUrl);
+      }
+    }), { numRuns: 200 });
+  });
 });
