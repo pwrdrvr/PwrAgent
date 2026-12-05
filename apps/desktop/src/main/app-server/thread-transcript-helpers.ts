@@ -489,9 +489,7 @@ export function reconcileNativeReviewReplay(params: {
   if (params.isLatestPage && inlineReviewsByTurnId.size > 0) {
     const beforeIndex = new Map<number, AppServerThreadReviewEntry[]>();
     const unanchored: AppServerThreadReviewEntry[] = [];
-    const threadNotIdle =
-      params.replay.threadStatus !== "idle"
-      && params.replay.threadStatus !== "notLoaded";
+    const threadIsActive = params.replay.threadStatus === "active";
 
     for (const [turnId, subAgent] of inlineReviewsByTurnId) {
       if (
@@ -502,7 +500,7 @@ export function reconcileNativeReviewReplay(params: {
       }
       const anchorIndex = firstEntryIndexByReviewTurnId.get(turnId);
       const isLiveTurn = params.liveActiveReviewTurnIds?.has(turnId) ?? false;
-      if (anchorIndex === undefined && !threadNotIdle && !isLiveTurn) {
+      if (anchorIndex === undefined && !threadIsActive && !isLiveTurn) {
         continue;
       }
       const displayText = subAgent.task.trim() || "Code review started";
@@ -565,11 +563,27 @@ export function reconcileNativeReviewReplay(params: {
     ? params.replay.messages.filter((message) => !suppressedMessageIds.has(message.id))
     : params.replay.messages;
 
-  return {
+  const reconciled: AppServerThreadReplay = {
     ...params.replay,
     entries: nextEntries,
     ...(nextMessages !== params.replay.messages ? { messages: nextMessages } : {}),
   };
+  if (suppressedMessageIds.size > 0) {
+    let nextLastUserMessage: string | undefined;
+    for (let index = nextMessages.length - 1; index >= 0; index -= 1) {
+      const message = nextMessages[index];
+      if (message?.role === "user") {
+        nextLastUserMessage = message.text;
+        break;
+      }
+    }
+    if (nextLastUserMessage !== undefined) {
+      reconciled.lastUserMessage = nextLastUserMessage;
+    } else {
+      delete reconciled.lastUserMessage;
+    }
+  }
+  return reconciled;
 }
 
 /**

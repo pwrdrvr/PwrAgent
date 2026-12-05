@@ -4,6 +4,7 @@ import type {
   AppServerThreadEntry,
   AppServerThreadMessage,
   AppServerThreadReplay,
+  AppServerThreadStatus,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import { isOverlayOwnedTranscriptEntry } from "../app-server/overlay-transcript-entries";
@@ -28,6 +29,13 @@ describe("reconcileNativeReviewReplay properties", () => {
           isInline: fc.boolean(),
           isLatestPage: fc.boolean(),
           subAgentActive: fc.boolean(),
+          replayThreadStatus: fc.constantFrom<AppServerThreadStatus | undefined>(
+            "active",
+            "idle",
+            "notLoaded",
+            "unknown",
+            undefined,
+          ),
         }),
         (scenario) => {
           const threadId = "thread-1";
@@ -37,6 +45,21 @@ describe("reconcileNativeReviewReplay properties", () => {
           const entries: AppServerThreadEntry[] = [];
           const messages: AppServerThreadMessage[] = [];
           for (let i = 0; i < scenario.priorTurns; i += 1) {
+            const userMsg: AppServerThreadEntry = {
+              type: "message",
+              id: `prior-user-${i}`,
+              role: "user",
+              text: `Prior prompt ${i}`,
+              createdAt: 950 + i * 100,
+              turn: { id: `turn-prior-${i}`, status: "completed" },
+            };
+            entries.push(userMsg);
+            messages.push({
+              id: userMsg.id,
+              role: "user",
+              text: userMsg.text,
+              createdAt: userMsg.createdAt,
+            });
             const msg: AppServerThreadEntry = {
               type: "message",
               id: `prior-${i}`,
@@ -128,11 +151,17 @@ describe("reconcileNativeReviewReplay properties", () => {
             monitorTurnId: outerTurnId,
           };
 
+          const rawLastUserMessage = [...messages]
+            .reverse()
+            .find((message) => message.role === "user")?.text;
           const replay: AppServerThreadReplay = {
             entries,
             messages,
+            ...(rawLastUserMessage !== undefined ? { lastUserMessage: rawLastUserMessage } : {}),
             pagination: { supportsPagination: true, hasPreviousPage: !scenario.isLatestPage },
-            threadStatus: scenario.subAgentActive ? "active" : "idle",
+            ...(scenario.replayThreadStatus !== undefined
+              ? { threadStatus: scenario.replayThreadStatus }
+              : {}),
           };
 
           const correlatedReviewTurns =
@@ -151,6 +180,10 @@ describe("reconcileNativeReviewReplay properties", () => {
 
           const entryIds = result.entries.map((entry) => entry.id);
           const messageIds = result.messages.map((message) => message.id);
+          const expectedLastUserMessage = [...result.messages]
+            .reverse()
+            .find((message) => message.role === "user")?.text;
+          expect(result.lastUserMessage).toBe(expectedLastUserMessage);
 
           // Attributed messages are never suppressed.
           if (scenario.includeAttributedPrompt) {
@@ -173,11 +206,14 @@ describe("reconcileNativeReviewReplay properties", () => {
           const reviewEntries = result.entries.filter(
             (entry) => entry.type === "review" && entry.turn?.id === outerTurnId,
           );
+          const hasSurvivingInnerEntries =
+            scenario.includeAttributedPrompt || scenario.innerActivityCount > 0;
           const shouldSynthesize =
             scenario.isInline
             && scenario.isLatestPage
             && scenario.subAgentActive
-            && !scenario.includeExistingReviewStart;
+            && !scenario.includeExistingReviewStart
+            && (hasSurvivingInnerEntries || scenario.replayThreadStatus === "active");
 
           if (shouldSynthesize) {
             expect(reviewEntries).toHaveLength(1);

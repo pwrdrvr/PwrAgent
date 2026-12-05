@@ -9256,8 +9256,21 @@ export function useThreadSessionState(params: {
           const item = getNotificationItem(event.notification.params);
           const sessionForStartedItem =
             current.staleThinkingRecheckAt !== undefined
-              ? { ...current, staleThinkingRecheckAt: undefined }
+              ? {
+                  ...current,
+                  backendReportedActive: true,
+                  lastTouchedAt: nextLastTouchedAt,
+                  staleThinkingRecheckAt: undefined,
+                }
               : current;
+          const activeItemSession =
+            !sessionForStartedItem.backendReportedActive && Boolean(sessionForStartedItem.activeTurnId)
+              ? {
+                  ...sessionForStartedItem,
+                  backendReportedActive: true,
+                  lastTouchedAt: nextLastTouchedAt,
+                }
+              : sessionForStartedItem;
           if (item && item.type === "reasoning" && typeof item.id === "string" && item.id.trim()) {
             const turn = buildTurnMetadata({
               fallbackId:
@@ -9267,7 +9280,7 @@ export function useThreadSessionState(params: {
               fallbackStartedAt: current.activeTurnStartedAt,
               fallbackStatus: "in_progress",
             });
-            return upsertLiveReasoningEntry(sessionForStartedItem, {
+            return upsertLiveReasoningEntry(activeItemSession, {
               itemId: item.id.trim(),
               item,
               now: nextLastTouchedAt,
@@ -9288,7 +9301,7 @@ export function useThreadSessionState(params: {
             fallbackStartedAt: current.activeTurnStartedAt,
             fallbackStatus: "in_progress",
           });
-          return upsertLiveActivityEntry(sessionForStartedItem, {
+          return upsertLiveActivityEntry(activeItemSession, {
             details,
             now: nextLastTouchedAt,
             threadId: notificationThreadId,
@@ -9616,7 +9629,7 @@ export function useThreadSessionState(params: {
             !shouldAdoptStartedTurn(withRootTurn, turnId) &&
             !transientTurnYieldedToStartedTurn
           ) {
-            return withRootTurn.staleThinkingRecheckAt !== undefined
+            return withRootTurn.staleThinkingRecheckAt !== undefined || !withRootTurn.backendReportedActive
               ? {
                   ...withRootTurn,
                   backendReportedActive: true,

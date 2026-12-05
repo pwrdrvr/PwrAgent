@@ -39,6 +39,14 @@ describe("DesktopBackendRegistry mid-review inline native Codex replay", () => {
       entries: [
         {
           type: "message",
+          id: "prev-user",
+          role: "user",
+          text: "Open PR #5081.",
+          createdAt: 900,
+          turn: { id: "turn-prev", status: "completed", startedAt: 900, completedAt: 1_000 },
+        },
+        {
+          type: "message",
           id: "prev-assistant",
           role: "assistant",
           text: "Opened PR #5081.",
@@ -63,6 +71,12 @@ describe("DesktopBackendRegistry mid-review inline native Codex replay", () => {
       ],
       messages: [
         {
+          id: "prev-user",
+          role: "user",
+          text: "Open PR #5081.",
+          createdAt: 900,
+        },
+        {
           id: "prev-assistant",
           role: "assistant",
           text: "Opened PR #5081.",
@@ -75,6 +89,7 @@ describe("DesktopBackendRegistry mid-review inline native Codex replay", () => {
           createdAt: 2_000,
         },
       ],
+      lastUserMessage: PR_REVIEW_PROMPT,
     };
 
     const codexClient = new MockBackendClient({
@@ -117,6 +132,7 @@ describe("DesktopBackendRegistry mid-review inline native Codex replay", () => {
       const entryIds = response.replay.entries.map((entry) => entry.id);
       expect(entryIds).not.toContain("inner-prompt");
       expect(response.replay.messages.map((message) => message.id)).not.toContain("inner-prompt");
+      expect(response.replay.lastUserMessage).toBe("Open PR #5081.");
 
       const reviewIndex = response.replay.entries.findIndex(
         (entry) => entry.type === "review" && entry.turn?.id === outerTurnId,
