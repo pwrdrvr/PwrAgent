@@ -114,7 +114,7 @@ export type ThreadMaintenanceDeps = {
   /** This machine's threads' sub-threads on peers, by parent identity key. */
   listPeerSubthreads?: () => Promise<ReadonlyMap<string, readonly string[]>>;
   resolveProject: (candidate: ThreadArchiveCandidate) => Promise<string | undefined>;
-  refreshCandidate: (candidate: ThreadArchiveCandidate) => Promise<ThreadArchiveCandidate>;
+  refreshCandidate: (candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }) => Promise<ThreadArchiveCandidate>;
   isBusy: (candidate: ThreadArchiveCandidate) => boolean;
   /** Read-only discovery of archived threads' checkouts still on disk. */
   auditArchivedCheckouts: (onProgress?: (progress: MaintenanceDiscoveryProgress) => void) => Promise<ArchivedCheckoutAudit>;
@@ -147,6 +147,8 @@ export type ThreadMaintenanceDeps = {
   inspectWorkspace?: typeof inspectMaintenanceWorkspace;
   /** Idle checkout hibernation, reviewed. Absent: the step finds nothing. */
   hibernation?: CheckoutHibernationReviewDeps;
+  /** Retain one archive-cleanup batch across the whole maintenance run. */
+  withBatch?: <T>(work: () => Promise<T>) => Promise<T>;
   now?: () => number;
   newId?: () => string;
   onRun?: (run: ThreadMaintenanceRun) => void;
@@ -388,7 +390,9 @@ export class ThreadMaintenanceService {
       runId: this.newId(), revision: 0, scanId: request.scanId, running: true, startedAt: this.now(),
       steps: [], problems: [],
     });
-    const done = this.execute(request, retained).finally(() => { this.running = undefined; });
+    const done = (this.deps.withBatch
+      ? this.deps.withBatch(() => this.execute(request, retained))
+      : this.execute(request, retained)).finally(() => { this.running = undefined; });
     this.running = done;
     return { run, done };
   }
@@ -1041,7 +1045,7 @@ export class ThreadMaintenanceService {
         return;
       }
       try {
-        const refreshed = await this.deps.refreshCandidate(entry.candidate);
+        const refreshed = await this.deps.refreshCandidate(entry.candidate, { deferOwnership: true });
         if (checkoutHibernationLastActivity(refreshed) > entry.row.lastActivityAt) {
           keepIt("New activity during the run");
           return;
