@@ -320,6 +320,10 @@ export class ThreadArchiveCoordinator {
     return this.archiveCleanupReads.generation(backend);
   }
 
+  invalidateNonCodexArchiveCleanupReads(): void {
+    this.archiveCleanupReads.invalidateExcept("codex");
+  }
+
   /** A turn start refuses a thread whose workspace an archive owns. */
   assertArchiveWorkspaceUsable(key: string): void {
     this.archiveWorkspaceOwnership.assertUsable(key);

@@ -1523,6 +1523,7 @@ export class DesktopBackendRegistry {
   private savedStartupThreadMetadataHydrated = false;
   private savedDisplayArchiveGeneration?: number;
   private startupArchiveMetadataCacheKey?: string;
+  private forcedCodexArchiveCacheKey?: string;
   private startupProviderRefreshAttempted = false;
   private startupCodexRefreshFailed = false;
   private startupProviderRefreshPromise?: Promise<void>;
@@ -4903,12 +4904,15 @@ export class DesktopBackendRegistry {
     const now = Date.now();
     const cached = this.findReusableThreadListCache(normalizedParams, cacheKey, now);
     const cachedState = cached && this.threadListCache.get(cached.cacheKey);
+    const requiresSuccessfulCodexRead = (params.backend === undefined || params.backend === "codex")
+      && requiresSuccessfulCodexThreadList(params.callerReason);
     const latestCodex = this.latestCompleteCodexInventory.get(params.archived === true) ?? 0;
     // Incomplete bulk To-do results enter the complete-inventory retry. The
     // retry has its own cache and can reuse the newer successful observation.
     const needsCurrentCodex = nativeOnly || (params.callerReason === "thread-todo-owners" && normalizedParams.cacheOnlyArchivedMetadata
       && (!cachedState?.threads || !this.isIncompleteThreadList(cachedState.threads)));
     if (cached && cachedState && Boolean(cachedState.lookupOnly) === nativeOnly
+      && (!cached.pending || Boolean(cachedState.requiresSuccessfulCodexRead) === requiresSuccessfulCodexRead)
       && (!cachedState.stackChildren || [...cachedState.stackChildren].every(([key, child]) => this.threadListCache.get(key) === child))
       && (!needsCurrentCodex || (cachedState.observationSequence ?? 0) >= latestCodex)) {
       stackChildren?.set(cached.cacheKey, cachedState);
@@ -4938,7 +4942,7 @@ export class DesktopBackendRegistry {
       }
       const threads = await cached.value;
       if (!cachedState.archivedMetadataObservation) {
-        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState, threads);
+        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState);
       }
       const display = params.callerReason !== "stack-inventory" && shouldEnrichThreadEnvironmentOptions(params.callerReason)
         && this.deferredThreadEnvironments.get(threads);
@@ -4964,6 +4968,7 @@ export class DesktopBackendRegistry {
     const observesArchiveMetadata = !params.archived && !params.skipArchivedMetadataRefresh && !params.filter?.trim();
     const pendingState: ThreadListCacheState = {
       forceRefresh: normalizedParams.forceRefresh,
+      requiresSuccessfulCodexRead,
       archived: normalizedParams.archived === true,
       ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
       deferredArchiveMetadata: normalizedParams.cacheOnlyArchivedMetadata
@@ -5073,6 +5078,10 @@ export class DesktopBackendRegistry {
     pendingState.promise = promise;
     this.threadListCache.set(cacheKey, pendingState);
     stackChildren?.set(cacheKey, pendingState);
+    if (pendingState.archivedMetadataObservation && params.forceRefresh && normalizedParams.cacheOnlyArchivedMetadata
+      && params.limit === undefined && params.maxPages === undefined) {
+      this.forcedCodexArchiveCacheKey = cacheKey;
+    }
     // A sidebar can paint saved rows before Codex discovery is admitted.
     if (pendingState.deferredArchiveMetadata === "startup") {
       this.startupArchiveMetadataCacheKey = cacheKey;
@@ -5148,7 +5157,9 @@ export class DesktopBackendRegistry {
       enrichDirectories: false,
       forceRefresh: true,
     };
-    const threads = await this.listThreadsForResolution({ ...lookup, backend: params.backend, archived: false }, lookupThreadId);
+    const threads = await this.listThreadsForResolution({
+      ...lookup, backend: params.backend, archived: false, cacheOnlyArchivedMetadata: true,
+    }, lookupThreadId);
     const thread = this.findThreadListRow(threads, threadId);
     if (thread || (params.backend && params.backend !== "codex")
       || !this.retainedOwnerThreadStorage?.has(threadId)) return thread;
@@ -5819,7 +5830,13 @@ export class DesktopBackendRegistry {
       return durableThreads;
     }
     if (params.forceRefresh && !params.skipArchivedMetadataRefresh) {
-      this.threadArchiveCoordinator.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      // The nested cache-only Codex read either starts a fresh observation
+      // or joins an already forced one. Let that read own its generation.
+      if (!params.backend && params.cacheOnlyArchivedMetadata && !this.isCodexBootstrapDeferredFn()) {
+        this.threadArchiveCoordinator.invalidateNonCodexArchiveCleanupReads();
+      } else {
+        this.threadArchiveCoordinator.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      }
     }
     const diagnostics = {
       callerReason: params.callerReason ?? "thread-list",
@@ -5999,32 +6016,46 @@ export class DesktopBackendRegistry {
 
   private bindNavigationArchiveDisplay(params: RegistryThreadListParams, key: string, state: ThreadListCacheState): void {
     if (!params.archiveDisplay || !(state.archivedMetadataObservation || state.codexArchiveDisplay || state.deferredArchiveMetadata)) return;
-    // An index can outlive the registry entry. Retain neither its provider
-    // rows nor authority to schedule after the entry is replaced.
+    // A cached index can outlive the provider rows that built it.
     const reference = new WeakRef(state);
+    const sequence = state.observationSequence ?? 0;
     const filter = params.filter;
     params.archiveDisplay.bind((callerReason) => {
-      const current = reference.deref();
-      if (current) this.scheduleArchiveForObservation({ callerReason, filter }, key, current, current.threads);
+      this.scheduleNavigationArchiveDisplay({ callerReason, filter }, key, reference.deref(), sequence);
     });
+  }
+
+  private scheduleNavigationArchiveDisplay(
+    params: Pick<RegistryThreadListParams, "callerReason" | "filter">,
+    key: string, state: ThreadListCacheState | undefined, sequence = state?.observationSequence ?? 0,
+  ): void {
+    // A forced read advances the Codex fence even for indexes built from a
+    // different key. A new display can use the current observation at that key.
+    const providerKey = this.forcedCodexArchiveCacheKey;
+    if (providerKey && !params.filter?.trim()) {
+      const current = this.threadListCache.get(providerKey);
+      if (current?.archivedMetadataObservation && (current.observationSequence ?? 0) > sequence) {
+        this.scheduleArchiveForObservation(params, providerKey, current);
+        return;
+      }
+    }
+    if (state) this.scheduleArchiveForObservation(params, key, state);
   }
 
   private scheduleArchivedMetadataForDisplay(
     params: Pick<RegistryThreadListParams, "cacheOnlyArchivedMetadata" | "callerReason" | "filter">,
     cacheKey: string,
     state: ThreadListCacheState,
-    threads?: AppServerThreadSummary[],
   ): void {
     if (!state.deferredArchiveMetadata || params.cacheOnlyArchivedMetadata) return;
     if (state.deferredArchiveMetadata === "startup" && !requestsStartupArchiveDisplay(params.callerReason)) return;
-    this.scheduleArchiveForObservation(params, cacheKey, state, threads);
+    this.scheduleNavigationArchiveDisplay(params, cacheKey, state);
   }
 
   private scheduleArchiveForObservation(
     params: Pick<RegistryThreadListParams, "callerReason" | "filter">,
     cacheKey: string,
     state: ThreadListCacheState,
-    threads?: AppServerThreadSummary[],
   ): void {
     if (state.codexArchiveDisplay) {
       if (!this.closed && this.threadListCache.get(cacheKey) === state) state.codexArchiveDisplay.request(params.callerReason ?? "thread-list");
@@ -6054,7 +6085,7 @@ export class DesktopBackendRegistry {
         scheduleCurrent();
         observation.pendingMembership?.set(state, scheduleCurrent);
       });
-    } else if (threads && (state.deferredArchiveMetadata === "startup" || !this.isIncompleteThreadList(threads)) && schedule()) {
+    } else if (state.threads && (state.deferredArchiveMetadata === "startup" || !this.isIncompleteThreadList(state.threads)) && schedule()) {
       delete state.deferredArchiveMetadata;
     }
   }
@@ -6296,7 +6327,8 @@ export class DesktopBackendRegistry {
       return;
     }
     const state = this.threadListCache.get(key);
-    if (state?.deferredArchiveMetadata === "startup") this.scheduleArchiveForObservation({ callerReason }, key, state, state.threads);
+    const startup = state?.deferredArchiveMetadata === "startup" ? state : undefined;
+    this.scheduleNavigationArchiveDisplay({ callerReason }, key, startup);
   }
 
   private liveSavedCodexInventory(): ThreadListCacheState | undefined {
@@ -21075,7 +21107,8 @@ export class DesktopBackendRegistry {
       // Display policy does not make an ordinary pending inventory fresh.
       // Two cache-only refreshes can still share the same forced observation.
       const pending = this.threadListCache.get(cacheKey);
-      if (pending?.deferredArchiveMetadata && (!params.cacheOnlyArchivedMetadata || params.callerReason === "startup-provider-refresh" || !pending.forceRefresh)) return undefined;
+      if (params.cacheOnlyArchivedMetadata && !pending?.forceRefresh) return undefined;
+      if (pending?.deferredArchiveMetadata && (!params.cacheOnlyArchivedMetadata || params.callerReason === "startup-provider-refresh")) return undefined;
       return this.readPendingThreadListCache(cacheKey, "exact");
     }
 
@@ -21162,7 +21195,10 @@ export class DesktopBackendRegistry {
   private evictThreadListCache(backend?: AppServerBackendKind): void {
     this.threadListCacheRevision++;
     this.savedStartupThreadRead = undefined;
-    if (!backend || backend === "codex") this.pendingOppositeMembership.clear();
+    if (!backend || backend === "codex") {
+      this.pendingOppositeMembership.clear();
+      this.forcedCodexArchiveCacheKey = undefined;
+    }
     if (!backend) {
       this.threadListCache.clear();
       return;
