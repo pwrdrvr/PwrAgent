@@ -215,8 +215,8 @@ async function measureTableStackingScenario(
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
 
-  // Scroll horizontally so column 2's target partially slides underneath col 0
-  // while leaving its opposite half visible for real pointer hover/click.
+  // Scroll horizontally so column 2's target actually straddles col 0's pinned
+  // edge while leaving its opposite side visible for real pointer hover/click.
   const targetPoint = await page.evaluate(async (next) => {
     const outerScroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
     outerScroller.scrollTop = 0;
@@ -230,18 +230,46 @@ async function measureTableStackingScenario(
     const td0 = targetRow.querySelector<HTMLElement>("td:first-child")!;
     const td1 = targetRow.querySelector<HTMLElement>("td:nth-child(2)")!;
 
-    const scrollDelta = 48;
-    tableScroll.scrollLeft = next.direction === "rtl" ? -scrollDelta : scrollDelta;
-    tableScroll.dispatchEvent(new Event("scroll"));
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-
     const selector = next.contentKind === "cropped-image"
       ? ".transcript-message__image-button"
       : ".transcript-copy-button--inline";
     const candidates = Array.from(td1.querySelectorAll<HTMLElement>(selector));
-    const target = next.contentKind === "long-inline-code" && candidates.length > 1
-      ? candidates[1]!
-      : candidates[0]!;
+    // Pick the longest inline code span so `long-inline-code` targets the full
+    // 84-char unbroken path and `inline-code` targets the path span rather than
+    // a short preceding token.
+    let targetIndex = 0;
+    if (next.contentKind !== "cropped-image" && candidates.length > 1) {
+      let bestLen = -1;
+      for (let i = 0; i < candidates.length; i += 1) {
+        const len = candidates[i]!.textContent?.length ?? 0;
+        if (len >= bestLen) {
+          bestLen = len;
+          targetIndex = i;
+        }
+      }
+    }
+    const target = candidates[targetIndex]!;
+
+    // Compute the horizontal scroll delta directly from target and td0 bounds
+    // so target overlaps td0 by ~24px while leaving its opposite half exposed.
+    const initialTargetRect = target.getBoundingClientRect();
+    const initialTd0Rect = td0.getBoundingClientRect();
+    const maxScroll = Math.max(0, tableScroll.scrollWidth - tableScroll.clientWidth);
+    const straddleOverlap = Math.min(28, Math.max(12, Math.floor(initialTargetRect.width * 0.25)));
+    const desiredScrollLeft = next.direction === "rtl"
+      ? -Math.min(
+          maxScroll,
+          Math.max(16, Math.round(initialTd0Rect.left - initialTargetRect.right + straddleOverlap)),
+        )
+      : Math.min(
+          maxScroll,
+          Math.max(16, Math.round(initialTargetRect.left - initialTd0Rect.right + straddleOverlap)),
+        );
+
+    tableScroll.scrollLeft = desiredScrollLeft;
+    tableScroll.dispatchEvent(new Event("scroll"));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
     const targetRect = target.getBoundingClientRect();
     const td0Rect = td0.getBoundingClientRect();
     const scrollRect = tableScroll.getBoundingClientRect();
@@ -254,29 +282,50 @@ async function measureTableStackingScenario(
       ? Math.min(targetRect.right - 4, td0Rect.left - 12)
       : Math.min(targetRect.right - 4, scrollRect.right - 4);
     const hoverX = (visibleLeft + visibleRight) / 2;
-    const hoverY = targetRect.top + Math.min(targetRect.height / 2, 10);
+    const hoverY = targetRect.top + Math.min(targetRect.height / 2, 9);
 
     return {
+      desiredScrollLeft,
       hoverX,
       hoverY,
-      targetIndex: next.contentKind === "long-inline-code" && candidates.length > 1 ? 1 : 0,
+      targetIndex,
     };
   }, scenario);
 
-  // Apply real user interaction state on the target element inside td:nth-child(2)
-  // AND on the first sibling inline code span in the prose paragraph below.
+  // Apply real user interaction state on the target element inside td:nth-child(2).
   if (scenario.contentKind !== "cropped-image") {
     if (scenario.interaction === "hover") {
       await page.mouse.move(targetPoint.hoverX, targetPoint.hoverY);
     } else if (scenario.interaction === "keyboard-focus") {
+      // Drive real keyboard Tab from an adjacent focusable sentinel so Chromium
+      // activates genuine `:focus-visible` and TranscriptCopyButton records
+      // `data-focus-origin="keyboard"`.
       await page.evaluate((targetIndex) => {
         const td1 = document.querySelector<HTMLElement>(
           '[data-section="stacking-table"] tbody tr:nth-child(2) td:nth-child(2)',
         )!;
         const target = td1.querySelectorAll<HTMLElement>(".transcript-copy-button--inline")[targetIndex]!;
-        target.focus({ preventScroll: true });
-        target.dataset.focusOrigin = "keyboard";
+        const sentinel = document.createElement("button");
+        sentinel.type = "button";
+        sentinel.dataset.layoutFocusSentinel = "true";
+        sentinel.textContent = "sentinel";
+        target.before(sentinel);
+        sentinel.focus({ preventScroll: true });
       }, targetPoint.targetIndex);
+      await page.keyboard.press("Tab");
+      // Remove sentinel and restore the straddling horizontal scroll position in
+      // case Tab auto-scrolled the horizontal container to reveal the target.
+      await page.evaluate(async (desiredScrollLeft) => {
+        document.querySelector("[data-layout-focus-sentinel]")?.remove();
+        const outerScroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+        outerScroller.scrollTop = 0;
+        const tableScroll = document.querySelector<HTMLElement>(
+          '[data-section="stacking-table"] .thread-markdown__table-scroll',
+        )!;
+        tableScroll.scrollLeft = desiredScrollLeft;
+        tableScroll.dispatchEvent(new Event("scroll"));
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, targetPoint.desiredScrollLeft);
     } else if (scenario.interaction === "copied") {
       await page.evaluate((targetIndex) => {
         const td1 = document.querySelector<HTMLElement>(
@@ -480,27 +529,43 @@ async function measureTableStackingScenario(
       );
     }
 
-    // Real Chromium hit-test inside pinned td:first-child at the vertical band
-    // where col 2's scrolled-under target overlaps td:first-child.
+    // Verify the active interaction rule genuinely fired and elevated primaryTarget.
+    const primaryTargetLayer = resolveInRoot(wrap, primaryTarget, undefined).layer;
+    const primaryTargetStateActive = next.contentKind === "cropped-image"
+      || next.interaction === "rest"
+      ? true
+      : next.interaction === "hover"
+        ? primaryTarget.matches(":hover")
+        : next.interaction === "keyboard-focus"
+          ? primaryTarget === document.activeElement
+            && primaryTarget.matches(":focus-visible")
+            && primaryTarget.dataset.focusOrigin !== "pointer"
+          : primaryTarget.getAttribute("data-copied") === "true";
+
+    // Real Chromium hit-test inside pinned td:first-child at the exact overlap
+    // with col 2's scrolled-under primaryTarget (no silent non-overlapping fallback).
     let pinnedTdHitOk: boolean | null = null;
     let pinnedTdHitTag: string | null = null;
+    let pinnedTdOverlapPx: number | null = null;
     if (next.pinnedFirstColumn) {
       const td0Rect = td0.getBoundingClientRect();
       const targetRect = primaryTarget.getBoundingClientRect();
-      const overlapLeft = Math.max(td0Rect.left + 2, targetRect.left + 2);
-      const overlapRight = Math.min(td0Rect.right - 2, targetRect.right - 2);
-      const probeX = overlapRight > overlapLeft
-        ? (overlapLeft + overlapRight) / 2
-        : next.direction === "rtl"
-          ? td0Rect.left + 8
-          : td0Rect.right - 8;
-      const probeY = Math.min(
-        td0Rect.bottom - 2,
-        Math.max(td0Rect.top + 2, targetRect.top + targetRect.height / 2),
-      );
-      const hit = document.elementFromPoint(probeX, probeY);
-      pinnedTdHitOk = Boolean(hit && td0.contains(hit));
-      pinnedTdHitTag = hit ? `${hit.tagName.toLowerCase()}.${hit.className}` : null;
+      const overlapLeft = Math.max(td0Rect.left + 1, targetRect.left + 1);
+      const overlapRight = Math.min(td0Rect.right - 1, targetRect.right - 1);
+      pinnedTdOverlapPx = Math.max(0, Number((overlapRight - overlapLeft).toFixed(2)));
+      if (pinnedTdOverlapPx > 0) {
+        const probeX = (overlapLeft + overlapRight) / 2;
+        const probeY = Math.min(
+          td0Rect.bottom - 2,
+          Math.max(td0Rect.top + 2, targetRect.top + Math.min(targetRect.height / 2, 9)),
+        );
+        const hit = document.elementFromPoint(probeX, probeY);
+        pinnedTdHitOk = Boolean(hit && td0.contains(hit));
+        pinnedTdHitTag = hit ? `${hit.tagName.toLowerCase()}.${hit.className}` : null;
+      } else {
+        pinnedTdHitOk = false;
+        pinnedTdHitTag = "no-horizontal-overlap";
+      }
     }
 
     // Check cell bounds (S3): target must stay inside its owning `td1` and remain visible.
@@ -567,6 +632,9 @@ async function measureTableStackingScenario(
       comparisons,
       pinnedTdHitOk,
       pinnedTdHitTag,
+      pinnedTdOverlapPx,
+      primaryTargetLayer,
+      primaryTargetStateActive,
       siblingElevation,
       stickyHeaderHitOk,
       stickyHeaderHitTag,
@@ -700,33 +768,59 @@ test("keeps inline code and markdown inside To-dos cards and command outputs bel
 
     const comparisons: StackingComparison[] = [];
 
-    // 1. To-dos panel: scroll card's active inline code right under both sticky headings.
+    // 1. To-dos panel: scroll card's active inline code directly behind both
+    // sticky headings and hit-test the actual 2D rectangle intersection.
     const todosBody = document.querySelector<HTMLElement>('[data-section="todos-sticky"] .thread-todos-panel__body')!;
     const groupTitle = todosBody.querySelector<HTMLElement>(".thread-todos-panel__group-title")!;
     const threadTitle = todosBody.querySelector<HTMLElement>(".thread-todos-panel__thread-title")!;
     const todoInline = todosBody.querySelector<HTMLElement>(".transcript-copy-button--inline")!;
     todoInline.setAttribute("data-copied", "true");
 
-    const inlineRectBefore = todoInline.getBoundingClientRect();
-    const threadRectBefore = threadTitle.getBoundingClientRect();
-    todosBody.scrollTop = Math.max(0, inlineRectBefore.top - threadRectBefore.top + 4);
+    const probeIntersection = (
+      heading: HTMLElement,
+      target: HTMLElement,
+    ): { areaPx: number; hitOk: boolean; hitTag: string | null } => {
+      const hRect = heading.getBoundingClientRect();
+      const tRect = target.getBoundingClientRect();
+      const left = Math.max(hRect.left, tRect.left);
+      const right = Math.min(hRect.right, tRect.right);
+      const top = Math.max(hRect.top, tRect.top);
+      const bottom = Math.min(hRect.bottom, tRect.bottom);
+      const width = Math.max(0, right - left);
+      const height = Math.max(0, bottom - top);
+      const areaPx = Number((width * height).toFixed(2));
+      if (width <= 0 || height <= 0) {
+        return { areaPx: 0, hitOk: false, hitTag: "no-overlap" };
+      }
+      const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      return {
+        areaPx,
+        hitOk: Boolean(hit && heading.contains(hit)),
+        hitTag: hit ? `${hit.tagName.toLowerCase()}.${hit.className}` : null,
+      };
+    };
+
+    const bodyRect = todosBody.getBoundingClientRect();
+    const threadStickyTop = Number.parseFloat(getComputedStyle(threadTitle).top) || 0;
+    const threadHeight = threadTitle.getBoundingClientRect().height;
+    const inlineRectForThread = todoInline.getBoundingClientRect();
+    todosBody.scrollTop += (inlineRectForThread.top + inlineRectForThread.height / 2)
+      - (bodyRect.top + threadStickyTop + threadHeight / 2);
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
     comparisons.push(compare(todosBody, "todo inline-code(copied)", todoInline, undefined, "todos group-title", groupTitle, undefined));
     comparisons.push(compare(todosBody, "todo inline-code(copied)", todoInline, undefined, "todos thread-title", threadTitle, undefined));
 
-    const threadRect = threadTitle.getBoundingClientRect();
-    const threadHit = document.elementFromPoint(threadRect.left + 48, threadRect.top + threadRect.height / 2);
-    const threadHeadingHitOk = Boolean(threadHit && threadTitle.contains(threadHit));
-    const threadHeadingHitTag = threadHit ? `${threadHit.tagName.toLowerCase()}.${threadHit.className}` : null;
+    const threadProbe = probeIntersection(threadTitle, todoInline);
 
-    // Scroll further so the active inline code sits directly behind groupTitle.
-    todosBody.scrollTop += 24;
+    // Scroll further so the active inline code's center aligns with stuck groupTitle.
+    const groupStickyTop = Number.parseFloat(getComputedStyle(groupTitle).top) || 0;
+    const groupHeight = groupTitle.getBoundingClientRect().height;
+    const inlineRectForGroup = todoInline.getBoundingClientRect();
+    todosBody.scrollTop += (inlineRectForGroup.top + inlineRectForGroup.height / 2)
+      - (bodyRect.top + groupStickyTop + groupHeight / 2);
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const groupRect = groupTitle.getBoundingClientRect();
-    const groupHit = document.elementFromPoint(groupRect.left + 48, groupRect.top + groupRect.height / 2);
-    const groupHeadingHitOk = Boolean(groupHit && groupTitle.contains(groupHit));
-    const groupHeadingHitTag = groupHit ? `${groupHit.tagName.toLowerCase()}.${groupHit.className}` : null;
+    const groupProbe = probeIntersection(groupTitle, todoInline);
 
     // 2. Command output pane: active inline code vs sticky top/bottom overflow fades.
     const cmdOutput = document.querySelector<HTMLElement>('[data-section="command-sticky"] .transcript-command__output')!;
@@ -740,10 +834,12 @@ test("keeps inline code and markdown inside To-dos cards and command outputs bel
 
     return {
       comparisons,
-      groupHeadingHitOk,
-      groupHeadingHitTag,
-      threadHeadingHitOk,
-      threadHeadingHitTag,
+      groupHeadingHitOk: groupProbe.hitOk,
+      groupHeadingHitTag: groupProbe.hitTag,
+      groupOverlapAreaPx: groupProbe.areaPx,
+      threadHeadingHitOk: threadProbe.hitOk,
+      threadHeadingHitTag: threadProbe.hitTag,
+      threadOverlapAreaPx: threadProbe.areaPx,
     };
   });
 
@@ -753,16 +849,34 @@ test("keeps inline code and markdown inside To-dos cards and command outputs bel
 
 test("keeps compositor layer count O(1) as wide markdown tables with inline code scale from 25 to 100 rows", async ({ page }) => {
   const cdp = await page.context().newCDPSession(page);
-  let latestLayerCount = 0;
-  cdp.on("LayerTree.layerTreeDidChange", (event: { layers?: unknown[] }) => {
-    if (Array.isArray(event.layers)) {
-      latestLayerCount = event.layers.length;
-    }
-  });
-  await cdp.send("LayerTree.enable");
 
   await page.goto("/table-sticky.html");
   await page.waitForFunction(() => Boolean(window.tableStickyFixture));
+
+  const sampleCommittedLayerCount = async (): Promise<number> => {
+    const freshLayerTree = new Promise<number>((resolve) => {
+      const onTree = (event: { layers?: unknown[] }) => {
+        if (Array.isArray(event.layers) && event.layers.length > 0) {
+          cdp.off("LayerTree.layerTreeDidChange", onTree);
+          resolve(event.layers.length);
+        }
+      };
+      cdp.on("LayerTree.layerTreeDidChange", onTree);
+    });
+    // Enabling LayerTree before committing a frame guarantees Blink pushes a
+    // fresh LayerTree.layerTreeDidChange snapshot for this table size, even
+    // when the O(1) layer set did not grow since the previous pass.
+    await cdp.send("LayerTree.enable");
+    await page.evaluate(async () => {
+      const scroller = document.querySelector<HTMLElement>('[data-section="scaling-table"] .thread-markdown__table-scroll')!;
+      scroller.scrollLeft = scroller.scrollLeft === 120 ? 121 : 120;
+      scroller.dispatchEvent(new Event("scroll"));
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const count = await freshLayerTree;
+    await cdp.send("LayerTree.disable");
+    return count;
+  };
 
   const layerCounts: number[] = [];
   for (const rowCount of [25, 50, 100]) {
@@ -774,11 +888,13 @@ test("keeps compositor layer count O(1) as wide markdown tables with inline code
       scroller.dispatchEvent(new Event("scroll"));
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     }, rowCount);
-    layerCounts.push(latestLayerCount);
+    layerCounts.push(await sampleCommittedLayerCount());
   }
 
-  // Layer count must stay bounded O(1) as rows quadruple (25 -> 100, 150 -> 600 cells),
-  // confirming neither inline-code isolation nor pinned-column stacking promotes
-  // per-cell GPU compositor layers.
+  // Every pass must report a non-empty compositor layer tree, and layer count
+  // must stay bounded O(1) as rows quadruple (25 -> 100, 150 -> 600 cells).
+  for (const count of layerCounts) {
+    expect(count).toBeGreaterThan(0);
+  }
   expect(layerCounts[2]! - layerCounts[0]!).toBeLessThanOrEqual(4);
 });

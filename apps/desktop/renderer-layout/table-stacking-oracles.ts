@@ -67,9 +67,15 @@ export type StackingComparison = {
 };
 
 export type TableStackingMeasurement = {
-  /** Hit-test inside pinned `td:first-child` at the overlap with col 2 target. */
+  /** Hit-test inside pinned `td:first-child` at the actual overlap with col 2 target. */
   pinnedTdHitOk: boolean | null;
   pinnedTdHitTag: string | null;
+  /** Horizontal overlap in px between pinned `td:first-child` and `primaryTarget`. */
+  pinnedTdOverlapPx: number | null;
+  /** Effective stacking layer of `primaryTarget` inside `.thread-markdown__table-wrap`. */
+  primaryTargetLayer: number;
+  /** Whether the requested interaction state (`:hover` / `:focus-visible` / `data-copied`) matched on `primaryTarget`. */
+  primaryTargetStateActive: boolean;
   /** Hit-test inside sticky `thead th` at the overlap with scrolled body row. */
   stickyHeaderHitOk: boolean | null;
   stickyHeaderHitTag: string | null;
@@ -95,8 +101,10 @@ export type OuterStickyMeasurement = {
   comparisons: StackingComparison[];
   groupHeadingHitOk: boolean;
   groupHeadingHitTag: string | null;
+  groupOverlapAreaPx: number;
   threadHeadingHitOk: boolean;
   threadHeadingHitTag: string | null;
+  threadOverlapAreaPx: number;
 };
 
 export const regressionTableStackingScenarios: Array<{
@@ -236,11 +244,34 @@ export function tableStackingViolations(
 ): string[] {
   const violations: string[] = [];
 
-  if (scenario.pinnedFirstColumn && measured.pinnedTdHitOk === false) {
-    violations.push(
-      `S1(hit-test): pinned td:first-child was occluded by ${measured.pinnedTdHitTag ?? "unknown"} `
-      + `under ${JSON.stringify(scenario)}.`,
-    );
+  if (scenario.interaction !== "rest" && scenario.contentKind !== "cropped-image") {
+    if (!measured.primaryTargetStateActive) {
+      violations.push(
+        `S1(active-state): primaryTarget did not match ${scenario.interaction} state `
+        + `under ${JSON.stringify(scenario)}.`,
+      );
+    }
+    if (measured.primaryTargetLayer <= 0) {
+      violations.push(
+        `S1(active-layer): active inline code remained at layer=${measured.primaryTargetLayer} (expected > 0) `
+        + `under ${JSON.stringify(scenario)}.`,
+      );
+    }
+  }
+
+  if (scenario.pinnedFirstColumn) {
+    if (measured.pinnedTdOverlapPx === null || measured.pinnedTdOverlapPx <= 4) {
+      violations.push(
+        `S1(overlap-setup): primaryTarget overlapped pinned td:first-child by only ${measured.pinnedTdOverlapPx ?? 0}px `
+        + `(expected > 4px) under ${JSON.stringify(scenario)}.`,
+      );
+    }
+    if (measured.pinnedTdHitOk === false) {
+      violations.push(
+        `S1(hit-test): pinned td:first-child was occluded by ${measured.pinnedTdHitTag ?? "unknown"} `
+        + `under ${JSON.stringify(scenario)}.`,
+      );
+    }
   }
 
   if (scenario.stickyMode !== "none" && measured.stickyHeaderHitOk === false) {
@@ -295,9 +326,19 @@ export function tableStackingViolations(
 
 export function outerStickyViolations(measured: OuterStickyMeasurement): string[] {
   const violations: string[] = [];
+  if (measured.groupOverlapAreaPx <= 4) {
+    violations.push(
+      `S5(todos group overlap): todoInline did not overlap sticky .thread-todos-panel__group-title (area=${measured.groupOverlapAreaPx}px^2).`,
+    );
+  }
   if (!measured.groupHeadingHitOk) {
     violations.push(
       `S5(todos group heading hit-test): sticky .thread-todos-panel__group-title was occluded by ${measured.groupHeadingHitTag ?? "unknown"}.`,
+    );
+  }
+  if (measured.threadOverlapAreaPx <= 4) {
+    violations.push(
+      `S5(todos thread overlap): todoInline did not overlap sticky .thread-todos-panel__thread-title (area=${measured.threadOverlapAreaPx}px^2).`,
     );
   }
   if (!measured.threadHeadingHitOk) {
