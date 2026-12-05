@@ -6,6 +6,7 @@ import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from 
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import * as environments from "../app-server/codex-environment-config";
+import { NavigationDetailService } from "../app-server/navigation-detail-service";
 import { readNavigationStackLayers } from "../app-server/navigation-query-source";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
@@ -30,7 +31,7 @@ const watch: ThreadPullRequestWatchSummary = {
   headSha: "a".repeat(40), kind: "terminal", notifyOn: ["merged"], createdAt: 1, failureHandledByAutoFix: false,
 };
 
-async function fixture(activeRows = 750, archivedRows = 2_400, archivedTargetId: string = target.threadId) {
+async function fixture(activeRows = 750, archivedRows = 2_400, archivedTargetId: string = target.threadId, saved = false) {
   const temp = createTempStateDb("scoped-stack-inventory-");
   const db = StateDb.open(temp.dbPath);
   const overlay = new SqliteOverlayStore(db);
@@ -40,6 +41,7 @@ async function fixture(activeRows = 750, archivedRows = 2_400, archivedTargetId:
   const client = new CodexAppServerClient({ directoryResolver: async () => [] });
   const handoff = vi.fn(async () => { throw new Error("fixture stopped at Git handoff"); });
   const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+    ...(saved ? { providerThreadSnapshotStore: { list: () => [], replace: vi.fn() } } : {}),
     gitWorkspaceHandoffService: { handoff } as never,
     codexClient: client, overlayStore: overlay, messagingStore: null,
     useMachineAcpDiscovery: false, useMachineClaudeDiscovery: false,
@@ -282,6 +284,7 @@ it.each(["expiry", "restore"] as const)("keeps the newer inventory when an older
     expect((await display())[0]).toHaveProperty("codexEnvironmentOptions", choice("new"));
   } finally { release.resolve(); }
   expect((await oldDisplay)[0]).toHaveProperty("codexEnvironmentOptions", choice("old"));
+  expect(f.registry.getCachedThreadSummary(target)).toHaveProperty("codexEnvironmentOptions", choice("new"));
   expect((await display())[0]).toHaveProperty("codexEnvironmentOptions", choice("new"));
   await waitForCondition(() => f.pages.archive === 2);
   expect(f.pages).toEqual({ active: 2, workers: 2, archive: 2 });
@@ -310,6 +313,95 @@ it.each([false, true])("keeps the picker retry deadline across scopes (aggregate
   expect(options).toHaveBeenCalledTimes(2);
   expect(f.pages.active).toBe(joined ? 2 : 1);
   expect(f.pages.workers).toBe(joined ? 2 : 1);
+});
+
+it.each(["pending", "complete"])("uses the new checkout when the scoped picker retry is %s", async order => {
+  const f = await fixture(1, 1, "other");
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const options = vi.spyOn(environments, "listBackgroundCodexEnvironmentOptions")
+    .mockRejectedValueOnce(Object.assign(new Error("fixture timeout"), { code: "ETIMEDOUT" }))
+    .mockImplementation(async (path = "") => [{ id: path, name: path, sourcePath: path, actions: [] }]);
+  await f.readPublication();
+  const display = { callerReason: "ipc-list-threads" } as const;
+  const scoped = () => f.registry.listThreads({ ...display, backend: "codex" });
+  await scoped();
+  now += 5_000;
+  f.workspace.path = "/fixture/moved";
+  if (order === "pending") f.transport.holdNextListing(false);
+  const retry = scoped();
+  if (order === "pending") await waitForCondition(() => f.pages.active === 2);
+  else await retry;
+  const aggregate = f.registry.listThreads(display);
+  if (order === "pending") await flushAsync();
+  f.transport.releaseListings(false);
+  const current = await retry;
+  expect(current[0]).toMatchObject({ codexEnvironmentOptions: [{ id: f.workspace.path }] });
+  expect(await aggregate).toEqual(current);
+  expect(options).toHaveBeenCalledTimes(2);
+  expect(f.pages.active).toBe(2);
+  expect(f.pages.workers).toBe(2);
+});
+
+it("serves repeated selected details from the projected observation", async () => {
+  const f = await fixture(1, 1);
+  const choice = [{ id: "display", name: "Display", sourcePath: cwd, actions: [] }];
+  vi.spyOn(environments, "listBackgroundCodexEnvironmentOptions").mockResolvedValue(choice);
+  const explicit = vi.spyOn(environments, "listCodexEnvironmentOptions").mockResolvedValue([]);
+  await f.readPublication();
+  await f.registry.listThreads({ callerReason: "ipc-list-threads" });
+  const service = new NavigationDetailService(f.registry);
+  for (let i = 0; i < 2; i++) {
+    const detail = await service.readSelectedDetail({ protocol: 2, ref: target });
+    expect(detail.thread?.codexEnvironmentOptions).toEqual(choice);
+  }
+  expect(explicit).not.toHaveBeenCalled();
+});
+
+it("keeps non-Codex saved views independent of a pending Codex picker", async () => {
+  const f = await fixture(1, 1, "other", true);
+  await f.readPublication();
+  const options = vi.spyOn(environments, "listBackgroundCodexEnvironmentOptions").mockResolvedValue([]);
+  await Promise.all([f.registry.readSavedNavigationThreads("claude"), f.registry.readSavedNavigationThreads("acp:kimi")]);
+  expect(options).not.toHaveBeenCalled();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const choice = [{ id: "live", name: "Live", sourcePath: cwd, actions: [] }];
+  options.mockImplementation(async () => {
+    started.resolve();
+    await release.promise;
+    return choice;
+  });
+  const membership = vi.spyOn(f.registry["providerThreadSnapshotStore"]!, "list");
+  const all = f.registry.readSavedNavigationThreads();
+  const scoped = Promise.all([f.registry.readSavedNavigationThreads("claude"), f.registry.readSavedNavigationThreads("acp:kimi")]);
+  try {
+    await started.promise;
+    await flushAsync();
+    expect(await Promise.race([scoped, Promise.resolve("blocked")])).toEqual([[], []]);
+  } finally { release.resolve(); }
+  expect((await all)?.[0]).toHaveProperty("codexEnvironmentOptions", choice);
+  expect(membership).toHaveBeenCalledTimes(1);
+  expect(options).toHaveBeenCalledTimes(1);
+});
+
+it("stops saved hydration before storage access when the owner closes during picker discovery", async () => {
+  const f = await fixture(1, 1, "other", true);
+  await f.readPublication();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(environments, "listBackgroundCodexEnvironmentOptions").mockImplementation(async () => {
+    started.resolve();
+    await release.promise;
+    return [];
+  });
+  const read = f.registry.readSavedNavigationThreads("codex");
+  await started.promise;
+  await f.registry.close();
+  const overlays = vi.spyOn(f.overlay, "getThreadListingOverlayStates");
+  release.resolve();
+  expect(await read).toEqual([]);
+  expect(overlays).not.toHaveBeenCalled();
 });
 
 it("leaves archive display demand with the new generation when restore overtakes stack inventory", async () => {

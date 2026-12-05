@@ -406,6 +406,13 @@ export class ThreadInfoStore {
     this.entries.set(key, entry);
   }
 
+  /** Attach a completed projection only to slots still holding that exact provider row. */
+  replaceSummaryProjection(original: AppServerThreadSummary, projected: AppServerThreadSummary): void {
+    const entry = this.entries.get(identityKey({ backend: original.source, threadId: original.id.trim() }));
+    if (entry?.summary?.value === original) entry.summary.value = projected;
+    if (entry?.enrichedSummary?.value === original) entry.enrichedSummary.value = projected;
+  }
+
   /**
    * The last row a listing returned for this thread, or `undefined` when none
    * has been observed at the requested enrichment level.
