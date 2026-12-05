@@ -1,16 +1,26 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import type { ArchiveBatchReporter, ArchiveThreadOptions, ArchivedThreadRef } from "../../lib/useThreadNavigation";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import {
+  ARCHIVE_SETTLED_AGE_OPTIONS,
   discoverArchiveSettledPlan,
+  settledThreadArchivable,
   type ArchiveSettledAgeOption,
   type ArchiveSettledSelection,
 } from "../navigation/archive-settled";
 import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
 import { ArchiveSettledLedger, type ArchiveSettledRunView } from "./archive-settled-run";
+import type { ArchiveCleanupProgress } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ArchiveCleanupSlots } from "../../lib/archive-cleanup-notice";
+import type { ThreadMaintenanceLaunchRequest, ThreadMaintenanceSessionController } from "./thread-maintenance-session";
+
+/** The owner's cleanup queue, as the archive cleanup notice draws it. */
+export type ArchiveSettledCleanup = { progress: ArchiveCleanupProgress; slots: ArchiveCleanupSlots };
 
 /** What to look in: one project from the sidebar, or every project. */
 export type ArchiveSettledScope = {
@@ -196,4 +206,82 @@ export function archiveSettledBusy(state: ArchiveSettledState): boolean {
 /** Still archiving: the one time closing must not end the session. */
 export function archiveSettledArchiving(state: ArchiveSettledState): boolean {
   return state.phase === "running" && !state.run.archivingDone;
+}
+
+/**
+ * App's half of Archive Settled in Thread Maintenance: the run, the launcher
+ * that starts a sidebar request's search, the reset when the session ends,
+ * and the dialog's `settled` prop. Kept out of the app shell so the shell
+ * stays inside its render-function budget.
+ */
+export function useThreadMaintenanceArchiveSettled(params: {
+  threadMaintenance: ThreadMaintenanceSessionController;
+  canMaintainThreads: boolean;
+  loadedThreads: readonly NavigationThreadSummary[];
+  directories: readonly { key: string; kind: string; label: string }[];
+  backends: readonly BackendSummary[];
+  remoteBackends?: ReadonlyMap<string, readonly BackendSummary[]>;
+  archiveThreads?: (threads: NavigationThreadSummary[], options?: ArchiveThreadOptions) => Promise<ArchivedThreadRef[]>;
+  cleanup?: ArchiveSettledCleanup;
+}) {
+  const { threadMaintenance, canMaintainThreads } = params;
+  const canArchive = useMemo(
+    () => settledThreadArchivable(params.backends, params.remoteBackends),
+    [params.backends, params.remoteBackends],
+  );
+  // The shell's Undo is declared after this hook; it is read when a run ends.
+  const offerArchiveUndoRef = useRef<(archived: ArchivedThreadRef[], details: { title?: string }) => void>(undefined);
+  const archiveSettled = useArchiveSettledRun({
+    loadedThreads: params.loadedThreads,
+    canArchive,
+    ...(params.archiveThreads ? { archiveThreads: params.archiveThreads } : {}),
+    onArchived: (archived) => offerArchiveUndoRef.current?.(archived, {}),
+  });
+  const directories = useMemo(() => params.directories.map((directory) => ({
+    key: directory.key,
+    kind: directory.kind,
+    label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+  })), [params.directories]);
+  const { find, reset } = archiveSettled;
+  const launch = threadMaintenance.launch;
+  const maintenancePhase = threadMaintenance.status?.phase;
+  const openThreadMaintenance = useCallback((request: ThreadMaintenanceLaunchRequest = {}) => {
+    if (!canMaintainThreads) return;
+    // A session at work is only reopened; otherwise the sidebar's project
+    // and age start a fresh search.
+    const settled = request.settled;
+    if (settled && maintenancePhase !== "scanning" && maintenancePhase !== "running") {
+      find({
+        option: ARCHIVE_SETTLED_AGE_OPTIONS.find((option) => option.id === settled.optionId) ?? ARCHIVE_SETTLED_AGE_OPTIONS[1]!,
+        directories: [settled.directory],
+        project: settled.directory,
+      });
+    }
+    launch(request);
+  }, [canMaintainThreads, find, launch, maintenancePhase]);
+  // Ending the session ends a finished or unstarted Archive Settled with it.
+  const maintenanceOpen = Boolean(threadMaintenance.session);
+  useEffect(() => {
+    if (!maintenanceOpen) reset();
+  }, [maintenanceOpen, reset]);
+  const session = threadMaintenance.session;
+  const dialogSettled = {
+    controller: archiveSettled,
+    directories,
+    ...(params.cleanup ? { cleanup: params.cleanup } : {}),
+    ...(session?.settled?.request ? { project: session.settled.request.directory } : {}),
+    open: Boolean(session?.settled),
+    compact: session?.settled?.compact === true,
+    onExpand: () => {
+      threadMaintenance.expand();
+      // "All projects…" from a one-project review searches every project.
+      if (archiveSettled.state.phase === "review") find({ option: archiveSettled.state.scope.option, directories });
+    },
+  };
+  return {
+    archiveSettled, openThreadMaintenance, offerArchiveUndoRef, dialogSettled,
+    /** The run draws the cleanup queue itself, so its own card stays hidden. */
+    cleanupNoticeHidden: archiveSettledBusy(archiveSettled.state),
+    noticeProps: { settled: archiveSettled, ...(params.cleanup ? { cleanup: params.cleanup } : {}) },
+  };
 }

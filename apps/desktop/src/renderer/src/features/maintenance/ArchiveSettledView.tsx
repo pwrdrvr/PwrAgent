@@ -1,9 +1,8 @@
 import { useEffect, useState, type ReactNode, type Ref } from "react";
-import type { ArchiveCleanupProgress } from "@pwragent/shared/contracts/normalized-app-server";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import { CloseIcon, MinimizeIcon } from "../../icons";
-import { archiveCleanupSlotRows, type ArchiveCleanupSlots } from "../../lib/archive-cleanup-notice";
+import { archiveCleanupSlotRows } from "../../lib/archive-cleanup-notice";
 import { copyText } from "../../lib/copy-text";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { ArchiveCleanupProgressBody } from "../notifications/ArchiveCleanupProgressBody";
@@ -17,12 +16,13 @@ import { archiveSettledRunText, groupOutcomes, type ArchiveSettledOutcome, type 
 import type { ThreadMaintenanceSessionStatus } from "./thread-maintenance-session";
 import {
   selectedTotals,
+  type ArchiveSettledCleanup,
   type ArchiveSettledController,
   type ArchiveSettledProjectPlan,
   type ArchiveSettledScope,
 } from "./useArchiveSettledRun";
 
-export type ArchiveSettledCleanup = { progress: ArchiveCleanupProgress; slots: ArchiveCleanupSlots };
+export type { ArchiveSettledCleanup } from "./useArchiveSettledRun";
 
 const AGE_SELECT_OPTIONS = ARCHIVE_SETTLED_AGE_OPTIONS.map((option) => ({
   value: option.id,
@@ -324,7 +324,7 @@ function SingleProjectReview(props: { project?: ArchiveSettledProjectPlan; scope
       </p>
       <ul aria-label="Settled threads to archive" className="archive-settled__list">
         {plan.matchedRoots.map(({ root, descendantCount }) => (
-          <li key={threadSummaryIdentityKey(root)}>
+          <li key={threadSummaryIdentityKey(root)} className="archive-settled__item">
             <span className="archive-settled__item-title">{root.title}</span>
             <span className="archive-settled__item-meta">
               {[descendantCount ? `+${descendantCount}` : "", root.settledAt !== undefined ? `settled ${formatRelativeTime(root.settledAt)}` : ""]
@@ -372,7 +372,7 @@ function ProjectGroup(props: {
       {shown.length ? (
         <ul className="archive-settled__list archive-settled__list--group">
           {shown.map(({ root, descendantCount }) => (
-            <li key={threadSummaryIdentityKey(root)}>
+            <li key={threadSummaryIdentityKey(root)} className="archive-settled__item">
               <span className="archive-settled__item-title">{root.title}</span>
               <span className="archive-settled__item-meta">
                 {[descendantCount ? `+${descendantCount}` : "", root.settledAt !== undefined ? `settled ${formatRelativeTime(root.settledAt)}` : ""]
@@ -447,7 +447,7 @@ function Outcomes(props: { run: ArchiveSettledRunView; onOpenThread?: (thread: {
 function OutcomeRow(props: { item: ArchiveSettledOutcome; onOpenThread?: (thread: { backend: string; threadId: string }) => void }) {
   const { item, onOpenThread } = props;
   return (
-    <li title={item.worktreePath}>
+    <li className="archive-settled__item" title={item.worktreePath}>
       <span className="archive-settled__item-title">{item.title}</span>
       {onOpenThread && item.backend ? (
         <button className="archive-settled__open" type="button" aria-label={`Open thread ${item.title}`}

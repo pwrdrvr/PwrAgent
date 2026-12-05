@@ -69817,8 +69817,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   border-radius: 0;
 }
 
-.archive-settled__list > li,
-.archive-settled__outcome-rows > li {
+.archive-settled__item {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
@@ -69827,11 +69826,12 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   padding: 3px 12px;
 }
 
-.archive-settled__list > li + li {
+.archive-settled__list .archive-settled__item + .archive-settled__item {
   border-top: 1px solid var(--border-subtle);
 }
 
-.archive-settled__list--group > li + li {
+.archive-settled__list--group .archive-settled__item + .archive-settled__item,
+.archive-settled__outcome-rows .archive-settled__item + .archive-settled__item {
   border-top: 0;
 }
 
