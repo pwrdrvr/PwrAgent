@@ -3512,7 +3512,15 @@ function readTrailingInProgressTurn(
     return undefined;
   }
 
-  const startedAtCandidates = turnEntries
+  const rootTurnId = turnEntries.find(
+    (entry) => typeof entry.turn?.rootTurnId === "string",
+  )?.turn?.rootTurnId;
+  const startedAtCandidates = entries
+    .filter(
+      (entry) =>
+        entry.turn?.id === trailingTurnId
+        || (typeof rootTurnId === "string" && entry.turn?.id === rootTurnId),
+    )
     .map((entry) => entry.turn?.startedAt)
     .filter((value): value is number => typeof value === "number");
   return {
@@ -8178,14 +8186,24 @@ export function useThreadSessionState(params: {
 
     if (thread.threadStatus === "active" || isInactiveThreadStatus(thread.threadStatus)) {
       const summarySeed = `${thread.threadStatus}:${thread.updatedAt ?? "unknown"}`;
-      if (threadStatusSummarySeedRef.current[threadKey] !== summarySeed) {
+      const previousSummarySeed = threadStatusSummarySeedRef.current[threadKey];
+      if (previousSummarySeed !== summarySeed) {
         threadStatusSummarySeedRef.current[threadKey] = summarySeed;
+        const previousNavStatus = previousSummarySeed?.split(":", 1)[0];
         const backendReportedActive = thread.threadStatus === "active";
         updateSession(threadKey, (current) => {
           // Navigation is a bootstrap/recovery projection, not a new turn.
           // Metadata can advance updatedAt while its active flag still lags
-          // a terminal event already received by this session.
-          if (backendReportedActive && liveLifecycleVersionsRef.current.has(threadKey)) {
+          // either a terminal event or a live turn start already received by
+          // this session. Only an active -> idle navigation transition may
+          // override a live-active session.
+          if (
+            liveLifecycleVersionsRef.current.has(threadKey)
+            && (
+              backendReportedActive
+              || (current.backendReportedActive && previousNavStatus !== "active")
+            )
+          ) {
             return current;
           }
           const shouldRecheckStaleThinking =
@@ -9236,6 +9254,10 @@ export function useThreadSessionState(params: {
 
         if (event.notification.method === "item/started") {
           const item = getNotificationItem(event.notification.params);
+          const sessionForStartedItem =
+            current.staleThinkingRecheckAt !== undefined
+              ? { ...current, staleThinkingRecheckAt: undefined }
+              : current;
           if (item && item.type === "reasoning" && typeof item.id === "string" && item.id.trim()) {
             const turn = buildTurnMetadata({
               fallbackId:
@@ -9245,7 +9267,7 @@ export function useThreadSessionState(params: {
               fallbackStartedAt: current.activeTurnStartedAt,
               fallbackStatus: "in_progress",
             });
-            return upsertLiveReasoningEntry(current, {
+            return upsertLiveReasoningEntry(sessionForStartedItem, {
               itemId: item.id.trim(),
               item,
               now: nextLastTouchedAt,
@@ -9255,7 +9277,7 @@ export function useThreadSessionState(params: {
           }
           const details = item ? buildLiveToolDetails(item, undefined, event.notification.method) : [];
           if (details.length === 0) {
-            return current;
+            return sessionForStartedItem;
           }
 
           const turn = buildTurnMetadata({
@@ -9266,7 +9288,7 @@ export function useThreadSessionState(params: {
             fallbackStartedAt: current.activeTurnStartedAt,
             fallbackStatus: "in_progress",
           });
-          return upsertLiveActivityEntry(current, {
+          return upsertLiveActivityEntry(sessionForStartedItem, {
             details,
             now: nextLastTouchedAt,
             threadId: notificationThreadId,
@@ -9594,7 +9616,14 @@ export function useThreadSessionState(params: {
             !shouldAdoptStartedTurn(withRootTurn, turnId) &&
             !transientTurnYieldedToStartedTurn
           ) {
-            return withRootTurn;
+            return withRootTurn.staleThinkingRecheckAt !== undefined
+              ? {
+                  ...withRootTurn,
+                  backendReportedActive: true,
+                  lastTouchedAt: nextLastTouchedAt,
+                  staleThinkingRecheckAt: undefined,
+                }
+              : withRootTurn;
           }
 
           return {
@@ -9611,6 +9640,7 @@ export function useThreadSessionState(params: {
             expectOwnUpdate: true,
             interacted: retainTranscript || withRootTurn.interacted,
             lastTouchedAt: nextLastTouchedAt,
+            staleThinkingRecheckAt: undefined,
           };
         }
 
@@ -10437,6 +10467,7 @@ export function useThreadSessionState(params: {
               ...current,
               backendReportedActive: true,
               lastTouchedAt: nextLastTouchedAt,
+              staleThinkingRecheckAt: undefined,
             };
           }
 

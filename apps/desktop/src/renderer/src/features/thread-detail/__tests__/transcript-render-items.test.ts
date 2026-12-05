@@ -1243,6 +1243,90 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
+  it("folds a running split-turn review as Reviewing whether outer or inner turn is active", () => {
+    const outerTurn = {
+      id: "turn-review-outer",
+      status: "in_progress" as const,
+      startedAt: 1_000,
+    };
+    const innerTurn = {
+      id: "turn-review-inner",
+      rootTurnId: "turn-review-outer",
+      status: "in_progress" as const,
+    };
+    const startedReview = review("review-start", "Review PR #5081", outerTurn);
+    const activity: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "tool-1",
+      summary: "Explored 5 searches · Ran 39 commands",
+      details: [],
+      turn: innerTurn,
+    };
+    const commentaryEntry = commentary("c1", "Inspecting diff.", innerTurn);
+
+    for (const activeTurnId of ["turn-review-outer", "turn-review-inner"]) {
+      const items = buildTranscriptRenderItems({
+        entries: [startedReview, activity, commentaryEntry],
+        activeTurnId,
+        now: 140_000,
+      });
+
+      expect(items, `activeTurnId=${activeTurnId}`).toEqual([
+        { type: "entry", entry: startedReview },
+        {
+          type: "workPhaseGroup",
+          active: true,
+          activeStartedAt: 1_000,
+          activeVerb: "Reviewing",
+          id: "work:turn-review-inner:tool-1:complete",
+          collapsible: true,
+          entries: [activity, commentaryEntry],
+          label: "Reviewing",
+        },
+      ]);
+    }
+  });
+
+  it("labels a completed split-turn review work group as Reviewed and folds replies before the result card", () => {
+    const outerDone = completedTurn("turn-review-outer", 90_000);
+    const innerDone = {
+      ...completedTurn("turn-review-inner", 90_000)!,
+      rootTurnId: "turn-review-outer",
+    };
+    const startedReview = review("review-start", "Review PR #5081", outerDone);
+    const activity: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "tool-1",
+      summary: "Ran 39 commands",
+      details: [],
+      turn: innerDone,
+    };
+    const replyBetween: AppServerThreadMessageEntry = {
+      type: "message",
+      id: "m1",
+      role: "assistant",
+      text: "Summarizing findings.",
+      turn: innerDone,
+    };
+    const resultReview = review("review-result", "Findings", outerDone);
+
+    const items = buildTranscriptRenderItems({
+      entries: [startedReview, activity, replyBetween, resultReview],
+    });
+
+    expect(items).toEqual([
+      { type: "entry", entry: startedReview },
+      {
+        type: "workPhaseGroup",
+        id: "work:turn-review-inner:tool-1:complete",
+        collapsible: true,
+        entries: [activity, replyBetween],
+        label: "Reviewed for 1m 30s",
+      },
+      { type: "entry", entry: resultReview },
+    ]);
+  });
+
   it("keeps a review group's id when the review finishes, so an open group stays open", () => {
     const running = { id: "turn-review", status: "in_progress" as const, startedAt: 1_000 };
     const done = completedTurn("turn-review", 90_000);
