@@ -33720,7 +33720,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--bg-surface);
+  background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   color: var(--text-muted);
   font-size: 11px;
@@ -33737,7 +33737,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 .stale-todos-tray__error {
   margin: 0 10px 8px;
   font-size: 11.5px;
-  color: var(--danger);
+  color: var(--status-error);
 }
 
 .stale-todos-tray__list {
@@ -33753,7 +33753,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   gap: 6px;
   padding: 9px 10px;
   border-top: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: var(--bg-panel);
 }
 
 .stale-todos-tray__item:first-child {

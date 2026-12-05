@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  buildThreadStalenessContextMap,
+  partitionThreadTodosByStaleness,
+  type StaleThreadTodoEntry,
+  type ThreadTodoStalenessThreadContext,
+} from "@pwragent/shared/thread-todo-staleness";
 
 const STORAGE_KEY = "pwragent.todos.keepActiveIds";
 const MAX_KEPT_IDS = 200;
@@ -84,4 +92,68 @@ export function useStaleTodoKeepActiveIds(): {
   }, []);
 
   return { keepActiveIds, markKeepActive, clearKeepActive };
+}
+
+export interface ThreadTodoStalenessState {
+  keepActiveIds: ReadonlySet<string>;
+  markKeepActive: (todo: ThreadTodo) => void;
+  threadStalenessByKey: ReadonlyMap<string, ThreadTodoStalenessThreadContext>;
+  staleIds: ReadonlySet<string>;
+  staleEntries: readonly StaleThreadTodoEntry[];
+  activeOpenByThreadKey: ReadonlyMap<string, ThreadTodo[]>;
+}
+
+/**
+ * Classifies open to-dos against loaded thread summaries with local `Keep active`
+ * overrides and derives active per-thread counts with zero SQLite writes.
+ */
+export function useThreadTodoStaleness(
+  threads: readonly NavigationThreadSummary[],
+  openTodos: readonly ThreadTodo[],
+  openByThreadKey: ReadonlyMap<string, ThreadTodo[]>,
+): ThreadTodoStalenessState {
+  const { keepActiveIds, markKeepActive: markKeepActiveId } = useStaleTodoKeepActiveIds();
+  const threadStalenessByKey = useMemo(
+    () => buildThreadStalenessContextMap(threads),
+    [threads],
+  );
+  const partition = useMemo(
+    () => partitionThreadTodosByStaleness(openTodos, threadStalenessByKey, {
+      now: Date.now(),
+      keepActiveIds,
+    }),
+    [keepActiveIds, openTodos, threadStalenessByKey],
+  );
+  const staleIds = useMemo(
+    () => new Set(partition.stale.map((entry) => entry.todo.id)),
+    [partition.stale],
+  );
+  const activeOpenByThreadKey = useMemo(() => {
+    if (staleIds.size === 0) return openByThreadKey;
+    const map = new Map<string, ThreadTodo[]>();
+    for (const [key, list] of openByThreadKey) {
+      const active = list.filter((todo) => !staleIds.has(todo.id));
+      if (active.length > 0) map.set(key, active);
+    }
+    return map;
+  }, [openByThreadKey, staleIds]);
+  const markKeepActive = useCallback(
+    (todo: ThreadTodo) => markKeepActiveId(todo.id),
+    [markKeepActiveId],
+  );
+  return useMemo(() => ({
+    keepActiveIds,
+    markKeepActive,
+    threadStalenessByKey,
+    staleIds,
+    staleEntries: partition.stale,
+    activeOpenByThreadKey,
+  }), [
+    activeOpenByThreadKey,
+    keepActiveIds,
+    markKeepActive,
+    partition.stale,
+    staleIds,
+    threadStalenessByKey,
+  ]);
 }

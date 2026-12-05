@@ -5,10 +5,6 @@ import { useThreadPlacementActions } from "./lib/useThreadPlacementActions";
 import { ownerTakesSettle } from "@pwragent/shared/contracts/thread-settle";
 import { TodoDispatchProvider } from "./features/thread-todos/TodoDispatchProvider";
 import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import {
-  buildThreadStalenessContextMap,
-  partitionThreadTodosByStaleness,
-} from "@pwragent/shared/thread-todo-staleness";
 import { type AddRemoteThreadPinResponse } from "@pwragent/shared/contracts/navigation";
 import { FederationShutdownNotices } from "./features/notifications/FederationShutdownNotices";
 import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRenameNotice";
@@ -255,7 +251,7 @@ import {
   ThreadTodoCountsContext,
   useThreadTodos,
 } from "./features/thread-todos/useThreadTodos";
-import { useStaleTodoKeepActiveIds } from "./features/thread-todos/stale-todo-keep-active";
+import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-active";
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
 import { StackNavigationContext } from "./features/stacks/StackBody";
@@ -2778,31 +2774,11 @@ function DesktopAppShell(props: {
       threadSummaryIdentityKey(candidate) === threadKey),
     onUserRepliedToThread: reportUserRepliedToThread,
   });
-  const { keepActiveIds: staleTodoKeepActiveIds, markKeepActive: markTodoKeepActive } = useStaleTodoKeepActiveIds();
-  const threadStalenessByKey = useMemo(
-    () => buildThreadStalenessContextMap(navigation.threads),
-    [navigation.threads],
+  const todoStaleness = useThreadTodoStaleness(
+    navigation.threads,
+    threadTodoController.openTodos,
+    threadTodoController.openByThreadKey,
   );
-  const staleTodoPartition = useMemo(
-    () => partitionThreadTodosByStaleness(threadTodoController.openTodos, threadStalenessByKey, {
-      now: Date.now(),
-      keepActiveIds: staleTodoKeepActiveIds,
-    }),
-    [staleTodoKeepActiveIds, threadStalenessByKey, threadTodoController.openTodos],
-  );
-  const staleTodoIds = useMemo(
-    () => new Set(staleTodoPartition.stale.map((entry) => entry.todo.id)),
-    [staleTodoPartition.stale],
-  );
-  const activeOpenByThreadKey = useMemo(() => {
-    if (staleTodoIds.size === 0) return threadTodoController.openByThreadKey;
-    const map = new Map<string, ThreadTodo[]>();
-    for (const [key, list] of threadTodoController.openByThreadKey) {
-      const active = list.filter((todo) => !staleTodoIds.has(todo.id));
-      if (active.length > 0) map.set(key, active);
-    }
-    return map;
-  }, [staleTodoIds, threadTodoController.openByThreadKey]);
   const threadTodosView = useMemo<ThreadTodosView | undefined>(() => {
     if (!listThreadTodos) return undefined;
     const showTodoThread = (todo: ThreadTodo): void => {
@@ -2838,11 +2814,11 @@ function DesktopAppShell(props: {
       resolve: (todo, status, resolution, options) =>
         threadTodoController.resolve(todo.id, status, resolution, options),
       resolveBatch: (items) => threadTodoController.resolveBatch(items),
-      threadStalenessByKey,
-      keepActiveIds: staleTodoKeepActiveIds,
-      keepActive: (todo) => markTodoKeepActive(todo.id),
-      staleIds: staleTodoIds,
-      staleEntries: staleTodoPartition.stale,
+      threadStalenessByKey: todoStaleness.threadStalenessByKey,
+      keepActiveIds: todoStaleness.keepActiveIds,
+      keepActive: todoStaleness.markKeepActive,
+      staleIds: todoStaleness.staleIds,
+      staleEntries: todoStaleness.staleEntries,
       setItemChecked: (todo, itemId, checked) =>
         threadTodoController.setItemChecked(todo.id, itemId, checked),
       run: (todo, requested, hooks) => {
@@ -2911,20 +2887,16 @@ function DesktopAppShell(props: {
     listThreadTodos,
     localThreadProjects,
     localThreadTitles,
-    markTodoKeepActive,
     offscreenQuestionAnswers,
     openOperatorWait,
     openTodoReview,
     operatorRequests,
     respondToOperatorWait,
     showThreadFromLink,
-    staleTodoIds,
-    staleTodoKeepActiveIds,
-    staleTodoPartition.stale,
-    threadStalenessByKey,
     threadTodoController,
     todoProjectMenu,
     todoHandoffInstances,
+    todoStaleness,
     todoLocalMachine,
     waitThreadTitle,
   ]);
@@ -4555,7 +4527,7 @@ function DesktopAppShell(props: {
   function renderAppLayout() {
     return (
       <FederationDisplayLabelsProvider health={liveFederationHealth}>
-      <ThreadTodoCountsContext.Provider value={activeOpenByThreadKey}>
+      <ThreadTodoCountsContext.Provider value={todoStaleness.activeOpenByThreadKey}>
       <ThreadTodoRevealContext.Provider value={threadTodosView ? revealThreadTodos : undefined}>
       <StackRailContext.Provider value={openStackRail}>
       <StackNavigationContext.Provider value={stackNavigation}>
