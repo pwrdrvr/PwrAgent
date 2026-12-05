@@ -4643,7 +4643,7 @@ function DesktopAppShell(props: {
             mastheadVoiceControl={directorVoiceControl}
             mastheadNotificationsControl={agentNotices.control}
             onOpenFactory={desktopApi?.openFactoryWindow}
-            footerStatus={(
+            footerStatus={windowFederationTarget ? undefined : (
               <CodexUpdatePill
                 desktopApi={desktopApi}
                 codexIdentity={codexUpdateIdentity(settings.snapshot)}
@@ -5238,29 +5238,33 @@ function DesktopAppShell(props: {
             desktopApi={desktopApi}
             onNoticeChanged={syncMessagingErrorNotice}
           />
-          <AgentUpdateNotices handlers={agentUpdateNotices} />
-          <CodexVersionNotice
-            desktopApi={desktopApi}
-            snapshot={settings.snapshot}
-            onNoticeChanged={syncCodexVersionNotice}
-            onOpenCodexSettings={openCodexSettings}
-            onManagedBuildsChange={changeCodexManagedBuilds}
-            onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
-            onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
-          />
-          <CodexLaunchNotice
-            discovery={settings.snapshot?.models?.codex?.discovery}
-            onNoticeChanged={syncCodexLaunchNotice}
-            onOpenCodexSettings={openCodexSettings}
-          />
-          <CodexRestartNotice
-            desktopApi={desktopApi}
-            onNoticeChanged={syncCodexRestartNotice}
-          />
-          <RestartGateNotice
-            desktopApi={desktopApi}
-            onNoticeChanged={syncRestartGateNotice}
-          />
+          {!windowFederationTarget ? (
+            <>
+              <AgentUpdateNotices handlers={agentUpdateNotices} />
+              <CodexVersionNotice
+                desktopApi={desktopApi}
+                snapshot={settings.snapshot}
+                onNoticeChanged={syncCodexVersionNotice}
+                onOpenCodexSettings={openCodexSettings}
+                onManagedBuildsChange={changeCodexManagedBuilds}
+                onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
+                onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
+              />
+              <CodexLaunchNotice
+                discovery={settings.snapshot?.models?.codex?.discovery}
+                onNoticeChanged={syncCodexLaunchNotice}
+                onOpenCodexSettings={openCodexSettings}
+              />
+              <CodexRestartNotice
+                desktopApi={desktopApi}
+                onNoticeChanged={syncCodexRestartNotice}
+              />
+              <RestartGateNotice
+                desktopApi={desktopApi}
+                onNoticeChanged={syncRestartGateNotice}
+              />
+            </>
+          ) : null}
           <ArchiveGroupConfirmation controller={archiveGroupConfirmation} />
           <AppNoticeStack
             desktopApi={desktopApi}

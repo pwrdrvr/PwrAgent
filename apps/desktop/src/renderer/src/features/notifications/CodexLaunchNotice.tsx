@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { isValidatedDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
 import { parseCodexVersionCore } from "@pwragent/shared/codex-version";
 import type { DesktopCodexDiscoverySnapshot } from "@pwragent/shared/contracts/settings";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import type { AppNoticeToastNotice } from "./AppNoticeToast";
 
 export const CODEX_LAUNCH_NOTICE_ID = "codex-launch-failed";
@@ -50,7 +51,8 @@ export function CodexLaunchNotice(props: {
   onNoticeChanged: (notice: AppNoticeToastNotice | undefined) => void;
   onOpenCodexSettings: () => void;
 }) {
-  const failure = findCodexLaunchFailure(props.discovery);
+  const isViewerWindow = isFederationViewerWindow();
+  const failure = isViewerWindow ? undefined : findCodexLaunchFailure(props.discovery);
   const failureKey = failure ? JSON.stringify(failure) : undefined;
   const [dismissedFailure, setDismissedFailure] = useState<string>();
   const { onNoticeChanged, onOpenCodexSettings } = props;

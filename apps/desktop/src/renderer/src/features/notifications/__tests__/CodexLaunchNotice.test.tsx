@@ -248,4 +248,17 @@ describe("Codex launch recovery notice", () => {
       expect(state.durable).toEqual([specific]);
     }
   });
+
+  it("stays silent in a federation viewer window", () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
+    try {
+      render(<NoticeHarness discovery={broken} />);
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    } finally {
+      delete win.__pwragentFederationTarget;
+    }
+  });
 });

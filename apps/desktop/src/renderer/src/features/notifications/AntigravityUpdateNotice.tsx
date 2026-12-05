@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { compareAntigravityVersions } from "../../../../shared/antigravity-setup";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import {
   antigravityRuntimeView,
@@ -34,6 +35,9 @@ export function AntigravityUpdateNotice(props: {
   onOpenSettings: () => void;
 }) {
   const { desktopApi, onNoticeChanged, onOpenSettings } = props;
+  // Antigravity updates act on this local machine's install only — never the
+  // peer a federation viewer window fronts.
+  const isViewerWindow = isFederationViewerWindow();
   const [view, setView] = useState<AntigravityRuntimeView>({ kind: "loading" });
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string>();
@@ -41,13 +45,18 @@ export function AntigravityUpdateNotice(props: {
   // Held in memory, as the Codex notice is: closing it quiets this version for
   // the session, and a still-old install asks again at the next launch.
   const [dismissedVersion, setDismissedVersion] = useState<string>();
-  const progress = useManagedRuntimeProgress(desktopApi, "antigravity", { installing });
+  const progress = useManagedRuntimeProgress(
+    isViewerWindow ? undefined : desktopApi,
+    "antigravity",
+    { installing },
+  );
 
   // Evaluations overlap (launch, discovery refreshes, a finished install), and
   // a release check can wait on Google. Only the newest one may set the view,
   // or a check begun before an install would restore the old runtime.
   const generationRef = useRef(0);
   const evaluate = useCallback(async (): Promise<void> => {
+    if (isViewerWindow) return;
     const request = desktopApi?.antigravitySetup;
     if (!request) return;
     const generation = ++generationRef.current;
@@ -72,11 +81,12 @@ export function AntigravityUpdateNotice(props: {
     setView(checked.ok
       ? antigravityRuntimeView({ runtime: checked.runtime ?? read.runtime, release: checked.release, entry })
       : local);
-  }, [desktopApi]);
+  }, [desktopApi, isViewerWindow]);
   const evaluateRef = useRef(evaluate);
   evaluateRef.current = evaluate;
 
   useEffect(() => {
+    if (isViewerWindow) return;
     void evaluate().catch(() => undefined);
     // Discovery may not have named the active Antigravity yet at launch. The
     // Settings pane and Get started raise this after every discovery refresh;
@@ -86,7 +96,7 @@ export function AntigravityUpdateNotice(props: {
     };
     window.addEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, onRefreshed);
     return () => window.removeEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, onRefreshed);
-  }, [evaluate]);
+  }, [evaluate, isViewerWindow]);
 
   // Settings or another window finished an install: re-read, so the offer for
   // a release that is now installed leaves the screen.
@@ -116,6 +126,7 @@ export function AntigravityUpdateNotice(props: {
   const latestVersion = antigravityUpdateNoticeVersion(view, dismissedVersion);
   const currentVersion = view.kind === "installed" ? view.version : undefined;
   const notice = useMemo(() => {
+    if (isViewerWindow) return undefined;
     // The install's own reply names the new version before the re-read that
     // clears the offer. Without the second test, the offer card came back
     // with its buttons for that moment, then the success notice replaced it.
@@ -149,7 +160,7 @@ export function AntigravityUpdateNotice(props: {
       onOpenSettings,
       onDismiss: () => setDismissedVersion(latestVersion),
     });
-  }, [currentVersion, installError, installedVersion, installing, latestVersion, onOpenSettings, progress, update]);
+  }, [currentVersion, installError, installedVersion, installing, isViewerWindow, latestVersion, onOpenSettings, progress, update]);
 
   useEffect(() => {
     onNoticeChanged(notice);

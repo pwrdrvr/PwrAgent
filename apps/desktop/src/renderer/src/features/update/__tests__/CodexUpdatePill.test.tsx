@@ -119,4 +119,20 @@ describe("CodexUpdatePill", () => {
     expect(screen.queryByText("PwrAgent could not find the tool that installed this Codex.")).not.toBeInTheDocument();
     expect(screen.getByText("You have 0.172.0. Updates with Homebrew.")).toBeInTheDocument();
   });
+
+  it("renders nothing and skips local Codex update reads in a federation viewer window", async () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
+    try {
+      const { api } = setup(OFFER);
+      await act(async () => {});
+      expect(api.readCodexUserUpdate).not.toHaveBeenCalled();
+      expect(api.onCodexUserUpdate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("codex-update-pill")).not.toBeInTheDocument();
+    } finally {
+      delete win.__pwragentFederationTarget;
+    }
+  });
 });

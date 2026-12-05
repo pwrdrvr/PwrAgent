@@ -88,7 +88,9 @@ export function mainWindowEventChannels(
     INTEGRATED_TERMINAL_REVEAL_CHANNEL,
     INTEGRATED_TERMINAL_SESSIONS_CHANNEL,
     KEYBINDINGS_CHANGED_CHANNEL,
-    MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
+    // Managed runtime downloads (Codex, Antigravity, Grok, Git) run on this
+    // machine only; remote viewer windows must not show their progress.
+    ...(viewer ? [] : [MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL]),
     // Updates this machine's Codex, so only its own windows hear about it.
     ...(viewer ? [] : [CODEX_USER_UPDATE_EVENT_CHANNEL]),
     // This machine's desktop app updater; remote viewer windows and auxiliary

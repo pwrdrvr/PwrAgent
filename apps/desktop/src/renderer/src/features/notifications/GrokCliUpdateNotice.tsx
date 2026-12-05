@@ -3,6 +3,7 @@ import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import { compareGrokVersions, type GrokExternalUpdatePlan } from "../../../../shared/grok-setup";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import { XAI_GROK_UPDATE_URL } from "../../lib/grok-build-channel";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import {
@@ -31,6 +32,9 @@ export function GrokCliUpdateNotice(props: {
   onOpenSettings?: () => void;
 }) {
   const { desktopApi, onNoticeChanged, onOpenSettings } = props;
+  // Grok updates act on this local machine's Grok install only — never the
+  // peer a federation viewer window fronts.
+  const isViewerWindow = isFederationViewerWindow();
   const now = props.now ?? Date.now;
   const [entry, setEntry] = useState<AcpAgentSettingsEntry>();
   const [clock, setClock] = useState(() => props.now?.() ?? Date.now());
@@ -49,12 +53,17 @@ export function GrokCliUpdateNotice(props: {
   // Set before the first await, so a second click before the toast re-renders
   // does not send a second request whose refusal would end the progress.
   const externalInFlight = useRef(false);
-  const progress = useManagedRuntimeProgress(desktopApi, "grok", { installing });
+  const progress = useManagedRuntimeProgress(
+    isViewerWindow ? undefined : desktopApi,
+    "grok",
+    { installing },
+  );
 
   // Evaluations overlap (launch, discovery refreshes, a finished install), and
   // an npm check can be in flight. Only the newest evaluation may set state.
   const generationRef = useRef(0);
   const refresh = useCallback(async (): Promise<void> => {
+    if (isViewerWindow) return;
     const generation = ++generationRef.current;
     const isCurrent = () => generation === generationRef.current;
     const response = await desktopApi?.listAcpAgents?.({ refresh: false });
@@ -90,11 +99,12 @@ export function GrokCliUpdateNotice(props: {
     setManagedView(checked.ok
       ? grokRuntimeView({ runtime: checked.runtime ?? read.runtime, release: checked.release, entry: grokEntry })
       : local);
-  }, [desktopApi]);
+  }, [desktopApi, isViewerWindow]);
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
   useEffect(() => {
+    if (isViewerWindow) return;
     void refresh().catch(() => undefined);
     return desktopApi?.onAgentEvent?.((event) => {
       if (
@@ -104,9 +114,10 @@ export function GrokCliUpdateNotice(props: {
         void refreshRef.current().catch(() => undefined);
       }
     });
-  }, [desktopApi, refresh]);
+  }, [desktopApi, isViewerWindow, refresh]);
 
   useEffect(() => {
+    if (isViewerWindow) return;
     const onRefreshed = () => {
       void refreshRef.current().catch(() => undefined);
     };
@@ -114,7 +125,7 @@ export function GrokCliUpdateNotice(props: {
     return () => {
       window.removeEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, onRefreshed);
     };
-  }, []);
+  }, [isViewerWindow]);
 
   // Settings or another window finished an install: re-read so an offer for a
   // release that is now installed clears cleanly.
@@ -203,6 +214,7 @@ export function GrokCliUpdateNotice(props: {
   const currentManagedVersion = managedView.kind === "installed" ? managedView.version : undefined;
 
   const notice = useMemo(() => {
+    if (isViewerWindow) return undefined;
     if (
       installedVersion
       && (!latestManagedVersion || compareGrokVersions(latestManagedVersion, installedVersion) <= 0)
@@ -275,6 +287,7 @@ export function GrokCliUpdateNotice(props: {
     installError,
     installedVersion,
     installing,
+    isViewerWindow,
     latestManagedVersion,
     onOpenSettings,
     openUpdatePage,

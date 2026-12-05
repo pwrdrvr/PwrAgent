@@ -217,6 +217,7 @@ import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "../../acp/
 import { registerAntigravitySetupIpc } from "./antigravity-setup";
 import { getAntigravityBillingDetector } from "../../acp/antigravity-billing-singleton";
 import { registerGrokSetupIpc } from "./grok-setup";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import {
   grokUpdateChecksDisabled,
   isPwrAgentOwnedGrokRuntime,
@@ -1964,10 +1965,14 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     ACP_AGENTS_LIST_CHANNEL,
     async (
-      _event,
+      event,
       request?: ListAcpAgentSettingsRequest,
-    ): Promise<ListAcpAgentSettingsResponse> =>
-      await listAcpAgentSettings(request, service),
+    ): Promise<ListAcpAgentSettingsResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return { fetchedAt: 0, entries: [] };
+      }
+      return await listAcpAgentSettings(request, service);
+    },
   );
 
   providerCatalogRefresh?.dispose();
@@ -2002,9 +2007,12 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
     async (
-      _event,
+      event,
       request: AcknowledgeAcpAgentUpdateRequest,
     ): Promise<AcknowledgeAcpAgentUpdateResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return { applied: false };
+      }
       const store = new AcpAgentService();
       const record = isAcpBackendId(request.backendId)
         ? store.getInstalledAgent(request.backendId)
@@ -2036,7 +2044,10 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL);
   ipcMain.handle(
     MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
-    (): ManagedRuntimeProgress[] => readManagedRuntimeProgress(),
+    (event): ManagedRuntimeProgress[] =>
+      isFederationWindowWebContents(event?.sender)
+        ? []
+        : readManagedRuntimeProgress(),
   );
 
   ipcMain.removeHandler(TOKEN_MISER_READ_USAGE_CHANNEL);
@@ -2338,16 +2349,24 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL);
   ipcMain.handle(
     SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
-    async () => await getService(service).readManagedCodexTrackTags(),
+    async (event) =>
+      isFederationWindowWebContents(event?.sender)
+        ? undefined
+        : await getService(service).readManagedCodexTrackTags(),
   );
 
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL);
   ipcMain.handle(
     SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL,
     async (
-      _event,
+      event,
       request: RefreshDesktopCodexDiscoveryRequest,
     ): Promise<ReadDesktopSettingsResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh or install this machine's Codex.",
+        );
+      }
       if (!request?.discoveryIntent) {
         throw new Error(
           "Codex discovery requires a Settings or setup user-action intent.",

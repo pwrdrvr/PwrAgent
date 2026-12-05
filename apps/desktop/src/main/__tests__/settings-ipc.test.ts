@@ -3198,7 +3198,7 @@ describe("settings ipc", () => {
       vi.spyOn(service, "readSelectedCodexSelection").mockReturnValue(
         params.before ?? {},
       );
-      vi.spyOn(service, "refreshCodexDiscovery").mockResolvedValue({
+      const refreshCodexDiscovery = vi.spyOn(service, "refreshCodexDiscovery").mockResolvedValue({
         ...base,
         models: {
           ...base.models,
@@ -3223,7 +3223,12 @@ describe("settings ipc", () => {
       const { SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL } = await import("../../shared/ipc");
       registerSettingsIpcHandlers(service);
       invalidateProviderRuntimeSelectionsMock.mockClear();
-      return { channel: SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL };
+      return {
+        channel: SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL,
+        service,
+        tempRoot,
+        refreshCodexDiscovery,
+      };
     }
 
     it("invalidates Codex runtime when installOpenAiCodex or discovery selects a new binary or version", async () => {
@@ -3300,6 +3305,135 @@ describe("settings ipc", () => {
       });
 
       expect(invalidateProviderRuntimeSelectionsMock).not.toHaveBeenCalled();
+    });
+
+    it("isolates local harness setup, progress, and update handlers from federation viewer windows", async () => {
+      const { channel, service, tempRoot, refreshCodexDiscovery } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+      vi.stubEnv("PWRAGENT_HOME", tempRoot);
+      const { disposeAppState, initializeAppState } = await import("../state/app-state");
+      const { AcpAgentService } = await import("../acp/acp-agent-service");
+      const { createManagedRuntimeProgressReporter } = await import("../managed-runtime-progress");
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const {
+        ACP_AGENTS_LIST_CHANNEL,
+        ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
+        MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
+        SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
+      } = await import("../../shared/ipc");
+
+      initializeAppState("bootstrap");
+      const progress = createManagedRuntimeProgressReporter("grok");
+      const unregister = registerFederationWindowWebContents(9123, {
+        scope: "remote",
+        instanceId: "pwr_m4_mini",
+      });
+      const viewerEvent = { sender: { id: 9123 } };
+      const localEvent = { sender: { id: 9124 } };
+      try {
+        const store = new AcpAgentService();
+        store.upsertInstalledAgent({
+          backendId: "acp:grok",
+          registryId: "grok",
+          name: "Grok",
+          version: "1.0.103",
+          distributionKind: "local",
+          distributionSource: "grok agent stdio",
+          installStatus: "installed",
+          authStatus: "not-required",
+          verificationStatus: "not-applicable",
+          allowlistRuleId: "local-grok-cli",
+          installedAt: 1000,
+          updatedAt: 1000,
+          activeCommand: "/Users/me/.grok/bin/grok",
+          launchDescriptor: {
+            backendId: "acp:grok",
+            registryId: "grok",
+            distributionKind: "local",
+            command: "/Users/me/.grok/bin/grok",
+            args: ["agent", "stdio"],
+            env: { NO_COLOR: "1" },
+          },
+          update: {
+            status: "available",
+            checkedAt: 1000,
+            currentVersion: "1.0.103",
+            latestVersion: "1.0.104",
+          },
+        });
+        progress.downloading("1.0.104", 1024);
+        const trackTags = {
+          latestTag: "codex-v0.165.0",
+          prereleaseTag: "codex-v0.166.0-alpha.1",
+          observedAt: 1234,
+        };
+        const readTrackTags = vi
+          .spyOn(service, "readManagedCodexTrackTags")
+          .mockResolvedValue(trackTags);
+
+        // Remote viewer receives empty/refused answers without mutating or calling local state.
+        await expect(
+          handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(viewerEvent, { refresh: false }),
+        ).resolves.toEqual({ fetchedAt: 0, entries: [] });
+        await expect(
+          handlers.get(ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL)?.(viewerEvent, {
+            action: "dismiss",
+            backendId: "acp:grok",
+            latestVersion: "1.0.104",
+          }),
+        ).resolves.toEqual({ applied: false });
+        expect(store.getInstalledAgent("acp:grok")?.update?.dismissedAt).toBeUndefined();
+        expect(handlers.get(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL)?.(viewerEvent)).toEqual([]);
+        await expect(
+          handlers.get(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL)?.(viewerEvent),
+        ).resolves.toBeUndefined();
+        expect(readTrackTags).not.toHaveBeenCalled();
+        await expect(
+          handlers.get(channel)?.(viewerEvent, {
+            discoveryIntent: "settings-user-action",
+            installOpenAiCodex: true,
+          }),
+        ).rejects.toThrow("A remote window cannot refresh or install this machine's Codex.");
+        expect(refreshCodexDiscovery).not.toHaveBeenCalled();
+
+        // A local sender against the same seeded state observes all five non-empty results.
+        const localAgents = (await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(localEvent, {
+          refresh: false,
+        })) as { entries: Array<{ backendId: string }> };
+        expect(localAgents.entries.some((entry) => entry.backendId === "acp:grok")).toBe(true);
+        expect(handlers.get(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL)?.(localEvent)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ runtime: "grok", phase: "downloading", tag: "1.0.104" }),
+          ]),
+        );
+        await expect(
+          handlers.get(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL)?.(localEvent),
+        ).resolves.toEqual(trackTags);
+        expect(readTrackTags).toHaveBeenCalledTimes(1);
+        await expect(
+          handlers.get(ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL)?.(localEvent, {
+            action: "dismiss",
+            backendId: "acp:grok",
+            latestVersion: "1.0.104",
+          }),
+        ).resolves.toMatchObject({
+          applied: true,
+          update: { dismissedAt: expect.any(Number) },
+        });
+        await expect(
+          handlers.get(channel)?.(localEvent, {
+            discoveryIntent: "settings-user-action",
+            installOpenAiCodex: true,
+          }),
+        ).resolves.toHaveProperty("snapshot");
+        expect(refreshCodexDiscovery).toHaveBeenCalledTimes(1);
+      } finally {
+        unregister();
+        progress.idle();
+        disposeAppState();
+      }
     });
   });
 });
