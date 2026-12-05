@@ -7335,7 +7335,9 @@ export function useThreadSessionState(params: {
   const retainedRemoteKeysJson = JSON.stringify([...retainedRemoteKeys].sort());
   const previousRetainedRemoteKeysRef = useRef(new Set<string>());
   const staleThinkingLogKeysRef = useRef<Set<string>>(new Set());
-  const threadStatusSummarySeedRef = useRef<Record<string, string>>({});
+  const threadStatusSummarySeedRef = useRef<
+    Record<string, { activeTurnId?: string; seed: string; status: "active" | "inactive" }>
+  >({});
   // Tool item notifications can outlive turn/completed when a nested command
   // returns a running session. Keep this separate from transcript retention
   // so an observed thread can still show its live work in navigation.
@@ -8186,22 +8188,29 @@ export function useThreadSessionState(params: {
 
     if (thread.threadStatus === "active" || isInactiveThreadStatus(thread.threadStatus)) {
       const summarySeed = `${thread.threadStatus}:${thread.updatedAt ?? "unknown"}`;
-      const previousSummarySeed = threadStatusSummarySeedRef.current[threadKey];
-      if (previousSummarySeed !== summarySeed) {
-        threadStatusSummarySeedRef.current[threadKey] = summarySeed;
-        const previousNavStatus = previousSummarySeed?.split(":", 1)[0];
+      const previousSummary = threadStatusSummarySeedRef.current[threadKey];
+      if (previousSummary?.seed !== summarySeed) {
         const backendReportedActive = thread.threadStatus === "active";
+        const currentActiveTurnId = sessionCache.get(threadKey)?.activeTurnId;
+        threadStatusSummarySeedRef.current[threadKey] = {
+          seed: summarySeed,
+          status: backendReportedActive ? "active" : "inactive",
+          ...(currentActiveTurnId ? { activeTurnId: currentActiveTurnId } : {}),
+        };
         updateSession(threadKey, (current) => {
           // Navigation is a bootstrap/recovery projection, not a new turn.
           // Metadata can advance updatedAt while its active flag still lags
           // either a terminal event or a live turn start already received by
-          // this session. Only an active -> idle navigation transition may
-          // override a live-active session.
+          // this session. Only an active -> idle navigation transition recorded
+          // for the same active turn may override a live-active session.
+          const navObservedCurrentTurnActive =
+            previousSummary?.status === "active"
+            && previousSummary.activeTurnId === current.activeTurnId;
           if (
             liveLifecycleVersionsRef.current.has(threadKey)
             && (
               backendReportedActive
-              || (current.backendReportedActive && previousNavStatus !== "active")
+              || (current.backendReportedActive && !navObservedCurrentTurnActive)
             )
           ) {
             return current;
@@ -9254,8 +9263,16 @@ export function useThreadSessionState(params: {
 
         if (event.notification.method === "item/started") {
           const item = getNotificationItem(event.notification.params);
+          const startedItemTurnId =
+            typeof event.notification.params.turnId === "string"
+              ? event.notification.params.turnId
+              : undefined;
+          const isConsumedItemTurn = Boolean(
+            startedItemTurnId
+            && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${startedItemTurnId}`),
+          );
           const sessionForStartedItem =
-            current.staleThinkingRecheckAt !== undefined
+            !isConsumedItemTurn && current.staleThinkingRecheckAt !== undefined
               ? {
                   ...current,
                   backendReportedActive: true,
@@ -9264,7 +9281,9 @@ export function useThreadSessionState(params: {
                 }
               : current;
           const activeItemSession =
-            !sessionForStartedItem.backendReportedActive && Boolean(sessionForStartedItem.activeTurnId)
+            !isConsumedItemTurn
+            && !sessionForStartedItem.backendReportedActive
+            && Boolean(sessionForStartedItem.activeTurnId)
               ? {
                   ...sessionForStartedItem,
                   backendReportedActive: true,

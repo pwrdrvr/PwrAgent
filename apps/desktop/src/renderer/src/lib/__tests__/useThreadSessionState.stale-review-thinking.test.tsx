@@ -562,3 +562,80 @@ it("restores backendReportedActive on item/started and split turn/started so lag
     vi.useRealTimers();
   }
 });
+
+it("ignores an earlier turn's active->idle navigation transition after a newer live review turn starts", () => {
+  vi.useFakeTimers();
+  let emit: (event: AgentEvent) => void = () => { throw new Error("missing subscription"); };
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => {
+      emit = listener;
+      return () => undefined;
+    },
+  };
+  const threadId = "thread-prior-turn-nav-idle";
+  const makeThread = (updatedAt: number, threadStatus: "idle" | "active"): NavigationThreadSummary => ({
+    id: threadId,
+    title: "Back-to-back turn nav lag test",
+    titleSource: "explicit",
+    source: "codex",
+    threadStatus,
+    updatedAt,
+    linkedDirectories: [],
+    inbox: { inInbox: false },
+  });
+
+  // Navigation initially reports "active" from an earlier turn before the new review starts.
+  const view = renderHook(
+    ({ selected, updatedAt, threadStatus }) => useThreadSessionState({
+      desktopApi,
+      thread: selected ? makeThread(updatedAt, threadStatus) : undefined,
+    }),
+    { initialProps: { selected: true, updatedAt: 1_000, threadStatus: "active" as "idle" | "active" } },
+  );
+
+  try {
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId, turnId: "outer-2", turn: { id: "outer-2", status: "inProgress" } },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId,
+            turnId: "outer-2",
+            item: { id: "entered-2", type: "enteredReviewMode", review: "Review PR #5081" },
+          },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "thread/status/changed",
+          params: { threadId, status: { type: "active" } },
+        },
+      });
+    });
+
+    // The earlier turn's lagging "idle" navigation snapshot arrives after outer-2 started.
+    view.rerender({ selected: true, updatedAt: 1_500, threadStatus: "idle" });
+    view.rerender({ selected: false, updatedAt: 1_500, threadStatus: "idle" });
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+
+    view.rerender({ selected: true, updatedAt: 1_500, threadStatus: "idle" });
+    expect(view.result.current.activeTurnId).toBe("outer-2");
+    expect(
+      view.result.current.entries.some((entry) => entry.type === "review" && entry.id === "entered-2"),
+    ).toBe(true);
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
