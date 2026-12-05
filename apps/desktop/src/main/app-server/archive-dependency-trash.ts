@@ -11,7 +11,13 @@ import { worktreeDirectoryIdentitySync, type CheckoutIdentity } from "./worktree
 
 const log = getMainLogger("pwragent:archive-dependency-trash");
 const ENTRY_NAME = /^(parked|ready)-([1-9]\d*)-([0-9a-f]{16})-(?:[a-zA-Z0-9]{6}|[0-9a-f-]{36})$/;
-const MAX_PARKED_CHECKOUTS = 32;
+const MAX_PARKED_CHECKOUTS = 48;
+/** Start draining confirmed `ready-*` entries once a large batch accumulates
+ * enough parked trees, so batches past 32 checkouts never fall back to
+ * synchronous `node_modules` deletion under Git's repository removal lock. */
+const BACKGROUND_DRAIN_HIGH_WATER = 16;
+const BACKGROUND_DRAIN_LOW_WATER = 4;
+const BACKGROUND_DRAIN_CONCURRENCY = 2;
 const CHECKOUT_RECORD = "checkout.json";
 const execFileAsync = promisify(execFile);
 
@@ -49,7 +55,9 @@ function restoreDependencies(entry: string, checkout: ParkedCheckout): void {
 /** Parks ignored dependencies provisionally until Git confirms removal. */
 export class ArchiveDependencyTrash {
   private readonly pending = new Set<string>();
+  private readonly deleting = new Set<string>();
   private readonly purges = new PerKeyAsyncLock();
+  private backgroundDrain?: Promise<void>;
   private parking = 0;
   private processStart?: string;
 
@@ -59,7 +67,7 @@ export class ArchiveDependencyTrash {
   ) {}
 
   async withParking<T>(checkout: ParkedCheckout, remove: (park?: () => void) => Promise<T>): Promise<T> {
-    if (this.pending.size + this.parking >= MAX_PARKED_CHECKOUTS) return await remove();
+    if (this.pending.size + this.deleting.size + this.parking >= MAX_PARKED_CHECKOUTS) return await remove();
     this.parking++;
     try {
       const processStart = this.processStart ??= await this.readProcessStart(process.pid);
@@ -110,6 +118,7 @@ export class ArchiveDependencyTrash {
         const ready = path.join(this.root, path.basename(entry).replace(/^parked-/, "ready-"));
         await rename(entry, ready);
         this.pending.add(ready);
+        if (this.pending.size >= BACKGROUND_DRAIN_HIGH_WATER) this.scheduleBackgroundDrain();
       } else {
         restoreDependencies(entry, checkout);
         await clearParkingRecord(entry);
@@ -119,18 +128,62 @@ export class ArchiveDependencyTrash {
     }
   }
 
+  private scheduleBackgroundDrain(): void {
+    if (this.backgroundDrain) return;
+    let drained = false;
+    this.backgroundDrain = (async () => {
+      const failed = new Set<string>();
+      const worker = async () => {
+        while (this.pending.size > BACKGROUND_DRAIN_LOW_WATER) {
+          const entry = this.takeNextReady(failed);
+          if (!entry) return;
+          if (await this.deleteReadyEntry(entry)) drained = true;
+          else failed.add(entry);
+        }
+      };
+      await Promise.all(Array.from({ length: BACKGROUND_DRAIN_CONCURRENCY }, () => worker()));
+    })().finally(() => {
+      this.backgroundDrain = undefined;
+      if (drained && this.pending.size >= BACKGROUND_DRAIN_HIGH_WATER) this.scheduleBackgroundDrain();
+    });
+  }
+
+  private takeNextReady(skip?: ReadonlySet<string>): string | undefined {
+    for (const candidate of this.pending) {
+      if (skip?.has(candidate)) continue;
+      this.pending.delete(candidate);
+      this.deleting.add(candidate);
+      return candidate;
+    }
+    return undefined;
+  }
+
+  private async deleteReadyEntry(entry: string): Promise<boolean> {
+    try {
+      await rm(entry, { recursive: true, force: true, maxRetries: 2 });
+      return true;
+    } catch (error) {
+      this.pending.add(entry);
+      log.warn("archive dependency trash purge failed", { entry, error: String(error) });
+      return false;
+    } finally {
+      this.deleting.delete(entry);
+    }
+  }
+
   async purgeWhenIdle(isIdle: () => boolean): Promise<void> {
     await this.purges.run(this.root, async () => {
+      while (this.backgroundDrain) {
+        if (!isIdle()) return;
+        await this.backgroundDrain;
+      }
       if (!isIdle()) return;
       await this.recover();
-      for (const entry of this.pending) {
+      for (const entry of [...this.pending]) {
         if (!isIdle()) return;
-        try {
-          await rm(entry, { recursive: true, force: true, maxRetries: 2 });
-          this.pending.delete(entry);
-        } catch (error) {
-          log.warn("archive dependency trash purge failed", { entry, error: String(error) });
-        }
+        if (!this.pending.delete(entry)) continue;
+        this.deleting.add(entry);
+        await this.deleteReadyEntry(entry);
       }
     });
   }

@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   buildThreadIdentityKey,
   isAcpBackendId,
@@ -351,6 +352,55 @@ export class ArchiveCleanupInventory {
     else index.requestRebuild(reason);
   }
 
+  /**
+   * An active-thread observation from navigation only marks the fleet index
+   * dirty when it reveals ownership evidence the index does not already hold:
+   * an unseen identity, an archived row that is active again, an unknown
+   * workspace, or a checkout/external path not already covered by that row.
+   * Unchanged sidebar refreshes must never dirty the fleet index.
+   */
+  noteObservedActiveThread(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    paths: readonly string[],
+    externalPaths: readonly string[] = [],
+    enclosingWorktreePaths: readonly string[] = [],
+  ): void {
+    const index = this.archiveFleet?.index;
+    if (!index || index.needsRebuild) return;
+    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+    const existing = index.get(key);
+    if (!existing || existing.archived) {
+      index.markDirty(key, "active");
+      return;
+    }
+    const normalizedPaths = paths.map(normalizeWorktreePathForComparison);
+    const normalizedEnclosing = enclosingWorktreePaths.map(normalizeWorktreePathForComparison);
+    if (normalizedPaths.length === 0 && normalizedEnclosing.length === 0) {
+      if (!existing.unknownWorkspace) index.markDirty(key, "provider");
+      return;
+    }
+    const knownPaths = existing.paths.map(normalizeWorktreePathForComparison);
+    const knownPathSet = new Set(knownPaths);
+    if (normalizedPaths.some((value) => !knownPathSet.has(value))) {
+      index.markDirty(key, "provider");
+      return;
+    }
+    if (normalizedEnclosing.some((target) => {
+      if (knownPathSet.has(target)) return false;
+      const prefix = target.endsWith(path.sep) ? target : `${target}${path.sep}`;
+      return !knownPaths.some((known) => known.startsWith(prefix));
+    })) {
+      index.markDirty(key, "provider");
+      return;
+    }
+    if (externalPaths.length) {
+      const knownExternal = new Set(existing.externalPaths.map(normalizeWorktreePathForComparison));
+      if (externalPaths.some((value) => !knownExternal.has(normalizeWorktreePathForComparison(value)))) {
+        index.markDirty(key, "provider");
+      }
+    }
+  }
+
   private archiveFleetRow(backend: AppServerBackendKind, base: AppServerThreadSummary, overlay: ThreadOverlayState | undefined, archived: boolean): FleetRow {
     const linkedDirectories = withRetainedWorktrees(
       mergeThreadLinkedDirectories([...base.linkedDirectories, ...(overlay?.extraLinkedDirectories ?? [])]),
@@ -507,7 +557,11 @@ export class ArchiveCleanupInventory {
           if (pending && !archived) base = pending;
           else if (this.context.providers.codex.readArchiveCleanupThreadSummary) {
             // An unreadable owner protects every checkout until it is read.
-            base = await this.context.providers.codex.readArchiveCleanupThreadSummary(threadId, checkpoint).catch(() => undefined)
+            // The fleet index stores identity-only rows; related scopes are
+            // enriched during admission in `buildArchiveFleetLists`.
+            base = await (this.context.providers.codex.enrichArchiveCleanupThreads
+              ? this.context.providers.codex.readArchiveCleanupThreadSummary(threadId, checkpoint, { directoryFilter: async () => false })
+              : this.context.providers.codex.readArchiveCleanupThreadSummary(threadId, checkpoint)).catch(() => undefined)
               ?? { id: threadId, source: "codex", title: "", titleSource: "explicit", linkedDirectories: [] };
           } else {
             index.requestRebuild("provider row reads unavailable");
@@ -636,19 +690,26 @@ export class ArchiveCleanupInventory {
    * that provider's membership without discarding the other providers.
    */
   private async verifyArchiveFleetForAdmission(index: ArchiveFleetIndex, scopePath: string, params: ArchiveCleanupDiscoveryRequest): Promise<void> {
-    const overlayToken = this.context.stores.archive.readArchiveCleanupChangeToken?.();
-    if (overlayToken === undefined || overlayToken !== index.overlayToken) index.requestRebuild("overlay store changed or has no change token");
-    const claudeToken = await this.readClaudeArchiveCleanupChangeToken();
-    if (claudeToken === undefined) index.requestRebuild("Claude sessions have no change token");
-    if (await index.pathWriteRelates(scopePath)) index.requestRebuild("workspace write near this checkout");
-    if (this.context.providers.codex.archiveCleanupRecencyReads !== true || index.codexWatermark === undefined || this.host().isCodexBootstrapDeferredFn()) {
-      index.requestRebuild("provider recency reads unavailable");
-    }
-    if (!index.needsRebuild && claudeToken !== undefined && claudeToken !== index.claudeToken) {
-      await this.refreshArchiveFleetClaudeRows(index, claudeToken, params.context);
+    if (!index.needsRebuild) {
+      const overlayToken = this.context.stores.archive.readArchiveCleanupChangeToken?.();
+      if (overlayToken === undefined || overlayToken !== index.overlayToken) index.requestRebuild("overlay store changed or has no change token");
+      const claudeToken = await this.readClaudeArchiveCleanupChangeToken();
+      if (claudeToken === undefined) index.requestRebuild("Claude sessions have no change token");
+      if (await index.pathWriteRelates(scopePath)) index.requestRebuild("workspace write near this checkout");
+      if (this.context.providers.codex.archiveCleanupRecencyReads !== true || index.codexWatermark === undefined || this.host().isCodexBootstrapDeferredFn()) {
+        index.requestRebuild("provider recency reads unavailable");
+      }
+      if (!index.needsRebuild && claudeToken !== undefined && claudeToken !== index.claudeToken) {
+        await this.refreshArchiveFleetClaudeRows(index, claudeToken, params.context);
+      }
     }
     if (await this.refreshArchiveFleet(index, params.context) === "rebuilt") return;
-    await this.readArchiveFleetCodexDelta(index, params.context, params.removalAdmission?.directoryFilter);
+    // The delta feeds identity-only rows into the fleet index; admission
+    // enriches only related scopes in `buildArchiveFleetLists`.
+    const deltaFilter = this.context.providers.codex.enrichArchiveCleanupThreads
+      ? async () => false
+      : (params.removalAdmission?.directoryFilter ?? archiveCleanupWorkspaceFilter(scopePath));
+    await this.readArchiveFleetCodexDelta(index, params.context, deltaFilter);
     if (await this.refreshArchiveFleet(index, params.context) === "rebuilt") return;
     if (params.verifyArchivedTarget) await this.verifyArchiveFleetArchivedTarget(index, params);
   }

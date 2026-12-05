@@ -11213,7 +11213,11 @@ export class CodexAppServerClient {
   /** Archive safety reads own their cursor and pace each page and discovery
    * separately. No navigation overlays, native-worker reconciliation or
    * scheduled archived metadata walk belongs on this read-only path. */
-  async readArchiveCleanupThreadSummary(threadId: string, checkpoint: () => Promise<void>): Promise<AppServerThreadSummary> {
+  async readArchiveCleanupThreadSummary(
+    threadId: string,
+    checkpoint: () => Promise<void>,
+    options?: { directoryFilter?: (cwd: string | undefined) => Promise<boolean> },
+  ): Promise<AppServerThreadSummary> {
     await this.ensureInitialized();
     await checkpoint();
     const result = await requestWithThreadMetadataReadRetry(async () =>
@@ -11223,7 +11227,12 @@ export class CodexAppServerClient {
     const rows = extractThreadsFromValue({ data: [asRecord(result)?.thread] }, this.threadListTextCache);
     const raw = rows.find((row) => row.id === threadId);
     if (!raw) throw new Error(`Thread metadata was not found: ${threadId}`);
-    const threads = await this.enrichRawThreadDirectories([raw], "thread-list", { checkpoint, strict: true, concurrency: 1 });
+    const threads = await this.enrichRawThreadDirectories([raw], "thread-list", {
+      checkpoint,
+      strict: true,
+      concurrency: 1,
+      ...(options?.directoryFilter ? { directoryFilter: options.directoryFilter } : {}),
+    });
     return threads[0]!;
   }
 

@@ -76,6 +76,8 @@ type HibernateWorktreeParams = {
   /** Re-runs the hibernation checks and returns a synchronous assert. */
   beforeRemove: () => Promise<() => void>;
   onStage?: (stage: ThreadMaintenanceRunStage) => void;
+  /** Queued hibernations can park ignored dependencies before Git removal. */
+  deferIgnoredDependencies?: boolean;
 };
 
 type RestoreWorktreeParams = {
@@ -422,6 +424,7 @@ export class WorktreeArchiveService {
       now: params.now,
       beforeRemove: params.beforeRemove,
       onStage: params.onStage,
+      deferIgnoredDependencies: params.deferIgnoredDependencies,
     }, {
       capSnapshotBytes: params.capSnapshotBytes,
       verifyTree: async (worktreePath) => await this.readCheckoutTree(worktreePath),

@@ -25,7 +25,7 @@ export function getThreadMaintenanceService(): ThreadMaintenanceService {
     listCandidates: async (onProgress) => await getDesktopBackendRegistry().listAutoArchiveCandidates(onProgress),
     listPeerSubthreads: async () => await getDesktopFederationRuntime().peerSubthreadsOfLocalThreads(),
     resolveProject: async (candidate) => await getDesktopBackendRegistry().resolveAutoArchiveProject(candidate),
-    refreshCandidate: async (candidate) => await getDesktopBackendRegistry().refreshArchiveCandidate(candidate),
+    refreshCandidate: async (candidate, options) => await getDesktopBackendRegistry().refreshArchiveCandidate(candidate, options),
     isBusy: (candidate) => getDesktopBackendRegistry().isArchiveCandidateBusy(candidate),
     auditArchivedCheckouts: async (onProgress) => await getDesktopBackendRegistry().auditArchivedCheckouts(onProgress),
     measureAllocation: measureMaintenanceAllocation,
@@ -57,6 +57,7 @@ export function getThreadMaintenanceService(): ThreadMaintenanceService {
     },
     removeArchivedCheckouts: async (selection, options) => await getDesktopBackendRegistry().removeArchivedCheckouts(selection, options),
     hibernation: checkoutHibernationReviewDeps(getDesktopBackendRegistry),
+    withBatch: async (work) => await getDesktopBackendRegistry().withArchiveCleanupBatch(work),
     isManagedCheckoutPath: isManagedCheckoutRoot,
     trashItem: async (absolutePath) => await shell.trashItem(absolutePath),
     onRun: (run) => {

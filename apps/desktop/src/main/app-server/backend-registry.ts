@@ -22371,8 +22371,8 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.getThreadArchivePolicy();
   }
 
-  refreshArchiveCandidate(candidate: ThreadArchiveCandidate): Promise<ThreadArchiveCandidate> {
-    return this.threadArchiveCoordinator.refreshArchiveCandidate(candidate);
+  refreshArchiveCandidate(candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }): Promise<ThreadArchiveCandidate> {
+    return this.threadArchiveCoordinator.refreshArchiveCandidate(candidate, options);
   }
 
   isArchiveCandidateBusy(candidate: ThreadArchiveCandidate): boolean {
@@ -22396,6 +22396,10 @@ export class DesktopBackendRegistry {
   hibernateReviewedCheckout(candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy,
     onStage?: (stage: ThreadMaintenanceRunStage) => void): Promise<boolean | string> {
     return this.threadArchiveCoordinator.hibernateReviewedCheckout(candidate, policy, onStage);
+  }
+
+  withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {
+    return this.threadArchiveCoordinator.withArchiveCleanupBatch(work);
   }
 
   /**
