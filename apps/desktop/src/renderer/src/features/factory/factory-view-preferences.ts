@@ -22,6 +22,8 @@ export const DEFAULT_FACTORY_VIEW_PREFERENCES: FactoryViewPreferences = {
 };
 
 const STORAGE_KEY = "pwragent.factory.viewPreferences";
+const RECENT_PROJECTS_STORAGE_KEY = "pwragent.factory.recentProjects";
+const MAX_RECENT_PROJECTS = 50;
 const VERSION = 2;
 
 type StoredPreferences = Partial<{
@@ -67,4 +69,34 @@ export function writeFactoryViewPreferences(next: Partial<FactoryViewPreferences
   } catch {
     // View preferences are disposable; losing them falls back to defaults.
   }
+}
+
+export function readRecentFactoryProjectKeys(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      .slice(0, MAX_RECENT_PROJECTS);
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentFactoryProjectKey(projectKey: string): string[] {
+  const trimmed = projectKey.trim();
+  const current = readRecentFactoryProjectKeys();
+  if (!trimmed || trimmed === "all") return current;
+  const next = [trimmed, ...current.filter((key) => key !== trimmed)].slice(0, MAX_RECENT_PROJECTS);
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Recent project ordering is disposable.
+    }
+  }
+  return next;
 }

@@ -1376,10 +1376,17 @@ function readTodoTabBadge(
     if (!view.seenKeys.has(wait.key)) unread += 1;
   }
   for (const todo of view.open) {
+    if (view.staleIds?.has(todo.id)) continue;
     if (!view.seenKeys.has(operatorTodoItemKey(todo.id))) unread += 1;
   }
   if (unread > 0) return { count: unread, unread: true };
-  const open = (view.openByThreadKey.get(threadKey)?.length ?? 0)
-    + (view.waitsByThreadKey.get(threadKey)?.length ?? 0);
+  const threadTodos = view.openByThreadKey.get(threadKey);
+  let activeThreadTodoCount = 0;
+  if (threadTodos) {
+    for (const todo of threadTodos) {
+      if (!view.staleIds?.has(todo.id)) activeThreadTodoCount += 1;
+    }
+  }
+  const open = activeThreadTodoCount + (view.waitsByThreadKey.get(threadKey)?.length ?? 0);
   return open > 0 ? { count: open, unread: false } : undefined;
 }

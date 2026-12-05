@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.7 - 2026-12-05
+
+- Factory - Find stale to-dos, keep queue snoozes across sessions, and work through queued decisions by voice. Start a revert PR from Factory, and filter the project picker to find active projects faster.
+- Auto-fix - Limit background reads for overlays and reduce repeated checks for missing checkouts.
+
 ## v1.6.6 - 2026-12-05
 
 - Factory Decision Queue - Start the morning with a queue that shows which PRs are ready to land, which finished drafts are ready for review, and why other PRs are held. Queue, Kanban, and Timeline agree on what's ready.

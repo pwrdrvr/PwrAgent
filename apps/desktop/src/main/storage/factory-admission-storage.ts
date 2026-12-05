@@ -6,6 +6,7 @@ import { SqliteFactoryBranchReviewStore } from "@pwragent/sqlite-storage/factory
 import { SqliteFactoryAdmissionStore } from "@pwragent/sqlite-storage/factory-admission-store";
 import { SqliteFactoryPublicationStore } from "@pwragent/sqlite-storage/factory-publication-store";
 import { SqliteFactoryReviewCoverageStore } from "@pwragent/sqlite-storage/factory-review-coverage-store";
+import { SqliteFactoryQueueSnoozeStore } from "@pwragent/sqlite-storage/factory-queue-snooze-store";
 import { getAppStateDb } from "../state/app-state";
 export type { FactoryPublicationRow } from "@pwragent/sqlite-storage/factory-publication-store";
 
@@ -42,3 +43,7 @@ export function createFactoryReviewCoverageStorage(): SqliteFactoryReviewCoverag
   return new SqliteFactoryReviewCoverageStore(getAppStateDb());
 }
 export type { FactoryReviewCoverageVerdictRow } from "@pwragent/sqlite-storage/factory-review-coverage-store";
+
+export function createFactoryQueueSnoozeStorage(): SqliteFactoryQueueSnoozeStore {
+  return new SqliteFactoryQueueSnoozeStore(getAppStateDb());
+}

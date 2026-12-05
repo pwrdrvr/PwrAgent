@@ -19,6 +19,14 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
+import {
+  classifyFactoryQueueBucket,
+  classifyFactoryRollback,
+  summarizeFactoryBlastRadius,
+  type FactoryQueueDecision,
+  type FactoryQueueInput,
+  type FactoryRollback,
+} from "@pwragent/shared/factory-proof";
 import type {
   FactoryLinkedThreadSummary,
   FactoryProjectOption,
@@ -765,10 +773,18 @@ export function createFactoryAgentToolsHandler(
       "Waiting": [],
       "Intake": [],
     };
+    const queueReadyToLand: Array<Record<string, unknown>> = [];
+    const queueNeedsYou: Array<Record<string, unknown>> = [];
+    let queueBackgroundCount = 0;
+    let queueCantUndoCount = 0;
+    let queueBlockedCount = 0;
+    let queueNeedsReviewCount = 0;
+    let queueDraftReadyCount = 0;
+
     for (const pr of projection.pullRequests.slice(0, limit)) {
       const lane = laneForPr(pr);
       const run = runByPr.get(pr.number);
-      lanes[lane]!.push({
+      const prSummary = {
         number: pr.number,
         title: pr.title,
         url: pr.url,
@@ -783,8 +799,145 @@ export function createFactoryAgentToolsHandler(
         agentRunning: pr.localState?.agentRunning ?? false,
         linkedThreads: pr.localState?.threads ?? [],
         conditionalMergeStatus: run?.conditionalMergeGate?.status,
+      };
+      lanes[lane]!.push(prSummary);
+
+      const headOid = pr.revision?.headOid ?? run?.headOid;
+      const checks: FactoryQueueInput["checks"] = pr.activity?.checks ?? "absent";
+      const mergeableState: FactoryPrMergeableState = pr.localState?.mergeable === "conflicting"
+        ? "conflicting"
+        : pr.localState?.mergeable === "mergeable"
+          ? "clean"
+          : "unknown";
+      const threads = pr.localState?.threads ?? [];
+      const ownerOffline = threads.length > 0 && threads.every((t) => t.instanceId && t.peerStatus && t.peerStatus !== "connected");
+      const observedFiles = pr.activity?.changedFiles ?? run?.changedFiles;
+      const filesTruncated = Boolean(pr.activity?.changedFilesTruncated);
+      const filesObserved = observedFiles !== undefined && !filesTruncated;
+      const changedFiles = observedFiles ?? [];
+      const alwaysHumanPatterns = policy.seats.alwaysHuman ?? [];
+      const blast = summarizeFactoryBlastRadius({
+        changedFiles,
+        additions: pr.activity?.size?.additions,
+        deletions: pr.activity?.size?.deletions,
+        alwaysHumanMatches: matchAlwaysHumanPaths(changedFiles, policy),
+        alwaysHumanPatterns,
       });
+      const computedRollback = classifyFactoryRollback({ changedFiles, body: pr.title });
+      const activityRollbackKind = pr.activity?.rollbackKind;
+      const rollbackRank: Record<FactoryRollback["kind"], number> = {
+        clean_revert: 0,
+        careful_migration: 1,
+        irreversible_ops: 2,
+      };
+      const effectiveRollbackKind: FactoryRollback["kind"] = activityRollbackKind
+        && rollbackRank[activityRollbackKind] > rollbackRank[computedRollback.kind]
+        ? activityRollbackKind
+        : computedRollback.kind;
+      const openFindings = pr.localState?.managedReview === "open_findings"
+        ? Math.max(1, pr.localState.openReviewFindings ?? 1)
+        : (run?.review.openBlockers ?? 0);
+      const runningTurn = Boolean(
+        threads.some((t) => t.running)
+        || (pr.localState?.agentRunning && pr.localState.managedReview !== "running")
+        || run?.status === "active",
+      );
+      const managedReviewRunning = pr.localState?.managedReview === "running";
+      const awaitingSpec = Boolean(run?.spec.required && !run.spec.approved && run.stage === "spec");
+      const awaitingCommit = Boolean(run?.seats && !run.seats.satisfied && run.headOid === run.seats.commitOid);
+      const awaitingApproval = awaitingSpec || awaitingCommit;
+      const queueEvicted = pr.localState?.mergeQueueState === "unmergeable" || pr.localState?.mergeQueueState === "removed";
+      const inMergeQueue = pr.localState?.mergeQueueState === "queued"
+        || pr.localState?.mergeQueueState === "group_checks_running"
+        || pr.localState?.mergeQueueState === "merging"
+        || Boolean(run?.queuedInMergeQueue);
+      const postMergeFailure = Boolean(run?.postMerge?.revertCommitOid);
+      const reviewCoverage = pr.localState?.reviewCoverage
+        ?? (pr.localState?.managedReview === "settled" && headOid
+          ? {
+            mode: "substantial" as const,
+            verdict: "covered" as const,
+            reasonCode: "exact_head" as const,
+            reason: "Managed review covers current head.",
+            reviewedHead: headOid,
+            currentHead: headOid,
+            judgedBy: "exact" as const,
+          }
+          : undefined);
+      let decision: FactoryQueueDecision;
+      if (inMergeQueue) {
+        decision = { bucket: "background", priority: 4, reasonLabel: "in merge queue" };
+      } else if (!pr.firstParty) {
+        decision = { bucket: "background", priority: 4, reasonLabel: "external PR" };
+      } else {
+        decision = classifyFactoryQueueBucket({
+          lifecycle: pr.lifecycle,
+          draft: pr.draft,
+          headOid,
+          checksHeadOid: headOid && checks !== "absent" ? headOid : undefined,
+          checks,
+          mergeableState,
+          reviewCoverage,
+          openFindings,
+          runningTurn,
+          managedReviewRunning,
+          ownerOffline,
+          alwaysHumanMatches: blast.alwaysHumanMatches,
+          rollbackKind: effectiveRollbackKind,
+          filesObserved,
+          awaitingApproval,
+          postMergeFailure,
+          queueEvicted,
+        });
+        if (filesTruncated && decision.bucket === "needs_you" && decision.reasonLabel === "files not inspected") {
+          decision = { bucket: "needs_you", priority: 0, reasonKind: "cant_undo", reasonLabel: "large diff (>100 files)" };
+        }
+      }
+
+      if (decision.bucket === "ready_to_land") {
+        queueReadyToLand.push({
+          number: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: headOid,
+          tag: "ready",
+          reason: decision.reasonLabel,
+        });
+      } else if (decision.bucket === "needs_you") {
+        const tag = pr.draft && decision.reasonKind === "needs_review"
+          ? "draft_ready"
+          : (decision.reasonKind ?? "needs_review");
+        if (tag === "cant_undo") queueCantUndoCount += 1;
+        else if (tag === "blocked") queueBlockedCount += 1;
+        else if (tag === "draft_ready") queueDraftReadyCount += 1;
+        else queueNeedsReviewCount += 1;
+        queueNeedsYou.push({
+          number: pr.number,
+          title: pr.title,
+          url: pr.url,
+          draft: pr.draft,
+          headSha: headOid,
+          tag,
+          reason: decision.reasonLabel,
+        });
+      } else {
+        queueBackgroundCount += 1;
+      }
     }
+
+    const queue = {
+      readyToLand: queueReadyToLand,
+      needsYou: queueNeedsYou,
+      backgroundCount: queueBackgroundCount,
+      summary: {
+        readyCount: queueReadyToLand.length,
+        cantUndoCount: queueCantUndoCount,
+        blockedCount: queueBlockedCount,
+        needsReviewCount: queueNeedsReviewCount,
+        draftReadyCount: queueDraftReadyCount,
+        backgroundCount: queueBackgroundCount,
+      },
+    };
 
     const openTodos = todos.filter((t) => t.status === "open");
     const decisionTodos = args.includeTodos === false
@@ -825,6 +978,7 @@ export function createFactoryAgentToolsHandler(
         },
         pullRequestCount: projection.pullRequests.length,
         truncated: projection.truncated,
+        queue,
         lanes,
         ...(decisionTodos !== undefined ? { todos: decisionTodos } : {}),
         ...(backlogTodos !== undefined ? { backlog: backlogTodos } : {}),

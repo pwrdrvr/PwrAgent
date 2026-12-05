@@ -1,6 +1,7 @@
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
   FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
 } from "@pwragent/shared/factory-proof";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
@@ -9,6 +10,9 @@ import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import {
   FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_LIST_SNOOZES_CHANNEL,
+  FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
@@ -30,6 +34,9 @@ import { requestShowThread } from "../window-show-thread";
 
 const channels = [
   FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_LIST_SNOOZES_CHANNEL,
+  FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
@@ -59,6 +66,9 @@ export function registerFactoryIpcHandlers(
     mergeFactoryPullRequest?(request: FactoryMergeRequest): Promise<FactoryMergeResult>;
     markFactoryPullRequestReady?(request: FactoryPullRequestAction): Promise<FactoryReadyResult>;
     readFactoryProjectsBatch?(request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult>;
+    listFactoryQueueSnoozes?(): Promise<FactoryQueueSnoozeRecord[]>;
+    snoozeFactoryPullRequest?(request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord>;
+    unsnoozeFactoryPullRequest?(request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }>;
     listFactoryProjects(includePinned?: boolean): Promise<FactoryProjectOption[]>;
   },
   admission?: Pick<FactoryAdmission, "command">,
@@ -109,6 +119,8 @@ export function registerFactoryIpcHandlers(
     [FACTORY_MERGE_PR_CHANNEL, "mergeFactoryPullRequest"],
     [FACTORY_READY_PR_CHANNEL, "markFactoryPullRequestReady"],
     [FACTORY_PROJECTS_BATCH_CHANNEL, "readFactoryProjectsBatch"],
+    [FACTORY_SNOOZE_PR_CHANNEL, "snoozeFactoryPullRequest"],
+    [FACTORY_UNSNOOZE_PR_CHANNEL, "unsnoozeFactoryPullRequest"],
   ] as const) {
     ipcMain.handle(channel, (event, request) => {
       if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
@@ -119,6 +131,14 @@ export function registerFactoryIpcHandlers(
       return owner[method](request);
     });
   }
+  ipcMain.handle(FACTORY_LIST_SNOOZES_CHANNEL, (event) => {
+    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
+      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+      throw new Error("Factory actions require the local operator window.");
+    }
+    if (!owner.listFactoryQueueSnoozes) return [];
+    return owner.listFactoryQueueSnoozes();
+  });
   ipcMain.handle(FACTORY_PROJECT_READ_CHANNEL, (event, request: unknown) => {
     if (!isTopFrame(event)
       || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {

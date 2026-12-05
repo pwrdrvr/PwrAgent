@@ -1173,6 +1173,8 @@ export type ArchivedMetadataObservation = {
 };
 
 export type ThreadListCacheState = {
+  /** Scoped cache entries that supplied a stack aggregate with deferred picker choices. */
+  stackChildren?: Map<string, ThreadListCacheState>;
   archived: boolean;
   forceRefresh?: boolean;
   requiresSuccessfulCodexRead?: boolean;
