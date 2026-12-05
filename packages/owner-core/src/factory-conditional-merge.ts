@@ -83,7 +83,7 @@ export function evaluateImmediateFactoryMergeGate(input: {
     !focus
     || focus.view !== "factory"
     || !focus.factory?.focusedPr
-    || (focus.factory.mode !== "board" && focus.factory.mode !== "walkthrough")
+    || (focus.factory.mode !== "queue" && focus.factory.mode !== "board" && focus.factory.mode !== "walkthrough")
   ) {
     return {
       allowed: false,

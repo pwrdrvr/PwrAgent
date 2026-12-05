@@ -7212,3 +7212,95 @@
 :root[data-motion="calm"] .factory-refresh-btn[data-busy="true"] svg {
   animation-iteration-count: 2;
 }
+
+/* ---------- Revert PR Modal (Factory v3) ---------- */
+
+.factory-revert-modal {
+  display: grid;
+  gap: 12px;
+}
+
+.factory-revert-modal__target {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+}
+
+.factory-revert-modal__target-title {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.factory-revert-modal__target-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.factory-revert-modal__safety {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  font-size: 12px;
+}
+
+.factory-revert-modal__safety[data-tone="ok"] {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.factory-revert-modal__safety[data-tone="warn"] {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.factory-revert-modal__safety svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.factory-revert-modal__safety p {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+}
+
+.factory-revert-modal__field {
+  display: grid;
+  gap: 6px;
+}
+
+.factory-revert-modal__field label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.factory-revert-modal__started {
+  display: grid;
+  gap: 10px;
+}
+
+.factory-revert-modal__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.factory-revert-modal__actions .button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

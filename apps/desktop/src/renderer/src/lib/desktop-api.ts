@@ -1,5 +1,6 @@
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
   FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
 } from "@pwragent/shared/factory-proof";
 import type {
@@ -106,6 +107,8 @@ import type {
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -1565,6 +1568,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   resolveThreadTodo?: (
     request: ResolveThreadTodoRequest,
   ) => Promise<ThreadTodoMutationResponse>;
+  resolveThreadTodosBatch?: (
+    request: ResolveThreadTodoBatchRequest,
+  ) => Promise<ResolveThreadTodoBatchResponse>;
   /** Merge or start-thread; start_review runs through the composer instead. */
   runThreadTodoAction?: (
     request: RunThreadTodoActionRequest,
@@ -1623,6 +1629,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFactoryWindow?: () => Promise<void>;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
   mergeFactoryPullRequest?: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
+  listFactoryQueueSnoozes?: () => Promise<FactoryQueueSnoozeRecord[]>;
+  snoozeFactoryPullRequest?: (request: FactoryQueueSnoozeRequest) => Promise<FactoryQueueSnoozeRecord>;
+  unsnoozeFactoryPullRequest?: (request: FactoryQueueUnsnoozeRequest) => Promise<{ removed: boolean }>;
   markFactoryPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
   readFactoryProjectsBatch?: (request: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;

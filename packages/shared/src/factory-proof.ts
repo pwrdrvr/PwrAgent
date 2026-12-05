@@ -283,3 +283,56 @@ export function buildFactoryBatchMergePlan(items: readonly FactoryBatchItem[]): 
   }
   return { eligible, held, summaryLine: `${eligible.length} merge · ${held.length} held${held.length ? ": " + [...reasons].join(", ") : ""}` };
 }
+
+/** Default Queue snooze horizon (24h). Snoozes wake early automatically whenever PR head advances. */
+export const DEFAULT_FACTORY_QUEUE_SNOOZE_MS = 24 * 60 * 60 * 1000;
+
+export interface FactoryQueueSnoozeRecord {
+  repositoryKey: string;
+  prNumber: number;
+  headOid: string;
+  snoozedUntil: number;
+  snoozedAt: number;
+}
+
+export interface FactoryQueueSnoozeRequest {
+  repositoryKey: string;
+  prNumber: number;
+  headOid: string;
+  /** Optional epoch ms expiry; defaults to `now + DEFAULT_FACTORY_QUEUE_SNOOZE_MS`. */
+  snoozedUntil?: number;
+}
+
+export interface FactoryQueueUnsnoozeRequest {
+  repositoryKey: string;
+  prNumber: number;
+}
+
+export function normalizeFactoryQueueSnoozeRepositoryKey(repositoryKey: string): string {
+  return repositoryKey.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\.git$/, "");
+}
+
+export function factoryQueueSnoozeKey(repositoryKey: string, prNumber: number): string {
+  return `${normalizeFactoryQueueSnoozeRepositoryKey(repositoryKey)}#${prNumber}`;
+}
+
+/**
+ * Pure active check for a persisted Queue snooze. Auto-expires when either
+ * `now >= snoozedUntil` or the PR's head OID advances past `record.headOid`,
+ * requiring zero SQLite writes on read or wake.
+ */
+export function isFactoryQueueSnoozeActive(
+  record: Pick<FactoryQueueSnoozeRecord, "headOid" | "snoozedUntil">,
+  currentHeadOid: string | undefined,
+  now: number,
+): boolean {
+  if (!Number.isFinite(record.snoozedUntil) || now >= record.snoozedUntil) return false;
+  if (
+    record.headOid.trim()
+    && currentHeadOid?.trim()
+    && record.headOid.trim().toLowerCase() !== currentHeadOid.trim().toLowerCase()
+  ) {
+    return false;
+  }
+  return true;
+}

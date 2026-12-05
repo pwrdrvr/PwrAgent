@@ -1,0 +1,234 @@
+import { describe, expect, it, vi } from "vitest";
+import { evaluateImmediateFactoryMergeGate } from "@pwragent/owner-core/factory-conditional-merge";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { isOperatorFocusFactory } from "@pwragent/shared/contracts/factory-tools";
+import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
+
+const HEAD_A = "a".repeat(40);
+const HEAD_B = "b".repeat(40);
+const BASE_SHA = "1".repeat(40);
+const REPO_SLUG = "northwind-labs/aster";
+const PROJECT_KEY = "directory:/example/aster";
+
+const project: FactoryProjectOption = {
+  key: PROJECT_KEY,
+  path: "/example/aster",
+  label: "Aster",
+  repositoryKey: `github.com/${REPO_SLUG}`,
+  origin: { owner: "northwind-labs", repository: "aster" },
+};
+
+describe("Director Voice Morning Decision Queue integration", () => {
+  it("read_factory_state returns structured Morning Decision Queue buckets (readyToLand vs needsYou with risk tags)", async () => {
+    const projection: FactoryProjectProjection = {
+      projectKey: PROJECT_KEY,
+      authority: { source: "local_owner_github", observedAt: 1_800_000_000_000 },
+      inventory: "observed",
+      repository: { host: "github.com", id: "R_aster", owner: "northwind-labs", name: "aster" },
+      truncated: false,
+      pullRequests: [
+        {
+          number: 518,
+          title: "Add health probe timeout",
+          url: `https://github.com/${REPO_SLUG}/pull/518`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved" },
+          localState: {
+            mergeable: "mergeable",
+            agentRunning: false,
+            snoozed: false,
+            settled: false,
+            openReviewFindings: 0,
+            reviewCoverage: {
+              verdict: "covered",
+              mode: "exact_head",
+              currentHead: HEAD_A,
+              reviewedHead: HEAD_A,
+              reasonCode: "exact_head",
+              reason: "Reviewed at head",
+              judgedBy: "exact",
+            },
+            threads: [],
+          },
+        },
+        {
+          number: 519,
+          title: "ALTER TABLE migrations for audit log",
+          url: `https://github.com/${REPO_SLUG}/pull/519`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_B, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "approved" },
+          localState: {
+            mergeable: "mergeable",
+            agentRunning: false,
+            snoozed: false,
+            settled: false,
+            openReviewFindings: 0,
+            reviewCoverage: {
+              verdict: "covered",
+              mode: "exact_head",
+              currentHead: HEAD_B,
+              reviewedHead: HEAD_B,
+              reasonCode: "exact_head",
+              reason: "Reviewed at head",
+              judgedBy: "exact",
+            },
+            threads: [],
+          },
+        },
+        {
+          number: 521,
+          title: "Fix retry jitter",
+          url: `https://github.com/${REPO_SLUG}/pull/521`,
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "failed", review: "review_required" },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, threads: [] },
+        },
+        {
+          number: 524,
+          title: "Draft: compact tool output",
+          url: `https://github.com/${REPO_SLUG}/pull/524`,
+          lifecycle: "open",
+          draft: true,
+          firstParty: true,
+          revision: { headOid: HEAD_A, baseOid: BASE_SHA },
+          activity: { checks: "passed", review: "review_required" },
+          localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, threads: [] },
+        },
+      ],
+    };
+
+    const focus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT_KEY,
+        repository: REPO_SLUG,
+        mode: "queue",
+        focusedPr: { number: 518, headSha: HEAD_A, title: "Add health probe timeout" },
+        queuePrNumbers: [518, 519, 521, 524],
+        queueSummary: {
+          readyCount: 1,
+          cantUndoCount: 1,
+          blockedCount: 1,
+          needsReviewCount: 1,
+          backgroundCount: 0,
+          readyPrNumbers: [518],
+          needsYouPrNumbers: [519, 521, 524],
+        },
+      },
+    };
+    expect(isOperatorFocusFactory(focus.factory)).toBe(true);
+
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [project],
+      readProject: async () => projection,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true }),
+      readFocus: () => ({ focus, receivedAt: 1_800_000_000_000 }),
+      sendUiCommand: vi.fn(),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      resolveDecisionAuthority: vi.fn(),
+      invokeFactoryAssessment: vi.fn(),
+      dispatchFollowUp: vi.fn(),
+      mergePullRequest: vi.fn(),
+    });
+
+    const response = await handler({
+      operation: "read_factory_state",
+      context: { now: 1_800_000_000_000 },
+      args: { projectKey: PROJECT_KEY },
+    });
+
+    expect(response.ok).toBe(true);
+    if (!response.ok) return;
+    const queue = response.data.queue as {
+      readyToLand: Array<{ number: number; tag: string }>;
+      needsYou: Array<{ number: number; tag: string }>;
+      summary: Record<string, number>;
+    };
+    expect(queue.readyToLand.map((item) => item.number)).toEqual([518]);
+    expect(queue.needsYou.map((item) => [item.number, item.tag])).toEqual([
+      [519, "cant_undo"],
+      [521, "blocked"],
+      [524, "draft_ready"],
+    ]);
+    expect(queue.summary).toEqual({
+      readyCount: 1,
+      cantUndoCount: 1,
+      blockedCount: 1,
+      needsReviewCount: 0,
+      draftReadyCount: 1,
+      backgroundCount: 0,
+    });
+  });
+
+  it("evaluateImmediateFactoryMergeGate accepts Factory v3 Queue focus while enforcing head/CI/review gates", () => {
+    const queueFocus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT_KEY,
+        repository: REPO_SLUG,
+        mode: "queue",
+        focusedPr: { number: 518, headSha: HEAD_A, baseSha: BASE_SHA, title: "Add health probe timeout" },
+      },
+    };
+    const allowed = evaluateImmediateFactoryMergeGate({
+      args: {
+        repository: REPO_SLUG,
+        prNumber: 518,
+        expectedHeadSha: HEAD_A,
+        confirmedPrNumber: 518,
+      },
+      focus: queueFocus,
+      livePr: {
+        repository: REPO_SLUG,
+        prNumber: 518,
+        lifecycle: "open",
+        draft: false,
+        headSha: HEAD_A,
+        checksHeadOid: HEAD_A,
+        checksState: "passed",
+        mergeableState: "clean",
+        independentReviewCoversHead: true,
+        openReviewBlockers: 0,
+      },
+      guards: { handsOff: false, mergeHeld: false, forgeAutomationPaused: false },
+    });
+    expect(allowed.allowed).toBe(true);
+
+    // Stale head is still refused even in Queue mode.
+    const refusedStale = evaluateImmediateFactoryMergeGate({
+      args: {
+        repository: REPO_SLUG,
+        prNumber: 518,
+        expectedHeadSha: HEAD_B,
+        confirmedPrNumber: 518,
+      },
+      focus: queueFocus,
+      livePr: {
+        repository: REPO_SLUG,
+        prNumber: 518,
+        lifecycle: "open",
+        draft: false,
+        headSha: HEAD_A,
+        checksHeadOid: HEAD_A,
+        checksState: "passed",
+        mergeableState: "clean",
+        independentReviewCoversHead: true,
+        openReviewBlockers: 0,
+      },
+      guards: { handsOff: false, mergeHeld: false, forgeAutomationPaused: false },
+    });
+    expect(refusedStale.allowed).toBe(false);
+    if (!refusedStale.allowed) expect(refusedStale.code).toBe("stale_head");
+  });
+});

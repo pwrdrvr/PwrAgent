@@ -365,7 +365,9 @@ export const OPERATOR_FOCUS_VIEWS = [
 export type OperatorFocusView = (typeof OPERATOR_FOCUS_VIEWS)[number];
 
 export const OPERATOR_FOCUS_FACTORY_MODES = [
+  "queue",
   "board",
+  "backlog",
   "prepare",
   "todos",
   "walkthrough",
@@ -383,6 +385,16 @@ export type OperatorFocusFactoryPr = {
   title?: string;
 };
 
+export type OperatorFocusFactoryQueueSummary = {
+  readyCount: number;
+  cantUndoCount: number;
+  blockedCount: number;
+  needsReviewCount: number;
+  backgroundCount: number;
+  readyPrNumbers?: number[];
+  needsYouPrNumbers?: number[];
+};
+
 export type OperatorFocusFactory = {
   projectKey?: string;
   repository?: string;
@@ -390,6 +402,7 @@ export type OperatorFocusFactory = {
   focusedPr?: OperatorFocusFactoryPr;
   focusedTodoId?: string;
   queuePrNumbers?: number[];
+  queueSummary?: OperatorFocusFactoryQueueSummary;
 };
 
 export type OperatorFocusThread = {

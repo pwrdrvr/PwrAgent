@@ -42,6 +42,9 @@ export interface FactoryQueueRuntimeEntry {
   ack?: boolean;
   method?: "squash" | "merge" | "rebase";
   snoozedHeadOid?: string;
+  snoozedUntil?: number;
+  /** Thread link created when the operator launched a Revert PR from a merged tombstone. */
+  revertThreadRef?: string;
 }
 
 export interface FactoryQueueItem {
@@ -439,15 +442,20 @@ function compareNeeds(a: FactoryQueueItem, b: FactoryQueueItem): number {
 export function effectiveQueueRuntimeEntry(
   item: Pick<FactoryQueueItem, "headOid">,
   rt: FactoryQueueRuntimeEntry | undefined,
+  now: number = Date.now(),
 ): FactoryQueueRuntimeEntry | undefined {
   if (!rt) return undefined;
-  if (
-    rt.phase === "snoozed"
-    && rt.snoozedHeadOid
-    && item.headOid
-    && rt.snoozedHeadOid !== item.headOid
-  ) {
-    return undefined;
+  if (rt.phase === "snoozed") {
+    if (rt.snoozedUntil !== undefined && now >= rt.snoozedUntil) {
+      return undefined;
+    }
+    if (
+      rt.snoozedHeadOid
+      && item.headOid
+      && rt.snoozedHeadOid.toLowerCase() !== item.headOid.toLowerCase()
+    ) {
+      return undefined;
+    }
   }
   return rt;
 }
@@ -460,6 +468,7 @@ export function partitionFactoryQueue(
   items: readonly FactoryQueueItem[],
   runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>,
   pinnedOrder?: readonly string[],
+  now: number = Date.now(),
 ): FactoryQueuePartition {
   const ready: FactoryQueueItem[] = [];
   const needs: FactoryQueueItem[] = [];
@@ -467,7 +476,7 @@ export function partitionFactoryQueue(
   const batchInputs: FactoryBatchItem[] = [];
 
   for (const item of items) {
-    const rt = effectiveQueueRuntimeEntry(item, runtime[item.id]);
+    const rt = effectiveQueueRuntimeEntry(item, runtime[item.id], now);
     const isTomb = isTombstonePhase(rt?.phase);
     // Keep tombstones in their section so rows never collapse under the pointer.
     if (item.section === "ready") {
@@ -549,6 +558,7 @@ export function nextOpenQueueItemId(
   railOrder: readonly FactoryQueueItem[],
   runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>,
   fromId: string,
+  now: number = Date.now(),
 ): string | undefined {
   if (railOrder.length === 0) return undefined;
   const idx = railOrder.findIndex((item) => item.id === fromId);
@@ -556,7 +566,7 @@ export function nextOpenQueueItemId(
   for (let offset = 0; offset < railOrder.length; offset++) {
     const candidate = railOrder[(start + offset) % railOrder.length]!;
     if (candidate.id === fromId) continue;
-    if (!isTombstonePhase(effectiveQueueRuntimeEntry(candidate, runtime[candidate.id])?.phase)) {
+    if (!isTombstonePhase(effectiveQueueRuntimeEntry(candidate, runtime[candidate.id], now)?.phase)) {
       return candidate.id;
     }
   }

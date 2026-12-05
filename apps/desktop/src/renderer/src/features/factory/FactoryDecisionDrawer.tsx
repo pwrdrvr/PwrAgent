@@ -153,6 +153,7 @@ export function FactoryDecisionDrawer(props: {
   onMarkReadySuccess?: () => void;
   onActionSent?: (action: FactoryPrActionKind, liveLabel: string) => void;
   onSnooze?: () => void;
+  onUnsnooze?: () => void;
   onAckChange?: (checked: boolean) => void;
   onMethodChange?: (method: "squash" | "merge" | "rebase") => void;
   onNextItem?: () => void;
@@ -749,7 +750,12 @@ export function FactoryDecisionDrawer(props: {
               tombLabel: "Snoozed until head changes",
             }));
           }}
+          onUnsnooze={() => {
+            if (props.onUnsnooze) props.onUnsnooze();
+            else setLocalRuntime((prev) => ({ ...prev, phase: "idle", snoozedHeadOid: undefined, snoozedUntil: undefined }));
+          }}
           onOpenThread={ownerThread?.threadRef ? () => open(ownerThread.threadRef) : undefined}
+          onOpenRevertThread={(threadRef) => open(threadRef)}
           onRecheck={handleRecheckEvidence}
           onNextItem={props.onNextItem}
           onRevertBrief={props.onRevertBrief}

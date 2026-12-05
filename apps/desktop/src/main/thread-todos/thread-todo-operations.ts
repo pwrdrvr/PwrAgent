@@ -5,6 +5,8 @@ import type {
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -219,6 +221,53 @@ export const localThreadTodoOperations = {
               : {}),
             ...(request.allowOpenItems === true ? { allowOpenItems: true } : {}),
           }),
+    };
+  },
+  resolveTodosBatch: (request: ResolveThreadTodoBatchRequest): ResolveThreadTodoBatchResponse => {
+    const rawItems = Array.isArray(request.items) ? request.items : [];
+    const regularItems: Array<{
+      id: string;
+      status: "done" | "dismissed";
+      resolution?: "handled_elsewhere" | "sent_here";
+      allowOpenItems?: boolean;
+    }> = [];
+    const resolvedReviews: ThreadTodoMutationResponse["todo"][] = [];
+    const failed: Array<{ id: string; error: string }> = [];
+
+    for (const item of rawItems) {
+      if (!item || typeof item.id !== "string" || !item.id.trim()) continue;
+      if (item.status !== "done" && item.status !== "dismissed") {
+        failed.push({ id: item.id, error: `Invalid batch status: ${String(item.status)}` });
+        continue;
+      }
+      if (item.id.startsWith("review:")) {
+        try {
+          resolvedReviews.push(
+            threadReviewTodo(getThreadReviewService().update(reviewResolveRequest(
+              item.id.slice("review:".length),
+              item.status === "done" ? "handled" : item.status,
+            ), "user")),
+          );
+        } catch (error) {
+          failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+        }
+        continue;
+      }
+      regularItems.push({
+        id: item.id,
+        status: item.status,
+        ...(isThreadTodoResolution(item.resolution) ? { resolution: item.resolution } : {}),
+        ...(item.allowOpenItems === true ? { allowOpenItems: true } : {}),
+      });
+    }
+
+    const batchResult = regularItems.length > 0
+      ? getThreadTodoService().resolveBatch(regularItems)
+      : { todos: [], failed: [] };
+    const allFailed = [...failed, ...batchResult.failed];
+    return {
+      todos: [...resolvedReviews, ...batchResult.todos],
+      ...(allFailed.length > 0 ? { failed: allFailed } : {}),
     };
   },
   runAction: async (

@@ -1,5 +1,6 @@
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
   FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
 } from "@pwragent/shared/factory-proof";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
@@ -158,6 +159,9 @@ import {
   FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_LIST_SNOOZES_CHANNEL,
+  FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
@@ -180,6 +184,8 @@ import type {
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -1013,6 +1019,7 @@ import {
   THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL,
   THREAD_TODOS_LIST_PROJECTS_CHANNEL,
   THREAD_TODOS_RESOLVE_CHANNEL,
+  THREAD_TODOS_RESOLVE_BATCH_CHANNEL,
   THREAD_TODOS_RUN_ACTION_CHANNEL,
   THREAD_PULL_REQUEST_MERGE_CHANNEL,
   THREAD_PULL_REQUEST_READ_MERGE_CHANNEL,
@@ -2955,6 +2962,9 @@ const desktopApi = Object.freeze({
   factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
   mergeFactoryPullRequest: (request: FactoryMergeRequest): Promise<FactoryMergeResult> => ipcRenderer.invoke(FACTORY_MERGE_PR_CHANNEL, request),
+  listFactoryQueueSnoozes: (): Promise<FactoryQueueSnoozeRecord[]> => ipcRenderer.invoke(FACTORY_LIST_SNOOZES_CHANNEL),
+  snoozeFactoryPullRequest: (request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord> => ipcRenderer.invoke(FACTORY_SNOOZE_PR_CHANNEL, request),
+  unsnoozeFactoryPullRequest: (request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }> => ipcRenderer.invoke(FACTORY_UNSNOOZE_PR_CHANNEL, request),
   markFactoryPullRequestReady: (request: FactoryPullRequestAction): Promise<FactoryReadyResult> => ipcRenderer.invoke(FACTORY_READY_PR_CHANNEL, request),
   readFactoryProjectsBatch: (request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> => ipcRenderer.invoke(FACTORY_PROJECTS_BATCH_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
@@ -3180,6 +3190,10 @@ const desktopApi = Object.freeze({
     request: ResolveThreadTodoRequest,
   ): Promise<ThreadTodoMutationResponse> =>
     await ipcRenderer.invoke(THREAD_TODOS_RESOLVE_CHANNEL, request),
+  resolveThreadTodosBatch: async (
+    request: ResolveThreadTodoBatchRequest,
+  ): Promise<ResolveThreadTodoBatchResponse> =>
+    await ipcRenderer.invoke(THREAD_TODOS_RESOLVE_BATCH_CHANNEL, request),
   runThreadTodoAction: async (
     request: RunThreadTodoActionRequest,
   ): Promise<ThreadTodoMutationResponse> =>

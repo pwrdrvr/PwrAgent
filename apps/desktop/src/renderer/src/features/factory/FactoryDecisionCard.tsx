@@ -48,7 +48,9 @@ export interface FactoryDecisionCardProps {
   onPauseRun?: () => void;
   onResumeRun?: () => void;
   onSnooze: () => void;
+  onUnsnooze?: () => void;
   onOpenThread?: () => void;
+  onOpenRevertThread?: (threadRef: string) => void;
   onRecheck: () => void;
   onNextItem?: () => void;
   onRevertBrief?: () => void;
@@ -98,7 +100,9 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     onPauseRun,
     onResumeRun,
     onSnooze,
+    onUnsnooze,
     onOpenThread,
+    onOpenRevertThread,
     onRecheck,
     onNextItem,
     onRevertBrief,
@@ -229,6 +233,7 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
   // 1. Landed / Merged result
   if (phase === "merged" || pr?.lifecycle === "merged") {
     const mergeSha = runtime?.mergeCommitSha?.slice(0, 7) ?? item.evidence?.mergeCommitOid?.slice(0, 7);
+    const revertThreadRef = runtime?.revertThreadRef;
     return (
       <section className="factory-decision-v3" data-kind="done" aria-label="Decision" aria-live="polite" data-testid="factory-decision-card">
         <div className="factory-decision-v3__eyebrow">Landed</div>
@@ -239,17 +244,72 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
             {mergeSha ? <> as <span className="factory-mono">{mergeSha}</span></> : null}
           </span>
         </div>
+        {revertThreadRef ? (
+          <div className="factory-decision-v3__effect" data-testid="factory-revert-receipt">
+            Revert PR thread started · stops at Human Review
+          </div>
+        ) : null}
         <div className="factory-decision-v3__secondary">
           {onNextItem ? (
             <button type="button" className="button button--ghost factory-btn--sm" onClick={onNextItem}>
               Next item <span className="factory-kbd" aria-hidden="true">J</span>
             </button>
           ) : null}
-          {onRevertBrief ? (
-            <button type="button" className="button button--ghost factory-btn--sm" onClick={onRevertBrief}>
+          {revertThreadRef && onOpenRevertThread ? (
+            <button
+              type="button"
+              className="button button--secondary factory-btn--sm"
+              data-testid="factory-open-revert-thread"
+              onClick={() => onOpenRevertThread(revertThreadRef)}
+            >
+              Open revert thread
+            </button>
+          ) : onRevertBrief ? (
+            <button
+              type="button"
+              className="button button--ghost factory-btn--sm"
+              data-testid="factory-revert-pr-trigger"
+              onClick={onRevertBrief}
+            >
               Revert PR
             </button>
           ) : null}
+        </div>
+      </section>
+    );
+  }
+
+  // 1b. Persisted Snooze result
+  if (phase === "snoozed") {
+    const snoozedHeadShort = runtime?.snoozedHeadOid?.slice(0, 7) ?? headShort;
+    return (
+      <section className="factory-decision-v3" data-kind="snoozed" aria-label="Decision" aria-live="polite" data-testid="factory-decision-card">
+        <div className="factory-decision-v3__eyebrow">Snoozed</div>
+        <EffectStrip
+          parts={[
+            snoozedHeadShort
+              ? <>Snoozed on <span className="factory-mono">{snoozedHeadShort}</span> · wakes automatically if head changes</>
+              : "Snoozed · wakes automatically if head changes",
+            "Persists across restarts",
+          ]}
+        />
+        <div className="factory-decision-v3__secondary">
+          {onUnsnooze ? (
+            <button
+              type="button"
+              className="button button--secondary factory-btn--sm"
+              data-testid="factory-decision-unsnooze"
+              onClick={onUnsnooze}
+            >
+              Unsnooze
+            </button>
+          ) : null}
+          {onNextItem ? (
+            <button type="button" className="button button--ghost factory-btn--sm" onClick={onNextItem}>
+              Next item <span className="factory-kbd" aria-hidden="true">J</span>
+            </button>
+          ) : null}
+          {openThreadButton}
         </div>
       </section>
     );

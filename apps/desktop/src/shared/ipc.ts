@@ -274,6 +274,7 @@ export const THREAD_REVIEWS_READ_AUTO_FIX_CHANNEL = "thread-reviews:read-auto-fi
 /** Don't auto-fix: turns Auto-fix off for one running review. */
 export const THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL = "thread-reviews:disarm-auto-fix";
 export const THREAD_TODOS_RESOLVE_CHANNEL = "thread-todos:resolve";
+export const THREAD_TODOS_RESOLVE_BATCH_CHANNEL = "thread-todos:resolve-batch";
 export const THREAD_TODOS_RUN_ACTION_CHANNEL = "thread-todos:run-action";
 export const THREAD_TODOS_LIST_PROJECTS_CHANNEL = "thread-todos:list-projects";
 export const THREAD_TODOS_SET_PROJECT_CHANNEL = "thread-todos:set-project";
@@ -1145,6 +1146,9 @@ export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-att
 
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
 export const FACTORY_MERGE_PR_CHANNEL = "factory:mergeFactoryPullRequest";
+export const FACTORY_LIST_SNOOZES_CHANNEL = "factory:list-snoozes";
+export const FACTORY_SNOOZE_PR_CHANNEL = "factory:snooze-pr";
+export const FACTORY_UNSNOOZE_PR_CHANNEL = "factory:unsnooze-pr";
 export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
 export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";

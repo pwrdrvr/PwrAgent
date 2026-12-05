@@ -191,6 +191,10 @@ function isPositiveSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function isOperatorFocusFactory(value: unknown): value is OperatorFocusFactory {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const candidate = value as Record<string, unknown>;
@@ -203,6 +207,33 @@ export function isOperatorFocusFactory(value: unknown): value is OperatorFocusFa
       !Array.isArray(candidate.queuePrNumbers)
       || candidate.queuePrNumbers.length > MAX_FACTORY_QUEUE_PRS
       || !candidate.queuePrNumbers.every((num) => isPositiveSafeInt(num))
+    ) {
+      return false;
+    }
+  }
+  if (candidate.queueSummary !== undefined) {
+    if (!candidate.queueSummary || typeof candidate.queueSummary !== "object" || Array.isArray(candidate.queueSummary)) {
+      return false;
+    }
+    const qs = candidate.queueSummary as Record<string, unknown>;
+    if (
+      !isNonNegativeSafeInt(qs.readyCount)
+      || !isNonNegativeSafeInt(qs.cantUndoCount)
+      || !isNonNegativeSafeInt(qs.blockedCount)
+      || !isNonNegativeSafeInt(qs.needsReviewCount)
+      || !isNonNegativeSafeInt(qs.backgroundCount)
+    ) {
+      return false;
+    }
+    if (
+      qs.readyPrNumbers !== undefined
+      && (!Array.isArray(qs.readyPrNumbers) || qs.readyPrNumbers.length > MAX_FACTORY_QUEUE_PRS || !qs.readyPrNumbers.every((num) => isPositiveSafeInt(num)))
+    ) {
+      return false;
+    }
+    if (
+      qs.needsYouPrNumbers !== undefined
+      && (!Array.isArray(qs.needsYouPrNumbers) || qs.needsYouPrNumbers.length > MAX_FACTORY_QUEUE_PRS || !qs.needsYouPrNumbers.every((num) => isPositiveSafeInt(num)))
     ) {
       return false;
     }

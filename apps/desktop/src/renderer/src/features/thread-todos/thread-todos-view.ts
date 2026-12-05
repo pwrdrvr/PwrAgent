@@ -1,4 +1,6 @@
 import type {
+  ResolveThreadTodoBatchItem,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   ThreadTodo,
@@ -10,6 +12,10 @@ import type {
   TodoBusyThread,
   TodoUnavailableInstance,
 } from "@pwragent/shared/contracts/thread-todos";
+import type {
+  StaleThreadTodoEntry,
+  ThreadTodoStalenessThreadContext,
+} from "@pwragent/shared/thread-todo-staleness";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import type { OperatorWait } from "../operator-requests/operator-waits";
 import type { OperatorQuestionTarget } from "../operator-requests/useOperatorRequests";
@@ -100,6 +106,19 @@ export type ThreadTodosView = {
     resolution?: ThreadTodoResolution,
     options?: ThreadTodoResolveOptions,
   ) => Promise<ThreadTodo | undefined>;
+  /** Batch resolve stale cards (1 local SQLite commit + owning peer routing). */
+  resolveBatch?: (
+    items: readonly ResolveThreadTodoBatchItem[],
+  ) => Promise<ResolveThreadTodoBatchResponse>;
+  /** Pre-loaded thread staleness context map (zero I/O, zero SQLite writes). */
+  threadStalenessByKey?: ReadonlyMap<string, ThreadTodoStalenessThreadContext>;
+  /** Operator "Keep active" override ids (local-only). */
+  keepActiveIds?: ReadonlySet<string>;
+  /** Mark a card as explicitly kept active so the stale scanner skips it. */
+  keepActive?: (todo: ThreadTodo) => void;
+  /** Precomputed stale ids & entries shared across rail badges, panel, and corner stack. */
+  staleIds?: ReadonlySet<string>;
+  staleEntries?: readonly StaleThreadTodoEntry[];
   /** Ticks or unticks one step of the card's checklist. */
   setItemChecked: (
     todo: ThreadTodo,

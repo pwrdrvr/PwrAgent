@@ -6,6 +6,9 @@ import type {
 import type {
   ThreadTodo,
   ListThreadTodosRequest,
+  ResolveThreadTodoBatchItem,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ThreadTodoMergeMethodPreferences,
   TodoBusyThread,
   TodoUnavailableInstance,
@@ -30,7 +33,8 @@ export type ThreadTodoRemoteRequest = <K extends ThreadTodoOperation>(
 
 export const FEDERATION_THREAD_TODO_METHODS = {
   listTodos: "threadTodos.list", listReviews: "threadReviews.list", updateReview: "threadReviews.update",
-  resolveTodo: "threadTodos.resolve", runAction: "threadTodos.runAction", listProjects: "threadTodos.listProjects",
+  resolveTodo: "threadTodos.resolve", resolveTodosBatch: "threadTodos.resolveBatch",
+  runAction: "threadTodos.runAction", listProjects: "threadTodos.listProjects",
   setItemChecked: "threadTodos.setItemChecked", setProject: "threadTodos.setProject",
   // Needs `thread_todo_access` on the owner; viewers offer the Access menu only there.
   setAccess: "threadTodos.setAccess",
@@ -56,6 +60,7 @@ export const FEDERATION_THREAD_TODO_CAPABILITIES: Record<string, FederationCapab
   [FEDERATION_THREAD_TODO_METHODS.snapshotFeed]: "thread_detail",
   [FEDERATION_THREAD_TODO_METHODS.updateReview]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.resolveTodo]: "turn_control",
+  [FEDERATION_THREAD_TODO_METHODS.resolveTodosBatch]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.setItemChecked]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.setProject]: "turn_control",
   [FEDERATION_THREAD_TODO_METHODS.setAccess]: "turn_control",
@@ -115,6 +120,9 @@ export class FederatedThreadTodoService {
   async request<K extends ThreadTodoOperation>(
     operation: K, input: ThreadTodoOperationRequest<K>, windowTarget?: FederationRemoteTarget,
   ): Promise<ThreadTodoOperationResponse<K>> {
+    if (operation === "resolveTodosBatch") {
+      return await this.resolveTodosBatch(input as ResolveThreadTodoBatchRequest, windowTarget) as ThreadTodoOperationResponse<K>;
+    }
     const request = { ...input } as Record<string, unknown>;
     const explicitTarget = request.federationTarget as FederationTarget | undefined;
     const explicitlyLocal = operation === "listDispatchEnvironments" && explicitTarget?.scope === "local";
@@ -276,5 +284,73 @@ export class FederatedThreadTodoService {
       ...(unavailableInstances.size ? { unavailableInstances: [...unavailableInstances.values()] } : {}),
       todos: combined,
     } as ThreadTodoOperationResponse<K>;
+  }
+
+  private async resolveTodosBatch(
+    input: ResolveThreadTodoBatchRequest,
+    windowTarget?: FederationRemoteTarget,
+  ): Promise<ResolveThreadTodoBatchResponse> {
+    const rawItems = Array.isArray(input.items) ? input.items : [];
+    const explicitTarget = input.federationTarget?.scope === "remote" ? input.federationTarget : undefined;
+    const localItems: ResolveThreadTodoBatchItem[] = [];
+    const remoteItems: Array<{ target: FederationRemoteTarget; item: ResolveThreadTodoBatchItem; originalId: string }> = [];
+
+    for (const item of rawItems) {
+      if (!item || typeof item.id !== "string" || !item.id.trim()) continue;
+      const addressed = parseRemoteThreadTodoId(item.id);
+      if (addressed) {
+        remoteItems.push({
+          target: { scope: "remote", instanceId: addressed.instanceId },
+          item: { ...item, id: addressed.id },
+          originalId: item.id,
+        });
+      } else if (explicitTarget ?? windowTarget) {
+        remoteItems.push({
+          target: (explicitTarget ?? windowTarget)!,
+          item,
+          originalId: item.id,
+        });
+      } else {
+        localItems.push(item);
+      }
+    }
+
+    const todos: ThreadTodo[] = [];
+    const failed: Array<{ id: string; error: string }> = [];
+
+    if (localItems.length > 0) {
+      const localResult = await this.options.local.resolveTodosBatch({ items: localItems });
+      todos.push(...localResult.todos);
+      if (localResult.failed?.length) failed.push(...localResult.failed);
+    }
+
+    if (remoteItems.length > 0) {
+      const remoteSettled = await Promise.all(remoteItems.map(async ({ target, item, originalId }) => {
+        try {
+          const response = await this.options.remote(target, "resolveTodo", {
+            id: item.id,
+            status: item.status,
+            ...(item.resolution ? { resolution: item.resolution } : {}),
+            ...(item.allowOpenItems ? { allowOpenItems: true } : {}),
+          });
+          return { ok: true as const, todo: projectTodo(response.todo, target) };
+        } catch (error) {
+          return {
+            ok: false as const,
+            id: originalId,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }));
+      for (const entry of remoteSettled) {
+        if (entry.ok) todos.push(entry.todo);
+        else failed.push({ id: entry.id, error: entry.error });
+      }
+    }
+
+    return {
+      todos,
+      ...(failed.length > 0 ? { failed } : {}),
+    };
   }
 }

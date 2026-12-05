@@ -19,6 +19,11 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
+import {
+  classifyFactoryQueueBucket,
+  classifyFactoryRollback,
+  type FactoryQueueInput,
+} from "@pwragent/shared/factory-proof";
 import type {
   FactoryLinkedThreadSummary,
   FactoryProjectOption,
@@ -765,10 +770,18 @@ export function createFactoryAgentToolsHandler(
       "Waiting": [],
       "Intake": [],
     };
+    const queueReadyToLand: Array<Record<string, unknown>> = [];
+    const queueNeedsYou: Array<Record<string, unknown>> = [];
+    let queueBackgroundCount = 0;
+    let queueCantUndoCount = 0;
+    let queueBlockedCount = 0;
+    let queueNeedsReviewCount = 0;
+    let queueDraftReadyCount = 0;
+
     for (const pr of projection.pullRequests.slice(0, limit)) {
       const lane = laneForPr(pr);
       const run = runByPr.get(pr.number);
-      lanes[lane]!.push({
+      const prSummary = {
         number: pr.number,
         title: pr.title,
         url: pr.url,
@@ -783,8 +796,84 @@ export function createFactoryAgentToolsHandler(
         agentRunning: pr.localState?.agentRunning ?? false,
         linkedThreads: pr.localState?.threads ?? [],
         conditionalMergeStatus: run?.conditionalMergeGate?.status,
+      };
+      lanes[lane]!.push(prSummary);
+
+      const headOid = pr.revision?.headOid ?? run?.headOid;
+      const checks: FactoryQueueInput["checks"] = pr.activity?.checks ?? "absent";
+      const mergeableState: FactoryPrMergeableState = pr.localState?.mergeable === "conflicting"
+        ? "conflicting"
+        : pr.localState?.mergeable === "mergeable"
+          ? "clean"
+          : "unknown";
+      const threads = pr.localState?.threads ?? [];
+      const ownerOffline = threads.length > 0 && threads.every((t) => t.instanceId && t.peerStatus && t.peerStatus !== "connected");
+      const rollback = classifyFactoryRollback({ changedFiles: [], body: pr.title });
+      const awaitingApproval = Boolean(
+        (run?.spec.required && !run.spec.approved)
+        || (run?.seats && !run.seats.satisfied),
+      );
+      const decision = classifyFactoryQueueBucket({
+        lifecycle: pr.lifecycle,
+        draft: pr.draft,
+        headOid,
+        checksHeadOid: checks === "passed" || checks === "failed" ? headOid : undefined,
+        checks,
+        mergeableState,
+        reviewCoverage: pr.localState?.reviewCoverage,
+        openFindings: pr.localState?.openReviewFindings ?? run?.review.openBlockers ?? 0,
+        runningTurn: pr.localState?.agentRunning ?? false,
+        managedReviewRunning: pr.localState?.managedReview === "running",
+        ownerOffline,
+        alwaysHumanMatches: [],
+        rollbackKind: rollback.kind,
+        awaitingApproval,
       });
+
+      if (decision.bucket === "ready_to_land") {
+        queueReadyToLand.push({
+          number: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: headOid,
+          tag: "ready",
+          reason: decision.reasonLabel,
+        });
+      } else if (decision.bucket === "needs_you") {
+        const tag = pr.draft && decision.reasonKind === "needs_review"
+          ? "draft_ready"
+          : (decision.reasonKind ?? "needs_review");
+        if (tag === "cant_undo") queueCantUndoCount += 1;
+        else if (tag === "blocked") queueBlockedCount += 1;
+        else if (tag === "draft_ready") queueDraftReadyCount += 1;
+        else queueNeedsReviewCount += 1;
+        queueNeedsYou.push({
+          number: pr.number,
+          title: pr.title,
+          url: pr.url,
+          draft: pr.draft,
+          headSha: headOid,
+          tag,
+          reason: decision.reasonLabel,
+        });
+      } else {
+        queueBackgroundCount += 1;
+      }
     }
+
+    const queue = {
+      readyToLand: queueReadyToLand,
+      needsYou: queueNeedsYou,
+      backgroundCount: queueBackgroundCount,
+      summary: {
+        readyCount: queueReadyToLand.length,
+        cantUndoCount: queueCantUndoCount,
+        blockedCount: queueBlockedCount,
+        needsReviewCount: queueNeedsReviewCount,
+        draftReadyCount: queueDraftReadyCount,
+        backgroundCount: queueBackgroundCount,
+      },
+    };
 
     const openTodos = todos.filter((t) => t.status === "open");
     const decisionTodos = args.includeTodos === false
@@ -825,6 +914,7 @@ export function createFactoryAgentToolsHandler(
         },
         pullRequestCount: projection.pullRequests.length,
         truncated: projection.truncated,
+        queue,
         lanes,
         ...(decisionTodos !== undefined ? { todos: decisionTodos } : {}),
         ...(backlogTodos !== undefined ? { backlog: backlogTodos } : {}),

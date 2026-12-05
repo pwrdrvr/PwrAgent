@@ -3,6 +3,10 @@ import {
   threadTodoBlockingItems,
   type ThreadTodo,
 } from "@pwragent/shared/contracts/thread-todos";
+import {
+  partitionThreadTodosByStaleness,
+  type ThreadTodoStalenessThreadContext,
+} from "@pwragent/shared/thread-todo-staleness";
 import type {
   FactoryDeliveryLoopCommand,
   FactoryDeliveryLoopIssueInput,
@@ -23,6 +27,10 @@ import { openExternalUrl } from "../../lib/open-external-url";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
+import { StaleTodosTray } from "../thread-todos/StaleTodosTray";
+import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
+
+const EMPTY_BACKLOG_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 import type { FactoryDeliveryLoopCommandOutcome } from "./FactoryDeliveryLoopPanel";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -162,6 +170,8 @@ export interface FactoryBacklogViewProps {
   onOpenThread: (reference: string) => void;
   onOpenDeliveryLoopSettings: () => void;
   onTodosRefresh?: () => void;
+  /** Optional loaded thread staleness context map (zero I/O, zero SQLite writes). */
+  threadStalenessByKey?: ReadonlyMap<string, ThreadTodoStalenessThreadContext>;
 }
 
 export function FactoryBacklogView(props: FactoryBacklogViewProps) {
@@ -183,6 +193,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     onOpenThread,
     onOpenDeliveryLoopSettings,
     onTodosRefresh,
+    threadStalenessByKey,
   } = props;
 
   const [filter, setFilter] = useState<BacklogSourceFilter>("all");
@@ -191,6 +202,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
+  const [staleBusy, setStaleBusy] = useState(false);
+  const [staleError, setStaleError] = useState<string>();
+  const { keepActiveIds, markKeepActive } = useStaleTodoKeepActiveIds();
   const fullAccessGate = useThreadTodoFullAccessGate({ desktopApi });
 
   const projectLabelByKey = useMemo(
@@ -198,14 +212,34 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     [projects],
   );
 
-  const rows = useMemo<UnifiedBacklogRow[]>(() => {
-    const list: UnifiedBacklogRow[] = [];
-
+  const backlogTodos = useMemo(() => {
+    const eligible: ThreadTodo[] = [];
     for (const card of todos) {
       if (card.status && card.status !== "open") continue;
       if (doneIds[card.id]) continue;
       // Merge-PR to-dos are handled directly in Queue; keep start_thread, send_message, and other to-dos here.
       if (card.action?.type === "merge_pull_request") continue;
+      const cardProject = card.targetProject ?? card.sourceProject;
+      const projectKey = cardProject?.key;
+      if (!preFiltered && scope !== "all" && projectKey && projectKey !== scope) continue;
+      eligible.push(card);
+    }
+    return eligible;
+  }, [doneIds, preFiltered, scope, todos]);
+
+  const stalenessPartition = useMemo(
+    () => partitionThreadTodosByStaleness(
+      backlogTodos,
+      threadStalenessByKey ?? EMPTY_BACKLOG_STALENESS_MAP,
+      { now: Date.now(), keepActiveIds },
+    ),
+    [backlogTodos, keepActiveIds, threadStalenessByKey],
+  );
+
+  const rows = useMemo<UnifiedBacklogRow[]>(() => {
+    const list: UnifiedBacklogRow[] = [];
+
+    for (const card of stalenessPartition.active) {
       const remoteInstanceId = card.federationTarget?.scope === "remote"
         ? card.federationTarget.instanceId
         : undefined;
@@ -219,7 +253,6 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       const cardProject = card.targetProject ?? card.sourceProject;
       const projectKey = cardProject?.key;
       const projectLabel = cardProject?.label ?? (projectKey ? projectLabelByKey.get(projectKey) : undefined);
-      if (!preFiltered && scope !== "all" && projectKey && projectKey !== scope) continue;
 
       const stopLine = stale
         ? `${hostLabel} is disconnected · Reconnect to act on its owning host`
@@ -337,7 +370,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     await fullAccessGate.gateRun(card, seen, run);
   }
 
-  async function resolveTodo(card: ThreadTodo, status: "done" | "dismissed") {
+  async function resolveTodo(card: ThreadTodo, status: "done" | "dismissed", allowOpenItems = false) {
     if (!desktopApi?.resolveThreadTodo || busyId) return;
     setBusyId(`todo:${card.id}`);
     setActionError("");
@@ -345,6 +378,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       await desktopApi.resolveThreadTodo({
         id: card.id,
         status,
+        ...(allowOpenItems ? { allowOpenItems: true } : {}),
         ...(card.federationTarget ? { federationTarget: card.federationTarget } : {}),
       });
       setDoneIds((prev) => ({ ...prev, [card.id]: true }));
@@ -538,6 +572,73 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           })
         )}
       </div>
+
+      {stalenessPartition.stale.length > 0 && (filter === "all" || filter === "todo") ? (
+        <StaleTodosTray
+          entries={stalenessPartition.stale}
+          busy={staleBusy}
+          error={staleError}
+          testId="factory-backlog-stale-tray"
+          getThreadTitle={(todo) => todo.threadTitle}
+          onTidyAll={() => {
+            if (!desktopApi?.resolveThreadTodosBatch && !desktopApi?.resolveThreadTodo) return;
+            setStaleBusy(true);
+            setStaleError(undefined);
+            void (async () => {
+              try {
+                const items = stalenessPartition.stale.map(({ todo, assessment }) => ({
+                  id: todo.id,
+                  status: assessment.suggestedResolution,
+                  allowOpenItems: true,
+                }));
+                if (desktopApi.resolveThreadTodosBatch) {
+                  const res = await desktopApi.resolveThreadTodosBatch({ items });
+                  const succeeded = new Set(res.todos.map((t) => t.id));
+                  if (succeeded.size > 0) {
+                    setDoneIds((prev) => {
+                      const next = { ...prev };
+                      for (const id of succeeded) next[id] = true;
+                      return next;
+                    });
+                  }
+                  if (res.failed?.length) {
+                    setStaleError(`Could not tidy ${res.failed.length} ${res.failed.length === 1 ? "card" : "cards"}: ${res.failed[0]!.error}`);
+                  }
+                } else {
+                  const succeeded: string[] = [];
+                  for (const item of items) {
+                    const card = stalenessPartition.stale.find((entry) => entry.todo.id === item.id)?.todo;
+                    await desktopApi.resolveThreadTodo!({
+                      id: item.id,
+                      status: item.status,
+                      allowOpenItems: true,
+                      ...(card?.federationTarget?.scope === "remote" ? { federationTarget: card.federationTarget } : {}),
+                    });
+                    succeeded.push(item.id);
+                  }
+                  setDoneIds((prev) => {
+                    const next = { ...prev };
+                    for (const id of succeeded) next[id] = true;
+                    return next;
+                  });
+                }
+                onTodosRefresh?.();
+              } catch (cause) {
+                setStaleError(formatFactoryError(cause, "Could not tidy stale to-dos."));
+              } finally {
+                setStaleBusy(false);
+              }
+            })();
+          }}
+          onMarkDone={(todo) => void resolveTodo(todo, "done", true)}
+          onDismiss={(todo) => void resolveTodo(todo, "dismissed")}
+          onKeepActive={(todo) => markKeepActive(todo.id)}
+          onOpenThread={(todo) => {
+            const url = threadTodoUrl(todo);
+            if (url) onOpenThread(url);
+          }}
+        />
+      ) : null}
 
       {fullAccessGate.fullAccessRiskDialog}
     </div>
