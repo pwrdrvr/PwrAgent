@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.5 - 2026-12-05
+
+- Claude Artifacts - See artifacts at the end of a turn and find them again in Details under Changes. Keep superseded reasoning out of paginated transcript history.
+- Thread Maintenance - Follow each parallel maintenance item in its own row with its current activity and elapsed time. Archive settled threads older than 1, 3, 7, or 30 days, and process bulk hibernation and archive faster.
+- Usage and Pricing - Load and render Usage Activity with less work, price new requests incrementally, and group Token Miser’s OpenAI Decisions usage under Token Miser capture.
+- Remote Viewers - Keep local agent runtime update notices scoped to the local app. Stabilize the sidebar when host data changes and preserve the order of Codex status updates.
+
 ## v1.6.4 - 2026-12-04
 
 - PDFs and Files - See covers for sent PDFs in transcripts across agent backends. Open sent PDFs in the Files window, including retained PDFs on Federation peers.
