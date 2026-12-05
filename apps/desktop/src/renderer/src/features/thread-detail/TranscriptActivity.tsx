@@ -42,6 +42,7 @@ import {
   TranscriptThreadToolActivity,
 } from "./TranscriptCommandOutput";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { TranscriptTime } from "./TranscriptTime";
 import { TranscriptDiff } from "./TranscriptDiff";
 import { TranscriptGuardianReview } from "./TranscriptGuardianReview";
 import { TranscriptImageGrid } from "./TranscriptImageTile";
@@ -256,14 +257,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
                 text={activityCopyText}
               />
               {entry.createdAt ? (
-                <time className="transcript-activity__time tooltip-target" dateTime={new Date(entry.createdAt).toISOString()} data-tooltip={new Date(entry.createdAt).toISOString()}>
-                  {new Intl.DateTimeFormat(undefined, {
-                    month: "short",
-                    day: "numeric",
-                    hour: "numeric",
-                    minute: "2-digit"
-                  }).format(entry.createdAt)}
-                </time>
+                <TranscriptTime className="transcript-activity__time" timestamp={entry.createdAt} />
               ) : null}
             </span>
           </>
@@ -283,14 +277,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
                 text={activityCopyText}
               />
               {entry.createdAt ? (
-                <time className="transcript-activity__time tooltip-target" dateTime={new Date(entry.createdAt).toISOString()} data-tooltip={new Date(entry.createdAt).toISOString()}>
-                  {new Intl.DateTimeFormat(undefined, {
-                    month: "short",
-                    day: "numeric",
-                    hour: "numeric",
-                    minute: "2-digit"
-                  }).format(entry.createdAt)}
-                </time>
+                <TranscriptTime className="transcript-activity__time" timestamp={entry.createdAt} />
               ) : null}
             </span>
           </>

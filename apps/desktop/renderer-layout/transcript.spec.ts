@@ -529,11 +529,16 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
       id: "commentary-4",
       role: "assistant" as const,
       phase: "commentary" as const,
+      // Answers carry no visible role label, so this note supplies the room
+      // below the pinned command toggle. Without it, collapsing the command
+      // reaches the end of the scroll range and the browser clamps scrollTop,
+      // which moves the toggle for a reason this test does not cover.
       text: "Final pass checking the sticky header unsticks naturally once scrolled past the turn and preserves collapse state across streaming.\n\n"
         + "Additional verification notes:\n"
         + "- Active turn work stays anchored beneath the user prompt across live updates and cold thread/read replay.\n"
         + "- Clicking a pinned disclosure header collapses it in place and immediately re-opening it keeps the toggle under the pointer.\n"
-        + "- Keyboard Tab navigation clears the sticky header stack without nudging pinned headers.",
+        + "- Keyboard Tab navigation clears the sticky header stack without nudging pinned headers.\n"
+        + "- Collapsing a long command card under the sticky header leaves the rows below it where they were.",
       turn: activeTurn,
     },
     {

@@ -9510,6 +9510,7 @@ button.stack-display__thread,
 
 .transcript-message__time {
   flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
   line-height: 1.2;
   text-align: right;
   white-space: nowrap;
@@ -34642,29 +34643,30 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   margin-top: 0;
 }
 
-/* Assistant commentary that follows other commentary in a work group. The
-   run's first message carries the label, so this one spends no line on a
-   header: its time and copy control sit at the top right and show on hover
-   or keyboard focus. */
-.transcript-message--run-continuation {
+/* An answer spends no line on an "Assistant" label (bb, orca, t3code and
+   Claude all leave it out). Its time and copy float in the gap under it and
+   show on hover or keyboard focus, clear of the controls a table, code block
+   or quote keeps at its top corner. */
+.transcript-message--quiet-header {
   position: relative;
 }
 
-.transcript-message--run-continuation > .transcript-message__header {
+.transcript-message--quiet-header > .transcript-message__header {
   position: absolute;
-  top: 4px;
+  top: calc(100% + 2px);
   inset-inline-end: 0;
+  z-index: 1;
   padding-inline-start: 8px;
   background: color-mix(in srgb, var(--bg-app) 92%, transparent);
   opacity: 0;
 }
 
-.transcript-message--run-continuation:hover > .transcript-message__header,
-.transcript-message--run-continuation:focus-within > .transcript-message__header {
+.transcript-message--quiet-header:hover > .transcript-message__header,
+.transcript-message--quiet-header:focus-within > .transcript-message__header {
   opacity: 1;
 }
 
-.transcript-message--run-continuation > .transcript-message__text {
+.transcript-message--quiet-header > .transcript-message__text {
   margin-top: 0;
 }
 
@@ -34679,7 +34681,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 /* Without hover the header stays in the flow, so its controls are reachable. */
 @media (hover: none) {
-  .transcript-message--run-continuation > .transcript-message__header {
+  .transcript-message--quiet-header > .transcript-message__header {
     position: static;
     justify-content: flex-end;
     padding-inline-start: 0;
@@ -34687,8 +34689,12 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
     opacity: 1;
   }
 
-  .transcript-message--run-continuation > .transcript-message__text {
+  .transcript-message--quiet-header > .transcript-message__text {
     margin-top: 4px;
+  }
+
+  .transcript-message__controls > .transcript-message__time {
+    opacity: 1;
   }
 }
 
@@ -34796,11 +34802,89 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   max-width: min(100%, 760px);
 }
 
+/* Centered, not baseline: an icon button holds no text, so on a baseline a
+   time beside one rode 3.5px above the label. */
 .transcript-message__header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.transcript-message__header:has(> .transcript-message__attribution--stacked) {
+  align-items: flex-start;
+}
+
+/* Your side of the transcript: rewind and copy float in the empty space
+   beside the bubble, show on hover or focus, and take no height. Near the
+   top of a tall bubble; centered on a one-line one. */
+.transcript-message--user,
+.transcript-message--injected,
+.transcript-message--user-media-only {
+  position: relative;
+}
+
+.transcript-message__controls {
+  position: absolute;
+  top: min(calc(50% - 13px), 9px);
+  inset-inline-end: calc(100% + 6px);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.transcript-message__controls > .transcript-message__time {
+  order: -1;
+  padding-inline-end: 2px;
+  opacity: 0;
+}
+
+.transcript-message:hover > .transcript-message__controls > .transcript-message__time,
+.transcript-message:focus-within > .transcript-message__controls > .transcript-message__time {
+  opacity: 1;
+}
+
+/* A message you typed tucks its time into its last line (see
+   TranscriptTuckedTime). The last paragraph ends with an invisible copy of
+   the label that reserves its width; the real time sits over that space. A
+   message that ends in something else (a list, code, a table) gives the
+   time a line of its own. */
+.transcript-message__tuck {
+  position: relative;
+}
+
+.transcript-message__tuck .thread-markdown > p:last-child::after {
+  content: var(--transcript-tucked-time);
+  display: inline-block;
+  padding-inline-start: 12px;
+  visibility: hidden;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.transcript-message__tuck:not(:has(.thread-markdown > p:last-child)) {
+  padding-bottom: 16px;
+}
+
+.transcript-message__time--tucked {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: calc((var(--transcript-text-size) * 1.6 - 14.4px) / 2);
+  line-height: 1.2;
+}
+
+.transcript-message__tuck:not(:has(.thread-markdown > p:last-child)) > .transcript-message__time--tucked {
+  bottom: 0;
+}
+
+/* A message you typed has no visible header, so its text starts at the
+   bubble's padding. */
+.transcript-message__tuck > .transcript-message__text,
+.transcript-message > .transcript-message__role--hidden ~ .transcript-message__text {
+  margin-top: 0;
 }
 
 .transcript-voice-context__toggle {
@@ -34963,13 +35047,10 @@ a.transcript-message__messaging-origin:focus-visible {
 }
 
 .transcript-message--assistant > .transcript-message__header .transcript-message__role {
+  font-size: 12px;
   font-weight: 500;
   text-transform: none;
   color: var(--text-muted);
-}
-
-.transcript-message--assistant > .transcript-message__header .transcript-message__time {
-  font-variant-numeric: tabular-nums;
 }
 
 .transcript-message--user > .transcript-message__header .transcript-message__role,
