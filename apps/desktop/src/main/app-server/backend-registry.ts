@@ -19328,7 +19328,6 @@ export class DesktopBackendRegistry {
     this.threadMcpConnections.clearSessionApprovals();
     this.headlessAutomation.revokeRegistrations();
     this.closed = true;
-    await this.closeBoundedCommandDecisionsUsageFn?.();
     await Promise.all(this.transcriptRepairs.values());
     this.threadDirectoryService.flushCodexEnvironmentActionLiveOutputsForShutdown();
     this.threadTurnQueue.close();
@@ -19480,6 +19479,11 @@ export class DesktopBackendRegistry {
       await this.tokenMiserStore?.flushAll();
     } catch (error) {
       failures.push({ name: "token-miser-replay", reason: error });
+    }
+    try {
+      await this.closeBoundedCommandDecisionsUsageFn?.();
+    } catch (error) {
+      failures.push({ name: "bounded-command-decisions-usage", reason: error });
     }
     if (failures.length > 0) {
       throw new AggregateError(

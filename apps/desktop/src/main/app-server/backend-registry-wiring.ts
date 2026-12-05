@@ -237,7 +237,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   // A marked folder stays marked; check the marker once per folder, not on
   // every ownership question maintenance asks.
   let fallbackOpenAIDecisionsUsageBatcher: OpenAIDecisionsUsageBatcher | undefined;
+  let boundedCommandDecisionsUsageClosed = false;
   const recordBoundedCommandDecisionsUsage: OpenAIDecisionsUsageRecorder = (params) => {
+    if (boundedCommandDecisionsUsageClosed) return;
     if (hasOpenAIDecisionsUsageRuntime()) {
       recordOpenAIDecisionsAttemptsUsage(params);
       return;
@@ -259,7 +261,11 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     ]);
   };
   const closeBoundedCommandDecisionsUsageFn = async (): Promise<void> => {
-    await fallbackOpenAIDecisionsUsageBatcher?.close();
+    boundedCommandDecisionsUsageClosed = true;
+    await Promise.all([
+      fallbackOpenAIDecisionsUsageBatcher?.close(),
+      flushPendingOpenAIDecisionsUsage(),
+    ]);
   };
   const markedWorktreeFolders = new Set<string>();
   const managedMaintenanceRoots = options?.managedWorktreeRoots

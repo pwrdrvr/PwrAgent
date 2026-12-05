@@ -842,10 +842,11 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       ],
       usage: { input_tokens: 100, output_tokens: 2, cached_tokens: 20 },
     }, { headers: { "x-request-id": `gate-req-${callSeq += 1}` } }));
+    const fixedNow = Date.UTC(2026, 10, 15, 12, 7, 30);
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
     try {
       const helper = internals.resolveBoundedCommandHelper(caller)!;
       if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: stateDb.raw.name });
-      const beforeAt = Date.now();
       const duringGates = await measureSqliteWrites(async () => {
         for (let i = 0; i < 3; i += 1) {
           await helper.enrich(capturedEvidence, new AbortController().signal);
@@ -875,8 +876,7 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       const sharedFlushed = await measureSqliteWrites(flushOpenAIDecisionsUsage);
       expect(sharedFlushed.writes.commits).toBe(1);
 
-      const afterAt = Date.now();
-      const activity = await store.readUsageActivity({ from: beforeAt - 60_000, to: afterAt + 60_000 });
+      const activity = await store.readUsageActivity({ from: fixedNow - 60_000, to: fixedNow + 60_000 });
       const gateRows = activity.rows.filter((row) => row.line.threadId === caller.threadId);
       expect(gateRows).toHaveLength(1);
       expect(gateRows[0]!.rollup).toMatchObject({ kind: "token-miser-capture", count: 5 });
@@ -887,7 +887,98 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
         outputTokens: 10,
       });
     } finally {
+      nowSpy.mockRestore();
       disposeOpenAIDecisionsRuntime();
+      http.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
+  it("flushes bounded-command decision usage after producers close and ignores post-close calls without arming timers", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-close-order.db"));
+    store = new SqliteOverlayStore(stateDb);
+    const inFlightGate = Promise.withResolvers<Response>();
+    let releaseProducerClose!: () => void;
+    const producerCloseGate = new Promise<void>((resolve) => { releaseProducerClose = resolve; });
+    registry = createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    });
+    const internals = registry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      boundedCommandCapture: { close(): Promise<void> | void };
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const originalCaptureClose = internals.boundedCommandCapture.close.bind(internals.boundedCommandCapture);
+    vi.spyOn(internals.boundedCommandCapture, "close").mockImplementation(async () => {
+      await producerCloseGate;
+      await originalCaptureClose();
+    });
+    const caller = { backend: "codex" as const, threadId: "gate-close-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-close-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "close-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    const postCloseGate = Promise.withResolvers<Response>();
+    const http = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => inFlightGate.promise)
+      .mockImplementationOnce(() => postCloseGate.promise);
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      const inFlightEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      // Start closing the registry while the producer is still open and a gate call is in flight.
+      const closePromise = registry.close();
+      await Promise.resolve();
+      // The in-flight gate settles BEFORE boundedCommandCapture finishes closing: its usage must flush on close.
+      inFlightGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 120, output_tokens: 3, cached_tokens: 10 },
+      }, { headers: { "x-request-id": "in-flight-close" } }));
+      await inFlightEnrich;
+      releaseProducerClose();
+      await closePromise;
+
+      const flushedLines = (await store.readThreadPricing(caller)).lines;
+      expect(flushedLines).toHaveLength(1);
+      expect(flushedLines[0]).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 120,
+        cachedInputTokens: 10,
+        outputTokens: 3,
+      });
+
+      // A late gate call after registry.close() must not create a batcher, arm a 60s timer, or write to SQLite.
+      const timersBefore = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 60_000).length;
+      const lateEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      postCloseGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 999, output_tokens: 9, cached_tokens: 0 },
+      }, { headers: { "x-request-id": "post-close" } }));
+      await lateEnrich;
+      const timersAfter = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 60_000).length;
+      expect(timersAfter).toBe(timersBefore);
+      expect((await store.readThreadPricing(caller)).lines).toHaveLength(1);
+    } finally {
+      setTimeoutSpy.mockRestore();
       http.mockRestore();
       settings.mockRestore();
       await service.closeCommandDiscovery();
