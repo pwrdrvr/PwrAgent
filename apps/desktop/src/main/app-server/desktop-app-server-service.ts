@@ -1331,6 +1331,12 @@ class DesktopAppServerService {
   private readonly factoryOrigins = new Map<string, { at: number; origin: Promise<FactoryOrigin | undefined> }>();
   private readonly factoryForgeCache = new FactoryForgeCache();
   private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
+  private readonly pendingFactoryReviewCoverageNotifications = new Map<string, {
+    projectKey: string;
+    prKey: string;
+    prNumber: number;
+  }>();
+  private factoryReviewCoverageNotifyQueued = false;
   private readonly pendingWakesCache = new ThreadPendingWakesCache(async (thread, options) =>
     await buildThreadPendingWakes(this.pendingWakeReaders(), thread, {
       ...options,
@@ -4223,8 +4229,9 @@ class DesktopAppServerService {
       },
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readLocalPrStates: (repository, pullRequests, now, project) => {
-        // One wait budget for Decision Model answers across the whole page.
-        const coverageWaitUntil = Date.now() + 6_000;
+        // One wait budget for Decision Model answers across the whole page;
+        // coverage-update re-reads return immediately without stalling on other pending PRs.
+        const coverageWaitUntil = project.waitForReviewCoverage ? Date.now() + 6_000 : 0;
         let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
         try {
           registry = getDesktopBackendRegistry();
@@ -4281,6 +4288,12 @@ class DesktopAppServerService {
             anchor: request.anchor,
             agentRunning: request.agentRunning,
             waitUntil: coverageWaitUntil,
+            onSettledKey: `factory:${project.projectKey}`,
+            onSettled: () => this.notifyFactoryReviewCoverageUpdated({
+              projectKey: project.projectKey,
+              prKey: request.prKey,
+              prNumber: request.prNumber,
+            }),
             ...this.reviewCoverageThreads(request.prKey, request.threads),
           }),
         });
@@ -4361,6 +4374,45 @@ class DesktopAppServerService {
       log: (message, fields) => appServerLog.debug(message, fields),
     });
     return this.factoryReviewCoverageRuntime;
+  }
+
+  private notifyFactoryReviewCoverageUpdated(params: {
+    projectKey: string;
+    prKey: string;
+    prNumber: number;
+  }): void {
+    if (!this.factoryReviewCoverageRuntime) return;
+    const key = `${params.projectKey}\0${params.prKey}`;
+    this.pendingFactoryReviewCoverageNotifications.set(key, params);
+    if (this.factoryReviewCoverageNotifyQueued) return;
+    this.factoryReviewCoverageNotifyQueued = true;
+    queueMicrotask(() => {
+      this.factoryReviewCoverageNotifyQueued = false;
+      const batch = [...this.pendingFactoryReviewCoverageNotifications.values()];
+      this.pendingFactoryReviewCoverageNotifications.clear();
+      if (batch.length === 0 || !this.factoryReviewCoverageRuntime) return;
+      let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+      try {
+        registry = getDesktopBackendRegistry();
+      } catch {
+        return;
+      }
+      for (const entry of batch) {
+        void registry.publishLocalEvent({
+          backend: "codex",
+          notification: {
+            method: "factory/reviewCoverage/updated",
+            params: entry,
+          },
+        }).catch((error: unknown) => {
+          appServerLog.debug("failed to publish factory review coverage update", {
+            projectKey: entry.projectKey,
+            prKey: entry.prKey,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+    });
   }
 
   private async readFactoryFederatedThreads(): Promise<NavigationThreadSummary[]> {
@@ -10641,6 +10693,8 @@ class DesktopAppServerService {
     this.prReviewOfferUnsubscribe = undefined;
     this.prReviewOfferCoordinator?.close();
     this.prReviewOfferCoordinator = undefined;
+    this.pendingFactoryReviewCoverageNotifications.clear();
+    this.factoryReviewCoverageRuntime = undefined;
     this.prStatusWatchCoordinator = undefined;
     this.sandboxerPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();
@@ -10834,6 +10888,7 @@ class DesktopAppServerService {
           // which leaves the PR's cards alone, and lands as a re-evaluation.
           agentRunning: false,
           waitUntil: Date.now(),
+          onSettledKey: "pr-review-offer",
           onSettled: () => this.prReviewOfferCoordinator?.reevaluate([prKey]),
           ...this.reviewCoverageThreads(prKey, [thread]),
         });

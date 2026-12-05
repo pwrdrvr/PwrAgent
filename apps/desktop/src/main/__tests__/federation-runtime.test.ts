@@ -2536,12 +2536,18 @@ describe("DesktopFederationRuntime", () => {
     runtime.forwardLocalBackendEvent({ backend: "codex", notification: { method: "thread/start/pending", params: {
       phase: "starting", start: { startId: "local-start", backend: "codex", title: "Local start", submittedAt: 1000 },
     } } });
+    runtime.forwardLocalBackendEvent({ backend: "codex", notification: { method: "factory/reviewCoverage/updated", params: {
+      projectKey: "directory:/example/aster", prKey: "github.com/northwind-labs/aster#10", prNumber: 10,
+    } } });
     runtime.forwardLocalBackendEvent({ backend: "codex", notification: { method: "thread/started", params: {
       threadId: "created-thread",
     } } });
     expect(forwarded.length).toBeGreaterThan(0);
     expect(forwarded).not.toContainEqual(expect.objectContaining({
       params: expect.objectContaining({ notification: expect.objectContaining({ method: "thread/start/pending" }) }),
+    }));
+    expect(forwarded).not.toContainEqual(expect.objectContaining({
+      params: expect.objectContaining({ notification: expect.objectContaining({ method: "factory/reviewCoverage/updated" }) }),
     }));
   });
 

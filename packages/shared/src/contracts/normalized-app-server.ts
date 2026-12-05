@@ -2497,6 +2497,20 @@ export type StarMapIntakeStatusNotification = {
   };
 };
 
+/**
+ * A Factory review-coverage Decision Model answer that a board read reported
+ * as pending has settled. Local Factory windows re-read that project's
+ * inventory without waiting for a manual refresh.
+ */
+export type FactoryReviewCoverageUpdatedNotification = {
+  method: "factory/reviewCoverage/updated";
+  params: {
+    projectKey: string;
+    prKey: string;
+    prNumber: number;
+  };
+};
+
 export type AppServerMcpElicitationAction = "accept" | "decline" | "cancel";
 
 export type AppServerMcpElicitationSchema = {
@@ -3880,4 +3894,5 @@ export type AppServerNotification =
   | FederationShortNamesChangedNotification
   | StarMapArrangementChangedNotification
   | StarMapIntakeStatusNotification
+  | FactoryReviewCoverageUpdatedNotification
   | AppServerPendingRequestNotification;
