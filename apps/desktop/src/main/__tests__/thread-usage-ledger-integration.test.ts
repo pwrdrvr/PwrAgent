@@ -1076,18 +1076,16 @@ describe("DesktopBackendRegistry", () => {
       },
     } as AgentEvent);
 
-    // The accumulated stream lands first: the store stops summing once a row
-    // is terminal, so a delta written after the completion is under-counted.
-    expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(2);
+    // The accumulated stream is absorbed into the terminal completion write so
+    // the full output and terminal status land in one sqlite commit without
+    // draining unrelated threads' coalescing buffers.
+    expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(1);
     expect(upsertThreadToolInvocation.mock.calls[0]?.[0]).toMatchObject({
       invocation: {
         itemId: "cmd-1",
         outputChars: deltas.reduce((sum, delta) => sum + delta.length, 0),
-        status: "in_progress",
+        status: "completed",
       },
-    });
-    expect(upsertThreadToolInvocation.mock.calls[1]?.[0]).toMatchObject({
-      invocation: { itemId: "cmd-1", status: "completed" },
     });
 
     await registry.close();

@@ -1688,6 +1688,63 @@ export class TokenMiserStore {
     }, "stopped");
   }
 
+  /**
+   * Close replay tracking for a batch of gates in one exclusive SQLite
+   * transaction, under the same per-object locks as ordinary updates.
+   */
+  async stopReplayTrackingBatch(params: {
+    objectIds: readonly string[];
+    stoppedAt?: number;
+  }): Promise<TokenMiserObjectMetadata[]> {
+    const objectIds = [...new Set(params.objectIds)];
+    if (objectIds.length === 0) return [];
+    const stoppedAt = params.stoppedAt ?? Date.now();
+    const previous = objectIds.flatMap((id) => this.updateLocks.get(id) ?? []);
+    const changed: TokenMiserObjectMetadata[] = [];
+    const batch = Promise.allSettled(previous).then(async () => {
+      this.storage.runExclusive(() => {
+        for (const id of objectIds) {
+          const row = this.readPersistedMetadata(id);
+          if (!row) {
+            this.replayUpdates.delete(id);
+            continue;
+          }
+          const current = mergeReplayUpdate(row, this.replayUpdates.get(id));
+          if (
+            current.replayTrackingVersion !== 2
+            || current.replayTrackingStoppedAt !== undefined
+          ) {
+            continue;
+          }
+          const metadata: TokenMiserObjectMetadata = {
+            ...current,
+            replayTrackingStoppedAt: stoppedAt,
+          };
+          this.writeMetadata(metadata);
+          changed.push(metadata);
+        }
+      });
+      for (const entry of changed) {
+        this.replayUpdates.delete(entry.objectId);
+        for (const notify of this.pricingListeners.get(entry.threadId) ?? []) {
+          notify(entry.objectId);
+        }
+      }
+      for (const entry of changed) {
+        await this.options.onMetadataUpdated?.(entry, "stopped");
+      }
+    });
+    for (const id of objectIds) this.updateLocks.set(id, batch);
+    try {
+      await batch;
+      return changed;
+    } finally {
+      for (const id of objectIds) {
+        if (this.updateLocks.get(id) === batch) this.updateLocks.delete(id);
+      }
+    }
+  }
+
   /** Restore one page under the same locks as ordinary replay updates. */
   async restoreReplayTracking(params: {
     objectIds: readonly string[];

@@ -829,9 +829,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         onMetadataUpdated: async (metadata, reason) => {
           if (reason === "retrieval") ports.tokenMiserDiagnostics?.recordRetrieval(metadata);
           ports.rememberActiveTokenMiserReplayEntry(metadata);
-          // Restoring a past compaction only closes replay tracking. The
-          // historical view owns any accounting backfill for that gate.
-          if (reason === "restore-stop") return;
+          // Restoring or stopping replay tracking only closes replay counting
+          // (not rendered on gate cards or usage lines). Flushing only commits
+          // replay deltas that were already queued when reason === "replay".
+          if (reason === "restore-stop" || reason === "stopped" || reason === "flushed") {
+            return;
+          }
           ports.rememberPendingTokenMiserInterception(metadata);
           // A replay-counter write changes nothing the gate card or its usage
           // line renders, and it fires once per active gate per model
@@ -839,7 +842,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           // single usage event into N pricing reads and 2N notifications;
           // `recordTokenMiserParentModelRequest` already emits once for the
           // whole batch.
-          if (reason === "replay" || reason === "flushed") {
+          if (reason === "replay") {
             return;
           }
           try {
@@ -1855,6 +1858,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         get markThreadToolInvocationNoisy() { return overlayStore.markThreadToolInvocationNoisy?.bind(overlayStore); },
         get readRecentThreadToolInvocations() { return overlayStore.readRecentThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocation() { return overlayStore.upsertThreadToolInvocation?.bind(overlayStore); },
+        get upsertThreadToolInvocations() { return overlayStore.upsertThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocationAlert() { return overlayStore.upsertThreadToolInvocationAlert?.bind(overlayStore); },
       },
       pullRequests: {
