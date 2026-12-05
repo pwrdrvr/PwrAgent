@@ -15,6 +15,8 @@ minimumReleaseAgeExclude:
   - 'glob@14.0.2'
   - 'minimatch@11.0.1'
   - 'path-scurry@3.0.0'
+  # GHSA-3924-r96c-gp9w security fix, published 2026-11-30.
+  - 'minimatch@11.0.10'
   # Security updates for GHSA-ghv9-86vm-4v8m, GHSA-w3gc-668g-rf8f,
   # and GHSA-25mm-r35j-6hgm, published 2026-11-29 and 2026-11-30.
   - 'cross-spawn@7.1.2'
@@ -197,7 +199,7 @@ overrides:
   "ip-address": "10.7.4"
   "js-yaml": "4.3.2"
   "katex@<0.18.2": "0.18.2"
-  "minimatch": "11.0.8"
+  "minimatch": "11.0.10"
   "postcss": "8.5.23"
   "prosemirror-model": "1.25.9"
   "prosemirror-view": "1.42.3"

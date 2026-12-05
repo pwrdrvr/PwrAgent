@@ -182,7 +182,7 @@ overrides:
   ip-address: 10.7.4
   js-yaml: 4.3.2
   katex@<0.18.2: 0.18.2
-  minimatch: 11.0.8
+  minimatch: 11.0.10
   postcss: 8.5.23
   prosemirror-model: 1.25.9
   prosemirror-view: 1.42.3
@@ -4839,8 +4839,8 @@ packages:
     resolution: {integrity: sha512-I9jwMn07Sy/IwOj3zVkVik2JTvgpaykDZEigL6Rx6N9LbMywwUSMtxET+7lVoDLLd3O3IXwJwvuuns8UB/HeAg==}
     engines: {node: '>=4'}
 
-  minimatch@11.0.8:
-    resolution: {integrity: sha512-nFQuYSTVrGvysVBps5Ih+0BdnYFN/Cj3C816r6+p7yK+FHrVLGE4O4N9AFwykrlNlvM2HYt+Rad1Uiro6h88Ig==}
+  minimatch@11.0.10:
+    resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
     engines: {node: 20 || >=22}
 
   minimist@1.2.8:
@@ -6561,12 +6561,12 @@ snapshots:
     dependencies:
       commander: 5.1.0
       glob: 7.2.3(patch_hash=a3adbd52146b551c396de60757d254b6a90c1f4dec601cb652096ca65ca0a617)
-      minimatch: 11.0.8
+      minimatch: 11.0.10
 
   '@electron/asar@4.3.3':
     dependencies:
       glob: 14.0.6
-      minimatch: 11.0.8
+      minimatch: 11.0.10
 
   '@electron/fuses@1.8.0':
     dependencies:
@@ -6638,7 +6638,7 @@ snapshots:
       debug: 4.4.3(supports-color@7.2.0)
       dir-compare: 4.2.0(patch_hash=c710b5253a5a38b5f100c39da679af788635c08dafbb94f46079142420c372c6)
       fs-extra: 11.4.1
-      minimatch: 11.0.8
+      minimatch: 11.0.10
       plist: 3.1.0
     transitivePeerDependencies:
       - supports-color
@@ -6743,7 +6743,7 @@ snapshots:
     dependencies:
       '@eslint/object-schema': 3.0.5
       debug: 4.4.3(supports-color@7.2.0)
-      minimatch: 11.0.8
+      minimatch: 11.0.10
     transitivePeerDependencies:
       - supports-color
 
@@ -7759,7 +7759,7 @@ snapshots:
   '@tufjs/models@5.0.0(patch_hash=cda0010163043e933ba6f86a04f2852496a944bf384d5bae3cea219e226ff6dc)':
     dependencies:
       '@tufjs/canonical-json': 2.0.0
-      minimatch: 11.0.8
+      minimatch: 11.0.10
 
   '@types/aria-query@5.0.4': {}
 
@@ -8047,7 +8047,7 @@ snapshots:
       '@typescript-eslint/types': 8.74.0
       '@typescript-eslint/visitor-keys': 8.74.0
       debug: 4.4.3(supports-color@7.2.0)
-      minimatch: 11.0.8
+      minimatch: 11.0.10
       semver: 7.8.5
       tinyglobby: 0.2.17
       ts-api-utils: 2.5.0(typescript@6.0.3)
@@ -8289,7 +8289,7 @@ snapshots:
       js-yaml: 4.3.2
       json5: 2.2.3
       lazy-val: 1.0.5
-      minimatch: 11.0.8
+      minimatch: 11.0.10
       pkijs: 3.4.0
       plist: 3.1.0
       proper-lockfile: 4.1.2
@@ -8878,7 +8878,7 @@ snapshots:
 
   dir-compare@4.2.0(patch_hash=c710b5253a5a38b5f100c39da679af788635c08dafbb94f46079142420c372c6):
     dependencies:
-      minimatch: 11.0.8
+      minimatch: 11.0.10
       p-limit: 3.1.0
 
   discord-api-types@0.38.50: {}
@@ -9185,7 +9185,7 @@ snapshots:
       imurmurhash: 0.1.4
       is-glob: 4.0.3
       json-stable-stringify-without-jsonify: 1.0.1
-      minimatch: 11.0.8
+      minimatch: 11.0.10
       natural-compare: 1.4.0
       optionator: 0.9.4
     optionalDependencies:
@@ -9318,7 +9318,7 @@ snapshots:
 
   filelist@1.0.6:
     dependencies:
-      minimatch: 11.0.8
+      minimatch: 11.0.10
 
   finalhandler@2.1.1(supports-color@7.2.0):
     dependencies:
@@ -9442,7 +9442,7 @@ snapshots:
 
   glob@14.0.6:
     dependencies:
-      minimatch: 11.0.8
+      minimatch: 11.0.10
       minipass: 7.1.3
       path-scurry: 3.0.0
 
@@ -9451,7 +9451,7 @@ snapshots:
       fs.realpath: 1.0.0
       inflight: 1.0.6
       inherits: 2.0.4
-      minimatch: 11.0.8
+      minimatch: 11.0.10
       once: 1.4.0
       path-is-absolute: 1.0.1
 
@@ -10663,7 +10663,7 @@ snapshots:
 
   min-indent@1.0.1: {}
 
-  minimatch@11.0.8:
+  minimatch@11.0.10:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.0
       brace-expansion: 5.0.12
