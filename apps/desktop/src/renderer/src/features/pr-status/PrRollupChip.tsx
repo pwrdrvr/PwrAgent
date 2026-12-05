@@ -36,7 +36,7 @@ import { readCachedStack, stackOwnerInstanceId } from "../stacks/stack-detail-ca
 import { useSelectedStackDetails } from "../stacks/useSelectedStackDetails";
 import { StackHeading, StackLayerMeta, StackNode, StackTrunk } from "../stacks/StackBody";
 import { describeStackLayerHealth, groupStackRollup, knownPrStatus, stackLayerReadiness, stackMembershipForPr } from "../stacks/stack-pr-data";
-import { PrChip } from "./PrChip";
+import { PrChip, PrChipDraftBar, PrChipFace, prChipRepoPrefix } from "./PrChip";
 import { PrCardActions } from "./PrCardActions";
 import { PrStatusCard } from "./PrStatusCard";
 import { placeRollupPopover } from "./pr-rollup-popover-placement";
@@ -45,6 +45,7 @@ import {
   prStatusLabel,
   resolveLifecycleState,
   resolvePrChipPresentation,
+  resolvePrChipQueueBadge,
 } from "./pr-chip-state";
 import { prBranchBehindLabel, type PrBranchDrift } from "./pr-branch-drift";
 import {
@@ -604,8 +605,9 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const dotRef = presentation?.hasFailingChecksStillRunning ? statusPulseRef : undefined;
 
   const renderRow = (pr: PrSummary, index: number, member?: CompactStackMembership) => {
-    const label = prNumberLabel(pr, repoPrefixed.has(pr.url)
-      || props.needsRepoPrefix?.(pr, listPrs) === true);
+    const showRowRepoPrefix = repoPrefixed.has(pr.url)
+      || props.needsRepoPrefix?.(pr, listPrs) === true;
+    const label = prNumberLabel(pr, showRowRepoPrefix);
     const lifecycle = resolveLifecycleState(pr);
     const behind = lifecycle !== "merged" && props.branchDrift?.prKey === buildPullRequestStatusKey(pr)
       ? prBranchBehindLabel(props.branchDrift)
@@ -703,16 +705,14 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
           ].join(" ")}
           onClick={openRow}
         >
-          {member ? null : <span
-            className="pr-chip__dot"
-            ref={rowPresentation?.hasFailingChecksStillRunning ? statusPulseRef : undefined}
-          />}
-          <span className="pr-chip__label">{label}</span>
-          {rowWaitingForCi ? (
-            <span className="pr-chip__watch">
-              <EyeIcon size={12} />
-            </span>
-          ) : null}
+          <PrChipFace
+            label={label}
+            repoPrefix={prChipRepoPrefix(label, showRowRepoPrefix)}
+            pulse={rowPresentation?.hasFailingChecksStillRunning === true}
+            queueBadge={isHeld ? undefined : resolvePrChipQueueBadge(pr)}
+            watchingCi={rowWaitingForCi}
+            hideDot={Boolean(member)}
+          />
           {props.onDetach ? (
             <span
               className="pr-chip__detach"
@@ -725,6 +725,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
               <CloseIcon size={11} aria-hidden="true" />
             </span>
           ) : null}
+          {rowPresentation?.isDraft ? <PrChipDraftBar /> : null}
         </span>
       </li>
     );

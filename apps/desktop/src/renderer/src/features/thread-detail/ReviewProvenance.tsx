@@ -13,9 +13,8 @@ import { BranchIcon } from "../../icons/BranchIcon";
 import { CommitIcon } from "../../icons/CommitIcon";
 import { FolderIcon } from "../../icons/FolderIcon";
 import { WorktreeIcon } from "../../icons/WorktreeIcon";
-import { useLivePullRequest } from "../../lib/pull-request-links";
 import { CopyableThreadChip } from "../navigation/ThreadMetaChips";
-import { PrChip } from "../pr-status/PrChip";
+import { PullRequestLinkChip } from "../pr-status/PullRequestLinkChip";
 
 type ReviewProvenanceProps = {
   context: AppServerReviewContext;
@@ -119,21 +118,9 @@ function ReviewPullRequestChip(props: {
     () => ({ ...props.pullRequest, state: "unknown" }),
     [props.pullRequest],
   );
-  const pullRequest = useLivePullRequest(fallback);
-  return (
-    <PrChip
-      pr={pullRequest}
-      showRepoPrefix
-      onOpen={openPullRequest}
-    />
-  );
-}
-
-function openPullRequest(url: string): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  window.open(url, "_blank", "noopener,noreferrer");
+  // The transcript's own PR chip: live status even for a PR no thread has
+  // attached, and the same card and actions as every other PR chip.
+  return <PullRequestLinkChip pr={fallback} />;
 }
 
 /**

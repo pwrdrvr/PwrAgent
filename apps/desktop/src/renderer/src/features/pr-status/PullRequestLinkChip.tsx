@@ -17,8 +17,10 @@ export function PullRequestLinkChip(props: { pr: PrSummary }) {
   }, [key]);
   const pr = useTranscriptPullRequest(props.pr,
     interest.key === key ? interest : { seen: false, visible: false });
-  const { branchDrift, watch } = useTranscriptPrContext(pr, key);
+  const { branchDrift, watch, merge } = useTranscriptPrContext(pr, key);
 
+  // The same card as the sidebar row's: Copy URL, and the merge control for
+  // a PR the transcript's thread has attached.
   return (
     <PrChip
       pr={pr}
@@ -27,6 +29,9 @@ export function PullRequestLinkChip(props: { pr: PrSummary }) {
       watch={watch}
       onOpen={openPullRequest}
       onVisibilityChange={onVisibilityChange}
+      cardActions
+      cardPlacement="inline"
+      merge={merge}
     />
   );
 }
