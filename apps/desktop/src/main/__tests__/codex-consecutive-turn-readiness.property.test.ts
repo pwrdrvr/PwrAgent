@@ -1,0 +1,482 @@
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
+import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+
+// Raise MBT_RUNS locally to search; CI stays within the property budget.
+const RUNS = Number(process.env.MBT_RUNS ?? 8);
+
+type CodexNotificationOrder = "idle-before-completed" | "completed-before-idle" | "completed-without-idle";
+
+interface TurnInterleavingScenario {
+  order: CodexNotificationOrder;
+  includeActiveStatus: boolean;
+  includeAgentMessage: boolean;
+  includeTokenUsage: boolean;
+  rpcResolvesAfterStep: number;
+  startTurn2BeforeOtherEmitsSettle: boolean;
+  delayActiveStatusBeforeObserve: boolean;
+  delayIdleStatusUntilTurn2Started: boolean;
+}
+
+const scenarioArbitrary: fc.Arbitrary<TurnInterleavingScenario> = fc.record({
+  order: fc.constantFrom<CodexNotificationOrder>(
+    "idle-before-completed",
+    "completed-before-idle",
+    "completed-without-idle",
+  ),
+  includeActiveStatus: fc.boolean(),
+  includeAgentMessage: fc.boolean(),
+  includeTokenUsage: fc.boolean(),
+  rpcResolvesAfterStep: fc.integer({ min: 0, max: 6 }),
+  startTurn2BeforeOtherEmitsSettle: fc.boolean(),
+  delayActiveStatusBeforeObserve: fc.boolean(),
+  delayIdleStatusUntilTurn2Started: fc.boolean(),
+});
+
+async function runConsecutiveCodexTurnScenario(
+  scenario: TurnInterleavingScenario,
+  scheduler?: fc.Scheduler,
+): Promise<void> {
+  const threadId = "thread-1";
+  const overlayStore = createOverlayStoreMock({ executionMode: "default" });
+  const getOverlay = overlayStore.getThreadOverlayState.bind(overlayStore);
+  if (scheduler) {
+    overlayStore.getThreadOverlayState = (params) => scheduler.schedule(getOverlay(params), "overlay:get");
+  }
+  const codexClient = new MockBackendClient({
+    initializeResult: { methods: ["turn/start"] },
+  });
+  let turnCounter = 0;
+  let releaseRpc!: () => void;
+  const rpcGate = new Promise<void>((resolve) => { releaseRpc = resolve; });
+  vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+    turnCounter += 1;
+    const turnId = `turn-${turnCounter}`;
+    if (turnCounter === 1) {
+      await rpcGate;
+    }
+    return { threadId: params.threadId, turnId };
+  });
+
+  const registry = createDesktopBackendRegistry({
+    codexClient,
+    overlayStore,
+    threadTitleGenerationService: null,
+  });
+
+  const internal = registry as unknown as {
+    withThreadMessageContext: (event: unknown) => Promise<unknown>;
+  };
+  const originalWithMessageContext = internal.withThreadMessageContext.bind(registry);
+  let releaseDelayedActiveStatus: (() => void) | undefined;
+  const activeStatusGate = new Promise<void>((resolve) => {
+    releaseDelayedActiveStatus = resolve;
+  });
+  let releaseDelayedIdleStatus: (() => void) | undefined;
+  const idleStatusGate = new Promise<void>((resolve) => {
+    releaseDelayedIdleStatus = resolve;
+  });
+  let delayedActiveStatusOnce = false;
+  let delayedIdleStatusOnce = false;
+  if (scenario.delayActiveStatusBeforeObserve || scenario.delayIdleStatusUntilTurn2Started || scheduler) {
+    internal.withThreadMessageContext = async (event: unknown) => {
+      const typed = event as { notification?: AppServerNotification };
+      if (typed.notification?.method === "thread/status/changed") {
+        const statusType = (typed.notification.params.status as { type?: string })?.type;
+        if (scenario.delayActiveStatusBeforeObserve && !delayedActiveStatusOnce && statusType === "active") {
+          delayedActiveStatusOnce = true;
+          await activeStatusGate;
+        }
+        // Only delay an idle notification when transcriptImageWork is not
+        // chaining it ahead of turn 2's synthetic turn/started announcement.
+        const canDelayIdleWithoutDeadlock = !scenario.includeAgentMessage;
+        if (
+          scenario.delayIdleStatusUntilTurn2Started
+          && canDelayIdleWithoutDeadlock
+          && !delayedIdleStatusOnce
+          && statusType === "idle"
+        ) {
+          delayedIdleStatusOnce = true;
+          await idleStatusGate;
+        }
+      }
+      const work = originalWithMessageContext(event);
+      return scheduler ? await scheduler.schedule(work, `msgCtx:${typed.notification?.method ?? "unknown"}`) : await work;
+    };
+  }
+
+  const completedTurns: string[] = [];
+  const statusEventsAfterTurn1Completed: string[] = [];
+  const statusEventsAfterTurn2Announced: string[] = [];
+  let turn2Requested = false;
+  let turn2Announced = false;
+  let onCompletedDelivered!: () => void;
+  const completedDelivered = new Promise<void>((resolve) => { onCompletedDelivered = resolve; });
+  registry.onEvent(({ backend, notification }) => {
+    if (backend !== "codex") return;
+    if (notification.method === "turn/started" && notification.params.threadId === threadId && turn2Requested) {
+      turn2Announced = true;
+      return;
+    }
+    if (notification.method === "turn/completed" && notification.params.threadId === threadId) {
+      const turnId = notification.params.turnId ?? (notification.params.turn as { id?: string } | undefined)?.id ?? "";
+      completedTurns.push(turnId);
+      if (completedTurns.length === 1) onCompletedDelivered();
+      return;
+    }
+    if (notification.method === "thread/status/changed" && notification.params.threadId === threadId) {
+      const statusType = (notification.params.status as { type?: string } | undefined)?.type ?? "unknown";
+      if (turn2Announced) statusEventsAfterTurn2Announced.push(statusType);
+      else if (completedTurns.length >= 1) statusEventsAfterTurn1Completed.push(statusType);
+    }
+  });
+
+  const drainUntil = async (done: () => boolean) => {
+    for (let i = 0; i < 300 && !done(); i++) {
+      if (scheduler && scheduler.count() > 0) {
+        await scheduler.waitOne();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } else {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    if (!done()) throw new Error("Timed out draining scheduled tasks");
+  };
+
+  try {
+    const turn1Start = registry.startTurn({
+      backend: "codex",
+      threadId,
+      input: [{ type: "text", text: "first turn" }],
+    });
+
+    await drainUntil(() => turnCounter >= 1);
+    expect(turnCounter).toBe(1);
+
+    const notifications: AppServerNotification[] = [];
+    if (scenario.includeActiveStatus) {
+      notifications.push({
+        method: "thread/status/changed",
+        params: { threadId, status: { type: "active", activeFlags: [] } },
+      });
+    }
+    notifications.push({
+      method: "turn/started",
+      params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    if (scenario.includeAgentMessage) {
+      notifications.push({
+        method: "item/completed",
+        params: {
+          threadId,
+          turnId: "turn-1",
+          item: { id: "msg-1", type: "agentMessage", text: "OK" },
+        },
+      });
+    }
+    if (scenario.includeTokenUsage) {
+      notifications.push({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId,
+          turnId: "turn-1",
+          tokenUsage: {
+            total: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+            last: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+          },
+        },
+      });
+    }
+    const idleNotification: AppServerNotification = {
+      method: "thread/status/changed",
+      params: { threadId, status: { type: "idle" } },
+    };
+    const completedNotification: AppServerNotification = {
+      method: "turn/completed",
+      params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+    };
+    if (scenario.order === "idle-before-completed") {
+      notifications.push(idleNotification, completedNotification);
+    } else if (scenario.order === "completed-before-idle") {
+      notifications.push(completedNotification, idleNotification);
+    } else {
+      notifications.push(completedNotification);
+    }
+
+    const emitPromises: Promise<void>[] = [];
+    let rpcReleased = false;
+    for (let index = 0; index < notifications.length; index++) {
+      if (!rpcReleased && index === scenario.rpcResolvesAfterStep) {
+        rpcReleased = true;
+        releaseRpc();
+      }
+      // Dispatch concurrently, matching CodexAppServerClient + JsonRpcConnection.
+      emitPromises.push(codexClient.emit(notifications[index]!));
+    }
+    if (!rpcReleased) {
+      rpcReleased = true;
+      releaseRpc();
+    }
+
+    let turn1Resolved = false;
+    void turn1Start.then(() => { turn1Resolved = true; });
+    await drainUntil(() => turn1Resolved && completedTurns.length >= 1);
+    await turn1Start;
+    await completedDelivered;
+
+    // Release any active-status notification that was still in flight when turn/completed delivered.
+    releaseDelayedActiveStatus?.();
+    if (!scenario.delayIdleStatusUntilTurn2Started) {
+      releaseDelayedIdleStatus?.();
+    }
+    let emitsSettled = false;
+    const allEmits = Promise.all(emitPromises).finally(() => { emitsSettled = true; });
+    if (!scenario.startTurn2BeforeOtherEmitsSettle && !delayedIdleStatusOnce) {
+      await drainUntil(() => emitsSettled);
+      await allEmits;
+    }
+
+    // Promise 1: after turn 1 start resolved and turn/completed was delivered,
+    // starting turn 2 on the same thread must not throw ThreadAlreadyActiveError,
+    // and no stale active status from turn 1 may fan out to listeners after turn/completed.
+    expect(statusEventsAfterTurn1Completed).not.toContain("active");
+    let turn2Settled = false;
+    turn2Requested = true;
+    const turn2Start = registry.startTurn({
+      backend: "codex",
+      threadId,
+      input: [{ type: "text", text: "second turn" }],
+    });
+    void turn2Start.then(() => { turn2Settled = true; }, () => { turn2Settled = true; });
+    await drainUntil(() => turn2Settled);
+    await expect(turn2Start).resolves.toMatchObject({ backend: "codex", threadId, turnId: "turn-2" });
+
+    // Promise 2: a stale idle status from turn 1 finishing after turn 2 starts
+    // must not clear turn 2's active ownership or fan out to listeners.
+    releaseDelayedIdleStatus?.();
+    await drainUntil(() => emitsSettled);
+    await allEmits;
+    expect(turn2Announced).toBe(true);
+    expect(statusEventsAfterTurn2Announced).not.toContain("idle");
+    expect(statusEventsAfterTurn2Announced).not.toContain("active");
+    expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+    expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toMatchObject({
+      turnId: "turn-2",
+    });
+
+    // Finish turn 2 cleanly and confirm the thread returns to idle.
+    let turn2CompletedSettled = false;
+    const turn2Completed = codexClient.emit({
+      method: "turn/completed",
+      params: { threadId, turnId: "turn-2", turn: { id: "turn-2", status: "completed", output: [] } },
+    }).finally(() => { turn2CompletedSettled = true; });
+    await drainUntil(() => turn2CompletedSettled);
+    await turn2Completed;
+    expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(false);
+  } finally {
+    releaseRpc();
+    releaseDelayedActiveStatus?.();
+    releaseDelayedIdleStatus?.();
+    await registry.close();
+  }
+}
+
+describe("Codex consecutive turn readiness", () => {
+  it("does not re-mark a thread active when an earlier active status finishes after turn/completed", async () => {
+    await runConsecutiveCodexTurnScenario({
+      order: "completed-without-idle",
+      includeActiveStatus: true,
+      includeAgentMessage: false,
+      includeTokenUsage: false,
+      rpcResolvesAfterStep: 0,
+      startTurn2BeforeOtherEmitsSettle: false,
+      delayActiveStatusBeforeObserve: true,
+      delayIdleStatusUntilTurn2Started: false,
+    });
+  });
+
+  it("does not let a stale idle status from turn 1 clear turn 2 ownership", async () => {
+    await runConsecutiveCodexTurnScenario({
+      order: "completed-before-idle",
+      includeActiveStatus: true,
+      includeAgentMessage: false,
+      includeTokenUsage: false,
+      rpcResolvesAfterStep: 0,
+      startTurn2BeforeOtherEmitsSettle: true,
+      delayActiveStatusBeforeObserve: false,
+      delayIdleStatusUntilTurn2Started: true,
+    });
+  });
+
+  it("does not let a concurrent readThread suppress status-only idle teardown", async () => {
+    const threadId = "thread-1";
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/read"] },
+      replay: {
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      },
+    });
+    let turnCounter = 0;
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      turnCounter += 1;
+      return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      threadTitleGenerationService: null,
+    });
+    const internal = registry as unknown as {
+      withThreadMessageContext: (event: unknown) => Promise<unknown>;
+    };
+    const originalWithMessageContext = internal.withThreadMessageContext.bind(registry);
+    let releaseIdle!: () => void;
+    let idlePaused!: () => void;
+    const idleGate = new Promise<void>((resolve) => { releaseIdle = resolve; });
+    const idleEntered = new Promise<void>((resolve) => { idlePaused = resolve; });
+    internal.withThreadMessageContext = async (event: unknown) => {
+      const typed = event as { notification?: AppServerNotification };
+      if (
+        typed.notification?.method === "thread/status/changed"
+        && (typed.notification.params.status as { type?: string } | undefined)?.type === "idle"
+      ) {
+        idlePaused();
+        await idleGate;
+      }
+      return await originalWithMessageContext(event);
+    };
+    const deliveredStatuses: string[] = [];
+    registry.onEvent(({ backend, notification }) => {
+      if (backend === "codex" && notification.method === "thread/status/changed" && notification.params.threadId === threadId) {
+        deliveredStatuses.push((notification.params.status as { type?: string } | undefined)?.type ?? "unknown");
+      }
+    });
+
+    try {
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "first turn" }],
+      });
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+
+      // Start status-only idle delivery (no turn/completed) and pause it after ingress sequence reservation.
+      const idleEmit = codexClient.emit({
+        method: "thread/status/changed",
+        params: { threadId, status: { type: "idle" } },
+      });
+      await idleEntered;
+
+      // Concurrent readThread advances statusWatermark with a newer read-only sequence.
+      await registry.readThread({ backend: "codex", threadId });
+
+      // Resuming the status-only idle notification must still run observeTurnStatus teardown.
+      releaseIdle();
+      await idleEmit;
+
+      expect(deliveredStatuses).toContain("idle");
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(false);
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toBeUndefined();
+      await expect(registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "second turn" }],
+      })).resolves.toMatchObject({ backend: "codex", threadId, turnId: "turn-2" });
+    } finally {
+      releaseIdle();
+      await registry.close();
+    }
+  });
+
+  it("still delivers stale systemError status notifications without clearing a newer turn", async () => {
+    const threadId = "thread-1";
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start"] },
+    });
+    let turnCounter = 0;
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      turnCounter += 1;
+      return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      threadTitleGenerationService: null,
+    });
+    const internal = registry as unknown as {
+      withThreadMessageContext: (event: unknown) => Promise<unknown>;
+    };
+    const originalWithMessageContext = internal.withThreadMessageContext.bind(registry);
+    let releaseError!: () => void;
+    let errorPaused!: () => void;
+    const errorGate = new Promise<void>((resolve) => { releaseError = resolve; });
+    const errorEntered = new Promise<void>((resolve) => { errorPaused = resolve; });
+    internal.withThreadMessageContext = async (event: unknown) => {
+      const typed = event as { notification?: AppServerNotification };
+      if (
+        typed.notification?.method === "thread/status/changed"
+        && (typed.notification.params.status as { type?: string } | undefined)?.type === "systemError"
+      ) {
+        errorPaused();
+        await errorGate;
+      }
+      return await originalWithMessageContext(event);
+    };
+    const deliveredStatuses: string[] = [];
+    registry.onEvent(({ backend, notification }) => {
+      if (backend === "codex" && notification.method === "thread/status/changed" && notification.params.threadId === threadId) {
+        deliveredStatuses.push((notification.params.status as { type?: string } | undefined)?.type ?? "unknown");
+      }
+    });
+
+    try {
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "first turn" }],
+      });
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+      });
+
+      const errorEmit = codexClient.emit({
+        method: "thread/status/changed",
+        params: { threadId, status: { type: "systemError" } },
+      });
+      await errorEntered;
+
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "second turn" }],
+      });
+
+      releaseError();
+      await errorEmit;
+
+      expect(deliveredStatuses).toContain("systemError");
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toMatchObject({
+        turnId: "turn-2",
+      });
+    } finally {
+      releaseError();
+      await registry.close();
+    }
+  });
+
+  it("keeps consecutive Codex turns ready across concurrent notification interleavings", async () => {
+    await fc.assert(
+      fc.asyncProperty(scenarioArbitrary, fc.scheduler(), async (scenario, scheduler) => {
+        await runConsecutiveCodexTurnScenario(scenario, scheduler);
+      }),
+      { numRuns: RUNS },
+    );
+  });
+});

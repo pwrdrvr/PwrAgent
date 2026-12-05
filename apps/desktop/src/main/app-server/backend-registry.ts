@@ -9409,6 +9409,7 @@ export class DesktopBackendRegistry {
       request.threadId,
       replay.threadStatus,
       codexStatusObservationSequence,
+      "read",
     );
 
     if (
@@ -17857,11 +17858,12 @@ export class DesktopBackendRegistry {
     threadId: string,
     status: string | undefined,
     sequence = this.reserveCodexThreadStatusObservationSequence(),
+    source: "lifecycle" | "read" = "lifecycle",
   ): void {
     if (!isAppServerThreadStatus(status)) {
       return;
     }
-    this.context.turnState.observeStatus(threadId, status, sequence);
+    this.context.turnState.observeStatus(threadId, status, sequence, source);
   }
 
   private reserveCodexThreadStatusObservationSequence(): number {
@@ -26261,6 +26263,20 @@ export class DesktopBackendRegistry {
 
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
+    if (
+      codexStatusSequence === undefined
+      && event.backend === "codex"
+      && event.federationTarget?.scope !== "remote"
+      && (
+        notification.method === "thread/status/changed"
+        || notification.method === "turn/started"
+        || notification.method === "turn/completed"
+        || notification.method === "turn/failed"
+        || notification.method === "turn/cancelled"
+      )
+    ) {
+      codexStatusSequence = this.reserveCodexThreadStatusObservationSequence();
+    }
     this.boundedCommandCapture.observeIntent(event, this.resolveTokenMiserBoundedCommands);
     if (!event.federationTarget && this.boundedCommandCapture.pending
       && (notification.method === "item/started" || notification.method === "item/completed")) {
@@ -26380,17 +26396,6 @@ export class DesktopBackendRegistry {
       ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
       : undefined;
     codexStartDelivery ??= ownedStartDelivery;
-    if (
-      codexStatusSequence === undefined
-      && event.backend === "codex"
-      && (
-        notification.method === "thread/status/changed"
-        || notification.method === "turn/started"
-        || isTerminal
-      )
-    ) {
-      codexStatusSequence = this.reserveCodexThreadStatusObservationSequence();
-    }
     try {
       if (releaseBoundedCommands) await releaseBoundedCommands;
       if (event.backend === "codex") {
@@ -26602,7 +26607,7 @@ export class DesktopBackendRegistry {
     delivery.event = this.withEmbeddedFileChangeApprovalContext(delivery.event);
   }
 
-  private async observeTurnThreadState(delivery: TurnEventDelivery): Promise<void> {
+  private async observeTurnThreadState(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
     if (event.backend === "codex" && event.notification.method === "thread/name/updated") {
       const { threadId, threadName, titleSource } = event.notification.params;
@@ -26635,6 +26640,16 @@ export class DesktopBackendRegistry {
         });
       }
     }
+    if (
+      event.backend === "codex" &&
+      event.notification.method === "thread/status/changed" &&
+      delivery.codexStatusSequence !== undefined &&
+      delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(event.notification.params.threadId) &&
+      readStatusType(event.notification.params.status) !== "systemError"
+    ) {
+      return false;
+    }
+
     this.rememberThreadTitleFromEvent(event);
     if (this.shouldInvalidateThreadListCacheForNotification(event.notification)) {
       // Reconciled turn status does not certify the provider's activity timestamp.
@@ -27042,19 +27057,19 @@ export class DesktopBackendRegistry {
       readStatusType(event.notification.params.status) !== "active"
     ) {
       const threadId = event.notification.params.threadId;
-      // A delayed idle notification from an earlier turn cannot tear down a
-      // newer active turn whose status observation already advanced the watermark.
-      if (
-        event.backend === "codex"
-        && delivery.codexStatusSequence !== undefined
-        && delivery.codexStatusSequence < this.context.turnState.statusWatermark(threadId)
-        && this.context.turnState.codex(threadId).providerStatus === "active"
-      ) {
-        return;
-      }
+      const statusType = readStatusType(event.notification.params.status);
       const hasActiveCodexReviewTurn =
         event.backend === "codex" &&
         this.threadHasActiveCodexReviewTurn(threadId);
+      // A delayed non-active status notification from an earlier turn cannot
+      // tear down or fan out past a newer lifecycle watermark.
+      if (
+        event.backend === "codex"
+        && delivery.codexStatusSequence !== undefined
+        && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(threadId)
+      ) {
+        return statusType !== "systemError" || hasActiveCodexReviewTurn ? false : undefined;
+      }
       const endedTurnIds = new Set<string>();
       const genericKeyPrefix = `${event.backend}:${event.notification.params.threadId}:`;
       let hadGenericActiveTurn = false;
