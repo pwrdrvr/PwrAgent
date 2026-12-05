@@ -1,3 +1,7 @@
+import type {
+  FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+} from "@pwragent/shared/factory-proof";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
 import type {
   UndoThreadPlacementRequest,
@@ -153,6 +157,9 @@ import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
   FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_READY_PR_CHANNEL,
+  FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
 } from "../shared/ipc";
@@ -2947,6 +2954,9 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
   factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
+  mergeFactoryPullRequest: (request: FactoryMergeRequest): Promise<FactoryMergeResult> => ipcRenderer.invoke(FACTORY_MERGE_PR_CHANNEL, request),
+  markFactoryPullRequestReady: (request: FactoryPullRequestAction): Promise<FactoryReadyResult> => ipcRenderer.invoke(FACTORY_READY_PR_CHANNEL, request),
+  readFactoryProjectsBatch: (request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> => ipcRenderer.invoke(FACTORY_PROJECTS_BATCH_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
     await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),

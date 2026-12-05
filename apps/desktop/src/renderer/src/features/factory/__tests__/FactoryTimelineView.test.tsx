@@ -291,7 +291,7 @@ afterEach(() => {
 describe("factory-view-preferences timeline persistence", () => {
   it("persists and restores timeline mode", () => {
     writeFactoryViewPreferences({ viewMode: "timeline" });
-    expect(readFactoryViewPreferences()).toEqual({ viewMode: "timeline" });
+    expect(readFactoryViewPreferences().viewMode).toBe("timeline");
   });
 });
 
@@ -792,20 +792,22 @@ describe("FactoryTimelineView", () => {
     });
 
     render(<FactoryWindow />);
-    const projectOption = await screen.findByRole("option", { name: /^Aster\b/ });
-    await act(async () => {
-      fireEvent.click(projectOption);
-    });
+    await screen.findAllByText(/Cache resolved feature flags per request/);
 
-    const timelineTab = await screen.findByRole("button", { name: "Timeline" });
+    const boardTab = screen.getByRole("tab", { name: /^Board/ });
+    await act(async () => {
+      fireEvent.click(boardTab);
+    });
+    const callsBeforeTimeline = read.mock.calls.length;
+    const timelineTab = await screen.findByRole("tab", { name: "Timeline" });
     await act(async () => {
       fireEvent.click(timelineTab);
     });
-    expect(timelineTab).toHaveAttribute("aria-pressed", "true");
+    expect(timelineTab).toHaveAttribute("aria-selected", "true");
     expect(readFactoryViewPreferences().viewMode).toBe("timeline");
     expect(screen.getByTestId("factory-timeline-view")).toBeInTheDocument();
     // Switching to Timeline issues zero extra RPCs
-    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(callsBeforeTimeline);
 
     // Clicking the Timeline row opens the Decision Drawer
     const rowButton = screen.getByRole("button", { name: /Cache resolved feature flags per request/ });

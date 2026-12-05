@@ -500,7 +500,7 @@ test("renders two-tier review triage in Evidence & CI and explicit-save Review p
     await expect(drawer.getByText("Tier 2 skipped · clean, low-risk")).toBeVisible();
 
     // 4. Policy panel exposes Review policy explicit-save form (zero native <select>)
-    await factory.getByRole("button", { name: /Semi-auto/i }).click();
+    await factory.getByTestId("factory-autopilot-pill").click();
     const reviewPolicyCard = factory.getByRole("article", { name: "Review policy" });
     await expect(reviewPolicyCard).toBeVisible();
     await expect(reviewPolicyCard.locator("select")).toHaveCount(0);

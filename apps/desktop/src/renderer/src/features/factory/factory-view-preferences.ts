@@ -1,23 +1,35 @@
 /**
- * Window-local viewing preferences for the Factory board.
+ * Window-local viewing preferences for the Factory window.
  * Viewing state, not profile configuration — stored in localStorage rather
- * than config.toml or SQLite so two Factory windows can inspect Kanban,
- * List, and Timeline independently.
+ * than config.toml or SQLite so two Factory windows can inspect Queue, Board
+ * (Kanban / Timeline), Backlog, and project scope independently.
+ *
+ * Legacy `"list"` preferences migrate cleanly to `"kanban"` on read.
  */
-export type FactoryViewMode = "kanban" | "list" | "timeline";
+export type FactoryHomeView = "queue" | "board" | "backlog";
+export type FactoryViewMode = "kanban" | "timeline";
 
 export interface FactoryViewPreferences {
+  homeView: FactoryHomeView;
   viewMode: FactoryViewMode;
+  scope: "all" | string;
 }
 
 export const DEFAULT_FACTORY_VIEW_PREFERENCES: FactoryViewPreferences = {
+  homeView: "queue",
   viewMode: "kanban",
+  scope: "all",
 };
 
 const STORAGE_KEY = "pwragent.factory.viewPreferences";
-const VERSION = 1;
+const VERSION = 2;
 
-type StoredPreferences = Partial<FactoryViewPreferences> & { version?: number };
+type StoredPreferences = Partial<{
+  homeView: string;
+  viewMode: string;
+  scope: string;
+  version: number;
+}>;
 
 export function readFactoryViewPreferences(): FactoryViewPreferences {
   if (typeof window === "undefined") return DEFAULT_FACTORY_VIEW_PREFERENCES;
@@ -28,21 +40,31 @@ export function readFactoryViewPreferences(): FactoryViewPreferences {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return DEFAULT_FACTORY_VIEW_PREFERENCES;
     }
-    return {
-      viewMode: parsed.viewMode === "kanban" || parsed.viewMode === "list" || parsed.viewMode === "timeline"
-        ? parsed.viewMode
-        : DEFAULT_FACTORY_VIEW_PREFERENCES.viewMode,
-    };
+    const homeView: FactoryHomeView = parsed.homeView === "queue" || parsed.homeView === "board" || parsed.homeView === "backlog"
+      ? parsed.homeView
+      : DEFAULT_FACTORY_VIEW_PREFERENCES.homeView;
+    // Migrate retired "list" preference cleanly to "kanban".
+    const viewMode: FactoryViewMode = parsed.viewMode === "timeline"
+      ? "timeline"
+      : "kanban";
+    const scope = typeof parsed.scope === "string" && parsed.scope.trim().length > 0
+      ? parsed.scope
+      : DEFAULT_FACTORY_VIEW_PREFERENCES.scope;
+    return { homeView, viewMode, scope };
   } catch {
     return DEFAULT_FACTORY_VIEW_PREFERENCES;
   }
 }
 
-export function writeFactoryViewPreferences(next: FactoryViewPreferences): void {
+export function writeFactoryViewPreferences(next: Partial<FactoryViewPreferences>): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...next, version: VERSION }));
+    const merged: FactoryViewPreferences = {
+      ...readFactoryViewPreferences(),
+      ...next,
+    };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...merged, version: VERSION }));
   } catch {
-    // View preferences are disposable; losing them falls back to Kanban.
+    // View preferences are disposable; losing them falls back to defaults.
   }
 }

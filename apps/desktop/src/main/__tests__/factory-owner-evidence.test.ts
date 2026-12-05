@@ -8,6 +8,7 @@ import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwrag
 import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import { runGitCommand } from "../app-server/git-executable";
+import * as desktopSettings from "../settings/desktop-settings-singleton";
 import * as gitExecutable from "../app-server/git-executable";
 import { resolveReviewProvenance } from "../app-server/review-provenance";
 import { collectFactoryProject, FactoryForgeCache, hasVisualProof } from "../factory/factory-evidence-collector";
@@ -473,6 +474,30 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
     }
     expect(readEvidence(await board)).toEqual(readEvidence(await appServerService.readFactoryProject({ ...request, projectKey: key })));
     expect(durable.mock.calls.slice(6)).toEqual([[expect.arrayContaining([prKey])], []]);
+
+    vi.mocked(vi.spyOn(desktopSettings, "getDesktopSettingsService"), { partial: true }).mockReturnValue({
+      isForgeEnabled: () => true,
+    });
+    const fleet = await measureSqliteWrites(async () => {
+      const rows = await appServerService.readFactoryProjectsBatch({
+        projects: [{ projectKey: key }, { projectKey: key, repository: "Unrelated" }],
+      });
+      expect(rows[0]).toMatchObject({ ok: true, projectKey: key, projection: { repository: { id: repositoryId } } });
+      expect(rows[1]).toMatchObject({ ok: false, projectKey: key });
+      const refusal = await appServerService.mergeFactoryPullRequest({
+        projectKey: key, prUrl: "https://github.com/other/Synthetic/pull/7", prNumber: 7, expectedHeadOid: headOid,
+      });
+      expect(refusal).toMatchObject({ ok: false, code: "invalid_request" });
+      fetcher.mockResolvedValueOnce(Response.json({
+        data: { repository: { pullRequest: { state: "OPEN", isDraft: false, headRefOid: older } } },
+      }));
+      const stale = await appServerService.mergeFactoryPullRequest({
+        projectKey: key, prUrl: pr.url, prNumber: 7, expectedHeadOid: headOid,
+      });
+      expect(stale).toMatchObject({ ok: false, code: "head_changed", currentHeadOid: older });
+    });
+    expect(fleet.writes).toMatchObject({ commits: 0, walCommits: 0 });
+    expect(fetcher).toHaveBeenCalledTimes(5);
 
     const git = vi.spyOn(gitExecutable, "runGitCommand");
     const discoverySampled = Promise.withResolvers<void>();

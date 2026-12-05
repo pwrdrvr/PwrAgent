@@ -451,17 +451,22 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
             data-testid="factory-timeline-canvas"
           >
             <div className="factory-timeline__axis" aria-hidden="true">
-              {projection.ticks.map((tick) => (
-                <span
-                  key={tick.hourOffset}
-                  className="factory-timeline__tick"
-                  data-minor={tick.minor ? "true" : "false"}
-                  data-day={tick.day ? "true" : "false"}
-                  style={{ "--h": tick.hourOffset } as CSSProperties}
-                >
-                  <span>{tick.label}</span>
-                </span>
-              ))}
+              {projection.ticks.map((tick) => {
+                const distFromNow = Math.abs(tick.hourOffset - projection.spanHours);
+                return (
+                  <span
+                    key={tick.hourOffset}
+                    className="factory-timeline__tick"
+                    data-minor={tick.minor ? "true" : "false"}
+                    data-day={tick.day ? "true" : "false"}
+                    data-near-now={distFromNow < 1.25 ? "true" : undefined}
+                    data-very-near-now={distFromNow < 0.7 ? "true" : undefined}
+                    style={{ "--h": tick.hourOffset } as CSSProperties}
+                  >
+                    <span>{tick.label}</span>
+                  </span>
+                );
+              })}
               <span className="factory-timeline__now-pill">{projection.nowLabel}</span>
             </div>
 

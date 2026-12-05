@@ -43,9 +43,14 @@ import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-p
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
+import type { FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest } from "@pwragent/shared/factory-proof";
+import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
+import { mergeFactoryGithubHead, performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
+import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
 import {
   collectFactoryLocalPrStates,
+  createFactoryActivitySnapshot,
   projectPersistedRemotePinForFactory,
   type FactoryLiveReviewRef,
 } from "../factory/factory-local-pr-state";
@@ -4220,15 +4225,54 @@ class DesktopAppServerService {
     }));
   }
 
-  readFactoryProject(request: unknown) {
+  private async resolveFactoryProject(directoryKey: string) {
+    const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
+    if (!project?.registeredAt || !project.directoryPath || project.federationTarget?.scope === "remote") return undefined;
+    return { path: project.directoryPath, origin: await readFactoryOrigin(project.directoryPath) };
+  }
+
+  private factoryActionPorts() {
+    const policyReader = createGitDefaultBranchPolicyReader();
+    return {
+      enabled: () => getDesktopSettingsService().isForgeEnabled("github"),
+      origin: async (key: string) => (await this.resolveFactoryProject(key))?.origin,
+      alwaysHumanPatterns: async (key: string) => {
+        const project = await this.resolveFactoryProject(key);
+        if (!project?.path) return undefined;
+        const { policy } = await policyReader.readDefaultBranchPolicy(project.path);
+        return policy.seats.alwaysHuman;
+      },
+      requestGithub: (...args: Parameters<ReturnType<typeof this.getForgeCiClient>["requestGithub"]>) =>
+        this.getForgeCiClient().requestGithub(...args),
+      merge: mergeFactoryGithubHead,
+      ready: (url: string) => new GithubPrFetcher().markPullRequestReady(url),
+      invalidate: (origin: GitHubRepoRef, number: number) => this.factoryForgeCache.invalidatePullRequest(origin, number),
+    };
+  }
+
+  mergeFactoryPullRequest(request: FactoryMergeRequest) {
+    return performFactoryPullRequestAction("merge", request, this.factoryActionPorts());
+  }
+
+  markFactoryPullRequestReady(request: FactoryPullRequestAction) {
+    return performFactoryPullRequestAction("ready", request, this.factoryActionPorts());
+  }
+
+  readFactoryProjectsBatch(request: FactoryProjectsBatchRequest) {
+    const activity = createFactoryActivitySnapshot();
+    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage) => {
+      const project = await this.resolveFactoryProject(item.projectKey);
+      if (!project?.origin) throw new Error("Registered project origin unavailable.");
+      const repository = item.repository ?? project.origin.repo;
+      return this.readFactoryProject({ projectKey: item.projectKey, repository, waitForReviewCoverage }, { ...project, activity });
+    });
+  }
+
+  readFactoryProject(request: unknown, fleetProject?: { path: string; origin?: GitHubRepoRef; activity: ReturnType<typeof createFactoryActivitySnapshot> }) {
     let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
     return collectFactoryProject(request, {
       forgeCache: this.factoryForgeCache,
-      resolveProject: async (directoryKey) => {
-        const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
-        if (!project?.registeredAt || !project.directoryPath || project.federationTarget?.scope === "remote") return undefined;
-        return { path: project.directoryPath, origin: await readFactoryOrigin(project.directoryPath) };
-      },
+      resolveProject: async (key) => fleetProject ?? await this.resolveFactoryProject(key),
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readLocalPrStates: (repository, pullRequests, now, project) => {
         // One wait budget for Decision Model answers across the whole page;
@@ -4290,6 +4334,7 @@ class DesktopAppServerService {
             anchor: request.anchor,
             agentRunning: request.agentRunning,
             waitUntil: coverageWaitUntil,
+            readOnly: !!fleetProject,
             onSettledKey: `factory:${project.projectKey}`,
             onSettled: () => this.notifyFactoryReviewCoverageUpdated({
               projectKey: project.projectKey,
@@ -4298,7 +4343,7 @@ class DesktopAppServerService {
             }),
             ...this.reviewCoverageThreads(request.prKey, request.threads),
           }),
-        });
+        }, fleetProject?.activity);
       },
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => this.getForgeCiClient().requestGithub(...args),

@@ -6,6 +6,7 @@ import {
   sharesCanonicalRepository,
   todoProjectCanonicalRepositoryKeys,
 } from "@pwragent/shared/factory-federation";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -42,6 +43,7 @@ const EMPTY_DIRECTORY: FederationPeerDirectory = {
 
 export interface FactoryFederationTodosState {
   projectRepositoryKeys: readonly string[];
+  projectTodos: readonly ThreadTodo[];
   sharedTodos: SharedFactoryTodos;
   openDecisionCount: number;
   preparedPrUrls: ReadonlySet<string>;
@@ -327,6 +329,7 @@ export function useFactoryFederationTodos(params: {
 
   return {
     projectRepositoryKeys,
+    projectTodos: matchedCards ?? [],
     sharedTodos,
     openDecisionCount: matchedCards?.length ?? 0,
     preparedPrUrls,

@@ -293,6 +293,10 @@ function DeliveryLoopIssueCard(props: {
 
 export type FactorySurfaceMode = "board" | "policy" | "delivery_loop";
 
+export type FactoryDeliveryLoopCommandOutcome =
+  | { ok: true; snapshot: FactoryDeliveryLoopSnapshot }
+  | { ok: false; error: string };
+
 export function useFactoryDeliveryLoop(options: {
   command?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   projectKey?: string;
@@ -303,6 +307,7 @@ export function useFactoryDeliveryLoop(options: {
   busy: boolean;
   error?: string;
   runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<boolean>;
+  runCommandResult: (cmd: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopCommandOutcome>;
 } {
   const { command, projectKey, linearTeamKey, refreshNonce } = options;
   const [snapshot, setSnapshot] = useState<FactoryDeliveryLoopSnapshot>();
@@ -337,8 +342,8 @@ export function useFactoryDeliveryLoop(options: {
     return () => { active = false; };
   }, [command, projectKey, linearTeamKey, refreshNonce]);
 
-  const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
-    if (!command || !projectKey) return false;
+  const runCommandResult = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopCommandOutcome> => {
+    if (!command || !projectKey) return { ok: false, error: "Delivery loop is not available for this project." };
     const requestedKey = projectKey;
     setBusy(true);
     setError(undefined);
@@ -347,12 +352,13 @@ export function useFactoryDeliveryLoop(options: {
       if (activeKeyRef.current === requestedKey) {
         setSnapshot(next);
       }
-      return true;
+      return { ok: true, snapshot: next };
     } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not update delivery loop.";
       if (activeKeyRef.current === requestedKey) {
-        setError(cause instanceof Error ? cause.message : "Could not update delivery loop.");
+        setError(message);
       }
-      return false;
+      return { ok: false, error: message };
     } finally {
       if (activeKeyRef.current === requestedKey) {
         setBusy(false);
@@ -360,8 +366,13 @@ export function useFactoryDeliveryLoop(options: {
     }
   }, [command, projectKey]);
 
+  const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
+    const result = await runCommandResult(cmd);
+    return result.ok;
+  }, [runCommandResult]);
+
   const matched = snapshot && projectKey && snapshot.projectKey === projectKey ? snapshot : undefined;
-  return { snapshot: matched, busy, error, runCommand };
+  return { snapshot: matched, busy, error, runCommand, runCommandResult };
 }
 
 export function FactoryDeliveryLoopPanel(props: {

@@ -27,7 +27,7 @@ function measure(factory: Page): Promise<Tops> {
       if (!element) throw new Error(`${selector} is not rendered.`);
       return element.getBoundingClientRect().top;
     };
-    return { toolbar: top(".factory-project-bar"), board: top(".factory-workspace"), card: top("[data-pr-number]") };
+    return { toolbar: top(".factory-viewbar"), board: top(".factory-workspace"), card: top("[data-pr-number]") };
   });
 }
 

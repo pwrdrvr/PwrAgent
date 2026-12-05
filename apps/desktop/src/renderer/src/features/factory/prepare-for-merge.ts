@@ -174,7 +174,7 @@ export function formatFactoryError(cause: unknown, fallback: string): string {
  * `start_review`, otherwise the step's short message.
  */
 export async function sendFactoryPrAction(params: {
-  action: Exclude<FactoryPrActionKind, "start_thread">;
+  action: Exclude<FactoryPrActionKind, "start_thread" | "merge" | "mark_ready">;
   target: FactoryThreadTarget;
   prUrl: string;
   state: FactoryPrState;

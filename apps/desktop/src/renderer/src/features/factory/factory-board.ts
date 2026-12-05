@@ -150,6 +150,16 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
   if (isQueuedInMergeQueue(pr.localState)) return { lane: "Waiting", reason: "Queued in GitHub merge queue" };
   const uncovered = coverageNeedsYou(pr.localState);
   if (uncovered) return uncovered;
+  const headShort = evidence.revision?.headOid?.slice(0, 7);
+  const reviewCovered = pr.localState?.reviewCoverage?.verdict === "covered"
+    || pr.localState?.managedReview === "settled"
+    || pr.activity?.review === "approved";
+  if (evidence.ci === "passed" && reviewCovered) {
+    return {
+      lane: "Waiting",
+      reason: headShort ? `Checks passed · Review covers ${headShort}` : "Checks passed · Managed review settled",
+    };
+  }
   return { lane: "Waiting", reason: "Landing evidence incomplete" };
 }
 
@@ -304,6 +314,8 @@ export type FactoryRow = FactoryStatus & {
   run?: FactoryRun;
   /** Linked local PwrAgent thread, hydrated from overlay PR attachments. */
   linkedThread?: FactoryLinkedThreadInfo;
+  /** Policy or rollback hold propagated from `classifyFactoryQueueBucket` so Kanban/Timeline stay 1:1 with Queue. */
+  queueHold?: { reasonKind: "cant_undo" | "blocked" | "needs_review"; reasonLine: string };
   title: string;
   context: string;
 };
@@ -685,7 +697,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
   if (row.lane === "Intake") {
     return "Snoozed / Intake";
   }
-  if (row.lane === "Needs you") {
+  if (row.lane === "Needs you" || row.queueHold?.reasonKind === "cant_undo") {
     return "Needs you";
   }
   if (pr && (!pr.firstParty || pr.lifecycle === "closed")) {
@@ -789,6 +801,9 @@ export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
   }
   if (row.lane === "Intake") {
     return { label: "Intake", tone: "neutral" };
+  }
+  if (row.queueHold?.reasonKind === "cant_undo") {
+    return { label: "Can't undo", tone: "danger" };
   }
   if (row.lane === "Needs you") {
     if (

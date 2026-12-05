@@ -139,6 +139,8 @@ export interface ReviewCoverageRequest {
   waitUntil?: number;
   /** Wait for the model's answer however long it takes. */
   waitForModel?: boolean;
+  /** Fleet reads may join existing work, but never start a model job or persist a verdict. */
+  readOnly?: boolean;
   /**
    * Called once when a Decision Model answer this read did not wait for
    * lands, so a caller can re-evaluate instead of blocking on the model.
@@ -342,6 +344,10 @@ export class FactoryReviewCoverageRuntime {
     }
 
     let job = this.inFlight.get(cacheKey);
+    if (!job && request.readOnly) {
+      if (previous) return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
+      return summary("needs_review", "decision_model_pending", "Review coverage needs evaluation", "pending");
+    }
     if (!job) {
       job = this.judge(request, anchor, result.files, result.logicLines, delta, policy.alwaysHuman, cacheKey, scopeKey)
         .finally(() => {

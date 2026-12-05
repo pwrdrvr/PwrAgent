@@ -26,11 +26,14 @@ const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $n
       state
       isDraft
       headRefOid
+      mergeCommit { oid }
       baseRefOid
       mergeable
       mergeStateStatus
       reviewDecision
+      body
       files(first: 100) {
+        pageInfo { hasNextPage }
         nodes { path }
       }
       latestReviews(first: 50) {
@@ -79,9 +82,12 @@ export interface GithubPrLiveSnapshot {
   draft: boolean;
   headOid?: string;
   baseOid?: string;
+  mergeCommitSha?: string;
   mergeableState: FactoryPrMergeableState;
   reviewDecision?: "approved" | "changes_requested" | "review_required";
+  body?: string;
   changedFiles: string[];
+  changedFilesTruncated?: boolean;
   humanApprovals: FactoryApprovalRecord[];
   reviewComments: FactoryReviewComment[];
 }
@@ -127,6 +133,7 @@ export async function fetchGithubPrLiveSnapshot(params: {
   const pr = data?.repository?.pullRequest;
   if (!pr || typeof pr !== "object") return undefined;
 
+  if (typeof pr.isDraft !== "boolean" || !["OPEN", "CLOSED", "MERGED"].includes(String(pr.state).toUpperCase())) return undefined;
   const stateStr = typeof pr.state === "string" ? pr.state.toUpperCase() : "OPEN";
   const lifecycle: "open" | "closed" | "merged" = stateStr === "MERGED"
     ? "merged"
@@ -149,10 +156,13 @@ export async function fetchGithubPrLiveSnapshot(params: {
         ? "review_required"
         : undefined;
 
-  const filesNodes = ((pr.files as { nodes?: Array<{ path?: string }> } | undefined)?.nodes ?? []);
+  const filesPage = pr.files as { pageInfo?: { hasNextPage?: boolean }; nodes?: Array<{ path?: string }> } | undefined;
+  const filesNodes = filesPage?.nodes ?? [];
   const changedFiles = filesNodes
     .map((node) => (typeof node?.path === "string" ? node.path : ""))
     .filter(Boolean);
+  const changedFilesTruncated = filesPage?.pageInfo?.hasNextPage === true;
+  const body = typeof pr.body === "string" ? pr.body.slice(0, 65_536) : undefined;
 
   const reviewNodes = ((pr.latestReviews as {
     nodes?: Array<{
@@ -229,8 +239,12 @@ export async function fetchGithubPrLiveSnapshot(params: {
     headOid,
     baseOid,
     mergeableState,
+    ...(typeof (pr.mergeCommit as { oid?: unknown } | null)?.oid === "string"
+      ? { mergeCommitSha: (pr.mergeCommit as { oid: string }).oid } : {}),
     reviewDecision,
+    ...(body ? { body } : {}),
     changedFiles,
+    ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
     humanApprovals,
     reviewComments,
   };

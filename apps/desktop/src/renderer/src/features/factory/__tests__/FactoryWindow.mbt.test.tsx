@@ -136,20 +136,23 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
     });
 
     render(<FactoryWindow />);
-    const asterOption = await screen.findByRole("option", { name: /^Aster\b/ });
+    // Narrow to Aster via the v3 project scope menu.
+    const scopeTrigger = await screen.findByTestId("factory-scope");
+    await act(async () => { fireEvent.click(scopeTrigger); });
+    const asterOption = await screen.findByRole("menuitemradio", { name: /^Aster\b/ });
     await act(async () => { fireEvent.click(asterOption); });
     await screen.findByText(/Autopilot · Enforce/);
 
-    // Open PR #1 drawer and trigger Pause (leaves Aster's post-action snapshot in flight).
+    // Switch to Board to select PR #1 (active run is in background) and trigger Pause.
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: /^Board/ })); });
     const prRow = await screen.findByRole("button", { name: /Aster PR/ });
     await act(async () => { fireEvent.click(prRow); });
-    const pauseButton = await screen.findByRole("button", { name: "Pause run" });
+    const pauseButton = await screen.findByRole("button", { name: "Pause" });
     await act(async () => { fireEvent.click(pauseButton); });
 
     // Switch immediately to Boreal while Aster's post-action snapshot is STILL in flight.
-    const picker = screen.getByRole("button", { name: "Project: Aster" });
-    await act(async () => { fireEvent.click(picker); });
-    const borealOption = await screen.findByRole("option", { name: /^Boreal\b/ });
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    const borealOption = await screen.findByRole("menuitemradio", { name: /^Boreal\b/ });
     await act(async () => { fireEvent.click(borealOption); });
 
     // Titlebar MUST NOT keep showing Aster's "Enforce" / "$12.00" while Boreal is loading!
@@ -211,8 +214,6 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
     });
 
     render(<FactoryWindow />);
-    const asterOption = await screen.findByRole("option", { name: /^Aster\b/ });
-    await act(async () => { fireEvent.click(asterOption); });
     await waitFor(() => expect(syncAttempts).toBe(1));
 
     // Clicking Refresh must re-read Autopilot snapshot AND retry sync_inventory since the first failed.

@@ -57,11 +57,12 @@ test("starts a planning thread and an isolated PR worktree through the owner and
       await app.window.screenshot({ path: path.join(captureDir, "sidebar-thread-card.png") });
     }
     const factory = await openFactoryBoard(app, "sidebar");
-    await factory.getByRole("button", { name: "Brief", exact: true }).click();
+    await factory.getByTestId("factory-new-brief").click();
     await factory.getByLabel("What should Aster deliver?").fill("Plan cancellation of a running import.");
     await factory.getByRole("button", { name: "Draft specification" }).click();
     await expect(factory.getByText("Brief delivered to the planning thread.")).toBeVisible();
     await expect(factory.getByRole("button", { name: "Open planning thread" })).toBeEnabled();
+    await factory.getByRole("button", { name: "Close", exact: true }).click();
     const repository = { host: "github.com", owner: repositoryOwner, name: factoryRepositoryName, id: "R_factory" } as const;
     await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, input) => {
       ipcMain.removeHandler(input.channel);
@@ -75,12 +76,13 @@ test("starts a planning thread and an isolated PR worktree through the owner and
       }));
     }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository }));
     await factory.getByRole("button", { name: "Refresh pull requests" }).click();
-    await factory.getByRole("button", { name: "Prepare", exact: true }).click();
+    await factory.getByTestId("factory-board-batch").click();
     await factory.getByRole("checkbox", { name: "#42 Fix import cancellation" }).check();
     await factory.getByRole("button", { name: "Send 1 next step" }).click();
     await expect(factory.getByText("Started in new worktree")).toBeVisible();
-    await factory.getByRole("button", { name: /^To-dos\b/ }).click();
-    await expect(factory.getByRole("button", { name: "Open thread for #42 · Fix import cancellation" })).toBeVisible();
+    await factory.getByRole("button", { name: "Close", exact: true }).click();
+    await factory.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+    await expect(factory.getByTestId("factory-backlog")).toBeVisible();
   } finally {
     await app.close();
   }
@@ -121,7 +123,7 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       await row.press("Enter");
       const drawer = factory.getByRole("complementary");
       await expect(drawer.getByRole("heading", { name: branch, exact: true })).toBeFocused();
-      await expect(drawer.getByText(issue, { exact: true })).toBeVisible();
+      await expect(drawer.getByText(issue, { exact: true }).first()).toBeVisible();
       if (!before) {
         await drawer.getByRole("tab", { name: /^Evidence & CI/ }).click();
         // Nothing moved, so the object IDs start folded under Revisions.

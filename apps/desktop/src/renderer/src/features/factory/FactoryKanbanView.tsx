@@ -8,6 +8,7 @@ import { ThreadIcon } from "../../icons/ThreadIcon";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { factoryPrSummary } from "./factory-pr-summary";
 import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
+import { FactoryRepoPill } from "./FactoryQueueView";
 import { FactoryTrackView } from "./FactoryTrackView";
 import {
   FACTORY_PRIMARY_KANBAN_COLUMNS,
@@ -24,6 +25,7 @@ export function FactoryKanbanView(props: {
   rows: readonly FactoryRow[];
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
+  projectLabelsByRowKey?: ReadonlyMap<string, string>;
   /**
    * The detail drawer is open beside the board. The four columns would wrap
    * out of sight in the narrowed pane, so the board becomes a rail showing
@@ -143,6 +145,7 @@ export function FactoryKanbanView(props: {
             rows={columns[column]}
             selectedKey={selectedKey}
             preparedPrUrls={props.preparedPrUrls}
+            projectLabelsByRowKey={props.projectLabelsByRowKey}
             onSelect={props.onSelect}
             id={railColumn ? "factory-kanban-rail-column" : undefined}
           />
@@ -186,6 +189,7 @@ export function FactoryKanbanView(props: {
                         column="Snoozed / Intake"
                         selected={selectedKey === row.key}
                         prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
+                        projectLabel={props.projectLabelsByRowKey?.get(row.key)}
                         onSelect={props.onSelect}
                       />
                     </li>
@@ -215,6 +219,7 @@ function FactoryKanbanColumnView(props: {
   rows: readonly FactoryRow[];
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
+  projectLabelsByRowKey?: ReadonlyMap<string, string>;
   onSelect: (row: FactoryRow) => void;
   id?: string;
 }) {
@@ -241,6 +246,7 @@ function FactoryKanbanColumnView(props: {
                 column={column}
                 selected={props.selectedKey === row.key}
                 prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
+                projectLabel={props.projectLabelsByRowKey?.get(row.key)}
                 onSelect={props.onSelect}
               />
             </li>
@@ -281,9 +287,10 @@ function FactoryKanbanCard(props: {
   column: FactoryKanbanColumn;
   selected: boolean;
   prepared?: boolean;
+  projectLabel?: string;
   onSelect: (row: FactoryRow) => void;
 }) {
-  const { row, column, selected, prepared } = props;
+  const { row, column, selected, prepared, projectLabel } = props;
   const status = factoryCardStatus(row);
   const activity = row.pr?.activity;
   const localState = row.pr?.localState;
@@ -341,6 +348,7 @@ function FactoryKanbanCard(props: {
 
       <span className="factory-card-details">
         <span className="factory-card-badges">
+          {projectLabel ? <><FactoryRepoPill label={projectLabel} />{" "}</> : null}
           {row.pr ? (
             <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
           ) : (

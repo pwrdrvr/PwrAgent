@@ -80,6 +80,15 @@ it("stores one Decision Model coverage verdict per (PR, head) and nothing for ca
     threads: [],
   });
 
+  const fleet = await measureSqliteWrites(async () => {
+    const runtime = make();
+    const result = await runtime.evaluate({ ...request("d".repeat(40)), readOnly: true });
+    expect(result.verdict).toBe("needs_review");
+  });
+  expect(modelCalls).toBe(0);
+  expect(fleet.writes.commits).toBe(0);
+  expect(fleet.writes.walCommits).toBe(0);
+
   const { writes } = await measureSqliteWrites(async () => {
     const runtime = make();
     // Head 1: one model call, one commit; ten repeat board reads write nothing.

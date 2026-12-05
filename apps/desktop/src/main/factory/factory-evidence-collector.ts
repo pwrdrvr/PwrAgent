@@ -8,6 +8,7 @@ import {
   type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
+import { classifyFactoryRollback } from "@pwragent/shared/factory-proof";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -24,8 +25,9 @@ const FILE_LIMIT = 100;
 const REPOSITORY_CACHE_LIMIT = 32;
 
 const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
-// Read with the list so every row has a lane before it is opened.
-const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision
+// Read with the list so every row has a lane and safety/policy signals before it is opened.
+const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision body
+        files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path } }
         commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
@@ -211,12 +213,29 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
   const checks = !commit || !headOid || oid(commit.oid) !== headOid ? undefined
     : commit.statusCheckRollup === null ? "absent" : ROLLUP[String(record(commit.statusCheckRollup).state)];
   const review = REVIEW_DECISION[String(node.reviewDecision)];
+  const filesPage = record(node.files);
+  const changedFiles = Array.isArray(filesPage.nodes)
+    ? filesPage.nodes.slice(0, FILE_LIMIT).flatMap((raw) => {
+      const filePath = text(record(raw).path, 4096);
+      return filePath ? [filePath] : [];
+    })
+    : undefined;
+  const changedFilesTruncated = changedFiles !== undefined
+    ? (record(filesPage.pageInfo).hasNextPage === true || (files !== undefined && changedFiles.length < files))
+    : undefined;
+  const rawBody = typeof node.body === "string" ? node.body.slice(0, 65_536) : undefined;
+  const rollbackKind = changedFiles !== undefined || rawBody !== undefined
+    ? classifyFactoryRollback({ changedFiles: changedFiles ?? [], body: rawBody }).kind
+    : undefined;
   const activity: FactoryPullRequestActivity = {
     ...(author ? { author } : {}),
     ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
     ...(additions !== undefined && deletions !== undefined && files !== undefined ? { size: { additions, deletions, files } } : {}),
     ...(checks ? { checks } : {}),
     ...(review ? { review } : {}),
+    ...(changedFiles !== undefined ? { changedFiles } : {}),
+    ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
+    ...(rollbackKind ? { rollbackKind } : {}),
   };
   return { ...row, activity };
 }
@@ -242,6 +261,7 @@ function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
     return filePath && additions !== undefined && deletions !== undefined ? [{ path: filePath, additions, deletions }] : [];
   });
   const changedFiles = count(node.changedFiles) ?? files.length;
+  const rawBody = typeof node.body === "string" ? node.body.trim() : "";
   return {
     files,
     truncated: record(page.pageInfo).hasNextPage !== false || files.length < changedFiles,
@@ -249,6 +269,7 @@ function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
     deletions: count(node.deletions) ?? files.reduce((sum, file) => sum + file.deletions, 0),
     changedFiles,
     visualProof: hasVisualProof(node.body),
+    ...(rawBody ? { body: rawBody.slice(0, 2048) } : {}),
   };
 }
 
@@ -388,7 +409,7 @@ type Inventory = {
 };
 type Observation = { inventory: Inventory; detail?: Detail };
 type CachedDetail = Detail & { order: number; checksInvalidated?: true };
-type RepositoryCache = { inventory: Inventory; order: number; details: Map<number, CachedDetail> };
+type RepositoryCache = { invalidated?: boolean; inventory: Inventory; order: number; details: Map<number, CachedDetail> };
 
 function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
   map.delete(key);
@@ -399,8 +420,18 @@ function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
 /** Provider observations shared by Factory windows and operator reads for this owner. */
 export class FactoryForgeCache {
   private readonly repositories = new Map<string, RepositoryCache>();
-  private readonly pending = new Map<string, Promise<RepositoryCache>>();
+  private readonly pending = new Map<string, Map<string, Promise<RepositoryCache>>>();
   private order = 0;
+
+  invalidatePullRequest(origin: GitHubRepoRef, number: number) {
+    const key = repositoryKey({ ...origin, provider: "github" });
+    const entry = this.repositories.get(key);
+    if (entry) {
+      entry.invalidated = true;
+      entry.details.delete(number);
+    }
+    this.pending.delete(key);
+  }
 
   get(key: string) {
     const entry = this.repositories.get(key);
@@ -410,10 +441,16 @@ export class FactoryForgeCache {
 
   fetch(key: string, selection: Selection | undefined, guarded: boolean, load: () => Promise<Observation>): Promise<RepositoryCache> {
     const requestKey = JSON.stringify([key, selection?.repositoryId, selection?.number, guarded]);
-    const pending = this.pending.get(requestKey);
+    let requests = this.pending.get(key);
+    if (!requests) {
+      requests = new Map();
+      this.pending.set(key, requests);
+    }
+    const pending = requests.get(requestKey);
     if (pending) return pending;
     const order = ++this.order;
-    const request = load().then(({ inventory, detail }) => {
+    const request: Promise<RepositoryCache> = load().then(({ inventory, detail }) => {
+      if (this.pending.get(key) !== requests) throw new Error("Factory observation invalidated by a pull request action. Refresh the project.");
       const current = this.repositories.get(key);
       const sameRepository = current?.inventory.repository.id === inventory.repository.id;
       if (current && !sameRepository && current.order > order) return current;
@@ -434,8 +471,11 @@ export class FactoryForgeCache {
       }
       putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
       return entry;
-    }).finally(() => this.pending.delete(requestKey));
-    this.pending.set(requestKey, request);
+    }).finally(() => {
+      requests.delete(requestKey);
+      if (!requests.size && this.pending.get(key) === requests) this.pending.delete(key);
+    });
+    requests.set(requestKey, request);
     return request;
   }
 }
@@ -649,7 +689,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       detail = undefined;
     }
   }
-  if (refresh || !entry || (selection && !detail)) {
+  if (refresh || !entry || entry.invalidated || (selection && !detail)) {
     entry = await ports.forgeCache.fetch(key, selection, !!retry, async () => {
       const next = await observeGithub(ports, remote, selection, now);
       // A cache-miss read for an already known revision can lag behind that
