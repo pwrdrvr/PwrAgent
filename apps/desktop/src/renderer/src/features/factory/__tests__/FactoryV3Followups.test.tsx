@@ -18,6 +18,7 @@ import type { ThreadTodoStalenessThreadContext } from "@pwragent/shared/thread-t
 import { ThreadTodosPanel } from "../../thread-todos/ThreadTodosPanel";
 import type { ThreadTodosView } from "../../thread-todos/thread-todos-view";
 import { FactoryWindow } from "../FactoryWindow";
+import { FactoryViewBar, sortAndFilterFactoryScopeProjects } from "../FactoryViewBar";
 import { buildFactoryRevertPrompt } from "../FactoryRevertPrModal";
 import {
   isOperatorFocusFactory,
@@ -715,5 +716,123 @@ describe("Feature 3: Director Voice runFactoryUiCommand in Queue mode", () => {
     expect(snapshot.factory?.queueSummary?.readyPrNumbers).toHaveLength(MAX_FACTORY_QUEUE_PRS);
     expect(snapshot.factory?.queueSummary?.needsYouPrNumbers).toHaveLength(MAX_FACTORY_QUEUE_PRS);
     expect(snapshot.factory?.queueSummary?.readyPrNumbers?.[0]).toBe(1);
+  });
+});
+
+describe("Factory project scope picker: scrollable, sorted by activity/recency, and filterable", () => {
+  const makeProject = (name: string, owner = "northwind-labs"): FactoryProjectOption => ({
+    key: `directory:/example/${name}`,
+    label: name,
+    path: `/example/${name}`,
+    repositoryKey: `github.com/${owner}/${name.toLowerCase()}`,
+    origin: { owner, repository: name.toLowerCase() },
+  });
+
+  it("sorts descending by reviewable items, then total items, then last activity, then recency, then alphabetically", () => {
+    const projects = [
+      makeProject("zeta-dormant"),
+      makeProject("alpha-dormant"),
+      makeProject("beta-recent"),
+      makeProject("gamma-background"),
+      makeProject("PwrAgnt"),
+      makeProject("streaming-sitemaps"),
+      makeProject("active-tie-older"),
+      makeProject("active-tie-newer"),
+    ];
+    const sorted = sortAndFilterFactoryScopeProjects({
+      projects,
+      query: "",
+      projectReviewCounts: new Map([
+        ["directory:/example/streaming-sitemaps", 16],
+        ["directory:/example/PwrAgnt", 8],
+        ["directory:/example/active-tie-older", 4],
+        ["directory:/example/active-tie-newer", 4],
+      ]),
+      projectItemCounts: new Map([
+        ["directory:/example/streaming-sitemaps", 16],
+        ["directory:/example/PwrAgnt", 10],
+        ["directory:/example/active-tie-older", 4],
+        ["directory:/example/active-tie-newer", 4],
+        ["directory:/example/gamma-background", 3],
+      ]),
+      projectLastActivityAt: new Map([
+        ["directory:/example/active-tie-older", 1_700_000_000_000],
+        ["directory:/example/active-tie-newer", 1_800_000_000_000],
+      ]),
+      recentProjectKeys: ["directory:/example/beta-recent"],
+    });
+
+    expect(sorted.map((p) => p.label)).toEqual([
+      "streaming-sitemaps",
+      "PwrAgnt",
+      "active-tie-newer",
+      "active-tie-older",
+      "gamma-background",
+      "beta-recent",
+      "alpha-dormant",
+      "zeta-dormant",
+    ]);
+  });
+
+  it("filters across 30+ projects in a dedicated scrollable list, prioritizes prefix matches, and selects top match on Enter", () => {
+    const manyProjects: FactoryProjectOption[] = [
+      ...Array.from({ length: 28 }, (_, idx) => makeProject(`dormant-repo-${String(idx + 1).padStart(2, "0")}`)),
+      makeProject("docs.pwrsnap.com"),
+      makeProject("PwrAgnt"),
+      makeProject("streaming-sitemaps"),
+    ];
+    const onSelectScope = vi.fn();
+    const onToggleScopeMenu = vi.fn();
+
+    render(
+      <FactoryViewBar
+        scope="all"
+        projects={manyProjects}
+        projectItemCounts={new Map([
+          ["directory:/example/streaming-sitemaps", 16],
+          ["directory:/example/PwrAgnt", 5],
+        ])}
+        projectReviewCounts={new Map([
+          ["directory:/example/streaming-sitemaps", 12],
+          ["directory:/example/PwrAgnt", 5],
+        ])}
+        totalItemCount={21}
+        scopeOpen
+        onToggleScopeMenu={onToggleScopeMenu}
+        onSelectScope={onSelectScope}
+        homeView="queue"
+        onSelectHomeView={vi.fn()}
+        queueCount={17}
+        backlogCount={0}
+        boardViewMode="kanban"
+        onSelectBoardViewMode={vi.fn()}
+        busy={false}
+        online
+        onRefresh={vi.fn()}
+        onOpenShortcuts={vi.fn()}
+      />,
+    );
+
+    // Filter input receives focus on open and the project list renders inside the scrollable container.
+    const filterInput = screen.getByTestId("factory-scope-filter");
+    expect(filterInput).toHaveFocus();
+    const list = screen.getByTestId("factory-scope-list");
+    const initialRadios = within(list).getAllByRole("menuitemradio");
+    expect(initialRadios).toHaveLength(31);
+    expect(initialRadios[0]).toHaveTextContent("streaming-sitemaps");
+    expect(initialRadios[1]).toHaveTextContent("PwrAgnt");
+
+    // Typing "pwr" filters down to matching repos with prefix match ("PwrAgnt") ranked #1 above "docs.pwrsnap.com".
+    fireEvent.change(filterInput, { target: { value: "pwr" } });
+    const filteredRadios = within(list).getAllByRole("menuitemradio");
+    expect(filteredRadios.map((el) => el.textContent?.trim())).toEqual([
+      "PwrAgnt 5",
+      "docs.pwrsnap.com 0",
+    ]);
+
+    // Pressing Enter selects the top match ("PwrAgnt") and closes the menu.
+    fireEvent.keyDown(filterInput, { key: "Enter" });
+    expect(onSelectScope).toHaveBeenCalledWith("directory:/example/PwrAgnt");
+    expect(onToggleScopeMenu).toHaveBeenCalledWith(false);
   });
 });

@@ -99,6 +99,8 @@ import { recordFactoryRecent } from "./factory-recents";
 import { factoryTaskStarter } from "./factory-start-task";
 import {
   readFactoryViewPreferences,
+  readRecentFactoryProjectKeys,
+  recordRecentFactoryProjectKey,
   writeFactoryViewPreferences,
   type FactoryHomeView,
   type FactoryViewMode,
@@ -480,6 +482,14 @@ function FactoryWorkspace(props: {
     return "all";
   });
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [recentProjectKeys, setRecentProjectKeys] = useState<string[]>(() => {
+    const stored = readRecentFactoryProjectKeys();
+    const initial = props.added?.key ?? (initialPrefs.scope !== "all" ? initialPrefs.scope : undefined);
+    if (initial && !stored.includes(initial)) {
+      return [initial, ...stored];
+    }
+    return stored;
+  });
   const [online, setOnline] = useState(() => navigator.onLine);
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
   const [runtimeById, setRuntimeById] = useState<Record<string, FactoryQueueRuntimeEntry | undefined>>({});
@@ -785,9 +795,18 @@ function FactoryWorkspace(props: {
   });
 
   // Build rows & queue items across all loaded projects (O(projects * PRs), single pass!).
-  const { allQueueItems, projectItemCounts, totalProjectItemCount, failedProjects } = useMemo(() => {
+  const {
+    allQueueItems,
+    projectItemCounts,
+    projectReviewCounts,
+    projectLastActivityAt,
+    totalProjectItemCount,
+    failedProjects,
+  } = useMemo(() => {
     const items: FactoryQueueItem[] = [];
     const counts = new Map<string, number>();
+    const reviewCounts = new Map<string, number>();
+    const lastActivity = new Map<string, number>();
     const failed: { projectKey: string; label: string; error: string }[] = [];
     let total = 0;
 
@@ -798,6 +817,7 @@ function FactoryWorkspace(props: {
       }
       if (!entry?.inventory && !entry?.branch) {
         counts.set(project.key, 0);
+        reviewCounts.set(project.key, 0);
         continue;
       }
       const evidenceMap = new Map<number, FactoryEvidenceSnapshot>();
@@ -818,10 +838,12 @@ function FactoryWorkspace(props: {
         ? `${entry.repository.owner}/${entry.repository.name}`
         : project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
 
+      let projectReviews = 0;
+      let latestUpdatedAt = 0;
       for (const row of projectRows) {
         const prNum = row.pr?.number;
         const detail = prNum !== undefined ? entry.details.get(prNum) : undefined;
-        items.push(buildFactoryQueueItem({
+        const item = buildFactoryQueueItem({
           projectKey: project.key,
           projectLabel: project.label,
           repositorySlug: repoSlug,
@@ -831,13 +853,23 @@ function FactoryWorkspace(props: {
           body: detail?.change?.body,
           policyAlwaysHumanMatches: row.run?.seats?.alwaysHumanMatches,
           alwaysHumanPatterns: ap?.policy?.seats?.alwaysHuman,
-        }));
+        });
+        items.push(item);
+        if (item.section === "ready" || item.section === "needs_you") {
+          projectReviews += 1;
+        }
+        const updatedAt = row.pr?.activity?.updatedAt ?? row.run?.updatedAt ?? 0;
+        if (updatedAt > latestUpdatedAt) latestUpdatedAt = updatedAt;
       }
+      reviewCounts.set(project.key, projectReviews);
+      if (latestUpdatedAt > 0) lastActivity.set(project.key, latestUpdatedAt);
     }
 
     return {
       allQueueItems: items,
       projectItemCounts: counts,
+      projectReviewCounts: reviewCounts,
+      projectLastActivityAt: lastActivity,
       totalProjectItemCount: total,
       failedProjects: failed,
     };
@@ -1181,6 +1213,9 @@ function FactoryWorkspace(props: {
     }
     setScope(nextScope);
     writeFactoryViewPreferences({ scope: nextScope });
+    if (nextScope !== "all") {
+      setRecentProjectKeys(recordRecentFactoryProjectKey(nextScope));
+    }
     setPinnedRailOrder(undefined);
     setRuntimeById({});
     setSelectedQueueId(undefined);
@@ -1737,6 +1772,9 @@ function FactoryWorkspace(props: {
           scope={activeScope}
           projects={props.pickerProjects}
           projectItemCounts={projectItemCounts}
+          projectReviewCounts={projectReviewCounts}
+          projectLastActivityAt={projectLastActivityAt}
+          recentProjectKeys={recentProjectKeys}
           totalItemCount={totalProjectItemCount}
           scopeOpen={scopeOpen}
           onToggleScopeMenu={setScopeOpen}
