@@ -15,7 +15,9 @@ import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { ArchiveCleanupCheckpointStore } from "../state/archive-cleanup-checkpoint";
 import { StateDb } from "../state/state-db";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
-import { buildFleetRegistry, drivePacer, raw, REPO, worktree, type Fleet } from "./fixtures/archive-fleet-harness";
+import { buildFleetRegistry, drivePacer, raw, REPO, toModelPath, worktree, type Fleet } from "./fixtures/archive-fleet-harness";
+
+const toNativePath = (value: string) => process.platform === "win32" ? path.resolve(value) : value;
 
 const execute = promisify(execFile);
 
@@ -76,10 +78,12 @@ vi.mock("../app-server/thread-assets", async (importOriginal) => ({
 }));
 vi.mock("../app-server/checkout-hibernation-workspace", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../app-server/checkout-hibernation-workspace")>();
+  const toModel = (value: string) => process.platform === "win32"
+    ? value.replace(/^[A-Za-z]:/, "").replace(/\\/g, "/").toLowerCase() : value;
   return {
     ...actual,
     inspectHibernationWorkspace: vi.fn(async (cwd: string, options: Parameters<typeof actual.inspectHibernationWorkspace>[1]) => {
-      if (cwd.startsWith("/contrived")) return { files: 0, bytes: 0 };
+      if (toModel(cwd).startsWith("/contrived")) return { files: 0, bytes: 0 };
       return await actual.inspectHibernationWorkspace(cwd, options);
     }),
   };
@@ -163,7 +167,7 @@ function createFleetHarness(params: {
     const assertRemoval = await req.beforeRemove();
     assertRemoval();
     fixture.counts.removals += 1;
-    fsModel.removed.add(req.worktreePath);
+    fsModel.removed.add(toModelPath(req.worktreePath));
     return {
       id: `snapshot:${req.worktreePath}`,
       backend: req.backend,
@@ -186,14 +190,15 @@ function createFleetHarness(params: {
       return {
         ...row.thread,
         updatedAt: row.updatedAt,
-        linkedDirectories: row.thread.projectKey ? [worktree(row.thread.projectKey, row.thread.projectKey)] : [],
+        linkedDirectories: row.thread.projectKey ? [worktree(row.thread.projectKey, toNativePath(row.thread.projectKey))] : [],
       };
     }),
   });
   Object.assign(fixture.registry, {
     acpWorktreeRepositoryResolver: vi.fn(async (cwd: string) => {
-      const toplevel = /^\/contrived\/worktrees\/[^/]+/.exec(cwd)?.[0];
-      return toplevel ? worktree(cwd, toplevel) : { id: cwd, kind: "local" as const, label: "repo", path: cwd };
+      const model = toModelPath(cwd);
+      const toplevel = /^\/contrived\/worktrees\/[^/]+/.exec(model)?.[0];
+      return toplevel ? worktree(model, toNativePath(toplevel)) : { id: cwd, kind: "local" as const, label: "repo", path: cwd };
     }),
   });
   // Make readArchiveCleanupThreadSummary respect optional directoryFilter so we can measure real Git discovery savings.
@@ -299,7 +304,7 @@ describe("maintenance & hibernation fleet scaling (MBT + scaling probes)", () =>
         const row = fleet.rows.get(id)!;
         const wt = row.thread.projectKey!;
         return {
-          thread: { ...row.thread, updatedAt: row.updatedAt, linkedDirectories: [worktree(wt, wt)] },
+          thread: { ...row.thread, updatedAt: row.updatedAt, linkedDirectories: [worktree(wt, toNativePath(wt))] },
         };
       });
 
@@ -366,7 +371,7 @@ describe("maintenance & hibernation fleet scaling (MBT + scaling probes)", () =>
         await fixture.registry.archiveThread({ backend: "codex", threadId: "target-1", backgroundCleanup: false });
         expect(fixture.counts.removals).toBe(1);
         const candidate0 = {
-          thread: { ...fleet.rows.get("target-0")!.thread, linkedDirectories: [worktree(targetWt, targetWt)] },
+          thread: { ...fleet.rows.get("target-0")!.thread, linkedDirectories: [worktree(targetWt, toNativePath(targetWt))] },
         };
         const readsBefore = fixture.counts.threadReads;
         const rebuildsBefore = registryLog.info.mock.calls.filter(([msg]) => msg === "archive cleanup fleet index built").length;
@@ -513,13 +518,14 @@ describe("maintenance & hibernation fleet scaling (MBT + scaling probes)", () =>
       archivedTargets: true,
       extraArchived: 120,
     });
-    const selectedPaths = fleet.targets.map((id) => fleet.rows.get(id)!.thread.projectKey!);
+    const selectedPaths = fleet.targets.map((id) => toNativePath(fleet.rows.get(id)!.thread.projectKey!));
     const result = await drivePacer(fixture.registry, fixture.registry.removeArchivedCheckouts({
       worktreePaths: selectedPaths,
       emptyFolders: false,
     }));
 
-    expect(result.removed.map((item) => item.worktreePath).sort()).toEqual([...selectedPaths].sort());
+    expect(result.removed.map((item) => toModelPath(item.worktreePath)).sort())
+      .toEqual(selectedPaths.map(toModelPath).sort());
     // Pre-fix: runArchivedThreadWorktreeRepair called readPacedArchiveCleanupInventory WITHOUT identityOnly
     // (page size 25, Git-enriching ALL 224 threads) and serially inspected all 124 archived owners!
     expect(fixture.counts.gitDiscoveries).toBeLessThanOrEqual(20);
