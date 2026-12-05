@@ -190,6 +190,33 @@ describe("DesktopMessagingBackendBridge", () => {
     expect(progress.at(-1)?.federationRefresh).toEqual({ pendingPeers: 0, failedPeers: 0 });
   });
 
+  // The applied owner mode, not stale overlay metadata, controls process-backed
+  // providers. This must agree with registry resolveThread/selected detail.
+  it.each(["acp:antigravity", "acp:grok", "claude"] as const)(
+    "preserves %s applied access across stale overlays and mode changes", async (backend) => {
+      let executionMode: "default" | "full-access" = "full-access";
+      const registry = {
+        getCachedThreadSummary: () => ({
+          id: "thread-1", source: backend, title: "Fixture", linkedDirectories: [], executionMode,
+        }),
+        getActiveTurnForThread: () => undefined,
+        getPendingRequestForThread: () => undefined,
+        isThreadTurnOccupied: () => false,
+        getQueuedExecutionModeForThread: () => undefined,
+        getQueuedTurnsForThread: () => [],
+      } as unknown as DesktopBackendRegistry;
+      const bridge = new DesktopMessagingBackendBridge(registry);
+      for (const mode of ["full-access", "default", "full-access"] as const) {
+        executionMode = mode;
+        getThreadOverlayState.mockResolvedValueOnce({
+          backend, threadId: "thread-1", executionMode: mode === "default" ? "full-access" : "default",
+        });
+        const state = await bridge.getThreadAdmissionState({ backend, threadId: "thread-1" });
+        expect(state.thread?.executionMode).toBe(mode);
+      }
+    },
+  );
+
   it("resolves admission state from one thread cache and overlay only", async () => {
     getThreadOverlayState.mockResolvedValueOnce({
       backend: "codex",

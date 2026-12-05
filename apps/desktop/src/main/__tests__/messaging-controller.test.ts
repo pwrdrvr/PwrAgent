@@ -659,6 +659,31 @@ describe("MessagingController", () => {
     });
   });
 
+  it.each(["allowed", "reply-revoked", "full-access-revoked", "resume-disabled"] as const)(
+    "rechecks a bound Full Access reply after asynchronous policy resolution: %s", async (outcome) => {
+      const permissions: MessagingPermissionId[] = ["message.reply", "thread.resume", "thread.execution.full_access"];
+      const navigation = buildNavigationSnapshot();
+      navigation.threads = [{ ...navigation.threads[0]!, executionMode: "full-access" }];
+      let replying = false;
+      const harness = await createHarness({
+        navigation,
+        rbacPolicy: rbacProviderGranting(permissions),
+        fullAccessControls: async () => {
+          if (replying && outcome.endsWith("revoked")) {
+            const permission = outcome === "reply-revoked" ? "message.reply" : "thread.execution.full_access";
+            permissions.splice(permissions.indexOf(permission), 1);
+          }
+          return { allowEscalation: true, allowThreadResume: !replying || outcome !== "resume-disabled", warningPolicy: "dismissable" };
+        },
+      });
+      await bindThread(harness);
+      replying = true;
+      await harness.controller.handleInboundEvent(buildTextEvent("Fixture reply"));
+      expect(harness.startTurn).toHaveBeenCalledTimes(outcome === "allowed" ? 1 : 0);
+      if (outcome === "allowed") expect(harness.startTurn).toHaveBeenCalledWith(expect.objectContaining({ executionMode: "full-access" }));
+    },
+  );
+
   it("attributes Full Access policy latency to bounded policy subspans", async () => {
     let clock = 1_000;
     const info = vi.fn();
