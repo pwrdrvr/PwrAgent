@@ -1530,7 +1530,10 @@ export class DesktopBackendRegistry {
    * stores, and their read errors reject the listing instead.
    */
   private readonly incompleteThreadLists = new WeakSet<readonly AppServerThreadSummary[]>();
-  private readonly threadListsWithEnvironmentTimeouts = new WeakSet<readonly AppServerThreadSummary[]>();
+  // A stack read and a display share provider membership and archive demand.
+  // Only the display materializes picker options, once per provider observation.
+  private readonly deferredThreadEnvironments = new WeakMap<AppServerThreadSummary[], () => Promise<AppServerThreadSummary[]>>();
+  private readonly threadEnvironmentRetryAt = new WeakMap<readonly AppServerThreadSummary[], number>();
   /**
    * In-flight terminal-notification label reconciliations, keyed by thread. A
    * burst of turn completions on threads this process never observed must cost
@@ -4929,7 +4932,9 @@ export class DesktopBackendRegistry {
       if (!cachedState.archivedMetadataObservation) {
         this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState, threads);
       }
-      return select(threads, cachedState);
+      const display = params.callerReason !== "stack-inventory" && shouldEnrichThreadEnvironmentOptions(params.callerReason)
+        && this.deferredThreadEnvironments.get(threads);
+      return select(display ? await display() : threads, cachedState);
     }
 
     const startedAt = Date.now();
@@ -5811,6 +5816,9 @@ export class DesktopBackendRegistry {
       callerReason: params.callerReason ?? "thread-list",
       ownerId: this.threadListCacheOwnerId,
     };
+    // A later display needs this same inventory and its archive observation.
+    // Keep the display cache key and defer only the picker projection.
+    const deferEnvironments = params.callerReason === "stack-inventory";
     const enrichEnvironmentOptions = shouldEnrichThreadEnvironmentOptions(params.callerReason);
     if (
       params.backend === "claude"
@@ -5844,7 +5852,7 @@ export class DesktopBackendRegistry {
       };
       if (canShareProviderRead) cache.pendingState.providerRead = providerRead;
       const listed = await providerRead.result;
-      const threads = enrichEnvironmentOptions
+      const threads = enrichEnvironmentOptions && !deferEnvironments
         ? this.inheritThreadListReadState(
           await this.withThreadEnvironmentOptions(listed.threads),
           listed.threads,
@@ -5857,11 +5865,24 @@ export class DesktopBackendRegistry {
         params.archived,
       );
       this.persistProviderThreadSnapshot(params.backend, threads, params);
-      if (params.backend !== "codex") return threads;
+      if (params.backend !== "codex") {
+        if (deferEnvironments) this.deferThreadEnvironmentOptions(threads, cache.pendingState);
+        return threads;
+      }
       cache.pendingState.observationSequence = providerRead.observationSequence;
       if (cache.nativeOnly) this.confirmRetainedNativeOwners(threads);
       const inventory = cache.nativeOnly ? threads : await this.withRetainedOwnerThreads(threads, params);
       this.codexInventorySequences.set(inventory, providerRead.observationSequence);
+      if (deferEnvironments) {
+        this.deferThreadEnvironmentOptions(inventory, cache.pendingState, async () => {
+          // Retained rows carry their saved configuration. Only live provider
+          // rows went through picker discovery on an ordinary display read.
+          const projected = await this.withThreadEnvironmentOptions(threads);
+          if (inventory === threads) return projected;
+          const native = new Map(projected.map(row => [row.id, row]));
+          return this.inheritThreadListReadState(inventory.map(row => native.get(row.id) ?? row), projected);
+        });
+      }
       return inventory;
     }
 
@@ -5876,7 +5897,7 @@ export class DesktopBackendRegistry {
         return threads;
       }),
       this.listAllInstalledAcpThreads(params.filter, params.archived)
-        .then((threads) => enrichEnvironmentOptions
+        .then((threads) => enrichEnvironmentOptions && !deferEnvironments
           ? this.withThreadEnvironmentOptions(threads)
           : threads),
       this.listThreads({ ...params, backend: "claude" }),
@@ -5894,18 +5915,72 @@ export class DesktopBackendRegistry {
       ACP_LISTINGS_ARE_ENRICHED,
       params.archived,
     );
-    const threads = this.inheritThreadListReadState(
-      [...codexThreads, ...acpThreads, ...claudeThreads].sort(
-        (left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0),
-      ),
-      codexThreads,
-    );
-    const codexSequence = this.codexInventorySequences.get(codexThreads);
-    if (codexSequence !== undefined) this.codexInventorySequences.set(threads, codexSequence);
-    if ([acpThreads, claudeThreads].some((rows) => this.threadListsWithEnvironmentTimeouts.has(rows))) {
-      this.threadListsWithEnvironmentTimeouts.add(threads);
+    const threads = this.combineBackendThreadLists(codexThreads, acpThreads, claudeThreads);
+    if (deferEnvironments) {
+      // Scoped and aggregate displays can arrive together. Both use the
+      // projection of the exact child observation included in this inventory.
+      this.deferThreadEnvironmentOptions(threads, cache.pendingState, async () => {
+        const [codex, acp, claude] = await Promise.all([
+          this.readDeferredThreadEnvironments(codexThreads),
+          this.withThreadEnvironmentOptions(acpThreads),
+          this.readDeferredThreadEnvironments(claudeThreads),
+        ]);
+        return this.combineBackendThreadLists(codex, acp, claude);
+      });
     }
     return threads;
+  }
+
+  private combineBackendThreadLists(
+    codex: AppServerThreadSummary[],
+    acp: AppServerThreadSummary[],
+    claude: AppServerThreadSummary[],
+  ): AppServerThreadSummary[] {
+    const threads = this.inheritThreadListReadState(
+      [...codex, ...acp, ...claude].sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0)),
+      codex,
+    );
+    const sequence = this.codexInventorySequences.get(codex);
+    if (sequence !== undefined) this.codexInventorySequences.set(threads, sequence);
+    this.inheritThreadEnvironmentRetry(threads, [acp, claude]);
+    return threads;
+  }
+
+  private readDeferredThreadEnvironments(threads: AppServerThreadSummary[]) {
+    return this.deferredThreadEnvironments.get(threads)?.() ?? threads;
+  }
+
+  private deferThreadEnvironmentOptions(
+    threads: AppServerThreadSummary[],
+    state: ThreadListCacheState,
+    project = () => this.withThreadEnvironmentOptions(threads),
+  ): void {
+    if (!threads.length) return;
+    let pending: Promise<AppServerThreadSummary[]> | undefined;
+    let retryAt: number | undefined;
+    this.deferredThreadEnvironments.set(threads, () => {
+      if (retryAt !== undefined && Date.now() >= retryAt) {
+        pending = undefined;
+        retryAt = undefined;
+      }
+      pending ??= project().then(rows => {
+        this.inheritThreadListReadState(rows, threads);
+        const sequence = this.codexInventorySequences.get(threads);
+        if (sequence !== undefined) this.codexInventorySequences.set(rows, sequence);
+        listingDiagnostics.remember(rows, threads);
+        retryAt = this.threadEnvironmentRetryAt.get(rows);
+        if (state.threads === threads) {
+          state.threads = rows;
+          // Keep the provider deadline even when picker discovery finishes much later.
+          if (retryAt !== undefined) state.expiresAt = Math.min(state.expiresAt!, retryAt);
+        }
+        return rows;
+      }).catch(error => {
+        pending = undefined;
+        throw error;
+      });
+      return pending;
+    });
   }
 
   private bindNavigationArchiveDisplay(params: RegistryThreadListParams, key: string, state: ThreadListCacheState): void {
@@ -6085,12 +6160,25 @@ export class DesktopBackendRegistry {
     source: readonly AppServerThreadSummary[],
   ): AppServerThreadSummary[] {
     if (this.incompleteThreadLists.has(source)) this.incompleteThreadLists.add(threads);
-    if (this.threadListsWithEnvironmentTimeouts.has(source)) this.threadListsWithEnvironmentTimeouts.add(threads);
+    this.inheritThreadEnvironmentRetry(threads, [source]);
     return threads;
   }
 
+  private inheritThreadEnvironmentRetry(
+    threads: AppServerThreadSummary[],
+    sources: readonly (readonly AppServerThreadSummary[])[],
+  ): void {
+    for (const source of sources) {
+      const retryAt = this.threadEnvironmentRetryAt.get(source);
+      if (retryAt !== undefined && retryAt < (this.threadEnvironmentRetryAt.get(threads) ?? Infinity)) {
+        this.threadEnvironmentRetryAt.set(threads, retryAt);
+      }
+    }
+  }
+
   private threadListReuseWindowMs(threads: readonly AppServerThreadSummary[]): number {
-    if (this.threadListsWithEnvironmentTimeouts.has(threads)) return ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS;
+    const retryAt = this.threadEnvironmentRetryAt.get(threads);
+    if (retryAt !== undefined) return Math.max(0, retryAt - Date.now());
     return this.incompleteThreadLists.has(threads) ? INCOMPLETE_THREAD_LIST_REUSE_WINDOW_MS : THREAD_LIST_REUSE_WINDOW_MS;
   }
 
@@ -6225,17 +6313,14 @@ export class DesktopBackendRegistry {
     const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
     const cached = this.threadListCache.get(key);
     const liveCodex = cached?.threads && (cached.expiresAt ?? 0) > Date.now() && !this.isIncompleteThreadList(cached.threads)
-      ? cached.threads : undefined;
+      ? await this.readDeferredThreadEnvironments(cached.threads) : undefined;
     const nativeThreads = [...(liveCodex ?? savedCodex.filter((thread) => thread.archivedAt === undefined)), ...claudeThreads, ...acpThreads]
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
     const archivedNativeIds = new Set(savedCodex.filter((thread) => thread.archivedAt !== undefined).map((thread) => thread.id));
     const retained = this.mergeRetainedOwnerThreads(this.withPendingStartedThreads("codex", nativeThreads), {}, archivedNativeIds);
     const threads = await this.applySavedCodexOverlays(retained);
     if (this.closed) return [];
-    if (this.threadListsWithEnvironmentTimeouts.has(acpThreads)
-      || (liveCodex && this.threadListsWithEnvironmentTimeouts.has(liveCodex))) {
-      this.threadListsWithEnvironmentTimeouts.add(threads);
-    }
+    this.inheritThreadEnvironmentRetry(threads, liveCodex ? [acpThreads, liveCodex] : [acpThreads]);
     if (!this.savedStartupThreadMetadataHydrated) {
       this.savedStartupThreadMetadataHydrated = true;
       this.rememberThreadListContexts(threads, displayMetadataObservationSequence, false, false);
@@ -6528,10 +6613,7 @@ export class DesktopBackendRegistry {
     }
     const incomplete = codexIncomplete || refreshes.some(({ threads }) => this.isIncompleteThreadList(threads));
     if (incomplete) this.incompleteThreadLists.add(currentThreads);
-    if (this.threadListsWithEnvironmentTimeouts.has(acpThreads)
-      || refreshes.some(({ threads }) => this.threadListsWithEnvironmentTimeouts.has(threads))) {
-      this.threadListsWithEnvironmentTimeouts.add(currentThreads);
-    }
+    this.inheritThreadEnvironmentRetry(currentThreads, [acpThreads, ...refreshes.map(refresh => refresh.threads)]);
     const cacheKey = this.buildThreadListCacheKey({
       callerReason: "navigation-snapshot",
       enrichDirectories: false,
@@ -7256,7 +7338,7 @@ export class DesktopBackendRegistry {
         return choices === undefined ? thread : { ...thread, codexEnvironmentOptions: choices };
       }),
     );
-    if (timedOut) this.threadListsWithEnvironmentTimeouts.add(enriched);
+    if (timedOut) this.threadEnvironmentRetryAt.set(enriched, Date.now() + ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS);
     return enriched;
   }
 
