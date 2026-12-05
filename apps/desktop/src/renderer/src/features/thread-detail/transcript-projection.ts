@@ -1,4 +1,5 @@
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import { artifactRefsFromEntry } from "@pwragent/shared/thread-artifacts";
 import { isTranscriptAppend } from "../../lib/segmented-transcript";
 import { appendTranscriptSnapshot } from "../../lib/transcript-append";
 import { parseCodexBrowserCompletionTitle } from "./codex-browser-completion";
@@ -11,6 +12,7 @@ type TurnIndex = {
   complexTurns: Set<string>;
   firstInterim: number;
   firstGroup: Map<string, number>;
+  artifactEntries: Array<{ index: number; entry: AppServerThreadEntry }>;
   length: number;
 };
 
@@ -36,6 +38,9 @@ function indexEntries(index: TurnIndex, entries: readonly AppServerThreadEntry[]
     if (turn && !index.first.has(turn)) index.first.set(turn, position);
     if (isInterim(entry)) index.firstInterim = Math.min(position, index.firstInterim);
     if (turn && (entry.type !== "message" || isInterim(entry))) index.complexTurns.add(turn);
+    if (artifactRefsFromEntry(entry).length > 0) {
+      index.artifactEntries.push({ index: position, entry });
+    }
   }
 }
 
@@ -72,17 +77,22 @@ function incrementalProjection(input: Input, prior: TranscriptProjection): Trans
   for (const entry of suffix) {
     // A standalone browser completion can claim a preceding unbound activity.
     if (!entry.turn?.id && entry.type === "message" && parseCodexBrowserCompletionTitle(entry, input.backend)) return;
-    // An appended artifact entry can borrow title/canonical URL from earlier turns.
-    if (entry.type === "activity" && (entry.artifacts?.length || entry.details.some(detail => detail.artifact))) return;
     const turn = entry.turn?.id;
     if (turn && (turns.first.get(turn) ?? Infinity) < boundary.entry
       && (entry.type !== "message" || turns.complexTurns.has(turn))) return;
   }
+  const priorArtifactEntries =
+    turns.artifactEntries.length > 0
+      ? turns.artifactEntries
+          .filter((item) => item.index < boundary.entry)
+          .map((item) => item.entry)
+      : undefined;
   const prefixHasGroups = prior.firstGroupRow < boundary.row;
   let fallback = false;
   const projected = buildTranscriptRenderItems({ ...input, entries: suffix }, {
     hasTurnGroups: prefixHasGroups && !prior.commentaryFallback,
     onCommentaryFallback: () => { fallback = true; },
+    ...(priorArtifactEntries?.length ? { priorArtifactEntries } : {}),
   });
   const firstGroup = projected.findIndex(item => item.type === "workPhaseGroup");
   // Removing the only turn groups can reactivate fallback commentary in the prefix.
@@ -130,7 +140,7 @@ export function projectTranscriptAppend(input: Input, prior?: TranscriptProjecti
     onCommentaryFallback: () => { commentaryFallback = true; },
   });
   const turns: TurnIndex = {
-    first: new Map(), complexTurns: new Set(), firstGroup: new Map(), firstInterim: Infinity, length: 0,
+    first: new Map(), complexTurns: new Set(), firstGroup: new Map(), firstInterim: Infinity, artifactEntries: [], length: 0,
   };
   indexEntries(turns, input.entries);
   indexGroups(turns, items, 0);

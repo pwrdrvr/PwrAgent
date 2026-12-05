@@ -274,12 +274,12 @@ function mergeThreadRecords(
   if (primary === secondary) {
     return primary;
   }
-  // Keep the record with higher precedence state (deleted > updated/published > read),
-  // breaking ties by newer order.
+  // Authoritative lifecycle states (`published`, `updated`, `deleted`) take
+  // precedence over passive `read`, and among authoritative states the newer
+  // `lastOrder` wins so bridging matches single-URL transition order.
   const rank = (state: ThreadArtifactState): number => {
     switch (state) {
       case "deleted":
-        return 3;
       case "updated":
       case "published":
         return 2;
@@ -307,6 +307,8 @@ function mergeThreadRecords(
   if (!target.hasExplicitTitle && donor.hasExplicitTitle) {
     target.title = donor.title;
     target.hasExplicitTitle = true;
+  } else if (!target.hasExplicitTitle && target.url) {
+    target.title = fallbackArtifactTitle(target.url);
   }
   if (!target.version && donor.version) {
     target.version = donor.version;
@@ -419,6 +421,8 @@ export function collectThreadArtifacts(
         if (explicitTitle && !existing.hasExplicitTitle) {
           existing.title = explicitTitle;
           existing.hasExplicitTitle = true;
+        } else if (!existing.hasExplicitTitle && existing.url) {
+          existing.title = fallbackArtifactTitle(existing.url);
         }
         existing.touchedAt = touchedAt ?? existing.touchedAt;
         existing.lastOrder = eventOrder;
@@ -473,6 +477,8 @@ export function collectThreadArtifacts(
           if (explicitTitle && !existing.hasExplicitTitle) {
             existing.title = explicitTitle;
             existing.hasExplicitTitle = true;
+          } else if (!existing.hasExplicitTitle && existing.url) {
+            existing.title = fallbackArtifactTitle(existing.url);
           }
           if (existing.state === "read") {
             if (explicitTitle) {
@@ -512,6 +518,8 @@ export function collectThreadArtifacts(
         if (explicitTitle) {
           existing.title = explicitTitle;
           existing.hasExplicitTitle = true;
+        } else if (!existing.hasExplicitTitle && existing.url) {
+          existing.title = fallbackArtifactTitle(existing.url);
         }
         existing.version = version ?? (nextState === "published" ? undefined : existing.version);
         existing.pageName = pageName;
@@ -606,6 +614,7 @@ type KnownArtifactMetadata = {
  */
 export function collectTurnArtifactsByTurn(
   entries: readonly AppServerThreadEntry[],
+  options?: { priorEntries?: readonly AppServerThreadEntry[] },
 ): Map<string, TurnArtifactItem[]> {
   const result = new Map<string, TurnArtifactItem[]>();
   const knownById = new Map<string, KnownArtifactMetadata>();
@@ -752,6 +761,25 @@ export function collectTurnArtifactsByTurn(
     }
   };
 
+  if (options?.priorEntries) {
+    for (const entry of options.priorEntries) {
+      const refs = artifactRefsFromEntry(entry);
+      if (refs.length === 0) {
+        continue;
+      }
+      for (const ref of refs) {
+        if (ref.change === "deleted") {
+          continue;
+        }
+        const { id, url, urlKey } = resolveArtifactIdentity(ref);
+        const explicitTitle = ref.title?.trim() || undefined;
+        const priorKnown = findOrBridgeKnown(id, urlKey);
+        const resolvedId = id ?? priorKnown?.id;
+        rememberKnown(resolvedId, url, urlKey, explicitTitle);
+      }
+    }
+  }
+
   for (const entry of entries) {
     const refs = artifactRefsFromEntry(entry);
     if (refs.length === 0) {
@@ -866,7 +894,7 @@ export function collectTurnArtifactsByTurn(
         key: row.id ?? [...row.knownUrls][0] ?? row.url,
         ...(row.id ? { id: row.id } : {}),
         url: row.url,
-        title: row.title,
+        title: row.hasExplicitTitle ? row.title : fallbackArtifactTitle(row.url),
         ...(row.verb ? { verb: row.verb } : {}),
         ...(row.version ? { version: row.version } : {}),
         ...(row.pageName ? { pageName: row.pageName } : {}),

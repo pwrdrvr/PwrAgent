@@ -60,6 +60,7 @@ export function buildTranscriptRenderItems(params: {
 }, prefix?: {
   hasTurnGroups: boolean;
   onCommentaryFallback: () => void;
+  priorArtifactEntries?: readonly AppServerThreadEntry[];
 }): TranscriptRenderItem[] {
   const entries = params.backend === "acp:antigravity"
     ? groupAntigravityEdits(params.entries, params.alwaysVisibleEntryIds)
@@ -79,6 +80,7 @@ export function buildTranscriptRenderItems(params: {
       entries.map((entry) => ({ type: "entry", entry })),
       entries,
       undefined,
+      prefix?.priorArtifactEntries,
     );
   }
 
@@ -128,6 +130,7 @@ export function buildTranscriptRenderItems(params: {
         renderWithGroups(entries, groups),
         entries,
         activeTurnId,
+        prefix?.priorArtifactEntries,
       );
     }
 
@@ -135,6 +138,7 @@ export function buildTranscriptRenderItems(params: {
       entries.map((entry) => ({ type: "entry", entry })),
       entries,
       activeTurnId,
+      prefix?.priorArtifactEntries,
     );
   }
 
@@ -151,6 +155,7 @@ export function buildTranscriptRenderItems(params: {
       renderWithGroups(entries, completedGroups),
       entries,
       undefined,
+      prefix?.priorArtifactEntries,
     );
   }
 
@@ -159,6 +164,7 @@ export function buildTranscriptRenderItems(params: {
       entries.map(entry => ({ type: "entry", entry })),
       entries,
       undefined,
+      prefix?.priorArtifactEntries,
     );
   }
   const fallbackGroups = buildCommentaryOnlyGroups(
@@ -170,6 +176,7 @@ export function buildTranscriptRenderItems(params: {
       entries.map((entry) => ({ type: "entry", entry })),
       entries,
       undefined,
+      prefix?.priorArtifactEntries,
     );
   }
 
@@ -178,6 +185,7 @@ export function buildTranscriptRenderItems(params: {
     renderWithGroups(entries, fallbackGroups),
     entries,
     undefined,
+    prefix?.priorArtifactEntries,
   );
 }
 
@@ -929,8 +937,11 @@ function attachTurnArtifactCards(
   items: TranscriptRenderItem[],
   entries: AppServerThreadEntry[],
   activeTurnId: string | undefined,
+  priorArtifactEntries?: readonly AppServerThreadEntry[],
 ): TranscriptRenderItem[] {
-  const byTurn = collectTurnArtifactsByTurn(entries);
+  const byTurn = collectTurnArtifactsByTurn(entries, {
+    priorEntries: priorArtifactEntries,
+  });
   if (byTurn.size === 0) {
     return items;
   }
@@ -972,16 +983,24 @@ function attachTurnArtifactCards(
     if (item.type === "turnArtifacts") {
       continue;
     }
-    const turnId = item.type === "workPhaseGroup"
-      ? item.entries[0]?.turn?.id
-      : item.entry.turn?.id;
+    if (item.type === "workPhaseGroup") {
+      for (const groupEntry of item.entries) {
+        const groupTurnId = groupEntry.turn?.id;
+        if (!groupTurnId || !eligibleTurns.has(groupTurnId)) {
+          continue;
+        }
+        fallbackIndexByTurn.set(groupTurnId, index);
+        anchorIndexByTurn.set(groupTurnId, index);
+      }
+      continue;
+    }
+    const turnId = item.entry.turn?.id;
     if (!turnId || !eligibleTurns.has(turnId)) {
       continue;
     }
     fallbackIndexByTurn.set(turnId, index);
     if (
-      item.type === "entry"
-      && item.entry.type === "activity"
+      item.entry.type === "activity"
       && (
         isTokenUsageActivity(item.entry)
         || isTerminalTurnFailureActivity(item.entry)

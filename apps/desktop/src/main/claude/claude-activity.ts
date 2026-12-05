@@ -137,11 +137,17 @@ export function groupClaudeActivities(entries: AppServerThreadEntry[]): AppServe
     const details = callCount === 1 ? [...previous.details] : previous.details;
     if (callCount === 1) allCommands = previous.details.every(isShellCommand);
     for (const detail of entry.details) details.push(detail);
-    const previousArtifacts = callCount === 1 ? entryArtifactRefs(previous) : previous.artifacts;
+    let artifacts = callCount === 1
+      ? (() => {
+          const initial = entryArtifactRefs(previous);
+          return initial.length ? [...initial] : undefined;
+        })()
+      : previous.artifacts;
     const incomingArtifacts = entryArtifactRefs(entry);
-    const artifacts = previousArtifacts?.length || incomingArtifacts.length
-      ? [...(previousArtifacts ?? []), ...incomingArtifacts]
-      : undefined;
+    if (incomingArtifacts.length) {
+      if (!artifacts) artifacts = [];
+      for (const ref of incomingArtifacts) artifacts.push(ref);
+    }
     allCommands &&= entry.details.every(isShellCommand);
     callCount += 1;
     const statuses = [previous.status, entry.status];

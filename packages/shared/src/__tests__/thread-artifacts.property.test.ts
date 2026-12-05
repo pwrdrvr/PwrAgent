@@ -671,4 +671,82 @@ describe("thread artifacts", () => {
       },
     ]);
   });
+
+  it("keeps a newer publish over an older deleted record when bridged and refreshes untitled fallback titles on canonical URL upgrades", () => {
+    const uuid = "483c1a30-1111-4222-8333-444444444444";
+    const codeUrl = `https://claude.ai/code/artifact/${uuid}`;
+    const canonicalUrl = "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk";
+
+    // Wiggle 1: older delete on `/code/artifact/{uuid}` bridged with a newer
+    // update on canonical URL must keep the newer update rather than letting
+    // the stale deleted state win.
+    const revived = collectThreadArtifacts([
+      {
+        type: "activity",
+        id: "del-1",
+        summary: "Deleted PwrGit",
+        createdAt: 100,
+        status: "completed",
+        details: [],
+        artifacts: [{ url: codeUrl, title: "PwrGit", change: "deleted", touchedAt: 100 }],
+        turn: { id: "t1", status: "completed", completedAt: 100 },
+      },
+      {
+        type: "activity",
+        id: "upd-2",
+        summary: "Updated PwrGit",
+        createdAt: 200,
+        status: "completed",
+        details: [],
+        artifacts: [{ url: canonicalUrl, title: "PwrGit", version: "v5", change: "updated", touchedAt: 200 }],
+        turn: { id: "t2", status: "completed", completedAt: 200 },
+      },
+      {
+        type: "activity",
+        id: "read-bridge",
+        summary: "Read PwrGit",
+        createdAt: 300,
+        status: "completed",
+        details: [],
+        artifacts: [{ id: uuid, url: canonicalUrl, title: "PwrGit", change: "read", touchedAt: 300 }],
+        turn: { id: "t3", status: "completed", completedAt: 300 },
+      },
+    ]);
+    expect(revived).toHaveLength(1);
+    expect(revived[0]).toMatchObject({
+      id: uuid,
+      url: canonicalUrl,
+      state: "updated",
+      version: "v5",
+      touchedAt: 200,
+      lastTurnId: "t2",
+    });
+
+    // Wiggle 2: untitled artifact upgrading from `/code/artifact/{uuid}` to
+    // canonical URL refreshes its fallback title in both Details and turn cards.
+    const upgradedEntries: AppServerThreadEntry[] = [
+      {
+        type: "activity",
+        id: "c1",
+        summary: "Published",
+        createdAt: 100,
+        status: "completed",
+        details: [],
+        artifacts: [{ url: codeUrl, change: "created", touchedAt: 100 }],
+        turn: { id: "t1", status: "completed", completedAt: 100 },
+      },
+      {
+        type: "activity",
+        id: "c2",
+        summary: "Updated",
+        createdAt: 200,
+        status: "completed",
+        details: [],
+        artifacts: [{ id: uuid, url: canonicalUrl, change: "updated", version: "v2", touchedAt: 200 }],
+        turn: { id: "t1", status: "completed", completedAt: 200 },
+      },
+    ];
+    expect(collectThreadArtifacts(upgradedEntries)[0]?.title).toBe("claude.ai/artifact/9vMQK…");
+    expect(collectTurnArtifactsByTurn(upgradedEntries).get("t1")?.[0]?.title).toBe("claude.ai/artifact/9vMQK…");
+  });
 });

@@ -87,3 +87,99 @@ it("keeps both branches of an immutable append readable", () => {
   expect([...one.items]).toEqual(buildTranscriptRenderItems({ entries: left }));
   expect([...two.items]).toEqual(buildTranscriptRenderItems({ entries: right }));
 });
+
+test("incremental projection keeps zero historical visits across streaming appends after an artifact publish and preserves cross-turn metadata", () => {
+  const uuid = "483c1a30-1111-4222-8333-444444444444";
+  const canonical = "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk";
+  const codeUrl = `https://claude.ai/code/artifact/${uuid}`;
+  let historicalVisits = 0;
+
+  const history: AppServerThreadEntry[] = [
+    {
+      id: "hist-read",
+      type: "activity",
+      summary: "Read PwrGit",
+      status: "completed",
+      createdAt: 10,
+      details: [],
+      artifacts: [{ id: uuid, url: canonical, title: "PwrGit", change: "read", touchedAt: 10 }],
+      turn: { id: "hist-0", status: "completed", completedAt: 10 },
+    },
+    ...Array.from({ length: 120 }, (_, i): AppServerThreadEntry => ({
+      id: `hist-${i + 1}`,
+      get type() {
+        historicalVisits += 1;
+        return "message" as const;
+      },
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `msg ${i}`,
+      createdAt: (i + 2) * 10,
+      turn: { id: `hist-${Math.floor(i / 2) + 1}`, status: "completed", completedAt: (i + 2) * 10 },
+    })),
+  ];
+
+  let entries = [...history];
+  let proj = projectTranscriptAppend({ entries, backend: "claude" }, undefined, "thread-art");
+
+  const prompt: AppServerThreadEntry = {
+    id: "live-prompt",
+    type: "message",
+    role: "user",
+    text: "Publish",
+    createdAt: 10_000,
+    turn: { id: "live-turn", status: "in_progress", startedAt: 10_000 },
+  };
+  const pub: AppServerThreadEntry = {
+    id: "live-pub",
+    type: "activity",
+    summary: "Opened PwrGit",
+    status: "completed",
+    createdAt: 10_100,
+    details: [],
+    artifacts: [{ url: codeUrl, change: "opened", touchedAt: 10_100 }],
+    turn: { id: "live-turn", status: "in_progress", startedAt: 10_000 },
+  };
+  entries = recordTranscriptAppend(entries, [...entries, prompt, pub]);
+  proj = projectTranscriptAppend({ entries, backend: "claude", activeTurnId: "live-turn" }, proj, "thread-art");
+
+  historicalVisits = 0;
+  for (let c = 0; c < 10; c += 1) {
+    entries = recordTranscriptAppend(entries, [
+      ...entries,
+      {
+        id: `live-step-${c}`,
+        type: "activity",
+        summary: `Step ${c}`,
+        status: "completed",
+        createdAt: 10_200 + c,
+        details: [],
+        turn: { id: "live-turn", status: "in_progress", startedAt: 10_000 },
+      },
+    ]);
+    proj = projectTranscriptAppend({ entries, backend: "claude", activeTurnId: "live-turn" }, proj, "thread-art");
+  }
+  expect(historicalVisits).toBe(0);
+
+  // Appending a new completed turn that opens `/code/artifact/{uuid}` without
+  // a title still inherits title + canonical URL incrementally from `hist-read`.
+  const nextTurnOpen: AppServerThreadEntry = {
+    id: "next-open",
+    type: "activity",
+    summary: "Opened",
+    status: "completed",
+    createdAt: 20_000,
+    details: [],
+    artifacts: [{ url: codeUrl, change: "opened", touchedAt: 20_000 }],
+    turn: { id: "completed-next", status: "completed", completedAt: 20_000 },
+  };
+  entries = recordTranscriptAppend(entries, [...entries, nextTurnOpen]);
+  proj = projectTranscriptAppend({ entries, backend: "claude", activeTurnId: "live-turn" }, proj, "thread-art");
+  expect(historicalVisits).toBe(0);
+  const card = proj.items.find((item) => item.type === "turnArtifacts" && item.turnId === "completed-next");
+  expect(card).toMatchObject({
+    type: "turnArtifacts",
+    turnId: "completed-next",
+    artifacts: [{ id: uuid, url: canonical, title: "PwrGit" }],
+  });
+  expect([...proj.items]).toEqual(buildTranscriptRenderItems({ entries, backend: "claude", activeTurnId: "live-turn" }));
+});

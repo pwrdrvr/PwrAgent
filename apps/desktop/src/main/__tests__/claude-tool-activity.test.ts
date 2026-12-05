@@ -240,6 +240,44 @@ describe("Claude tool activity", () => {
     });
   });
 
+  it("does not mutate input artifact arrays when extending a grouped tool run", () => {
+    const firstArtifacts = [{ url: "https://claude.ai/artifact/x", title: "PwrGit", change: "created" as const, touchedAt: 1000 }];
+    const grouped = groupClaudeActivities([
+      {
+        type: "activity",
+        id: "t1",
+        summary: "Published PwrGit",
+        createdAt: 1000,
+        status: "completed",
+        details: [{ id: "t1", kind: "write", label: "Published PwrGit", status: "completed" }],
+        artifacts: firstArtifacts,
+        turn: { id: "turn-1", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "t2",
+        summary: "Read a.ts",
+        createdAt: 1100,
+        status: "completed",
+        details: [{ id: "t2", kind: "read", label: "Read a.ts", status: "completed" }],
+        turn: { id: "turn-1", status: "completed" },
+      },
+      {
+        type: "activity",
+        id: "t3",
+        summary: "Updated PwrGit",
+        createdAt: 1200,
+        status: "completed",
+        details: [{ id: "t3", kind: "write", label: "Updated PwrGit", status: "completed" }],
+        artifacts: [{ url: "https://claude.ai/artifact/x", title: "PwrGit", version: "v2", change: "updated", touchedAt: 1200 }],
+        turn: { id: "turn-1", status: "completed" },
+      },
+    ]);
+    expect(firstArtifacts).toHaveLength(1);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]?.type === "activity" ? grouped[0].artifacts : []).toHaveLength(2);
+  });
+
   it("keeps one section per file in a turn diff, in first-edit order", () => {
     const a1 = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\n-1\n+2";
     const b = "diff --git a/b b/b\n--- /dev/null\n+++ b/b\n@@ -0,0 +1,1 @@\n+new";
