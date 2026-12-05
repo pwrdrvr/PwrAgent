@@ -51,10 +51,19 @@ import {
   attachSqliteWriteMetrics,
   isSqliteWriteMetricsEnabled,
 } from "./sqlite-write-metrics.js";
-import { DIRECT_REPLACEMENT, DIRECT_SPEND_HISTORY, GAP_CEILING, ROLLED_UP_REPLACEMENT, ROLLED_UP_SPEND_HISTORY, ensureThreadPricingSummaryDeltas } from "./thread-pricing-summary-schema";
+import {
+  DIRECT_REPLACEMENT,
+  DIRECT_SPEND_HISTORY,
+  GAP_CEILING,
+  ROLLED_UP_REPLACEMENT,
+  ROLLED_UP_SPEND_HISTORY,
+  ensureThreadPricingSummaryDeltas,
+  hasGuardedThreadPricingSummaryUpdateTrigger,
+  replaceThreadPricingSummaryUpdateTrigger,
+} from "./thread-pricing-summary-schema";
 import { ensureThreadManagedMembershipSchema, reclaimEmptyLegacyMembershipIndex } from "./thread-managed-membership";
 
-export const CURRENT_STATE_DB_USER_VERSION = 89;
+export const CURRENT_STATE_DB_USER_VERSION = 90;
 export const STATE_DB_WAL_AUTOCHECKPOINT_PAGES = 1000;
 export const STATE_DB_JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
 
@@ -1145,6 +1154,34 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_completion_turn
     AND status != 'superseded' AND usage_turn_id IS NOT NULL;
 `;
 
+const THREAD_USAGE_LINE_PARTIAL_PARENT_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_parent
+  ON thread_usage_lines(provider, backend, parent_thread_id, created_at DESC)
+  WHERE parent_thread_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_parent
+  ON thread_usage_lines(provider, backend, currency, parent_thread_id)
+  WHERE parent_thread_id IS NOT NULL AND status != 'superseded';
+`;
+
+// Window-friendly activity indexes for readUsageActivity: finalized/monitor
+// lines key on immutable completion/creation time (zero updated_at writes),
+// uncompleted live lines key on updated_at DESC so historical live turns are
+// skipped with a range seek, and completed turns key on completed_at DESC.
+const THREAD_USAGE_ACTIVITY_READ_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_activity_completed
+  ON thread_usage_lines(COALESCE(completed_at, created_at) DESC, usage_line_id)
+  WHERE status != 'superseded'
+    AND (completed_at IS NOT NULL OR (scope = 'monitor' AND status = 'finalized'));
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_activity_open
+  ON thread_usage_lines(updated_at DESC, usage_line_id)
+  WHERE status != 'superseded'
+    AND completed_at IS NULL
+    AND NOT (scope = 'monitor' AND status = 'finalized');
+CREATE INDEX IF NOT EXISTS idx_thread_usage_turns_activity_completed
+  ON thread_usage_turns(completed_at DESC, usage_turn_id, backend, thread_id)
+  WHERE completed_at IS NOT NULL;
+`;
+
 const THREAD_USAGE_PRICING_SCHEMA = `
 CREATE TABLE IF NOT EXISTS pricing_catalog_versions (
   catalog_id      TEXT NOT NULL,
@@ -1272,7 +1309,8 @@ CREATE TABLE IF NOT EXISTS thread_usage_lines (
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_thread
   ON thread_usage_lines(provider, backend, thread_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_parent
-  ON thread_usage_lines(provider, backend, parent_thread_id, created_at DESC);
+  ON thread_usage_lines(provider, backend, parent_thread_id, created_at DESC)
+  WHERE parent_thread_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_read_thread
   ON thread_usage_lines(backend, thread_id, created_at DESC, usage_line_id DESC)
   WHERE status != 'superseded';
@@ -1281,7 +1319,7 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_thread
   WHERE status != 'superseded';
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_parent
   ON thread_usage_lines(provider, backend, currency, parent_thread_id)
-  WHERE status != 'superseded';
+  WHERE parent_thread_id IS NOT NULL AND status != 'superseded';
 
 -- A navigation search document can be pruned after archive or page omission.
 -- Keep its last observed title only for threads represented in the usage ledger.
@@ -2387,6 +2425,7 @@ export class StateDb {
           if (version < 89) db.pragma("user_version = 89");
         }).immediate();
       }
+      ensureThreadUsageIndexCleanupV90(db);
       db.exec(OWNER_JOB_SCHEMA);
       // Converge a profile whose v79 or v80 came from another branch. On a
       // current profile every statement is IF NOT EXISTS and writes nothing.
@@ -3857,8 +3896,6 @@ function ensureThreadSearchIdentityIndexes(db: BetterSqlite3.Database): void {
     INSERT INTO thread_search_fts_rows (fts_rowid, identity_key)
       SELECT rowid, identity_key FROM thread_search_fts;`);
   }
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_identity
-    ON thread_usage_lines(backend, thread_id)`);
 }
 
 function ensureThreadSearchFtsThreadIdColumn(db: BetterSqlite3.Database): void {
@@ -4014,9 +4051,77 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_thread
   WHERE status != 'superseded';
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_parent
   ON thread_usage_lines(provider, backend, currency, parent_thread_id)
-  WHERE status != 'superseded';
+  WHERE parent_thread_id IS NOT NULL AND status != 'superseded';
 `);
   db.exec(THREAD_USAGE_LINE_PARENT_INDEX);
+}
+
+function schemaObjectSql(
+  db: BetterSqlite3.Database,
+  type: "index" | "trigger",
+  name: string,
+): string | null | undefined {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = ? AND name = ?")
+    .get(type, name) as { sql: string | null } | undefined;
+  return row?.sql;
+}
+
+function hasThreadUsageIndexCleanupV90(db: BetterSqlite3.Database): boolean {
+  if (!tableExists(db, "thread_usage_lines")) return true;
+  if (schemaObjectSql(db, "index", "idx_thread_usage_lines_identity") !== undefined) return false;
+  const parentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_parent");
+  if (!parentSql || !parentSql.includes("parent_thread_id IS NOT NULL")) return false;
+  const summaryParentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_summary_parent");
+  if (!summaryParentSql || !summaryParentSql.includes("parent_thread_id IS NOT NULL")) return false;
+  if (tableExists(db, "thread_usage_turns")) {
+    const openActivitySql = schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_open");
+    if (
+      schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_completed") === undefined
+      || !openActivitySql
+      || !openActivitySql.includes("updated_at DESC")
+      || schemaObjectSql(db, "index", "idx_thread_usage_turns_activity_completed") === undefined
+    ) {
+      return false;
+    }
+  }
+  if (tableExists(db, "thread_pricing_summaries") && !hasGuardedThreadPricingSummaryUpdateTrigger(db)) {
+    return false;
+  }
+  return true;
+}
+
+function ensureThreadUsageIndexCleanupV90(db: BetterSqlite3.Database): void {
+  if ((db.pragma("user_version", { simple: true }) as number) >= 90 && hasThreadUsageIndexCleanupV90(db)) {
+    return;
+  }
+  db.transaction(() => {
+    const version = db.pragma("user_version", { simple: true }) as number;
+    if (version >= 90 && hasThreadUsageIndexCleanupV90(db)) return;
+    if (tableExists(db, "thread_usage_lines")) {
+      db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_identity");
+      const parentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_parent");
+      if (parentSql && !parentSql.includes("parent_thread_id IS NOT NULL")) {
+        db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_parent");
+      }
+      const summaryParentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_summary_parent");
+      if (summaryParentSql && !summaryParentSql.includes("parent_thread_id IS NOT NULL")) {
+        db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_summary_parent");
+      }
+      db.exec(THREAD_USAGE_LINE_PARTIAL_PARENT_INDEXES);
+      if (tableExists(db, "thread_usage_turns")) {
+        const openActivitySql = schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_open");
+        if (openActivitySql && !openActivitySql.includes("updated_at DESC")) {
+          db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_activity_open");
+        }
+        db.exec(THREAD_USAGE_ACTIVITY_READ_INDEXES);
+      }
+      if (tableExists(db, "thread_pricing_summaries") && !hasGuardedThreadPricingSummaryUpdateTrigger(db)) {
+        replaceThreadPricingSummaryUpdateTrigger(db);
+      }
+    }
+    if (version < 90) db.pragma("user_version = 90");
+  }).immediate();
 }
 
 function ensureThreadPricingSummaryReadIndexes(db: BetterSqlite3.Database): void {

@@ -159,9 +159,9 @@ describe("StateDb — handoff navigation migration", () => {
     // the v80 usage-activity table, v81 owner jobs, v82 search keys/index,
     // v83 gate pricing indexes, v84 usage completion indexes, v85 pricing deltas,
     // v86 scheduled action projections, v87 subthread lookup and pin mounts,
-    // v88 automation cost accounting, v89 active notice protection, and
-    // the To-dos membership indexes.
-    expect(reopenAndCountImmediateTransactions()).toBe(18);
+    // v88 automation cost accounting, v89 active notice protection,
+    // v90 usage-line index/trigger cleanup, and the To-dos membership indexes.
+    expect(reopenAndCountImmediateTransactions()).toBe(19);
 
     expect(stateDb.raw.pragma("user_version", { simple: true })).toBe(
       CURRENT_STATE_DB_USER_VERSION,
@@ -224,9 +224,9 @@ describe("StateDb — handoff navigation migration", () => {
     // the v80 usage-activity table, v81 owner jobs, v82 search keys/index,
     // v83 gate pricing indexes, v84 usage completion indexes, v85 pricing deltas,
     // v86 scheduled action projections, v87 subthread lookup and pin mounts,
-    // v88 automation cost accounting, v89 active notice protection, and
-    // the To-dos membership indexes.
-    expect(reopenAndCountImmediateTransactions()).toBe(18);
+    // v88 automation cost accounting, v89 active notice protection,
+    // v90 usage-line index/trigger cleanup, and the To-dos membership indexes.
+    expect(reopenAndCountImmediateTransactions()).toBe(19);
 
     // Simulate a supported pre-v56 instance sharing the profile after the
     // migration has committed.
