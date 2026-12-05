@@ -225,6 +225,34 @@ export type ArchiveThreadOptions = {
    * falls back to the first loaded thread.
    */
   nextSelectionKey?: string;
+  /**
+   * A bulk archive's own report. Each thread's archive error, cleanup
+   * result and later cleanup completion go here instead of the archive
+   * notice and error channels, so a batch of hundreds never shows, hides
+   * and replaces a toast per thread. A thread archived outside the batch
+   * still reports as before.
+   */
+  reporter?: ArchiveBatchReporter;
+};
+
+/** A thread as a bulk archive names it. A sub-thread read for its tray can
+ * come without a title. */
+export type ArchiveBatchThread = Pick<NavigationThreadSummary, "id" | "source"> & { title?: string };
+
+/** What a bulk archive hears about each of its threads. */
+export type ArchiveBatchReporter = {
+  /** The owner accepted the archive. `cleanupPending` means the result
+   * comes later through `cleanupCompleted`. */
+  archived: (
+    thread: ArchiveBatchThread,
+    result: { key: string; cleanup: ArchiveThreadCleanupResult[]; cleanupPending: boolean },
+  ) => void;
+  /** A pending cleanup finished. `error` means it failed outright. */
+  cleanupCompleted: (key: string, completion: { cleanup: ArchiveThreadCleanupResult[]; error?: string }) => void;
+  /** The thread was not archived. */
+  failed: (thread: ArchiveBatchThread, message: string) => void;
+  /** Read before each sequential archive; true leaves the rest unarchived. */
+  stopRequested?: () => boolean;
 };
 
 function buildSequentialArchivePrerequisites(
@@ -3434,6 +3462,10 @@ export function useThreadNavigation(
   archiveThreadNotice?: ArchiveThreadNotice;
   dismissArchiveThreadNotice: () => void;
   archiveCleanupProgressNotice?: AppNoticeToastNotice;
+  /** The owner's cleanup queue as the progress notice draws it: counts, and
+   * each running job in the row it keeps. A bulk archive's own view draws it
+   * in place of that notice. */
+  archiveCleanupProgress?: { progress: ArchiveCleanupProgress; slots: ArchiveCleanupSlots };
   archiveCleanupSummaryNotice?: AppNoticeToastNotice;
   dismissArchiveCleanupSummaryNotice: () => void;
   dismissArchiveCleanupProgressNotice: () => void;
@@ -4017,6 +4049,10 @@ export function useThreadNavigation(
     reset: resetLockedArchiveWorktrees,
   } = useLockedArchiveWorktreeNotice({ desktopApi, setNotice: setArchiveThreadNotice });
   const archiveCleanupContexts = useRef(new Map<string, ThreadActionErrorContext>());
+  // A bulk archive's reporter for each of its threads whose cleanup has not
+  // completed, by the same key as the cleanup contexts. Its completion goes
+  // to the reporter, never to a notice.
+  const archiveBatchReporters = useRef(new Map<string, ArchiveBatchReporter>());
   // Progress keeps its rows across updates: a job stays in its slot until it
   // ends, so a card that runs for minutes never reshuffles or resizes.
   const [archiveCleanupProgress, setArchiveCleanupProgress] = useState<{
@@ -5619,6 +5655,16 @@ export function useThreadNavigation(
         };
         const background = completion.reporting === "background";
         const completedKey = agentEventThreadIdentityKey(event, completion.threadId);
+        const batchReporter = background ? undefined : archiveBatchReporters.current.get(completedKey);
+        if (batchReporter) {
+          archiveBatchReporters.current.delete(completedKey);
+          archiveCleanupContexts.current.delete(completedKey);
+          batchReporter.cleanupCompleted(completedKey, {
+            cleanup: completion.cleanup,
+            ...(completion.error ? { error: completion.error } : {}),
+          });
+          return;
+        }
         const completedThread = stateRef.current.rows?.threadRows.get(completedKey)
           ?? { id: completion.threadId, source: event.backend };
         const context = archiveCleanupContexts.current.get(completedKey)
@@ -9996,9 +10042,11 @@ export function useThreadNavigation(
       }
       // A working thread stays, and the notice says why; the owner checks
       // again, since this row can lag its work.
+      const reporter = options?.reporter;
       const refusal = threadSettleRefusal(thread);
       if (refusal) {
-        setArchiveThreadError({ message: threadArchiveRefusalText(refusal),
+        if (reporter) reporter.failed(thread, threadArchiveRefusalText(refusal));
+        else setArchiveThreadError({ message: threadArchiveRefusalText(refusal),
           ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
         return [];
       }
@@ -10012,7 +10060,8 @@ export function useThreadNavigation(
         if (options?.includeSubthreads && optionsConfirmArchiveGroup
           && !await optionsConfirmArchiveGroup(targetThreads)) return [];
       } catch (error) {
-        setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
+        if (reporter) reporter.failed(thread, error instanceof Error ? error.message : String(error));
+        else setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
           ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
         return [];
       }
@@ -10050,9 +10099,13 @@ export function useThreadNavigation(
         updateArchivedThreadKey(targetKey, true);
         if (!deferRemoval) suppressedArchivedThreadKeysRef.current.add(targetKey);
       }
-      setArchiveThreadError(undefined);
-      setArchiveThreadNotice(undefined);
-      resetLockedArchiveWorktrees();
+      // A batch leaves the notices alone: clearing them per thread is what
+      // made a bulk archive flash.
+      if (!reporter) {
+        setArchiveThreadError(undefined);
+        setArchiveThreadNotice(undefined);
+        resetLockedArchiveWorktrees();
+      }
       setCreateThreadError(undefined);
       setLaunchpadError(undefined);
       setSetThreadExecutionModeError(undefined);
@@ -10124,6 +10177,7 @@ export function useThreadNavigation(
             : buildThreadIdentityKey(target.source, target.id);
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
+          if (reporter) archiveBatchReporters.current.set(cleanupContextKey, reporter);
           // Optional display metadata must stay bounded if a peer never sends
           // its completion. The event still carries its authoritative id.
           if (archiveCleanupContexts.current.size > 1024) archiveCleanupContexts.current.delete(archiveCleanupContexts.current.keys().next().value!);
@@ -10143,17 +10197,28 @@ export function useThreadNavigation(
           } catch (error) {
             // No archive started, so no completion will ever claim the context.
             archiveCleanupContexts.current.delete(cleanupContextKey);
+            archiveBatchReporters.current.delete(cleanupContextKey);
             throw error;
           }
           // The owner holds a working thread back; nothing was archived.
           if (response.refusal) {
             archiveCleanupContexts.current.delete(cleanupContextKey);
+            archiveBatchReporters.current.delete(cleanupContextKey);
             throw new Error(threadArchiveRefusalText(response.refusal));
           }
-          if (!response.cleanupPending) archiveCleanupContexts.current.delete(cleanupContextKey);
-          presentArchiveCleanup(response.cleanup, context, {
-            backend: target.source, threadId: target.id, threadTitle: target.title, federationTarget,
-          });
+          if (!response.cleanupPending) {
+            archiveCleanupContexts.current.delete(cleanupContextKey);
+            archiveBatchReporters.current.delete(cleanupContextKey);
+          }
+          if (reporter) {
+            reporter.archived(target, {
+              key: cleanupContextKey, cleanup: response.cleanup, cleanupPending: response.cleanupPending === true,
+            });
+          } else {
+            presentArchiveCleanup(response.cleanup, context, {
+              backend: target.source, threadId: target.id, threadTitle: target.title, federationTarget,
+            });
+          }
           archivedKeys.add(threadSummaryIdentityKey(target));
           archived.push({
             backend: target.source,
@@ -10221,8 +10286,17 @@ export function useThreadNavigation(
             deferredArchiveRemovalsRef.current.delete(targetKey);
           }
         }
-        setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
-          ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
+        if (reporter) {
+          // A failure after every archive went through (a refresh) is not a
+          // thread the batch failed to archive.
+          const failed = failures.length ? failures : archivedKeys.has(threadKey) ? [] : [{ target: archiveTarget ?? thread, error }];
+          for (const { target, error: failure } of failed) {
+            reporter.failed(target, failure instanceof Error ? failure.message : String(failure));
+          }
+        } else {
+          setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
+            ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
+        }
         await refreshAfterArchive(archivedKeys.has(threadKey) ? undefined : threadKey, undefined, !archivedKeys.has(threadKey), refreshOptions);
       }
       return archived;
@@ -10264,7 +10338,8 @@ export function useThreadNavigation(
         const batch = await runSequentialArchiveBatch(
           threads,
           options.prerequisiteKeysByThreadKey,
-          (thread) => archiveThread(thread, options, collectRefresh),
+          // Stop leaves the rest unarchived; a skip also skips its dependents.
+          (thread) => options.reporter?.stopRequested?.() ? Promise.resolve([]) : archiveThread(thread, options, collectRefresh),
         );
         results = [batch.archived];
       } else {
@@ -12058,6 +12133,7 @@ export function useThreadNavigation(
     archiveThreadNotice,
     dismissArchiveThreadNotice,
     archiveCleanupProgressNotice,
+    archiveCleanupProgress,
     archiveCleanupSummaryNotice,
     dismissArchiveCleanupSummaryNotice,
     dismissArchiveCleanupProgressNotice,

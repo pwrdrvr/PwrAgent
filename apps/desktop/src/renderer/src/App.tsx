@@ -119,7 +119,10 @@ import { ContinueAfterDialog } from "./features/thread-dependencies/ContinueAfte
 import { ThreadMaintenanceDialog } from "./features/maintenance/ThreadMaintenanceDialog";
 import { ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
 import { ThreadMaintenanceMinimizedNotice } from "./features/maintenance/ThreadMaintenanceMinimizedNotice";
-import { useThreadMaintenanceSession } from "./features/maintenance/thread-maintenance-session";
+import { useThreadMaintenanceSession, type ThreadMaintenanceLaunchRequest } from "./features/maintenance/thread-maintenance-session";
+import { archiveSettledBusy, useArchiveSettledRun } from "./features/maintenance/useArchiveSettledRun";
+import { ARCHIVE_SETTLED_AGE_OPTIONS, settledThreadArchivable } from "./features/navigation/archive-settled";
+import { formatDirectoryDisplayLabel } from "./lib/scratch-workspace-labels";
 import {
   ThreadDependencyIndicatorsContext,
   useThreadDependencyIndicators,
@@ -3177,9 +3180,47 @@ function DesktopAppShell(props: {
   const threadMaintenance = useThreadMaintenanceSession();
   const launchThreadMaintenance = threadMaintenance.launch;
   const canMaintainThreads = Boolean(desktopApi?.scanThreadMaintenance) && !readRendererFederationTarget();
-  const openThreadMaintenance = useCallback((request: { projectKey?: string } = {}) => {
-    if (canMaintainThreads) launchThreadMaintenance(request);
-  }, [canMaintainThreads, launchThreadMaintenance]);
+  // Archive Settled runs as part of Thread Maintenance. Its run lives here,
+  // so closing, minimizing or changing tabs never drops one still archiving.
+  const archiveSettledCanArchive = useMemo(
+    () => settledThreadArchivable(windowBackendSummaries.backends, remoteSidebarBackends),
+    [remoteSidebarBackends, windowBackendSummaries.backends],
+  );
+  // Declared below with the sidebar's Undo; read when a run ends.
+  const offerArchiveUndoRef = useRef<(archived: ArchivedThreadRef[], details: { title?: string }) => void>(undefined);
+  const archiveSettled = useArchiveSettledRun({
+    loadedThreads: navigation.threads,
+    canArchive: archiveSettledCanArchive,
+    archiveThreads: navigation.archiveThreads,
+    onArchived: (archived) => offerArchiveUndoRef.current?.(archived, {}),
+  });
+  const archiveSettledDirectories = useMemo(() => navigation.directories.map((directory) => ({
+    key: directory.key,
+    kind: directory.kind,
+    label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+  })), [navigation.directories]);
+  const findSettled = archiveSettled.find;
+  const maintenancePhase = threadMaintenance.status?.phase;
+  const openThreadMaintenance = useCallback((request: ThreadMaintenanceLaunchRequest = {}) => {
+    if (!canMaintainThreads) return;
+    // A session at work is only reopened; otherwise the sidebar's project
+    // and age start a fresh search.
+    const settled = request.settled;
+    if (settled && maintenancePhase !== "scanning" && maintenancePhase !== "running") {
+      findSettled({
+        option: ARCHIVE_SETTLED_AGE_OPTIONS.find((option) => option.id === settled.optionId) ?? ARCHIVE_SETTLED_AGE_OPTIONS[1]!,
+        directories: [settled.directory],
+        project: settled.directory,
+      });
+    }
+    launchThreadMaintenance(request);
+  }, [canMaintainThreads, findSettled, launchThreadMaintenance, maintenancePhase]);
+  // Ending the session ends a finished or unstarted Archive Settled with it.
+  const resetSettled = archiveSettled.reset;
+  const maintenanceOpen = Boolean(threadMaintenance.session);
+  useEffect(() => {
+    if (!maintenanceOpen) resetSettled();
+  }, [maintenanceOpen, resetSettled]);
   useEffect(() => {
     if (!canMaintainThreads || !desktopApi?.onOpenThreadMaintenanceRequested) return;
     return desktopApi.onOpenThreadMaintenanceRequested((request) => {
@@ -3741,6 +3782,7 @@ function DesktopAppShell(props: {
       },
     });
   }, [desktopApi?.restoreThread, pushThreadUndo, restoreArchivedThreads, showAppNotice]);
+  offerArchiveUndoRef.current = offerArchiveUndo;
   const archiveThreadWithUndo = useEventCallback(async (thread: NavigationThreadSummary) => {
     const key = threadSummaryIdentityKey(thread);
     const archived = await navigation.archiveThread(thread);
@@ -4606,6 +4648,20 @@ function DesktopAppShell(props: {
             policy={settings.snapshot?.worktrees?.archive}
             hibernationPolicy={settings.snapshot?.worktrees?.hibernate}
             {...(threadMaintenance.session.projectKey ? { projectKey: threadMaintenance.session.projectKey } : {})}
+            settled={{
+              controller: archiveSettled,
+              directories: archiveSettledDirectories,
+              ...(navigation.archiveCleanupProgress ? { cleanup: navigation.archiveCleanupProgress } : {}),
+              ...(threadMaintenance.session.settled?.request ? { project: threadMaintenance.session.settled.request.directory } : {}),
+              open: Boolean(threadMaintenance.session.settled),
+              compact: threadMaintenance.session.settled?.compact === true,
+              onExpand: () => {
+                threadMaintenance.expand();
+                if (archiveSettled.state.phase === "review") {
+                  archiveSettled.find({ option: archiveSettled.state.scope.option, directories: archiveSettledDirectories });
+                }
+              },
+            }}
             minimized={threadMaintenance.session.minimized}
             onMinimize={threadMaintenance.minimize}
             onStatus={threadMaintenance.report}
@@ -5299,7 +5355,9 @@ function DesktopAppShell(props: {
                 onDismiss: navigation.dismissArchiveCleanupSummaryNotice,
               },
               {
-                notice: navigation.archiveCleanupProgressNotice,
+                // An Archive Settled run draws this progress in its own view
+                // and notice, so one batch never shows two cards.
+                notice: archiveSettledBusy(archiveSettled.state) ? undefined : navigation.archiveCleanupProgressNotice,
                 onDismiss: navigation.dismissArchiveCleanupProgressNotice,
               },
               {
@@ -5313,7 +5371,8 @@ function DesktopAppShell(props: {
             ]}
           >
             <QuitBlockerQueueToast desktopApi={desktopApi} />
-            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} />
+            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} settled={archiveSettled}
+              {...(navigation.archiveCleanupProgress ? { cleanup: navigation.archiveCleanupProgress } : {})} />
             <AgentThreadRenameNotice desktopApi={desktopApi} onOpenThread={showThreadFromLink} />
             {!windowFederationTarget ? (
               <AppUpdateBanner

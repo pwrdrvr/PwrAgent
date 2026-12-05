@@ -13,6 +13,8 @@ import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useModalDialog } from "../../lib/useModalDialog";
+import type { ArchiveBatchReporter } from "../../lib/useThreadNavigation";
+import { ArchiveSettledLedger, type ArchiveSettledRunView } from "../maintenance/archive-settled-run";
 import {
   placeAnchoredMenu,
   type AnchoredMenuRequest,
@@ -134,10 +136,12 @@ type ArchiveSettledDialogProps = {
   option: ArchiveSettledAgeOption;
   loadedThreads: readonly NavigationThreadSummary[];
   canArchive: (thread: NavigationThreadSummary) => boolean;
-  /** Runs the existing PwrAgent archive on the confirmed descendant-first list. */
+  /** Runs the existing PwrAgent archive on the confirmed descendant-first list.
+   * The reporter takes each thread's result in place of a notice. */
   archive: (
     threads: NavigationThreadSummary[],
     prerequisiteKeysByThreadKey: ReadonlyMap<string, readonly string[]>,
+    reporter: ArchiveBatchReporter,
   ) => Promise<number>;
   onClose: () => void;
   returnFocus?: RefObject<HTMLElement | null>;
@@ -147,7 +151,7 @@ type ArchiveSettledDialogProps = {
 type DialogState =
   | { kind: "loading" }
   | { kind: "ready"; plan: ArchiveSettledSelection }
-  | { kind: "archiving"; plan: ArchiveSettledSelection }
+  | { kind: "archiving"; plan: ArchiveSettledSelection; run: ArchiveSettledRunView }
   | { kind: "failed"; message: string; plan?: ArchiveSettledSelection }
   | { kind: "partial"; archived: number; total: number };
 
@@ -170,12 +174,10 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
   const [state, setState] = useState<DialogState>({ kind: "loading" });
   const cancelRef = useRef<HTMLButtonElement>(null);
   const busy = state.kind === "archiving";
-  const safeClose = (): void => {
-    if (busy) return;
-    onClose();
-  };
+  // Closing never stops an archive: it keeps going and reports nothing per
+  // thread, so the operator is never held here while hundreds run.
   const dialogRef = useModalDialog({
-    onClose: safeClose,
+    onClose,
     initialFocus: cancelRef,
     ...(props.returnFocus === undefined ? {} : { returnFocus: props.returnFocus }),
   });
@@ -217,8 +219,18 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
 
   const confirm = (): void => {
     if (!plan || plan.archiveOrder.length === 0 || busy) return;
-    setState({ kind: "archiving", plan });
-    archive(plan.archiveOrder, plan.prerequisiteKeysByThreadKey).then(
+    const ledger = new ArchiveSettledLedger(plan.archiveOrder.length);
+    const publish = (): void => setState((current) => current.kind === "archiving" ? { ...current, run: ledger.view() } : current);
+    const reporter: ArchiveBatchReporter = {
+      archived: (thread, result) => { ledger.archived(thread, result); publish(); },
+      cleanupCompleted: (key, completion) => { ledger.cleanupCompleted(key, completion); publish(); },
+      failed: (thread, message) => {
+        ledger.failed(threadSummaryIdentityKey({ id: thread.id, source: thread.source }), thread, message);
+        publish();
+      },
+    };
+    setState({ kind: "archiving", plan, run: ledger.view() });
+    archive(plan.archiveOrder, plan.prerequisiteKeysByThreadKey, reporter).then(
       (archived) => {
         if (archived >= plan.archiveOrder.length) {
           onClose();
@@ -245,7 +257,7 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
       className="pr-detach-warning-modal"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) safeClose();
+        if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
@@ -316,11 +328,10 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
         <div className="pr-detach-warning-dialog__actions">
           <button
             ref={cancelRef}
-            disabled={busy}
             type="button"
-            onClick={safeClose}
+            onClick={onClose}
           >
-            {state.kind === "partial" ? "Close" : "Cancel"}
+            {state.kind === "partial" || busy ? "Close" : "Cancel"}
           </button>
           {totalCount > 0 ? (
             <button
@@ -329,7 +340,9 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
               type="button"
               onClick={confirm}
             >
-              {busy ? "Archiving…" : `Archive ${formatThreads(totalCount)}`}
+              {state.kind === "archiving"
+                ? `Archiving ${state.run.archived + state.run.failed} of ${state.run.total}…`
+                : `Archive ${formatThreads(totalCount)}`}
             </button>
           ) : null}
         </div>
@@ -359,7 +372,15 @@ export type SidebarArchiveSettledState = {
   closeDialog: () => void;
 };
 
-export function useSidebarArchiveSettled(onBeforeOpen: () => void): SidebarArchiveSettledState {
+/**
+ * `openInMaintenance` hands the choice to Thread Maintenance, which runs it
+ * in its compact form; without it (a window fronting a peer) the
+ * confirmation dialog here runs it.
+ */
+export function useSidebarArchiveSettled(
+  onBeforeOpen: () => void,
+  openInMaintenance?: (directory: ArchiveSettledDirectory, option: ArchiveSettledAgeOption) => void,
+): SidebarArchiveSettledState {
   const openerRef = useRef<HTMLElement | null>(null);
   const [menu, setMenu] = useState<SidebarArchiveSettledState["menu"]>();
   const [dialog, setDialog] = useState<SidebarArchiveSettledState["dialog"]>();
@@ -389,7 +410,8 @@ export function useSidebarArchiveSettled(onBeforeOpen: () => void): SidebarArchi
     if (!menu) return;
     const { directory } = menu;
     setMenu(undefined);
-    setDialog({ directory, option });
+    if (openInMaintenance) openInMaintenance(directory, option);
+    else setDialog({ directory, option });
   };
 
   return {
@@ -410,6 +432,7 @@ export function SidebarArchiveSettledOverlays(props: {
   archive: (
     threads: NavigationThreadSummary[],
     prerequisiteKeysByThreadKey: ReadonlyMap<string, readonly string[]>,
+    reporter: ArchiveBatchReporter,
   ) => Promise<number>;
 }) {
   const { controller, loadedThreads, canArchive, archive } = props;

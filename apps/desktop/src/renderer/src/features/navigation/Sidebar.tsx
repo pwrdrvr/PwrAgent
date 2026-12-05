@@ -1313,7 +1313,9 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryContextMenu(undefined);
     setDirectoryTargetMenu(undefined);
     setSubthreadDraftMenu(undefined);
-  });
+  }, openThreadMaintenance
+    ? (directory, option) => openThreadMaintenance({ settled: { directory, optionId: option.id } })
+    : undefined);
   /** The thread(s) whose custom Snooze time dialog is open. */
   const [snoozeCustomTargets, setSnoozeCustomTargets] = useState<NavigationThreadSummary[]>();
   /** The project whose Forge Automation dialog is open. */
@@ -6190,12 +6192,13 @@ function SidebarContent(props: SidebarProps) {
           controller={archiveSettled}
           loadedThreads={navigationThreads}
           canArchive={(thread) => canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")}
-          archive={(threads, prerequisiteKeysByThreadKey) =>
+          archive={(threads, prerequisiteKeysByThreadKey, reporter) =>
             revealHoverStableSnapshot(() =>
               archiveThreads(threads, {
                 includeSubthreads: false,
                 sequential: true,
                 prerequisiteKeysByThreadKey,
+                reporter,
               }),
             )
           }

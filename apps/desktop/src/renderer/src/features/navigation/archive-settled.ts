@@ -3,6 +3,7 @@ import {
   isNavigationThreadRunning,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -461,4 +462,24 @@ export async function discoverArchiveSettledPlan(params: {
     canArchive,
     descendantsOf: (root) => descendantsByRootKey.get(threadSummaryIdentityKey(root)) ?? [],
   });
+}
+
+/**
+ * Whether a local window may archive a thread, by the sidebar's own rule:
+ * the thread's backend is available and can archive, and a peer's thread
+ * needs a connected peer that grants turn control. Thread Maintenance runs
+ * only in a local window, so there is no window target to compare.
+ */
+export function settledThreadArchivable(
+  backends: readonly BackendSummary[],
+  remoteBackends?: ReadonlyMap<string, readonly BackendSummary[]>,
+): (thread: NavigationThreadSummary) => boolean {
+  return (thread) => {
+    const target = thread.federation?.ref.target;
+    const owned = target?.scope === "remote" ? remoteBackends?.get(target.instanceId) ?? [] : backends;
+    const archivable = owned.some((backend) =>
+      backend.kind === thread.source && backend.available && backend.capabilities.archiveThread === true);
+    return archivable && (!thread.federation
+      || (thread.federation.peerStatus === "connected" && thread.federation.capabilities?.includes("turn_control") === true));
+  };
 }

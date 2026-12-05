@@ -1,9 +1,15 @@
-import { AppNoticeToast } from "../notifications/AppNoticeToast";
+import { createElement, useState } from "react";
+import { archiveCleanupSlotRows } from "../../lib/archive-cleanup-notice";
+import { AppNoticeToast, type AppNoticeToastNotice } from "../notifications/AppNoticeToast";
+import { ArchiveCleanupProgressBody } from "../notifications/ArchiveCleanupProgressBody";
+import { archiveSettledRunText } from "./archive-settled-run";
+import { archiveSettledCounts, type ArchiveSettledCleanup } from "./ArchiveSettledView";
 import {
   sessionCanDiscard,
   sessionNoticeText,
   type ThreadMaintenanceSessionController,
 } from "./thread-maintenance-session";
+import type { ArchiveSettledController } from "./useArchiveSettledRun";
 
 /**
  * The minimized thread maintenance session, as a notice. Reopen shows the
@@ -11,10 +17,48 @@ import {
  * for File → Thread Maintenance…, and the notice returns when a scan or run
  * moves on. Discard is its own button, offered only when no scan or run is
  * under way, and it never stops anything.
+ *
+ * An Archive Settled run keeps the archive cleanup notice's look: its counts,
+ * one bar and the four cleanup rows, at one height for the whole run.
  */
-export function ThreadMaintenanceMinimizedNotice(props: { controller: ThreadMaintenanceSessionController }) {
+export function ThreadMaintenanceMinimizedNotice(props: {
+  controller: ThreadMaintenanceSessionController;
+  settled?: ArchiveSettledController;
+  cleanup?: ArchiveSettledCleanup;
+}) {
   const { session, status, restore, hideNotice, discard } = props.controller;
+  const [folded, setFolded] = useState(false);
   if (!session?.minimized || session.noticeHidden) return null;
+  const settledState = props.settled?.state;
+  if (status?.settled && settledState?.phase === "running") {
+    const { run, scope } = settledState;
+    const counts = archiveSettledCounts(run);
+    const percent = run.total ? Math.round(((run.archived + run.failed) / run.total) * 100) : 100;
+    const rows = props.cleanup && !run.finished
+      ? archiveCleanupSlotRows(props.cleanup.progress, { slots: props.cleanup.slots })
+      : [undefined, undefined, undefined, undefined];
+    const scopeName = scope.project?.label ?? "All projects";
+    const notice: AppNoticeToastNotice = {
+      id: `thread-maintenance-session:${session.id}`,
+      title: run.finished ? "Archived settled threads" : "Archiving settled threads",
+      message: counts.message,
+      autoDismiss: false,
+      status: run.finished
+        ? { label: counts.status, state: "success" }
+        : { label: counts.status, state: "progress" },
+      dismissLabel: "Hide this notice; File → Thread Maintenance… reopens it",
+      ...(run.finished ? {} : {
+        minimize: { minimized: folded, onToggle: () => setFolded((value) => !value), title: `Archiving settled threads · ${run.archived} of ${run.total}` },
+        body: createElement(ArchiveCleanupProgressBody, { percent, label: counts.status, rows, minimized: folded }),
+      }),
+      copyText: archiveSettledRunText(run, scopeName),
+      actions: [
+        ...(run.archivingDone ? [{ label: "Discard", tone: "secondary" as const, onClick: discard }] : []),
+        { label: "Reopen", tone: "primary", onClick: restore },
+      ],
+    };
+    return <AppNoticeToast notice={notice} onDismiss={hideNotice} />;
+  }
   const text = sessionNoticeText(status);
   return (
     <AppNoticeToast
