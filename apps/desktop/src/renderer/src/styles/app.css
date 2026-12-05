@@ -69085,6 +69085,116 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   white-space: nowrap;
 }
 
+/* One row per item the scan checks at once. A row keeps its item from start
+   to end, and the list keeps its row count, so nothing jumps as items finish. */
+.thread-maintenance__lanes {
+  display: grid;
+  gap: 2px;
+  margin: 9px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--accent-border-soft);
+  list-style: none;
+}
+
+.thread-maintenance__bar + .thread-maintenance__lanes {
+  margin-top: 2px;
+}
+
+.thread-maintenance__lane {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) minmax(0, 1.15fr) 5.5em;
+  align-items: center;
+  gap: 10px;
+  min-height: 22px;
+  font-size: 12px;
+}
+
+.thread-maintenance__lane-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.thread-maintenance__lane-name {
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-maintenance__lane-doing,
+.thread-maintenance__lane-elapsed {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-maintenance__lane-elapsed {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.thread-maintenance__lane-elapsed.is-slow {
+  color: var(--status-warning-text);
+}
+
+.thread-maintenance__lanes.has-actions .thread-maintenance__lane {
+  grid-template-columns: 6px minmax(0, 1fr) minmax(0, 1.15fr) 5.5em 24px;
+}
+
+.thread-maintenance__lane-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Quiet until wanted: one small icon per row instead of a link on every row. */
+.thread-maintenance__lane-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.thread-maintenance__lane-open:hover,
+.thread-maintenance__lane-open:focus-visible {
+  background: var(--bg-panel-hover);
+  color: var(--accent-bright);
+}
+
+.thread-maintenance__lane-open:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* The run's items in progress, in the same lanes as the scan's. */
+.thread-maintenance__run-group.is-active .thread-maintenance__lanes {
+  margin: 0;
+  padding: 6px 14px 8px;
+  border-top-color: var(--accent-border);
+}
+
+.thread-maintenance__lane.is-idle .thread-maintenance__lane-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.thread-maintenance__lane.is-idle .thread-maintenance__lane-name {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
 
 .thread-maintenance__problem {
   overflow: hidden;
@@ -69160,6 +69270,16 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .thread-maintenance__open-thread:hover {
   text-decoration: underline;
+}
+
+/* A run lists dozens of results, each with this link: secondary until
+   hovered, so the outcomes are what the eye lands on. */
+.thread-maintenance__run-rows .thread-maintenance__open-thread {
+  color: var(--text-secondary);
+}
+
+.thread-maintenance__run-rows .thread-maintenance__open-thread:hover {
+  color: var(--accent-bright);
 }
 
 .thread-maintenance__open-thread:focus-visible {
