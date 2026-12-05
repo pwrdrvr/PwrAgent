@@ -2732,7 +2732,7 @@ export class DesktopBackendRegistry {
         parentThreadId: string;
         monitorId: string;
         monitorUsage?: ThreadSubAgentSummary["monitorUsage"];
-      }) => current().subAgentMonitorService.markLiveTaskMonitorCardPersisted(params),
+      }) => current().subAgentMonitorService.markLiveTaskMonitorCardPersisted?.(params),
       scheduleQueuedAgentChange: (...args: Parameters<typeof this.scheduleQueuedAgentChange>) => this.scheduleQueuedAgentChange(...args),
       scheduleThreadTitleGeneration: (...args: Parameters<typeof this.scheduleThreadTitleGeneration>) => this.scheduleThreadTitleGeneration(...args),
       setThreadExecutionMode: (...args: Parameters<typeof this.setThreadExecutionMode>) => this.setThreadExecutionMode(...args),
@@ -9264,7 +9264,7 @@ export class DesktopBackendRegistry {
 
   /** Cards whose stored row live state replaces: unpersisted gates and held sub-agent usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
-    const liveTaskMonitorIds = this.subAgentMonitorService.liveTaskMonitorUsageIds(backend, threadId);
+    const liveTaskMonitorIds = this.subAgentMonitorService.liveTaskMonitorUsageIds?.(backend, threadId) ?? [];
     if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") {
       return liveTaskMonitorIds;
     }
@@ -19407,7 +19407,7 @@ export class DesktopBackendRegistry {
     this.subAgentMonitorService.clearCompletedTaskMonitors();
     await this.threadUsageLedger.flushLiveThreadUsageLines();
     await this.subAgentMonitorService.persistLiveCodexNativeSubAgentUsage();
-    await this.subAgentMonitorService.persistLiveTaskMonitorUsage();
+    await this.subAgentMonitorService.persistLiveTaskMonitorUsage?.();
     await this.usageTurnStartupRepair;
     await this.threadUsageLedger.completeRunningThreadUsageTurnsAtShutdown();
     // A command streaming at quit time has accounting worth up to one flush

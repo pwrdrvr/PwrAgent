@@ -333,13 +333,13 @@ export class ThreadUsageLedger {
       await this.subAgentMonitorService.persistLiveCodexNativeSubAgentUsage(event.notification.params.threadId);
       // Managed review and task monitor usage lines flush before review/monitor
       // terminal handlers write their terminal cards.
-      const monitorPricingChanged = await this.subAgentMonitorService.persistLiveTaskMonitorUsage({
+      const monitorPricingChanged = await this.subAgentMonitorService.persistLiveTaskMonitorUsage?.({
         backend: event.backend,
         threadId: event.notification.params.threadId,
         turnId: completedTurnId,
         persistCards: false,
         deferPricingFor: terminalPricingThread,
-      });
+      }) ?? false;
       terminalPricingChanged ||= monitorPricingChanged;
       // The final token snapshot can precede this notification, with no
       // later usage event to carry the end time into the pricing row.
