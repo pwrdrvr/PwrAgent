@@ -378,7 +378,7 @@ export async function discoverArchiveSettledPlan(params: {
         for (const entry of page.entries) {
           if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
             throw new Error(
-              `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Use Thread maintenance to archive older threads in batches.`,
+              `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Choose an older age to archive them in batches.`,
             );
           }
           discovered.push(entry.row);
@@ -392,7 +392,7 @@ export async function discoverArchiveSettledPlan(params: {
         }
         if (cursor && discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
           throw new Error(
-            `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Use Thread maintenance to archive older threads in batches.`,
+            `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Choose an older age to archive them in batches.`,
           );
         }
         if (cursor && (seenCursors.has(cursor) || page.entries.length === 0)) {

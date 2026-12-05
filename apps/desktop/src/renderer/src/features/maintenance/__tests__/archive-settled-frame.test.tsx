@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ARCHIVE_SETTLED_AGE_OPTIONS } from "../../navigation/archive-settled";
 import { ArchiveSettledLedger } from "../archive-settled-run";
 import { ArchiveSettledFrame } from "../ArchiveSettledView";
+import { ThreadMaintenanceDialog } from "../ThreadMaintenanceDialog";
 import type { ArchiveSettledController, ArchiveSettledState } from "../useArchiveSettledRun";
 
 afterEach(cleanup);
@@ -64,4 +65,31 @@ it("closes when finished and lists each kept thread under its reason", () => {
   fireEvent.click(dialog.getByRole("button", { name: "Done" }));
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(onMinimize).not.toHaveBeenCalled();
+});
+
+function dialog(state: ArchiveSettledState) {
+  const onClose = vi.fn();
+  const onMinimize = vi.fn();
+  render(
+    <ThreadMaintenanceDialog onClose={onClose} onMinimize={onMinimize}
+      settled={{ controller: controller(state), directories: [PROJECT], project: PROJECT, open: true, compact: true }} />,
+  );
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  return { onClose, onMinimize };
+}
+
+it("cancels the compact confirmation on Escape, as Cancel does", () => {
+  const review: ArchiveSettledState = {
+    phase: "review", scope: { option: ARCHIVE_SETTLED_AGE_OPTIONS[1]!, directories: [PROJECT], project: PROJECT },
+    projects: [], selected: new Set(),
+  };
+  const { onClose, onMinimize } = dialog(review);
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(onMinimize).not.toHaveBeenCalled();
+});
+
+it("only minimizes on Escape while the compact run is archiving", () => {
+  const { onClose, onMinimize } = dialog(running(false));
+  expect(onMinimize).toHaveBeenCalledTimes(1);
+  expect(onClose).not.toHaveBeenCalled();
 });

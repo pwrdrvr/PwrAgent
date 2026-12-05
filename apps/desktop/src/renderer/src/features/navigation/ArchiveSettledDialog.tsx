@@ -185,6 +185,10 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
   // Freeze inputs for this dialog instance: confirmation always acts on the
   // exact discovered snapshot rather than re-querying behind the operator.
   const loadedThreadsRef = useRef(loadedThreads);
+  // Closing no longer waits for the archive, so its result can land after
+  // this dialog is gone, or while another one is open: it must touch neither.
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
   const canArchiveRef = useRef(canArchive);
   const discoveryNowRef = useRef(props.now ?? Date.now());
 
@@ -225,13 +229,14 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
       archived: (thread, result) => { ledger.archived(thread, result); publish(); },
       cleanupCompleted: (key, completion) => { ledger.cleanupCompleted(key, completion); publish(); },
       failed: (thread, message) => {
-        ledger.failed(threadSummaryIdentityKey({ id: thread.id, source: thread.source }), thread, message);
+        ledger.failed(threadSummaryIdentityKey(thread), thread, message);
         publish();
       },
     };
     setState({ kind: "archiving", plan, run: ledger.view() });
     archive(plan.archiveOrder, plan.prerequisiteKeysByThreadKey, reporter).then(
       (archived) => {
+        if (!mountedRef.current) return;
         if (archived >= plan.archiveOrder.length) {
           onClose();
         } else {
@@ -239,6 +244,7 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
         }
       },
       (error: unknown) => {
+        if (!mountedRef.current) return;
         setState({
           kind: "failed",
           plan,

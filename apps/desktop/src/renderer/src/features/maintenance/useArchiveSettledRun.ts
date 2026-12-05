@@ -163,7 +163,7 @@ export function useArchiveSettledRun(params: {
       archived: (thread, result) => { ledger.archived(thread, result); publish(); },
       cleanupCompleted: (key, completion) => { ledger.cleanupCompleted(key, completion); publish(); },
       failed: (thread, message) => {
-        ledger.failed(threadSummaryIdentityKey({ id: thread.id, source: thread.source }), thread, message);
+        ledger.failed(threadSummaryIdentityKey(thread), thread, message);
         publish();
       },
       stopRequested: () => ledger.stopping,

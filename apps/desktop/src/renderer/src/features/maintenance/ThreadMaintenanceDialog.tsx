@@ -85,7 +85,7 @@ import {
 import type { ThreadMaintenanceSessionStatus } from "./thread-maintenance-session";
 import { ArchiveSettledFrame, type ArchiveSettledCleanup } from "./ArchiveSettledView";
 import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
-import { archiveSettledBusy, type ArchiveSettledController } from "./useArchiveSettledRun";
+import { archiveSettledArchiving, archiveSettledBusy, type ArchiveSettledController } from "./useArchiveSettledRun";
 import { groupKeptCheckouts, keptGuidance, pullRequestHref, spaceOf, type KeptGroup } from "./thread-maintenance-kept";
 
 type Phase = ThreadMaintenancePhase;
@@ -197,9 +197,12 @@ export function ThreadMaintenanceDialog(props: {
   // the dialog again shows it. With a host that keeps sessions, Escape
   // minimizes: an edited plan is worth keeping too. Only Close discards.
   const canMinimize = Boolean(props.onMinimize);
+  // The sidebar's compact Archive Settled is a confirmation: Escape cancels
+  // it, as Cancel does, except while it archives, when it only minimizes.
+  const escapeCloses = Boolean(settled && settledTab && settled.compact && !archiveSettledArchiving(settled.controller.state));
   const dialogRef = useModalDialog<HTMLDivElement>({
     open: !props.minimized,
-    onClose: () => (canMinimize ? props.onMinimize! : props.onClose)(),
+    onClose: () => (canMinimize && !escapeCloses ? props.onMinimize! : props.onClose)(),
   });
 
   // Every snapshot goes through newerRun, so a late apply reply cannot undo

@@ -237,7 +237,7 @@ export type ArchiveThreadOptions = {
 
 /** A thread as a bulk archive names it. A sub-thread read for its tray can
  * come without a title. */
-export type ArchiveBatchThread = Pick<NavigationThreadSummary, "id" | "source"> & { title?: string };
+export type ArchiveBatchThread = Pick<NavigationThreadSummary, "id" | "source" | "federation"> & { title?: string };
 
 /** What a bulk archive hears about each of its threads. */
 export type ArchiveBatchReporter = {
@@ -10177,7 +10177,12 @@ export function useThreadNavigation(
             : buildThreadIdentityKey(target.source, target.id);
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
-          if (reporter) archiveBatchReporters.current.set(cleanupContextKey, reporter);
+          if (reporter) {
+            archiveBatchReporters.current.set(cleanupContextKey, reporter);
+            // Bounded like the contexts: a completion that never arrives
+            // (an owner restart) must not keep its batch alive forever.
+            if (archiveBatchReporters.current.size > 1024) archiveBatchReporters.current.delete(archiveBatchReporters.current.keys().next().value!);
+          }
           // Optional display metadata must stay bounded if a peer never sends
           // its completion. The event still carries its authoritative id.
           if (archiveCleanupContexts.current.size > 1024) archiveCleanupContexts.current.delete(archiveCleanupContexts.current.keys().next().value!);
