@@ -50,11 +50,13 @@ import {
   type FactoryLiveReviewRef,
 } from "../factory/factory-local-pr-state";
 import { createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
+import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import {
   FactoryReviewCoverageRuntime,
   resolveReviewCoverageDecisionPort,
   selectReviewCoverageAnchor,
   summarizePostReviewTurns,
+  type FactoryReviewCoverageEvaluationRequest,
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import { createFactoryReviewCoverageStorage } from "../storage/factory-admission-storage";
@@ -4300,6 +4302,37 @@ class DesktopAppServerService {
       },
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => this.getForgeCiClient().requestGithub(...args),
+    });
+  }
+
+  /**
+   * Evaluates review coverage on the owner's shared runtime, reusing the same
+   * thread list and turn cursor as the Factory board and PR review offer
+   * coordinator so every surface shares one verdict and cache key.
+   */
+  async evaluateFactoryReviewCoverage(
+    request: FactoryReviewCoverageEvaluationRequest,
+  ): Promise<FactoryReviewCoverageSummary> {
+    let projectDir = request.projectDir;
+    if (!projectDir && request.projectKey) {
+      const project = await this.getOverlayStore()
+        .getDirectoryLaunchpad({ directoryKey: request.projectKey })
+        .catch(() => undefined);
+      if (project?.registeredAt && project.directoryPath && project.federationTarget?.scope !== "remote") {
+        projectDir = project.directoryPath;
+      }
+    }
+    return this.factoryReviewCoverage().evaluate({
+      prKey: request.prKey,
+      ...(projectDir ? { projectDir } : {}),
+      currentHead: request.currentHead,
+      ...(request.baseSha ? { baseSha: request.baseSha } : {}),
+      ...(request.anchor ? { anchor: request.anchor } : {}),
+      ...(request.agentRunning !== undefined ? { agentRunning: request.agentRunning } : {}),
+      ...(request.waitUntil !== undefined ? { waitUntil: request.waitUntil } : {}),
+      ...(request.waitForModel !== undefined ? { waitForModel: request.waitForModel } : {}),
+      ...(request.onSettled ? { onSettled: request.onSettled } : {}),
+      ...this.reviewCoverageThreads(request.prKey, request.threads),
     });
   }
 

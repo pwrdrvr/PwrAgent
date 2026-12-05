@@ -25,7 +25,12 @@ export interface ConditionalMergeCoordinatorPorts {
     run: FactoryRun,
     turnOutcomeOverride?: ConditionalMergeObservation["turnOutcome"],
   ): Promise<ConditionalMergeObservation>;
-  triggerIndependentReview?: (gate: FactoryConditionalMergeGate, headOid: string) => Promise<void>;
+  /**
+   * Starts an independent review for the gate's target head. Return `false` if
+   * skipped because another live review is already in progress so the gate can
+   * retry once that review finishes without covering the head.
+   */
+  triggerIndependentReview?: (gate: FactoryConditionalMergeGate, headOid: string) => Promise<boolean | void>;
   mergePullRequest(params: {
     projectKey: string;
     repository: string;
@@ -157,10 +162,15 @@ export function createFactoryConditionalMergeCoordinator(
   function untrackRun(gate: FactoryConditionalMergeGate, runId: string): void {
     const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
     const list = trackedRunsByThread.get(key);
-    if (!list) return;
-    const next = list.filter((entry) => !(entry.projectKey === gate.projectKey && entry.runId === runId));
-    if (next.length === 0) trackedRunsByThread.delete(key);
-    else trackedRunsByThread.set(key, next);
+    if (list) {
+      const next = list.filter((entry) => !(entry.projectKey === gate.projectKey && entry.runId === runId));
+      if (next.length === 0) trackedRunsByThread.delete(key);
+      else trackedRunsByThread.set(key, next);
+    }
+    const reviewPrefix = `${gate.id}:`;
+    for (const reviewKey of triggeredReviews) {
+      if (reviewKey.startsWith(reviewPrefix)) triggeredReviews.delete(reviewKey);
+    }
   }
 
   async function saveGate(
@@ -320,14 +330,18 @@ export function createFactoryConditionalMergeCoordinator(
             const reviewKey = `${latestGate.id}:${evaluation.targetHeadOid}`;
             if (!triggeredReviews.has(reviewKey)) {
               triggeredReviews.add(reviewKey);
-              await ports.triggerIndependentReview(nextGate, evaluation.targetHeadOid).catch((error) => {
+              const started = await ports.triggerIndependentReview(nextGate, evaluation.targetHeadOid).catch((error) => {
                 triggeredReviews.delete(reviewKey);
                 ports.onError?.("Failed to start independent review for conditional merge gate", {
                   gateId: latestGate.id,
                   prNumber: latestGate.prNumber,
                   error: error instanceof Error ? error.message : String(error),
                 });
+                return false;
               });
+              if (started === false) {
+                triggeredReviews.delete(reviewKey);
+              }
             }
           }
           lastResult = nextGate;
