@@ -615,7 +615,7 @@ function mergeTranscriptEntries(
   let unchangedPrefix = merged.length === responseEntries.length;
   const mergedEntryIds = new Set<string>();
   let mergedEntryIndexById = new Map<string, number>();
-  const retainedReviewIds = new Set<string>();
+  const retainedReviews: AppServerThreadReviewEntry[] = [];
   let reviewIndexesByTurn = new Map<string | undefined, number[]>();
   const deferredTurnUsageEntries: AppServerThreadEntry[] = [];
   const deferredTurnUsageIndexById = new Map<string, number>();
@@ -766,10 +766,6 @@ function mergeTranscriptEntries(
         return entry.type === "review" && reviewEntriesMatch(entry, optimisticEntry);
       }) ?? -1;
       if (matchingReviewIndex !== -1) {
-        const previousId = merged[matchingReviewIndex]!.id;
-        if (retainedReviewIds.delete(previousId)) {
-          retainedReviewIds.add(optimisticId);
-        }
         const replaced = preserveReviewMetadata(
           merged[matchingReviewIndex]!,
           optimisticEntry,
@@ -781,11 +777,20 @@ function mergeTranscriptEntries(
         indexMapsDirty = true;
         continue;
       }
-      // Keep live review receipt order in a separate stream. The final linear
-      // merge places omitted cards alongside the authoritative history without
-      // repeatedly splicing the transcript and rebuilding all its indexes.
-      retainedReviewIds.add(optimisticId);
-      appendIndexedEntry(optimisticEntry);
+      const retainedIndex = retainedReviews.findIndex(
+        (entry) => entry.id === optimisticId || reviewEntriesMatch(entry, optimisticEntry),
+      );
+      if (retainedIndex !== -1) {
+        retainedReviews[retainedIndex] = preserveReviewMetadata(
+          retainedReviews[retainedIndex]!,
+          optimisticEntry,
+        ) as AppServerThreadReviewEntry;
+        continue;
+      }
+      // Keep live review receipt order in a separate stream without adding it
+      // to `merged`, so omitted cards never claim `lastMergedTurnId` and pull
+      // other rows of an earlier turn below later turns.
+      retainedReviews.push(optimisticEntry);
       continue;
     }
 
@@ -838,6 +843,17 @@ function mergeTranscriptEntries(
           && (
             !mergedTurnIds.has(optimisticTurnId)
             || lastMergedTurnId === optimisticTurnId
+          )
+          // An untimed/unsequenced completed turn whose timestamp precedes
+          // rows already in `merged` belongs above them via globalTimedIndex,
+          // not appended after later turns.
+          && !(
+            !mergedTurnIds.has(optimisticTurnId)
+            && optimisticSequence === undefined
+            && typeof optimisticCreatedAt === "number"
+            && typeof greatestCreatedAt === "number"
+            && optimisticCreatedAt < greatestCreatedAt
+            && isCompletedTurnMetadata(optimisticEntry.turn)
           )
         : (
             optimisticSequence === undefined
@@ -974,7 +990,11 @@ function mergeTranscriptEntries(
     }
 
     const globalTimedIndex =
-      !optimisticTurnId && typeof optimisticCreatedAt === "number"
+      (!optimisticTurnId
+        || (!mergedTurnIds.has(optimisticTurnId)
+          && optimisticSequence === undefined
+          && isCompletedTurnMetadata(optimisticEntry.turn)))
+      && typeof optimisticCreatedAt === "number"
         ? merged.findIndex((entry) => {
             const entrySequence = readRendererSequence(entry);
             if (
@@ -1073,18 +1093,13 @@ function mergeTranscriptEntries(
   // The tiers above place rows by timestamp and arrival order, which put a
   // turn total wherever its clock happened to land. A total's place is the
   // end of its own turn, so every merged list ends there.
-  if (retainedReviewIds.size === 0) {
+  if (retainedReviews.length === 0) {
     const anchored = anchorTurnUsageEntries(merged);
     return unchangedPrefix && anchored === merged && merged.length > responseEntries.length
       ? recordTranscriptAppend(responseEntries, merged)
       : anchored;
   }
-  const retainedReviews: AppServerThreadEntry[] = [];
-  const authoritativeEntries: AppServerThreadEntry[] = [];
-  for (const entry of merged) {
-    (retainedReviewIds.has(entry.id) ? retainedReviews : authoritativeEntries).push(entry);
-  }
-  return reconcileRetainedTranscriptTail(authoritativeEntries, retainedReviews, new Map());
+  return reconcileRetainedTranscriptTail(merged, retainedReviews, new Map());
 }
 
 function mergeTranscriptMessages(
@@ -1406,6 +1421,8 @@ function retainSettledTranscriptPrefix(
   history: LoadedTranscriptHistory | undefined,
   index: TranscriptHistoryIndex,
   usage: AppServerThreadActivityEntry[],
+  optimisticEntries: readonly AppServerThreadEntry[] = [],
+  completingTurnId?: string,
 ) {
   const { entries, messages } = response.replay;
   if (entries.length <= 2 * WARM_TAIL_ROWS) return undefined;
@@ -1419,17 +1436,65 @@ function retainSettledTranscriptPrefix(
   if (firstOpen <= 0) return undefined;
   const settled = entries.slice(0, firstOpen);
   const tail = entries.slice(firstOpen);
+  const settledTurns = transcriptTurnIds(settled);
+  const tailTurns = transcriptTurnIds(tail);
+  let firstTailSequence: number | undefined;
+  let firstTailCreatedAt: number | undefined;
+  for (const row of tail) {
+    const seq = readRendererSequence(row);
+    if (typeof seq === "number") {
+      firstTailSequence = firstTailSequence === undefined ? seq : Math.min(firstTailSequence, seq);
+    }
+    if (typeof row.createdAt === "number") {
+      firstTailCreatedAt = firstTailCreatedAt === undefined
+        ? row.createdAt
+        : Math.min(firstTailCreatedAt, row.createdAt);
+    }
+  }
+  const shouldRetireOptimistic = (entry: AppServerThreadEntry): boolean => {
+    if (isPendingEntryId(entry.id)) {
+      return false;
+    }
+    const turnId = entry.turn?.id;
+    if (turnId !== undefined) {
+      if (settledTurns.has(turnId)) {
+        return true;
+      }
+      if (tailTurns.has(turnId) || turnId === completingTurnId) {
+        return false;
+      }
+      return isCompletedTurnMetadata(entry.turn);
+    }
+    const entrySequence = readRendererSequence(entry);
+    if (typeof entrySequence === "number" && firstTailSequence !== undefined) {
+      return entrySequence < firstTailSequence;
+    }
+    return (
+      typeof entry.createdAt === "number"
+      && firstTailCreatedAt !== undefined
+      && entry.createdAt < firstTailCreatedAt
+    );
+  };
+  const retiredOptimistic = optimisticEntries.filter(shouldRetireOptimistic);
+  const settledWithLive = retiredOptimistic.length > 0
+    ? mergeTranscriptEntries(settled, retiredOptimistic)
+    : settled;
+  const settledIds = new Set(settled.map((entry) => entry.id));
+  for (const entry of retiredOptimistic) {
+    settledIds.add(entry.id);
+  }
   return {
     history: appendTranscriptHistoryPage({
       history, index, tailEntries: tail,
-      page: { ...response, replay: { ...response.replay, entries: applyThreadUsageDisplay(settled, usage), messages } },
+      page: { ...response, replay: { ...response.replay, entries: applyThreadUsageDisplay(settledWithLive, usage), messages } },
     }),
     response: {
       ...response,
       replay: { ...response.replay, entries: tail, messages: transcriptMessagesForEntries(tail, messages, []) },
     },
-    settledIds: new Set(settled.map((entry) => entry.id)),
-    tailTurns: transcriptTurnIds(tail),
+    settledIds,
+    settledTurns,
+    tailTurns,
   };
 }
 
@@ -2033,6 +2098,8 @@ function hashReplayKeyString(value: string): string {
 type ReplayActivityIndex = {
   entryIds: Set<string>;
   activityIds: Set<string>;
+  turnIds: Set<string>;
+  completedTurnIds: Set<string>;
   tokenUsageByKey: Map<string, AppServerThreadActivityEntry[]>;
   byDetailId: Map<string, AppServerThreadActivityEntry[]>;
   byCommand: Map<string, AppServerThreadActivityEntry[]>;
@@ -2067,6 +2134,8 @@ function getReplayActivityIndex(entries: AppServerThreadEntry[]): ReplayActivity
   const index: ReplayActivityIndex = {
     entryIds: new Set(),
     activityIds: new Set(),
+    turnIds: new Set(),
+    completedTurnIds: new Set(),
     tokenUsageByKey: new Map(),
     byDetailId: new Map(),
     byCommand: new Map(),
@@ -2074,6 +2143,12 @@ function getReplayActivityIndex(entries: AppServerThreadEntry[]): ReplayActivity
   };
   for (const entry of entries) {
     index.entryIds.add(entry.id);
+    if (entry.turn?.id) {
+      index.turnIds.add(entry.turn.id);
+      if (isCompletedTurnMetadata(entry.turn)) {
+        index.completedTurnIds.add(entry.turn.id);
+      }
+    }
     if (entry.type !== "activity") {
       continue;
     }
@@ -2191,15 +2266,45 @@ function pruneOptimisticEntries(
   launchpadMessageCandidate?: LaunchpadMessageCandidate,
   options: {
     retainInProgressReviews?: boolean;
-    seenAfterCapture?: (entry: AppServerThreadActivityEntry) => boolean;
+    seenAfterCapture?: (entry: AppServerThreadEntry) => boolean;
+    droppedSkippedTurns?: boolean;
+    pruneSkippedReviews?: boolean;
+    activeTurnId?: string;
   } = {},
 ): AppServerThreadEntry[] {
   if (!response) {
     return optimisticEntries;
   }
 
+  const replayIndex = getReplayActivityIndex(response.replay.entries);
   const latestResponseTurnId = latestTranscriptTurnId(response.replay.entries);
   const latestResponseCreatedAt = latestTranscriptCreatedAt(response.replay.entries);
+  const isSupersededOlderTurn = (entry: AppServerThreadEntry): boolean => {
+    if (options.seenAfterCapture?.(entry)) {
+      return false;
+    }
+    const turnId = entry.turn?.id;
+    if (options.activeTurnId && turnId === options.activeTurnId) {
+      return false;
+    }
+    if (!latestResponseTurnId || turnId === latestResponseTurnId) {
+      return false;
+    }
+    // A paginated refresh restarted history from this page's cursor, so any
+    // pre-capture row from an earlier turn absent from this page belongs
+    // behind that cursor, even if the viewer missed its turn/completed or its
+    // local clock ran ahead of the owner's.
+    if (options.droppedSkippedTurns && turnId && !replayIndex.turnIds.has(turnId)) {
+      return true;
+    }
+    const turnCompleted =
+      isCompletedTurnMetadata(entry.turn)
+      || (turnId !== undefined && replayIndex.completedTurnIds.has(turnId));
+    return (
+      turnCompleted
+      && !isEntryNewerThanHydratedTranscript(entry, latestResponseCreatedAt)
+    );
+  };
   return optimisticEntries.map((entry) => {
     if (entry.type !== "activity" || !entry.id.startsWith("live-tools-")) {
       return entry;
@@ -2223,6 +2328,9 @@ function pruneOptimisticEntries(
     };
   }).filter((entry) => {
     if (entry.type === "message") {
+      if (isSupersededOlderTurn(entry)) {
+        return false;
+      }
       const isLaunchpadPlaceholder =
         entry.id === launchpadMessageCandidate?.entry.id;
       if (isLaunchpadPlaceholder && launchpadMessageCandidate) {
@@ -2269,7 +2377,21 @@ function pruneOptimisticEntries(
     }
 
     if (entry.type === "review") {
-      return !hasMatchingReplayReview(response.replay.entries, entry, options.retainInProgressReviews);
+      if (hasMatchingReplayReview(response.replay.entries, entry, options.retainInProgressReviews)) {
+        return false;
+      }
+      if (
+        options.pruneSkippedReviews
+        && !options.seenAfterCapture?.(entry)
+        && latestResponseTurnId
+        && entry.turn?.id
+        && entry.turn.id !== latestResponseTurnId
+        && entry.turn.id !== options.activeTurnId
+        && !replayIndex.turnIds.has(entry.turn.id)
+      ) {
+        return false;
+      }
+      return true;
     }
 
     if (entry.type === "activity") {
@@ -2287,13 +2409,7 @@ function pruneOptimisticEntries(
       // read, however complete its turn now looks: turn/completed restamps
       // the stored rows. Only an exact replay match settles such a row.
       const seenAfterCapture = options.seenAfterCapture?.(entry) ?? false;
-      if (
-        !seenAfterCapture &&
-        latestResponseTurnId &&
-        entry.turn?.id !== latestResponseTurnId &&
-        isCompletedTurnMetadata(entry.turn) &&
-        !isEntryNewerThanHydratedTranscript(entry, latestResponseCreatedAt)
-      ) {
+      if (isSupersededOlderTurn(entry)) {
         return false;
       }
 
@@ -2301,12 +2417,18 @@ function pruneOptimisticEntries(
         return false;
       }
 
-      return seenAfterCapture
+      return seenAfterCapture && !isTokenUsageActivityEntry(entry)
         ? !hasExactReplayActivity(response.replay.entries, entry)
         : !hasMatchingReplayActivity(response.replay.entries, entry);
     }
 
-    return !getReplayActivityIndex(response.replay.entries).entryIds.has(entry.id);
+    if (replayIndex.entryIds.has(entry.id)) {
+      return false;
+    }
+    if (isSupersededOlderTurn(entry)) {
+      return false;
+    }
+    return true;
   });
 }
 
@@ -2358,12 +2480,15 @@ function liveNotificationItemId(notification: { params?: unknown }): string | un
 function liveRowsSeenAfterCapture(
   observedVersions: ReadonlyMap<string, number> | undefined,
   captureVersion: number | undefined,
-): ((entry: AppServerThreadActivityEntry) => boolean) | undefined {
+): ((entry: AppServerThreadEntry) => boolean) | undefined {
   if (!observedVersions?.size) {
     return undefined;
   }
   const capture = captureVersion ?? 0;
-  return (entry) => entry.details.some((detail) => (observedVersions.get(detail.id) ?? 0) > capture);
+  return (entry) =>
+    (observedVersions.get(entry.id) ?? 0) > capture
+    || (entry.type === "activity"
+      && entry.details.some((detail) => (observedVersions.get(detail.id) ?? 0) > capture));
 }
 
 function isLiveToolRowSettledByReplay(
@@ -7719,7 +7844,8 @@ export function useThreadSessionState(params: {
           const ownUpdateSettlesAt =
             current.lastTouchedAt + OWN_UPDATE_IDLE_GRACE_MS;
           const ownUpdateStillSettling =
-            current.expectOwnUpdate
+            !recoveringStream
+            && current.expectOwnUpdate
             && !targetThread.optimisticActiveTurn
             && responseHasInProgressTurn(current.response ?? response, current.activeTurnId)
             && !response.replay.entries.some(
@@ -7729,7 +7855,8 @@ export function useThreadSessionState(params: {
             )
             && now < ownUpdateSettlesAt;
           const reviewUpdateStillSettling =
-            current.expectOwnUpdate
+            !recoveringStream
+            && current.expectOwnUpdate
             && sessionHasInProgressReviewTurn(current, current.activeTurnId)
             && !responseHasCompletedTurn(
               responseWithRetainedTail,
@@ -7778,14 +7905,39 @@ export function useThreadSessionState(params: {
           const shouldAdoptHydratedTurn =
             trailingInProgressTurn !== undefined
             && shouldAdoptStartedTurn(current, trailingInProgressTurn.id);
+          const nextActiveTurnState = transitionHydratedActiveTurn(current, {
+            clear: shouldClearStaleThinking,
+            pendingTurnId: hydratedPendingTurnId,
+            adoptTurn: shouldAdoptHydratedTurn ? trailingInProgressTurn : undefined,
+            backendReportedActive,
+            hasInteraction: hydratedPendingInteraction,
+          });
+          const survivingActiveTurnId = nextActiveTurnState.activeTurnId;
           const liveItemVersions = liveItemVersionsRef.current.get(targetThreadKey);
           const seenAfterCapture = liveRowsSeenAfterCapture(liveItemVersions, liveTranscriptVersion);
+          const pageSharesPreviousTurn =
+            Boolean(previousPageTurnIds?.size)
+            && [...previousPageTurnIds!].some((turnId) => pageTurnIds.has(turnId));
+          const droppedSkippedTurns =
+            response.replay.pagination.supportsPagination
+            && response.replay.pagination.hasPreviousPage
+            && (skipsProviderTurns || (!pageSharesPreviousTurn && pageTurnIds.size > 0));
+          const pruneSkippedReviews =
+            droppedSkippedTurns
+            && (recoveringStream
+              || Boolean(previousPageTurnIds?.size)
+              || Boolean(current.loadedHistory));
           const nextRetainedLiveEntries = pruneOptimisticEntries(
             retainedLiveEntries,
             responseWithRetainedTail,
             undefined,
             undefined,
-            { seenAfterCapture },
+            {
+              seenAfterCapture,
+              droppedSkippedTurns,
+              pruneSkippedReviews,
+              activeTurnId: survivingActiveTurnId,
+            },
           );
           const didPruneRetainedLiveEntries =
             nextRetainedLiveEntries.length !== retainedLiveEntries.length;
@@ -7848,13 +8000,7 @@ export function useThreadSessionState(params: {
                 }
               : {}),
             ...(snapshotContextWindow ? { contextWindow: snapshotContextWindow } : {}),
-            ...transitionHydratedActiveTurn(current, {
-              clear: shouldClearStaleThinking,
-              pendingTurnId: hydratedPendingTurnId,
-              adoptTurn: shouldAdoptHydratedTurn ? trailingInProgressTurn : undefined,
-              backendReportedActive,
-              hasInteraction: hydratedPendingInteraction,
-            }),
+            ...nextActiveTurnState,
             error: undefined,
             expectOwnUpdate: false,
             failedHydrationVersion: undefined,
@@ -7898,7 +8044,13 @@ export function useThreadSessionState(params: {
               launchpadMessageCandidateRef.current?.threadKey === targetThreadKey
                 ? launchpadMessageCandidateRef.current.candidate
                 : undefined,
-              { retainInProgressReviews: true, seenAfterCapture },
+              {
+                retainInProgressReviews: true,
+                seenAfterCapture,
+                droppedSkippedTurns,
+                pruneSkippedReviews,
+                activeTurnId: survivingActiveTurnId,
+              },
             ),
             liveCaptureVersion: liveTranscriptVersion ?? 0,
             pendingAssistantMessage: shouldClearStaleThinking
@@ -10031,6 +10183,9 @@ export function useThreadSessionState(params: {
           for (const entry of nextEntries) {
             recordLiveItemVersion(entry.id);
           }
+          if (completedUsageActivity) {
+            recordLiveItemVersion(completedUsageActivity.id);
+          }
 
           const promotedFinalMessageId = findPromotableAcpPartialReplyId({
             backend: event.backend,
@@ -10078,6 +10233,8 @@ export function useThreadSessionState(params: {
               pendingUserInput: undefined,
               response: nextResponse,
             });
+          const retainedLiveEntryStore =
+            retainedLiveEntriesRef.current[targetThreadKey];
           const remainingOptimisticEntries = current.optimisticEntries
             .filter((entry) => entry.type !== "message")
             .map((entry) =>
@@ -10095,44 +10252,71 @@ export function useThreadSessionState(params: {
             retainedPrefixSource = session;
             const index = loadedHistoryIndexesRef.current[targetThreadKey] ?? createTranscriptHistoryIndex();
             const usage = tailUsageDisplayRef.current;
+            const retainedLiveSnapshot = retainedLiveEntryStore
+              ? [...retainedLiveEntryStore.values()]
+              : [];
             retainedPrefix = retainSettledTranscriptPrefix(
-              nextResponse, current.loadedHistory, index,
+              nextResponse,
+              current.loadedHistory,
+              index,
               usage?.threadKey === targetThreadKey && usage.revision === nextResponse.display?.revision ? usage.entries : [],
+              retainedLiveSnapshot.length > 0
+                ? [...remainingOptimisticEntries, ...retainedLiveSnapshot]
+                : remainingOptimisticEntries,
+              completedTurn?.id,
             );
             if (retainedPrefix) loadedHistoryIndexesRef.current[targetThreadKey] = index;
           }
           const settledOptimisticEntries = retainedPrefix
-            ? remainingOptimisticEntries.filter((entry) => !retainedPrefix?.settledIds.has(entry.id))
+            ? remainingOptimisticEntries.filter(
+                (entry) =>
+                  !retainedPrefix?.settledIds.has(entry.id)
+                  && !(entry.turn?.id && retainedPrefix?.settledTurns.has(entry.turn.id)),
+              )
             : remainingOptimisticEntries;
-          const retainedLiveEntryStore =
-            retainedLiveEntriesRef.current[targetThreadKey];
           let didCompleteRetainedLiveEntry = false;
-          if (completedTurn && retainedLiveEntryStore) {
-            for (const [entryId, entry] of retainedLiveEntryStore) {
-              if (entry.turn?.id !== completedTurn.id) {
-                continue;
+          if (retainedLiveEntryStore) {
+            if (retainedPrefix) {
+              for (const [entryId, entry] of retainedLiveEntryStore) {
+                if (
+                  retainedPrefix.settledIds.has(entryId)
+                  || (entry.turn?.id && retainedPrefix.settledTurns.has(entry.turn.id))
+                ) {
+                  retainedLiveEntryStore.delete(entryId);
+                  didCompleteRetainedLiveEntry = true;
+                }
               }
-              const completedEntry = entry.type === "message"
-                ? withCompletedAssistantTimestamp(
-                    withTurnMetadataAndPhase(
+              if (retainedLiveEntryStore.size === 0) {
+                delete retainedLiveEntriesRef.current[targetThreadKey];
+              }
+            }
+            if (completedTurn && retainedLiveEntryStore.size > 0) {
+              for (const [entryId, entry] of retainedLiveEntryStore) {
+                if (entry.turn?.id !== completedTurn.id) {
+                  continue;
+                }
+                const completedEntry = entry.type === "message"
+                  ? withCompletedAssistantTimestamp(
+                      withTurnMetadataAndPhase(
+                        entry,
+                        completedTurn,
+                        unphasedAssistantCompletionPhase,
+                      ),
+                      {
+                        completedAt:
+                          completedTurn.completedAt ?? nextLastTouchedAt,
+                        phase:
+                          unphasedAssistantCompletionPhase ?? entry.phase,
+                      },
+                    )
+                  : settleTurnActivity(
                       entry,
                       completedTurn,
-                      unphasedAssistantCompletionPhase,
-                    ),
-                    {
-                      completedAt:
-                        completedTurn.completedAt ?? nextLastTouchedAt,
-                      phase:
-                        unphasedAssistantCompletionPhase ?? entry.phase,
-                    },
-                  )
-                : settleTurnActivity(
-                    entry,
-                    completedTurn,
-                    liveToolItemIds,
-                  );
-              retainedLiveEntryStore.set(entryId, completedEntry);
-              didCompleteRetainedLiveEntry = true;
+                      liveToolItemIds,
+                    );
+                retainedLiveEntryStore.set(entryId, completedEntry);
+                didCompleteRetainedLiveEntry = true;
+              }
             }
           }
           return {
@@ -10161,6 +10345,9 @@ export function useThreadSessionState(params: {
               shouldAppendFinalMessage && completedText
                 ? current.nextLiveEntrySequence + 1
                 : current.nextLiveEntrySequence,
+            retainedLiveEntryCount: retainedLiveEntryStore
+              ? retainedLiveEntryStore.size
+              : 0,
             retainedLiveEntryVersion:
               current.retainedLiveEntryVersion
               + (didCompleteRetainedLiveEntry ? 1 : 0),
@@ -10516,6 +10703,9 @@ export function useThreadSessionState(params: {
           const suppressUsageEntry =
             usageEntry && shouldSuppressLiveUsageEntry(current, usageEntry);
           if (usageEntry && !holdUsageUntilTurnCompletes) {
+            if (retainTranscript && !suppressUsageEntry) {
+              recordLiveItemVersion(usageEntry.id);
+            }
             persistFinalizedUsageEntry({
               backend: event.backend,
               desktopApi,
@@ -10690,11 +10880,34 @@ export function useThreadSessionState(params: {
             tailEntries: tail.replay.entries,
           });
         }
+        const olderEntries = reconciledOlderResponse.replay.entries;
+        const tailTurnIds = transcriptTurnIds(tail.replay.entries);
+        const latestOlderCreatedAt = latestTranscriptCreatedAt(olderEntries);
+        const nextOptimisticEntries = current.optimisticEntries.filter((entry) => {
+          if (entry.type !== "review") return true;
+          if (hasMatchingReplayReview(olderEntries, entry, true)) return false;
+          if (
+            entry.turn?.id
+            && entry.turn.id !== current.activeTurnId
+            && !tailTurnIds.has(entry.turn.id)
+            && isCompletedTurnMetadata(entry.turn)
+            && typeof entry.createdAt === "number"
+            && typeof latestOlderCreatedAt === "number"
+            && entry.createdAt <= latestOlderCreatedAt
+          ) {
+            return false;
+          }
+          return true;
+        });
         return {
           ...current,
           lastTouchedAt: Date.now(),
           loadedHistory: appendedHistory,
           loadingMore: false,
+          optimisticEntries:
+            nextOptimisticEntries.length === current.optimisticEntries.length
+              ? current.optimisticEntries
+              : nextOptimisticEntries,
           response: tail,
         };
       });
@@ -10985,6 +11198,20 @@ export function useThreadSessionState(params: {
         return;
       }
       retainedLiveEntryStore.set(entryId, entry);
+      const nextLiveTranscriptVersion =
+        (liveTranscriptVersionsRef.current.get(threadKey) ?? 0) + 1;
+      liveTranscriptVersionsRef.current.set(threadKey, nextLiveTranscriptVersion);
+      let itemVersions = liveItemVersionsRef.current.get(threadKey);
+      if (!itemVersions) {
+        itemVersions = new Map();
+        liveItemVersionsRef.current.set(threadKey, itemVersions);
+      }
+      itemVersions.set(entryId, nextLiveTranscriptVersion);
+      if (entry.type === "activity") {
+        for (const detail of entry.details) {
+          itemVersions.set(detail.id, nextLiveTranscriptVersion);
+        }
+      }
 
       updateSession(threadKey, (current) => ({
         ...current,
@@ -11276,9 +11503,11 @@ export function useThreadSessionState(params: {
           threadKey ? liveItemVersionsRef.current.get(threadKey) : undefined,
           selectedSession?.liveCaptureVersion,
         ),
+        activeTurnId: selectedSession?.activeTurnId,
       },
     ),
     [
+      selectedSession?.activeTurnId,
       selectedSession?.liveCaptureVersion,
       selectedSession?.optimisticEntries,
       selectedSession?.response,
