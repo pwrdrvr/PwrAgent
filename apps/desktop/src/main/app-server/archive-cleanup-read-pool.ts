@@ -28,6 +28,12 @@ export class ArchiveCleanupReadPool {
     }
   }
 
+  invalidateExcept(preserved: AppServerBackendKind): void {
+    for (const backend of this.scopes.keys()) {
+      if (backend !== preserved) this.invalidate(backend);
+    }
+  }
+
   generation(backend: AppServerBackendKind): number {
     return this.scope(backend).generation;
   }

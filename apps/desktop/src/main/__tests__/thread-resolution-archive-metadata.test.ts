@@ -73,11 +73,11 @@ it("uses same-ID archive metadata observed during a forced active ownership read
   });
 });
 
-it("takes fresh ownership evidence across a pending non-forced cache-only read", async () => {
+it.each([false, true])("takes fresh ownership evidence across a pending non-forced read (cache-only=%s)", async cacheOnlyArchivedMetadata => {
   const { registry, transport } = await fixture(false);
   transport.holdNextListing(false);
   const older = registry.listThreads({
-    backend: "codex", enrichDirectories: false, cacheOnlyArchivedMetadata: true,
+    backend: "codex", enrichDirectories: false, cacheOnlyArchivedMetadata,
   });
   try {
     await transport.whenListing(false);

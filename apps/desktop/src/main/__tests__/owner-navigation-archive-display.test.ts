@@ -154,6 +154,42 @@ it.each(["codex", undefined] as const)("routes a cached display to the active re
   } finally { await f.close(); }
 });
 
+it("keeps the display observation when an aggregate ownership miss joins a forced Codex read", async () => {
+  const f = await fixture();
+  try {
+    f.overlay.initializeNavigationUnreadBaseline([]);
+    await f.service.startOwnerNavigation();
+    const before = f.transport.listings.length;
+    const active = Promise.withResolvers<void>();
+    f.transport.listReply = ({ archived, sourceKinds }) => {
+      if (!archived && !sourceKinds?.includes("subAgentThreadSpawn")) active.resolve();
+      return undefined;
+    };
+    f.transport.holdNextListing(false);
+    const first = f.registry.resolveThread({ backend: "codex", threadId: "first-miss" });
+    await active.promise;
+    const cleanup = f.registry["threadArchiveCoordinator"];
+    const acpGeneration = cleanup.archiveCleanupReadGeneration("acp:gemini");
+    const joined = Promise.withResolvers<void>();
+    const acp = f.registry["acpBackend"];
+    const inventory = acp.listInventorySessions.bind(acp);
+    vi.spyOn(acp, "listInventorySessions").mockImplementation(params => {
+      joined.resolve();
+      return inventory(params);
+    });
+    const second = f.registry.resolveThread({ threadId: "second-miss" });
+    await joined.promise;
+    f.transport.releaseListings(false);
+    expect(await Promise.all([first, second])).toEqual([undefined, undefined]);
+    expect(cleanup.archiveCleanupReadGeneration("acp:gemini")).toBeGreaterThan(acpGeneration);
+    // Both misses share one active page and one native worker request.
+    expect(f.transport.listings.slice(before).map(page => page.archived)).toEqual([false, false]);
+    await f.display("Federation");
+    await flushAsync();
+    expect(f.cursors()).toEqual([undefined, "50"]);
+  } finally { await f.close(); }
+});
+
 it("a restore before active pages arrive leaves archive scheduling to a display of the new generation", async () => {
   const f = await fixture();
   try {

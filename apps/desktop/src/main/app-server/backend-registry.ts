@@ -5816,7 +5816,13 @@ export class DesktopBackendRegistry {
       return durableThreads;
     }
     if (params.forceRefresh && !params.skipArchivedMetadataRefresh) {
-      this.threadArchiveCoordinator.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      // The nested cache-only Codex read either starts a fresh observation
+      // or joins an already forced one. Let that read own its generation.
+      if (!params.backend && params.cacheOnlyArchivedMetadata && !this.isCodexBootstrapDeferredFn()) {
+        this.threadArchiveCoordinator.invalidateNonCodexArchiveCleanupReads();
+      } else {
+        this.threadArchiveCoordinator.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      }
     }
     const diagnostics = {
       callerReason: params.callerReason ?? "thread-list",
@@ -20951,7 +20957,8 @@ export class DesktopBackendRegistry {
       // Display policy does not make an ordinary pending inventory fresh.
       // Two cache-only refreshes can still share the same forced observation.
       const pending = this.threadListCache.get(cacheKey);
-      if (pending?.deferredArchiveMetadata && (!params.cacheOnlyArchivedMetadata || params.callerReason === "startup-provider-refresh" || !pending.forceRefresh)) return undefined;
+      if (params.cacheOnlyArchivedMetadata && !pending?.forceRefresh) return undefined;
+      if (pending?.deferredArchiveMetadata && (!params.cacheOnlyArchivedMetadata || params.callerReason === "startup-provider-refresh")) return undefined;
       return this.readPendingThreadListCache(cacheKey, "exact");
     }
 
