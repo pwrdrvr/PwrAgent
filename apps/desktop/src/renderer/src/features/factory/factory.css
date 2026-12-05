@@ -4977,6 +4977,11 @@
   pointer-events: none;
 }
 
+.factory-timeline__tick[data-very-near-now="true"] span,
+.factory-timeline__canvas[data-zoom="narrow"] .factory-timeline__tick[data-near-now="true"] span {
+  visibility: hidden;
+}
+
 .factory-timeline__now-pill {
   position: absolute;
   top: 5px;
@@ -4987,11 +4992,11 @@
   border-radius: 4px;
   background: var(--accent-fill);
   color: var(--button-text);
-  box-shadow: 0 0 0 2px var(--bg-app);
+  box-shadow: 0 0 0 6px var(--bg-app);
   font: 600 11px/18px var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  z-index: 2;
+  z-index: 4;
   pointer-events: none;
 }
 
@@ -6008,6 +6013,19 @@
   background: transparent;
 }
 
+.factory-reason-pill[data-reason="draft_ready"] {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+}
+
+.factory-reason-pill[data-reason="draft_ready"]::before {
+  width: 7px;
+  height: 7px;
+  border: 1.5px dashed currentColor;
+  background: transparent;
+}
+
 .factory-reason-pill[data-reason="ready"] {
   border-color: var(--success-border);
   background: var(--success-soft);
@@ -6228,13 +6246,24 @@
   align-items: center;
   gap: 5px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 8px 0 6px;
   border: 1px solid var(--border-subtle);
   border-radius: 5px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 11.5px;
   cursor: pointer;
+}
+
+.factory-proof__chev {
+  flex: none;
+  opacity: 0.72;
+  transition: transform 140ms ease;
+}
+
+.factory-proof__group-btn[aria-expanded="true"] .factory-proof__chev {
+  transform: rotate(90deg);
+  opacity: 1;
 }
 
 .factory-proof__group-btn:hover:not(:disabled) {
@@ -6839,9 +6868,13 @@
   list-style: none;
 }
 
+.factory-merge-sheet {
+  width: min(760px, 92vw);
+}
+
 .factory-mrow {
   display: grid;
-  grid-template-columns: 22px auto auto minmax(0, 1fr) 64px 96px 150px;
+  grid-template-columns: 20px auto auto minmax(0, 1fr) 62px 84px minmax(80px, auto);
   gap: 8px;
   align-items: center;
   height: 44px;

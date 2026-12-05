@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   BatchMergeHeldItem,
   FactoryMergeRequest,
@@ -50,6 +50,11 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
   const [done, setDone] = useState(false);
   const stopRequestedRef = useRef(false);
   const startedIdsRef = useRef<Set<string>>(new Set());
+  const unmountedRef = useRef(false);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => { unmountedRef.current = true; };
+  }, []);
 
   const dialogRef = useModalDialog<HTMLElement>({
     onClose: () => {
@@ -104,6 +109,7 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
           expectedHeadOid: item.headOid,
           method,
         });
+        if (unmountedRef.current) return;
         if (result.ok) {
           setStatuses((prev) => ({
             ...prev,
@@ -127,6 +133,7 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
           onRefused(item.id, result.message);
         }
       } catch (cause) {
+        if (unmountedRef.current) return;
         const message = cause instanceof Error ? cause.message : "Could not merge pull request.";
         setStatuses((prev) => ({
           ...prev,
@@ -136,12 +143,19 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
       }
     }
 
+    if (unmountedRef.current) return;
     setRunning(false);
     setStopping(false);
     setDone(true);
   }
 
   const methodLabel = method === "merge" ? "Merge" : method === "rebase" ? "Rebase" : "Squash";
+  const uniqueRepos = new Set(included.map((item) => item.projectKey)).size;
+  const uniqueBases = new Set(included.map((item) => item.baseRef));
+  const singleBase = uniqueRepos <= 1 && uniqueBases.size === 1 ? [...uniqueBases][0] : undefined;
+  const confirmLabel = singleBase
+    ? `${methodLabel === "Merge" ? "Merge" : `${methodLabel} merge`} ${included.length} into ${singleBase}`
+    : `${methodLabel === "Merge" ? "Merge" : `${methodLabel} merge`} ${included.length} ready`;
 
   return (
     <div
@@ -227,7 +241,11 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
 
         <footer className="factory-sheet__foot">
           <span>
-            {methodLabel} · into <span className="factory-mono">main</span> · one at a time
+            {singleBase ? (
+              <>{methodLabel} · into <span className="factory-mono">{singleBase}</span> · one at a time</>
+            ) : (
+              <>{methodLabel} · {uniqueRepos} {uniqueRepos === 1 ? "repository" : "repositories"} · one at a time</>
+            )}
           </span>
           <span className="factory-sheet__spacer" />
           {done ? (
@@ -267,7 +285,7 @@ export function FactoryMergeAllSheet(props: FactoryMergeAllSheetProps) {
                 data-testid="factory-merge-all-confirm"
                 onClick={() => void runSequentialMerge()}
               >
-                Merge {included.length} into main
+                {confirmLabel}
               </button>
             </>
           )}

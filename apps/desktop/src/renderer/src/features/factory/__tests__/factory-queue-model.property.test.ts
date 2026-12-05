@@ -5,13 +5,15 @@ import type {
   FactoryEvidenceSnapshot,
   FactoryProjectPullRequest,
 } from "@pwragent/shared/factory-projection";
-import type { FactoryRow } from "../factory-board";
+import { factoryKanbanColumn, prStatus, type FactoryRow } from "../factory-board";
+import { classifyTimelineGroup, projectFactoryTimeline } from "../factory-dwell";
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
   isTombstonePhase,
   nextOpenQueueItemId,
   partitionFactoryQueue,
+  projectQueueItemToBoardRow,
   type FactoryQueueItem,
   type FactoryQueueRuntimeEntry,
 } from "../factory-queue-model";
@@ -297,5 +299,141 @@ describe("factory-queue-model invariants", () => {
     expect(partition.ready.length + partition.needs.length + partition.background.length).toBe(240);
     expect(partition.batchPlan.eligible.length).toBe(partition.ready.length);
     expect(elapsedMs).toBeLessThan(100);
+  });
+
+  it("never disagrees across Queue, Batch Merge, Kanban Ready to land, and Timeline Ready, not queued on Can't-undo / held PRs, and keeps pacing counts mutually exclusive", () => {
+    const prSpecArb = fc.record({
+      checks: fc.constantFrom<"passed" | "failed" | "pending">("passed", "failed", "pending"),
+      draft: fc.boolean(),
+      conflict: fc.boolean(),
+      reviewed: fc.boolean(),
+      isMigration: fc.boolean(),
+      alwaysHuman: fc.boolean(),
+      running: fc.boolean(),
+      withEvidence: fc.boolean(),
+    });
+
+    fc.assert(
+      fc.property(fc.array(prSpecArb, { minLength: 1, maxLength: 12 }), (specs) => {
+        const now = 1_790_000_000_000;
+        const items: FactoryQueueItem[] = [];
+        for (let i = 0; i < specs.length; i++) {
+          const spec = specs[i]!;
+          const prNumber = i + 1;
+          const pr = makePr({
+            number: prNumber,
+            draft: spec.draft,
+            activity: { checks: spec.checks, updatedAt: now - (i + 1) * 60_000 },
+            localState: {
+              threads: [],
+              agentRunning: spec.running,
+              snoozed: false,
+              settled: false,
+              mergeable: spec.conflict ? "conflicting" : "mergeable",
+              managedReview: spec.reviewed ? "settled" : undefined,
+              reviewCoverage: spec.reviewed
+                ? {
+                  mode: "substantial",
+                  verdict: "covered",
+                  reasonCode: "exact_head",
+                  reason: "Reviewed current head",
+                  reviewedHead: HEAD_A,
+                  currentHead: HEAD_A,
+                  judgedBy: "exact",
+                }
+                : undefined,
+            },
+          });
+          const evidence: FactoryEvidenceSnapshot | undefined = spec.withEvidence
+            ? {
+              pullRequest: pr,
+              revision: { headOid: HEAD_A, baseOid: BASE_OID },
+              revisionState: "current",
+              ci: spec.checks === "failed" ? "failed" : spec.checks === "pending" ? "pending" : "passed",
+              review: "absent",
+              reviewCoverage: "complete",
+              candidate: { kind: "none" },
+              digest: `ev-${prNumber}`,
+              receipts: [],
+            }
+            : undefined;
+          const status = prStatus(pr, evidence);
+          const row: FactoryRow = {
+            key: `github:repo-1:${prNumber}`,
+            title: pr.title,
+            context: `#${prNumber}`,
+            pr,
+            ...(evidence ? { evidence } : {}),
+            ...status,
+          };
+          const change: FactoryChangeSummary = spec.isMigration
+            ? {
+              files: [{ path: "packages/sqlite-storage/migrations/042_drop.sql", additions: 12, deletions: 0 }],
+              additions: 12,
+              deletions: 0,
+              changedFiles: 1,
+              truncated: false,
+              visualProof: false,
+            }
+            : {
+              files: [{ path: "src/app.ts", additions: 10, deletions: 2 }],
+              additions: 10,
+              deletions: 2,
+              changedFiles: 1,
+              truncated: false,
+              visualProof: false,
+            };
+
+          items.push(buildFactoryQueueItem({
+            projectKey: "directory:/example/aster",
+            projectLabel: "Aster",
+            row,
+            evidence,
+            change,
+            policyAlwaysHumanMatches: spec.alwaysHuman ? ["src/app.ts"] : [],
+          }));
+        }
+
+        const partition = partitionFactoryQueue(items, {});
+        const boardRows = items.map(projectQueueItemToBoardRow);
+        const timeline = projectFactoryTimeline({ rows: boardRows, anchorNowMs: now });
+        const timelineReadyKeys = new Set(
+          (timeline.groups.find((group) => group.key === "ready")?.rows ?? []).map((row) => row.row.key),
+        );
+        const batchReadyNumbers = new Set(partition.batchPlan.eligible.map((entry) => entry.prNumber));
+        const queueReadyNumbers = new Set(partition.ready.map((item) => item.row.pr!.number));
+
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]!;
+          const boardRow = boardRows[i]!;
+          const kanbanCol = factoryKanbanColumn(boardRow);
+          const prNumber = item.row.pr!.number;
+
+          // 1. Any Can't-undo (migration / always-human) PR is NEVER Ready to land anywhere.
+          if (item.reasonKind === "cant_undo") {
+            expect(kanbanCol).not.toBe("Ready to land");
+            expect(classifyTimelineGroup(boardRow)).not.toBe("ready");
+            expect(timelineReadyKeys.has(boardRow.key)).toBe(false);
+            expect(queueReadyNumbers.has(prNumber)).toBe(false);
+            expect(batchReadyNumbers.has(prNumber)).toBe(false);
+          }
+
+          // 2. Ready to land cards on Kanban must never display "Landing evidence incomplete".
+          if (kanbanCol === "Ready to land") {
+            expect(boardRow.reason).not.toBe("Landing evidence incomplete");
+          }
+        }
+
+        // 3. Pacing counts are strictly mutually exclusive and sum to total items.
+        const waitingCount = partition.ready.length + partition.needs.length;
+        expect(waitingCount + partition.activeBackgroundCount + partition.draftCount).toBe(items.length);
+
+        // 4. Held reasons never embed middle dots that would collide with " · " separator in Merge All sheet.
+        for (const held of partition.batchPlan.held) {
+          expect(held.reason).not.toContain("·");
+        }
+      }),
+      { numRuns: 100 },
+    );
   });
 });

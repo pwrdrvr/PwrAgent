@@ -203,6 +203,8 @@ export interface FactoryChangeSummary {
   changedFiles: number;
   /** The PR body shows an image or a recording. */
   visualProof: boolean;
+  /** Trimmed PR description body from GitHub (bounded) for the 30-second Proof Strip summary. */
+  body?: string;
 }
 
 export type FactoryReceiptStatus =

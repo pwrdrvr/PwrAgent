@@ -503,7 +503,7 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     });
 
     const runBtn = within(sheet).getByTestId("factory-merge-all-confirm");
-    expect(runBtn).toHaveTextContent(/Merge 2 into main/);
+    expect(runBtn).toHaveTextContent(/Squash merge 2 ready/);
     await act(async () => {
       fireEvent.click(runBtn);
     });

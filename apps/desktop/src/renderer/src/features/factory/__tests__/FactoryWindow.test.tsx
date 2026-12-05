@@ -976,7 +976,8 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
 
   // Toggle Autopilot Policy & Observe Ledger slide-over via mode pill.
   await click(modePill);
-  expect(screen.getByRole("heading", { name: "Autopilot policy & observe ledger" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Autopilot & delivery" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: ".pwragent/factory.toml" })).toBeVisible();
   expect(screen.getByText("Managed review")).toBeVisible();
   expect(screen.getByText("100%")).toBeVisible();
   const browser = vi.spyOn(window, "open").mockReturnValue(null);

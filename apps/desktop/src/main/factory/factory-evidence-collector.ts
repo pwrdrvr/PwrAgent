@@ -242,6 +242,7 @@ function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
     return filePath && additions !== undefined && deletions !== undefined ? [{ path: filePath, additions, deletions }] : [];
   });
   const changedFiles = count(node.changedFiles) ?? files.length;
+  const rawBody = typeof node.body === "string" ? node.body.trim() : "";
   return {
     files,
     truncated: record(page.pageInfo).hasNextPage !== false || files.length < changedFiles,
@@ -249,6 +250,7 @@ function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
     deletions: count(node.deletions) ?? files.reduce((sum, file) => sum + file.deletions, 0),
     changedFiles,
     visualProof: hasVisualProof(node.body),
+    ...(rawBody ? { body: rawBody.slice(0, 2048) } : {}),
   };
 }
 

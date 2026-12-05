@@ -378,7 +378,7 @@ export function FactoryPolicyPanel(props: {
     >
       <div className="factory-policy-header">
         <div>
-          {props.embedded ? <h3>Autopilot policy &amp; observe ledger</h3> : <h2>Autopilot policy &amp; observe ledger</h2>}
+          {!props.embedded ? <h2>Autopilot policy &amp; observe ledger</h2> : null}
           <p className="factory-context">
             Read from default branch <code>{policy.source.ref}</code> @ <code>{shortOid}</code>
             {policy.source.found ? " · .pwragent/factory.toml" : " · defaults (no .pwragent/factory.toml on default branch)"}

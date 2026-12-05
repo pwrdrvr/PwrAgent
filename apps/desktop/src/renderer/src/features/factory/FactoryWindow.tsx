@@ -72,6 +72,7 @@ import {
   isTombstonePhase,
   nextOpenQueueItemId,
   partitionFactoryQueue,
+  projectQueueItemToBoardRow,
   type FactoryQueueItem,
   type FactoryQueueRuntimeEntry,
 } from "./factory-queue-model";
@@ -786,6 +787,7 @@ function FactoryWorkspace(props: {
           row,
           evidence: detail?.evidence ?? row.evidence,
           change: detail?.change,
+          body: detail?.change?.body,
           policyAlwaysHumanMatches: row.run?.seats?.alwaysHumanMatches,
         }));
       }
@@ -811,7 +813,7 @@ function FactoryWorkspace(props: {
     [pinnedRailOrder, runtimeById, scopedQueueItems],
   );
 
-  const scopedRows = useMemo(() => scopedQueueItems.map((item) => item.row), [scopedQueueItems]);
+  const scopedRows = useMemo(() => scopedQueueItems.map(projectQueueItemToBoardRow), [scopedQueueItems]);
   const itemById = useMemo(() => new Map(scopedQueueItems.map((item) => [item.id, item])), [scopedQueueItems]);
   const itemByRowKey = useMemo(() => new Map(scopedQueueItems.map((item) => [item.row.key, item])), [scopedQueueItems]);
   const projectLabelsByRowKey = useMemo(() => {

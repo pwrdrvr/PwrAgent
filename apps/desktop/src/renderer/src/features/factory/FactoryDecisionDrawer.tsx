@@ -22,6 +22,7 @@ import {
   LightningIcon,
   PopoutIcon,
   PullRequestIcon,
+  RefreshIcon,
   ReviewIcon,
   ThreadIcon,
 } from "../../icons";
@@ -50,12 +51,10 @@ import {
   countFailingChecks,
   nextDrawerSnoozeExpiry,
   receiptGlyphStatus,
-  resolveDrawerLandingGates,
   resolveDrawerThreads,
   resolveFactoryDrawerContext,
   resolveStepAttribution,
   sortCheckReceipts,
-  type FactoryDrawerLandingGate,
   type FactoryDrawerTabId,
   type FactoryDrawerThreadItem,
 } from "./factory-drawer-model";
@@ -309,15 +308,12 @@ export function FactoryDecisionDrawer(props: {
       row: rowWithEvidence,
       evidence,
       change: props.change,
+      body: props.change?.body,
       sentForHead: Boolean(sentForHead),
     }),
     [contextInfo.repoSlug, evidence, props.change, props.projectKey, props.projectLabel, props.queueItem, rowWithEvidence, sentForHead],
   );
   const failingCount = useMemo(() => countFailingChecks(evidence, row), [evidence, row]);
-  const landingGates = useMemo(
-    () => resolveDrawerLandingGates({ row, evidence }),
-    [row, evidence],
-  );
 
   const prStateChip = row.pr
     ? row.pr.lifecycle === "merged"
@@ -597,6 +593,16 @@ export function FactoryDecisionDrawer(props: {
             <button
               className="factory-icon-button tooltip-target"
               type="button"
+              aria-label={row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
+              data-tooltip={row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
+              disabled={props.busy || ((!!row.pr || props.trackedNumber !== undefined) && !props.online)}
+              onClick={() => props.onRefresh()}
+            >
+              <RefreshIcon size={14} className={props.busy ? "factory-spin" : undefined} />
+            </button>
+            <button
+              className="factory-icon-button tooltip-target"
+              type="button"
               aria-label="Copy PR link"
               data-tooltip={copiedLink ? "Copied PR link" : "Copy PR link (C)"}
               disabled={!contextInfo.prUrl}
@@ -744,7 +750,6 @@ export function FactoryDecisionDrawer(props: {
             currentHeadOid={currentHeadOid}
             stale={stale}
             unavailable={props.unavailable}
-            landingGates={landingGates}
             isReadyToLand={isReadyToLand}
             nextAction={nextAction}
             canApproveSpec={canApproveSpec}
@@ -764,7 +769,6 @@ export function FactoryDecisionDrawer(props: {
             onDispatchNext={() => void dispatchNextAction(nextAction?.type === "dispatch" ? nextAction : undefined)}
             resendStep={resendStep}
             onResend={() => void dispatchNextAction(resendStep)}
-            onRefresh={() => props.onRefresh()}
             onCompare={props.onCompare}
             onApproveSpec={run && props.onApproveSpec ? () => props.onApproveSpec!(run.id) : undefined}
             onApproveCommit={run?.seats && props.onApproveCommit
@@ -829,7 +833,6 @@ function OverviewTabPanel(props: {
   currentHeadOid?: string;
   stale?: string;
   unavailable?: "missing" | "mismatch" | "revision_changed";
-  landingGates: readonly FactoryDrawerLandingGate[];
   isReadyToLand: boolean;
   nextAction?: FactoryPrNextAction;
   canApproveSpec: boolean;
@@ -849,7 +852,6 @@ function OverviewTabPanel(props: {
   onDispatchNext: () => void;
   resendStep?: DrawerStep;
   onResend: () => void;
-  onRefresh: () => void;
   onCompare: () => void;
   onApproveSpec?: () => void;
   onApproveCommit?: () => void;
@@ -937,16 +939,8 @@ function OverviewTabPanel(props: {
         </div>
       ) : null}
 
-      <div className="factory-decision__evidence-actions">
-        <button
-          className="button button--secondary factory-btn--sm"
-          type="button"
-          onClick={props.onRefresh}
-          disabled={props.busy || ((!!row.pr || props.trackedNumber !== undefined) && !props.online)}
-        >
-          {row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
-        </button>
-        {props.canCompare || props.trackedNumber !== undefined ? (
+      {props.canCompare || props.trackedNumber !== undefined ? (
+        <div className="factory-decision__evidence-actions">
           <button
             className="button button--secondary factory-btn--sm"
             type="button"
@@ -957,31 +951,22 @@ function OverviewTabPanel(props: {
               ? "Compare with local branch"
               : `Compare tracked PR #${props.trackedNumber}`}
           </button>
-        ) : null}
-      </div>
+        </div>
+      ) : null}
 
-      <section className="factory-sect" aria-labelledby="factory-ov-gates">
-        <div className="factory-sect__h">
-          <h3 id="factory-ov-gates">Landing gates</h3>
-          {props.currentHeadOid ? (
-            <span className="factory-sect__aside">
-              at head <code>{props.currentHeadOid.slice(0, 7)}</code>
-            </span>
-          ) : null}
-        </div>
-        <div className="factory-seats">
-          {props.landingGates.map((gate) => (
-            <div key={gate.key} className="factory-seat" data-ok={gate.ok ? "true" : "false"}>
-              <FactoryStatusGlyph status={gate.status} label={`${gate.label}: ${gate.value}`} />
-              <span className="factory-seat__copy">
-                <strong>{gate.label}</strong>
-                <span>{gate.value}</span>
+      {run?.seats ? (
+        <section className="factory-sect" aria-labelledby="factory-ov-seats">
+          <div className="factory-sect__h">
+            <h3 id="factory-ov-seats">Owner approval</h3>
+            {props.currentHeadOid ? (
+              <span className="factory-sect__aside">
+                at head <code>{props.currentHeadOid.slice(0, 7)}</code>
               </span>
-            </div>
-          ))}
-        </div>
-        {run?.seats ? <SeatDetailsNote seats={run.seats} /> : null}
-      </section>
+            ) : null}
+          </div>
+          <SeatDetailsNote seats={run.seats} />
+        </section>
+      ) : null}
 
       {row.pr && props.change ? (
         <LandingRiskSection

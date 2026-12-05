@@ -11,7 +11,7 @@ export function isFactoryKeyboardTypingTarget(target: EventTarget | null): boole
   const tag = target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (target.isContentEditable) return true;
-  return Boolean(target.closest('[role="combobox"], [role="textbox"]'));
+  return Boolean(target.closest('[role="combobox"], [role="textbox"], [role="menu"], [role="listbox"]'));
 }
 
 export interface FactoryKeyboardHandlers {

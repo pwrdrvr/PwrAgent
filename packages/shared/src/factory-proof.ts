@@ -234,7 +234,7 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
   if (input.runningTurn || input.managedReviewRunning) return background(input.runningTurn ? "agent running" : "review running");
   if (input.draft) {
     if (input.headOid?.trim() && input.checksHeadOid === input.headOid && input.checks === "passed") {
-      return human("needs_review", "draft · agent finished");
+      return human("needs_review", "draft (agent finished)");
     }
     return background("draft");
   }

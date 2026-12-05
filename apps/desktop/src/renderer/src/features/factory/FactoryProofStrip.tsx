@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { FactoryChangedFileGroupName } from "@pwragent/shared/factory-proof";
 import {
   CheckIcon,
+  ChevronRightIcon,
   GaugeIcon,
   HistoryIcon,
   ReviewIcon,
@@ -142,18 +143,9 @@ export function FactoryProofStrip(props: {
       : "ok";
   const rollbackCareful = rollback.kind !== "clean_revert" || !item.row.pr;
 
-  const summaryRepeatsTitle = item.row.title.length > 0 && summary.startsWith(item.row.title);
-  const displaySummary = summaryRepeatsTitle && (blast.areas.length > 0 || fileCount > 0)
-    ? [
-      blast.areas.length > 0 ? `Touches ${blast.areas.join(", ")}` : undefined,
-      fileCount > 0 ? `${fileCount} ${fileCount === 1 ? "file" : "files"} (+${additions} −${deletions})` : undefined,
-      rollback.kind === "clean_revert" ? "clean revert" : rollback.label.toLowerCase(),
-    ].filter(Boolean).join(" · ")
-    : summary;
-
   return (
     <section className="factory-proof" aria-label="Proof" data-testid="factory-proof-strip">
-      <p className="factory-proof__summary">{displaySummary}</p>
+      {item.hasCustomSummary ? <p className="factory-proof__summary">{summary}</p> : null}
 
       {totalListedFiles > 0 ? (
         <div className="factory-proof__groups" role="group" aria-label="Changed file groups">
@@ -169,7 +161,9 @@ export function FactoryProofStrip(props: {
                 disabled={list.length === 0}
                 onClick={() => setOpenGroup(isOpen ? null : groupName)}
               >
-                {groupName} · <span className="factory-num">{list.length}</span>
+                <ChevronRightIcon size={11} className="factory-proof__chev" />
+                <span>{groupName}</span>
+                <span className="factory-num">{list.length}</span>
               </button>
             );
           })}

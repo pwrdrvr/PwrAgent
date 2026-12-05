@@ -62,6 +62,8 @@ export interface FactoryQueueItem {
   rollback: FactoryRollback;
   blast: FactoryBlastRadius;
   summary: string;
+  /** True when `summary` came from an actual PR description body rather than echoing the PR title. */
+  hasCustomSummary: boolean;
   fileGroups: Record<FactoryChangedFileGroupName, FactoryGroupedFile[]>;
   /** Files the operator must explicitly acknowledge before merging a `cant_undo` PR. */
   ackFiles: string[];
@@ -83,7 +85,9 @@ export interface FactoryQueuePartition {
   background: FactoryQueueItem[];
   /** Flat ordered list of rail items: `ready` followed by `needs`. */
   railOrder: FactoryQueueItem[];
-  /** Count of background items in the `Draft / Building` column. */
+  /** Count of background items actively building / running checks (excludes drafts). */
+  activeBackgroundCount: number;
+  /** Count of background draft PRs not already surfaced in Queue (mutually exclusive with waitingCount and activeBackgroundCount). */
   draftCount: number;
   /** Exact batch merge plan derived from `buildFactoryBatchMergePlan`. */
   batchPlan: FactoryBatchMergePlan;
@@ -204,7 +208,7 @@ function buildReasonLine(params: {
     return decision.reasonLabel;
   }
   if (decision.reasonKind === "needs_review") {
-    if (row.pr?.draft) return "Draft · CI green · agent finished";
+    if (row.pr?.draft) return "CI green · agent finished";
     const coverageReason = row.pr?.localState?.reviewCoverage?.reason;
     if (coverageReason) return coverageReason;
     return short ? `CI green · no review on ${short}` : "CI green · needs review";
@@ -229,20 +233,22 @@ export function buildFactoryQueueItem(params: {
   const run = row.run;
   const headOid = evidence?.revision?.headOid ?? pr?.revision?.headOid ?? run?.headOid;
   const baseRef = row.branch?.baseRef ?? "main";
-  const changedFiles = change?.files.map((file) => file.path) ?? [];
+  const changedFiles = change?.files.map((file) => file.path) ?? run?.changedFiles ?? [];
   const fileGroups = groupFactoryChangedFiles(change?.files ?? []);
+  const effectiveBody = body ?? change?.body;
   const blast = summarizeFactoryBlastRadius({
     changedFiles,
     additions: change?.additions ?? pr?.activity?.size?.additions,
     deletions: change?.deletions ?? pr?.activity?.size?.deletions,
     alwaysHumanMatches: params.policyAlwaysHumanMatches,
   });
-  const rollback = classifyFactoryRollback({ changedFiles, body });
+  const rollback = classifyFactoryRollback({ changedFiles, body: effectiveBody });
   const summary = extractFactoryUserSummary({
     title: row.title,
-    body,
+    body: effectiveBody,
     areas: blast.areas,
   });
+  const hasCustomSummary = Boolean(effectiveBody?.trim()) && !summary.startsWith(row.title.trim());
 
   const checks = resolveChecksState(row, evidence);
   const runningTurn = Boolean(
@@ -359,6 +365,7 @@ export function buildFactoryQueueItem(params: {
     rollback,
     blast,
     summary,
+    hasCustomSummary,
     fileGroups,
     ackFiles,
     requiresAck,
@@ -460,7 +467,8 @@ export function partitionFactoryQueue(
   }
 
   const railOrder = [...ready, ...needs];
-  const draftCount = items.filter((item) => Boolean(item.row.pr?.draft)).length;
+  const draftCount = background.filter((item) => Boolean(item.row.pr?.draft)).length;
+  const activeBackgroundCount = background.length - draftCount;
   const batchPlan = buildFactoryBatchMergePlan(batchInputs);
 
   return {
@@ -468,9 +476,32 @@ export function partitionFactoryQueue(
     needs,
     background,
     railOrder,
+    activeBackgroundCount,
     draftCount,
     batchPlan,
   };
+}
+
+/**
+ * Projects a classified queue item back onto a `FactoryRow` so Board (Kanban & Timeline)
+ * stays 1:1 with Queue and Batch Merge on `Can't undo` holds and ready-to-land status text.
+ */
+export function projectQueueItemToBoardRow(item: FactoryQueueItem): FactoryRow {
+  if (item.section === "needs_you" && item.reasonKind === "cant_undo") {
+    return {
+      ...item.row,
+      lane: "Needs you",
+      reason: `Can't undo · ${item.reasonLine}`,
+      queueHold: { reasonKind: "cant_undo", reasonLine: item.reasonLine },
+    };
+  }
+  if (item.section === "ready" && item.row.reason === "Landing evidence incomplete") {
+    return {
+      ...item.row,
+      reason: item.reasonLine,
+    };
+  }
+  return item.row;
 }
 
 /** Picks the next open (non-tombstone) item after `fromId`, wrapping around the rail. */

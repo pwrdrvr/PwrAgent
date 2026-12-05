@@ -12,14 +12,17 @@ import {
   type FactoryQueueRuntimeEntry,
 } from "./factory-queue-model";
 
-const REASON_LABELS: Record<FactoryQueueReasonKind | "ready", string> = {
+type ReasonPillKind = FactoryQueueReasonKind | "ready" | "draft_ready";
+
+const REASON_LABELS: Record<ReasonPillKind, string> = {
   cant_undo: "Can't undo",
   blocked: "Blocked",
   needs_review: "Needs review",
+  draft_ready: "Draft ready",
   ready: "Ready",
 };
 
-export function FactoryReasonPill({ reason }: { reason: FactoryQueueReasonKind | "ready" }) {
+export function FactoryReasonPill({ reason }: { reason: ReasonPillKind }) {
   return (
     <span className="factory-reason-pill" data-reason={reason}>
       {REASON_LABELS[reason]}
@@ -93,7 +96,13 @@ function QueueRailRow(props: {
           </span>
         ) : (
           <>
-            <FactoryReasonPill reason={item.section === "ready" ? "ready" : (item.reasonKind ?? "blocked")} />
+            <FactoryReasonPill
+              reason={item.row.pr?.draft
+                ? "draft_ready"
+                : item.section === "ready"
+                  ? "ready"
+                  : (item.reasonKind ?? "blocked")}
+            />
             <span className="factory-rail-row__reason">{item.reasonLine}</span>
           </>
         )}
@@ -135,11 +144,10 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     rowRefs,
   } = props;
 
-  const { ready, needs, background, draftCount } = partition;
+  const { ready, needs, activeBackgroundCount, draftCount } = partition;
   const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id])?.phase)).length;
   const needsOpenCount = needs.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id])?.phase)).length;
   const waitingCount = readyOpenCount + needsOpenCount;
-  const activeCount = background.length;
   const isEmpty = ready.length === 0 && needs.length === 0;
 
   return (
@@ -149,8 +157,8 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
           <div className="factory-rail-empty" data-testid="factory-queue-empty">
             <h3>Inbox zero</h3>
             <p>
-              {activeCount > 0
-                ? `${activeCount} ${activeCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
+              {activeBackgroundCount > 0
+                ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
                 : "Nothing needs your decision right now."}
             </p>
             <div className="factory-rail-empty__actions">
@@ -251,12 +259,16 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         <strong className="factory-num">{waitingCount}</strong>
         <span>waiting on you ·</span>
         <button type="button" onClick={() => onJumpBoard("timeline")}>
-          {activeCount} active in background
+          {activeBackgroundCount} active in background
         </button>
-        <span>·</span>
-        <button type="button" onClick={() => onJumpBoard("kanban")}>
-          {draftCount} {draftCount === 1 ? "draft" : "drafts"}
-        </button>
+        {draftCount > 0 ? (
+          <>
+            <span>·</span>
+            <button type="button" onClick={() => onJumpBoard("kanban")}>
+              {draftCount} {draftCount === 1 ? "draft" : "drafts"}
+            </button>
+          </>
+        ) : null}
       </div>
     </section>
   );
