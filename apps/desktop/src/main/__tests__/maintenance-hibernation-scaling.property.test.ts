@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -543,6 +543,74 @@ describe("maintenance & hibernation fleet scaling (MBT + scaling probes)", () =>
     // Pages should use identity-only page size (100), not 25!
     expect(fixture.counts.providerPages).toBeLessThanOrEqual(15);
   });
+
+  it("local repo subdirectory threads and unenriched/enriched sidebar transitions never poison the fleet index", async () => {
+    const { fleet, fixture } = createFleetHarness({
+      unrelatedActive: 100,
+      targets: 6,
+    });
+    // Add 80 active threads whose cwd is a subdirectory of a local Git repository.
+    // Enriched sidebar refreshes report kind: "local" with path = repo root (strictly enclosing projectKey).
+    for (let index = 0; index < 80; index += 1) {
+      const id = `local-sub-${index}`;
+      fleet.rows.set(id, {
+        thread: { ...raw(id, `/contrived/repos/repo-${index}/apps/web`, 20_000 + index), threadStatus: "idle" },
+        archived: false,
+        updatedAt: 20_000 + index,
+      });
+    }
+    const coordinator = registryModules(fixture.registry).threadArchiveCoordinator;
+    const observeAll = (enriched: boolean) => {
+      for (const row of fleet.rows.values()) {
+        if (row.archived) continue;
+        const cwd = row.thread.projectKey!;
+        if (cwd.startsWith("/contrived/repos/")) {
+          const repoRoot = /^\/contrived\/repos\/[^/]+/.exec(cwd)![0];
+          const linkedDirectories = enriched
+            ? [{ id: repoRoot, kind: "local" as const, label: "repo", path: repoRoot }]
+            : [{ id: cwd, kind: "local" as const, label: "web", path: cwd }];
+          coordinator.observeActiveThreadWorkspace({ ...row.thread, updatedAt: row.updatedAt, linkedDirectories }, enriched);
+        } else {
+          // Unenriched rows carry a synthetic kind: "local" entry (non-empty linkedDirectories with 0 worktrees).
+          const linkedDirectories = enriched
+            ? [worktree(cwd, cwd)]
+            : [{ id: cwd, kind: "local" as const, label: "wt", path: cwd }];
+          coordinator.observeActiveThreadWorkspace({ ...row.thread, updatedAt: row.updatedAt, linkedDirectories }, enriched);
+        }
+      }
+    };
+
+    // Start in the unenriched state (as happens at startup before enrichment finishes).
+    observeAll(false);
+
+    // Alternate enriched -> unenriched -> enriched sidebar refreshes during bulk hibernation.
+    let refreshStep = 0;
+    fixture.registry.onEvent((event) => {
+      if (event.notification.method === "navigation/threadDirectories/updated") {
+        refreshStep += 1;
+        observeAll(refreshStep % 2 === 1);
+      }
+    });
+
+    const candidates = fleet.targets.map((id) => {
+      const row = fleet.rows.get(id)!;
+      const wt = row.thread.projectKey!;
+      return {
+        thread: { ...row.thread, updatedAt: row.updatedAt, linkedDirectories: [worktree(wt, toNativePath(wt))] },
+      };
+    });
+
+    const results = await drivePacer(fixture.registry, coordinator.withArchiveCleanupBatch(async () =>
+      await Promise.all(candidates.map((candidate) => fixture.registry.hibernateReviewedCheckout(candidate, HIBERNATION_ON))),
+    ));
+
+    expect(results).toEqual(Array(6).fill(true));
+    const rebuildReasons = registryLog.info.mock.calls
+      .filter(([msg]) => msg === "archive cleanup fleet index built")
+      .map(([, fields]) => (fields as { reason?: string })?.reason);
+    expect(rebuildReasons).toEqual(["new batch"]);
+    expect(fixture.counts.threadReads).toBeLessThanOrEqual(6);
+  });
 });
 
 describe("real-Git oracle: hibernation deferred node_modules parking and trash drain past 32 checkouts", () => {
@@ -620,14 +688,14 @@ describe("real-Git oracle: hibernation deferred node_modules parking and trash d
     await trash.purgeWhenIdle(() => true);
   });
 
-  it("drains confirmed ready entries in the background so batches larger than 32 checkouts keep parking", async () => {
+  it("drains confirmed ready entries in the background past MAX_PARKED_CHECKOUTS (48) and purgeWhenIdle awaits rescheduled drains", async () => {
     vi.useRealTimers();
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-trash-overflow-")));
     cleanups.push(async () => await rm(root, { recursive: true, force: true }));
     const trashRoot = path.join(root, "trash");
     const trash = new ArchiveDependencyTrash(trashRoot, async () => "0123456789abcdef");
     let parkedCount = 0;
-    for (let index = 0; index < 40; index += 1) {
+    for (let index = 0; index < 60; index += 1) {
       const wt = path.join(root, `wt-${index}`);
       await mkdir(path.join(wt, "node_modules"), { recursive: true });
       await writeFile(path.join(wt, "node_modules", "x"), "1");
@@ -638,10 +706,42 @@ describe("real-Git oracle: hibernation deferred node_modules parking and trash d
         }
         await rm(wt, { recursive: true, force: true });
       });
-      // Yield to let any background ready-entry drain make progress.
+      // Yield to let background ready-entry draining make progress.
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    expect(parkedCount).toBe(40);
+    expect(parkedCount).toBe(60);
+    const remainingBeforeIdlePurge = await readdir(trashRoot);
+    expect(remainingBeforeIdlePurge.length).toBeLessThan(48);
     await trash.purgeWhenIdle(() => true);
+    expect(await readdir(trashRoot)).toEqual([]);
+
+    // Verify purgeWhenIdle loops until a rescheduled backgroundDrain settles.
+    let secondSettled = false;
+    let purgeResolved = false;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const secondDrain = new Promise<void>((resolve) => {
+      releaseSecond = () => {
+        secondSettled = true;
+        (trash as unknown as { backgroundDrain?: Promise<void> }).backgroundDrain = undefined;
+        resolve();
+      };
+    });
+    const firstDrain = new Promise<void>((resolve) => {
+      releaseFirst = () => {
+        (trash as unknown as { backgroundDrain?: Promise<void> }).backgroundDrain = secondDrain;
+        resolve();
+      };
+    });
+    (trash as unknown as { backgroundDrain?: Promise<void> }).backgroundDrain = firstDrain;
+    const purgePromise = trash.purgeWhenIdle(() => true).then(() => { purgeResolved = true; });
+    releaseFirst();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(secondSettled).toBe(false);
+    expect(purgeResolved).toBe(false);
+    releaseSecond();
+    await purgePromise;
+    expect(secondSettled).toBe(true);
+    expect(purgeResolved).toBe(true);
   });
 });

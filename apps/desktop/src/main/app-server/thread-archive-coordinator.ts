@@ -373,6 +373,7 @@ export class ThreadArchiveCoordinator {
   private readonly observedActiveThreadWorkspaces = new Map<string, {
     projectKey: string;
     linkedWorktrees: Set<string>;
+    enriched: boolean;
   }>();
 
   private readonly archiveWorktreeRemovalAdmissions = new Set<ArchiveWorktreeRemovalAdmission>();
@@ -4878,33 +4879,32 @@ export class ThreadArchiveCoordinator {
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const previous = this.observedActiveThreadWorkspaces.get(key);
     const projectKey = thread.projectKey ? normalizeWorktreePathForComparison(thread.projectKey) : "";
-    // Unenriched rows can omit linked directories. Keep the last observed
-    // ownership evidence in that case so display refreshes do not look like
-    // workspace changes. An enriched row or explicit directories replaces it.
-    const linkedWorktrees = !enriched && thread.linkedDirectories.length === 0
-      ? previous?.linkedWorktrees ?? new Set<string>()
-      : new Set(thread.linkedDirectories.flatMap((directory) => {
-        const worktreePath = linkedDirectoryWorktreePath(directory);
-        return worktreePath === undefined ? [] : [JSON.stringify([
-          normalizeWorktreePathForComparison(worktreePath),
-          directory.worktreeOwnership === "external",
-        ])];
-      }));
+    const observedWorktrees = new Set(thread.linkedDirectories.flatMap((directory) => {
+      const worktreePath = linkedDirectoryWorktreePath(directory);
+      return worktreePath === undefined ? [] : [JSON.stringify([
+        normalizeWorktreePathForComparison(worktreePath),
+        directory.worktreeOwnership === "external",
+      ])];
+    }));
+    // Unenriched rows can omit worktree classification (for example a synthetic
+    // local entry from buildProjectKeyLinkedDirectories). Keep the last
+    // observed worktrees when projectKey did not change so display refreshes do
+    // not look like workspace changes.
+    const linkedWorktrees = !enriched && observedWorktrees.size === 0 && previous?.projectKey === projectKey
+      ? previous.linkedWorktrees
+      : observedWorktrees;
     const exactFleetPaths: string[] = [];
     const enclosingWorktreePaths: string[] = [];
     if (thread.projectKey) exactFleetPaths.push(thread.projectKey);
     for (const directory of thread.linkedDirectories) {
-      const worktreePath = linkedDirectoryWorktreePath(directory);
-      if (worktreePath) {
-        const normalizedWorktree = normalizeWorktreePathForComparison(worktreePath);
-        const prefix = normalizedWorktree.endsWith(path.sep) ? normalizedWorktree : `${normalizedWorktree}${path.sep}`;
-        if (projectKey && projectKey.startsWith(prefix)) {
-          enclosingWorktreePaths.push(worktreePath);
-        } else {
-          exactFleetPaths.push(worktreePath);
-        }
-      } else if (directory.path) {
-        exactFleetPaths.push(directory.path);
+      const directoryPath = linkedDirectoryWorktreePath(directory) ?? directory.path;
+      if (!directoryPath) continue;
+      const normalizedDirectory = normalizeWorktreePathForComparison(directoryPath);
+      const prefix = normalizedDirectory.endsWith(path.sep) ? normalizedDirectory : `${normalizedDirectory}${path.sep}`;
+      if (projectKey && projectKey.startsWith(prefix)) {
+        enclosingWorktreePaths.push(directoryPath);
+      } else {
+        exactFleetPaths.push(directoryPath);
       }
     }
     const externalFleetPaths = thread.linkedDirectories
@@ -4930,18 +4930,29 @@ export class ThreadArchiveCoordinator {
         || [...linkedWorktrees].some((worktree) => !previous.linkedWorktrees.has(worktree))
       ),
     );
+    const initialEnrichment = Boolean(
+      previous
+      && !previous.enriched
+      && enriched
+      && previous.projectKey === projectKey
+      && [...previous.linkedWorktrees].every((worktree) => linkedWorktrees.has(worktree)),
+    );
     if (!previous || workspaceChanged) {
       // A refresh can be the first evidence of another client's workspace
       // mutation, even when the active thread IDs are unchanged. Invalidate
       // pending removal admission synchronously before publishing that row.
       this.archiveWorkspaceRevision += 1;
-      if (workspaceChanged) {
+      if (workspaceChanged && !initialEnrichment) {
         this.recordArchiveWorkspaceChange(key, archiveWorkspacePaths(thread));
       } else {
         this.notifyArchiveAdmissions(key, archiveWorkspacePaths(thread), false, false);
       }
     }
-    this.observedActiveThreadWorkspaces.set(key, { projectKey, linkedWorktrees });
+    this.observedActiveThreadWorkspaces.set(key, {
+      projectKey,
+      linkedWorktrees,
+      enriched: enriched || Boolean(previous?.enriched && previous.projectKey === projectKey),
+    });
   }
 
   private archiveWorkspaceMutationsFor(scope: ArchiveWorkspaceAdmission, mutations = this.archiveWorkspaceMutations()): ArchiveWorkspaceMutation[] {

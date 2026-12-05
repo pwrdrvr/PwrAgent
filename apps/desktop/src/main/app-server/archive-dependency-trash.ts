@@ -173,8 +173,10 @@ export class ArchiveDependencyTrash {
 
   async purgeWhenIdle(isIdle: () => boolean): Promise<void> {
     await this.purges.run(this.root, async () => {
-      if (!isIdle()) return;
-      if (this.backgroundDrain) await this.backgroundDrain;
+      while (this.backgroundDrain) {
+        if (!isIdle()) return;
+        await this.backgroundDrain;
+      }
       if (!isIdle()) return;
       await this.recover();
       for (const entry of [...this.pending]) {
