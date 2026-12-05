@@ -96,9 +96,11 @@ describe("usage activity aggregation", () => {
     expect(result.groups[1].coldReplays).toBeUndefined();
   });
 
-  it("formats Factory internal Decision Model rollups cleanly", () => {
+  it("formats Factory and Token Miser capture rollups cleanly", () => {
     expect(usageRollupLabel({ kind: "factory-review-coverage", count: 1 })).toBe("Factory review coverage · 1 run");
     expect(usageRollupLabel({ kind: "factory-review-triage", count: 3 })).toBe("Factory review triage · 3 runs");
+    expect(usageRollupLabel({ kind: "token-miser-capture", count: 1 })).toBe("Token Miser, capture · 1 run");
+    expect(usageRollupLabel({ kind: "token-miser-capture", count: 4 })).toBe("Token Miser, capture · 4 runs");
   });
 
   it("precomputes latestCompletedAt across each group's rows for O(1) recent sorting", () => {

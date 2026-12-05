@@ -2181,6 +2181,8 @@ export class DesktopBackendRegistry {
   private codexModelProviderPublication: Promise<void> = Promise.resolve();
   private readonly resolvePdfAnalysisEnabledFn: () => boolean;
   private readonly resolveBoundedCommandHelper: RegistryDependencies["resolveBoundedCommandHelper"];
+  private readonly flushBoundedCommandDecisionsUsageFn?: RegistryDependencies["flushBoundedCommandDecisionsUsageFn"];
+  private readonly closeBoundedCommandDecisionsUsageFn?: RegistryDependencies["closeBoundedCommandDecisionsUsageFn"];
   private readonly resolveTokenMiserBoundedCommands: () => boolean;
   private readonly resolveTokenMiserEnabledFn: () => boolean;
   private readonly acpSessionIdleCloseMs: number;
@@ -2331,6 +2333,8 @@ export class DesktopBackendRegistry {
     this.acpSessionIdleCloseMs = dependencies.acpSessionIdleCloseMs;
     this.resolveTokenMiserBoundedCommands = dependencies.resolveTokenMiserBoundedCommands;
     this.resolveBoundedCommandHelper = dependencies.resolveBoundedCommandHelper;
+    this.flushBoundedCommandDecisionsUsageFn = dependencies.flushBoundedCommandDecisionsUsageFn;
+    this.closeBoundedCommandDecisionsUsageFn = dependencies.closeBoundedCommandDecisionsUsageFn;
     this.resolveTokenMiserEnabledFn = dependencies.resolveTokenMiserEnabledFn;
     this.resolveTokenMiserDefaultEnabledFn = dependencies.resolveTokenMiserDefaultEnabledFn;
     this.resolveTokenMiserPollingReviewsEnabledFn = dependencies.resolveTokenMiserPollingReviewsEnabledFn;
@@ -3538,6 +3542,14 @@ export class DesktopBackendRegistry {
     request: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     return await this.sendMessageToThread(request, undefined, "research_worker");
+  }
+
+  /**
+   * Flushes pending batched OpenAI Decisions usage for bounded command gates
+   * without closing the batcher (explicit flush hook for tests).
+   */
+  async flushBoundedCommandDecisionsUsage(): Promise<void> {
+    await this.flushBoundedCommandDecisionsUsageFn?.();
   }
 
   /**
@@ -19316,6 +19328,7 @@ export class DesktopBackendRegistry {
     this.threadMcpConnections.clearSessionApprovals();
     this.headlessAutomation.revokeRegistrations();
     this.closed = true;
+    await this.closeBoundedCommandDecisionsUsageFn?.();
     await Promise.all(this.transcriptRepairs.values());
     this.threadDirectoryService.flushCodexEnvironmentActionLiveOutputsForShutdown();
     this.threadTurnQueue.close();

@@ -351,27 +351,11 @@ export class OpenAIDecisionsService {
 
   /**
    * Records usage from an internal OpenAI Decisions HTTP call (such as
-   * Factory review coverage or review triage) through the same batcher and
-   * pricing path used by registered decisions.
+   * Factory review coverage, review triage, or Token Miser command gates)
+   * through the same batcher and pricing path used by registered decisions.
    */
   recordAttemptsUsage(params: OpenAIDecisionsAttemptsUsage): void {
-    const billedAttempts = params.attempts.filter((attempt) => attempt.usage !== undefined);
-    if (billedAttempts.length === 0) return;
-    const accountKey = codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, params.apiKey);
-    for (const attempt of billedAttempts) {
-      this.usage.add(
-        { decisionId: params.decisionId, version: params.version },
-        buildOpenAIDecisionsUsageLine({
-          caller: params.caller,
-          decisionId: params.decisionId,
-          version: params.version,
-          attempt,
-          accountKey,
-          now: this.now(),
-          fallbackId: randomUUID(),
-        }),
-      );
-    }
+    enqueueOpenAIDecisionsAttemptsUsage(this.usage, params, this.now());
   }
 
   /** At owner shutdown: writes pending usage, then writes later usage at once. */
@@ -2339,6 +2323,35 @@ function batchItemData(result: DecisionItemResult) {
  * model stay untouched. Cache-write tokens stay a subset of uncached input,
  * as everywhere else in the ledger; the regular-uncached cost excludes them.
  */
+/**
+ * Enqueues billed attempts from an internal OpenAI Decisions HTTP call onto a
+ * usage batcher using the same pricing and grouping rules as registered
+ * decisions.
+ */
+export function enqueueOpenAIDecisionsAttemptsUsage(
+  batcher: OpenAIDecisionsUsageBatcher,
+  params: OpenAIDecisionsAttemptsUsage,
+  now = Date.now(),
+): void {
+  const billedAttempts = params.attempts.filter((attempt) => attempt.usage !== undefined);
+  if (billedAttempts.length === 0) return;
+  const accountKey = codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, params.apiKey);
+  for (const attempt of billedAttempts) {
+    batcher.add(
+      { decisionId: params.decisionId, version: params.version },
+      buildOpenAIDecisionsUsageLine({
+        caller: params.caller,
+        decisionId: params.decisionId,
+        version: params.version,
+        attempt,
+        accountKey,
+        now,
+        fallbackId: randomUUID(),
+      }),
+    );
+  }
+}
+
 export function buildOpenAIDecisionsUsageLine(params: {
   caller: OpenAIDecisionCaller;
   decisionId: string;

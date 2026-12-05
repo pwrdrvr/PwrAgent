@@ -103,7 +103,8 @@ export function usageNotCountedReason(row: OwnedUsageRow, from: number, to: numb
 }
 
 const ROLLUP_LABELS: Record<string, string> = {
-  "token-miser": "Token Miser", "token-miser-focused": "Token Miser, focused", "title-helper": "Title helper",
+  "token-miser": "Token Miser", "token-miser-focused": "Token Miser, focused", "token-miser-capture": "Token Miser, capture",
+  "title-helper": "Title helper",
   "queued-message-titles": "Queued message titles",
   "factory-review-coverage": "Factory review coverage", "factory-review-triage": "Factory review triage",
 };

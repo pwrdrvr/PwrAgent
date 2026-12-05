@@ -9,6 +9,8 @@ import {
   FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID,
 } from "../factory/factory-review-coverage-runtime";
 import { FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID } from "../factory/factory-review-triage-runtime";
+import { TOKEN_MISER_CAPTURE_USAGE_DECISION_ID } from "../token-miser/bounded-command-helper";
+import { usageRollupLabel } from "../../renderer/src/features/federation-activity/usage-activity-presentation";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
@@ -80,7 +82,8 @@ function makeLiveTurnLine(threadId: string, index: number, tokens = 800): Thread
   };
 }
 
-function makeFactoryDecisionLine(params: {
+function makeDecisionLine(params: {
+  caller?: { backend: string; threadId: string };
   decisionId: string;
   ts: number;
   inputTokens: number;
@@ -88,7 +91,7 @@ function makeFactoryDecisionLine(params: {
   id: string;
 }): ThreadUsageLineRecord {
   return buildOpenAIDecisionsUsageLine({
-    caller: FACTORY_DECISIONS_USAGE_CALLER,
+    caller: params.caller ?? FACTORY_DECISIONS_USAGE_CALLER,
     decisionId: params.decisionId,
     version: 1,
     attempt: {
@@ -154,7 +157,7 @@ describe("usage collection and reporting MBT and scaling regressions", () => {
       const expectedAfterCalls: ThreadUsageLineRecord[] = [];
       for (let i = 0; i < 50; i += 1) {
         const ts = i === 0 ? BASE_HOUR - 5_000 : BASE_HOUR + 5_000 + i;
-        const line = makeFactoryDecisionLine({
+        const line = makeDecisionLine({
           decisionId: FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID,
           ts,
           inputTokens: 100,
@@ -269,17 +272,85 @@ describe("usage collection and reporting MBT and scaling regressions", () => {
     }
   });
 
+  // Pinned counterexample: Token Miser OpenAI Decisions command gates must batch
+  // in OpenAIDecisionsUsageBatcher and roll up under system:token-miser-capture
+  // with exact call counts preserved, never consuming slots in the turn cap.
+  it("rolls up batched Token Miser capture gate calls under system:token-miser-capture with call counts preserved", async () => {
+    const db = openInMemoryStateDb();
+    try {
+      const store = new SqliteOverlayStore(db);
+      const batcher = new OpenAIDecisionsUsageBatcher({
+        write: async (lines) => { await store.upsertThreadUsageLines({ lines }); },
+        flushAtCount: 50,
+        flushAfterMs: 60_000,
+      });
+
+      await store.upsertThreadUsageLines({ lines: [makeHydrationTurnLine("thread-tm-codex", 0)] });
+      let expectedCodexCost = 0;
+      let expectedClaudeCost = 0;
+      for (let i = 0; i < 62; i += 1) {
+        const isCodex = i < 40;
+        const caller = isCodex
+          ? { backend: "codex", threadId: "thread-tm-codex" }
+          : { backend: "claude", threadId: "thread-tm-claude" };
+        const line = makeDecisionLine({
+          caller,
+          decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+          ts: BASE_HOUR + 1_000 + i * 10,
+          inputTokens: 200,
+          cachedTokens: 50,
+          id: `tm-gate-${i}`,
+        });
+        if (isCodex) expectedCodexCost += line.totalCostMicros;
+        else expectedClaudeCost += line.totalCostMicros;
+        batcher.add({ decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID, version: 1 }, line);
+      }
+      await batcher.flush();
+
+      const storedGateRows = db.raw
+        .prepare("SELECT source_item_id FROM thread_usage_lines WHERE source = 'openai_decisions'")
+        .all() as Array<{ source_item_id: string }>;
+      // 62 calls across 2 threads: flush at 50 (40 codex + 10 claude = 2 rows) + final flush (12 claude = 1 row) = 3 rows.
+      expect(storedGateRows).toHaveLength(3);
+
+      // Gate rows are monitor-scoped and never create dummy thread_usage_turns rows.
+      const turnCount = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM thread_usage_turns")
+        .get() as { n: number };
+      expect(turnCount.n).toBe(1);
+
+      const activity = await store.readUsageActivity({ from: BASE_HOUR, to: BASE_HOUR + HOUR_MS });
+      expect(activity.truncated).toBe(false);
+      // Only the 1 real turn row sits outside helper rollups.
+      expect(activity.rows.filter((row) => row.rollup === undefined)).toHaveLength(1);
+      const rollups = activity.rows.filter((row) => row.rollup?.kind === "token-miser-capture");
+      expect(rollups).toHaveLength(2);
+      const codexRollup = rollups.find((row) => row.line.threadId === "thread-tm-codex")!;
+      const claudeRollup = rollups.find((row) => row.line.threadId === "thread-tm-claude")!;
+      expect(codexRollup.rollup).toMatchObject({ kind: "token-miser-capture", count: 40 });
+      expect(claudeRollup.rollup).toMatchObject({ kind: "token-miser-capture", count: 22 });
+      expect(codexRollup.line.totalCostMicros).toBe(expectedCodexCost);
+      expect(claudeRollup.line.totalCostMicros).toBe(expectedClaudeCost);
+      expect(usageRollupLabel(codexRollup.rollup!)).toBe("Token Miser, capture · 40 runs");
+      expect(usageRollupLabel(claudeRollup.rollup!)).toBe("Token Miser, capture · 22 runs");
+    } finally {
+      db.close();
+    }
+  });
+
   // Model-based differential test across OpenAIDecisionsUsageBatcher,
   // SqliteOverlayStore, readUsageActivityInPieces, and summarizeUsageActivity.
   it("matches exact per-call oracle across clock boundaries, multi-piece reads, and unrelated writes", async () => {
     type CallSpec = {
-      kind: "coverage" | "triage";
+      kind: "coverage" | "triage" | "tokenMiserCapture";
+      threadIndex: number;
       offsetMs: number;
       inputTokens: number;
       cachedTokens: number;
     };
     const callArb: fc.Arbitrary<CallSpec> = fc.record({
-      kind: fc.constantFrom("coverage" as const, "triage" as const),
+      kind: fc.constantFrom("coverage" as const, "triage" as const, "tokenMiserCapture" as const),
+      threadIndex: fc.integer({ min: 0, max: 1 }),
       // Spans 3 hours including exact hour and 15-minute boundaries.
       offsetMs: fc.oneof(
         fc.constantFrom(-1, 0, 1, -5_000, 5_000, 900_000 - 1, 900_000, HOUR_MS - 1, HOUR_MS),
@@ -308,24 +379,38 @@ describe("usage collection and reporting MBT and scaling regressions", () => {
             flushAtCount: 7,
             flushAfterMs: 60_000,
           });
-          const oracle: Array<{ kind: "coverage" | "triage"; ts: number; line: ThreadUsageLineRecord }> = [];
+          const oracle: Array<{ rollupKind: string; ts: number; line: ThreadUsageLineRecord }> = [];
           let seq = 0;
 
           for (const step of steps) {
             if (step.op === "call") {
               const decisionId = step.call.kind === "coverage"
                 ? FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID
-                : FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID;
+                : step.call.kind === "triage"
+                  ? FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID
+                  : TOKEN_MISER_CAPTURE_USAGE_DECISION_ID;
+              const rollupKind = step.call.kind === "coverage"
+                ? "factory-review-coverage"
+                : step.call.kind === "triage"
+                  ? "factory-review-triage"
+                  : "token-miser-capture";
+              const caller = step.call.kind === "tokenMiserCapture"
+                ? {
+                    backend: step.call.threadIndex === 0 ? "codex" : "claude",
+                    threadId: `tm-thread-${step.call.threadIndex}`,
+                  }
+                : FACTORY_DECISIONS_USAGE_CALLER;
               const ts = BASE_HOUR + step.call.offsetMs;
               const cached = Math.min(step.call.inputTokens, step.call.cachedTokens);
-              const line = makeFactoryDecisionLine({
+              const line = makeDecisionLine({
+                caller,
                 decisionId,
                 ts,
                 inputTokens: step.call.inputTokens,
                 cachedTokens: cached,
                 id: `mbt-${seq++}`,
               });
-              oracle.push({ kind: step.call.kind, ts, line });
+              oracle.push({ rollupKind, ts, line });
               batcher.add({ decisionId, version: 1 }, line);
             } else if (step.op === "flush") {
               await batcher.flush();
@@ -337,7 +422,7 @@ describe("usage collection and reporting MBT and scaling regressions", () => {
 
           // Verify zero dead thread_usage_turns rows for turn-less decisions batches.
           const turns = db.raw
-            .prepare("SELECT COUNT(*) AS n FROM thread_usage_turns WHERE backend = 'system'")
+            .prepare("SELECT COUNT(*) AS n FROM thread_usage_turns")
             .get() as { n: number };
           expect(turns.n).toBe(0);
 
@@ -364,19 +449,27 @@ describe("usage collection and reporting MBT and scaling regressions", () => {
             const expected = oracle.filter((entry) => entry.ts >= win.from && entry.ts < win.to);
             const expectedCost = expected.reduce((sum, entry) => sum + entry.line.totalCostMicros, 0);
             const expectedTokens = expected.reduce((sum, entry) => sum + entry.line.inputTokens, 0);
+            const expectedByKind: Record<string, number> = {};
+            for (const entry of expected) {
+              expectedByKind[entry.rollupKind] = (expectedByKind[entry.rollupKind] ?? 0) + 1;
+            }
             const actualCost = summary.groups.reduce((sum, group) => sum + group.cost, 0);
             const actualTokens = summary.groups.reduce(
               (sum, group) => sum + group.uncached + group.cached,
               0,
             );
-            const actualCalls = summary.groups
-              .flatMap((group) => group.rows)
-              .reduce((sum, row) => sum + (row.rollup?.count ?? 0), 0);
+            const actualByKind: Record<string, number> = {};
+            for (const row of summary.groups.flatMap((group) => group.rows)) {
+              const kind = row.rollup?.kind ?? "unrolled";
+              actualByKind[kind] = (actualByKind[kind] ?? 0) + (row.rollup?.count ?? 0);
+            }
+            const actualCalls = Object.values(actualByKind).reduce((sum, count) => sum + count, 0);
 
-            expect({ actualCalls, actualCost, actualTokens }).toEqual({
+            expect({ actualCalls, actualCost, actualTokens, actualByKind }).toEqual({
               actualCalls: expected.length,
               actualCost: expectedCost,
               actualTokens: expectedTokens,
+              actualByKind: expectedByKind,
             });
           }
         } finally {

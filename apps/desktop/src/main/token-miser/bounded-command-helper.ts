@@ -1,12 +1,10 @@
 import type { TokenMiserGateProvider, TokenMiserSummarizerMode } from "@pwragent/shared/contracts/settings";
 import { DECISION_JEV_ENDPOINT, resolveDecisionModelSettings, type DecisionModelResolution } from "@pwragent/shared/decision-models";
-import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
-import { buildOpenAIDecisionsUsageLine } from "../openai-decisions/openai-decisions-service";
-import { codexModelProviderAccountKey } from "../usage-account-identity";
-import { createHash, randomUUID } from "node:crypto";
+import type { OpenAIDecisionsUsageRecorder } from "../openai-decisions/openai-decisions-service";
+import { createHash } from "node:crypto";
 import { CAPTURE_HELPER_IDS, getHelperModelDefinition, resolveHelperModel, type DesktopHelperModelSettings } from "@pwragent/shared/helper-models";
 import { postOpenAIDecision } from "../openai-decisions/openai-decisions-client";
-import { buildOpenAIDecisionsRequestBody, OPENAI_DECISIONS_MODEL, OPENAI_DECISIONS_ORIGIN, openAIDecisionSafetyMaterial, type OpenAIDecisionQuestion } from "@pwragent/shared/openai-decisions";
+import { buildOpenAIDecisionsRequestBody, OPENAI_DECISIONS_MODEL, openAIDecisionSafetyMaterial, type OpenAIDecisionQuestion } from "@pwragent/shared/openai-decisions";
 import type { BackendClient } from "../app-server/backend-registry-types";
 import { readSystemOneTarget, type DecisionSettingsReader } from "../openai-decisions/decision-provider-targets";
 import { buildSystemOneDecisionRequest, postSystemOneDecision } from "../openai-decisions/system-one-decisions";
@@ -18,6 +16,7 @@ const tokenMiserLog = getMainLogger("pwragent:token-miser");
 
 export const BOUNDED_HELPER_TIMEOUT_MS = 8_000;
 export const AUTOMATIC_HELPER_INPUT_MAX_BYTES = 48_000;
+export const TOKEN_MISER_CAPTURE_USAGE_DECISION_ID = "system:token-miser-capture";
 const AUTOMATIC_HELPER_TIMEOUT_MS = 10_000;
 const AUTOMATIC_HELPER_SUMMARY_MAX_BYTES = 640;
 const AUTOMATIC_HELPER_OVER_CAP_SUMMARY_MAX_BYTES = 1_600;
@@ -99,7 +98,7 @@ type CaptureRoute = {
   claude: HelperClient;
   grok?: HelperClient;
   grokEnabled?: () => boolean;
-  decisions?: { profileId: string; recordUsageLines: (lines: ThreadUsageLineRecord[]) => Promise<void> };
+  decisions?: { profileId: string; recordUsage: OpenAIDecisionsUsageRecorder };
 };
 
 /**
@@ -174,13 +173,13 @@ function resolveGate(settings: Settings, provider: Exclude<TokenMiserGateProvide
         });
         const result = await postOpenAIDecision({ apiKey, body, signal, timeoutMs: GATE_TIMEOUT_MS, maxRetries: 0,
           organizationId: account.organizationId, projectId: account.projectId });
-        const accountKey = codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, apiKey);
-        const lines = result.attempts.filter(attempt => attempt.usage !== undefined).map(attempt =>
-          buildOpenAIDecisionsUsageLine({
-            caller: { backend: route.origin, threadId: route.threadId }, decisionId: "system-token-miser-capture",
-            version: 1, attempt, accountKey, now: Date.now(), fallbackId: randomUUID(),
-          }));
-        if (lines.length) await decisions.recordUsageLines(lines);
+        decisions.recordUsage({
+          caller: { backend: route.origin, threadId: route.threadId },
+          decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+          version: 1,
+          apiKey,
+          attempts: result.attempts,
+        });
         const elapsedMs = Date.now() - startedAt;
         if (!result.ok) {
           tokenMiserLog.warn("Token Miser decision gate request failed", {
