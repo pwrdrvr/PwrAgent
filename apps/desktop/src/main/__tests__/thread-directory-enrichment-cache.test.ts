@@ -300,6 +300,26 @@ describe("directory enrichment invalidation", () => {
     expect(git).not.toHaveBeenCalled();
   });
 
+  it.runIf(process.platform === "linux")("keeps Git's branch when a live worktree admin name contains invalid UTF-8", async () => {
+    const run = await initializeRealGit();
+    const worktree = path.join(root, "linked");
+    await run(["-C", repo, "worktree", "add", "-b", "feature/raw-bytes", worktree]);
+    const admin = (await run(["-C", worktree, "rev-parse", "--absolute-git-dir"])).trim();
+    const rawAdmin = Buffer.concat([Buffer.from(admin), Buffer.from([0xff])]);
+    await fs.rename(admin, rawAdmin);
+    const marker = path.join(worktree, ".git");
+    const enrich = createExpiredEnricher();
+    // A literal U+FFFD names a different, genuinely absent directory.
+    await fs.writeFile(marker, `gitdir: ${admin}\uFFFD\n`);
+    expect((await enrich(worktree, "thread-list")).observedGitBranch).toBeUndefined();
+    expect(git).not.toHaveBeenCalled();
+
+    await fs.writeFile(marker, Buffer.concat([Buffer.from("gitdir: "), rawAdmin, Buffer.from("\n")]));
+    const expectedBranch = (await run(["-C", worktree, "rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    const result = await enrich(worktree, "thread-list");
+    expect(result.observedGitBranch).toBe(expectedBranch);
+  });
+
   it("discovers a new nested repository without expiring the outer mapping", async () => {
     const nested = path.join(repo, "nested");
     await fs.mkdir(nested);

@@ -4,6 +4,8 @@ import path from "node:path";
 import { collectConcurrent } from "../../../shared/concurrent-work";
 
 const MAX_POINTER_BYTES = 1024 * 1024;
+// Replacing invalid bytes or stripping a BOM could change the path Git reads.
+const pointerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Bound both the file opened and the bytes read if a pointer is replaced. */
 export async function readBoundedGitPointer(target: string): Promise<string> {
@@ -159,7 +161,7 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     if (files.get(target)?.signature === state.signature) {
       return files.get(target)!.value;
     }
-    const value = options.navigation ? await readBoundedGitPointer(target) : await readFile(target, "utf8");
+    const value = options.navigation ? await readBoundedGitPointer(target) : pointerDecoder.decode(await readFile(target));
     if ((await fileState(target, signal))?.signature !== state.signature) {
       throw new Error("Git pointer changed during directory observation");
     }
