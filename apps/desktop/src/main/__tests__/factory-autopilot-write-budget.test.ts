@@ -6,6 +6,10 @@ import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import type { FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import { syncFactoryHeadlessInventory } from "../factory/factory-headless-inventory";
+import { startFactoryInventoryScheduler } from "../factory/factory-inventory-scheduler";
+import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
@@ -766,4 +770,47 @@ it("keeps Factory Autopilot two-tier review triage writes bounded with zero writ
     note: "One commit per head triage snapshot and one commit on head advance supersession; zero commits on duplicate or stale-head triage.",
     writes,
   });
+});
+
+it("commits zero writes on an unchanged headless poll", async () => {
+  const prev = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "factory-periodic-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  const projectKey = "directory:/example";
+  const runtime = createOwnerFactoryAutopilot({
+    store: new SqliteFactoryAutopilotStore(db), leaseHeld: () => true, resolveProjectDir: async () => dir,
+    policyReader: { readDefaultBranchPolicy: async () => ({
+      policy: defaultFactoryPolicy({ ref: "main", commitOid: "a".repeat(40), found: true }), warnings: [],
+    }) },
+  });
+  const inventory: FactoryProjectProjection = {
+    projectKey, authority: { source: "local_owner_github", observedAt: 1 },
+    repository: { host: "github.com", owner: "org", name: "repo", id: "repo" }, inventory: "observed", truncated: false,
+    pullRequests: [{
+      number: 1, title: "Fix", url: "https://github.com/org/repo/pull/1", lifecycle: "open", firstParty: true, draft: false,
+      revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+      activity: { changedFiles: ["src/index.ts"], checks: "passed", mergeable: "clean" },
+    }],
+  };
+  const scheduler = startFactoryInventoryScheduler({
+    list: async () => [{ key: projectKey, path: dir, label: "Example", tracked: true }],
+    mode: async () => "observe", leaseHeld: () => true, failed: (err) => { throw err; },
+    sync: (_project, active) => syncFactoryHeadlessInventory(projectKey, inventory, active, runtime,
+      async () => { throw new Error("Unexpected outcome request"); },
+      async () => { throw new Error("Unexpected commit observer"); }),
+  });
+  try {
+    await scheduler.tick();
+    expect(runtime.engine.listRuns(projectKey)).toHaveLength(1);
+    const { writes } = await measureSqliteWrites(() => scheduler.tick());
+    expectSqliteWriteBudget({ scenario: "factory-headless-unchanged-poll", writes,
+      note: "Repeated identical GitHub inventory at the owner scheduler entry point performs zero commits." });
+  } finally {
+    scheduler.stop();
+    db.close();
+    if (prev === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prev;
+    await rm(dir, { recursive: true, force: true });
+  }
 });

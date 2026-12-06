@@ -1,7 +1,12 @@
-import type { FactoryPrMergeableState } from "@pwragent/shared/factory-autopilot";
 import {
   buildFactoryBatchMergePlan,
   classifyFactoryQueueBucket,
+  compareFactoryNeedsPriority,
+  factoryMergeability,
+  hasRecentFactoryCompletion,
+  factoryAgentRunActivity,
+  factoryRunHasThread,
+  factoryRunFilesAtHead,
   classifyFactoryRollback,
   extractFactoryUserSummary,
   groupFactoryChangedFiles,
@@ -21,7 +26,6 @@ import type {
 } from "@pwragent/shared/factory-projection";
 import { formatFactoryHostLabel } from "./FactoryPrimitives";
 import {
-  factoryKanbanColumn,
   rollupPassedAtHead,
   type FactoryRow,
 } from "./factory-board";
@@ -58,6 +62,8 @@ export interface FactoryQueueItem {
   change?: FactoryChangeSummary;
   headOid?: string;
   baseRef: string;
+  hasOwningThread: boolean;
+  isBot: boolean;
   decision: FactoryQueueDecision;
   section: FactoryQueueSection;
   reasonKind?: FactoryQueueReasonKind;
@@ -121,17 +127,6 @@ function resolveChecksState(row: FactoryRow, evidence?: FactoryEvidenceSnapshot)
   }
 }
 
-function resolveMergeableState(row: FactoryRow): FactoryPrMergeableState {
-  const local = row.pr?.localState?.mergeable;
-  if (local === "conflicting") return "conflicting";
-  if (local === "mergeable") return "clean";
-  if (local === "unknown") return "unknown";
-  // When local cache has no explicit mergeability state yet, fall back to Ready-to-land heuristic.
-  const column = factoryKanbanColumn(row);
-  if (column === "Ready to land") return "clean";
-  return "unknown";
-}
-
 function resolveHostLabel(row: FactoryRow): string | undefined {
   const threads = row.pr?.localState?.threads ?? [];
   const running = threads.find((t) => t.running && (t.instanceId || t.instanceLabel));
@@ -168,6 +163,8 @@ function buildReasonLine(params: {
   const { row, evidence, decision, headOid, blast, rollback } = params;
   const short = formatShortOid(headOid);
   if (decision.bucket === "ready_to_land") {
+    if (decision.readyReason === "github_approved") return "CI passed · GitHub approved";
+    if (decision.readyReason === "low_risk") return "CI passed · low-risk diff";
     const coverage = row.pr?.localState?.reviewCoverage;
     if (coverage?.reason && coverage.reasonCode !== "exact_head") {
       return `CI passed · ${coverage.reason}`;
@@ -232,21 +229,28 @@ export function buildFactoryQueueItem(params: {
   body?: string;
   policyAlwaysHumanMatches?: readonly string[];
   alwaysHumanPatterns?: readonly string[];
+  riskRouting?: FactoryQueueInput["riskRouting"];
+  policyPending?: boolean;
   sentForHead?: boolean;
 }): FactoryQueueItem {
-  const { projectKey, projectLabel, repositorySlug, row, change, body } = params;
-  const evidence = params.evidence ?? row.evidence;
+  const { projectKey, projectLabel, repositorySlug, row } = params;
   const pr = row.pr;
+  const selectedEvidence = params.evidence ?? row.evidence;
+  const staleSelection = Boolean(pr?.revision?.headOid && selectedEvidence?.revision?.headOid
+    && pr.revision.headOid !== selectedEvidence.revision.headOid);
+  const evidence = staleSelection ? undefined : selectedEvidence;
+  const change = staleSelection ? undefined : params.change;
+  const body = staleSelection ? undefined : params.body;
   const run = row.run;
   const headOid = evidence?.revision?.headOid ?? pr?.revision?.headOid ?? run?.headOid;
   const baseRef = row.branch?.baseRef ?? "main";
   const observedFiles = change
     ? change.files.map((file) => file.path)
-    : (pr?.activity?.changedFiles ?? run?.changedFiles);
+    : (pr?.activity?.changedFiles ?? factoryRunFilesAtHead(run, pr?.revision?.headOid));
   const filesTruncated = Boolean(change ? change.truncated : pr?.activity?.changedFilesTruncated);
   const filesObserved = observedFiles !== undefined && !filesTruncated;
   const changedFiles = observedFiles ?? [];
-  const fileGroups = groupFactoryChangedFiles(change?.files ?? []);
+  const fileGroups = groupFactoryChangedFiles(change?.files ?? pr?.activity?.files ?? []);
   const effectiveBody = body ?? change?.body;
   const blast = summarizeFactoryBlastRadius({
     changedFiles,
@@ -255,19 +259,7 @@ export function buildFactoryQueueItem(params: {
     alwaysHumanMatches: params.policyAlwaysHumanMatches,
     alwaysHumanPatterns: params.alwaysHumanPatterns,
   });
-  const computedRollback = classifyFactoryRollback({ changedFiles, body: effectiveBody });
-  const activityRollbackKind = pr?.activity?.rollbackKind;
-  const rollbackRank: Record<FactoryRollback["kind"], number> = {
-    clean_revert: 0,
-    careful_migration: 1,
-    irreversible_ops: 2,
-  };
-  const rollback: FactoryRollback = activityRollbackKind
-    && rollbackRank[activityRollbackKind] > rollbackRank[computedRollback.kind]
-    ? (activityRollbackKind === "irreversible_ops"
-      ? { kind: "irreversible_ops", label: "Irreversible operations", reason: "A revert may leave data or deployed releases changed." }
-      : { kind: "careful_migration", label: "Migration", reason: "Check schema and data compatibility before reverting." })
-    : computedRollback;
+  const rollback = classifyFactoryRollback({ changedFiles, body: effectiveBody, inventoryKind: pr?.activity?.rollbackKind });
   const summary = extractFactoryUserSummary({
     title: row.title,
     body: effectiveBody,
@@ -279,12 +271,13 @@ export function buildFactoryQueueItem(params: {
   const runningTurn = Boolean(
     pr?.localState?.threads.some((t) => t.running)
     || (pr?.localState?.agentRunning && pr.localState.managedReview !== "running")
-    || run?.status === "active",
+    || row.linkedThread?.running || run?.linkedThread?.running || run?.status === "active",
   );
   const managedReviewRunning = pr?.localState?.managedReview === "running";
-  const openFindings = pr?.localState?.managedReview === "open_findings"
-    ? Math.max(1, pr.localState.openReviewFindings ?? 1)
-    : (run?.review.openBlockers ?? 0);
+  const openFindings = Math.max(
+      pr?.localState?.managedReview === "open_findings" ? 1 : 0,
+      pr?.localState?.openReviewFindings ?? 0, run?.review.openBlockers ?? 0,
+    );
 
   const awaitingSpec = Boolean(run?.spec.required && !run.spec.approved && run.stage === "spec");
   const awaitingCommit = Boolean(run?.seats && !run.seats.satisfied && run.headOid === run.seats.commitOid);
@@ -297,34 +290,27 @@ export function buildFactoryQueueItem(params: {
   const postMergeFailure = Boolean(run?.postMerge?.revertCommitOid);
   const ownerOffline = isOwnerOffline(row);
 
-  // Build synthetic review coverage if managedReview is "settled" on a row without explicit reviewCoverage object.
-  const reviewCoverage = pr?.localState?.reviewCoverage
-    ?? (pr?.localState?.managedReview === "settled" && headOid
-      ? {
-        mode: "substantial" as const,
-        verdict: "covered" as const,
-        reasonCode: "exact_head" as const,
-        reason: "Managed review covers current head.",
-        reviewedHead: headOid,
-        currentHead: headOid,
-        judgedBy: "exact" as const,
-      }
-      : undefined);
-
   const queueInput: FactoryQueueInput = {
     lifecycle: pr?.lifecycle ?? (awaitingApproval ? "open" : "closed"),
     draft: Boolean(pr?.draft),
     headOid,
     checks,
     checksHeadOid: headOid && checks !== "absent" ? headOid : undefined,
-    reviewCoverage,
-    mergeableState: resolveMergeableState(row),
+    reviewCoverage: pr?.localState?.reviewCoverage,
+    mergeableState: factoryMergeability(pr),
     openFindings,
     runningTurn: runningTurn || Boolean(params.sentForHead),
     managedReviewRunning,
     alwaysHumanMatches: blast.alwaysHumanMatches,
     rollbackKind: rollback.kind,
     filesObserved,
+    changedFiles,
+    changedLines: change ? change.additions + change.deletions : pr?.activity?.size && pr.activity.size.additions + pr.activity.size.deletions,
+    riskRouting: params.riskRouting,
+    policyPending: params.policyPending,
+    reviewDecision: pr?.activity?.review,
+    hasRecentAgentCompletion: hasRecentFactoryCompletion(pr?.localState?.threads, factoryAgentRunActivity(run))
+      || hasRecentFactoryCompletion(undefined, row.linkedThread?.updatedAt),
     awaitingApproval,
     postMergeFailure,
     queueEvicted,
@@ -374,12 +360,14 @@ export function buildFactoryQueueItem(params: {
           ...queueInput,
           alwaysHumanMatches: [],
           rollbackKind: "clean_revert",
+          riskRouting: { ...queueInput.riskRouting, allowLowRiskFastPath: false },
           filesObserved: true,
         }).bucket === "ready_to_land")),
   );
 
   const live = runningTurn || managedReviewRunning;
-  const sortTimestamp = pr?.activity?.updatedAt ?? run?.updatedAt ?? 0;
+  const sortTimestamp = Math.max(pr?.activity?.updatedAt ?? 0, factoryAgentRunActivity(run) ?? 0,
+    row.linkedThread?.updatedAt ?? 0, ...(pr?.localState?.threads ?? []).map((thread) => thread.updatedAt ?? 0));
 
   const batchItem: FactoryBatchItem | undefined = pr && pr.firstParty && !inMergeQueue
     ? {
@@ -391,6 +379,8 @@ export function buildFactoryQueueItem(params: {
     : undefined;
 
   return {
+    isBot: pr?.activity?.isBot === true,
+    hasOwningThread: Boolean(pr?.localState?.threads.length || row.linkedThread || factoryRunHasThread(run)),
     id: `${projectKey}::${row.key}`,
     projectKey,
     projectLabel,
@@ -419,12 +409,6 @@ export function buildFactoryQueueItem(params: {
   };
 }
 
-const REASON_ORDER: Record<FactoryQueueReasonKind, number> = {
-  cant_undo: 0,
-  blocked: 1,
-  needs_review: 2,
-};
-
 function compareReady(a: FactoryQueueItem, b: FactoryQueueItem): number {
   if (a.sortTimestamp !== b.sortTimestamp) return a.sortTimestamp - b.sortTimestamp;
   const aNum = a.row.pr?.number ?? Number.MAX_SAFE_INTEGER;
@@ -433,10 +417,10 @@ function compareReady(a: FactoryQueueItem, b: FactoryQueueItem): number {
 }
 
 function compareNeeds(a: FactoryQueueItem, b: FactoryQueueItem): number {
-  const aRank = a.reasonKind ? REASON_ORDER[a.reasonKind] : 99;
-  const bRank = b.reasonKind ? REASON_ORDER[b.reasonKind] : 99;
-  if (aRank !== bRank) return aRank - bRank;
-  return compareReady(a, b);
+  return compareFactoryNeedsPriority(
+    { isBot: a.isBot, hasOwningThread: a.hasOwningThread, priority: a.decision.priority, updatedAt: a.sortTimestamp },
+    { isBot: b.isBot, hasOwningThread: b.hasOwningThread, priority: b.decision.priority, updatedAt: b.sortTimestamp },
+  ) || compareReady(a, b);
 }
 
 export function effectiveQueueRuntimeEntry(
@@ -503,6 +487,11 @@ export function partitionFactoryQueue(
     }
     const stabilize = (list: FactoryQueueItem[], fallback: (a: FactoryQueueItem, b: FactoryQueueItem) => number) => {
       list.sort((a, b) => {
+        if (list === needs) {
+          const tier = a.decision.priority - b.decision.priority;
+          const bot = Number(a.isBot && !a.hasOwningThread) - Number(b.isBot && !b.hasOwningThread);
+          if (tier || bot) return tier || bot;
+        }
         const ai = indexById.get(a.id);
         const bi = indexById.get(b.id);
         if (ai !== undefined && bi !== undefined) return ai - bi;

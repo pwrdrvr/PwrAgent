@@ -1,5 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import { landingRisk } from "@pwragent/shared/factory-landing-risk";
+import { factoryRunHasThread, groupFactoryChangedFiles, hasRecentFactoryCompletion } from "@pwragent/shared/factory-proof";
 import type { FactoryBatchItem } from "@pwragent/shared/factory-proof";
 import {
   buildFactoryBatchMergePlan, classifyFactoryQueueBucket, classifyFactoryRollback, extractFactoryUserSummary, summarizeFactoryBlastRadius,
@@ -77,4 +79,59 @@ it("reports one actionable reason for every held open PR", () => {
   ]);
   expect(plan.summaryLine).toBe("1 merge · 3 held: conflicts, CI failed, policy");
   expect(plan.held.map((row) => row.reason)).toEqual(["#4206 conflicts", "#4255 CI failed", "#4991 touches policy"]);
+});
+
+it("uses only eligible review routes after the common safety gates", () => {
+  fc.assert(fc.property(fc.boolean(), fc.boolean(), fc.boolean(), (approved, fast, complete) => {
+    const decision = classifyFactoryQueueBucket({
+      ...green, reviewCoverage: undefined, reviewDecision: approved ? "approved" : undefined,
+      riskRouting: { allowLowRiskFastPath: fast }, changedFiles: ["docs/readme.md"], filesObserved: complete,
+    });
+    expect(decision.readyReason).toBe(!complete ? undefined : approved ? "github_approved" : fast ? "low_risk" : undefined);
+  }));
+});
+
+it("keeps green unowned drafts in background", () => {
+  expect(classifyFactoryQueueBucket({ ...green, draft: true }).bucket).toBe("background");
+});
+
+it("counts an assigned Factory role as a thread owner without treating inventory placeholders as owners", () => {
+  expect(factoryRunHasThread({ threads: { reviewer: "pwragent://thread/reviewer?backend=claude" } })).toBe(true);
+  expect(factoryRunHasThread({ threads: {} })).toBe(false);
+});
+
+it("holds a ready head until the owner has supplied the effective guardrails", () => {
+  expect(classifyFactoryQueueBucket({ ...green, policyPending: true })).toMatchObject({ bucket: "background" });
+});
+
+it.each(["package.json", "nested/pnpm-lock.yaml", "bun.lockb"])("holds dependency rollback for %s", (path) => {
+  expect(classifyFactoryRollback({ changedFiles: [path] }).kind).toBe("careful_deps");
+  const change = { changedFiles: 1, files: [{ path, additions: 1, deletions: 1 }], truncated: false, visualProof: false, additions: 1, deletions: 1 };
+  expect(landingRisk(change).findings.find((finding) => finding.category === "rollback")).toMatchObject({ verdict: "medium" });
+  expect(summarizeFactoryBlastRadius({ changedFiles: [path] })).toMatchObject({ logicFiles: 0, depsConfigFiles: 1 });
+});
+
+it.each([
+  ["src/app.ts", 80, "low_risk"], ["src/app.ts", 81, undefined], ["docs/guide.md", 500, "low_risk"],
+  ["package.json", 1, undefined], ["src/login.ts", 1, undefined], [".github/test.md", 1, undefined],
+] as const)("routes %s with %i changed lines", (path, changedLines, reason) => {
+  const input = { ...green, changedFiles: [path], changedLines, reviewCoverage: undefined };
+  expect(classifyFactoryQueueBucket(input).readyReason).toBe(reason);
+  expect(classifyFactoryQueueBucket({ ...input, filesObserved: false }).readyReason).toBeUndefined();
+});
+
+it.each(["package.json", "nested/pnpm-lock.yaml", ".github/a.md", "a/b/Cargo.toml", "tsconfig.prod.json", ".oxlintrc.json", "Makefile"])(
+  "keeps %s out of Logic and preserves its line counts", (path) => {
+    const file = { path, additions: 3, deletions: 7 };
+    const groups = groupFactoryChangedFiles([file]);
+    expect(groups.Logic).toEqual([]);
+    expect(groups.deps_config).toEqual([{ ...file, group: "deps_config" }]);
+  },
+);
+
+it.each([[0, true], [48, true], [49, false], [-1, false]] as const)("checks a linked completion %i hours ago", (hours, expected) => {
+  const now = 1_800_000_000_000;
+  const updatedAt = now - hours * 3_600_000;
+  expect(hasRecentFactoryCompletion([{ updatedAt }], undefined, now)).toBe(expected);
+  expect(hasRecentFactoryCompletion([], updatedAt, now)).toBe(expected);
 });

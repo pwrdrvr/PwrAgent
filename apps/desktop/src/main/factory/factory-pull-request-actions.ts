@@ -75,7 +75,7 @@ export async function performFactoryPullRequestAction(
     if (live.draft) return failure("draft", "Pull request is a draft.");
     if (live.mergeableState === "conflicting" || live.mergeableState === "dirty") return failure("conflicts", "Pull request has conflicts.");
     if (request.acknowledgeCantUndo !== true) {
-      const alwaysHumanPatterns = await ports.alwaysHumanPatterns?.(request.projectKey).catch(() => undefined);
+      const alwaysHumanPatterns = await ports.alwaysHumanPatterns?.(request.projectKey);
       const blast = summarizeFactoryBlastRadius({
         changedFiles: live.changedFiles,
         alwaysHumanPatterns,
@@ -89,7 +89,7 @@ export async function performFactoryPullRequestAction(
           ? `touches always-human path ${blast.alwaysHumanMatches[0]}`
           : rollback.kind !== "clean_revert"
             ? rollback.label.toLowerCase()
-            : "changes more than 100 files";
+            : "has an incomplete changed-file list";
         return failure(
           "requires_ack",
           `Pull request ${reason} and requires explicit single-PR acknowledgement before merging.`,

@@ -43,7 +43,7 @@ const SENSITIVE: [SensitiveKind, RegExp][] = [
   ["payments", /(^|[/._-])(payments?|billing|stripe|invoices?|checkout)([/._-]|$)/i],
   ["secrets", /(^|[/._-])(secrets?|keychain|keystore)([/._-]|$)|(^|\/)\.env(\.|$)|\.(pem|p12|pfx|key)$/i],
   ["personal data", /(^|[/._-])(pii|privacy|gdpr)([/._-]|$)/i],
-  ["dependencies", /(^|\/)(package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.(toml|lock)|go\.(mod|sum)|requirements[^/]*\.txt|Pipfile(\.lock)?|poetry\.lock|Gemfile(\.lock)?)$/],
+  ["dependencies", /(^|\/)(package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lock[^/]*|Cargo\.(toml|lock)|go\.(mod|sum)|requirements[^/]*\.txt|Pipfile(\.lock)?|poetry\.lock|Gemfile(\.lock)?)$/],
   ["infrastructure", /(^|\/)(\.github\/|infra\/|deploy\/|helm\/|k8s\/|terraform\/)|(^|\/)Dockerfile[^/]*$|(^|\/)docker-compose[^/]*$|\.tf$/i],
 ];
 
