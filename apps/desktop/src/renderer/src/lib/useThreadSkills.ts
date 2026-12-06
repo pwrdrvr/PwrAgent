@@ -155,10 +155,10 @@ export function useThreadSkills(params: {
     [],
   );
 
-  // Only the selected thread observes catalog updates. Drop a Grok thread's
-  // snapshot on departure so its next visit reads the owner's latest catalog.
+  // Only the selected thread observes catalog updates. Drop the Grok snapshot
+  // on departure, including drafts revisited after a thread grants folder trust.
   const autoLoadedKeysRef = useRef<Set<string>>(new Set());
-  const grokThreadKey = skillTarget?.backend === "acp:grok" && skillTarget.threadId ? skillTarget.key : undefined;
+  const grokThreadKey = skillTarget?.backend === "acp:grok" ? skillTarget.key : undefined;
   useEffect(() => () => {
     if (!grokThreadKey || !stateByThreadKeyRef.current[grokThreadKey]) return;
     autoLoadedKeysRef.current.delete(grokThreadKey);

@@ -98,6 +98,8 @@ export const GENERIC_ACP_DIALECT: AcpDialect = {
 export const GROK_ACP_DIALECT: AcpDialect = {
   id: "grok",
   vendorRequestMethods: [
+    "_x.ai/folder_trust/request",
+    "x.ai/folder_trust/request",
     ...GROK_ASK_USER_QUESTION_METHODS,
     ...GROK_EXIT_PLAN_MODE_METHODS,
     ...GROK_MCP_ELICIT_METHODS,

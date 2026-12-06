@@ -79,7 +79,6 @@ export function transitionHydratedActiveTurn(
     pendingTurnId?: string;
     adoptTurn?: AppServerThreadTurnMetadata;
     backendReportedActive?: boolean;
-    hasInteraction: boolean;
   },
 ): ThreadActiveTurnState {
   const activeTurnId = event.pendingTurnId
@@ -101,7 +100,7 @@ export function transitionHydratedActiveTurn(
   return {
     activeTurnId,
     activeTurnStartedAt,
-    backendReportedActive: event.hasInteraction || event.backendReportedActive,
+    backendReportedActive: Boolean(event.pendingTurnId) || event.backendReportedActive,
     confirmedActiveTurnId,
   };
 }

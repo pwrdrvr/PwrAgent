@@ -239,6 +239,9 @@ export function isGrokTransientUpdateKind(kind: string | undefined): boolean {
     kind === "tool_call_delta_chunk"
     || kind === "pending_interaction"
     || kind === "interaction_resolved"
+    // Folder trust reloads workspace configuration even while the thread is idle.
+    || kind === "hooks_changed"
+    || kind === "plugins_changed"
     // Grok publishes this after its canonical `turn_completed` update as
     // session metadata. It is not a second lifecycle event or transcript item.
     || kind === "last_turn_summary"

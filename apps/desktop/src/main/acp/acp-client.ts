@@ -589,7 +589,8 @@ export type AcpAgentClientOptions = {
     runtimeState: BackendAcpSessionRuntimeState;
   }) => Promise<void> | void;
   onRequest?: (
-    request: AppServerPendingRequestNotification
+    request: AppServerPendingRequestNotification,
+    signal?: AbortSignal,
   ) => Promise<unknown> | unknown;
   mcpServers?: (context: {
     backendId: AcpBackendId;
@@ -646,6 +647,12 @@ export class AcpAgentClient {
   // Grok advertises commands before session/new tells us their protocol session ID.
   private grokSessionStarts = 0;
   private readonly grokStartupAdvertisements = new Map<string, Record<string, unknown>>();
+  private readonly grokTrustRequests = new Map<JsonRpcId, {
+    protocolId: string;
+    ready: PromiseWithResolvers<void>;
+    controller: AbortController;
+  }>();
+  private readonly grokTrustReloads = new Set<string>();
   private readonly grokSkillScans = new Map<string, { issued: number; applied: number; pending: number }>();
   private readonly loadedSessionCwds = new Map<string, string | undefined>();
   private readonly antigravityPrimaryCwds = new Map<string, string>();
@@ -802,6 +809,7 @@ export class AcpAgentClient {
   async initialize(): Promise<void> {
     this.replayKit = await loadAcpReplayKit();
     this.unsubscribeDisconnect = this.options.transport.onDisconnect?.(() => {
+      this.cancelGrokTrustRequests();
       this.wakeIdleOperationWaiter();
       this.resolveReadyTransfers();
       this.rejectPendingV2PromptWaiters(new Error("ACP agent disconnected before prompt settled"));
@@ -828,6 +836,9 @@ export class AcpAgentClient {
       if (method === "$/cancel_request") {
         const parsedCancel = AcpCancelRequestParamsSchema.safeParse(params);
         if (parsedCancel.success) {
+          const trust = this.grokTrustRequests.get(parsedCancel.data.requestId);
+          trust?.controller.abort();
+          trust?.ready.resolve();
           this.options.onRequestCancelled?.({ requestId: parsedCancel.data.requestId });
         }
         return;
@@ -853,6 +864,15 @@ export class AcpAgentClient {
           ),
         });
         this.applySessionUpdate(params);
+        // Grok reloads plugins after persisting the operator's grant. A skills
+        // list now asks Grok to rebuild and advertise its native session skills.
+        if (update?.sessionUpdate === "plugins_changed" && typeof params.sessionId === "string"
+          && this.grokTrustReloads.delete(params.sessionId)) {
+          const session = this.options.store.getSession(this.options.backendId, this.appSessionIdFor(params.sessionId));
+          if (session?.cwd) void this.listGrokSkills(session.cwd, params.sessionId).catch((error: unknown) => {
+            acpClientLog.warn("Could not reload Grok skills after folder trust", { error: String(error) });
+          });
+        }
       }
     });
     this.unsubscribeRequest = this.options.transport.onRequest?.(
@@ -873,6 +893,9 @@ export class AcpAgentClient {
       sessionCompaction: true,
       sessionNotices: true,
       ...this.options.clientCapabilities,
+      ...(this.options.backendId === "acp:grok" && this.options.onRequest ? {
+        meta: { ...this.options.clientCapabilities?.meta, "x.ai/folderTrust": { interactive: true } },
+      } : {}),
       // Grok's generic client silently denies Auto classifier refusals;
       // "extension" prompts the user without writing persistent command grants.
       ...(this.options.backendId === "acp:grok" || this.options.clientCapabilities?.requestMeta
@@ -1646,6 +1669,9 @@ export class AcpAgentClient {
   }
 
   private forgetSessionActivity(sessionId: string, retainMcpGrants: boolean): void {
+    const protocolId = this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
+    this.cancelGrokTrustRequests(protocolId);
+    this.grokTrustReloads.delete(protocolId);
     this.sessionCloseGenerations.set(sessionId, (this.sessionCloseGenerations.get(sessionId) ?? 0) + 1);
     this.sessionLastActivityAt.delete(sessionId);
     this.sessionContextFill.delete(sessionId);
@@ -1715,6 +1741,8 @@ export class AcpAgentClient {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.cancelGrokTrustRequests();
+    this.grokTrustReloads.clear();
     for (const servers of this.sessionMcpServers.values()) servers.release?.();
     this.wakeIdleOperationWaiter();
     this.options.rolloutStore?.flushAll?.();
@@ -2190,7 +2218,10 @@ export class AcpAgentClient {
       try {
         return await this.startSessionOperation(params);
       } finally {
-        if (--this.grokSessionStarts === 0) this.grokStartupAdvertisements.clear();
+        if (--this.grokSessionStarts === 0) {
+          this.grokStartupAdvertisements.clear();
+          for (const request of this.grokTrustRequests.values()) request.ready.resolve();
+        }
       }
     });
   }
@@ -2335,6 +2366,9 @@ export class AcpAgentClient {
     };
     this.options.store.upsertSession(metadata);
     this.rememberSessionIds(metadata);
+    for (const request of this.grokTrustRequests.values()) {
+      if (request.protocolId === sessionId) request.ready.resolve();
+    }
     if (advertisement) {
       void this.notifySessionUpdate({ sessionId: appSessionId, update: advertisement, replay: this.readReplay(appSessionId) });
     }
@@ -3924,6 +3958,9 @@ export class AcpAgentClient {
     params: Record<string, unknown>,
     id?: JsonRpcId,
   ): Promise<unknown> {
+    if (this.options.backendId === "acp:grok" && (method === "_x.ai/folder_trust/request" || method === "x.ai/folder_trust/request")) {
+      return await this.handleGrokFolderTrust(params, id);
+    }
     if (method === "fs/read_text_file") {
       return await this.handleFsReadTextFile(params);
     }
@@ -4495,6 +4532,56 @@ export class AcpAgentClient {
     return {};
   }
 
+  private cancelGrokTrustRequests(protocolId?: string): void {
+    for (const request of this.grokTrustRequests.values()) {
+      if (protocolId !== undefined && request.protocolId !== protocolId) continue;
+      request.controller.abort();
+      request.ready.resolve();
+    }
+  }
+
+  private async handleGrokFolderTrust(params: Record<string, unknown>, id?: JsonRpcId): Promise<{ outcome: "trust" | "reject" }> {
+    const { sessionId: protocolId, workspace, cwd, configKinds } = params;
+    const reject = { outcome: "reject" } as const;
+    if (id == null || !this.options.onRequest || this.grokTrustRequests.has(id)
+      || typeof protocolId !== "string" || !protocolId || typeof workspace !== "string" || !path.isAbsolute(workspace)
+      || typeof cwd !== "string" || !path.isAbsolute(cwd) || !Array.isArray(configKinds)
+      || !configKinds.every((kind) => typeof kind === "string")) return reject;
+
+    const ready = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    this.grokTrustRequests.set(id, { protocolId, ready, controller });
+    try {
+      // The reverse request can precede session/new's reply. Wait for that
+      // protocol ID to acquire its app thread and hidden/approval policy.
+      if (!this.appSessionIdsByAgentSessionId.has(protocolId) && this.grokSessionStarts > 0) await ready.promise;
+      const threadId = this.appSessionIdsByAgentSessionId.get(protocolId);
+      const session = threadId ? this.options.store.getSession(this.options.backendId, threadId) : undefined;
+      if (!threadId || !session || session.hidden || session.approvalPolicy === "deny-all" || controller.signal.aborted) return reject;
+
+      const details = [
+        `Trust this workspace in Grok?\n${workspace}`,
+        ...(cwd !== workspace ? [`Thread directory: ${cwd}`] : []),
+        ...(configKinds.length ? [`Detected configuration: ${configKinds.join(", ")}.`] : []),
+        "Grok remembers this decision. Trust allows repository instructions and skills to load, and permits configured hooks and servers to run.",
+      ];
+      const response = await this.askOperator(threadId, {
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId, turnId: this.activeTurns.get(threadId)?.turnId ?? null, requestId: String(id),
+          serverName: "Grok", mode: "form", message: details.join("\n\n"),
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { [ACP_AGENT_ELICITATION_META_KEY]: true },
+        },
+      }, controller.signal);
+      if (controller.signal.aborted || acpElicitationResponse(response).action !== "accept") return reject;
+      this.grokTrustReloads.add(protocolId);
+      return { outcome: "trust" };
+    } finally {
+      this.grokTrustRequests.delete(id);
+    }
+  }
+
   private async handleExitPlanModeRequest(
     request: NonNullable<ReturnType<NonNullable<AcpDialect["parseExitPlanModeRequest"]>>>,
     id?: JsonRpcId,
@@ -4725,6 +4812,7 @@ export class AcpAgentClient {
   private async askOperator(
     sessionId: string,
     request: AppServerPendingRequestNotification,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     this.pendingPermissionRequests.set(
       sessionId,
@@ -4732,7 +4820,7 @@ export class AcpAgentClient {
     );
     this.touchSession(sessionId);
     try {
-      return await this.options.onRequest!(request);
+      return signal ? await this.options.onRequest!(request, signal) : await this.options.onRequest!(request);
     } finally {
       const remaining = (this.pendingPermissionRequests.get(sessionId) ?? 1) - 1;
       if (remaining > 0) this.pendingPermissionRequests.set(sessionId, remaining);

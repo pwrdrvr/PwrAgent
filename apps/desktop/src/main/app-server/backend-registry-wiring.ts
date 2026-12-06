@@ -1473,8 +1473,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       if (event.notification.method === "thread/agent/updated") ports.invalidateThreadListCache(event.backend);
       await ports.emit(event);
     },
-    handleServerRequest: async (backend, request) =>
-      await ports.handleServerRequest(backend, request),
+    handleServerRequest: async (backend, request, signal) =>
+      await ports.handleServerRequest(backend, request, signal),
     resolveMcpConnectionServers: async ({ backendId, sessionId }) => {
       if (!sessionId) return undefined;
       const overlay = await ports.overlayStore.getThreadOverlayState({

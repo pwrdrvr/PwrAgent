@@ -131,7 +131,7 @@ export function usePendingRequestControls({
       state.requestId,
       state.turnId,
       () => buildMcpElicitationResponse(state, action, persist, remember, mergeMethod, projectGrant),
-      action === "accept" ? "Thinking" : undefined,
+      action === "accept" && state.turnId ? "Thinking" : undefined,
     );
   }
 

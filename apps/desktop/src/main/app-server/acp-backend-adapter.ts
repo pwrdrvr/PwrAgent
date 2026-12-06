@@ -588,6 +588,7 @@ export type AcpBackendAdapterOptions = {
   handleServerRequest: (
     backend: AcpBackendId,
     request: AppServerPendingRequestNotification,
+    signal?: AbortSignal,
   ) => Promise<unknown>;
   onTurnTerminalIngress?: (turn: { backend: AcpBackendId; threadId: string; turnId: string }) => void;
   recordSubAgents?: (params: {
@@ -1637,10 +1638,7 @@ export class AcpBackendAdapter {
   private readonly resolveMcpConnectionServers?: AcpBackendAdapterOptions["resolveMcpConnectionServers"];
   private readonly managedMcpGatewayAvailable: boolean;
   private readonly emit: (event: AgentEvent) => Promise<void>;
-  private readonly handleServerRequest: (
-    backend: AcpBackendId,
-    request: AppServerPendingRequestNotification,
-  ) => Promise<unknown>;
+  private readonly handleServerRequest: AcpBackendAdapterOptions["handleServerRequest"];
   private readonly acpClients = new Map<AcpClientSlot, AcpClientEntry>();
   // Also records the target of an unconfirmed load. A failed load can have
   // opened a worker, so the target must be released before any other load.
@@ -5650,8 +5648,7 @@ export class AcpBackendAdapter {
           },
         });
       },
-      onRequest: async (request) =>
-        await this.handleServerRequest(agent.backendId, request),
+      onRequest: async (request, signal) => await this.handleServerRequest(agent.backendId, request, signal),
       // The agent tool server lists tools by this member's containment.
       agentToolCatalogKey: localMemberRole,
       ...(observeJobMonitorCatalog ? {

@@ -314,6 +314,29 @@ it.each([
   }
 });
 
+it("rereads a Grok draft after workspace trust changes in a thread", async () => {
+  const draft = { ...launchpad(0, false), backend: "acp:grok" as const };
+  const file = { name: "loc-accounting", path: `${draft.directoryPath}/.agents/skills/loc-accounting/SKILL.md` };
+  let trusted = false;
+  const desktopApi: DesktopApi = {
+    listSkills: async () => ({ backend: draft.backend, fetchedAt: 1, data: [{ skills: trusted ? [file] : [] }] }),
+  };
+  const { result, rerender, unmount } = renderHook(
+    (open: boolean) => useThreadSkills({ desktopApi, launchpad: open ? draft : undefined }), { initialProps: true },
+  );
+  try {
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills).toEqual([]);
+    rerender(false);
+    trusted = true;
+    rerender(true);
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills.map((skill) => skill.path)).toEqual([file.path]);
+  } finally {
+    unmount();
+  }
+});
+
 it("reopens a background Grok thread with its latest owner catalog", async () => {
   const first: NavigationThreadSummary = {
     id: "one", source: "acp:grok", title: "First", titleSource: "explicit", inbox: { inInbox: false }, linkedDirectories: [],

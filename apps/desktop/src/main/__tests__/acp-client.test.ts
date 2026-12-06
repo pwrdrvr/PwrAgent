@@ -3980,6 +3980,79 @@ describe("AcpAgentClient", () => {
     ]);
   });
 
+  it("asks for Grok folder trust on the owning thread even when the request precedes session/new", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onRequest = vi.fn((_request: AppServerPendingRequestNotification) => ({ action: "accept" }));
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRequest });
+    try {
+      await client.initialize();
+      expect(transport.requests[0]?.params).toMatchObject({
+        clientCapabilities: { _meta: { "x.ai/folderTrust": { interactive: true } } },
+      });
+      const cwd = path.resolve("/worktrees/topic");
+      const workspace = path.resolve("/repo");
+      const incoming = { sessionId: "wire-one", cwd, workspace, configKinds: ["instructions", "skills"] };
+      let answer!: Promise<unknown>;
+      vi.spyOn(transport, "request").mockImplementationOnce(async () => {
+        answer = transport.emitRequest("_x.ai/folder_trust/request", incoming, 0);
+        expect(onRequest).not.toHaveBeenCalled();
+        return { sessionId: "wire-one" };
+      });
+      await client.startSession({ cwd, sessionId: "app-one", executionMode: "default" });
+      await expect(answer).resolves.toEqual({ outcome: "trust" });
+      expect(onRequest.mock.calls[0]?.[0]).toMatchObject({
+        method: "mcpServer/elicitation/request",
+        params: { threadId: "app-one", requestId: "0", message: expect.stringContaining(workspace) },
+      });
+      expect(onRequest.mock.calls[0]?.[0].params).toMatchObject({ message: expect.stringContaining("instructions, skills") });
+      const list = vi.spyOn(client, "listGrokSkills").mockResolvedValue([]);
+      const entriesBeforeReload = [...client.readReplay("app-one").entries];
+      transport.emitNotification("_x.ai/session_notification", { sessionId: "wire-one", update: { sessionUpdate: "hooks_changed" } });
+      const pluginsReloaded = { sessionId: "wire-one", update: { sessionUpdate: "plugins_changed" } };
+      transport.emitNotification("_x.ai/session_notification", pluginsReloaded);
+      transport.emitNotification("_x.ai/session_notification", pluginsReloaded);
+      expect(list).toHaveBeenCalledExactlyOnceWith(cwd, "wire-one");
+      expect(client.readReplay("app-one").entries).toEqual(entriesBeforeReload);
+      onRequest.mockReturnValue({ action: "decline" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", incoming, 1)).resolves.toEqual({ outcome: "reject" });
+      onRequest.mockReturnValue({ action: "cancel" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", incoming, 2)).resolves.toEqual({ outcome: "reject" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", { ...incoming, sessionId: "other" }, 3))
+        .resolves.toEqual({ outcome: "reject" });
+      expect(onRequest).toHaveBeenCalledTimes(3);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("rejects Grok folder trust for hidden sessions and withdraws cancelled prompts", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const opened = Promise.withResolvers<void>();
+    const onRequest = vi.fn((_request: AppServerPendingRequestNotification, signal?: AbortSignal) => {
+      opened.resolve();
+      return new Promise((resolve) => signal?.addEventListener("abort", () => resolve({ action: "cancel" }), { once: true }));
+    });
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRequest });
+    try {
+      await client.initialize();
+      const cwd = path.resolve("/repo");
+      const incoming = { workspace: cwd, cwd, configKinds: ["skills"] };
+      const hidden = await client.startSession({ hidden: true, cwd, executionMode: "default" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", { ...incoming, sessionId: hidden.sessionId }, 1))
+        .resolves.toEqual({ outcome: "reject" });
+      expect(onRequest).not.toHaveBeenCalled();
+      vi.spyOn(transport, "request").mockResolvedValueOnce({ sessionId: "visible" });
+      const visible = await client.startSession({ cwd, executionMode: "full-access" });
+      const pending = transport.emitRequest("_x.ai/folder_trust/request", { ...incoming, sessionId: visible.sessionId }, 2);
+      await opened.promise;
+      transport.emitNotification("$/cancel_request", { requestId: 2 });
+      await expect(pending).resolves.toEqual({ outcome: "reject" });
+      expect(onRequest.mock.calls[0]?.[1]?.aborted).toBe(true);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("keeps the last pre-reply Grok advertisement for each concurrent session/new", async () => {
     const transport = new FakeAcpAgentTransport();
     const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });

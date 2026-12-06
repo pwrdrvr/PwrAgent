@@ -14517,6 +14517,34 @@ describe("useThreadSessionState", () => {
     expect(result.current.pendingStatusText).toBe("Waiting for MCP approval");
   });
 
+  it.each(["idle", "active"] as const)("keeps the provider's %s status after resolving hydrated folder trust", async (threadStatus) => {
+    const threadId = "thread-1";
+    const backend = "acp:grok";
+    const requestId = "folder-trust";
+    let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: async () => ({
+        ...readThreadResponse({ entries: [], hasPreviousPage: false }), backend, threadStatus,
+        pendingRequest: {
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId, turnId: null, requestId, serverName: "Grok", mode: "form",
+            message: "Trust this workspace in Grok?", requestedSchema: { type: "object", properties: {} },
+          },
+        },
+      }),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: { ...buildThread({ id: threadId, updatedAt: 1_000 }), source: backend },
+    }));
+    await waitFor(() => expect(result.current.pendingMcpInteraction?.requestId).toBe(requestId));
+    act(() => emit({ backend, notification: { method: "serverRequest/resolved", params: { threadId, requestId } } }));
+    expect(result.current.pendingMcpInteraction).toBeUndefined();
+    expect(result.current.pendingStatusText).toBe(threadStatus === "active" ? "Thinking" : undefined);
+    expect(result.current.threadBusy).toBe(threadStatus === "active");
+  });
+
   it.each(["idle", "active"] as const)("settles a stale MCP wait when a fresh %s read has no request", async (threadStatus) => {
     let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
     const readThread = vi.fn().mockResolvedValue(readThreadResponse({ entries: [], hasPreviousPage: false }));
