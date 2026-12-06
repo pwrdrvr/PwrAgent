@@ -135,21 +135,21 @@ export function claudeTokenMiserHooks(
         }
         if (response && typeof response === "object" && !Array.isArray(response)) {
           const record = response as Record<string, unknown>;
-          if (typeof record.content === "string") {
+          if (typeof record.content === "string" && record.content.length > 0) {
             const reduced = await handler.reducePostToolUseOutput({
               toolUseId: input.tool_use_id,
               toolName: input.tool_name,
               commandLabel: buildPostToolCommandLabel(input.tool_name, input.tool_input),
               output: record.content,
             }).catch(() => undefined);
-            return reduced
-              ? {
-                  hookSpecificOutput: {
-                    hookEventName: "PostToolUse",
-                    updatedToolOutput: { ...record, content: reduced },
-                  },
-                }
-              : {};
+            if (reduced) {
+              return {
+                hookSpecificOutput: {
+                  hookEventName: "PostToolUse",
+                  updatedToolOutput: { ...record, content: reduced },
+                },
+              };
+            }
           }
           if (Array.isArray(record.filenames)) {
             const filenames = record.filenames.filter(

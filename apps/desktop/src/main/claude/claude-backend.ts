@@ -1322,7 +1322,7 @@ export class ClaudeBackend {
     return this.sessions.get(threadId)?.config.permissionMode;
   }
 
-  /** Resolve a Claude model alias (such as `opus` or `opus[1m]`) via the live SDK catalog. */
+  /** Resolve a Claude model alias (such as `opus`, `opus[1m]`, or `opus[200k]`) via the live SDK catalog. */
   resolveKnownModel(model: string | undefined): string | undefined {
     const trimmed = model?.trim();
     if (!trimmed) return undefined;
@@ -1333,17 +1333,22 @@ export class ClaudeBackend {
         .filter(Boolean)
         .join(", ");
     }
-    const bare = trimmed.replace(/\[1m\]$/i, "");
+    const bare = trimmed.replace(/\[(?:1m|200k)\]$/i, "");
     const resolved = this.sdkCatalogResolutions?.get(trimmed.toLowerCase())
       ?? this.sdkCatalogResolutions?.get(bare.toLowerCase());
-    return (resolved ?? trimmed).replace(/\[1m\]$/i, "");
+    return (resolved ?? trimmed).replace(/\[(?:1m|200k)\]$/i, "");
   }
 
   /** The resolved model for an active Claude session, used before its first usage row lands. */
   liveResolvedModel(threadId: string): string | undefined {
     const live = this.sessions.get(threadId);
     if (!live) return undefined;
-    return this.resolveKnownModel(live.config.model ?? live.session.thread.model);
+    const explicit = live.config.model ?? live.session.thread.model;
+    if (explicit?.trim()) {
+      return this.resolveKnownModel(explicit);
+    }
+    const defaultResolved = this.sdkCatalogResolutions?.get("default");
+    return defaultResolved ? this.resolveKnownModel(defaultResolved) : undefined;
   }
 
   /** See `ClaudeSessionStore.changeToken`. */

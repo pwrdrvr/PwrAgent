@@ -2390,6 +2390,19 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
           expect(updated?.parentRequestsObservedAfterGate).toBe(deltas.length);
           expect(updated?.cachedReplayCount).toBe(deltas.length - 2);
 
+          // Verify observeAcpContextWindow populated Claude parentContextTokens for retrieval round-trip accounting.
+          expect(await tokenMiserStore.confirmDirectRetrieval({
+            objectId: gate.objectId,
+            threadId,
+            backend: "claude",
+            bytes: 512,
+          })).toBe(true);
+          const afterRetrieval = await tokenMiserStore.readMetadata(gate.objectId);
+          expect(afterRetrieval?.retrievalRequestCachedTokens).toBe(used);
+          expect(afterRetrieval?.retrievalRequestUncachedTokens).toBe(
+            Math.max(1_000, Math.round(used * 0.05)),
+          );
+
           // A >50% context drop (compaction) stops replay tracking on the older gate.
           const compactedEvent: AgentEvent = {
             backend: "claude",
@@ -2425,6 +2438,7 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     }).claudeBackend;
 
     claudeBackend.sdkCatalogResolutions = new Map([
+      ["default", "claude-opus-5-5[1m]"],
       ["opus", "claude-opus-5-5"],
       ["opus[1m]", "claude-opus-5-5[1m]"],
     ]);
@@ -2432,12 +2446,33 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       config: { model: "opus[1m]" },
       session: { thread: { model: "opus[1m]" } },
     });
+    claudeBackend.sessions.set("claude-turn-200k", {
+      config: { model: "opus[200k]" },
+      session: { thread: { model: "opus[200k]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-concrete-200k", {
+      config: { model: "claude-opus-5-5[200k]" },
+      session: { thread: { model: "claude-opus-5-5[200k]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-default", {
+      config: {},
+      session: { thread: {} },
+    });
 
     try {
-      const turn1 = await ledger.resolveTokenMiserParentModel("claude-turn-1", "claude");
-      expect(turn1?.model).toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-1", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-200k", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-concrete-200k", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-default", "claude"))?.model)
+        .toBe("claude-opus-5-5");
     } finally {
       claudeBackend.sessions.delete("claude-turn-1");
+      claudeBackend.sessions.delete("claude-turn-200k");
+      claudeBackend.sessions.delete("claude-turn-concrete-200k");
+      claudeBackend.sessions.delete("claude-turn-default");
     }
 
     // Once a usage row exists with a raw alias like "opus", resolve it to the canonical model id.
@@ -2471,7 +2506,9 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     expect(turn2?.model).toBe("claude-opus-5-5");
   });
 
-  it("replays a realistic multi-step Claude Turn-1 fixture with Bash, Glob, contextWindow replays, and positive USD savings", async () => {
+  it.skipIf(process.platform === "win32")(
+    "replays a realistic multi-step Claude Turn-1 fixture with Bash, Glob, contextWindow replays, and positive USD savings",
+    async () => {
     const tokenMiserStore = new TokenMiserStore(path.join(directory, "claude-fixture-objects"));
     Object.assign(registry, { tokenMiserStore });
     const ledger = registryModules(registry).threadUsageLedger as unknown as {

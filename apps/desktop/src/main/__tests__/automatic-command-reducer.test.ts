@@ -1211,7 +1211,33 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(grepUpdated?.filenames?.[0]).toContain("Output reference:");
     expect(grepUpdated?.mode).toBe("files_with_matches");
 
+    // 3. Grep with empty or short unreduced `content` alongside oversized `filenames[]` falls through to `filenames[]`.
+    const grepEmptyContentResult = await postHook!(
+      {
+        hook_event_name: "PostToolUse",
+        tool_name: "Grep",
+        tool_use_id: "toolu_grep_empty_content",
+        tool_input: { pattern: "useMemo", path: "apps/desktop" },
+        tool_response: {
+          mode: "files_with_matches",
+          content: "",
+          numFiles: filenames.length,
+          filenames,
+        },
+        session_id: "sess-1",
+        transcript_path: "/tmp/t.jsonl",
+        cwd: dir,
+      } as never,
+      "toolu_grep_empty_content",
+      { signal: new AbortController().signal },
+    );
+    const grepEmptyUpdated = (grepEmptyContentResult as {
+      hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[]; content?: string } };
+    }).hookSpecificOutput?.updatedToolOutput;
+    expect(grepEmptyUpdated?.filenames).toHaveLength(1);
+    expect(grepEmptyUpdated?.filenames?.[0]).toContain("Output reference:");
+
     const stored = await store.listMetadata("t-claude-glob");
-    expect(stored.map((entry) => entry.toolName).sort()).toEqual(["Glob", "Grep"]);
+    expect(stored.map((entry) => entry.toolName).sort()).toEqual(["Glob", "Grep", "Grep"]);
   });
 });
