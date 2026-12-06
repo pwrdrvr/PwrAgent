@@ -40,7 +40,6 @@ import {
   mergeQueueNoun,
 } from "@pwragent/shared/pr-merge-queue";
 import {
-  THREAD_TODO_MERGE_METHODS,
   resolveThreadTodoMergeMethod,
   THREAD_TODO_MERGE_METHOD_LABELS,
   resolveThreadTodoModelSettings,
@@ -1096,6 +1095,16 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           </>
         );
       case "merge_pull_request": {
+        if (mergePullRequest?.viewerCanMerge === false) {
+          return (
+            <>
+              {done}
+              <span role="status" className="thread-todo-card__hint">
+                No merge permission on this repository
+              </span>
+            </>
+          );
+        }
         // An owner that cannot answer still refuses a held merge itself.
         if (mergeHeld || (!mergeHolds.ready && !mergeHolds.error)) return <span role="status" className="thread-todo-card__hint">{mergeHeld
           ? `Merge waits for ${blockingMergeHolds.flatMap((dependency) => dependency.conditions.map(conditionName)).join("; ")}`
@@ -1128,14 +1137,16 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                 }}
               >
                 {mergeQueue ? <MergeQueueIcon size={12} /> : <MergeIcon size={12} />}
-                {mergeQueue ? "Add to queue" : THREAD_TODO_MERGE_METHOD_LABELS[confirmingMerge.method].verb}
+                {mergeQueue
+                  ? mergeQueue.kind === "merge_train" ? "Add to merge train" : "Add to queue"
+                  : THREAD_TODO_MERGE_METHOD_LABELS[confirmingMerge.method].verb}
               </button>
             </>
           );
         }
         // The live PR knows which methods its repository allows; a pick it
         // refuses gives way to the first one it takes, as main's does.
-        const offered = mergePullRequest ? pullRequestMergeMethods(mergePullRequest) : THREAD_TODO_MERGE_METHODS;
+        const offered = pullRequestMergeMethods(mergePullRequest ?? { url: action.pullRequest });
         const resolved = resolveThreadTodoMergeMethod(todo, props.mergeMethods);
         const method = offered.includes(resolved) ? resolved : offered[0] ?? resolved;
         if (mergeQueue) {

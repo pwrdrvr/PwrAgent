@@ -113,6 +113,7 @@ const READINESS_FIELDS = [
   "mergeState",
   "mergeQueueState",
   "reviewState",
+  "viewerCanMerge",
 ] as const;
 
 /** Where one PR stands for one thread. */
@@ -381,10 +382,12 @@ export class PrReviewOfferCoordinator {
           ...(parsed.headSha ? { headSha: parsed.headSha } : {}),
         }
       : undefined;
-    // A never-merge project keeps its review offers; an open merge offer is
-    // withdrawn whatever the PR's state, so no early return below keeps it.
+    // A never-merge project or read-only repository keeps its review offers;
+    // an open merge offer is withdrawn whatever the PR's state, so no early
+    // return below keeps it.
     const neverMerge = this.ports.neverMergeRefusal?.(thread, pr) !== undefined;
-    const withdrawMerge = neverMerge && open?.kind === "merge";
+    const noMergePermission = pr.viewerCanMerge === false;
+    const withdrawMerge = (neverMerge || noMergePermission) && open?.kind === "merge";
 
     // Git runs only when CI is green, or to withdraw an open offer: a review
     // offer that a review started some other way has answered, or a merge
@@ -446,7 +449,7 @@ export class PrReviewOfferCoordinator {
       ...(pr.headSha ? { headSha: pr.headSha } : {}),
       ...(headContentId ? { headContentId } : {}),
     });
-    const desired = ((neverMerge && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
+    const desired = (((neverMerge || noMergePermission) && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
       ? undefined : offer;
     if (recoveryOnly && standing !== "ready_to_merge" && !withdrawMerge
       && !(reviewInProgress && open?.kind === "review")) {
@@ -457,7 +460,7 @@ export class PrReviewOfferCoordinator {
         || earlier.backend !== thread.backend || earlier.threadId !== thread.threadId) return undefined;
     }
     const plan = withdrawMerge && open
-      ? { retire: { cardId: open.cardId, reason: "never_merge" as const }, raise: desired }
+      ? { retire: { cardId: open.cardId, reason: neverMerge ? "never_merge" as const : "no_permission" as const }, raise: desired }
       : assessment.stackHold && open
       ? { retire: { cardId: open.cardId, reason: "stale" as const }, raise: undefined } : planPrOffer({
       open,
@@ -521,6 +524,9 @@ export class PrReviewOfferCoordinator {
     if (!pr) return undefined;
     const neverMerge = this.ports.neverMergeRefusal?.(thread, pr);
     if (neverMerge) return `${neverMerge} This card was not raised.`;
+    if (pr.viewerCanMerge === false) {
+      return `You do not have permission to merge #${pr.number}. This card was not raised.`;
+    }
     const hold = await this.ports.stackHold?.(pr);
     if (hold) return hold.reason;
     const assessment = await this.assessPr(thread, pr, true, false);

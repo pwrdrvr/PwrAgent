@@ -7,7 +7,7 @@ import { getDesktopSettingsService } from "../settings/desktop-settings-singleto
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 import { readProjectMergeMethodPreference } from "../thread-todos/thread-todo-runtime";
-import { GithubPrFetcher } from "./github-pr-fetcher";
+import { mergeForgePullRequest } from "./forge-thread-pull-request-merge";
 import { readPullRequestBase } from "./pull-request-base-lookup";
 import type { ThreadPullRequestMergeDeps } from "./thread-pull-request-merge";
 
@@ -37,7 +37,7 @@ export function desktopThreadPullRequestMergeDeps(
     assertNotHeld: (thread, url) => assertMergeNotHeld(createThreadDependencyStorage().active(), {
       ...thread, pullRequest: url,
     }, (owner) => overlay.readThreadPullRequestUrls(owner)),
-    merge: async (params, thread) => await new GithubPrFetcher().mergePullRequest({ ...params, thread, checkStackOrder: true }),
+    merge: async (params, thread) => await mergeForgePullRequest({ ...params, thread, checkStackOrder: true }),
     refresh,
     onRefreshFailed: (error) => mergeLog.warn("could not refresh PR status after enqueuing a merge", {
       error: error instanceof Error ? error.message : String(error),

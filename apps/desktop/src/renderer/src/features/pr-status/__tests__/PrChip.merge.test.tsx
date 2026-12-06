@@ -244,6 +244,50 @@ describe("PrChip sidebar card merge", () => {
     expect(desktopApi.manageThreadDependencies).not.toHaveBeenCalled();
   });
 
+  it("reads nothing and offers nothing when the viewer lacks merge permission", async () => {
+    const desktopApi = api();
+    renderChip(pr({ viewerCanMerge: false }), desktopApi);
+    const card = await openCard();
+    expect(within(card).getByText("Copy URL")).toBeInTheDocument();
+    expect(within(card).queryByText(/merge/i)).toBeNull();
+    expect(desktopApi.readThreadPullRequestMerge).not.toHaveBeenCalled();
+    expect(desktopApi.manageThreadDependencies).not.toHaveBeenCalled();
+  });
+
+  it("offers GitLab MR merge methods without rebase, and GitLab merge trains", async () => {
+    const gitlabPr = pr({
+      provider: "gitlab.com",
+      url: "https://gitlab.com/acme/orbit/-/merge_requests/11",
+      allowedMergeMethods: undefined,
+      viewerCanMerge: true,
+    });
+    const { merge } = renderChip(gitlabPr, api({ remembered: "rebase" }));
+    const card = await openCard();
+    // Remembered GitHub rebase falls back to GitLab's squash.
+    fireEvent.click(within(card).getByLabelText("Merge options"));
+    expect(within(card).getByText("Squash and merge")).toBeInTheDocument();
+    expect(within(card).getByText("Create a merge commit")).toBeInTheDocument();
+    expect(within(card).queryByText("Rebase and merge")).toBeNull();
+
+    fireEvent.click(within(card).getByText("Squash and merge"));
+    await act(async () => {
+      fireEvent.click(within(card).getByText("Squash merge", { selector: "button" }));
+    });
+    expect(merge).toHaveBeenCalledWith(expect.objectContaining({
+      thread: THREAD, method: "squash", rememberMethod: true,
+    }));
+
+    cleanup();
+    renderChip({
+      ...gitlabPr,
+      mergeQueue: { kind: "merge_train", state: "not_queued" },
+    }, api());
+    const trainCard = await openCard();
+    fireEvent.click(within(trainCard).getByText("Add to merge train"));
+    expect(within(trainCard).getByText("Add #11 to the merge train for main?")).toBeInTheDocument();
+    expect(within(trainCard).getByText("Add to merge train", { selector: "button" })).toBeInTheDocument();
+  });
+
   it("offers the queue, without a method list, when the base branch requires one", async () => {
     renderChip(pr({ mergeQueue: { kind: "merge_queue", state: "not_queued" } }), api());
     const card = await openCard();

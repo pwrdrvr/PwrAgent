@@ -4,11 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { DesktopGlabDiscoverySnapshot } from "@pwragent/shared/contracts/settings";
-import type { GlabStatus, PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { GlabStatus, PrMergeMethod, PrSummary, ThreadPullRequestMergeTarget } from "@pwragent/shared/contracts/navigation";
+import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
 import { FORGE_PRODUCTS } from "@pwragent/shared/forge-product";
+import { describeMergeQueueState, isMergeQueueActive } from "@pwragent/shared/pr-merge-queue";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverGlabCommands } from "../settings/glab-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { assertStackMergeAllowed } from "../stacks/stack-merge-guard";
 import { resolveGitLabReposForDirectory } from "./git-remote";
 import { ForgeReadError } from "./forge-tool-contract";
 import { FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
@@ -17,6 +20,7 @@ import { getForgeHostRegistry } from "./forge-host-registry";
 import type { GitLabTerminalPayload } from "./pr-terminal-details";
 import { gitlabMergeTrainStatus } from "./pr-merge-queue";
 import { readsHandsOffLabels } from "./hands-off-label-repositories";
+import type { ThreadPullRequestMergeResult } from "./thread-pull-request-merge";
 
 const execFileAsync = promisify(execFile);
 /** How long a project whose merge train setting could not be read waits before it is asked again. */
@@ -133,8 +137,34 @@ export type GitLabMrPayload = {
   closed_at?: string;
   /** REST sends label names; the poll sends them only when it asked. */
   labels?: string[];
+  /** REST detail includes whether the authenticated user can merge this MR. */
+  user?: { can_merge?: boolean | null } | null;
   head_pipeline?: { status?: string; web_url?: string; sha?: string; ref?: string; project_id?: number } | null;
 };
+
+type GitLabProjectMergeSettings = {
+  mergeTrainsEnabled: boolean;
+  allowedMergeMethods?: PrMergeMethod[];
+};
+
+function readGitLabAllowedMergeMethods(squashOption: unknown): PrMergeMethod[] | undefined {
+  if (squashOption === "never") return ["merge"];
+  if (squashOption === "always") return ["squash"];
+  if (squashOption === "default_on" || squashOption === "default_off") return ["squash", "merge"];
+  return undefined;
+}
+
+type GitLabThreadMergeObserver = (
+  thread: ThreadPullRequestMergeTarget,
+  url: string,
+  run: () => Promise<ThreadPullRequestMergeResult>,
+) => Promise<ThreadPullRequestMergeResult>;
+
+let observeGitLabThreadMerge: GitLabThreadMergeObserver | undefined;
+
+export function setGitLabThreadMergeObserver(observer: GitLabThreadMergeObserver | undefined): void {
+  observeGitLabThreadMerge = observer;
+}
 
 type GitLabObservation = {
   payload: GitLabMrPayload;
@@ -145,11 +175,12 @@ type GitLabObservation = {
 
 function compactMrPayload(payload: GitLabMrPayload): GitLabMrPayload {
   const { iid, web_url, state, title, draft, source_branch, target_branch, sha,
-    detailed_merge_status, has_conflicts, created_at, merged_at, closed_at, labels, head_pipeline } = payload;
+    detailed_merge_status, has_conflicts, created_at, merged_at, closed_at, labels, user, head_pipeline } = payload;
   return {
     iid, web_url, state, title, draft, source_branch, target_branch, sha,
     detailed_merge_status, has_conflicts, created_at, merged_at, closed_at,
     ...(Array.isArray(labels) ? { labels: labels.filter((label) => typeof label === "string") } : {}),
+    ...(typeof user?.can_merge === "boolean" ? { user: { can_merge: user.can_merge } } : {}),
     head_pipeline: head_pipeline ? {
       status: head_pipeline.status, sha: head_pipeline.sha, ref: head_pipeline.ref,
       project_id: head_pipeline.project_id, web_url: head_pipeline.web_url,
@@ -173,6 +204,7 @@ type GitLabPollNode = {
   closedAt: string | null;
   /** Asked for only in a project a hands-off label rule names. */
   labels?: { nodes?: Array<{ title?: string | null } | null> | null } | null;
+  userPermissions?: { canMerge?: boolean | null } | null;
   headPipeline: {
     status: string; sha: string | null; ref: string | null; path: string | null;
     project: { id: string } | null;
@@ -215,6 +247,7 @@ export function pollQuery(
           detailedMergeStatus conflicts createdAt mergedAt closedAt${withLabels
             ? `\n          labels(first: ${GITLAB_POLL_LABELS_FIRST}) { nodes { title } }`
             : ""}
+          userPermissions { canMerge }
           headPipeline { status sha ref path project { id } }
         }
       }
@@ -253,6 +286,9 @@ function toPolledMr(node: GitLabPollNode, ref: GitLabRef): GitLabMrPayload | und
     ...(node.labels ? {
       labels: (node.labels.nodes ?? []).flatMap((label) => typeof label?.title === "string" ? [label.title] : []),
     } : {}),
+    ...(typeof node.userPermissions?.canMerge === "boolean"
+      ? { user: { can_merge: node.userPermissions.canMerge } }
+      : {}),
     head_pipeline: {
       sha: pipeline.sha, status, ref: pipeline.ref ?? undefined,
       web_url: pipelineUrl, project_id: projectId ? Number(projectId) : undefined,
@@ -300,6 +336,7 @@ export function parseGitLabMr(payload: GitLabMrPayload, pipelineSourceHeadSha?: 
     reviewState: payload.draft ? "draft" : "ready_for_review",
     mergeState: payload.has_conflicts || merge === "conflict" ? "conflicting"
       : merge === "mergeable" ? "mergeable" : "unknown",
+    ...(typeof payload.user?.can_merge === "boolean" ? { viewerCanMerge: payload.user.can_merge } : {}),
     failedCheckUrl: checkState === "failing" ? pipeline?.web_url : undefined,
     createdAt: timestamp(payload.created_at),
     mergedAt: lifecycleState === "merged" ? timestamp(payload.merged_at) : undefined,
@@ -348,8 +385,8 @@ export class GitLabPrFetcher {
   private readonly graphqlUnavailableUntil = new Map<string, number>();
   private requestSequence = 0;
   private readonly tokens = new Map<string, { at: number; token: string }>();
-  private readonly mergeTrains = new Map<string, Promise<boolean | undefined>>();
-  private readonly mergeTrainRetryAt = new Map<string, number>();
+  private readonly projectMergeSettings = new Map<string, Promise<GitLabProjectMergeSettings | undefined>>();
+  private readonly projectMergeSettingsRetryAt = new Map<string, number>();
   private readonly options: GitLabPrFetcherOptions;
 
   constructor(options: GitLabPrFetcherOptions = {}) {
@@ -368,8 +405,8 @@ export class GitLabPrFetcher {
     this.tokens.clear();
     this.graphqlUnavailableUntil.clear();
     this.deferredObservations = new Map();
-    this.mergeTrains.clear();
-    this.mergeTrainRetryAt.clear();
+    this.projectMergeSettings.clear();
+    this.projectMergeSettingsRetryAt.clear();
   }
 
   private discover(): Promise<DesktopGlabDiscoverySnapshot> {
@@ -676,43 +713,188 @@ export class GitLabPrFetcher {
   }
 
   /**
-   * Whether the project merges through merge trains. A project setting
-   * (GitLab Premium), so it is read once per project and kept for the life
-   * of the process; the status poll and the merge tool share the answer.
-   * GitLab's free tier has no setting, which reads as no. Every MR of a
-   * project shares one read, including reads that start together. The read
-   * is charged to the PR status budget; when it cannot run (the budget is
-   * spent, or GitLab fails) the answer is unknown, the caller treats the
-   * project as having no train, and the project is not asked again for
-   * `MERGE_TRAIN_RETRY_MS`. A status poll never pays for it per MR.
+   * Project-level merge settings (`merge_trains_enabled`, `squash_option`).
+   * Read once per project and kept for the life of the process; the status
+   * poll and the merge tool share the answer. Every MR of a project shares one
+   * read, including reads that start together. When it cannot run (the budget
+   * is spent, or GitLab fails) the answer is unknown and the project is not
+   * asked again for `MERGE_TRAIN_RETRY_MS`. A status poll never pays for it
+   * per MR.
    */
-  async mergeTrainsEnabled(host: string, project: string, poll?: GitLabPollRoute): Promise<boolean | undefined> {
+  private async readProjectMergeSettings(
+    host: string,
+    project: string,
+    poll?: GitLabPollRoute,
+  ): Promise<GitLabProjectMergeSettings | undefined> {
     const command = poll?.command ?? (await this.discover()).selectedCommand;
     if (!command) return undefined;
     const key = JSON.stringify([command, host, project]);
-    const retryAt = this.mergeTrainRetryAt.get(key);
+    const retryAt = this.projectMergeSettingsRetryAt.get(key);
     if (retryAt !== undefined && Date.now() < retryAt) return undefined;
-    let read = this.mergeTrains.get(key);
+    let read = this.projectMergeSettings.get(key);
     if (!read) {
-      read = this.api<{ merge_trains_enabled?: boolean }>(
+      read = this.api<{ merge_trains_enabled?: boolean; squash_option?: unknown }>(
         host, `projects/${encodeURIComponent(project)}`, { reportFailure: true, includeHeaders: true, poll },
-      ).then((payload) => payload?.merge_trains_enabled === true, (error: unknown) => {
+      ).then((payload): GitLabProjectMergeSettings => {
+        const allowedMergeMethods = readGitLabAllowedMergeMethods(payload?.squash_option);
+        return {
+          mergeTrainsEnabled: payload?.merge_trains_enabled === true,
+          ...(allowedMergeMethods ? { allowedMergeMethods } : {}),
+        };
+      }, (error: unknown) => {
         const deferred = gitLabAdmissionDeferred(error)
           || (error instanceof GitLabReadError && error.retryAt !== undefined);
-        if (this.mergeTrains.get(key) === read) {
-          this.mergeTrains.delete(key);
-          if (!deferred) this.mergeTrainRetryAt.set(key, Date.now() + MERGE_TRAIN_RETRY_MS);
+        if (this.projectMergeSettings.get(key) === read) {
+          this.projectMergeSettings.delete(key);
+          if (!deferred) this.projectMergeSettingsRetryAt.set(key, Date.now() + MERGE_TRAIN_RETRY_MS);
         }
         if (deferred) throw error;
         return undefined;
       });
-      this.mergeTrains.set(key, read);
+      this.projectMergeSettings.set(key, read);
     }
     try {
       return await read;
     } catch (error) {
       if (poll) throw error;
       return undefined;
+    }
+  }
+
+  /** Whether the project merges through merge trains (GitLab Premium). */
+  async mergeTrainsEnabled(host: string, project: string, poll?: GitLabPollRoute): Promise<boolean | undefined> {
+    return (await this.readProjectMergeSettings(host, project, poll))?.mergeTrainsEnabled;
+  }
+
+  /**
+   * Merge one GitLab merge request from an explicit operator click (a PR card
+   * or to-do merge card). Supports merge trains (enqueuing or enabling
+   * auto-merge on the train) and direct merge/squash.
+   */
+  async mergeMergeRequest(params: {
+    pullRequest: string;
+    method: ThreadTodoMergeMethod;
+    thread?: ThreadPullRequestMergeTarget;
+    assertCanMerge?: (url: string) => void;
+    checkStackOrder?: boolean;
+    deadlineAt?: number;
+  }): Promise<ThreadPullRequestMergeResult> {
+    const deadlineAt = params.deadlineAt;
+    const signal = deadlineAt === undefined
+      ? undefined
+      : AbortSignal.timeout(Math.max(0, Math.min(2_147_483_647, deadlineAt - Date.now())));
+    const assertWithinDeadline = () => {
+      if (signal?.aborted || (deadlineAt !== undefined && Date.now() >= deadlineAt)) {
+        throw new ForgeReadError("timed_out", "Merge request deadline expired.");
+      }
+    };
+    assertWithinDeadline();
+    const ref = parseGitLabMrUrl(params.pullRequest);
+    if (!ref) throw new Error("Could not identify the GitLab merge request before merging.");
+    const canonicalUrl = `https://${ref.host}/${ref.owner}/${ref.repo}/-/merge_requests/${ref.number}`;
+    params.assertCanMerge?.(canonicalUrl);
+    const run = async (): Promise<ThreadPullRequestMergeResult> => {
+      assertWithinDeadline();
+      const project = `${ref.owner}/${ref.repo}`;
+      const prefix = `projects/${encodeURIComponent(project)}`;
+      const label = `!${ref.number}`;
+      const mr = await this.readApi<GitLabMrPayload & {
+        target_project_id?: number;
+        source_project_id?: number;
+      }>(ref.host, `${prefix}/merge_requests/${ref.number}`, signal);
+      assertWithinDeadline();
+      const mrUrl = typeof mr.web_url === "string" && parseGitLabMrUrl(mr.web_url) ? mr.web_url : canonicalUrl;
+      if (mr.state === "merged") {
+        return { summary: `Merge request ${label} was already merged`, mergedUrl: mrUrl, alreadyMerged: true };
+      }
+      if (mr.state !== "opened") {
+        throw new Error(`Merge request ${label} is not open.`);
+      }
+      if (mr.user?.can_merge === false) {
+        throw new Error(`You do not have permission to merge ${label}.`);
+      }
+      if (params.checkStackOrder) {
+        const base = mr.target_branch?.trim();
+        if (!base) throw new ForgeReadError("unavailable", `Could not confirm the base of merge request ${label}.`);
+        await assertStackMergeAllowed({
+          repository: { provider: "gitlab", host: ref.host, owner: ref.owner, repo: ref.repo },
+          catalogs: [],
+          candidate: { number: ref.number, base },
+          readMerged: async () => false,
+          findParent: async (branch) => {
+            const query = new URLSearchParams({
+              source_branch: branch, state: "all", order_by: "updated_at", sort: "desc", per_page: "100",
+            });
+            const rows = await this.readApi<Array<GitLabMrPayload & { source_project_id?: number }>>(
+              ref.host, `${prefix}/merge_requests?${query}`, signal,
+            );
+            const childCreated = Date.parse(mr.created_at ?? "");
+            const parent = Array.isArray(rows)
+              ? rows.find((row) => (row.state === "opened"
+                || (row.state === "merged" && Date.parse(row.merged_at ?? "") >= childCreated))
+                && row.source_branch === branch
+                && row.source_project_id !== undefined
+                && row.source_project_id === mr.target_project_id)
+              : undefined;
+            return parent?.iid;
+          },
+        });
+        assertWithinDeadline();
+      }
+      params.assertCanMerge?.(mrUrl);
+      const sha = mr.sha?.trim() || undefined;
+      if (await this.mergeTrainsEnabled(ref.host, project) === true) {
+        const car = await this.readMergeTrainCar(ref.host, project, ref.number);
+        const current = gitlabMergeTrainStatus({
+          lifecycle: "open",
+          enabled: true,
+          car: car ? { status: car.status ?? null, createdAt: car.created_at ?? null } : null,
+        });
+        if (isMergeQueueActive(current)) {
+          return {
+            queued: true,
+            summary: `${label} is already on the merge train · ${describeMergeQueueState(current) ?? "queued"}`,
+          };
+        }
+        const waitForPipeline = mr.head_pipeline?.status !== "success";
+        await this.writeApi(ref.host, `${prefix}/merge_trains/merge_requests/${ref.number}`, "POST", {
+          ...(sha ? { sha } : {}),
+          ...(waitForPipeline ? { auto_merge: true } : {}),
+        }, signal);
+        return {
+          queued: true,
+          summary: waitForPipeline
+            ? `Auto-merge on for ${label}: GitLab adds it to the merge train when its pipeline passes`
+            : `Added ${label} to the merge train`,
+        };
+      }
+      if (params.method === "rebase") {
+        throw new Error("GitLab merges with the project's merge method. Use merge or squash.");
+      }
+      const result = await this.writeApi<{ state?: string; web_url?: string }>(
+        ref.host,
+        `${prefix}/merge_requests/${ref.number}/merge`,
+        "PUT",
+        { ...(sha ? { sha } : {}), squash: params.method === "squash" },
+        signal,
+      );
+      const mergedUrl = typeof result?.web_url === "string" && parseGitLabMrUrl(result.web_url)
+        ? result.web_url : mrUrl;
+      if (result?.state === "merged") {
+        return {
+          mergedUrl,
+          summary: `${params.method === "squash" ? "Squash-merged" : "Merged"} ${label}`,
+        };
+      }
+      return { queued: true, summary: `GitLab accepted the merge of ${label}` };
+    };
+    try {
+      return params.thread && observeGitLabThreadMerge
+        ? await observeGitLabThreadMerge(params.thread, canonicalUrl, run)
+        : await run();
+    } catch (error) {
+      assertWithinDeadline();
+      throw error;
     }
   }
 
@@ -733,9 +915,14 @@ export class GitLabPrFetcher {
     }
   }
 
-  private async readMergeTrain(ref: GitLabRef, pr: PrSummary, poll?: GitLabPollRoute): Promise<PrSummary["mergeQueue"]> {
+  private async readMergeTrain(
+    ref: GitLabRef,
+    pr: PrSummary,
+    settings: GitLabProjectMergeSettings | undefined,
+    poll?: GitLabPollRoute,
+  ): Promise<PrSummary["mergeQueue"]> {
+    if (settings?.mergeTrainsEnabled !== true) return undefined;
     const project = `${ref.owner}/${ref.repo}`;
-    if (await this.mergeTrainsEnabled(ref.host, project, poll) !== true) return undefined;
     // A merged or closed MR is not polled again, and its train is over.
     const car = pr.lifecycleState === "open" ? await this.readMergeTrainCar(ref.host, project, ref.number, poll) : undefined;
     return gitlabMergeTrainStatus({
@@ -917,8 +1104,14 @@ export class GitLabPrFetcher {
       throw new Error("GitLab returned a different merge request identity.");
     }
     this.failures.delete(ref.host);
-    const mergeQueue = await this.readMergeTrain({ ...ref, owner: pr.org, repo: pr.repo }, pr, poll);
-    return mergeQueue ? { ...pr, mergeQueue } : pr;
+    const projectRef = { ...ref, owner: pr.org, repo: pr.repo };
+    const settings = await this.readProjectMergeSettings(projectRef.host, `${projectRef.owner}/${projectRef.repo}`, poll);
+    const mergeQueue = await this.readMergeTrain(projectRef, pr, settings, poll);
+    return {
+      ...pr,
+      ...(settings?.allowedMergeMethods ? { allowedMergeMethods: settings.allowedMergeMethods } : {}),
+      ...(mergeQueue ? { mergeQueue } : {}),
+    };
   }
 
   /** One MR read for merge details when a merge or close watch fires. */

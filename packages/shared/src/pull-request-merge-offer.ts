@@ -60,9 +60,10 @@ export type PullRequestMergeOffer =
 
 /**
  * The card's merge control, from the PR's status and the operator's
- * preferences. Only an open, ready, conflict-free GitHub PR is offered: the
- * operator's `gh` lands it, so a GitLab merge request is not. A PR already in
- * its queue has nothing to run.
+ * preferences. Only an open, ready, conflict-free GitHub PR or GitLab MR
+ * where the authenticated user is not known to lack merge permission is
+ * offered. A PR/MR already in its merge queue or merge train has nothing to
+ * run.
  */
 export function resolvePullRequestMergeOffer(input: {
   pr: PrSummary;
@@ -70,7 +71,8 @@ export function resolvePullRequestMergeOffer(input: {
   fallback?: ThreadTodoMergeMethod;
 }): PullRequestMergeOffer {
   const { pr } = input;
-  if (pullRequestUrlForge(pr.url) !== "github") return { kind: "none" };
+  if (!pullRequestUrlForge(pr.url)) return { kind: "none" };
+  if (pr.viewerCanMerge === false) return { kind: "none" };
   if (resolveLifecycleState(pr) !== "open") return { kind: "none" };
   if (pr.reviewState === "draft" || pr.state === "draft") return { kind: "none" };
   if (pr.mergeState === "conflicting") return { kind: "none" };

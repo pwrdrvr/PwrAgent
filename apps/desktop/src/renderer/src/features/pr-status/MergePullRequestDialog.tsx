@@ -130,7 +130,9 @@ export function MergePullRequestDialog(props: {
           {running ? (
             <span className="pr-merge-dialog__running" role="status">
               <PendingSpinner pairing="paired" size="sm" />
-              {offer.kind === "queue" ? "Adding to queue…" : "Merging…"}
+              {offer.kind === "queue"
+                ? offer.noun === "merge train" ? "Adding to merge train…" : "Adding to queue…"
+                : "Merging…"}
             </span>
           ) : null}
           {/* Never disabled: a disabled control drops focus out of the
@@ -147,7 +149,8 @@ export function MergePullRequestDialog(props: {
               onClick={merge}
             >
               {offer.kind === "queue"
-                ? stackPlan?.kind === "with_layers_below" ? `Add ${stackPlan.count} PRs to queue` : "Add to queue"
+                ? stackPlan?.kind === "with_layers_below" ? `Add ${stackPlan.count} PRs to queue`
+                  : offer.noun === "merge train" ? "Add to merge train" : "Add to queue"
                 : stackPlan?.kind === "with_layers_below" ? pullRequestMergeButtonLabel(method!, stackPlan)
                 : THREAD_TODO_MERGE_METHOD_LABELS[method!].verb}
             </button>

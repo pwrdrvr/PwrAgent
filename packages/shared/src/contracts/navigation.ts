@@ -730,6 +730,15 @@ export type PrSummary = {
    */
   allowedMergeMethods?: PrMergeMethod[];
   /**
+   * Whether the authenticated forge account has permission to merge this
+   * pull/merge request, read with the status poll (GitHub
+   * `baseRepository.viewerPermission` in WRITE/MAINTAIN/ADMIN; GitLab
+   * `user.can_merge` / `userPermissions.canMerge`). Absent from older builds,
+   * peers, cached rows before it existed, or when the forge omits it: treat
+   * absence as "not known", never as "cannot merge".
+   */
+  viewerCanMerge?: boolean;
+  /**
    * The PR's layer in one of GitHub's own stacks, read with the status poll.
    * GitHub keeps a layer in its stack after the layers below it merge and it
    * retargets to trunk, and merges it only through its asynchronous merge.

@@ -272,6 +272,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     pr.mergeQueue?.state,
     pr.mergeQueue?.kind,
     pr.allowedMergeMethods?.join(","),
+    pr.viewerCanMerge,
     pr.labels?.join(","),
   ].join("|");
   // A fresh build observation or a canceled watch changes the resolved wait
