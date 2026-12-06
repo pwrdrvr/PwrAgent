@@ -7,7 +7,7 @@ import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { canonicalWorktreePaths } from "./archive-worktree-references";
 
 /** What a change notification says about the identity's archive membership. */
-export type FleetChange = "archived" | "active" | "deleted" | "provider" | "overlay";
+export type FleetChange = "archived" | "active" | "deleted" | "provider" | "overlay" | "observed-active";
 
 export type FleetRow = {
   key: string;
