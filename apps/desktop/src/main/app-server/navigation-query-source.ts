@@ -142,12 +142,13 @@ function viewerOnlyNavigationEvent(method: string): boolean {
 export function stackIndexEventInvalidates(
   notification: { method: string; params?: unknown },
   prScope?: StackPrRelevanceScope,
+  federationLocalOnly?: boolean,
 ): boolean {
   if (viewerOnlyNavigationEvent(notification.method)
     || notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD) return false;
   if (notification.method === "navigation/invalidated") {
     const sourceMethod = (notification.params as { sourceMethod?: unknown } | undefined)?.sourceMethod;
-    if (sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+    if ((federationLocalOnly && sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD)
       || sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD) return false;
   }
   if (notification.method === "pullRequest/status/updated") {
@@ -176,7 +177,7 @@ function stackInputEpoch(registry: DesktopBackendRegistry): { value: number } | 
       && latest.version === navigationIndexVersion(registry, overlayStore, false)
       ? latest.prScope
       : undefined;
-    if (stackIndexEventInvalidates(event.notification, prScope)) {
+    if (stackIndexEventInvalidates(event.notification, prScope, event.federationLocalOnly)) {
       counter.value++;
       const sidebar = sidebarStackReads.get(registry);
       if (sidebar) {
@@ -625,11 +626,22 @@ export function subscribedThreadsMayReferencePullRequest(params: {
     return params.prKeys.some((key) => navigationPullRequestKeysMayMatch(candidate, key));
   }));
   const latestStacks = registry ? latestStackProjections.get(registry) : undefined;
+  const freshStacks = registry
+    && latestStacks
+    && latestStacks.overlayStore === overlayStore
+    && latestStacks.epoch === stackInputEpochs.get(registry)?.value
+    && latestStacks.version === navigationIndexVersion(registry, overlayStore, false)
+    ? latestStacks
+    : undefined;
   let hasStackParticipant = false;
   for (const ref of params.threads) {
     if (settled && live?.hasPublishedThread(ref)) {
       if (prListMatches(live.attachments(ref))) return true;
-      if (live.publishedRow(ref)?.stackMemberships?.length) hasStackParticipant = true;
+      const row = live.publishedRow(ref);
+      if (row && isStackCandidateThread(row)) {
+        if (!freshStacks) return true;
+        if (row.stackMemberships?.length) hasStackParticipant = true;
+      }
     } else {
       fallbackRefs.push(ref);
     }
@@ -639,15 +651,15 @@ export function subscribedThreadsMayReferencePullRequest(params: {
     for (const prs of batches) {
       if (prListMatches(prs)) return true;
     }
+    if (!freshStacks) return true;
   }
-  if (!hasStackParticipant && latestStacks?.stacks.length) {
+  if (!hasStackParticipant && freshStacks?.stacks.length) {
     const selectedKeys = new Set(params.threads.map((ref) => buildThreadIdentityKey(ref.backend, ref.threadId)));
-    hasStackParticipant = latestStacks.stacks.some((stack) =>
+    hasStackParticipant = freshStacks.stacks.some((stack) =>
       stack.layers.some((layer) => layer.thread && selectedKeys.has(layer.thread.key)));
   }
   if (hasStackParticipant) {
-    const scope = latestStacks?.overlayStore === overlayStore ? latestStacks.prScope : undefined;
-    if (params.prKeys.some((prKey) => pullRequestStatusEventRelevant({ prKey }, scope))) return true;
+    if (params.prKeys.some((prKey) => pullRequestStatusEventRelevant({ prKey }, freshStacks?.prScope))) return true;
   }
   return false;
 }
@@ -740,11 +752,11 @@ async function readNavigationQueryIndex(
       // attachments. The page reads those statuses from the live registry.
       const viewerEvent = viewerOnlyNavigationEvent(event.notification.method);
       if (event.notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD) return;
-      if (event.notification.method === "navigation/invalidated" && event.federationLocalOnly
+      if (!params.viewer && event.notification.method === "navigation/invalidated" && event.federationLocalOnly
         && (event.notification.params as { sourceMethod?: unknown } | undefined)?.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) {
         return;
       }
-      if ((params.includeStacks ? stackIndexEventInvalidates(event.notification, stackPrScope)
+      if ((params.includeStacks ? stackIndexEventInvalidates(event.notification, stackPrScope, event.federationLocalOnly)
         : !viewerEvent
           && event.notification.method !== "pullRequest/status/updated"
           && navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params))
@@ -1291,11 +1303,19 @@ async function readActiveNavigationStacks(
     }
   });
   let unsubscribe: (() => void) | undefined = registry.onEvent?.((event) => {
-    if (stackIndexEventInvalidates(event.notification)) release();
+    if (stackIndexEventInvalidates(event.notification, undefined, event.federationLocalOnly)) release();
   });
   read.signal.addEventListener("abort", release, { once: true });
   activeStackReads.set(key, { work: read, canHandOff });
   return await read.read({ signal });
+}
+
+function isStackCandidateThread(thread: NavigationThreadSummary): boolean {
+  return !thread.federation && Boolean(
+    thread.linkedDirectories?.some((directory) =>
+      directory.gitBranch || directory.worktreePath || directory.repositoryKey)
+    || ((thread.observedGitBranch || thread.gitBranch) && thread.linkedDirectories?.length),
+  );
 }
 
 async function projectNavigationStacks(
@@ -1317,11 +1337,9 @@ async function projectNavigationStacks(
     if (repo) repositories.add(repo);
   };
   const inSettled = navigationSettledThreadResolver({ threads });
-  const candidates = threads.filter((thread) => !thread.federation
-    && (!inSettled(thread) || detailRef?.backend === thread.source && detailRef.threadId === thread.id)
-    && (thread.linkedDirectories?.some((directory) =>
-    directory.gitBranch || directory.worktreePath || directory.repositoryKey)
-    || ((thread.observedGitBranch || thread.gitBranch) && thread.linkedDirectories?.length)));
+  const candidates = threads.filter((thread) =>
+    (!inSettled(thread) || detailRef?.backend === thread.source && detailRef.threadId === thread.id)
+    && isStackCandidateThread(thread));
   if (!candidates.length) {
     return { projection: undefined, prScope: { prKeys, repositories } };
   }

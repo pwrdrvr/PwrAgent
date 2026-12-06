@@ -21,6 +21,7 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 
 const mocks = vi.hoisted(() => ({
   profileStore: undefined as SqliteOverlayStore | undefined,
+  registry: undefined as DesktopBackendRegistry | undefined,
   messaging: {
     findActiveBindings: vi.fn(async (): Promise<MessagingBindingRecord[]> => []),
     findActiveBindingsForThread: vi.fn(async (): Promise<MessagingBindingRecord[]> => []),
@@ -29,6 +30,12 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../storage/desktop-overlay-store", () => ({
   getDesktopOverlayStore: () => mocks.profileStore,
+}));
+vi.mock("../app-server/backend-registry", () => ({
+  getDesktopBackendRegistry: () => {
+    if (!mocks.registry) throw new Error("No test registry configured");
+    return mocks.registry;
+  },
 }));
 vi.mock("../messaging/desktop-messaging-store", () => ({
   getDesktopMessagingStore: () => mocks.messaging,
@@ -47,6 +54,7 @@ import {
   loadLocalNavigationQueryIndex,
   loadSidebarNavigationQueryIndex,
   stackIndexEventInvalidates,
+  subscribedThreadsMayReferencePullRequest,
 } from "../app-server/navigation-query-source";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { StackReader, StackReadObservation } from "../stacks/stack-reader";
@@ -82,6 +90,36 @@ function makePr(number: number, state: PrSummary["state"] = "pending", repo = "p
     state,
     url: `https://github.com/${repo}/pull/${number}`,
   };
+}
+
+function createTestRegistry(
+  rows: readonly NavigationThreadSummary[],
+  options?: { onList?: () => void },
+): { registry: DesktopBackendRegistry; listeners: Set<(event: AgentEvent) => void> } {
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const registry = {
+    onEvent: (listener: (event: AgentEvent) => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    publishLocalEvent: async (event: AgentEvent) => {
+      for (const listener of listeners) listener(event);
+    },
+    listThreads: async () => {
+      options?.onList?.();
+      return rows.map((row) => ({ ...row }));
+    },
+    getCachedThread: (_backend: unknown, id: string) => rows.find((row) => row.id === id),
+    getStartupProviderRefreshStatus: () => ({ state: "idle" as const }),
+    isIncompleteThreadList: () => false,
+    getNavigationInputRequestThreadKeys: () => new Set<string>(),
+    withNavigationSubAgentActivity: <T>(items: T) => items,
+    hydrateThreadGitWorkingStates: <T>(items: T) => items,
+    withNavigationPrimaryGitRepositories: <T>(items: T) => items,
+    reconcileSqliteNavigationThreads: async <T>(items: T) => items,
+    canonicalizeNavigationPullRequests: async (prs: PrSummary[]) => prs,
+  } as unknown as DesktopBackendRegistry;
+  return { registry, listeners };
 }
 
 async function settleMicrotasks(turns = 80): Promise<void> {
@@ -173,6 +211,15 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
           JSON.stringify({ backend: row.source, threadId: row.id, prs: row.prs }),
         );
       }
+
+      const { registry: ownerRegistry } = createTestRegistry(rows);
+      mocks.registry = ownerRegistry;
+      await loadLocalNavigationQueryIndex({
+        backend: "all",
+        callerReason: "mbt-seed-stacks",
+        includeStacks: true,
+        registry: ownerRegistry,
+      });
 
       const owner = new DesktopFederationRuntime() as unknown as {
         localInstanceId: string;
@@ -428,6 +475,7 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
         }
       } finally {
         for (const viewer of viewers) viewer.cache.dispose();
+        mocks.registry = undefined;
         mocks.profileStore = undefined;
         db.close();
       }
@@ -452,6 +500,14 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
         JSON.stringify({ backend: row.source, threadId: row.id, prs: row.prs }),
       );
     }
+    const { registry: ownerRegistry } = createTestRegistry(rows);
+    mocks.registry = ownerRegistry;
+    await loadLocalNavigationQueryIndex({
+      backend: "all",
+      callerReason: "counterexample-seed-stacks",
+      includeStacks: true,
+      registry: ownerRegistry,
+    });
     const owner = new DesktopFederationRuntime() as unknown as {
       localInstanceId: string;
       router: FederationRouter;
@@ -555,24 +611,165 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
       expect(requests).toBe(0);
     } finally {
       cache.dispose();
+      mocks.registry = undefined;
       mocks.profileStore = undefined;
       db.close();
     }
   });
 
-  it("classifies row-only thread methods and ignores local live-index reconciliation in stack invalidation", () => {
+  it("classifies row-only thread methods and ignores only federationLocalOnly live-index reconciliation in stack invalidation", () => {
     expect(navigationInvalidationMayChangeMembership("thread/acpRuntime/updated")).toBe(false);
     expect(navigationInvalidationMayChangeMembership("thread/rewound")).toBe(false);
     expect(navigationInvalidationMayChangeMembership("thread/codexEnvironment/updated")).toBe(false);
     expect(navigationInvalidationMayChangeMembership("thread/codexInvalidIdRecovery/updated")).toBe(false);
     expect(navigationInvalidationMayChangeMembership("thread/automations/updated")).toBe(false);
 
+    // Non-local liveIndex/reconciled represents a real unannounced provider/geometry change and must invalidate stacks.
     expect(stackIndexEventInvalidates({
       method: "navigation/invalidated",
       params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
-    })).toBe(false);
+    })).toBe(true);
+    // Viewer-local / no-op federationLocalOnly liveIndex/reconciled must not trigger redundant stack rebuilds.
+    expect(stackIndexEventInvalidates({
+      method: "navigation/invalidated",
+      params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
+    }, undefined, true)).toBe(false);
     expect(safeNavigationDiagnosticTrigger(NAVIGATION_LIVE_INDEX_RECONCILED_METHOD))
       .toBe(NAVIGATION_LIVE_INDEX_RECONCILED_METHOD);
+  });
+
+  it("conservatively forwards PR updates when stack projections are absent or stale and filters once fresh", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    mocks.profileStore = overlayStore;
+    const threads = [
+      makeThread("git-thread", {
+        gitBranch: "feat-1",
+        linkedDirectories: [{ id: "dir-1", path: "/repo/wt", label: "wt", kind: "local", worktreePath: "/repo/wt", gitBranch: "feat-1" }],
+      }),
+      makeThread("plain-thread", { linkedDirectories: [] }),
+    ];
+    const { registry, listeners } = createTestRegistry(threads);
+    mocks.registry = registry;
+
+    try {
+      // 1. Headless Outpost / pre-enrichment: neither live nor latestStackProjections exists.
+      expect(subscribedThreadsMayReferencePullRequest({
+        registry,
+        threads: [{ backend: "codex", threadId: "git-thread" }],
+        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+      })).toBe(true);
+
+      // 2. Settled LiveNavigationIndex without stack projection: plain non-Git threads filter out,
+      // while Git-bearing stack candidates still conservatively return true.
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const index = await loadSidebarNavigationQueryIndex({ backend: "all", callerReason: "test-sidebar", registry });
+        if (index.coverage?.state === "complete") break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      expect(subscribedThreadsMayReferencePullRequest({
+        registry,
+        threads: [{ backend: "codex", threadId: "plain-thread" }],
+        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+      })).toBe(false);
+      expect(subscribedThreadsMayReferencePullRequest({
+        registry,
+        threads: [{ backend: "codex", threadId: "git-thread" }],
+        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+      })).toBe(true);
+
+      // 3. Once a fresh stack projection completes, non-stack Git threads filter out unrelated PRs.
+      await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "test-stacks", includeStacks: true, registry });
+      expect(subscribedThreadsMayReferencePullRequest({
+        registry,
+        threads: [{ backend: "codex", threadId: "git-thread" }],
+        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+      })).toBe(false);
+
+      // 4. After a stack-invalidating event makes latestStackProjections stale, Git-bearing threads
+      // return to conservative forwarding until the next projection completes.
+      for (const listener of listeners) {
+        listener({
+          backend: "codex",
+          notification: { method: "thread/started", params: { thread: { id: "new-thread" } } },
+        } as AgentEvent);
+      }
+      expect(subscribedThreadsMayReferencePullRequest({
+        registry,
+        threads: [{ backend: "codex", threadId: "git-thread" }],
+        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+      })).toBe(true);
+    } finally {
+      mocks.registry = undefined;
+      mocks.profileStore = undefined;
+      db.close();
+    }
+  });
+
+  it("still invalidates viewer projections on federationLocalOnly liveIndex/reconciled while keeping owner-only reads cached", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    mocks.profileStore = overlayStore;
+    const threads = [makeThread("t1", { linkedDirectories: [] })];
+    let listCalls = 0;
+    const { registry, listeners } = createTestRegistry(threads, {
+      onList: () => { listCalls++; },
+    });
+    mocks.registry = registry;
+
+    try {
+      const viewerSource = {};
+      let viewerProjects = 0;
+      await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-read", registry });
+      await loadLocalNavigationQueryIndex({
+        backend: "all",
+        callerReason: "viewer-read",
+        registry,
+        viewer: {
+          source: viewerSource,
+          project: async (index) => {
+            viewerProjects++;
+            return index;
+          },
+        },
+      });
+      const initialListCalls = listCalls;
+      expect(viewerProjects).toBe(1);
+
+      for (const listener of listeners) {
+        listener({
+          backend: "codex",
+          federationLocalOnly: true,
+          notification: {
+            method: "navigation/invalidated",
+            params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
+          },
+        } as AgentEvent);
+      }
+
+      // Owner-only read remains cached (no extra provider list call).
+      await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-read-2", registry });
+      expect(listCalls).toBe(initialListCalls);
+
+      // Viewer projection was invalidated and runs its projection again.
+      await loadLocalNavigationQueryIndex({
+        backend: "all",
+        callerReason: "viewer-read-2",
+        registry,
+        viewer: {
+          source: viewerSource,
+          project: async (index) => {
+            viewerProjects++;
+            return index;
+          },
+        },
+      });
+      expect(viewerProjects).toBe(2);
+    } finally {
+      mocks.registry = undefined;
+      mocks.profileStore = undefined;
+      db.close();
+    }
   });
 
   it("reuses a settled LiveNavigationIndex snapshot for owner group-members reads without rebuilding SQLite while preserving archive display demand", async () => {
@@ -668,8 +865,14 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
     onTestFinished(() => { vi.unstubAllEnvs(); });
 
     // Simulate a user ~/.gitconfig with an includeIf pattern that causes
-    // configCanVaryAcrossWorktrees() to decline roster admission.
-    await writeFile(path.join(home, ".gitconfig"), '[includeIf "gitdir:~/other/"]\n\tpath = ~/.gitconfig-other\n');
+    // configCanVaryAcrossWorktrees() to decline roster admission, plus a
+    // conditional onbranch target file that is FALSE at the `main` seed.
+    const topicExtraPath = path.join(home, "topic-extra.gitconfig");
+    await writeFile(topicExtraPath, "# valid conditional include target\n");
+    await writeFile(
+      path.join(home, ".gitconfig"),
+      '[includeIf "gitdir:~/other/"]\n\tpath = ~/.gitconfig-other\n[includeIf "onbranch:topic"]\n\tpath = topic-extra.gitconfig\n',
+    );
     await writeFile(path.join(home, "invalid-config"), "[broken config\n");
 
     initGitRepo(primary);
@@ -726,7 +929,42 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
     expect(postTtl.result.stacks[0]?.layers[0]?.thread?.key).toBe("codex:wt-0");
     expect(postTtl.launched.filter((verb) => verb === "rev-parse").length).toBeLessThanOrEqual(4);
 
-    // Soundness oracle: editing ~/.gitconfig to break branch `topic` via onbranch include
+    // Soundness oracle 1: editing ONLY the conditionally included target file
+    // (`topic-extra.gitconfig`, whose `onbranch:topic` condition is FALSE at the
+    // `primary` seed on `main`) without touching `~/.gitconfig` must invalidate
+    // immediately (within TTL!) and agree with live Git!
+    now += 1_000;
+    await writeFile(topicExtraPath, "[broken conditional target\n");
+    const brokenTarget = await readSidebar();
+    expect(brokenTarget.result.stacks[0]?.layers[0]?.thread?.key).toBeUndefined();
+
+    // Restoring the conditionally included target file must restore binding immediately!
+    now += 1_000;
+    await writeFile(topicExtraPath, "# valid conditional include target\n");
+    const restoredTarget = await readSidebar();
+    expect(restoredTarget.result.stacks[0]?.layers[0]?.thread?.key).toBe("codex:wt-0");
+
+    // Seed-order invariance oracle: visiting worktree-0 (`topic`, where the onbranch
+    // include matches) as the seed instead of `primary` (`main`, where it does not)
+    // must keep the same seed-independent declined config key and reuse cached checkouts!
+    now += 1_000;
+    const topicFirstOffset = starts.mock.calls.length;
+    const topicFirst = await reader.read(
+      [...worktrees.map((wt, i) => gitRow(wt, `wt-${i}`, i === 0 ? "topic" : `wt-${i}`)), gitRow(primary, "primary", "main")],
+      [],
+      undefined,
+      undefined,
+      new StackReadObservation({}, { source: "sidebar" }),
+    );
+    const topicFirstRevParses = starts.mock.calls
+      .slice(topicFirstOffset)
+      .filter(([, args, purpose]) => purpose === "stack-checkout" && args[0] === "rev-parse");
+    expect(topicFirst.stacks[0]?.layers[0]?.thread?.key).toBe("codex:wt-0");
+    // Only the new seed (plus primary if uncached as previous seed) runs rev-parse;
+    // the remaining 7 linked worktrees stay cached without thrashing!
+    expect(topicFirstRevParses.length).toBeLessThanOrEqual(2);
+
+    // Soundness oracle 2: editing ~/.gitconfig to break branch `topic` via onbranch include
     // must invalidate immediately (within TTL!) and agree with live Git!
     now += 1_000;
     await writeFile(
@@ -825,6 +1063,60 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
       await settleMicrotasks(40);
       expect(notifications).toHaveLength(1);
       expect(notifications[0]?.options?.localOnly).toBe(true);
+
+      // 4. When an unannounced gap discovers a real owner change after a scoped
+      // incomplete-coverage fallback, unannouncedGap is preserved and notifies localOnly: false.
+      notifications.length = 0;
+      let scopedCall = 0;
+      const scopedLive = new LiveNavigationIndex({
+        backend: "all",
+        version: () => "v0",
+        changedKeys: () => undefined,
+        sqlite: async (rows) => rows,
+        list: async (scope) => {
+          scopedCall++;
+          if (scope === "codex") {
+            return {
+              rows: [makeThread("a", { linkedDirectories: [] })],
+              coverage: { state: "degraded" as const, failedProviders: 1 },
+            };
+          }
+          return {
+            rows: scopedCall >= 3
+              ? [makeThread("a", { linkedDirectories: [] }), makeThread("c", { linkedDirectories: [] })]
+              : [makeThread("a", { linkedDirectories: [] })],
+            coverage: { state: "complete" },
+          };
+        },
+        join: async (rows, coverage) => ({
+          threads: rows.map((row) => ({ ...row, inbox: { inInbox: false } })),
+          directories: [],
+          coverage,
+        }),
+        cached: () => undefined,
+        projectRows: async (rows) => rows.map((row) => ({ ...row, inbox: { inInbox: false } })),
+        directories: async () => ({ directories: [] }),
+        inputKeys: () => new Set(),
+        notify: (row, options) => {
+          notifications.push({ row, options });
+        },
+        failed: (error) => { throw error; },
+      });
+      try {
+        await scopedLive.read();
+        notifications.length = 0;
+        scopedLive.event({
+          backend: "codex",
+          notification: { method: "navigation/providerThreads/refreshed", params: { backend: "codex", failedProviders: 1 } },
+        } as AgentEvent);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await settleMicrotasks(40);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await settleMicrotasks(40);
+        expect(notifications.some((entry) => entry.options?.localOnly === false)).toBe(true);
+      } finally {
+        scopedLive.close();
+      }
     } finally {
       live.close();
     }

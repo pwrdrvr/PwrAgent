@@ -156,7 +156,7 @@ type CheckoutIdentity = NonNullable<Awaited<ReturnType<ReturnType<typeof createS
 type WorktreeRoster = { seed: Checkout; roots: ReadonlySet<string>; configVersion: string; remoteCandidates: string[] };
 type WorktreeInventoryOutcome =
   | { status: "ready"; roster: WorktreeRoster }
-  | { status: "declined"; configVersion: string }
+  | { status: "declined"; configVersion?: string }
   | { status: "unavailable" };
 type RosterMember = { roster: WorktreeRoster; gitDir: string };
 type RegisteredWorktrees = {
@@ -165,11 +165,47 @@ type RegisteredWorktrees = {
   ready?: WorktreeRoster;
 };
 
-function configCanVaryAcrossWorktrees(config: string, commonDir: string): boolean {
+type EffectiveConfig = {
+  raw: string;
+  settings: string[];
+  origins: Set<string>;
+  firstSystemOrigin?: string;
+  allFileOrigins: boolean;
+};
+
+function parseEffectiveConfig(cwd: string, stdout: string): EffectiveConfig | undefined {
+  const records = stdout.split("\0");
+  if (records.pop() !== "" || records.length % 3 !== 0) return undefined;
+  const settings: string[] = [];
+  const origins = new Set<string>();
+  let firstSystemOrigin: string | undefined;
+  let allFileOrigins = true;
+  for (let index = 0; index < records.length; index += 3) {
+    const scope = records[index]!;
+    const origin = records[index + 1]!;
+    const setting = records[index + 2]!;
+    settings.push(setting);
+    if (origin.startsWith("file:")) {
+      const target = origin.slice("file:".length);
+      if (!target || /[\r\n\uFFFD]/.test(target)) {
+        allFileOrigins = false;
+      } else {
+        const resolved = path.resolve(cwd, target);
+        origins.add(resolved);
+        if (scope === "system" && !firstSystemOrigin) firstSystemOrigin = resolved;
+      }
+    } else {
+      allFileOrigins = false;
+    }
+  }
+  return { raw: stdout, settings, origins, firstSystemOrigin, allFileOrigins };
+}
+
+function configCanVaryAcrossWorktrees(settings: readonly string[], commonDir: string): boolean {
   // Standard linked worktrees have canonical Git directories immediately
   // below this path. Compare conservatively across both gitdir case modes.
   const adminPrefix = path.join(commonDir, "worktrees").split(path.sep).join("/").toLowerCase() + "/";
-  return config.split("\0").some((setting) => {
+  return settings.some((setting) => {
     const key = setting.split("\n", 1)[0];
     // The extension permits a worktree config file. Each registered member,
     // including the seed, has independently proved that file is absent.
@@ -185,17 +221,25 @@ function configCanVaryAcrossWorktrees(config: string, commonDir: string): boolea
 }
 
 async function readEffectiveConfig(cwd: string, demand: PrMetadataDemand, origin: CheckoutOrigin,
-  operation: "roster-config" | "roster-recheck" = "roster-config"): Promise<string> {
-  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, { origin, operation, pathClass: "root" });
+  operation: "roster-config" | "roster-recheck" = "roster-config"): Promise<EffectiveConfig> {
+  const stdout = await git(
+    cwd,
+    ["config", "--includes", "--show-scope", "--show-origin", "--null", "--list"],
+    demand,
+    { origin, operation, pathClass: "root" },
+  );
+  const parsed = parseEffectiveConfig(cwd, stdout);
+  if (!parsed) throw new Error("Malformed git config output");
+  return parsed;
 }
 
-function effectiveConfigVersion(config: string): string {
-  return createHash("sha256").update(config).digest("hex");
+function effectiveConfigVersion(config: EffectiveConfig): string {
+  return createHash("sha256").update(config.raw).digest("hex");
 }
 
-function rosterRemoteCandidates(config: string): string[] {
+function rosterRemoteCandidates(settings: readonly string[]): string[] {
   const names = new Set<string>();
-  for (const setting of config.split("\0")) {
+  for (const setting of settings) {
     const name = /^remote\.(.+)\.[^.]+$/.exec(setting.split("\n", 1)[0])?.[1];
     if (name) names.add(name);
   }
@@ -421,8 +465,14 @@ export class StackReadObservation {
       // conditional directives even when their target is disabled at the seed.
       const config = await readEffectiveConfig(checkout.root, demand, this);
       const configVersion = effectiveConfigVersion(config);
-      if (configCanVaryAcrossWorktrees(config, before.commonDir)) {
-        outcome = { status: "declined", configVersion };
+      if (configCanVaryAcrossWorktrees(config.settings, before.commonDir)) {
+        const declinedConfigVersion = await witnessDeclinedRosterConfigVersion(
+          before.commonDir,
+          this.hints.gitEnvironmentVersion(),
+          config,
+          demand,
+        );
+        outcome = { status: "declined", configVersion: declinedConfigVersion };
       } else {
         const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, { origin: this, operation: "roster-list", pathClass: "root" });
         const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
@@ -431,7 +481,7 @@ export class StackReadObservation {
         if (roots.has(checkout.root)) {
           outcome = {
             status: "ready",
-            roster: { seed: checkout, roots, configVersion, remoteCandidates: rosterRemoteCandidates(config) },
+            roster: { seed: checkout, roots, configVersion, remoteCandidates: rosterRemoteCandidates(config.settings) },
           };
         }
       }
@@ -1045,44 +1095,116 @@ function parseGlobalConfigIncludeTargets(
   return targets;
 }
 
+async function collectWitnessedConfigFiles(
+  initialPaths: readonly string[],
+  homeDir: string | undefined,
+  signal: AbortSignal,
+): Promise<Map<string, string> | undefined> {
+  const witnessed = new Map<string, string>();
+  const queue: { configPath: string; depth: number }[] = [...new Set(initialPaths.map((target) => path.resolve(target)))]
+    .sort()
+    .map((configPath) => ({ configPath, depth: 0 }));
+  while (queue.length) {
+    signal.throwIfAborted();
+    const { configPath, depth } = queue.shift()!;
+    if (witnessed.has(configPath)) continue;
+    if (witnessed.size >= MAX_WITNESSED_GLOBAL_CONFIG_FILES) return undefined;
+    const version = await followedFileOrMissingVersion(configPath, signal);
+    if (!version) return undefined;
+    witnessed.set(configPath, version);
+    if (version === "missing") continue;
+    let text: string;
+    try {
+      const info = await stat(configPath, { bigint: true });
+      if (!info.isFile() || info.size > MAX_WITNESSED_CONFIG_BYTES || catalogVersion(info) !== version) return undefined;
+      text = await readFile(configPath, "utf8");
+      const after = await stat(configPath, { bigint: true });
+      if (!after.isFile() || catalogVersion(after) !== version) return undefined;
+    } catch {
+      return undefined;
+    }
+    const includes = parseGlobalConfigIncludeTargets(text, configPath, homeDir);
+    if (!includes) return undefined;
+    if (includes.length && depth >= MAX_WITNESSED_GLOBAL_INCLUDE_DEPTH) return undefined;
+    for (const target of [...new Set(includes.map((entry) => path.resolve(entry)))].sort()) {
+      if (!witnessed.has(target)) queue.push({ configPath: target, depth: depth + 1 });
+    }
+  }
+  return witnessed;
+}
+
 async function witnessGlobalConfigFiles(
   initialPaths: readonly string[],
   homeDir: string | undefined,
   hash: ReturnType<typeof createHash>,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const visited = new Set<string>();
-  const queue: { configPath: string; depth: number }[] = [...initialPaths]
-    .sort()
-    .map((configPath) => ({ configPath, depth: 0 }));
-  while (queue.length) {
-    signal.throwIfAborted();
-    const { configPath, depth } = queue.shift()!;
-    if (visited.has(configPath)) continue;
-    if (visited.size >= MAX_WITNESSED_GLOBAL_CONFIG_FILES) return false;
-    visited.add(configPath);
-    const version = await followedFileOrMissingVersion(configPath, signal);
-    if (!version) return false;
+  const witnessed = await collectWitnessedConfigFiles(initialPaths, homeDir, signal);
+  if (!witnessed) return false;
+  for (const [configPath, version] of [...witnessed.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
     hash.update(`gcfg:${configPath}=${version}\0`);
-    if (version === "missing") continue;
-    let text: string;
-    try {
-      const info = await stat(configPath, { bigint: true });
-      if (!info.isFile() || info.size > MAX_WITNESSED_CONFIG_BYTES || catalogVersion(info) !== version) return false;
-      text = await readFile(configPath, "utf8");
-      const after = await stat(configPath, { bigint: true });
-      if (!after.isFile() || catalogVersion(after) !== version) return false;
-    } catch {
-      return false;
-    }
-    const includes = parseGlobalConfigIncludeTargets(text, configPath, homeDir);
-    if (!includes) return false;
-    if (includes.length && depth >= MAX_WITNESSED_GLOBAL_INCLUDE_DEPTH) return false;
-    for (const target of [...new Set(includes)].sort()) {
-      if (!visited.has(target)) queue.push({ configPath: target, depth: depth + 1 });
-    }
   }
   return true;
+}
+
+function normalizeOriginKey(target: string): string {
+  return process.platform === "win32" ? target.toLowerCase() : target;
+}
+
+/**
+ * Compute a seed-independent config witness when roster admission declines due
+ * to conditional includes or worktree-varying config. Witnesses every root
+ * config file and every declared `[include]` / `[includeIf]` target file
+ * regardless of whether the condition matched at the seed worktree, and fails
+ * closed if any Git-observed origin is outside the witnessed graph.
+ */
+async function witnessDeclinedRosterConfigVersion(
+  commonDir: string,
+  envVersion: string | undefined,
+  config: EffectiveConfig,
+  demand: PrMetadataDemand,
+): Promise<string | undefined> {
+  if (!envVersion || !config.allFileOrigins) return undefined;
+  return await runPrMetadataFileProbe(async (signal) => {
+    const env = process.env;
+    const rootPaths = new Set<string>([path.join(commonDir, "config")]);
+    if (config.firstSystemOrigin) rootPaths.add(config.firstSystemOrigin);
+    if (env.HOME) {
+      rootPaths.add(path.join(env.HOME, ".gitconfig"));
+      rootPaths.add(path.join(env.HOME, ".config", "git", "config"));
+    }
+    if (env.USERPROFILE) {
+      rootPaths.add(path.join(env.USERPROFILE, ".gitconfig"));
+      rootPaths.add(path.join(env.USERPROFILE, ".config", "git", "config"));
+    }
+    if (env.XDG_CONFIG_HOME) rootPaths.add(path.join(env.XDG_CONFIG_HOME, "git", "config"));
+    const homeDir = env.HOME || env.USERPROFILE;
+    const witnessed = await collectWitnessedConfigFiles([...rootPaths], homeDir, signal);
+    if (!witnessed) return undefined;
+
+    const covered = new Set<string>();
+    for (const [configPath, version] of witnessed) {
+      covered.add(normalizeOriginKey(configPath));
+      if (version !== "missing") {
+        const canonical = await realpath(configPath).catch(() => undefined);
+        if (canonical) covered.add(normalizeOriginKey(canonical));
+      }
+    }
+    for (const origin of config.origins) {
+      signal.throwIfAborted();
+      if (covered.has(normalizeOriginKey(origin))) continue;
+      const canonical = await realpath(origin).catch(() => undefined);
+      if (!canonical || !covered.has(normalizeOriginKey(canonical))) return undefined;
+    }
+
+    const hash = createHash("sha256");
+    hash.update(JSON.stringify([envVersion, commonDir]));
+    hash.update("\0");
+    for (const [configPath, version] of [...witnessed.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
+      hash.update(`dcfg:${configPath}=${version}\0`);
+    }
+    return hash.digest("hex");
+  }, demand);
 }
 
 async function witnessLooseRefsTree(

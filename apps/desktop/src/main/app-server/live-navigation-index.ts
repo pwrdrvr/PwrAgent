@@ -622,6 +622,7 @@ export class LiveNavigationIndex {
     this.background = Promise.withResolvers<void>();
     this.pending = Promise.resolve().then(() => this.drain()).catch((error: unknown) => {
       this.needsRetry = true;
+      this.unannouncedGap = true;
       throw error;
     }).finally(() => {
       // Only a successful initial publication with verification still queued
@@ -688,7 +689,10 @@ export class LiveNavigationIndex {
         const patch: RowPatch = { rows: new Map(), directories: new Map() };
         index = this.publishRowPatch(await this.apply(index, changes, patch), patch);
         // A scoped success cannot certify coverage of another provider.
-        if (observed.coverage?.state !== "complete" || index.coverage?.state !== "complete") this.gaps.add(this.source.backend);
+        if (observed.coverage?.state !== "complete" || index.coverage?.state !== "complete") {
+          this.gaps.add(this.source.backend);
+          this.unannouncedGap = true;
+        }
       }
     } else if (!index || gaps.length) {
       const scopes = !index || gaps.includes(this.source.backend) ? [this.source.backend] : gaps;
@@ -778,7 +782,11 @@ export class LiveNavigationIndex {
     if (prior && this.directoryReconciliation && this.gaps.size) {
       // A gap discovered while staging this observation has no authority to
       // publish a partial result. Rebuild the writer's staged maps as well.
-      if (index !== prior || patch.rows.size || patch.directories.size) this.gaps.add("overlay");
+      if (unannouncedGap) this.unannouncedGap = true;
+      if (index !== prior || patch.rows.size || patch.directories.size) {
+        this.gaps.add("overlay");
+        this.unannouncedGap = true;
+      }
       return;
     }
     if (index) index = this.publishRowPatch(index, patch);
