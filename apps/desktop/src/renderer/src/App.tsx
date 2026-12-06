@@ -120,6 +120,7 @@ import { ThreadMaintenanceDialog } from "./features/maintenance/ThreadMaintenanc
 import { ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
 import { ThreadMaintenanceMinimizedNotice } from "./features/maintenance/ThreadMaintenanceMinimizedNotice";
 import { useThreadMaintenanceSession } from "./features/maintenance/thread-maintenance-session";
+import { useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
 import {
   ThreadDependencyIndicatorsContext,
   useThreadDependencyIndicators,
@@ -3177,9 +3178,11 @@ function DesktopAppShell(props: {
   const threadMaintenance = useThreadMaintenanceSession();
   const launchThreadMaintenance = threadMaintenance.launch;
   const canMaintainThreads = Boolean(desktopApi?.scanThreadMaintenance) && !readRendererFederationTarget();
-  const openThreadMaintenance = useCallback((request: { projectKey?: string } = {}) => {
-    if (canMaintainThreads) launchThreadMaintenance(request);
-  }, [canMaintainThreads, launchThreadMaintenance]);
+  // Archive Settled runs as part of Thread Maintenance. Its run lives in
+  // App, so closing, minimizing or changing tabs never drops one still archiving.
+  const settledRun = useThreadMaintenanceArchiveSettled(
+    threadMaintenance, canMaintainThreads, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
+  const { openThreadMaintenance } = settledRun;
   useEffect(() => {
     if (!canMaintainThreads || !desktopApi?.onOpenThreadMaintenanceRequested) return;
     return desktopApi.onOpenThreadMaintenanceRequested((request) => {
@@ -3741,6 +3744,7 @@ function DesktopAppShell(props: {
       },
     });
   }, [desktopApi?.restoreThread, pushThreadUndo, restoreArchivedThreads, showAppNotice]);
+  settledRun.offerArchiveUndoRef.current = offerArchiveUndo;
   const archiveThreadWithUndo = useEventCallback(async (thread: NavigationThreadSummary) => {
     const key = threadSummaryIdentityKey(thread);
     const archived = await navigation.archiveThread(thread);
@@ -4606,6 +4610,7 @@ function DesktopAppShell(props: {
             policy={settings.snapshot?.worktrees?.archive}
             hibernationPolicy={settings.snapshot?.worktrees?.hibernate}
             {...(threadMaintenance.session.projectKey ? { projectKey: threadMaintenance.session.projectKey } : {})}
+            settled={settledRun.dialogSettled}
             minimized={threadMaintenance.session.minimized}
             onMinimize={threadMaintenance.minimize}
             onStatus={threadMaintenance.report}
@@ -5299,7 +5304,7 @@ function DesktopAppShell(props: {
                 onDismiss: navigation.dismissArchiveCleanupSummaryNotice,
               },
               {
-                notice: navigation.archiveCleanupProgressNotice,
+                notice: settledRun.cleanupNotice,
                 onDismiss: navigation.dismissArchiveCleanupProgressNotice,
               },
               {
@@ -5313,7 +5318,7 @@ function DesktopAppShell(props: {
             ]}
           >
             <QuitBlockerQueueToast desktopApi={desktopApi} />
-            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} />
+            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} {...settledRun.noticeProps} />
             <AgentThreadRenameNotice desktopApi={desktopApi} onOpenThread={showThreadFromLink} />
             {!windowFederationTarget ? (
               <AppUpdateBanner

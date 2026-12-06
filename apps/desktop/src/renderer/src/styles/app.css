@@ -69772,6 +69772,268 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-size: 12px;
 }
 
+/* Archive Settled in Thread Maintenance. Compact is the sidebar's form for
+   one project: the same shell, narrower, sized to what it shows up to a cap,
+   so the confirmation reads as a confirmation and not a tool window. */
+.thread-maintenance--compact {
+  width: min(560px, 100%);
+  height: auto;
+  max-height: min(640px, 100%);
+}
+
+.archive-settled__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.archive-settled__control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.archive-settled__finding {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.archive-settled__list {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  list-style: none;
+}
+
+.archive-settled__list--group {
+  border: 0;
+  border-radius: 0;
+}
+
+.archive-settled__item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 26px;
+  padding: 3px 12px;
+}
+
+.archive-settled__list .archive-settled__item + .archive-settled__item {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.archive-settled__list--group .archive-settled__item + .archive-settled__item,
+.archive-settled__outcome-rows .archive-settled__item + .archive-settled__item {
+  border-top: 0;
+}
+
+.archive-settled__item-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-settled__item-meta {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.archive-settled__group-head {
+  align-items: center;
+}
+
+.archive-settled__group-head > .thread-maintenance__check {
+  grid-template-columns: 16px;
+}
+
+.archive-settled__group-error {
+  padding: 8px 12px 0;
+}
+
+/* The run: two bars that each keep their place, the cleanup queue's four
+   rows under the second, then collapsed outcome groups. Counts change
+   several times a second, so their digits are fixed-width. */
+.archive-settled__run {
+  display: grid;
+  gap: 14px;
+}
+
+.archive-settled__progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px 12px;
+}
+
+.archive-settled__progress-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.archive-settled__progress-count {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-settled__track,
+.archive-settled__cleanup,
+.archive-settled__progress-note {
+  grid-column: 1 / -1;
+}
+
+.archive-settled__progress-note {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.archive-settled__cleanup > .archive-cleanup-progress {
+  padding: 0;
+}
+
+.archive-settled__cleanup .archive-cleanup-progress__slots {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.archive-settled__cleanup .progress-strip__track i {
+  background: var(--text-secondary);
+}
+
+.archive-settled__outcomes {
+  display: grid;
+  gap: 6px;
+}
+
+.archive-settled__outcome {
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.archive-settled__outcome-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.archive-settled__outcome-head.is-static {
+  cursor: default;
+}
+
+.archive-settled__outcome-head:focus-visible,
+.archive-settled__open:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.archive-settled__outcome-head b {
+  flex: none;
+  font-weight: 600;
+}
+
+.archive-settled__caret {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(-45deg);
+}
+
+.archive-settled__caret.is-open {
+  transform: translate(0, -2px) rotate(45deg);
+}
+
+.archive-settled__caret.is-none {
+  border-color: transparent;
+}
+
+.archive-settled__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.archive-settled__dot.is-kept {
+  background: var(--status-warning);
+}
+
+.archive-settled__dot.is-failed {
+  background: var(--danger-text);
+}
+
+.archive-settled__outcome-reason {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-settled__outcome-count {
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-settled__outcome-rows {
+  margin: 0;
+  padding: 0 0 6px 15px;
+  list-style: none;
+}
+
+.archive-settled__more {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.archive-settled__open {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.archive-settled__open:hover {
+  background: var(--bg-panel-hover);
+  color: var(--accent-bright);
+}
+
 .agent-memory-editor {
   display: grid;
   gap: 8px;

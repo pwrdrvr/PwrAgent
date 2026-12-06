@@ -141,6 +141,56 @@ describe("Archive Settled menu and confirmation dialog", () => {
     expect(archivedOrder).toEqual([oldChild.id, oldParent.id]);
   });
 
+  it("closes while archiving, and a finished batch never closes the dialog opened after it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE_NOW);
+    const fixture = buildLargeDirectoryFixture({
+      pinnedThreadsPerDirectory: 1,
+      unpinnedThreadsPerDirectory: 3,
+      directoryThreadsCollapsed: false,
+    });
+    fixture.threads[2]!.settledAt = BASE_NOW - 20 * DAY_MS;
+    let finish!: () => void;
+    const onArchiveThreads = vi.fn((threads: NavigationThreadSummary[]) => new Promise<ReturnType<typeof refsOf>>((resolve) => {
+      finish = () => resolve(refsOf(threads));
+    }));
+    const refsOf = (threads: NavigationThreadSummary[]) =>
+      threads.map((thread) => ({ backend: thread.source, threadId: thread.id, remote: false }));
+    render(
+      <Sidebar
+        backends={[CODEX_BACKEND]}
+        browseMode="directories"
+        directories={fixture.directories}
+        loading={false}
+        selectedItemKey={buildThreadIdentityKey(fixture.threads[0]!.source, fixture.threads[0]!.id)}
+        snoozeClockNow={BASE_NOW}
+        threads={fixture.threads}
+        onArchiveThreads={onArchiveThreads}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onSetDirectorySettledCollapsed={async () => undefined}
+      />,
+    );
+    const open = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Archive Settled in Project 1" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
+      const dialog = await screen.findByRole("dialog");
+      await vi.waitFor(() => expect(within(dialog).getByRole("button", { name: "Archive 1 thread" })).toBeInTheDocument());
+      return dialog;
+    };
+    const first = await open();
+    await act(async () => { fireEvent.click(within(first).getByRole("button", { name: "Archive 1 thread" })); });
+    // Archiving never holds the operator here: Close is enabled and closes.
+    fireEvent.click(within(first).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const second = await open();
+    await act(async () => { finish(); });
+    expect(second).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBe(second);
+  });
+
   it("shows empty state when no settled threads match the chosen age filter", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(BASE_NOW);

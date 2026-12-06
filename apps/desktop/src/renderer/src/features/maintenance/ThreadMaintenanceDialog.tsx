@@ -83,6 +83,9 @@ import {
   stageText,
 } from "./thread-maintenance-run-items";
 import type { ThreadMaintenanceSessionStatus } from "./thread-maintenance-session";
+import { ArchiveSettledFrame, type ArchiveSettledCleanup } from "./ArchiveSettledView";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
+import { archiveSettledArchiving, archiveSettledBusy, type ArchiveSettledController } from "./useArchiveSettledRun";
 import { groupKeptCheckouts, keptGuidance, pullRequestHref, spaceOf, type KeptGroup } from "./thread-maintenance-kept";
 
 type Phase = ThreadMaintenancePhase;
@@ -146,6 +149,18 @@ export function ThreadMaintenanceDialog(props: {
   minimized?: boolean;
   /** Tells the host where the session is, for its minimized notice. */
   onStatus?: (status: ThreadMaintenanceSessionStatus) => void;
+  /** Archive Settled: the Settled threads tab, and the sidebar's compact
+   * form for one project. Its run lives in the host, not the dialog. */
+  settled?: {
+    controller: ArchiveSettledController;
+    directories: readonly ArchiveSettledDirectory[];
+    cleanup?: ArchiveSettledCleanup;
+    project?: ArchiveSettledDirectory;
+    /** Open on the Settled threads tab. */
+    open: boolean;
+    compact: boolean;
+    onExpand?: () => void;
+  };
 }) {
   const api = props.desktopApi;
   const policy = useMemo(() => normalizeThreadArchivePolicy(props.policy), [props.policy]);
@@ -154,6 +169,9 @@ export function ThreadMaintenanceDialog(props: {
     [props.hibernationPolicy],
   );
   const [mode, setMode] = useState<ThreadMaintenanceMode>("combined");
+  const [settledTab, setSettledTab] = useState(props.settled?.open === true);
+  const settled = props.settled;
+  const onSettledTab = Boolean(settled && settledTab);
   const [plan, setPlan] = useState<ThreadMaintenancePlan>(DEFAULT_THREAD_MAINTENANCE_PLAN);
   const [rules, setRules] = useState<ThreadMaintenanceRules>(() => defaultThreadMaintenanceRules(policy));
   // This scan's idle days for hibernation. Settings, and the hourly sweep, keep
@@ -179,9 +197,12 @@ export function ThreadMaintenanceDialog(props: {
   // the dialog again shows it. With a host that keeps sessions, Escape
   // minimizes: an edited plan is worth keeping too. Only Close discards.
   const canMinimize = Boolean(props.onMinimize);
+  // The sidebar's compact Archive Settled is a confirmation: Escape cancels
+  // it, as Cancel does, except while it archives, when it only minimizes.
+  const escapeCloses = Boolean(settled && settledTab && settled.compact && !archiveSettledArchiving(settled.controller.state));
   const dialogRef = useModalDialog<HTMLDivElement>({
     open: !props.minimized,
-    onClose: () => (canMinimize ? props.onMinimize! : props.onClose)(),
+    onClose: () => (canMinimize && !escapeCloses ? props.onMinimize! : props.onClose)(),
   });
 
   // Every snapshot goes through newerRun, so a late apply reply cannot undo
@@ -288,8 +309,10 @@ export function ThreadMaintenanceDialog(props: {
   const statusDetail = phase === "finished" && run ? ` · ${receiptLine(run, scan)}` : headChip ? ` · ${headChip}` : "";
   const onStatus = props.onStatus;
   useEffect(() => {
+    // The Settled threads tab reports its own run.
+    if (onSettledTab) return;
     onStatus?.({ phase, ...(statusDetail ? { detail: statusDetail.slice(3) } : {}) });
-  }, [onStatus, phase, statusDetail]);
+  }, [onSettledTab, onStatus, phase, statusDetail]);
 
   const closeLabel = !props.onMinimize || phase === "finished"
     ? "Close thread maintenance"
@@ -306,6 +329,37 @@ export function ThreadMaintenanceDialog(props: {
     ...(scan ? { scanAt: scan.finishedAt ?? scan.startedAt } : {}),
     ...(props.onOpenThread ? { onOpenThread: props.onOpenThread } : {}),
   };
+
+  const settledLocked = Boolean(settled && (archiveSettledBusy(settled.controller.state)
+    || settled.controller.state.phase === "finding"));
+  const tabs = (
+    <ModeTabs mode={onSettledTab ? "settled" : mode} disabled={phase !== "plan" || settledLocked}
+      settled={Boolean(settled)}
+      onChange={(next) => {
+        if (next === "settled") setSettledTab(true);
+        else {
+          setSettledTab(false);
+          setMode(next);
+        }
+      }} />
+  );
+
+  if (settled && onSettledTab) {
+    return (
+      <div className="thread-maintenance-modal" hidden={props.minimized}>
+        <ArchiveSettledFrame dialogRef={dialogRef} compact={settled.compact}
+          {...(settled.compact ? {} : { tabs })}
+          controller={settled.controller} directories={settled.directories}
+          {...(settled.project ? { defaultProject: settled.project } : {})}
+          {...(settled.cleanup ? { cleanup: settled.cleanup } : {})}
+          onClose={props.onClose}
+          {...(props.onMinimize ? { onMinimize: props.onMinimize } : {})}
+          {...(settled.onExpand ? { onExpand: settled.onExpand } : {})}
+          {...(props.onOpenThread ? { onOpenThread: props.onOpenThread } : {})}
+          {...(props.onStatus ? { onStatus: props.onStatus } : {})} />
+      </div>
+    );
+  }
 
   return (
     <div className="thread-maintenance-modal" hidden={props.minimized}>
@@ -327,7 +381,7 @@ export function ThreadMaintenanceDialog(props: {
               type="button" onClick={props.onClose}><CloseIcon size={14} /></button>
           </div>
         </div>
-        <ModeTabs mode={mode} disabled={phase !== "plan"} onChange={setMode} />
+        {tabs}
         <div className="thread-maintenance__body">
           {phase === "plan" ? (
             <PlanView mode={mode} plan={plan} rules={rules} policy={policy} hibernationPolicy={hibernationPolicy}
@@ -388,10 +442,19 @@ export function ThreadMaintenanceDialog(props: {
 
 }
 
-function ModeTabs(props: { mode: ThreadMaintenanceMode; disabled: boolean; onChange: (mode: ThreadMaintenanceMode) => void }) {
+function ModeTabs(props: {
+  mode: ThreadMaintenanceMode | "settled";
+  disabled: boolean;
+  /** Offers the Settled threads tab, second, after Combined. */
+  settled: boolean;
+  onChange: (mode: ThreadMaintenanceMode | "settled") => void;
+}) {
+  const tabs: { mode: ThreadMaintenanceMode | "settled"; label: string }[] = props.settled
+    ? [MODE_TABS[0]!, { mode: "settled", label: "Settled threads" }, ...MODE_TABS.slice(1)]
+    : MODE_TABS;
   return (
     <div className="thread-maintenance__tabs" role="radiogroup" aria-label="Steps to run">
-      {MODE_TABS.map((tab) => (
+      {tabs.map((tab) => (
         <button key={tab.mode} aria-checked={props.mode === tab.mode} role="radio" type="button"
           className={`thread-maintenance__tab${props.mode === tab.mode ? " is-active" : ""}`}
           disabled={props.disabled} onClick={() => props.onChange(tab.mode)}>
