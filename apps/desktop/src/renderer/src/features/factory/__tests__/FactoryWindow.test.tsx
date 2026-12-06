@@ -2961,7 +2961,7 @@ it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode
         data: expect.objectContaining({
           focus: expect.objectContaining({
             view: "factory",
-            factory: expect.objectContaining({ mode: "todos" }),
+            factory: expect.objectContaining({ mode: "backlog" }),
           }),
         }),
       }),

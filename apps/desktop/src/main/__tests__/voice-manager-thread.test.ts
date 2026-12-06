@@ -84,6 +84,9 @@ describe("Voice manager thread", () => {
       }
       // On a launchpad, the spoken request is the new thread's task.
       expect(written).toContain("read_operator_focus reports a launchpad");
+      expect(written).toContain("including follow-ups");
+      expect(written).toContain("idle selection stays current");
+      expect(written).toContain("no PR or to-do was identified");
       // handoff_task asks its questions on this thread, which nobody reads,
       // and a named model comes from the instance's listed backends.
       expect(written).toContain("Never use handoff_task");

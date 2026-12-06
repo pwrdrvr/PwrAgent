@@ -712,6 +712,29 @@ function buildFactoryLocalQueueItem(params: {
   };
 }
 
+/** Sections of Needs you in display order, including the collapsed quiet group. */
+export function groupFactoryRailNeeds(
+  needs: readonly FactoryQueueItem[],
+  runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>,
+  hideBots: boolean,
+  referenceNow: number,
+  now: number,
+) {
+  const visibleNeeds: FactoryQueueItem[] = [];
+  const quietNeeds: FactoryQueueItem[] = [];
+  let botNeedsCount = 0;
+  for (const item of needs) {
+    const phase = effectiveQueueRuntimeEntry(item, runtime[item.id], now)?.phase;
+    if (!isTombstonePhase(phase) && isQuietNeedsItem(item, referenceNow)) {
+      quietNeeds.push(item);
+    } else {
+      if (item.isBot) botNeedsCount++;
+      if (!hideBots || !item.isBot) visibleNeeds.push(item);
+    }
+  }
+  return { visibleNeeds, quietNeeds, botNeedsCount };
+}
+
 function compareReady(a: FactoryQueueItem, b: FactoryQueueItem): number {
   if (a.sortTimestamp !== b.sortTimestamp) return a.sortTimestamp - b.sortTimestamp;
   const aNum = a.row.pr?.number ?? Number.MAX_SAFE_INTEGER;

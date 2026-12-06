@@ -5,7 +5,7 @@ import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { formatRelativeTime } from "../navigation/thread-time";
 import {
   effectiveQueueRuntimeEntry,
-  isQuietNeedsItem,
+  type groupFactoryRailNeeds,
   isTombstonePhase,
   type FactoryQueueItem,
   type FactoryQueuePartition,
@@ -204,7 +204,9 @@ export interface FactoryQueueRailProps {
   runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>;
   hideBots?: boolean;
   onToggleHideBots?: (hide: boolean) => void;
-  referenceNow?: number;
+  needsGroups: ReturnType<typeof groupFactoryRailNeeds>;
+  showQuiet: boolean;
+  onToggleQuiet: () => void;
   failedProjects?: readonly { projectKey: string; label: string; error: string }[];
   onRetryProject?: (projectKey: string) => void;
   onSelect: (id: string, pointer: boolean) => void;
@@ -222,7 +224,9 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     runtime,
     hideBots = false,
     onToggleHideBots,
-    referenceNow = Date.now(),
+    needsGroups: { visibleNeeds, quietNeeds, botNeedsCount },
+    showQuiet,
+    onToggleQuiet,
     failedProjects,
     onRetryProject,
     onSelect,
@@ -232,7 +236,6 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     rowRefs,
   } = props;
 
-  const [showQuiet, setShowQuiet] = useState(false);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const draftsTriggerRef = useRef<HTMLButtonElement>(null);
   const draftsPopoverRef = useRef<HTMLDivElement>(null);
@@ -246,20 +249,6 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
 
   const { ready, needs, prePr, activeBackgroundCount, draftItems, draftCount } = partition;
   const snoozeNow = Date.now();
-  const quietNeeds: FactoryQueueItem[] = [];
-  const activeNeedsAll: FactoryQueueItem[] = [];
-  for (const item of needs) {
-    const rt = effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow);
-    const isTomb = isTombstonePhase(rt?.phase);
-    if (!isTomb && isQuietNeedsItem(item, referenceNow)) {
-      quietNeeds.push(item);
-    } else {
-      activeNeedsAll.push(item);
-    }
-  }
-  const botNeedsCount = activeNeedsAll.filter((item) => item.isBot).length;
-  const visibleNeeds = hideBots ? activeNeedsAll.filter((item) => !item.isBot) : activeNeedsAll;
-
   const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
@@ -371,7 +360,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
                   className="factory-quiet-toggle"
                   data-testid="factory-quiet-toggle"
                   aria-expanded={showQuiet}
-                  onClick={() => setShowQuiet((open) => !open)}
+                  onClick={onToggleQuiet}
                 >
                   {showQuiet ? "▾" : "▸"} Quiet 10d+ · {quietNeeds.length} with no activity
                 </button>

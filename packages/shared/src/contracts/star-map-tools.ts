@@ -344,7 +344,7 @@ export type SetStarMapViewToolData = {
 };
 
 /**
- * What the operator is looking at in a main PwrAgent window, for the
+ * What the operator is looking at in a local main or Factory window, for the
  * `read_operator_focus` tool.
  *
  * It is the referent for "this thread" in a request that did not come from
@@ -455,7 +455,11 @@ export type OpenThreadToolArgs = {
 };
 
 export type ReadOperatorFocusToolData = {
-  /** How stale the focus is; the window republishes when it changes. */
+  /** The latest selection from the last activated, still-open local main or Factory window. */
+  selectionStatus: "current";
+  /** Elapsed time since main received that publication. Idle selections do not expire. */
+  msSinceLastPublish: number;
+  /** Compatibility alias for msSinceLastPublish. */
   ageMs: number;
   focus: OperatorFocusSnapshot;
 };

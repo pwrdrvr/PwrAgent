@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type {
@@ -234,7 +235,9 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
 
     const settlePr = vi.fn(async () => ({ ok: true, action: "close_pr_and_settle" as const }));
 
+    const publishFocus = vi.fn(async (_snapshot: OperatorFocusSnapshot) => {});
     vi.stubGlobal("pwragent", {
+      publishOperatorFocus: publishFocus,
       listFactoryProjects: vi.fn(async () => [pwrAgntProject, untrackedRepo, localOnlyDir]),
       readFactoryProjectsBatch: vi.fn(async (req: { projects: Array<{ projectKey: string }> }) => (
         req.projects.map((p) => ({
@@ -305,6 +308,14 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     const hideBots = screen.getByTestId("factory-hide-bots");
     await act(async () => { fireEvent.click(hideBots); });
     expect(within(rail).queryByText(/bump react from 18\.3\.1 to 19\.0\.0/i)).toBeNull();
+
+    await waitFor(() => {
+      const focus = publishFocus.mock.lastCall?.[0].factory;
+      expect(focus?.queuePrNumbers).toContain(3910); // expanded quiet section
+      expect(focus?.queuePrNumbers).not.toContain(4255); // hidden bot
+    });
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-quiet-toggle")); });
+    await waitFor(() => expect(publishFocus.mock.lastCall?.[0].factory?.queuePrNumbers).not.toContain(3910));
 
     // Honest scope picker shows "+1 untracked" and lets user track pwragent-site in 1 click.
     const scopeBtn = screen.getByTestId("factory-scope");

@@ -102,7 +102,7 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "read_factory_pr_evidence":
       return "Read a Factory PR's CI checks, changed files, linked threads, reviews, and review-vs-logic staleness.";
     case "focus_factory_item":
-      return "Focus a project, mode, PR Decision Drawer, to-do card, or next queue item in the Factory window.";
+      return "Open a Factory project, view or PR drawer, or step through its Queue. todos opens Backlog, walkthrough opens Queue. Read cards with read_factory_state.";
     case "assess_factory_pr":
       return "Build verified owner PR evidence and run the registered factory_pr_review_v1 decision model for risk evaluation.";
     case "prepare_factory_pr":
@@ -149,7 +149,6 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           repository: { type: "string" },
           mode: { type: "string", enum: [...OPERATOR_FOCUS_FACTORY_MODES] },
           prNumber: { type: "integer", minimum: 1 },
-          todoId: { type: "string", minLength: 1 },
           advance: { type: "string", enum: [...FACTORY_ADVANCE_DIRECTIONS] },
         },
       };

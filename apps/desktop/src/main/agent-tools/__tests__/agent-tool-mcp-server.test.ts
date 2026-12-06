@@ -11,7 +11,7 @@ import { buildMcpGatewayToolDefinitions } from "../pwragent-mcp-gateway-tools";
 import { McpGatewayToolService, type McpGatewayToolServiceOptions } from "../../mcp-connections/mcp-gateway-tool-service";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { ErrorCode, ResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, ErrorCode, ResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   AgentToolRouter,
   PWRAGENT_AGENT_TOOL_NAMESPACE_DESCRIPTION,
@@ -28,6 +28,7 @@ import { buildPwrAgentMessagingPdfToolRouter } from "../pwragent-messaging-agent
 import { buildPwrAgentToolGuideDefinition, PWRAGENT_TOOL_GUIDE } from "../pwragent-tool-guide";
 import { PWRAGENT_SKILLS_EXTENSION } from "../pwragent-workflow-skills";
 import { searchPwrAgentTools } from "../pwragent-tool-search";
+import { createStarMapAgentToolsHandler } from "../../star-map/star-map-agent-tools-service";
 import { TestTokenMiserStore } from "../../__tests__/token-miser-test-store";
 import { TokenMiserFocusedSummaries } from "../../token-miser/token-miser-focused";
 
@@ -349,6 +350,36 @@ describe("AgentToolMcpServer", () => {
           expect(read === undefined).toBe(expected === undefined);
         }
       }
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("discovers and reads the current idle Factory selection over MCP", async () => {
+    const focus = { view: "factory", factory: { mode: "queue", focusedPr: { number: 4371 } } } as const;
+    const starMapHandler = createStarMapAgentToolsHandler({
+      readFocus: () => ({ focus, receivedAt: 1_000 }),
+      now: () => 559_206,
+    });
+    const catalogs = resolveAgentToolCatalogs({ starMapHandler }, { taskMonitorRole: "all" });
+    const context = { backend: "codex", threadId: "voice-manager" } as const;
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => catalogs,
+      resolveCallContext: () => ({ ...context, turnId: "turn" }),
+    });
+    openServers.push(server);
+    const client = await connectClient(await server.registerClient(context));
+    try {
+      const name = "read_operator_focus";
+      const [found] = searchPwrAgentTools(catalogs.flatMap((catalog) => catalog.dynamicTools), name, 1);
+      expect(found).toMatchObject({ name, description: expect.stringContaining("focusedPr") });
+      const listed = (await client.listTools()).tools.find((tool) => tool.name === name);
+      expect(listed?.description).toBe(found!.description);
+      const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: {} }));
+      const data = { selectionStatus: "current", msSinceLastPublish: 558_206, ageMs: 558_206, focus };
+      expect(result.structuredContent).toEqual(data);
+      const [receipt] = result.content;
+      expect(receipt?.type === "text" && JSON.parse(receipt.text)).toEqual(data);
     } finally {
       await client.close();
     }

@@ -116,7 +116,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   decisions_batch_cancel: "decision decisions batch cancel stop abort background",
   read_factory_state: "factory board lanes projects todos backlog pr pull requests queue status",
   read_factory_pr_evidence: "factory pr evidence checks ci reviews staleness logic diff rebase docs tests federated thread",
-  focus_factory_item: "factory window focus show open switch project mode board prepare todos walkthrough policy pr drawer next item queue",
+  focus_factory_item: "factory window focus show open switch project mode board backlog brief prepare todos walkthrough policy pr drawer next item queue",
   assess_factory_pr: "factory pr assess risk evaluate decision model factory_pr_review_v1 jev impact regression evidence coverage",
   prepare_factory_pr: "factory pr prepare follow up instructions skills mbt scaling audit dispatch thread worktree",
   merge_factory_pr: "factory pr merge land squash rebase focused head sha immediate",
