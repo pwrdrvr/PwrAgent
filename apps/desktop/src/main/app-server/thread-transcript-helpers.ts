@@ -15,6 +15,7 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import { type CompleteMonitoringToolArgs } from "@pwragent/shared/contracts/task-monitor-tools";
+import { isCodexReviewPromptText } from "../../shared/review-command";
 import { buildMinimalGrokHelperSessionPolicy } from "../acp/minimal-helper-session";
 import { type ThreadTurnQueueOrigin } from "@pwragent/owner-core/thread-turn-queue";
 import { type QueuedMessageTitleSettlement } from "./queued-message-title";
@@ -348,6 +349,241 @@ export function reviewEntryReviewer(
     ...(record.model ? { model: record.model } : {}),
     ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
   };
+}
+
+function isActiveReviewSubAgentStatus(
+  status: ThreadSubAgentSummary["status"],
+): boolean {
+  return status === "pending" || status === "running" || status === "cancelling";
+}
+
+function reviewerFromSubAgent(
+  subAgent: ThreadSubAgentSummary,
+): NonNullable<AppServerThreadReviewEntry["reviewer"]> | undefined {
+  if (!subAgent.backend) {
+    return undefined;
+  }
+  const model =
+    subAgent.preferredModel
+    ?? subAgent.monitorUsage?.model
+    ?? subAgent.monitorUsage?.cost?.model;
+  return {
+    backend: subAgent.backend,
+    ...(model ? { model } : {}),
+    ...(subAgent.preferredReasoningEffort
+      ? { reasoningEffort: subAgent.preferredReasoningEffort }
+      : {}),
+  };
+}
+
+/**
+ * Reconciles inline native review turns against durable `review:*` sub-agent
+ * records during replay.
+ *
+ * While an inline native Codex review is running, `thread/turns/list` can omit
+ * the outer review turn (`enteredReviewMode`) and return only the split inner
+ * work turn (`rootTurnId` naming the outer review turn) with its generated
+ * review prompt. Without the outer turn present, provider-level normalization
+ * neither suppresses the generated prompt nor emits a start card.
+ *
+ * This pass runs in O(N) over replay entries and messages:
+ * - backfills missing `rootTurnId` from live correlated review turns;
+ * - suppresses generated Codex review prompts on known inline native review
+ *   turns (from both `entries` and `messages`), keeping real user prompts and
+ *   origin-bearing messages intact;
+ * - on the latest page, synthesizes an in-progress `native-review:<turn>:started`
+ *   card immediately before the review's first inner entry (or at the tail
+ *   without splitting an earlier turn) whenever an active inline native review
+ *   has no review entry in the replay yet.
+ */
+export function reconcileNativeReviewReplay(params: {
+  backend: AppServerBackendKind;
+  correlatedReviewTurns?: ReadonlyMap<string, string>;
+  isLatestPage: boolean;
+  liveActiveReviewTurnIds?: ReadonlySet<string>;
+  replay: AppServerThreadReplay;
+  subAgents?: ThreadSubAgentSummary[];
+  threadId: string;
+}): AppServerThreadReplay {
+  const inlineReviewsByTurnId = new Map<string, ThreadSubAgentSummary>();
+  for (const subAgent of params.subAgents ?? []) {
+    if (
+      !subAgent.monitorId.startsWith("review:")
+      || !subAgent.monitorTurnId
+      || subAgent.backend !== params.backend
+      || subAgent.monitorThreadId !== params.threadId
+    ) {
+      continue;
+    }
+    inlineReviewsByTurnId.set(subAgent.monitorTurnId, subAgent);
+  }
+
+  const correlated = params.correlatedReviewTurns;
+  if (inlineReviewsByTurnId.size === 0 && (!correlated || correlated.size === 0)) {
+    return params.replay;
+  }
+
+  const existingReviewTurnIds = new Set<string>();
+  const firstEntryIndexByReviewTurnId = new Map<string, number>();
+  const suppressedMessageIds = new Set<string>();
+  const filteredEntries: AppServerThreadEntry[] = [];
+  let changed = false;
+
+  for (const rawEntry of params.replay.entries) {
+    let entry = rawEntry;
+    const rawTurn = entry.turn;
+    if (
+      rawTurn
+      && typeof rawTurn.rootTurnId !== "string"
+      && correlated?.has(rawTurn.id)
+    ) {
+      const rootTurnId = correlated.get(rawTurn.id)!;
+      entry = {
+        ...entry,
+        turn: {
+          ...rawTurn,
+          rootTurnId,
+        },
+      };
+      changed = true;
+    }
+
+    const turnId = entry.turn?.id;
+    const rootTurnId = typeof entry.turn?.rootTurnId === "string"
+      ? entry.turn.rootTurnId
+      : undefined;
+    const matchedInlineReviewTurnId =
+      rootTurnId && inlineReviewsByTurnId.has(rootTurnId)
+        ? rootTurnId
+        : turnId && inlineReviewsByTurnId.has(turnId)
+          ? turnId
+          : undefined;
+
+    if (entry.type === "review" && turnId) {
+      existingReviewTurnIds.add(turnId);
+    }
+
+    if (
+      matchedInlineReviewTurnId
+      && entry.type === "message"
+      && entry.role === "user"
+      && !entry.origin
+      && isCodexReviewPromptText(entry.text)
+    ) {
+      suppressedMessageIds.add(entry.id);
+      changed = true;
+      continue;
+    }
+
+    const nextIndex = filteredEntries.length;
+    filteredEntries.push(entry);
+    if (
+      matchedInlineReviewTurnId
+      && !firstEntryIndexByReviewTurnId.has(matchedInlineReviewTurnId)
+    ) {
+      firstEntryIndexByReviewTurnId.set(matchedInlineReviewTurnId, nextIndex);
+    }
+  }
+
+  let nextEntries = filteredEntries;
+  if (params.isLatestPage && inlineReviewsByTurnId.size > 0) {
+    const beforeIndex = new Map<number, AppServerThreadReviewEntry[]>();
+    const unanchored: AppServerThreadReviewEntry[] = [];
+    const threadIsActive = params.replay.threadStatus === "active";
+
+    for (const [turnId, subAgent] of inlineReviewsByTurnId) {
+      if (
+        existingReviewTurnIds.has(turnId)
+        || !isActiveReviewSubAgentStatus(subAgent.status)
+      ) {
+        continue;
+      }
+      const anchorIndex = firstEntryIndexByReviewTurnId.get(turnId);
+      const isLiveTurn = params.liveActiveReviewTurnIds?.has(turnId) ?? false;
+      if (anchorIndex === undefined && !threadIsActive && !isLiveTurn) {
+        continue;
+      }
+      const displayText = subAgent.task.trim() || "Code review started";
+      const reviewer = reviewerFromSubAgent(subAgent);
+      const synthesized: AppServerThreadReviewEntry = {
+        type: "review",
+        id: `native-review:${turnId}:started`,
+        review: displayText,
+        displayText,
+        createdAt: subAgent.createdAt,
+        ...(reviewer ? { reviewer } : {}),
+        ...(subAgent.reviewContext ? { context: subAgent.reviewContext } : {}),
+        turn: {
+          id: turnId,
+          status: "in_progress",
+          startedAt: subAgent.createdAt,
+        },
+      };
+      changed = true;
+      if (anchorIndex !== undefined) {
+        let bucket = beforeIndex.get(anchorIndex);
+        if (!bucket) {
+          bucket = [];
+          beforeIndex.set(anchorIndex, bucket);
+        }
+        bucket.push(synthesized);
+      } else {
+        unanchored.push(synthesized);
+      }
+    }
+
+    if (beforeIndex.size > 0) {
+      const rebuilt: AppServerThreadEntry[] = [];
+      for (let index = 0; index < nextEntries.length; index += 1) {
+        const leading = beforeIndex.get(index);
+        if (leading) {
+          rebuilt.push(...leading);
+        }
+        rebuilt.push(nextEntries[index]!);
+      }
+      nextEntries = rebuilt;
+    }
+
+    if (unanchored.length > 0) {
+      nextEntries = mergeManagedReviewEntries({
+        replay: {
+          ...params.replay,
+          entries: nextEntries,
+        },
+        entries: unanchored,
+      }).entries;
+    }
+  }
+
+  if (!changed) {
+    return params.replay;
+  }
+
+  const nextMessages = suppressedMessageIds.size > 0
+    ? params.replay.messages.filter((message) => !suppressedMessageIds.has(message.id))
+    : params.replay.messages;
+
+  const reconciled: AppServerThreadReplay = {
+    ...params.replay,
+    entries: nextEntries,
+    ...(nextMessages !== params.replay.messages ? { messages: nextMessages } : {}),
+  };
+  if (suppressedMessageIds.size > 0) {
+    let nextLastUserMessage: string | undefined;
+    for (let index = nextMessages.length - 1; index >= 0; index -= 1) {
+      const message = nextMessages[index];
+      if (message?.role === "user") {
+        nextLastUserMessage = message.text;
+        break;
+      }
+    }
+    if (nextLastUserMessage !== undefined) {
+      reconciled.lastUserMessage = nextLastUserMessage;
+    } else {
+      delete reconciled.lastUserMessage;
+    }
+  }
+  return reconciled;
 }
 
 /**

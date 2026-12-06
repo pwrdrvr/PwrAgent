@@ -84,20 +84,27 @@ export function buildTranscriptRenderItems(params: {
     );
   }
 
-  const reviewTurnIds = collectReviewTurnIds(entries);
+  const { reviewTurnIds, reviewRootByTurnId, reviewTurnsByRootId } =
+    collectReviewTurnInfo(entries);
 
   if (activeTurnId) {
     // A running review folds its work between the cards as it goes, so the
     // transcript reads start card, one collapsed group, result card — rather
     // than streaming every commentary line the review writes along the way.
-    const activeReview = reviewTurnIds.has(activeTurnId)
+    const activeReviewRootId = reviewRootByTurnId.get(activeTurnId);
+    const activeReviewTurnIds = activeReviewRootId
+      ? reviewTurnsByRootId.get(activeReviewRootId) ?? new Set([activeTurnId])
+      : undefined;
+    const activeReview = activeReviewTurnIds
       ? {
           startedAt: resolveActiveTurnStartedAt(
             entries,
             activeTurnId,
             params.activeTurnStartedAt,
+            activeReviewTurnIds,
           ),
           turnId: activeTurnId,
+          turnIds: activeReviewTurnIds,
         }
       : undefined;
     const classified = classifyTurnEntries(
@@ -110,6 +117,7 @@ export function buildTranscriptRenderItems(params: {
       activeReview ? undefined : activeTurnId,
       params.alwaysVisibleEntryIds,
       reviewTurnIds,
+      reviewRootByTurnId,
       activeReview,
       params.backend,
       classified,
@@ -147,6 +155,7 @@ export function buildTranscriptRenderItems(params: {
     undefined,
     params.alwaysVisibleEntryIds,
     reviewTurnIds,
+    reviewRootByTurnId,
     undefined,
     params.backend,
   );
@@ -309,27 +318,57 @@ function reuseStableRenderGroup(candidate: RenderGroup): RenderGroup {
   return candidate;
 }
 
-function collectReviewTurnIds(entries: AppServerThreadEntry[]): Set<string> {
-  const turnIds = new Set<string>();
+function collectReviewTurnInfo(entries: AppServerThreadEntry[]): {
+  reviewTurnIds: Set<string>;
+  reviewRootByTurnId: Map<string, string>;
+  reviewTurnsByRootId: Map<string, Set<string>>;
+} {
+  const reviewTurnIds = new Set<string>();
+  const reviewRootByTurnId = new Map<string, string>();
+  const reviewTurnsByRootId = new Map<string, Set<string>>();
+
   for (const entry of entries) {
     if (entry.type === "review" && entry.turn?.id) {
-      turnIds.add(entry.turn.id);
+      const rootId = entry.turn.id;
+      reviewTurnIds.add(rootId);
+      reviewRootByTurnId.set(rootId, rootId);
+      if (!reviewTurnsByRootId.has(rootId)) {
+        reviewTurnsByRootId.set(rootId, new Set([rootId]));
+      }
     }
   }
-  return turnIds;
+
+  if (reviewTurnIds.size > 0) {
+    for (const entry of entries) {
+      const turnId = entry.turn?.id;
+      const rootTurnId = typeof entry.turn?.rootTurnId === "string"
+        ? entry.turn.rootTurnId
+        : undefined;
+      if (!turnId || !rootTurnId || rootTurnId === turnId || !reviewTurnsByRootId.has(rootTurnId)) {
+        continue;
+      }
+      reviewTurnIds.add(turnId);
+      reviewRootByTurnId.set(turnId, rootTurnId);
+      reviewTurnsByRootId.get(rootTurnId)!.add(turnId);
+    }
+  }
+
+  return { reviewTurnIds, reviewRootByTurnId, reviewTurnsByRootId };
 }
 
 export function resolveActiveTurnStartedAt(
   entries: readonly AppServerThreadEntry[],
   activeTurnId: string,
   fallbackStartedAt?: number,
+  relatedTurnIds?: ReadonlySet<string>,
 ): number | undefined {
   let earliest = typeof fallbackStartedAt === "number" ? fallbackStartedAt : undefined;
   for (const entry of entries) {
-    if (entry.turn?.id !== activeTurnId) {
+    const turn = entry.turn;
+    if (!turn || (turn.id !== activeTurnId && !relatedTurnIds?.has(turn.id))) {
       continue;
     }
-    const startedAt = entry.turn.startedAt;
+    const startedAt = turn.startedAt;
     if (typeof startedAt === "number" && (earliest === undefined || startedAt < earliest)) {
       earliest = startedAt;
     }
@@ -443,7 +482,8 @@ function buildCompletedGroups(
   excludeTurnId?: string,
   alwaysVisibleEntryIds?: ReadonlySet<string>,
   reviewTurnIds?: ReadonlySet<string>,
-  activeReview?: { startedAt?: number; turnId: string },
+  reviewRootByTurnId?: ReadonlyMap<string, string>,
+  activeReview?: { startedAt?: number; turnId: string; turnIds: ReadonlySet<string> },
   backend?: AppServerBackendKind,
   classified?: ClassifiedTurnEntries,
 ): RenderGroup[] {
@@ -456,7 +496,8 @@ function buildCompletedGroups(
   const lastReviewIndexByTurn = new Map<string, number>();
   entries.forEach((entry, index) => {
     if (entry.type === "review" && entry.turn?.id) {
-      lastReviewIndexByTurn.set(entry.turn.id, index);
+      const canonicalId = reviewRootByTurnId?.get(entry.turn.id) ?? entry.turn.id;
+      lastReviewIndexByTurn.set(canonicalId, index);
     }
   });
   const { interimReplies, trailingFileDiffs } =
@@ -473,7 +514,7 @@ function buildCompletedGroups(
 
     const turn = readCompletedTurn(currentEntries);
     const liveReview =
-      !turn && activeReview?.turnId === currentTurnId ? activeReview : undefined;
+      !turn && activeReview?.turnIds.has(currentTurnId) ? activeReview : undefined;
     if (!turn && !liveReview) {
       currentEntries = [];
       currentTurnId = undefined;
@@ -536,11 +577,12 @@ function buildCompletedGroups(
       continue;
     }
     const turnId = entry.turn?.id;
+    const reviewCanonicalTurnId = turnId ? reviewRootByTurnId?.get(turnId) ?? turnId : "";
     const isReplyBetweenReviewCards =
       Boolean(turnId)
       && isAssistantMessage(entry)
-      && (turnId === activeReview?.turnId
-        || index < (lastReviewIndexByTurn.get(turnId ?? "") ?? -1));
+      && (Boolean(turnId && activeReview?.turnIds.has(turnId))
+        || index < (lastReviewIndexByTurn.get(reviewCanonicalTurnId) ?? -1));
     const canJoinGroup =
       !staysInView(entry, alwaysVisibleEntryIds)
       && Boolean(turnId)

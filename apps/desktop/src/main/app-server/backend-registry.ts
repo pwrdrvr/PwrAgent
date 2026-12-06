@@ -945,6 +945,7 @@ import {
   GROK_TITLE_HELPER_SESSION_POLICY,
   assistantOutputForTurn,
   attachReviewEntryMetadata,
+  reconcileNativeReviewReplay,
   buildTitleEligibilityLogDetails,
   buildTurnCausalMessagingContextId,
   buildTurnUserMessageOriginId,
@@ -7652,9 +7653,12 @@ export class DesktopBackendRegistry {
       replayWithTranscriptOverlays,
       messageOrigins,
     );
-    const replayWithReviewMetadata = attachReviewEntryMetadata({
+    const replayWithReviewMetadata = this.attachReconciledReviewMetadata({
+      backend,
+      isLatestPage: !request.before && appendTranscriptOverlays,
       replay: replayWithMessageOrigins,
       subAgents: transcriptCards,
+      threadId: request.threadId,
     });
     const includeAccounting = request.includeAccounting !== false;
     const pricing = includeAccounting
@@ -9732,9 +9736,12 @@ export class DesktopBackendRegistry {
       replayWithImmutableUsage,
       messageOrigins,
     );
-    const replayWithReviewMetadata = attachReviewEntryMetadata({
+    const replayWithReviewMetadata = this.attachReconciledReviewMetadata({
+      backend,
+      isLatestPage: !request.before && shouldAppendTranscriptOverlays,
       replay: replayWithMessageOrigins,
       subAgents: transcriptCards,
+      threadId: request.threadId,
     });
     this.threadTodoHandler?.importReviews?.({ backend, threadId: request.threadId },
       replayWithReviewMetadata.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
@@ -9831,6 +9838,49 @@ export class DesktopBackendRegistry {
         : {}),
       replay: contextWindow ? { ...finalReplay, contextWindow } : finalReplay,
     };
+  }
+
+  private attachReconciledReviewMetadata(params: {
+    backend: AppServerBackendKind;
+    isLatestPage: boolean;
+    replay: AppServerThreadReplay;
+    subAgents: ThreadSubAgentSummary[];
+    threadId: string;
+  }): AppServerThreadReplay {
+    const correlatedReviewTurns = new Map<string, string>();
+    const liveActiveReviewTurnIds = new Set<string>();
+    for (const review of this.context.turnState.liveReviewRecords().values()) {
+      if (
+        review.mode !== "native"
+        || review.backend !== params.backend
+        || review.parentBackend !== params.backend
+        || review.parentThreadId !== params.threadId
+        || review.reviewThreadId !== params.threadId
+      ) {
+        continue;
+      }
+      liveActiveReviewTurnIds.add(review.turnId);
+      const innerTurnId = this.context.turnState.reviewInterrupt({
+        threadId: review.reviewThreadId,
+        turnId: review.turnId,
+      });
+      if (innerTurnId && innerTurnId !== review.turnId) {
+        correlatedReviewTurns.set(innerTurnId, review.turnId);
+      }
+    }
+    const replayWithNativeReviews = reconcileNativeReviewReplay({
+      backend: params.backend,
+      correlatedReviewTurns,
+      isLatestPage: params.isLatestPage,
+      liveActiveReviewTurnIds,
+      replay: params.replay,
+      subAgents: params.subAgents,
+      threadId: params.threadId,
+    });
+    return attachReviewEntryMetadata({
+      replay: replayWithNativeReviews,
+      subAgents: params.subAgents,
+    });
   }
 
   async readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> {
