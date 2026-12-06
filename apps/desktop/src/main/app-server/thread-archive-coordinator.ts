@@ -380,6 +380,10 @@ export class ThreadArchiveCoordinator {
     enriched: boolean;
   }>();
 
+  /** Thread-info observation sequence at which an identity was archived or deleted.
+   * Active listings reserved before this sequence are stale for that identity. */
+  private readonly archivedObservationSequences = new Map<string, number>();
+
   private readonly archiveWorktreeRemovalAdmissions = new Set<ArchiveWorktreeRemovalAdmission>();
 
   private readonly archiveWorkspaceOwnership = new ArchiveWorkspaceOwnership(() =>
@@ -4879,7 +4883,25 @@ export class ThreadArchiveCoordinator {
     return this.archiveCleanupQueue.whenCheckpointPending();
   }
 
-  observeActiveThreadWorkspace(thread: AppServerThreadSummary, enriched: boolean): void {
+  isActiveObservationStale(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    observationSequence: number | undefined,
+  ): boolean {
+    if (observationSequence === undefined) return false;
+    const archivedSequence = this.archivedObservationSequences.get(
+      buildThreadIdentityKey(identity.backend, identity.threadId),
+    );
+    return archivedSequence !== undefined && observationSequence < archivedSequence;
+  }
+
+  observeActiveThreadWorkspace(
+    thread: AppServerThreadSummary,
+    enriched: boolean,
+    observationSequence?: number,
+  ): void {
+    if (this.isActiveObservationStale({ backend: thread.source, threadId: thread.id }, observationSequence)) {
+      return;
+    }
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const previous = this.observedActiveThreadWorkspaces.get(key);
     const projectKey = thread.projectKey ? normalizeWorktreePathForComparison(thread.projectKey) : "";
@@ -5118,8 +5140,22 @@ export class ThreadArchiveCoordinator {
     // Membership-only refreshes without an identity (navigation observing its
     // own archive) change no checkout user; their added identities are marked
     // through recordArchiveWorkspaceChange.
-    if (backend && threadId) this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
-    else if (workspaceChanged) this.cleanupInventory.noteArchiveFleetChange(undefined, change, "workspace change without an identity");
+    if (backend && threadId) {
+      const key = buildThreadIdentityKey(backend, threadId);
+      // Only a fresh archive/delete/active mutation updates the staleness fence
+      // and fleet index membership. An acknowledged duplicate `thread/archived`
+      // notification arrives with `workspaceChanged = false` after the local
+      // archive already recorded both, and must not advance the fence past
+      // post-archive listings or overwrite a subsequent restore back to archived.
+      if (workspaceChanged) {
+        if (change === "archived" || change === "deleted") {
+          this.archivedObservationSequences.set(key, this.host().threadInfoStore.reserveObservationSequence());
+        } else if (change === "active") {
+          this.archivedObservationSequences.delete(key);
+        }
+        this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
+      }
+    } else if (workspaceChanged) this.cleanupInventory.noteArchiveFleetChange(undefined, change, "workspace change without an identity");
     if (workspaceChanged) {
       this.archiveWorkspaceRevision += 1;
       this.recordArchiveWorkspaceChange(backend && threadId ? buildThreadIdentityKey(backend, threadId) : undefined, paths, false, change === "archived");

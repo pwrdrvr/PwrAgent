@@ -370,7 +370,9 @@ export class ArchiveCleanupInventory {
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);
     const existing = index.get(key);
     if (!existing || existing.archived) {
-      index.markDirty(key, "active");
+      // A sidebar listing can arrive late or from a cached snapshot; verify
+      // active membership with the provider rather than overwriting an archive.
+      index.markDirty(key, "observed-active");
       return;
     }
     const normalizedPaths = paths.map(normalizeWorktreePathForComparison);
@@ -494,11 +496,22 @@ export class ArchiveCleanupInventory {
   }
 
   private async refreshArchiveFleet(index: ArchiveFleetIndex, context?: ArchiveCleanupContext): Promise<"rebuilt" | "current"> {
-    // Past a quarter of the fleet, one complete read costs less than reading
-    // each changed identity on its own.
-    if (index.dirtyCount > Math.max(ARCHIVE_CLEANUP_SLICE_SIZE, index.size / 4)) index.requestRebuild("many identities changed");
-    if (!index.needsRebuild) await this.refreshDirtyArchiveFleetRows(index, context);
-    if (!index.needsRebuild) return "current";
+    const maxIncrementalPasses = 4;
+    for (let pass = 0; pass < maxIncrementalPasses; pass += 1) {
+      // Past a quarter of the fleet, one complete read costs less than reading
+      // each changed identity on its own.
+      if (index.dirtyCount > Math.max(ARCHIVE_CLEANUP_SLICE_SIZE, index.size / 4)) {
+        index.requestRebuild("many identities changed");
+      }
+      if (index.needsRebuild) break;
+      if (index.dirtyCount === 0) return "current";
+      await this.refreshDirtyArchiveFleetRows(index, context);
+      if (index.needsRebuild) break;
+      if (index.dirtyCount === 0) return "current";
+    }
+    if (!index.needsRebuild && index.dirtyCount > 0) {
+      index.requestRebuild("dirty rows kept changing during incremental refresh");
+    }
     await this.rebuildArchiveFleet(index, context);
     return "rebuilt";
   }
@@ -511,7 +524,10 @@ export class ArchiveCleanupInventory {
     const checkpoint = async () => { await context?.checkpoint(); };
     const reads: Array<{ key: string; backend: AppServerBackendKind; threadId: string; archived: boolean; base: AppServerThreadSummary }> = [];
     let claude: Map<string, { thread: AppServerThreadSummary; archived: boolean }> | undefined;
+    const codexActiveByCwd = new Map<string, { rowsById: Map<string, AppServerThreadSummary>; truncated: boolean }>();
     for (const { key, changes, membership } of dirty) {
+      if (index.needsRebuild) return;
+      if (index.hasNewerDirty(key, epoch)) continue;
       const identity = parseThreadIdentityKey(key);
       if (!identity) {
         index.requestRebuild("unrecognized identity");
@@ -526,8 +542,9 @@ export class ArchiveCleanupInventory {
         continue;
       }
       let archived = membership ? membership === "archived" : prior?.archived ?? false;
+      const verifyObservedActive = changes.has("observed-active") && membership !== "active";
       // Archive membership and overlay links do not move the provider's cwd.
-      let base = changes.has("provider") || !prior ? undefined : prior.base;
+      let base = verifyObservedActive || changes.has("provider") || !prior ? undefined : prior.base;
       if (!base) {
         if (isAcpBackendId(backend)) {
           const session = this.context.providers.acp.getSession(backend, threadId);
@@ -536,14 +553,18 @@ export class ArchiveCleanupInventory {
           base = session ? this.context.providers.acp.sessionToThreadSummary(session)
             : { id: threadId, source: backend, title: "", titleSource: "explicit", linkedDirectories: [] };
           if (session) archived = Boolean(session.archivedAt);
+          else if (verifyObservedActive) archived = false;
         } else if (backend === "claude") {
           if (!claude) {
             claude = new Map();
             for (const isArchived of [false, true]) {
               await checkpoint();
-              for (const thread of await this.context.providers.claude.listThreads({ archived: isArchived })) claude.set(thread.id, { thread, archived: isArchived });
+              for (const thread of await this.context.providers.claude.listThreads({ archived: isArchived })) {
+                if (!claude.has(thread.id)) claude.set(thread.id, { thread, archived: isArchived });
+              }
             }
           }
+          if (index.hasNewerDirty(key, epoch)) continue;
           const found = claude.get(threadId);
           if (!found) {
             index.delete(key);
@@ -554,8 +575,10 @@ export class ArchiveCleanupInventory {
           archived = found.archived;
         } else if (backend === "codex") {
           const pending = this.host().pendingStartedThreads.get(key);
-          if (pending && !archived) base = pending;
-          else if (this.context.providers.codex.readArchiveCleanupThreadSummary) {
+          if (pending && (!archived || verifyObservedActive)) {
+            base = pending;
+            archived = false;
+          } else if (this.context.providers.codex.readArchiveCleanupThreadSummary) {
             // An unreadable owner protects every checkout until it is read.
             // The fleet index stores identity-only rows; related scopes are
             // enriched during admission in `buildArchiveFleetLists`.
@@ -563,6 +586,39 @@ export class ArchiveCleanupInventory {
               ? this.context.providers.codex.readArchiveCleanupThreadSummary(threadId, checkpoint, { directoryFilter: async () => false })
               : this.context.providers.codex.readArchiveCleanupThreadSummary(threadId, checkpoint)).catch(() => undefined)
               ?? { id: threadId, source: "codex", title: "", titleSource: "explicit", linkedDirectories: [] };
+            if (index.hasNewerDirty(key, epoch)) continue;
+            if (verifyObservedActive) {
+              const cwd = base.projectKey;
+              if (!cwd || !this.context.providers.codex.listArchiveCleanupThreadsPage) {
+                index.requestRebuild("observed active thread without workspace cwd");
+                return;
+              }
+              const cwdKey = normalizeWorktreePathForComparison(cwd);
+              let activeInCwd = codexActiveByCwd.get(cwdKey);
+              if (!activeInCwd) {
+                await checkpoint();
+                const page = await this.context.providers.codex.listArchiveCleanupThreadsPage({
+                  archived: false, cwd, limit: 100, checkpoint, directoryFilter: async () => false,
+                });
+                activeInCwd = {
+                  rowsById: new Map(page.threads.map((row) => [row.id, row])),
+                  truncated: Boolean(page.nextCursor?.trim()),
+                };
+                codexActiveByCwd.set(cwdKey, activeInCwd);
+              }
+              if (index.hasNewerDirty(key, epoch)) continue;
+              const activeRow = activeInCwd.rowsById.get(threadId);
+              if (activeRow) {
+                base = activeRow;
+                archived = false;
+              } else if (activeInCwd.truncated) {
+                index.requestRebuild("observed active thread outside bounded workspace read");
+                return;
+              } else if (!prior?.archived && membership !== "archived") {
+                index.requestRebuild("observed active thread missing from workspace active list");
+                return;
+              }
+            }
           } else {
             index.requestRebuild("provider row reads unavailable");
             return;
@@ -572,10 +628,16 @@ export class ArchiveCleanupInventory {
           return;
         }
       }
+      if (index.hasNewerDirty(key, epoch)) continue;
       reads.push({ key, backend, threadId, archived, base });
     }
+    if (index.needsRebuild) return;
     const overlays = await this.readArchiveFleetOverlays(reads, context);
+    if (index.needsRebuild) return;
     for (const read of reads) {
+      // Never overwrite a row with a read that started before a newer dirty mark;
+      // leave the newer mark unsettled for the next pass in `refreshArchiveFleet`.
+      if (index.hasNewerDirty(read.key, epoch)) continue;
       const overlay = overlays.get(read.key);
       if (overlay?.archiveTombstonedAt !== undefined) index.delete(read.key);
       else await index.upsert(this.archiveFleetRow(read.backend, read.base, overlay, read.archived));
@@ -589,7 +651,14 @@ export class ArchiveCleanupInventory {
   ): Promise<Map<string, ThreadOverlayState | undefined>> {
     const result = new Map<string, ThreadOverlayState | undefined>();
     const byBackend = new Map<AppServerBackendKind, string[]>();
-    for (const { backend, threadId } of identities) byBackend.set(backend, [...byBackend.get(backend) ?? [], threadId]);
+    for (const { backend, threadId } of identities) {
+      let threadIds = byBackend.get(backend);
+      if (!threadIds) {
+        threadIds = [];
+        byBackend.set(backend, threadIds);
+      }
+      threadIds.push(threadId);
+    }
     const read = this.context.stores.archive.getArchiveCleanupOverlayStates ?? this.context.stores.threads.getThreadOverlayStates;
     for (const [backend, threadIds] of byBackend) {
       for (let offset = 0; offset < threadIds.length; offset += ARCHIVE_CLEANUP_SLICE_SIZE) {
@@ -838,7 +907,14 @@ export class ArchiveCleanupInventory {
         if (directory.worktreeOwnership === "external") worktreeEvidence.externalPaths.add(normalized);
       }
       const byPath = row.archived ? worktreeEvidence.archivedByPath : worktreeEvidence.activeByPath;
-      for (const value of evidencePaths) byPath.set(value, [...byPath.get(value) ?? [], summary]);
+      for (const value of evidencePaths) {
+        let summaries = byPath.get(value);
+        if (!summaries) {
+          summaries = [];
+          byPath.set(value, summaries);
+        }
+        summaries.push(summary);
+      }
     }
     return { activeThreads, archivedThreads, byKey, worktreeEvidence, ownershipPaths };
   }

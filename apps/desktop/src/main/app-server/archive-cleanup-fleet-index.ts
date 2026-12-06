@@ -7,7 +7,7 @@ import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { canonicalWorktreePaths } from "./archive-worktree-references";
 
 /** What a change notification says about the identity's archive membership. */
-export type FleetChange = "archived" | "active" | "deleted" | "provider" | "overlay";
+export type FleetChange = "archived" | "active" | "deleted" | "provider" | "overlay" | "observed-active";
 
 export type FleetRow = {
   key: string;
@@ -149,6 +149,12 @@ export class ArchiveFleetIndex {
     return [...this.dirty].map(([key, { epoch, changes, membership }]) => ({ key, epoch, changes, membership }));
   }
 
+  /** True when a change arrived for `key` after a read began at `epoch`. */
+  hasNewerDirty(key: string, epoch: number): boolean {
+    const dirty = this.dirty.get(key);
+    return dirty !== undefined && dirty.epoch > epoch;
+  }
+
   /** Clears a mark only when no newer change arrived during the read. */
   settle(key: string, epoch: number): void {
     const dirty = this.dirty.get(key);
@@ -169,7 +175,16 @@ export class ArchiveFleetIndex {
     this.byThreadId.clear();
     this.byParent.clear();
     for (const row of rows) await this.upsert(row);
-    for (const [key, dirty] of this.dirty) if (dirty.epoch <= epoch) this.dirty.delete(key);
+    for (const [key, dirty] of this.dirty) {
+      if (dirty.epoch <= epoch) {
+        this.dirty.delete(key);
+      } else if (dirty.membership === "archived" && this.entries.get(key)?.archived === false) {
+        // The rebuild's provider scan observed this identity active while an
+        // archive mark arrived concurrently; verify current membership with the
+        // provider rather than blindly flipping it back to archived.
+        dirty.changes.add("observed-active");
+      }
+    }
     // A write noted during the read may postdate the rows it touched.
     const pending = this.pathWrites.filter((write) => write.epoch > epoch);
     this.pathWrites.splice(0, this.pathWrites.length, ...pending);
@@ -280,7 +295,12 @@ export class ArchiveFleetIndex {
       try {
         const resolved = await this.resolve(value);
         canonical.push(resolved);
-        entry.supplied.set(resolved, [...entry.supplied.get(resolved) ?? [], value]);
+        let supplied = entry.supplied.get(resolved);
+        if (!supplied) {
+          supplied = [];
+          entry.supplied.set(resolved, supplied);
+        }
+        supplied.push(value);
       } catch { unknown = true; }
     }
     // External markers are also workspace paths, so they are indexed above;

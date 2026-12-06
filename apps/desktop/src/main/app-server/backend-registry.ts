@@ -21497,19 +21497,32 @@ export class DesktopBackendRegistry {
     ) {
       this.recordCodexVisibleThreadCount(visibleThreads.length);
     }
+    // A listing that started before an archive must not write workspace
+    // overlays or cwd syncs onto a thread whose archive cleanup is in flight.
+    const isStaleActiveObservation = params.archived
+      ? undefined
+      : (threadId: string) =>
+          this.threadArchiveCoordinator.isActiveObservationStale(
+            { backend: "codex", threadId },
+            observationSequence,
+          );
+    const currentActiveThreads = isStaleActiveObservation
+      ? visibleThreads.filter((thread) => !isStaleActiveObservation(thread.id))
+      : visibleThreads;
     // Archive cleanup also lists archived threads. Reading that collection
     // must not try to reopen their workspaces or classify them as missing.
     if (!params.archived) {
       this.threadWorkspaceService.schedulePendingCodexWorkspaceCwdSyncs({
         overlaysByThreadId,
-        threads: visibleThreads,
+        threads: currentActiveThreads,
       });
     }
     const reconciledOverlaysByThreadId =
       await this.threadDirectoryService.reconcileCodexDirectoryRelationshipsFromSource({
         diagnostics,
+        isObservationStale: isStaleActiveObservation,
         overlaysByThreadId,
-        threads: visibleThreads,
+        threads: currentActiveThreads,
       });
     Object.assign(overlaysByThreadId, reconciledOverlaysByThreadId);
     if (
@@ -21517,11 +21530,15 @@ export class DesktopBackendRegistry {
       params.enrichDirectories === false &&
       shouldBackfillCodexDirectoryRelationships(diagnostics?.callerReason)
     ) {
+      const backfillThreads = isStaleActiveObservation
+        ? currentActiveThreads.filter((thread) => !isStaleActiveObservation(thread.id))
+        : currentActiveThreads;
       const updatedOverlaysByThreadId =
         await this.threadDirectoryService.backfillMissingCodexDirectoryRelationships({
           diagnostics,
+          isObservationStale: isStaleActiveObservation,
           overlaysByThreadId,
-          threads: visibleThreads,
+          threads: backfillThreads,
         });
       Object.assign(overlaysByThreadId, updatedOverlaysByThreadId);
     }
@@ -25954,7 +25971,11 @@ export class DesktopBackendRegistry {
     for (const thread of threads) {
       const identity = { backend: thread.source, threadId: thread.id };
       if (listedArchived !== true) {
-        this.threadArchiveCoordinator.observeActiveThreadWorkspace(thread, enriched);
+        this.threadArchiveCoordinator.observeActiveThreadWorkspace(
+          thread,
+          enriched,
+          displayMetadataObservationSequence,
+        );
       }
       const projectLabel = readNotificationProjectLabel(
         thread as unknown as Record<string, unknown>,
