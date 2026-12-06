@@ -3561,3 +3561,163 @@ it("does not drop a waiting PR detail fetch when a queued review-coverage refres
     vi.useRealTimers();
   }
 });
+
+it("keeps PR chips green on inconclusive selected evidence and applies live pullRequest/status/updated pushes without refetching", async () => {
+  const pr4480 = {
+    number: 4480,
+    title: "feat(desktop): retain operator alert history",
+    url: "https://github.com/northwind-labs/Aster/pull/4480",
+    lifecycle: "open" as const,
+    draft: true,
+    firstParty: true,
+    headRefName: "feat/operator-alert-history",
+    baseRefName: "main",
+    createdAt: Date.parse("2026-11-26T00:00:00Z"),
+    commitCount: 5,
+    revision: { headOid, baseOid },
+    diff: { additions: 990, deletions: 40, files: 28 },
+    activity: {
+      checks: "passed" as const,
+      reviewDecision: "none" as const,
+      mergeable: "conflicting" as const,
+      updatedAt: Date.parse("2026-11-26T16:38:00Z"),
+    },
+  };
+  const baseProjection: FactoryProjectProjection = {
+    projectKey,
+    repository: repo,
+    authority: { source: "local_owner_github", observedAt },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: [pr4480],
+  };
+  let inventoryObservedAt = observedAt;
+  let currentPr4480: FactoryProjectProjection["pullRequests"][number] = pr4480;
+  const readFactoryProject = vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => {
+    const projection: FactoryProjectProjection = {
+      ...baseProjection,
+      authority: { source: "local_owner_github", observedAt: inventoryObservedAt },
+      pullRequests: [currentPr4480],
+    };
+    if (!request.selection) return projection;
+    return {
+      ...projection,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest: currentPr4480,
+          revision: { headOid, baseOid },
+          revisionState: "current",
+          ci: "inconclusive",
+          review: "absent",
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          digest: "pr4480-inconclusive",
+          receipts: [],
+        },
+      },
+    };
+  });
+  const setTranscriptPullRequests = vi.fn(async () => ({ statuses: [] }));
+  const onTranscriptPullRequestStatuses = vi.fn(() => () => {});
+  const agentListeners = new Set<(event: AgentEvent) => void>();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject,
+    setTranscriptPullRequests,
+    onTranscriptPullRequestStatuses,
+    onAgentEvent: (listener: (event: AgentEvent) => void) => {
+      agentListeners.add(listener);
+      return () => { agentListeners.delete(listener); };
+    },
+  });
+
+  window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
+  render(<FactoryWindow />);
+  await load();
+
+  const row = await screen.findByRole("button", { name: /retain operator alert history\s+#4480\b/ });
+  await click(row);
+
+  await waitFor(() => expect(readFactoryProject).toHaveBeenCalledTimes(2));
+  await waitFor(() => {
+    const chipsAfterSelect = screen.getAllByRole("button", { name: /^Open northwind-labs\/Aster#4480 \(/ });
+    expect(chipsAfterSelect.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chipsAfterSelect) {
+      expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · merge conflict · checks passing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("status unknown"));
+    }
+  });
+  expect(setTranscriptPullRequests).not.toHaveBeenCalled();
+
+  // Push a live status update from the owner prStatusRegistry: conflict clears and checks fail.
+  act(() => {
+    for (const listener of agentListeners) {
+      listener({
+        backend: "codex",
+        notification: {
+          method: "pullRequest/status/updated",
+          params: {
+            prKey: "github.com/northwind-labs/aster#4480",
+            pr: {
+              provider: "github" as const,
+              org: "northwind-labs",
+              repo: "Aster",
+              number: 4480,
+              url: pr4480.url,
+              title: pr4480.title,
+              state: "failing" as const,
+              lifecycleState: "open" as const,
+              reviewState: "draft" as const,
+              checkState: "failing" as const,
+              mergeState: "mergeable" as const,
+              headRefName: "feat/operator-alert-history",
+              baseRefName: "main",
+              headSha: headOid,
+              additions: 990,
+              deletions: 40,
+              changedFiles: 28,
+              commitCount: 5,
+            },
+          },
+        },
+      });
+    }
+  });
+
+  await waitFor(() => {
+    const chipsAfterPush = screen.getAllByRole("button", { name: /^Open northwind-labs\/Aster#4480 \(/ });
+    expect(chipsAfterPush.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chipsAfterPush) {
+      expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · checks failing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("merge conflict"));
+    }
+  });
+  expect(readFactoryProject).toHaveBeenCalledTimes(2);
+  expect(setTranscriptPullRequests).not.toHaveBeenCalled();
+
+  // Refresh the board with a fresher inventory timestamp (even though the earlier selected detail is retained).
+  // Both board and drawer surface-summary chips must supersede the older live push and show the refreshed status.
+  inventoryObservedAt = Date.now() + 60_000;
+  currentPr4480 = {
+    ...pr4480,
+    activity: {
+      ...pr4480.activity,
+      checks: "passed",
+      mergeable: "clean",
+    },
+  };
+  await click(screen.getByRole("button", { name: "Refresh pull requests" }));
+
+  await waitFor(() => {
+    const chipsAfterRefresh = screen.getAllByRole("button", { name: /^Open northwind-labs\/Aster#4480 \(/ });
+    expect(chipsAfterRefresh.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chipsAfterRefresh) {
+      expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · checks passing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("checks failing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("merge conflict"));
+    }
+  });
+  expect(setTranscriptPullRequests).not.toHaveBeenCalled();
+});

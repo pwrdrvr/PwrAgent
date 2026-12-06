@@ -1,4 +1,5 @@
 import type { FederationConnectionState } from "./contracts/federation";
+import type { PrMergeQueueStatus } from "./contracts/navigation";
 import type { FactoryAutopilotSyncPrInput, FactoryPrMergeableState } from "./factory-autopilot";
 import type { FactoryReviewCoverageSummary } from "./factory-review-coverage";
 import type { FactoryWorkItem } from "./factory-work-item";
@@ -178,6 +179,12 @@ export interface FactoryLocalPullRequestState {
   mergeable?: "mergeable" | "conflicting" | "unknown";
   /** Cached merge queue status from the owner's PR status registry. */
   mergeQueueState?: "queued" | "group_checks_running" | "merging" | "unmergeable" | "removed";
+  /** Full cached merge queue details from the owner's PR status registry (position, timestamps, removal reason). */
+  mergeQueue?: PrMergeQueueStatus;
+  /** True when the cached PR status observed sibling checks still running alongside a failure. */
+  checksStillRunning?: boolean;
+  /** Cached PR labels when read by a repository's hands-off label rule. */
+  labels?: readonly string[];
 }
 
 export interface FactoryProjectPullRequest {
@@ -189,6 +196,18 @@ export interface FactoryProjectPullRequest {
   firstParty: boolean;
   /** First-party head and target, or null when GitHub could not confirm the pair. */
   revision?: { headOid: string; baseOid: string } | null;
+  /** Head branch name from GitHub inventory or canonical PR status cache. */
+  headRefName?: string;
+  /** Base branch name from GitHub inventory or canonical PR status cache. */
+  baseRefName?: string;
+  /** Epoch ms when the pull request was opened. */
+  createdAt?: number;
+  /** Epoch ms when the pull request was merged, when known. */
+  mergedAt?: number;
+  /** Epoch ms when the pull request was closed, when known. */
+  closedAt?: number;
+  /** Commit count reported by GitHub or canonical PR status cache. */
+  commitCount?: number;
   /** Present on inventory rows only, never on a selected PR's evidence. */
   activity?: FactoryPullRequestActivity;
   /** Present on inventory rows only, bridged from local PwrAgent thread, review & cached PR status state. */

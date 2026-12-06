@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import type { FactoryReviewCoverageUpdatedNotification } from "@pwragent/shared/contracts/normalized-app-server";
@@ -14,7 +14,7 @@ import {
   type ThreadTodoStalenessPrSummary,
   type ThreadTodoStalenessThreadContext,
 } from "@pwragent/shared/thread-todo-staleness";
-import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type {
   FactoryAutopilotCommand,
@@ -67,7 +67,8 @@ import { useFactoryDeliveryLoop } from "./FactoryDeliveryLoopPanel";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
 import { FactoryLocalAutopilotPanel, formatFactoryProjectTomlExport } from "./FactoryPolicyPanel";
-import { FactoryPrSummariesContext } from "./FactoryPrChip";
+import { FactoryPrStatusStoreContext } from "./FactoryPrChip";
+import { FactoryPrStatusStore } from "./factory-pr-status-store";
 import { boardPreparationItems, FactoryPreparation } from "./FactoryPreparation";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryBranchForm, type AddProjectState } from "./FactoryProjectForm";
@@ -83,7 +84,7 @@ import {
 } from "./factory-board";
 import { formatBacklogBriefDraft } from "./factory-federation-todos";
 import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoffs";
-import { factoryPrSummaries } from "./factory-pr-summary";
+import { factoryPrKey, factoryPrSummaries } from "./factory-pr-summary";
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
@@ -595,6 +596,11 @@ function FactoryWorkspace(props: {
     latestUpdatedAt: number;
   }>>(new Map());
   const requestedPrDetailsRef = useRef<Set<string>>(new Set());
+  const prStatusStoreRef = useRef<FactoryPrStatusStore | null>(null);
+  if (!prStatusStoreRef.current) {
+    prStatusStoreRef.current = new FactoryPrStatusStore();
+  }
+  const prStatusStore = prStatusStoreRef.current;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -739,6 +745,13 @@ function FactoryWorkspace(props: {
     if (!onAgentEvent) return undefined;
     const unsubscribe = onAgentEvent((event: AgentEvent) => {
       if (event.federationTarget?.scope === "remote") return;
+      if (event.notification.method === "pullRequest/status/updated") {
+        const params = event.notification.params as { pr?: PrSummary } | undefined;
+        if (params?.pr) {
+          prStatusStore.observeLiveStatuses([params.pr], Date.now());
+        }
+        return;
+      }
       if (event.notification.method !== "factory/reviewCoverage/updated") return;
       const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
       const targetKey = notification.params.projectKey;
@@ -758,7 +771,7 @@ function FactoryWorkspace(props: {
       }
       unsubscribe();
     };
-  }, [api?.onAgentEvent, flushDirtyCoverage]);
+  }, [api?.onAgentEvent, flushDirtyCoverage, prStatusStore]);
 
   useEffect(() => {
     if (!online || fleet.pending) return;
@@ -1098,6 +1111,31 @@ function FactoryWorkspace(props: {
   }, [activeScope, scopedQueueItems]);
 
   const prSummaries = useMemo(() => factoryPrSummaries(scopedRows), [scopedRows]);
+  const prObservedAtByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of scopedQueueItems) {
+      const pr = item.row.pr;
+      if (!pr) continue;
+      const key = factoryPrKey(pr.url);
+      if (!key) continue;
+      const entry = fleet.entriesByProject.get(item.projectKey);
+      const observedAt = Math.max(
+        entry?.details.get(pr.number)?.observedAt ?? 0,
+        entry?.inventory?.authority.observedAt ?? 0,
+      );
+      map.set(key, observedAt);
+    }
+    return map;
+  }, [fleet.entriesByProject, scopedQueueItems]);
+
+  const prStatusStoreInitializedRef = useRef(false);
+  if (!prStatusStoreInitializedRef.current) {
+    prStatusStoreInitializedRef.current = true;
+    prStatusStore.updateBoard(prSummaries, 0, prObservedAtByKey);
+  }
+  useLayoutEffect(() => {
+    prStatusStore.updateBoard(prSummaries, 0, prObservedAtByKey);
+  }, [prObservedAtByKey, prStatusStore, prSummaries]);
 
   const federationTodos = useFactoryFederationTodos({
     api: api ?? undefined,
@@ -2135,7 +2173,7 @@ function FactoryWorkspace(props: {
   );
 
   return (
-    <FactoryPrSummariesContext.Provider value={prSummaries}>
+    <FactoryPrStatusStoreContext.Provider value={prStatusStore}>
       <div className="factory-v3-shell">
         <h1 className="factory-sr">Factory board</h1>
         <FactoryViewBar
@@ -2548,7 +2586,7 @@ function FactoryWorkspace(props: {
 
         {toast ? <div className="factory-toast" role="status">{toast}</div> : null}
       </div>
-    </FactoryPrSummariesContext.Provider>
+    </FactoryPrStatusStoreContext.Provider>
   );
 }
 

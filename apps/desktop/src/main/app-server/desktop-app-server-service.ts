@@ -4309,10 +4309,18 @@ class DesktopAppServerService {
     const persisted = !this.prStatusRegistryLoaded && keys.length
       ? await this.getOverlayStore().readPrStatusCache(keys) : undefined;
     return new Map(prKeys.map((key, index) => {
-      const current = this.getCachedPrStatus(key);
+      let best = this.getCachedPrStatus(key);
       const canonical = this.prRepositoryAliases.canonicalizeKey(key);
       const stored = !this.prStatusRegistryLoaded && canonical === keys[index] ? persisted?.[canonical] : undefined;
-      return [key, stored && !(current && isStalePrStatus(current, stored.pr, stored.fetchedAt)) ? stored : current];
+      if (stored && !(best && isStalePrStatus(best, stored.pr, stored.fetchedAt))) {
+        best = stored;
+      }
+      const transcriptCached = this.transcriptPrSubscriptions.getCachedStatus(canonical)
+        ?? (canonical !== key ? this.transcriptPrSubscriptions.getCachedStatus(key) : undefined);
+      if (transcriptCached && !(best && isStalePrStatus(best, transcriptCached.pr, transcriptCached.fetchedAt))) {
+        best = transcriptCached;
+      }
+      return [key, best];
     }));
   }
 

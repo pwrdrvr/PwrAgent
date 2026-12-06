@@ -25,11 +25,11 @@ const STATUS_MAX_AGE_MS = 60_000;
 const FILE_LIMIT = 100;
 export const FACTORY_REPOSITORY_CACHE_LIMIT = 256;
 
-const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
+const ROW = "number createdAt title state isDraft headRefName baseRefName headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
 // Read with the list so every row has a lane and safety/policy signals before it is opened.
 const ACTIVITY = `author { __typename login } mergeable mergeStateStatus updatedAt additions deletions changedFiles reviewDecision body
         files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
-        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
+        commits(last: 1) { totalCount nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
     id nameWithOwner createdAt
@@ -45,10 +45,10 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
 ).replace("id nameWithOwner createdAt", `id nameWithOwner createdAt
     selected: pullRequest(number: $number) {
       ${ROW}
-      headRefName baseRefName mergeCommit { oid }
+      mergeable mergeStateStatus mergeCommit { oid }
       additions deletions changedFiles body reviewDecision
       files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
-      commits(last: 1) { nodes { commit {
+      commits(last: 1) { totalCount nodes { commit {
         checkSuites(first: ${CHECK_LIMIT}) { pageInfo { hasNextPage } nodes { status workflowRun { id } } }
         oid statusCheckRollup {
           state contexts(first: ${CHECK_LIMIT}) {
@@ -72,6 +72,7 @@ type CachedStatus = {
   pr: Pick<
     PrSummary,
     "headSha" | "baseSha" | "checkState" | "lifecycleState" | "reviewState" | "title" | "checksAllSkipped" | "createdAt"
+    | "mergedAt" | "closedAt" | "headRefName" | "baseRefName" | "commitCount" | "labels"
     | "mergeState" | "mergeQueue" | "checksStillRunning"
   >;
   fetchedAt: number;
@@ -180,12 +181,18 @@ function prRow(node: RecordValue, repository: FactoryProjectProjection["reposito
   // GitHub can retain the PR's recorded base after its target branch advances.
   const baseOid = state === "OPEN" ? oid(record(record(node.baseRef).target).oid) : oid(node.baseRefOid);
   const revision = headOid && baseOid && headOid.length === baseOid.length ? { headOid, baseOid } : null;
+  const headRefName = text(node.headRefName, 256);
+  const baseRefName = text(node.baseRefName, 256);
+  const createdAt = githubTimestamp(node.createdAt);
   return {
     number, title: typeof node.title === "string" ? node.title.slice(0, 300) : "",
     lifecycle: state === "OPEN" ? "open" : state === "CLOSED" ? "closed" : "merged",
     url: `https://${HOST}/${repository.owner}/${repository.name}/pull/${number}`,
     draft: node.isDraft === true,
     firstParty, revision: firstParty ? revision : undefined,
+    ...(headRefName ? { headRefName } : {}),
+    ...(baseRefName ? { baseRefName } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
   };
 }
 
@@ -207,7 +214,9 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
   const additions = count(node.additions);
   const deletions = count(node.deletions);
   const files = count(node.changedFiles);
-  const commits = record(node.commits).nodes;
+  const commitsRecord = record(node.commits);
+  const commits = commitsRecord.nodes;
+  const commitCount = count(commitsRecord.totalCount);
   const commit = Array.isArray(commits) && commits.length === 1 ? record(record(commits[0]).commit) : undefined;
   const headOid = oid(node.headRefOid);
   // A rollup reported for another commit says nothing about this head.
@@ -250,7 +259,11 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
     ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
     ...(rollbackKind ? { rollbackKind } : {}),
   };
-  return { ...row, activity };
+  return {
+    ...row,
+    ...(commitCount !== undefined ? { commitCount } : {}),
+    activity,
+  };
 }
 
 const VISUAL_PROOF = /!\[[^\]]*\]\(\S+\)|<(?:img|video)\s|https:\/\/github\.com\/user-attachments\/assets\/|https:\/\/(?!github\.com\/[^/\s]+\/[^/\s]+\/(?:blob|tree)\/)\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)\b/i;
@@ -607,34 +620,87 @@ function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | unde
   const checks = observed.checkState && statusHead
     ? observed.checksAllSkipped ? undefined : OWNER_CHECKS[observed.checkState]
     : headMoved ? undefined : activity?.checks;
+  // A newer registry status overrides an older inventory mergeability observation
+  // for the same head (for example, a conflict that cleared or appeared since the page read).
+  const observedMergeable = !headMoved && (observed.mergeState === "conflicting" || observed.mergeState === "mergeable")
+    ? observed.mergeState
+    : undefined;
   // The registry stores GitHub's recorded baseRefOid. Factory compares against
   // the live baseRef target, which can advance independently of that value.
   const base = pr.revision?.baseOid;
   const revision = !pr.firstParty ? undefined : !headMoved ? pr.revision
     : statusHead && base && statusHead.length === base.length ? { headOid: statusHead, baseOid: base } : null;
+  const headRefName = observed.headRefName ?? pr.headRefName;
+  const baseRefName = observed.baseRefName ?? pr.baseRefName;
+  const createdAt = observed.createdAt ?? pr.createdAt;
+  const mergedAt = observed.mergedAt ?? pr.mergedAt;
+  const closedAt = observed.closedAt ?? pr.closedAt;
+  const commitCount = observed.commitCount ?? (headMoved ? undefined : pr.commitCount);
   return {
     ...pr, revision, title: observed.title ?? pr.title,
     lifecycle: observed.lifecycleState ?? pr.lifecycle,
     draft: observed.reviewState ? observed.reviewState === "draft" : pr.draft,
-    activity: { ...activity, checks, ...(headMoved ? { size: undefined, review: undefined, changedFiles: undefined, files: undefined, changedFilesTruncated: true, rollbackKind: undefined, mergeable: undefined } : {}) },
+    ...(headRefName ? { headRefName } : {}),
+    ...(baseRefName ? { baseRefName } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(mergedAt !== undefined ? { mergedAt } : {}),
+    ...(closedAt !== undefined ? { closedAt } : {}),
+    ...(commitCount !== undefined ? { commitCount } : {}),
+    activity: {
+      ...activity,
+      checks,
+      ...(observedMergeable ? { mergeable: observedMergeable } : {}),
+      ...(headMoved ? { size: undefined, review: undefined, changedFiles: undefined, files: undefined, changedFilesTruncated: true, rollbackKind: undefined, mergeable: undefined } : {}),
+    },
   };
 }
 
-function cachedMergeabilityForPr(
+function cachedEnrichmentForPr(
   pr: FactoryProjectPullRequest,
   effectiveHead: string | undefined,
   enrichment: CachedStatus | undefined,
-): Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState"> | undefined {
-  if (!enrichment || pr.lifecycle !== "open") return undefined;
-  if (enrichment.pr.lifecycleState && enrichment.pr.lifecycleState !== "open") return undefined;
+  isNewerThanInventory: boolean,
+): {
+  prPatch?: Partial<Pick<FactoryProjectPullRequest, "headRefName" | "baseRefName" | "createdAt" | "commitCount">>;
+  localPatch?: Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState" | "mergeQueue" | "checksStillRunning" | "labels">;
+} {
+  if (!enrichment || pr.lifecycle !== "open") return {};
+  if (enrichment.pr.lifecycleState && enrichment.pr.lifecycleState !== "open") return {};
   const enrichmentHead = oid(enrichment.pr.headSha);
-  if (!effectiveHead || !enrichmentHead || enrichmentHead !== effectiveHead) return undefined;
-  const mergeable = enrichment.pr.mergeState;
+  if (!effectiveHead || !enrichmentHead || enrichmentHead !== effectiveHead) return {};
+
+  const inventoryMergeable = pr.activity?.mergeable;
+  const inventoryHasDefiniteMergeable = inventoryMergeable === "conflicting"
+    || inventoryMergeable === "clean"
+    || inventoryMergeable === "mergeable";
+  // A cached mergeability older than the fresh inventory read fills gaps (absent or
+  // recalculating "unknown") without overwriting a fresher definite GitHub verdict.
+  const mergeable = isNewerThanInventory || !inventoryHasDefiniteMergeable
+    ? enrichment.pr.mergeState
+    : undefined;
   const mergeQueueState = cachedMergeQueueState(enrichment);
-  if (!mergeable && !mergeQueueState) return undefined;
-  return {
+  const mergeQueue = enrichment.pr.mergeQueue;
+  const checksStillRunning = enrichment.pr.checksStillRunning === true && pr.activity?.checks === "failed"
+    ? true
+    : undefined;
+  const labels = enrichment.pr.labels?.length ? enrichment.pr.labels : undefined;
+
+  const localPatch: Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState" | "mergeQueue" | "checksStillRunning" | "labels"> = {
     ...(mergeable ? { mergeable } : {}),
     ...(mergeQueueState ? { mergeQueueState } : {}),
+    ...(mergeQueue ? { mergeQueue } : {}),
+    ...(checksStillRunning ? { checksStillRunning } : {}),
+    ...(labels ? { labels } : {}),
+  };
+  const prPatch: Partial<Pick<FactoryProjectPullRequest, "headRefName" | "baseRefName" | "createdAt" | "commitCount">> = {
+    ...(!pr.headRefName && enrichment.pr.headRefName ? { headRefName: enrichment.pr.headRefName } : {}),
+    ...(!pr.baseRefName && enrichment.pr.baseRefName ? { baseRefName: enrichment.pr.baseRefName } : {}),
+    ...(pr.createdAt === undefined && enrichment.pr.createdAt !== undefined ? { createdAt: enrichment.pr.createdAt } : {}),
+    ...(pr.commitCount === undefined && enrichment.pr.commitCount !== undefined ? { commitCount: enrichment.pr.commitCount } : {}),
+  };
+  return {
+    ...(Object.keys(prPatch).length > 0 ? { prPatch } : {}),
+    ...(Object.keys(localPatch).length > 0 ? { localPatch } : {}),
   };
 }
 
@@ -738,7 +804,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       invalidateChecks(cached, oid(status.pr.headSha), pr.activity?.checks);
     }
     if (pr.lifecycle !== "open") terminalPullRequestNumbers.push(number);
-    return { pr, effectiveHead, enrichment: status ?? scoped };
+    return { pr, effectiveHead, enrichment: status ?? scoped, isNewerThanInventory: Boolean(status) };
   }).filter(({ pr }) => pr.lifecycle === "open");
   const localStates = ports.readLocalPrStates
     ? await ports.readLocalPrStates(
@@ -752,20 +818,21 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       { projectKey, path: project.path, waitForReviewCoverage },
     )
     : undefined;
-  const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment }) => {
+  const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment, isNewerThanInventory }) => {
     const threadState = localStates?.get(pr.number);
-    const cachedMerge = cachedMergeabilityForPr(pr, effectiveHead, enrichment);
-    if (!threadState && !cachedMerge) return pr;
+    const { prPatch, localPatch } = cachedEnrichmentForPr(pr, effectiveHead, enrichment, isNewerThanInventory);
+    const enrichedPr = prPatch ? { ...pr, ...prPatch } : pr;
+    if (!threadState && !localPatch) return enrichedPr;
     const localState: FactoryLocalPullRequestState = threadState
-      ? { ...threadState, ...cachedMerge }
+      ? { ...threadState, ...localPatch }
       : {
         threads: [],
         agentRunning: false,
         snoozed: false,
         settled: false,
-        ...cachedMerge,
+        ...localPatch,
       };
-    return { ...pr, localState };
+    return { ...enrichedPr, localState };
   });
   const listedNumbers = new Set(page.map(({ pr }) => pr.number));
   for (const [number, cached] of entry.details) {
