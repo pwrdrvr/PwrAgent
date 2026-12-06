@@ -20,7 +20,6 @@ import {
   withSeenExecutionMode,
 } from "./features/thread-todos/useThreadTodoFullAccessGate";
 import { formatBackendLabel } from "./lib/backend-label";
-import { ipcErrorMessage } from "./lib/open-path-failure";
 import { classifyDirectory, directoryIncludesCheckout } from "@pwragent/shared/directory-navigation";
 import { detectProviderResponseBlock } from "@pwragent/shared/provider-response-block";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
@@ -126,14 +125,12 @@ import {
   useThreadDependencyIndicators,
   useThreadDependencyIndicatorsValue,
 } from "./features/thread-dependencies/useThreadDependencyIndicators";
-import { cancelMergeBuildWatches, createMergeBuildWatch } from "./features/pr-watches/merge-build-watches";
-import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import {
   buildWatchCiRequestText,
   ThreadPrWatchIndicatorsContext,
   useThreadPrWatchIndicators,
-  type PrWatchStopTarget,
 } from "./features/pr-watches/useThreadPrWatchIndicators";
+import { useThreadPrWatchActions } from "./features/pr-watches/useThreadPrWatchActions";
 import { ThreadForgeAutomationProvider } from "./features/forge-automation/thread-hands-off";
 import {
   ThreadProvidersContext,
@@ -3242,69 +3239,8 @@ function DesktopAppShell(props: {
   const threadPrWatchIndicators = useThreadPrWatchIndicators(desktopApi);
   const canManagePrWatches = Boolean(desktopApi?.manageThreadPrWatches);
   const canAskAgentToWatchCi = canManagePrWatches && !readRendererFederationTarget();
-  const stopPrWatch = useEventCallback(async (
-    watch: PrWatchStopTarget,
-    thread?: Pick<NavigationThreadSummary, "federation">,
-  ) => {
-    const failed = (message: string) => showAppNotice({
-      id: `pr-watch-stop:${watch.watchId}`,
-      title: "The watch is still running",
-      message,
-    });
-    try {
-      const federationTarget = thread?.federation?.ref.target;
-      const response = await desktopApi?.manageThreadPrWatches?.({
-        action: "cancel",
-        backend: watch.backend,
-        threadId: watch.threadId,
-        ...(federationTarget ? { federationTarget } : {}),
-        watchId: watch.watchId,
-      });
-      // The list refreshes from `thread/prWatches/updated`.
-      if (response && !response.ok) {
-        // The watch ended, or is waking its thread, before the click landed.
-        if (response.error.code === "not_found") {
-          showAppNotice({
-            id: `pr-watch-stop:${watch.watchId}`,
-            title: "The watch already ended",
-            message: response.error.message,
-          });
-        } else {
-          failed(response.error.message);
-        }
-      }
-    } catch (error) {
-      failed(error instanceof Error ? error.message : String(error));
-    }
-  });
-  // Watch CI arms the watch in main, as the agent tool would. The list
-  // refreshes from `thread/prWatches/updated`; only a wait that did not
-  // start is worth a notice.
-  const watchPrCi = useEventCallback(async (thread: NavigationThreadSummary, pr: PrSummary) => {
-    const id = `pr-watch-ci:${threadSummaryIdentityKey(thread)}:${pr.url}`;
-    try {
-      const federationTarget = thread.federation?.ref.target;
-      const response = await desktopApi?.manageThreadPrWatches?.({
-        action: "watch",
-        backend: thread.source,
-        threadId: thread.id,
-        ...(federationTarget ? { federationTarget } : {}),
-        prUrl: pr.url,
-      });
-      if (!response) return;
-      if (!response.ok) {
-        showAppNotice({ id, title: "Couldn't watch CI", message: response.error.message });
-      } else if (response.watch && !response.watch.armed) {
-        showAppNotice({ id, title: "Not waiting for CI", message: response.watch.message });
-      }
-    } catch (error) {
-      showAppNotice({
-        id,
-        title: "Couldn't watch CI",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
+  // Stop and Watch CI, and the merge build watch, as every PR card offers.
+  const prWatchActions = useThreadPrWatchActions(desktopApi, showAppNotice);
   // "Ask Agent to Watch CI" drafts into the thread's composer and never
   // sends. It first shows the thread; the composer takes the request once
   // it shows that thread. Showing anything else drops it, so it never lands
@@ -3331,50 +3267,19 @@ function DesktopAppShell(props: {
     ? (settings.snapshot.git?.backgroundPrPolling?.value ?? DEFAULT_BACKGROUND_PR_POLLING)
       && (settings.snapshot.git?.prAutoDispatchAllowed?.value ?? DEFAULT_PR_AUTO_DISPATCH_ALLOWED)
     : undefined;
-  // Merge build watches are Continue After waits. The lists refresh from
-  // `thread/dependencies/updated`; only a change that did not go through is
-  // worth a notice.
-  const watchMergeBuild = useEventCallback(async (thread: NavigationThreadSummary, pr: PrSummary) => {
-    try {
-      await createMergeBuildWatch(desktopApi ?? {}, thread, pr.url);
-    } catch (error) {
-      showAppNotice({
-        id: `merge-build-watch:${threadSummaryIdentityKey(thread)}:${pr.url}`,
-        title: "Couldn't watch the merge build",
-        message: ipcErrorMessage(error),
-      });
-    }
-  });
-  const stopMergeBuild = useEventCallback(async (thread: NavigationThreadSummary, wait: ThreadDependency) => {
-    try {
-      await cancelMergeBuildWatches(desktopApi ?? {}, thread, [wait]);
-    } catch (error) {
-      showAppNotice({
-        id: `merge-build-watch:${wait.id}`,
-        title: "The merge build watch is still running",
-        message: ipcErrorMessage(error),
-      });
-    }
-  });
   const threadPrWatchContext = useMemo(
     () => ({
       byThreadKey: threadPrWatchIndicators,
       ...(prAutoFixAvailable !== undefined ? { autoFixAvailable: prAutoFixAvailable } : {}),
-      ...(canManagePrWatches ? { stop: stopPrWatch, watchCi: watchPrCi } : {}),
+      ...prWatchActions,
       ...(canAskAgentToWatchCi ? { askAgentToWatchCi } : {}),
-      ...(canContinueAfter ? { watchMergeBuild, stopMergeBuild } : {}),
     }),
     [
       threadPrWatchIndicators,
       prAutoFixAvailable,
-      canManagePrWatches,
+      prWatchActions,
       canAskAgentToWatchCi,
-      canContinueAfter,
-      stopPrWatch,
-      watchPrCi,
       askAgentToWatchCi,
-      watchMergeBuild,
-      stopMergeBuild,
     ],
   );
   const threadHandoffTargets = useMemo(

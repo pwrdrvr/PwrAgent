@@ -1,5 +1,10 @@
 import { useCallback, useEffect } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  DEFAULT_BACKGROUND_PR_POLLING,
+  DEFAULT_PR_AUTO_DISPATCH_ALLOWED,
+} from "@pwragent/shared/contracts/settings";
+import { readRendererFederationTarget } from "../../lib/federation-window";
 import { getDesktopApi, useDesktopApi } from "../../lib/desktop-api";
 import { useThreadSessionState } from "../../lib/useThreadSessionState";
 import { useRecoverableComposerDraftStore } from "../../lib/RendererRecoveryState";
@@ -104,6 +109,12 @@ export function StarMapWindow() {
             settings.snapshot?.imageUploads.pastedImageMaxPatches.value
           }
           reviewAutoFixDefault={settings.snapshot?.general.autoFixReviews?.value}
+          // As the main window reads it: unknown until the settings load, or
+          // in a federation window.
+          prAutoFixAvailable={settings.snapshot && !readRendererFederationTarget()
+            ? (settings.snapshot.git?.backgroundPrPolling?.value ?? DEFAULT_BACKGROUND_PR_POLLING)
+              && (settings.snapshot.git?.prAutoDispatchAllowed?.value ?? DEFAULT_PR_AUTO_DISPATCH_ALLOWED)
+            : undefined}
           pricingDisplayOptions={{
             codexCredits:
               settings.snapshot?.experimental.threadPricingDisplayCodexCredits

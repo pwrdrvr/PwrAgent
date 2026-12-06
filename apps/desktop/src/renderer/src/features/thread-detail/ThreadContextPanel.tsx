@@ -615,10 +615,15 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
     [clearRevealTimer, hideRailNow, isMouseInsideRail]
   );
 
-  const handlePortaledInteractionChange = useCallback(
-    (nextOpen: boolean) => {
-      portaledInteractionOpenRef.current = nextOpen;
-      setPortaledInteractionOpen(nextOpen);
+  // Menus and pickers report through one channel and a PR chip's enterable
+  // card through another: a card closing must not release a menu still open.
+  const portaledSourcesRef = useRef({ menu: false, prCard: false });
+  const setPortaledSourceOpen = useCallback(
+    (source: "menu" | "prCard", nextOpen: boolean) => {
+      portaledSourcesRef.current = { ...portaledSourcesRef.current, [source]: nextOpen };
+      const anyOpen = portaledSourcesRef.current.menu || portaledSourcesRef.current.prCard;
+      portaledInteractionOpenRef.current = anyOpen;
+      setPortaledInteractionOpen(anyOpen);
       if (nextOpen) {
         clearTimeout(hideTimerRef.current);
         clearRevealTimer();
@@ -627,6 +632,14 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       }
     },
     [clearRevealTimer],
+  );
+  const handlePortaledInteractionChange = useCallback(
+    (nextOpen: boolean) => setPortaledSourceOpen("menu", nextOpen),
+    [setPortaledSourceOpen],
+  );
+  const handlePrCardOpenChange = useCallback(
+    (nextOpen: boolean) => setPortaledSourceOpen("prCard", nextOpen),
+    [setPortaledSourceOpen],
   );
 
   useEffect(() => {
@@ -1238,6 +1251,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             showTooltip={showRailTooltip}
             hideTooltip={hideRailTooltip}
             onPortaledInteractionChange={handlePortaledInteractionChange}
+            onPrCardOpenChange={handlePrCardOpenChange}
           />
         );
       case "changes":
@@ -1277,6 +1291,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
               onRefreshNavigation={props.onRefreshNavigation}
               onSetThreadPrAutoDispatch={props.onSetThreadPrAutoDispatch}
               thread={thread}
+              onPrCardOpenChange={handlePrCardOpenChange}
             />
             <div data-details-section="activity">
               <PrActivityPanel

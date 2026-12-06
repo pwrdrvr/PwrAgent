@@ -5,6 +5,7 @@ import { appNoticeReducer, INITIAL_APP_NOTICE_STATE } from "../notifications/app
 import { detachedRestoreNotices } from "../workspace-recovery/detached-restore-notice";
 import { useThreadActionUndo } from "../../lib/useThreadActionUndo";
 import { useStarMapForeground } from "./useStarMapForeground";
+import { StarMapPrWatchProviders } from "./StarMapPrWatchProviders";
 import {
   memo,
   useCallback,
@@ -585,6 +586,12 @@ type StarMapScreenProps = {
   pastedImageMaxPatches?: number;
   /** Settings -> General -> Reviews: whether a new review panel opens with Auto-fix on. */
   reviewAutoFixDefault?: boolean;
+  /**
+   * Whether Git settings let Auto-fix run here, so a PR card's Auto-fix row
+   * claims a wake only where main can dispatch one. Undefined until the
+   * settings load.
+   */
+  prAutoFixAvailable?: boolean;
   threadPricingSummaryEnabled?: boolean;
   /**
    * Which surface this is, for the published view snapshot. The map is its
@@ -6287,6 +6294,11 @@ export function StarMapScreen(props: StarMapScreenProps) {
   };
 
   return (
+    <StarMapPrWatchProviders
+      desktopApi={desktopApi}
+      showNotice={showUndoNotice}
+      prAutoFixAvailable={props.prAutoFixAvailable}
+    >
     <ThreadProvidersContext.Provider value={threadProviders}>
     <ThreadProviderCatalogsContext.Provider value={parentProviderCatalogs ?? starMapProviderCatalogs}>
     <div
@@ -6304,6 +6316,12 @@ export function StarMapScreen(props: StarMapScreenProps) {
           // bubbles here through the React tree. Closing a palette is not
           // also a request to drop the cards the operator gathered.
           if (jumpOpen) return;
+          // A card's enterable PR card portals to document.body: it is in
+          // this React tree but not in the map. Its Escape closes that
+          // card only, and so does Escape on the chip whose card is open,
+          // which is how the keyboard reaches it.
+          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
+          if (event.target instanceof Element && event.target.closest("[data-pr-chip][aria-describedby]")) return;
           event.stopPropagation();
           // Escape unwinds the selection; with nothing left to drop it
           // deliberately does nothing. The map lives in its own OS window
@@ -7199,5 +7217,6 @@ export function StarMapScreen(props: StarMapScreenProps) {
     </div>
     </ThreadProviderCatalogsContext.Provider>
     </ThreadProvidersContext.Provider>
+    </StarMapPrWatchProviders>
   );
 }

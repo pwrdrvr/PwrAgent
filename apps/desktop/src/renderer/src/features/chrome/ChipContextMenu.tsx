@@ -104,6 +104,11 @@ export function ChipContextMenu(props: ChipContextMenuProps) {
       ].filter(Boolean).join(" ")}
       role="menu"
       style={{ left: position.x, top: position.y }}
+      // The portal sits in its chip's React tree, so a press here would
+      // reach the chip's ancestors: a thread row's drag, or a Star Map
+      // card's drag and the canvas pan.
+      onPointerDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >

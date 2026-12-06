@@ -1,9 +1,10 @@
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import {
   ChipContextMenu,
   type ChipContextMenuItem,
   type ChipContextMenuPosition,
 } from "../chrome/ChipContextMenu";
+import { usePullRequestWatchMenuEntries } from "../pr-watches/PullRequestWatchMenuItems";
 
 type PrChipContextMenuProps = {
   onClose: () => void;
@@ -12,17 +13,30 @@ type PrChipContextMenuProps = {
   position: ChipContextMenuPosition;
   pr: PrSummary;
   returnFocusTo: HTMLElement;
+  /**
+   * The chip's thread. Its watch actions (Stop Waiting for CI, Watch CI,
+   * the merge build watch) follow the copy items, as in the sidebar's menu.
+   */
+  thread?: NavigationThreadSummary;
 };
 
 export function PrChipContextMenu(props: PrChipContextMenuProps) {
+  const watchItems: ChipContextMenuItem[] = usePullRequestWatchMenuEntries(props.thread, props.pr)
+    .map((entry, index) => ({
+      label: entry.label,
+      action: entry.run,
+      ...(entry.aside !== undefined ? { aside: entry.aside } : {}),
+      separated: index === 0,
+    }));
   return (
     <ChipContextMenu
-      items={props.onDetach
-        ? [
-            ...pullRequestCopyTargets(props.pr),
-            { label: "Detach Pull Request", action: props.onDetach, separated: true },
-          ]
-        : pullRequestCopyTargets(props.pr)}
+      items={[
+        ...pullRequestCopyTargets(props.pr),
+        ...watchItems,
+        ...(props.onDetach
+          ? [{ label: "Detach Pull Request", action: props.onDetach, separated: true }]
+          : []),
+      ]}
       onClose={props.onClose}
       position={props.position}
       returnFocusTo={props.returnFocusTo}

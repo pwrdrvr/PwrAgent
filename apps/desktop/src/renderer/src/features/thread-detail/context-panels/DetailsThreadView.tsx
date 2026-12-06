@@ -88,6 +88,8 @@ export type DetailsThreadViewProps = {
   showTooltip: ShowRailTooltip;
   hideTooltip: HideRailTooltip;
   onPortaledInteractionChange?: (open: boolean) => void;
+  /** Holds an unpinned rail open while a PR chip's card, outside it, is open. */
+  onPrCardOpenChange?: (open: boolean) => void;
 };
 
 /**
@@ -119,6 +121,7 @@ export function DetailsThreadView(props: DetailsThreadViewProps) {
         onShowChanges={props.onShowChanges}
         onShowPullRequests={props.onShowPullRequests}
         onPortaledInteractionChange={props.onPortaledInteractionChange}
+        onPrCardOpenChange={props.onPrCardOpenChange}
         trackedDirectories={controls?.directories}
         ownerWorkspaceDirectories={controls?.workspaceDirectories}
         handoff={requestHandoff && handoffDirections.length > 0 ? {

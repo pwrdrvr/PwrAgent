@@ -10,15 +10,19 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
+import { needsRepoPrefix } from "../../navigation/ThreadRow";
 import { ThreadRowPrChip, ThreadRowPrRollupChip } from "../../navigation/ThreadRowPrChips";
+import { StarMapThreadCard } from "../../star-map/StarMapThreadCard";
+import { DetailsFoldersSection } from "../../thread-detail/context-panels/DetailsFoldersSection";
 import { PullRequestLinkChip } from "../PullRequestLinkChip";
 import { PullRequestMergeProvider } from "../pull-request-merge-context";
 import { TranscriptPrContextProvider } from "../transcript-pr-context";
 
 /**
  * One PR, one chip. The sidebar row, Minimal's single-PR chip, a row of the
- * `+N PRs` list, and a transcript link all read the same `PrSummary` from the
- * same status registry, so each must draw the same face (dot state, draft
+ * `+N PRs` list, a transcript link, a Star Map thread card, and the Details
+ * panel's folder row all read the same `PrSummary` from the same status
+ * registry, so each must draw the same face (dot state, draft
  * bar, conflict, queue badge, org/repo prefix) and open a card with the same
  * actions: Copy URL always, and the merge control wherever the chip's thread
  * has the PR attached and the window can merge.
@@ -27,7 +31,10 @@ import { TranscriptPrContextProvider } from "../transcript-pr-context";
  * surface is compared to it.
  */
 
-type Surface = "minimal" | "listRow" | "transcript";
+type Surface = "minimal" | "listRow" | "transcript" | "starMap" | "details";
+
+/** Surfaces whose card opens beside the chip, which the pointer must reach. */
+const INLINE_CARD: ReadonlySet<Surface> = new Set(["transcript", "starMap", "details"]);
 
 const THREAD_ID = "thread-a";
 const OTHER: PrSummary = {
@@ -98,6 +105,13 @@ function threadWith(prs: PrSummary[]): NavigationThreadSummary {
     id: THREAD_ID,
     source: "codex",
     title: "Orbit refactor",
+    titleSource: "explicit",
+    projectKey: "/fixture/orbit",
+    // Its checkout is another repository, so every surface that names a
+    // PR's repository by the sidebar's rule names this one's.
+    primaryGitRepository: "github.com/acme/hub",
+    linkedDirectories: [{ id: "/fixture/orbit", kind: "local", label: "orbit", path: "/fixture/orbit" }],
+    inbox: { inInbox: false },
     prs,
   } as unknown as NavigationThreadSummary;
 }
@@ -126,7 +140,12 @@ function renderSurface(surface: Surface | "sidebar", pr: PrSummary): void {
     render(
       <Providers>
         <aside className="sidebar">
-          <ThreadRowPrChip thread={thread} pr={pr} showRepoPrefix onOpen={() => {}} />
+          <ThreadRowPrChip
+            thread={thread}
+            pr={pr}
+            showRepoPrefix={needsRepoPrefix(thread, pr, [pr])}
+            onOpen={() => {}}
+          />
         </aside>
       </Providers>,
     );
@@ -143,6 +162,37 @@ function renderSurface(surface: Surface | "sidebar", pr: PrSummary): void {
             onOpen={() => {}}
           />
         </aside>
+      </Providers>,
+    );
+  } else if (surface === "starMap") {
+    render(
+      <Providers>
+        <StarMapThreadCard
+          thread={threadWith([pr])}
+          cardKey={`local::codex:${THREAD_ID}`}
+          baseSlot={{ dx: 0, dy: 0 }}
+          width={240}
+          stackIndex={1}
+          // Merged and closed PRs stay on the card, as the generator makes them.
+          cardFields={{
+            provider: false,
+            branch: false,
+            primaryDirectory: false,
+            secondaryDirectories: false,
+            terminalPullRequests: true,
+          }}
+          onOpen={() => {}}
+        />
+      </Providers>,
+    );
+  } else if (surface === "details") {
+    render(
+      <Providers>
+        <DetailsFoldersSection
+          thread={threadWith([pr])}
+          showTooltip={() => undefined}
+          hideTooltip={() => undefined}
+        />
       </Providers>,
     );
   } else {
@@ -227,7 +277,7 @@ async function replay(input: Generated, surface: Surface): Promise<void> {
       copyUrl: referenceActions.copyUrl,
       merge: referenceActions.merge,
     });
-    if (surface === "transcript" && actions.card) {
+    if (INLINE_CARD.has(surface) && actions.card) {
       // The card is enterable: the pointer leaves the chip for the card and
       // the card stays, so its buttons can be reached.
       fireEvent.mouseLeave(document.querySelector<HTMLElement>(`[data-pr-url="${pr.url}"]`)!);
@@ -278,11 +328,22 @@ describe("PR chip surfaces", () => {
     await replay({ ...draftOpen, reviewState: "ready_for_review", checkState: "passing" }, "transcript");
   });
 
+  // Star Map cards drew a read-only chip: no CI eye, no stack tag, and a card
+  // with no Copy URL or merge.
+  it("offers the sidebar card's merge on a Star Map thread card's chip", async () => {
+    await replay({ ...draftOpen, reviewState: "ready_for_review", checkState: "passing" }, "starMap");
+  });
+
+  // So did the Details panel's folder rows, though every PR there is attached.
+  it("offers the sidebar card's merge on a Details folder row's chip", async () => {
+    await replay({ ...draftOpen, reviewState: "ready_for_review", checkState: "passing" }, "details");
+  });
+
   it("draws the same face and card actions on every surface", async () => {
     await fc.assert(
       fc.asyncProperty(
         generated,
-        fc.constantFrom<Surface>("minimal", "listRow", "transcript"),
+        fc.constantFrom<Surface>("minimal", "listRow", "transcript", "starMap", "details"),
         replay,
       ),
       { numRuns: 5 },

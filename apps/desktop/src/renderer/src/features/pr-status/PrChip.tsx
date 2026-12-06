@@ -89,7 +89,18 @@ type PrChipProps = {
    * the window merges. Keep its identity stable for unchanged data.
    */
   merge?: PrCardMerge;
+  /**
+   * Told when the enterable card opens and closes. A surface that hides
+   * itself once the pointer leaves it (the unpinned context rail) holds
+   * still while the pointer is on the card, which portals outside it.
+   */
+  onCardOpenChange?: (open: boolean) => void;
   stackThread?: NavigationThreadSummary;
+  /**
+   * The chip's thread, for its own menu (no `onOpenContextMenu`): that menu
+   * then offers the thread's watch actions as well as the copy items.
+   */
+  menuThread?: NavigationThreadSummary;
   showStackTag?: boolean;
   onVisibilityChange?: (visible: boolean) => void;
 };
@@ -142,8 +153,9 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
   // Creating this element is not rendering it: it stays an inert object until
   // `show` hands it to the portal on hover/focus, so a sidebar full of chips
   // mounts exactly zero cards.
-  // Only a supplied menu can stop a watch; the standalone menu copies.
-  const watchStopHint = Boolean(props.onOpenContextMenu);
+  // A supplied menu, or the standalone one given the chip's thread, can stop
+  // a watch; a standalone menu without it only copies.
+  const watchStopHint = Boolean(props.onOpenContextMenu || props.menuThread);
   const onDetach = props.onDetach;
   const merge = cardActions ? props.merge : undefined;
   // The dialog returns focus to the chip, which outlives the card.
@@ -291,6 +303,12 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     const bridgeCard = bridgeCardRef.current;
     return () => sidebarPrCardBridge.hidden(bridgeCard);
   }, []);
+  const onCardOpenChange = props.onCardOpenChange;
+  useEffect(() => {
+    if (!cardActions || !tooltipVisible || !onCardOpenChange) return;
+    onCardOpenChange(true);
+    return () => onCardOpenChange(false);
+  }, [cardActions, tooltipVisible, onCardOpenChange]);
 
   // `resolvePrChipPresentation` owns the draft / conflict / checks-running
   // rules, including the "defer to the sibling status pills" case, so the
@@ -464,6 +482,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
           pr={pr}
           onDetach={props.onDetach ? () => props.onDetach?.(pr) : undefined}
           returnFocusTo={contextMenuInvokerRef.current}
+          thread={props.menuThread}
           onClose={() => setContextMenuPosition(undefined)}
         />
       ) : null}
