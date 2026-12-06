@@ -1742,6 +1742,8 @@ export type AgentEvent = {
   navigationDirectoryScope?: { version: 1; directoryKeys: string[] };
   /** Forge-confirmed status key aliases for the local renderer. Never federated. */
   navigationPullRequestKeyAliases?: string[];
+  /** Internal owner-local navigation notice that must not be broadcast to remote Federation peers. */
+  federationLocalOnly?: true;
   /** Navigable owner of a stream notice, captured before a private helper is finalized. */
   errorNoticeContext?: {
     backend: AppServerBackendKind;

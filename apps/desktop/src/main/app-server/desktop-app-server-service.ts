@@ -2376,6 +2376,7 @@ class DesktopAppServerService {
           callerReason: "renderer-navigation-query",
           archiveDisplay: true,
           useSavedStartupInventory: request.query.kind === "group-members",
+          reuseSettledLive: request.query.kind === "group-members",
           includeStacks: navigationQueryShowsStacks(request.query, request.consumer),
           signal: rpcOptions?.signal,
         };

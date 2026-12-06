@@ -10,6 +10,7 @@ import type {
 } from "@pwragent/shared/contracts/worktree-reflink";
 import { buildPwrAgentChildProcessEnv } from "./child-process-env";
 import { getSelectedManagedGit } from "./git-command";
+import { gitLaunchCircuitBreaker } from "./git-info/git-launch-circuit-breaker";
 import { gitCommandPreference, gitRuntimeEnvironment, resolveRuntimeGitExecutable } from "./git-runtime";
 import { terminateOwnedProcessTree } from "./process-tree";
 import {
@@ -335,8 +336,10 @@ const MAX_STDERR_CHARS = 16 * 1024;
 async function readSelectedGitHelp(identity: RuntimeGitIdentity, cwd: string): Promise<string> {
   const executable = identity.executable;
   if (!executable) throw new Error("The selected Git is unavailable.");
+  const helpArgs = ["worktree", "reflink", "-h"];
+  gitLaunchCircuitBreaker.admit({ cwd, args: helpArgs, purpose: "worktree-reflink" });
   return await new Promise<string>((resolve, reject) => {
-    execFile(executable, ["-C", cwd, "worktree", "reflink", "-h"], {
+    execFile(executable, ["-C", cwd, ...helpArgs], {
       cwd: os.tmpdir(),
       encoding: "utf8",
       // Git translates "usage:" and its descriptions. The rows are matched
@@ -365,6 +368,7 @@ async function runSelectedGit(
 ): Promise<void> {
   const executable = identity.executable;
   if (!executable) throw new Error("The selected Git is unavailable.");
+  gitLaunchCircuitBreaker.admit({ cwd, args, purpose: "worktree-reflink" });
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, ["-C", cwd, ...args], {
       cwd: os.tmpdir(),

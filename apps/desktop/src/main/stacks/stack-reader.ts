@@ -154,18 +154,58 @@ type InventoryCheckoutResult = { cwd: string; checkout: CheckoutLookup; corrobor
 type Clone = Checkout & { catalog: CatalogRead };
 type CheckoutIdentity = NonNullable<Awaited<ReturnType<ReturnType<typeof createStackCheckoutHints>["checkoutIdentity"]>>>;
 type WorktreeRoster = { seed: Checkout; roots: ReadonlySet<string>; configVersion: string; remoteCandidates: string[] };
+type WorktreeInventoryOutcome =
+  | { status: "ready"; roster: WorktreeRoster }
+  | { status: "declined"; configVersion?: string }
+  | { status: "unavailable" };
 type RosterMember = { roster: WorktreeRoster; gitDir: string };
 type RegisteredWorktrees = {
   commonVersion: string;
-  pending: Promise<WorktreeRoster | undefined>;
+  pending: Promise<WorktreeInventoryOutcome>;
   ready?: WorktreeRoster;
 };
 
-function configCanVaryAcrossWorktrees(config: string, commonDir: string): boolean {
+type EffectiveConfig = {
+  raw: string;
+  settings: string[];
+  origins: Set<string>;
+  firstSystemOrigin?: string;
+  allFileOrigins: boolean;
+};
+
+function parseEffectiveConfig(cwd: string, stdout: string): EffectiveConfig | undefined {
+  const records = stdout.split("\0");
+  if (records.pop() !== "" || records.length % 3 !== 0) return undefined;
+  const settings: string[] = [];
+  const origins = new Set<string>();
+  let firstSystemOrigin: string | undefined;
+  let allFileOrigins = true;
+  for (let index = 0; index < records.length; index += 3) {
+    const scope = records[index]!;
+    const origin = records[index + 1]!;
+    const setting = records[index + 2]!;
+    settings.push(setting);
+    if (origin.startsWith("file:")) {
+      const target = origin.slice("file:".length);
+      if (!target || /[\r\n\uFFFD]/.test(target)) {
+        allFileOrigins = false;
+      } else {
+        const resolved = path.resolve(cwd, target);
+        origins.add(resolved);
+        if (scope === "system" && !firstSystemOrigin) firstSystemOrigin = resolved;
+      }
+    } else {
+      allFileOrigins = false;
+    }
+  }
+  return { raw: stdout, settings, origins, firstSystemOrigin, allFileOrigins };
+}
+
+function configCanVaryAcrossWorktrees(settings: readonly string[], commonDir: string): boolean {
   // Standard linked worktrees have canonical Git directories immediately
   // below this path. Compare conservatively across both gitdir case modes.
   const adminPrefix = path.join(commonDir, "worktrees").split(path.sep).join("/").toLowerCase() + "/";
-  return config.split("\0").some((setting) => {
+  return settings.some((setting) => {
     const key = setting.split("\n", 1)[0];
     // The extension permits a worktree config file. Each registered member,
     // including the seed, has independently proved that file is absent.
@@ -181,17 +221,25 @@ function configCanVaryAcrossWorktrees(config: string, commonDir: string): boolea
 }
 
 async function readEffectiveConfig(cwd: string, demand: PrMetadataDemand, origin: CheckoutOrigin,
-  operation: "roster-config" | "roster-recheck" = "roster-config"): Promise<string> {
-  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, { origin, operation, pathClass: "root" });
+  operation: "roster-config" | "roster-recheck" = "roster-config"): Promise<EffectiveConfig> {
+  const stdout = await git(
+    cwd,
+    ["config", "--includes", "--show-scope", "--show-origin", "--null", "--list"],
+    demand,
+    { origin, operation, pathClass: "root" },
+  );
+  const parsed = parseEffectiveConfig(cwd, stdout);
+  if (!parsed) throw new Error("Malformed git config output");
+  return parsed;
 }
 
-function effectiveConfigVersion(config: string): string {
-  return createHash("sha256").update(config).digest("hex");
+function effectiveConfigVersion(config: EffectiveConfig): string {
+  return createHash("sha256").update(config.raw).digest("hex");
 }
 
-function rosterRemoteCandidates(config: string): string[] {
+function rosterRemoteCandidates(settings: readonly string[]): string[] {
   const names = new Set<string>();
-  for (const setting of config.split("\0")) {
+  for (const setting of settings) {
     const name = /^remote\.(.+)\.[^.]+$/.exec(setting.split("\n", 1)[0])?.[1];
     if (name) names.add(name);
   }
@@ -367,25 +415,36 @@ export class StackReadObservation {
     });
   }
 
-  async registeredCheckout(cwd: string, before: CheckoutIdentity, ready?: WorktreeRoster): Promise<Checkout | undefined> {
-    if (!before.registeredWorktree || !before.commonVersion || this.hints.requiresGitDiscovery) return undefined;
+  async registeredCheckout(
+    cwd: string,
+    before: CheckoutIdentity,
+    ready?: WorktreeRoster,
+  ): Promise<{ checkout?: Checkout; declinedConfigVersion?: string }> {
+    if (!before.registeredWorktree || !before.commonVersion || this.hints.requiresGitDiscovery) return {};
     let inventory = this.worktreeInventories.get(before.commonDir);
     if (!inventory) {
       const pending = this.readRegisteredWorktrees(cwd, before);
       const entry: RegisteredWorktrees = { commonVersion: before.commonVersion, pending };
       this.worktreeInventories.set(before.commonDir, entry);
       inventory = entry;
-      ready = entry.ready = await pending;
+      const outcome = await pending;
+      if (outcome.status === "ready") ready = entry.ready = outcome.roster;
     }
-    if (inventory.commonVersion !== before.commonVersion) return undefined;
-    const roster = await inventory.pending;
-    if (!roster?.roots.has(before.root)) return undefined;
+    if (inventory.commonVersion !== before.commonVersion) return {};
+    const outcome = await inventory.pending;
+    if (outcome.status === "declined") {
+      if (!await this.hasCurrentRegistration(cwd, before)) return {};
+      return { declinedConfigVersion: outcome.configVersion };
+    }
+    if (outcome.status !== "ready") return {};
+    const { roster } = outcome;
+    if (!roster.roots.has(before.root)) return {};
     // A witness taken before Git finished the inventory can have changed
     // while Git ran. A later witness already sees changes to that checkout.
-    if (roster !== ready && !await this.hasCurrentRegistration(cwd, before)) return undefined;
+    if (roster !== ready && !await this.hasCurrentRegistration(cwd, before)) return {};
     const checkout = { cwd, root: before.root, commonDir: before.commonDir };
     this.rosterByCheckout.set(checkout, { roster, gitDir: before.gitDir });
-    return checkout;
+    return { checkout };
   }
 
   private async hasCurrentRegistration(cwd: string, before: CheckoutIdentity): Promise<boolean> {
@@ -393,33 +452,47 @@ export class StackReadObservation {
     return current?.registeredWorktree === true && current.version === before.version;
   }
 
-  private async readRegisteredWorktrees(cwd: string, before: CheckoutIdentity): Promise<WorktreeRoster | undefined> {
+  private async readRegisteredWorktrees(cwd: string, before: CheckoutIdentity): Promise<WorktreeInventoryOutcome> {
     const demand = this.inventoryDemand;
     const seed = this.checkoutLookup(cwd, demand, checkoutPathClass(before.physicalDirectory, before.root));
     const checkout = await seed;
-    if (!checkout || checkout === "unavailable" || checkout.root !== before.root || checkout.commonDir !== before.commonDir) return undefined;
-    let roster: WorktreeRoster | undefined;
+    if (!checkout || checkout === "unavailable" || checkout.root !== before.root || checkout.commonDir !== before.commonDir) {
+      return { status: "unavailable" };
+    }
+    let outcome: WorktreeInventoryOutcome = { status: "unavailable" };
     try {
       // Follow unconditional includes in all config scopes. Git reports
       // conditional directives even when their target is disabled at the seed.
       const config = await readEffectiveConfig(checkout.root, demand, this);
-      if (!configCanVaryAcrossWorktrees(config, before.commonDir)) {
+      const configVersion = effectiveConfigVersion(config);
+      if (configCanVaryAcrossWorktrees(config.settings, before.commonDir)) {
+        const declinedConfigVersion = await witnessDeclinedRosterConfigVersion(
+          before.commonDir,
+          this.hints.gitEnvironmentVersion(),
+          config,
+          demand,
+        );
+        outcome = { status: "declined", configVersion: declinedConfigVersion };
+      } else {
         const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, { origin: this, operation: "roster-list", pathClass: "root" });
         const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
           (branch || entries.includes("detached")) && !entries.some((entry) => /^prunable(?: |$)/.test(entry)))
           .map(({ path }) => path));
         if (roots.has(checkout.root)) {
-          roster = { seed: checkout, roots, configVersion: effectiveConfigVersion(config), remoteCandidates: rosterRemoteCandidates(config) };
+          outcome = {
+            status: "ready",
+            roster: { seed: checkout, roots, configVersion, remoteCandidates: rosterRemoteCandidates(config.settings) },
+          };
         }
       }
     } catch {
       demand.signal?.throwIfAborted();
     }
-    if (await this.hasCurrentRegistration(cwd, before)) return roster;
+    if (await this.hasCurrentRegistration(cwd, before)) return outcome;
     // The exact lookup predates a changed registration. Discard it so the
     // fallback observes the seed's current checkout even if the roster failed.
     if (this.checkouts.get(cwd) === seed) this.checkouts.delete(cwd);
-    return undefined;
+    return { status: "unavailable" };
   }
 
   async checkout(cwd: string, demand = this.demand): Promise<Checkout | undefined> {
@@ -1022,44 +1095,116 @@ function parseGlobalConfigIncludeTargets(
   return targets;
 }
 
+async function collectWitnessedConfigFiles(
+  initialPaths: readonly string[],
+  homeDir: string | undefined,
+  signal: AbortSignal,
+): Promise<Map<string, string> | undefined> {
+  const witnessed = new Map<string, string>();
+  const queue: { configPath: string; depth: number }[] = [...new Set(initialPaths.map((target) => path.resolve(target)))]
+    .sort()
+    .map((configPath) => ({ configPath, depth: 0 }));
+  while (queue.length) {
+    signal.throwIfAborted();
+    const { configPath, depth } = queue.shift()!;
+    if (witnessed.has(configPath)) continue;
+    if (witnessed.size >= MAX_WITNESSED_GLOBAL_CONFIG_FILES) return undefined;
+    const version = await followedFileOrMissingVersion(configPath, signal);
+    if (!version) return undefined;
+    witnessed.set(configPath, version);
+    if (version === "missing") continue;
+    let text: string;
+    try {
+      const info = await stat(configPath, { bigint: true });
+      if (!info.isFile() || info.size > MAX_WITNESSED_CONFIG_BYTES || catalogVersion(info) !== version) return undefined;
+      text = await readFile(configPath, "utf8");
+      const after = await stat(configPath, { bigint: true });
+      if (!after.isFile() || catalogVersion(after) !== version) return undefined;
+    } catch {
+      return undefined;
+    }
+    const includes = parseGlobalConfigIncludeTargets(text, configPath, homeDir);
+    if (!includes) return undefined;
+    if (includes.length && depth >= MAX_WITNESSED_GLOBAL_INCLUDE_DEPTH) return undefined;
+    for (const target of [...new Set(includes.map((entry) => path.resolve(entry)))].sort()) {
+      if (!witnessed.has(target)) queue.push({ configPath: target, depth: depth + 1 });
+    }
+  }
+  return witnessed;
+}
+
 async function witnessGlobalConfigFiles(
   initialPaths: readonly string[],
   homeDir: string | undefined,
   hash: ReturnType<typeof createHash>,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const visited = new Set<string>();
-  const queue: { configPath: string; depth: number }[] = [...initialPaths]
-    .sort()
-    .map((configPath) => ({ configPath, depth: 0 }));
-  while (queue.length) {
-    signal.throwIfAborted();
-    const { configPath, depth } = queue.shift()!;
-    if (visited.has(configPath)) continue;
-    if (visited.size >= MAX_WITNESSED_GLOBAL_CONFIG_FILES) return false;
-    visited.add(configPath);
-    const version = await followedFileOrMissingVersion(configPath, signal);
-    if (!version) return false;
+  const witnessed = await collectWitnessedConfigFiles(initialPaths, homeDir, signal);
+  if (!witnessed) return false;
+  for (const [configPath, version] of [...witnessed.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
     hash.update(`gcfg:${configPath}=${version}\0`);
-    if (version === "missing") continue;
-    let text: string;
-    try {
-      const info = await stat(configPath, { bigint: true });
-      if (!info.isFile() || info.size > MAX_WITNESSED_CONFIG_BYTES || catalogVersion(info) !== version) return false;
-      text = await readFile(configPath, "utf8");
-      const after = await stat(configPath, { bigint: true });
-      if (!after.isFile() || catalogVersion(after) !== version) return false;
-    } catch {
-      return false;
-    }
-    const includes = parseGlobalConfigIncludeTargets(text, configPath, homeDir);
-    if (!includes) return false;
-    if (includes.length && depth >= MAX_WITNESSED_GLOBAL_INCLUDE_DEPTH) return false;
-    for (const target of [...new Set(includes)].sort()) {
-      if (!visited.has(target)) queue.push({ configPath: target, depth: depth + 1 });
-    }
   }
   return true;
+}
+
+function normalizeOriginKey(target: string): string {
+  return process.platform === "win32" ? target.toLowerCase() : target;
+}
+
+/**
+ * Compute a seed-independent config witness when roster admission declines due
+ * to conditional includes or worktree-varying config. Witnesses every root
+ * config file and every declared `[include]` / `[includeIf]` target file
+ * regardless of whether the condition matched at the seed worktree, and fails
+ * closed if any Git-observed origin is outside the witnessed graph.
+ */
+async function witnessDeclinedRosterConfigVersion(
+  commonDir: string,
+  envVersion: string | undefined,
+  config: EffectiveConfig,
+  demand: PrMetadataDemand,
+): Promise<string | undefined> {
+  if (!envVersion || !config.allFileOrigins) return undefined;
+  return await runPrMetadataFileProbe(async (signal) => {
+    const env = process.env;
+    const rootPaths = new Set<string>([path.join(commonDir, "config")]);
+    if (config.firstSystemOrigin) rootPaths.add(config.firstSystemOrigin);
+    if (env.HOME) {
+      rootPaths.add(path.join(env.HOME, ".gitconfig"));
+      rootPaths.add(path.join(env.HOME, ".config", "git", "config"));
+    }
+    if (env.USERPROFILE) {
+      rootPaths.add(path.join(env.USERPROFILE, ".gitconfig"));
+      rootPaths.add(path.join(env.USERPROFILE, ".config", "git", "config"));
+    }
+    if (env.XDG_CONFIG_HOME) rootPaths.add(path.join(env.XDG_CONFIG_HOME, "git", "config"));
+    const homeDir = env.HOME || env.USERPROFILE;
+    const witnessed = await collectWitnessedConfigFiles([...rootPaths], homeDir, signal);
+    if (!witnessed) return undefined;
+
+    const covered = new Set<string>();
+    for (const [configPath, version] of witnessed) {
+      covered.add(normalizeOriginKey(configPath));
+      if (version !== "missing") {
+        const canonical = await realpath(configPath).catch(() => undefined);
+        if (canonical) covered.add(normalizeOriginKey(canonical));
+      }
+    }
+    for (const origin of config.origins) {
+      signal.throwIfAborted();
+      if (covered.has(normalizeOriginKey(origin))) continue;
+      const canonical = await realpath(origin).catch(() => undefined);
+      if (!canonical || !covered.has(normalizeOriginKey(canonical))) return undefined;
+    }
+
+    const hash = createHash("sha256");
+    hash.update(JSON.stringify([envVersion, commonDir]));
+    hash.update("\0");
+    for (const [configPath, version] of [...witnessed.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
+      hash.update(`dcfg:${configPath}=${version}\0`);
+    }
+    return hash.digest("hex");
+  }, demand);
 }
 
 async function witnessLooseRefsTree(
@@ -1455,11 +1600,29 @@ export class StackReader {
       }
       return checkout;
     };
+    let cacheVersion: string | undefined = checkRegistration ? undefined : version;
+    let requireTtl = false;
+    if (checkRegistration) {
+      const registration = await observation.registeredCheckout(cwd, before, ready);
+      if (registration.checkout) {
+        inventoryDemand.signal?.throwIfAborted();
+        return recordWitness(registration.checkout, true);
+      }
+      // When effective config varies across worktrees (e.g. user includeIf),
+      // roster admission declines. Key the fallback cache by both checkout
+      // identity and the observed effective config version with a bounded TTL
+      // so repeated sidebar scans do not re-spawn rev-parse per worktree while
+      // edits to external Git config invalidate immediately.
+      if (registration.declinedConfigVersion && version) {
+        cacheVersion = JSON.stringify([version, "roster-declined", registration.declinedConfigVersion]);
+        requireTtl = true;
+      }
+    }
+
     const cached = this.inventoryCheckouts.get(key);
     if (
-      !checkRegistration
-      && version
-      && cached?.version === version
+      cacheVersion
+      && cached?.version === cacheVersion
       && (cached.checkout !== "unavailable" || allowUnavailableCache)
     ) {
       const fresh = cached.expiresAt > this.now();
@@ -1472,30 +1635,21 @@ export class StackReader {
           : recordWitness(cached.checkout && { ...cached.checkout, cwd }, true);
       }
     }
-    if (!cached || cached.version !== version) {
+    if (!cached || (cacheVersion && cached.version !== cacheVersion) || (!cacheVersion && !checkRegistration)) {
       this.inventoryCheckouts.delete(key);
     }
 
     const remember = (checkout: CheckoutLookup) => {
-      // Roster admission depends on effective config that can change between
-      // observations, including protected config outside this repository.
-      if (!version || checkRegistration) return;
+      if (!cacheVersion) return;
       if (checkout === "unavailable" && !allowUnavailableCache) return;
-      const expiresAt = checkout === "unavailable" || hints.installedGitVersion ? this.now() + 30_000 : Infinity;
+      const expiresAt = requireTtl || checkout === "unavailable" || hints.installedGitVersion ? this.now() + 30_000 : Infinity;
       this.deferredTtlRevalidations.delete(cwd);
       this.inventoryCheckouts.delete(key);
-      this.inventoryCheckouts.set(key, { version, checkout, expiresAt });
+      this.inventoryCheckouts.set(key, { version: cacheVersion, checkout, expiresAt });
       while (this.inventoryCheckouts.size > this.inventoryCheckoutCapacity) {
         this.inventoryCheckouts.delete(this.inventoryCheckouts.keys().next().value!);
       }
     };
-    if (checkRegistration) {
-      const checkout = await observation.registeredCheckout(cwd, before, ready);
-      if (checkout) {
-        inventoryDemand.signal?.throwIfAborted();
-        return recordWitness(checkout, true);
-      }
-    }
 
     const read = async (demand: PrMetadataDemand, locate: () => Promise<CheckoutLookup>, currentHints = hints) => {
       const checkout = await locate();
@@ -1519,11 +1673,11 @@ export class StackReader {
       return { cwd, checkout, corroborated };
     };
     const pathClass = before ? checkoutPathClass(before.physicalDirectory, before.root) : "unclassified";
-    if (!version || observation.hasCheckoutLookup(cwd)) {
+    if (!cacheVersion || observation.hasCheckoutLookup(cwd)) {
       const result = await read(inventoryDemand, () => observation.checkoutLookup(cwd, inventoryDemand, pathClass));
       return recordWitness(result.checkout, result.corroborated);
     }
-    const result = await this.sharedInventoryCheckout(key, version, observation,
+    const result = await this.sharedInventoryCheckout(key, cacheVersion, observation,
       (demand) => read(demand, () => locateCheckout(cwd, observation, demand, "discovery", pathClass), createStackCheckoutHints(demand)));
     const { checkout } = result;
     if (result.cwd === cwd) return recordWitness(checkout, result.corroborated);
