@@ -5320,6 +5320,21 @@ export class DesktopBackendRegistry {
       : observed;
   }
 
+  /** Last-observed title and activity, without hydrating ACP access or capabilities. */
+  getCachedThreadActivity(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Pick<AppServerThreadSummary, "title" | "updatedAt"> | undefined {
+    const threadId = params.threadId.trim();
+    if (!threadId) return undefined;
+    const identity = { backend: params.backend, threadId };
+    const remembered = this.threadInfoStore.findLocalSummary(identity);
+    if (remembered) return remembered;
+    const session = isAcpBackendId(identity.backend) ? this.acpBackend.getSession(identity.backend, threadId) : undefined;
+    if (session && !session.hidden) return session;
+    return this.findThreadListCachedSummary(identity);
+  }
+
   /** A start is visible as soon as the owner has committed its workspace,
    * including the interval before the provider's listing catches up. */
   getCachedNavigationThread(ref: { backend: AppServerBackendKind; threadId: string }): AppServerThreadSummary | undefined {

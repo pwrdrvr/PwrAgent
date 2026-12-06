@@ -48,8 +48,8 @@ import {
   fetchGithubPrLiveSnapshot,
   mapFactoryPrAssessmentToJevOverrides,
   postGithubPrUndoComment,
-  resolveLinkedThreadsForPrUrls,
 } from "./factory/factory-autopilot-live-pr";
+import { createFactoryLinkedThreadReader } from "./factory/factory-linked-threads";
 import { setLocalThreadSettled } from "./app-server/thread-settle-service";
 import { setSettledThreadsReleaser } from "./app-server/settled-thread-release";
 import { setLocalThreadSnooze } from "./app-server/thread-snooze-service";
@@ -714,23 +714,16 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }>();
   const terminalPrLifecycles = new Map<string, "closed" | "merged">();
   const recordTerminalPrLifecycle = (prUrl: string | undefined, lifecycle: "closed" | "merged") => {
-    const normalized = prUrl?.trim().split("#", 1)[0]?.split("?", 1)[0]?.replace(/\/+$/, "").toLowerCase();
+    const normalized = normalizeFactoryPrUrl(prUrl);
     if (!normalized) return;
     setBoundedMap(terminalPrLifecycles, normalized, lifecycle);
   };
-  const resolveAutopilotLinkedThreads = () => {
-    const attachments = getDesktopOverlayStore().listLocalThreadPullRequestAttachments?.() ?? [];
-    return resolveLinkedThreadsForPrUrls({
-      attachments,
-      isThreadRunning: (thread) => Boolean(registry.threadSettleBusy(thread)),
-      readThreadTitle: (thread) => registry.getCachedThreadSummary(thread)?.title,
-      readThreadUpdatedAt: (thread) => registry.getCachedThreadSummary(thread)?.updatedAt,
-      readPrLifecycle: (prUrl) => {
-        const normalized = prUrl.trim().split("#", 1)[0]?.split("?", 1)[0]?.replace(/\/+$/, "").toLowerCase();
-        return normalized ? terminalPrLifecycles.get(normalized) : undefined;
-      },
-    });
-  };
+  const linkedThreads = createFactoryLinkedThreadReader({
+    readAttachments: () => getDesktopOverlayStore().listLocalThreadPullRequestAttachments(),
+    isThreadRunning: (thread) => Boolean(registry.threadSettleBusy(thread)),
+    readThreadActivity: (thread) => registry.getCachedThreadActivity(thread),
+    readPrLifecycle: (key) => terminalPrLifecycles.get(key),
+  });
   const squashMergeAutopilotPr = async (params: {
     live?: ClientMergeLiveState;
     run?: { projectKey: string; repository: string; prUrl?: string; threads: { builder?: string; steward?: string } };
@@ -743,7 +736,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     if (!settings.isForgeEnabled("github")) {
       throw new Error("GitHub mutations are disabled in Settings.");
     }
-    const linked = resolveAutopilotLinkedThreads().byPrUrl[params.prUrl.trim().replace(/\/+$/, "").toLowerCase()];
+    const key = normalizeFactoryPrUrl(params.prUrl);
+    const linked = key ? linkedThreads.readRefs([key]).get(key) : undefined;
     const guards = evaluateProjectAutopilotGuards({
       projectKey: params.projectKey,
       repository: params.repository,
@@ -780,7 +774,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       const result = await mergeThreadPullRequest(
         deps,
         {
-          backend: linked.backend as AppServerBackendKind,
+          backend: linked.backend,
           threadId: linked.threadId,
           url: params.prUrl,
           method: "squash",
@@ -818,7 +812,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     setProjectTracking: (projectKey, tracked) => service.setFactoryProjectTracking(projectKey, tracked),
     readGuards: async (lookup) => evaluateProjectAutopilotGuards(lookup),
     readGuardsBatch: async (lookups) => evaluateProjectAutopilotGuardsBatch(lookups),
-    resolveLinkedThreads: () => resolveAutopilotLinkedThreads().byPrUrl,
+    resolveLinkedThreads: linkedThreads.readSnapshot,
+    resolveLinkedThreadRefs: linkedThreads.readRefs,
     readRunSpendUsd: (run) => {
       const threadRefs = [
         run.threads.spec,
@@ -850,9 +845,6 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       if (!settings.isForgeEnabled("github")) {
         throw new Error("GitHub mutations are disabled in Settings.");
       }
-      const linked = linkedThread
-        ? { backend: linkedThread.backend as AppServerBackendKind, threadId: linkedThread.threadId }
-        : undefined;
       return await executeClosePrAndSettle(
         {
           closePullRequest: async (target) => {
@@ -863,10 +855,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             });
             recordTerminalPrLifecycle(target.prUrl, "closed");
           },
-          readThreadOpenPrUrls: (thread) => {
-            const links = resolveAutopilotLinkedThreads();
-            return links.threadOpenPrUrlsByThreadKey.get(`${thread.backend}:${thread.threadId}`) ?? [];
-          },
+          readThreadOpenPrUrls: linkedThreads.readOpenPrUrls,
           settleThread: async (thread) => {
             const response = await setLocalThreadSettled({
               backend: thread.backend,
@@ -881,7 +870,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           prNumber,
           prUrl,
           settleThread,
-          linkedThread: linked,
+          linkedThread,
         },
       );
     },

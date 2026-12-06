@@ -346,6 +346,9 @@ describe("createOwnerFactoryAutopilot", () => {
           canCloseAndSettle: false,
         },
       }),
+      resolveLinkedThreadRefs: () => new Map([pr10Url, pr11Url].map((url) => [
+        url.toLowerCase(), { backend: "codex", threadId: "thr-shared", threadRef: sharedThreadRef },
+      ])),
       readRunSpendUsd,
       snoozeThread,
       closePrAndSettle,

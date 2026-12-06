@@ -35,6 +35,7 @@ import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
+import type { FactoryLinkedThreadRef } from "./factory-linked-threads";
 import { registeredFactoryProject } from "./factory-local-authority";
 import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
 
@@ -191,7 +192,11 @@ export interface FactoryAutopilotRuntimeOptions {
     lookups: readonly FactoryAutopilotGuardLookup[],
   ) => Promise<Array<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>>
     | Array<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>;
-  resolveLinkedThreads?: () => Promise<Record<string, FactoryLinkedThreadInfo>> | Record<string, FactoryLinkedThreadInfo>;
+  resolveLinkedThreads?: (
+    repository: string | undefined,
+    prUrls: readonly (string | undefined)[],
+  ) => Promise<Record<string, FactoryLinkedThreadInfo>> | Record<string, FactoryLinkedThreadInfo>;
+  resolveLinkedThreadRefs?: (prUrls: readonly (string | undefined)[]) => ReadonlyMap<string, FactoryLinkedThreadRef>;
   readRunSpendUsd?: (run: FactoryRun) => Promise<number | undefined> | number | undefined;
   snoozeThread?: (params: { threadRef: string; snoozedUntil: number | null }) => Promise<void>;
   closePrAndSettle?: (params: {
@@ -200,7 +205,7 @@ export interface FactoryAutopilotRuntimeOptions {
     prNumber: number;
     prUrl: string;
     settleThread: boolean;
-    linkedThread?: FactoryLinkedThreadInfo;
+    linkedThread?: FactoryLinkedThreadRef;
   }) => Promise<{ closed: boolean; settled: boolean; settleRefusal?: string }>;
   dispatchThreadMessage?: (params: {
     threadRef: string;
@@ -969,7 +974,17 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   const engine = new FactoryAutopilotEngine(store, { now });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
   const policyReader = options.policyReader ?? createGitDefaultBranchPolicyReader();
-  const knownProjects = new Map<string, { repository?: string }>();
+  const knownProjects = new Map<string, { repository?: string; inventoryRepository?: string }>();
+
+  function rememberProject(projectKey: string, repository?: string, inventoryRepository?: string) {
+    const previous = knownProjects.get(projectKey);
+    const project = {
+      repository: repository ?? previous?.repository,
+      inventoryRepository: inventoryRepository ?? previous?.inventoryRepository,
+    };
+    knownProjects.set(projectKey, project);
+    return project;
+  }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
     const projectDir = await resolveProjectDir(projectKey);
@@ -988,19 +1003,22 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     }
   }
 
-  async function buildSnapshot(projectKey: string, repository?: string): Promise<FactoryAutopilotProjectSnapshot> {
+  async function buildSnapshot(projectKey: string, repository?: string, inventoryRepository?: string): Promise<FactoryAutopilotProjectSnapshot> {
     const { policy, warnings } = await readPolicy(projectKey);
-    knownProjects.set(projectKey, { repository: repository ?? knownProjects.get(projectKey)?.repository });
+    const project = rememberProject(projectKey, repository, inventoryRepository);
     const snapshot = engine.readProjectSnapshot({
       projectKey,
-      repository: repository ?? knownProjects.get(projectKey)?.repository,
+      repository: project.repository,
       policy,
       policyWarnings: warnings,
     });
     // Hydrate linked local threads FIRST so operator-linked thread spend is visible during spend sync.
-    const linkedThreadsByPrUrl = options.resolveLinkedThreads
-      ? await options.resolveLinkedThreads()
-      : undefined;
+    // An action may target a run from a previous origin. Keep inventory-only
+    // links for the repository the board last requested or synchronized.
+    const linkedThreadsByPrUrl = await options.resolveLinkedThreads?.(
+      project.inventoryRepository ?? project.repository,
+      snapshot.runs.map((run) => run.prUrl),
+    );
     if (linkedThreadsByPrUrl) {
       snapshot.linkedThreadsByPrUrl = linkedThreadsByPrUrl;
       snapshot.runs = snapshot.runs.map((run) => {
@@ -1090,7 +1108,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
   async function syncInventory(parsed: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean) {
     requireLease();
-    knownProjects.set(parsed.projectKey, { repository: parsed.repository });
+    rememberProject(parsed.projectKey, parsed.repository, parsed.repository);
     const eligiblePrs = parsed.pullRequests.filter((pr) => pr.firstParty !== false);
     const hasGuardReader = Boolean(options.readGuardsBatch || options.readGuards);
     const existingRunsByPr = new Map<number, FactoryRun>();
@@ -1165,7 +1183,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         await options.updateLocalPolicy(parsed.projectKey, parsed.patch);
         return await buildSnapshot(parsed.projectKey);
       case "snapshot":
-        return await buildSnapshot(parsed.projectKey, parsed.repository);
+        return await buildSnapshot(parsed.projectKey, parsed.repository, parsed.repository);
 
       case "sync_inventory": {
         await syncInventory(parsed);
@@ -1175,7 +1193,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       case "attach_pr": {
         requireLease();
         const { policy } = await readPolicy(parsed.projectKey);
-        knownProjects.set(parsed.projectKey, { repository: parsed.repository });
+        rememberProject(parsed.projectKey, parsed.repository);
         const transition = engine.attachOrUpdateManualPr({
           projectKey: parsed.projectKey,
           repository: parsed.repository,
@@ -1323,7 +1341,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       case "ingest_intake": {
         requireLease();
         const { policy, warnings } = await readPolicy(parsed.projectKey);
-        knownProjects.set(parsed.projectKey, { repository: parsed.repository });
+        rememberProject(parsed.projectKey, parsed.repository);
         const items = collectIntakeItems({
           policy,
           repository: parsed.repository,
@@ -1441,23 +1459,24 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
       case "snooze_run": {
         requireLease();
-        const linkedMap = options.resolveLinkedThreads ? await options.resolveLinkedThreads() : undefined;
-        let run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
+        const run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
         const prUrl = parsed.prUrl ?? run?.prUrl;
         const normalizedUrl = normalizeFactoryPrUrl(prUrl);
-        const linkedThread = normalizedUrl && linkedMap ? linkedMap[normalizedUrl] : undefined;
-        const threadRef = parsed.threadRef ?? linkedThread?.threadRef;
+        const threadRef = parsed.threadRef ?? (normalizedUrl
+          ? options.resolveLinkedThreadRefs?.([normalizedUrl]).get(normalizedUrl)?.threadRef
+          : undefined);
         if (threadRef && options.snoozeThread) {
           await options.snoozeThread({ threadRef, snoozedUntil: parsed.snoozedUntil });
         }
         // Snooze the target run AND any sibling runs in this project attached to the same thread.
-        const projectRuns = store.listRuns(parsed.projectKey, 200);
         const targetRuns = new Map<string, FactoryRun>();
         if (run) targetRuns.set(run.id, run);
-        if (threadRef && linkedMap) {
+        if (threadRef && options.resolveLinkedThreadRefs) {
+          const projectRuns = store.listRuns(parsed.projectKey, 200);
+          const linkedMap = options.resolveLinkedThreadRefs(projectRuns.map((candidate) => candidate.prUrl));
           for (const candidate of projectRuns) {
             const cKey = normalizeFactoryPrUrl(candidate.prUrl);
-            if (cKey && linkedMap[cKey]?.threadRef === threadRef) {
+            if (cKey && linkedMap.get(cKey)?.threadRef === threadRef) {
               targetRuns.set(candidate.id, candidate);
             }
           }
@@ -1498,9 +1517,10 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         }
         const run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
         const repository = run?.repository || inferRepositoryFromPrUrl(parsed.prUrl, parsed.projectKey);
-        const linkedMap = options.resolveLinkedThreads ? await options.resolveLinkedThreads() : undefined;
         const normalizedUrl = normalizeFactoryPrUrl(parsed.prUrl);
-        const linkedThread = normalizedUrl && linkedMap ? linkedMap[normalizedUrl] : undefined;
+        const linkedThread = parsed.settleThread && normalizedUrl
+          ? options.resolveLinkedThreadRefs?.([normalizedUrl]).get(normalizedUrl)
+          : undefined;
         const result = await options.closePrAndSettle({
           projectKey: parsed.projectKey,
           repository,
@@ -1710,7 +1730,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       for (const run of candidateRuns) {
         if (run.prNumber !== prNumber) continue;
         if (run.prUrl && event.url && run.prUrl.toLowerCase() !== event.url.toLowerCase()) continue;
-        knownProjects.set(run.projectKey, { repository: run.repository });
+        rememberProject(run.projectKey, run.repository);
         try {
           const runGuards = await readGuardsForContext({
             projectKey: run.projectKey,

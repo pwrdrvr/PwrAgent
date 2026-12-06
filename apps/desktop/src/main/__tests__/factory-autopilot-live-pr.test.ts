@@ -1,3 +1,4 @@
+import { createFactoryLinkedThreadReader } from "../factory/factory-linked-threads";
 import { describe, expect, it, vi } from "vitest";
 import {
   FactoryAutopilotEngine,
@@ -12,7 +13,6 @@ import {
   fetchGithubPrLiveSnapshot,
   mapFactoryPrAssessmentToJevOverrides,
   postGithubPrUndoComment,
-  resolveLinkedThreadsForPrUrls,
 } from "../factory/factory-autopilot-live-pr";
 
 class MemoryStore implements FactoryAutopilotStore {
@@ -472,8 +472,8 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
   });
 
   it("computes canCloseAndSettle strictly from open PR count and posts undo comments", async () => {
-    const resolved = resolveLinkedThreadsForPrUrls({
-      attachments: [
+    const linked = createFactoryLinkedThreadReader({
+      readAttachments: () => [
         {
           backend: "codex",
           threadId: "t-single",
@@ -496,10 +496,11 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
       isThreadRunning: () => false,
     });
 
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/1"]?.canCloseAndSettle).toBe(true);
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/1"]?.openPrCount).toBe(1);
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/3"]?.canCloseAndSettle).toBe(false);
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/3"]?.openPrCount).toBe(2);
+    const resolved = linked.readSnapshot("northwind-labs/Aster", []);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/1"]?.canCloseAndSettle).toBe(true);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/1"]?.openPrCount).toBe(1);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/3"]?.canCloseAndSettle).toBe(false);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/3"]?.openPrCount).toBe(2);
 
     const requestGithub = vi.fn(async () => ({}));
     await postGithubPrUndoComment({

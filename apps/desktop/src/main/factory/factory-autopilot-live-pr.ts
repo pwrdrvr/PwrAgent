@@ -5,11 +5,8 @@ import type {
 } from "@pwragent/owner-core/factory-autopilot-engine";
 import { evaluateClientAutoMergeReadiness } from "@pwragent/owner-core/factory-autopilot-engine";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
-import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type {
   FactoryApprovalRecord,
-  FactoryLinkedThreadInfo,
   FactoryPrMergeableState,
   FactoryReviewComment,
   FactoryRun,
@@ -17,7 +14,7 @@ import type {
 } from "@pwragent/shared/factory-autopilot";
 import type { LandingRiskJevOverrides } from "@pwragent/shared/factory-landing-risk";
 import { normalizeGithubMergeableState } from "@pwragent/shared/factory-projection";
-import { isLastNonTerminalPrOnThread, normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
+import { isLastNonTerminalPrOnThread } from "@pwragent/shared/factory-walkthrough";
 import type { GithubRequest } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 
@@ -344,91 +341,6 @@ function readAnswerValue(raw: unknown): string | undefined {
     if (typeof val === "string") return val.trim().toLowerCase();
   }
   return undefined;
-}
-
-export interface LocalThreadAttachmentRow {
-  backend: AppServerBackendKind;
-  threadId: string;
-  title?: string;
-  snoozedUntil?: number;
-  settledAt?: number;
-  prs: PrSummary[];
-}
-
-export interface ResolvedThreadPrLinks {
-  byPrUrl: Record<string, FactoryLinkedThreadInfo>;
-  threadOpenPrUrlsByThreadKey: Map<string, string[]>;
-}
-
-/**
- * Builds live PR -> linked-thread metadata from local overlay PR attachments,
- * checking live thread busyness and counting non-terminal PRs per thread so
- * `canCloseAndSettle` is true ONLY for the sole remaining open PR on a thread.
- */
-export function resolveLinkedThreadsForPrUrls(params: {
-  attachments: readonly LocalThreadAttachmentRow[];
-  isThreadRunning: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
-  readThreadTitle?: (thread: { backend: AppServerBackendKind; threadId: string }) => string | undefined;
-  readThreadUpdatedAt?: (thread: { backend: AppServerBackendKind; threadId: string }) => number | undefined;
-  readPrLifecycle?: (prUrl: string) => "open" | "closed" | "merged" | undefined;
-}): ResolvedThreadPrLinks {
-  const byPrUrl: Record<string, FactoryLinkedThreadInfo> = {};
-  const threadOpenPrUrlsByThreadKey = new Map<string, string[]>();
-
-  for (const row of params.attachments) {
-    const threadKey = `${row.backend}:${row.threadId}`;
-    const openPrUrls: string[] = [];
-    const seenOpenNormalized = new Set<string>();
-    for (const pr of row.prs) {
-      if (typeof pr?.url !== "string" || !pr.url.trim()) continue;
-      const normalized = normalizeFactoryPrUrl(pr.url);
-      if (!normalized) continue;
-      const liveLifecycle = params.readPrLifecycle?.(pr.url) ?? pr.lifecycleState;
-      const isTerminal = liveLifecycle === "merged" || liveLifecycle === "closed";
-      if (!isTerminal && !seenOpenNormalized.has(normalized)) {
-        seenOpenNormalized.add(normalized);
-        openPrUrls.push(pr.url);
-      }
-    }
-    threadOpenPrUrlsByThreadKey.set(threadKey, openPrUrls);
-
-    const running = params.isThreadRunning({ backend: row.backend, threadId: row.threadId });
-    const title = row.title ?? params.readThreadTitle?.({ backend: row.backend, threadId: row.threadId });
-    const updatedAt = params.readThreadUpdatedAt?.({ backend: row.backend, threadId: row.threadId });
-    const threadRef = buildThreadUrl({ threadId: row.threadId, backend: row.backend });
-
-    for (const pr of row.prs) {
-      if (typeof pr?.url !== "string" || !pr.url.trim()) continue;
-      const normalized = normalizeFactoryPrUrl(pr.url);
-      if (!normalized) continue;
-      const isLastOpen = isLastNonTerminalPrOnThread(pr.url, openPrUrls);
-      const info: FactoryLinkedThreadInfo = {
-        backend: row.backend,
-        threadId: row.threadId,
-        threadRef,
-        ...(title ? { title } : {}),
-        running,
-        ...(updatedAt !== undefined ? { updatedAt } : {}),
-        ...(row.snoozedUntil !== undefined ? { snoozedUntil: row.snoozedUntil } : {}),
-        ...(row.settledAt !== undefined ? { settledAt: row.settledAt } : {}),
-        openPrCount: openPrUrls.length,
-        canCloseAndSettle: isLastOpen && row.settledAt === undefined && !running,
-      };
-      // Strictly prefer unsettled threads over settled ones; among same settle state, prefer running.
-      const existing = byPrUrl[normalized];
-      const existingSettled = existing?.settledAt !== undefined;
-      const nextSettled = info.settledAt !== undefined;
-      if (
-        !existing
-        || (existingSettled && !nextSettled)
-        || (existingSettled === nextSettled && !existing.running && info.running)
-      ) {
-        byPrUrl[normalized] = info;
-      }
-    }
-  }
-
-  return { byPrUrl, threadOpenPrUrlsByThreadKey };
 }
 
 export interface WalkthroughMessageDispatchPorts {
