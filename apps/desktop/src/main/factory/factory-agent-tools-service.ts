@@ -1,4 +1,5 @@
 import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
+import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
 import type {
   AssessFactoryPrToolArgs,
   FactoryMergeMethod,
@@ -1063,6 +1064,9 @@ export function createFactoryAgentToolsHandler(
   }
 
   async function handleFocusItem(args: FocusFactoryItemToolArgs): Promise<PwrAgentFactoryResponse> {
+    if (args.todoId !== undefined) {
+      return { ok: false, error: { code: "ui_not_available", message: FACTORY_TODO_FOCUS_UNAVAILABLE } };
+    }
     const response = await deps.sendUiCommand({ kind: "focus_item", args });
     if (!response) {
       return {
@@ -1073,7 +1077,18 @@ export function createFactoryAgentToolsHandler(
         },
       };
     }
-    return response;
+    if (!response.ok) return response;
+    // The renderer acknowledged its drawer. A window switch or a second command
+    // can change what read_operator_focus serves before this receipt reaches Voice.
+    const focus = deps.readFocus()?.focus;
+    const current = focus?.factory;
+    const reported = response.data.focus.factory;
+    if (focus?.view !== "factory" || !current || !reported || current.mode !== reported.mode
+      || current.projectKey !== reported.projectKey || current.repository !== reported.repository
+      || current.focusedPr?.number !== reported.focusedPr?.number || current.focusedTodoId !== reported.focusedTodoId) {
+      return { ok: false, error: { code: "focus_mismatch", message: "The requested Factory selection is not the current operator focus. Read operator focus again." } };
+    }
+    return { ok: true, data: { ...response.data, focus } };
   }
 
   async function handleAssessPr(

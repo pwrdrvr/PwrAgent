@@ -13,7 +13,6 @@ import type {
   FactoryProjectProjection,
   FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
-import { partitionWalkthroughQueues } from "@pwragent/shared/factory-walkthrough";
 import type { ThreadTodoStalenessThreadContext } from "@pwragent/shared/thread-todo-staleness";
 import { ThreadTodosPanel } from "../../thread-todos/ThreadTodosPanel";
 import type { ThreadTodosView } from "../../thread-todos/thread-todos-view";
@@ -515,39 +514,21 @@ describe("Feature 3: Director Voice runFactoryUiCommand in Queue mode", () => {
       },
     };
 
-    const setHomeView = vi.fn();
-    const select = vi.fn();
-    const onFactoryFocusChange = vi.fn();
-
+    const queueSummary = {
+      readyCount: 1,
+      cantUndoCount: 0,
+      blockedCount: 0,
+      needsReviewCount: 1,
+      backgroundCount: 0,
+      readyPrNumbers: [518],
+      needsYouPrNumbers: [519],
+    };
+    const navigate = vi.fn<FactoryUiCommandContext["navigate"]>(({ mode, row }) => buildFactoryFocusSnapshot({
+      mode: mode ?? "queue", focusedRow: row, queueRows: [row1, row2], queueSummary,
+    }));
     const ctx: FactoryUiCommandContext = {
-      projectOptions: [asterProject],
-      projectKey: asterProject.key,
-      currentRepositorySlug: "northwind-labs/aster",
-      currentMode: "queue",
-      rows: [row1, row2],
-      queueRows: [row1, row2],
-      selectedRow: row1,
-      focusedRow: row1,
-      walkthroughPartition: partitionWalkthroughQueues([], { now: OBSERVED_AT }),
-      queueSummary: {
-        readyCount: 1,
-        cantUndoCount: 0,
-        blockedCount: 0,
-        needsReviewCount: 1,
-        backgroundCount: 0,
-        readyPrNumbers: [518],
-        needsYouPrNumbers: [519],
-      },
-      setHomeView,
-      selectProject: vi.fn(),
-      select,
-      clearSelection: vi.fn(),
-      setTask: vi.fn(),
-      setWalkthroughQueue: vi.fn(),
-      setSelectedTodoId: vi.fn(),
-      markPassed: vi.fn(),
-      onTogglePolicy: vi.fn(),
-      onFactoryFocusChange,
+      projectOptions: [asterProject], projectKey: asterProject.key, currentMode: "queue",
+      rows: [row1, row2], queueRows: [row1, row2], focusedRow: row1, navigate,
     };
 
     // Step next while in Queue mode -> stays in Queue mode, selects PR #519, preserves queueSummary!
@@ -561,15 +542,14 @@ describe("Feature 3: Director Voice runFactoryUiCommand in Queue mode", () => {
       expect(nextRes.response.data.focus.factory?.focusedPr?.number).toBe(519);
       expect(nextRes.response.data.focus.factory?.queueSummary?.readyCount).toBe(1);
     }
-    expect(select).toHaveBeenCalledWith(row2);
+    expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ row: row2 }));
 
-    // Switch to Backlog mode -> calls setHomeView("backlog").
     const backlogRes = await runFactoryUiCommand(
       { requestId: "req-2", kind: "focus_item", args: { mode: "backlog" } },
       ctx,
     );
     expect(backlogRes.response.ok).toBe(true);
-    expect(setHomeView).toHaveBeenCalledWith("backlog");
+    expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ mode: "backlog" }));
   });
 
   it("FactoryWindow voice command runner switches to board/backlog without clobbering back to queue and updates the right selection on compound commands", async () => {
@@ -664,7 +644,7 @@ describe("Feature 3: Director Voice runFactoryUiCommand in Queue mode", () => {
       expect(latest?.queueSummary?.needsYouPrNumbers).toEqual([519]);
     });
 
-    // Switching to Board must NOT be clobbered back to Queue by setWalkthroughQueue(undefined).
+    // The active tab must agree with the reported view.
     act(() => {
       emitCommand!({ requestId: "cmd-board", kind: "focus_item", args: { mode: "board" } });
     });

@@ -64,6 +64,9 @@ export type ReadFactoryPrEvidenceToolArgs = {
   refresh?: boolean;
 };
 
+export const FACTORY_TODO_FOCUS_UNAVAILABLE =
+  "Factory Backlog has no individual card selection. Open Backlog with mode=backlog or read cards with read_factory_state.";
+
 export type FocusFactoryItemToolArgs = {
   projectKey?: string;
   repository?: string;
@@ -162,8 +165,8 @@ export type PwrAgentFactoryResponse<TData = Record<string, unknown>> =
 
 /**
  * Main -> FactoryWindow: an Agent (typically Director Voice) asked Factory
- * to switch project/mode, focus PR #N in the Decision Drawer, focus a to-do
- * card, or advance to the next item in the queue. FactoryWindow publishes
+ * to switch project or view, focus PR #N in the Decision Drawer, or
+ * advance to the next item in the queue. FactoryWindow publishes
  * the updated OperatorFocusSnapshot before answering exactly once.
  */
 export type FactoryUiCommand = {

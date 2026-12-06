@@ -6,18 +6,17 @@ import type {
   OperatorFocusSnapshot,
 } from "@pwragent/shared/contracts/star-map-tools";
 import {
+  FACTORY_TODO_FOCUS_UNAVAILABLE,
   MAX_FACTORY_QUEUE_PRS,
   type FactoryAdvanceDirection,
   type FactoryUiCommand,
   type FactoryUiCommandResult,
   type FocusFactoryItemToolArgs,
+  type PwrAgentFactoryErrorCode,
 } from "@pwragent/shared/contracts/factory-tools";
-import type { FactoryWalkthroughQueueId } from "@pwragent/shared/factory-autopilot";
-import { FACTORY_WALKTHROUGH_QUEUES, type FactoryWalkthroughPartition } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryQueueItem } from "./factory-queue-model";
 import type { FactoryRow } from "./factory-board";
-import type { WalkthroughRowItem } from "./FactoryWalkthroughPanel";
 
 const MAX_QUEUE_PR_NUMBERS = 100;
 
@@ -51,21 +50,7 @@ function sanitizeQueueSummary(
   };
 }
 
-export function resolveFactoryMode(params: {
-  showPolicy: boolean;
-  walkthroughActive: boolean;
-  task?: "prepare" | "decisions" | "brief";
-  homeView?: "queue" | "board" | "backlog";
-}): OperatorFocusFactoryMode {
-  if (params.showPolicy) return "policy";
-  if (params.walkthroughActive) return "walkthrough";
-  if (params.task === "prepare") return "prepare";
-  if (params.task === "decisions") return "todos";
-  if (params.task === "brief") return "brief";
-  if (params.homeView === "backlog") return "backlog";
-  if (params.homeView === "queue") return "queue";
-  return "board";
-}
+type FactoryWindowMode = Exclude<OperatorFocusFactoryMode, "todos" | "walkthrough">;
 
 export function factoryPrFocusFromRow(row: FactoryRow | undefined): OperatorFocusFactoryPr | undefined {
   if (!row) return undefined;
@@ -106,24 +91,17 @@ function publishedQueueNumbers(rows: readonly FactoryRow[]): number[] {
 export function buildFactoryFocusSnapshot(params: {
   projectKey?: string;
   repository?: string;
-  mode: OperatorFocusFactoryMode;
+  mode: FactoryWindowMode;
   focusedRow?: FactoryRow;
   focusedRowOwner?: Pick<FactoryQueueItem, "projectKey" | "repositorySlug">;
-  focusedTodoId?: string;
   queueRows: readonly FactoryRow[];
   queueSummary?: OperatorFocusFactoryQueueSummary;
 }): OperatorFocusSnapshot {
-  const allowsPrFocus = params.mode === "queue" || params.mode === "board" || params.mode === "walkthrough";
-  const focusedRow = params.mode === "walkthrough" && params.focusedRow
-    ? (params.queueRows.some((row) => row.key === params.focusedRow?.key) ? params.focusedRow : undefined)
-    : params.focusedRow;
-  const focusedPr = allowsPrFocus
-    ? factoryPrFocusFromRow(focusedRow)
-    : undefined;
-  const focusedTodoId = params.mode === "todos" || params.mode === "backlog" ? params.focusedTodoId : undefined;
+  const focusedRow = params.mode === "queue" || params.mode === "board" ? params.focusedRow : undefined;
+  const focusedPr = factoryPrFocusFromRow(focusedRow);
   const queuePrNumbers = publishedQueueNumbers(params.queueRows);
   const queueSummary = sanitizeQueueSummary(params.queueSummary);
-  const owner = focusedRow && allowsPrFocus ? params.focusedRowOwner : undefined;
+  const owner = focusedRow ? params.focusedRowOwner : undefined;
   const projectKey = owner ? owner.projectKey : params.projectKey;
   const repository = owner ? owner.repositorySlug : params.repository;
   const factory: OperatorFocusFactory = {
@@ -131,7 +109,6 @@ export function buildFactoryFocusSnapshot(params: {
     ...(projectKey ? { projectKey: projectKey.slice(0, 500) } : {}),
     ...(repository ? { repository: repository.slice(0, 500) } : {}),
     ...(focusedPr ? { focusedPr } : {}),
-    ...(focusedTodoId ? { focusedTodoId: focusedTodoId.slice(0, 500) } : {}),
     ...(queuePrNumbers.length > 0 ? { queuePrNumbers: [...queuePrNumbers] } : {}),
     ...(queueSummary ? { queueSummary } : {}),
   };
@@ -192,27 +169,13 @@ export interface FactoryUiCommandContext {
   projectOptions: readonly FactoryProjectOption[];
   ownerForRow?: (row: FactoryRow) => Pick<FactoryQueueItem, "projectKey" | "repositorySlug"> | undefined;
   projectKey?: string;
-  currentRepositorySlug?: string;
   findProjectPr?: (projectKey: string, number: number) => FactoryRow | undefined;
-  currentMode: OperatorFocusFactoryMode;
+  currentMode: FactoryWindowMode;
   rows: readonly FactoryRow[];
   queueRows: readonly FactoryRow[];
-  selectedRow?: FactoryRow;
   focusedRow?: FactoryRow;
-  walkthroughQueue?: FactoryWalkthroughQueueId;
-  walkthroughPartition: FactoryWalkthroughPartition<WalkthroughRowItem>;
-  selectedTodoId?: string;
-  queueSummary?: OperatorFocusFactoryQueueSummary;
-  setHomeView?: (view: "queue" | "board" | "backlog") => void;
-  selectProject: (project: FactoryProjectOption) => void;
-  select: (row: FactoryRow) => void;
-  clearSelection: () => void;
-  setTask: (task: "prepare" | "decisions" | "brief" | undefined) => void;
-  setWalkthroughQueue: (queueId: FactoryWalkthroughQueueId | undefined) => void;
-  setSelectedTodoId: (todoId: string | undefined) => void;
-  markPassed: (rowKey: string) => void;
-  onTogglePolicy: (show: boolean) => void;
-  onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
+  /** Apply the navigation and read the focus snapshot from the resulting view. */
+  navigate: (target: { project?: FactoryProjectOption; mode?: FactoryWindowMode; row?: FactoryRow }) => OperatorFocusSnapshot;
   publishOperatorFocus?: (snapshot: OperatorFocusSnapshot) => Promise<void>;
 }
 
@@ -220,266 +183,73 @@ export async function runFactoryUiCommand(
   command: FactoryUiCommand,
   ctx: FactoryUiCommandContext,
 ): Promise<FactoryUiCommandResult> {
-  const args = command.args;
-  let nextProjectKey = ctx.projectKey;
-  let nextRepository = ctx.currentRepositorySlug;
-  let nextMode: OperatorFocusFactoryMode = ctx.currentMode;
-  let nextQueueRows = ctx.queueRows;
-  let nextFocusedRow: FactoryRow | undefined = nextMode === "walkthrough"
-    && ctx.focusedRow
-    && !ctx.queueRows.some((row) => row.key === ctx.focusedRow?.key)
-    ? ctx.queueRows[0]
-    : ctx.focusedRow;
-  let nextTodoId = ctx.selectedTodoId;
-  let switchedProject = false;
-  const summaries: string[] = [];
+  const { args, requestId, kind } = command;
+  function failure(code: PwrAgentFactoryErrorCode, message: string): FactoryUiCommandResult {
+    return { requestId, kind, response: { ok: false, error: { code, message } } };
+  }
+  if (args.todoId !== undefined) {
+    return failure("ui_not_available", FACTORY_TODO_FOCUS_UNAVAILABLE);
+  }
 
-  // Plan and validate the full transition before running any ctx mutators so
-  // failed compound commands leave UI state completely untouched.
-  let projectToSelect: FactoryProjectOption | undefined;
-  let homeViewUpdate: "queue" | "board" | "backlog" | undefined;
-  let policyUpdate: boolean | undefined;
-  let walkthroughQueueUpdate: { value: FactoryWalkthroughQueueId | undefined } | undefined;
-  let taskUpdate: { value: "prepare" | "decisions" | "brief" | undefined } | undefined;
-  let todoIdUpdate: { value: string | undefined } | undefined;
-  let selectionUpdate:
-    | { kind: "clear" }
-    | { kind: "row"; row: FactoryRow }
-    | undefined;
-  let passedRowKey: string | undefined;
-
+  let project: FactoryProjectOption | undefined;
   if (args.projectKey !== undefined || args.repository !== undefined) {
     const matches = matchingFactoryProjects(ctx.projectOptions, args);
     if (matches.length > 1) {
-      return { requestId: command.requestId, kind: "focus_item", response: {
-        ok: false, error: { code: "invalid_arguments", message: "Multiple Factory projects match that repository. Specify its project key." },
-      } };
+      return failure("invalid_arguments", "Multiple Factory projects match that repository. Specify its project key.");
     }
-    const matched = matches[0];
-    if (!matched) {
-      return {
-        requestId: command.requestId,
-        kind: "focus_item",
-        response: {
-          ok: false,
-          error: {
-            code: "not_found",
-            message: `No registered Factory project matched ${args.repository ?? args.projectKey}.`,
-          },
-        },
-      };
-    }
-    if (matched.key !== ctx.projectKey) {
-      projectToSelect = matched;
-      switchedProject = true;
-      nextProjectKey = matched.key;
-      nextRepository = matched.origin ? `${matched.origin.owner}/${matched.origin.repository}` : undefined;
-      nextMode = "board";
-      nextFocusedRow = undefined;
-      nextTodoId = undefined;
-      nextQueueRows = [];
-      summaries.push(`Switched to ${matched.label}`);
-    }
+    project = matches[0];
+    if (!project) return failure("not_found", `No registered Factory project matched ${args.repository ?? args.projectKey}.`);
   }
 
-  if (args.mode !== undefined) {
-    nextMode = args.mode;
-    if (args.mode === "policy") {
-      policyUpdate = true;
-      walkthroughQueueUpdate = { value: undefined };
-      taskUpdate = { value: undefined };
-      selectionUpdate = { kind: "clear" };
-      todoIdUpdate = { value: undefined };
-      nextFocusedRow = undefined;
-      nextTodoId = undefined;
-      nextQueueRows = switchedProject ? [] : ctx.rows;
-    } else if (args.mode === "walkthrough") {
-      policyUpdate = false;
-      taskUpdate = { value: undefined };
-      selectionUpdate = { kind: "clear" };
-      todoIdUpdate = { value: undefined };
-      nextTodoId = undefined;
-      const targetQueue = switchedProject
-        ? "needs_you"
-        : (ctx.walkthroughQueue
-          ?? FACTORY_WALKTHROUGH_QUEUES.find((id) => (ctx.walkthroughPartition.queues[id]?.length ?? 0) > 0)
-          ?? "needs_you");
-      walkthroughQueueUpdate = { value: targetQueue };
-      nextQueueRows = switchedProject ? [] : (ctx.walkthroughPartition.queues[targetQueue] ?? []).map((item) => item.row);
-      nextFocusedRow = nextQueueRows[0];
-    } else if (args.mode === "queue") {
-      policyUpdate = false;
-      walkthroughQueueUpdate = { value: undefined };
-      taskUpdate = { value: undefined };
-      homeViewUpdate = "queue";
-      todoIdUpdate = { value: undefined };
-      nextTodoId = undefined;
-      nextQueueRows = switchedProject
-        ? ctx.queueRows.filter((row) => ctx.ownerForRow?.(row)?.projectKey === nextProjectKey)
-        : ctx.queueRows;
-      nextFocusedRow = !switchedProject && ctx.focusedRow && nextQueueRows.some((row) => row.key === ctx.focusedRow?.key)
-        ? ctx.focusedRow
-        : nextQueueRows[0];
-      if (nextFocusedRow) selectionUpdate = { kind: "row", row: nextFocusedRow };
-    } else if (args.mode === "backlog") {
-      policyUpdate = false;
-      walkthroughQueueUpdate = { value: undefined };
-      taskUpdate = { value: undefined };
-      homeViewUpdate = "backlog";
-      selectionUpdate = { kind: "clear" };
-      nextFocusedRow = undefined;
-      nextQueueRows = switchedProject ? [] : ctx.queueRows;
-    } else {
-      policyUpdate = false;
-      walkthroughQueueUpdate = { value: undefined };
-      taskUpdate = {
-        value: args.mode === "prepare" ? "prepare"
-          : args.mode === "todos" ? "decisions"
-            : args.mode === "brief" ? "brief"
-              : undefined,
-      };
-      if (args.mode === "board") homeViewUpdate = "board";
-      nextQueueRows = switchedProject ? [] : ctx.rows;
-      if (args.mode === "board") {
-        nextFocusedRow = switchedProject ? undefined : ctx.selectedRow;
-      } else {
-        selectionUpdate = { kind: "clear" };
-        nextFocusedRow = undefined;
-      }
-      if (args.mode !== "todos") {
-        todoIdUpdate = { value: undefined };
-        nextTodoId = undefined;
-      }
-    }
-    summaries.push(`Opened ${args.mode} view`);
-  }
-
-  if (args.todoId !== undefined) {
-    policyUpdate = false;
-    walkthroughQueueUpdate = { value: undefined };
-    taskUpdate = { value: "decisions" };
-    selectionUpdate = { kind: "clear" };
-    todoIdUpdate = { value: args.todoId };
-    nextMode = "todos";
-    nextFocusedRow = undefined;
-    nextTodoId = args.todoId;
-    nextQueueRows = switchedProject ? [] : ctx.rows;
-    summaries.push(`Focused to-do ${args.todoId}`);
-  }
-
+  const changeProject = project && project.key !== ctx.projectKey ? project : undefined;
+  let mode = args.mode === "todos" ? "backlog" : args.mode === "walkthrough" ? "queue" : args.mode;
+  const effectiveMode = mode ?? (changeProject ? "board" : ctx.currentMode);
+  const queue = changeProject && effectiveMode === "queue"
+    ? ctx.queueRows.filter((row) => ctx.ownerForRow?.(row)?.projectKey === changeProject.key)
+    : ctx.queueRows;
+  let target: FactoryRow | undefined;
   if (args.prNumber !== undefined) {
     const matches = prRowIndex(ctx.rows).byNumber.get(args.prNumber) ?? [];
-    const qualified = args.projectKey !== undefined || args.repository !== undefined;
-    const candidates = qualified
-      ? matches.filter((row) => (ctx.ownerForRow?.(row)?.projectKey ?? ctx.projectKey) === nextProjectKey)
+    const candidates = project
+      ? matches.filter((row) => (ctx.ownerForRow?.(row)?.projectKey ?? ctx.projectKey) === project.key)
       : matches;
-    if (candidates.length > 1) {
-      return { requestId: command.requestId, kind: "focus_item", response: {
-        ok: false, error: { code: "invalid_arguments", message: `PR #${args.prNumber} matches multiple rows. Specify its project key.` },
-      } };
-    }
-    const targetRow = candidates[0] ?? (switchedProject && nextProjectKey
-      ? ctx.findProjectPr?.(nextProjectKey, args.prNumber)
-      : undefined);
-    if (!targetRow) {
-      return { requestId: command.requestId, kind: "focus_item", response: {
-        ok: false, error: { code: "not_found", message: `No loaded row for PR #${args.prNumber} in the requested Factory scope. Open the project and retry after its rows load.` },
-      } };
-    }
-    policyUpdate = false;
-    todoIdUpdate = { value: undefined };
-    nextTodoId = undefined;
-    const staysInQueue = (nextMode === "walkthrough" || nextMode === "queue")
-      && prRowIndex(nextQueueRows).positionByKey.has(targetRow.key);
-    if (!staysInQueue) {
-      walkthroughQueueUpdate = { value: undefined };
-      taskUpdate = { value: undefined };
-      homeViewUpdate = "board";
-      nextMode = "board";
-      nextQueueRows = switchedProject ? [] : ctx.rows;
-    }
-    selectionUpdate = { kind: "row", row: targetRow };
-    nextFocusedRow = targetRow;
-    summaries.push(`Focused PR #${args.prNumber}`);
+    if (candidates.length > 1) return failure("invalid_arguments", `PR #${args.prNumber} matches multiple rows. Specify its project key.`);
+    target = candidates[0] ?? (changeProject && ctx.findProjectPr?.(changeProject.key, args.prNumber));
+    if (!target) return failure("not_found", `No loaded row for PR #${args.prNumber} in the requested Factory scope. Open the project and retry after its rows load.`);
+    mode = effectiveMode === "queue" && prRowIndex(queue).positionByKey.has(target.key) ? "queue" : "board";
   } else if (args.advance !== undefined) {
-    const candidatePool = nextMode === "walkthrough" || nextMode === "queue"
-      ? nextQueueRows
-      : (switchedProject ? [] : ctx.rows);
-    if (nextMode === "walkthrough" && args.advance === "next" && nextFocusedRow) {
-      const passedKey = nextFocusedRow.key;
-      passedRowKey = passedKey;
-      selectionUpdate = { kind: "clear" };
-      const remaining = candidatePool.filter((row) => row.key !== passedKey);
-      nextQueueRows = remaining;
-      nextFocusedRow = remaining[0];
-      const targetNum = nextFocusedRow?.pr?.number ?? nextFocusedRow?.run?.prNumber;
-      summaries.push(targetNum !== undefined ? `Advanced next to PR #${targetNum}` : "Completed walkthrough queue");
-    } else {
-      const targetRow = nextQueueRow(candidatePool, nextFocusedRow, args.advance);
-      if (!targetRow) {
-        return {
-          requestId: command.requestId,
-          kind: "focus_item",
-          response: {
-            ok: false,
-            error: {
-              code: "not_found",
-              message: "No pull requests are available in the current Factory queue.",
-            },
-          },
-        };
-      }
-      policyUpdate = false;
-      todoIdUpdate = { value: undefined };
-      nextTodoId = undefined;
-      if (nextMode !== "queue" && nextMode !== "board" && nextMode !== "walkthrough") {
-        walkthroughQueueUpdate = { value: undefined };
-        taskUpdate = { value: undefined };
-        homeViewUpdate = "board";
-        nextMode = "board";
-        nextQueueRows = switchedProject ? [] : ctx.rows;
-      }
-      selectionUpdate = { kind: "row", row: targetRow };
-      nextFocusedRow = targetRow;
-      const targetNum = targetRow.pr?.number ?? targetRow.run?.prNumber;
-      summaries.push(`Advanced ${args.advance} to PR #${targetNum}`);
-    }
+    const pool = effectiveMode === "queue" ? queue : changeProject ? [] : ctx.rows;
+    const current = changeProject ? undefined : ctx.focusedRow;
+    // Entering Queue opens its first visible row before taking the requested step.
+    const enteringQueue = mode === "queue" && (ctx.currentMode !== "queue" || changeProject);
+    const initial = enteringQueue && !(current && prRowIndex(pool).positionByKey.has(current.key)) ? pool[0] : current;
+    target = nextQueueRow(pool, initial, args.advance);
+    if (!target) return failure("not_found", "No pull requests are available in the current Factory queue.");
+    mode = effectiveMode === "queue" ? "queue" : "board";
+  } else if (mode === "queue" && ctx.currentMode !== "queue" && !changeProject
+    && ctx.focusedRow && queue.some((row) => row.key === ctx.focusedRow?.key)) {
+    target = ctx.focusedRow;
   }
 
-  if (projectToSelect) ctx.selectProject(projectToSelect);
-  if (homeViewUpdate) ctx.setHomeView?.(homeViewUpdate);
-  if (policyUpdate !== undefined) ctx.onTogglePolicy(policyUpdate);
-  if (walkthroughQueueUpdate) ctx.setWalkthroughQueue(walkthroughQueueUpdate.value);
-  if (taskUpdate) ctx.setTask(taskUpdate.value);
-  if (todoIdUpdate) ctx.setSelectedTodoId(todoIdUpdate.value);
-  if (passedRowKey) ctx.markPassed(passedRowKey);
-  if (selectionUpdate?.kind === "clear") {
-    ctx.clearSelection();
-  } else if (selectionUpdate?.kind === "row") {
-    ctx.select(selectionUpdate.row);
+  const focus = ctx.navigate({ project: changeProject, mode, row: target });
+  const actual = focus.factory;
+  const number = target?.pr?.number ?? target?.run?.prNumber;
+  const owner = project?.key ?? (target && ctx.ownerForRow?.(target)?.projectKey);
+  if (!actual || (mode && actual.mode !== mode) || (owner && actual.projectKey !== owner)
+    || (number !== undefined && actual.focusedPr?.number !== number)) {
+    return failure("focus_mismatch", "Factory did not display the requested selection. Read the current operator focus before continuing.");
   }
-
-  const nextFocus = buildFactoryFocusSnapshot({
-    projectKey: nextProjectKey,
-    repository: nextRepository,
-    mode: nextMode,
-    focusedRow: nextFocusedRow,
-    focusedRowOwner: nextFocusedRow && ctx.ownerForRow?.(nextFocusedRow),
-    focusedTodoId: nextMode === "todos" || nextMode === "backlog" ? nextTodoId : undefined,
-    queueRows: nextQueueRows,
-    ...(switchedProject ? {} : { queueSummary: ctx.queueSummary }),
-  });
-  ctx.onFactoryFocusChange(nextFocus);
-  await ctx.publishOperatorFocus?.(nextFocus).catch(() => undefined);
+  try {
+    await ctx.publishOperatorFocus?.(focus);
+  } catch {
+    return failure("ui_not_available", "Factory could not publish the displayed selection.");
+  }
+  const summaries: string[] = [];
+  if (changeProject) summaries.push(`Switched to ${changeProject.label}`);
+  if (args.mode !== undefined) summaries.push(`Opened ${actual.mode} view`);
+  if (args.advance) summaries.push(`Advanced ${args.advance} to PR #${number}`);
+  else if (args.prNumber !== undefined) summaries.push(`Focused PR #${number}`);
   return {
-    requestId: command.requestId,
-    kind: "focus_item",
-    response: {
-      ok: true,
-      data: {
-        focus: nextFocus,
-        actionSummary: summaries.join("; ") || "Confirmed Factory focus",
-      },
-    },
+    requestId, kind, response: { ok: true, data: { focus, actionSummary: summaries.join("; ") || "Confirmed Factory focus" } },
   };
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { flushSync } from "react-dom";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import type { FactoryReviewCoverageUpdatedNotification } from "@pwragent/shared/contracts/normalized-app-server";
@@ -43,7 +44,6 @@ import type {
   FactoryProjectProjection,
   FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
-import { partitionWalkthroughQueues } from "@pwragent/shared/factory-walkthrough";
 import {
   isStepEnabled,
   partitionWorkflowStepsByPhase,
@@ -94,7 +94,6 @@ import { FactoryViewBar } from "./FactoryViewBar";
 import {
   factoryRows,
   localItemToFactoryRow,
-  rowToWalkthroughCandidate,
 } from "./factory-board";
 import { formatBacklogBriefDraft } from "./factory-federation-todos";
 import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoffs";
@@ -122,7 +121,6 @@ import {
 } from "./factory-view-preferences";
 import {
   buildFactoryFocusSnapshot,
-  resolveFactoryMode,
   runFactoryUiCommand,
   type FactoryUiCommandContext,
 } from "./factory-voice-focus";
@@ -2024,16 +2022,8 @@ function FactoryWorkspace(props: {
   });
 
   // Operator focus + Director Voice command runner wiring.
-  const walkthroughPartition = useMemo(
-    () => partitionWalkthroughQueues(scopedRows.map(rowToWalkthroughCandidate), { now: Date.now() }),
-    [scopedRows],
-  );
-  const currentVoiceMode = resolveFactoryMode({
-    showPolicy: props.overlay === "policy",
-    walkthroughActive: false,
-    task: props.overlay === "brief" ? "brief" : props.overlay === "prepare" ? "prepare" : undefined,
-    homeView,
-  });
+  const currentVoiceMode = props.overlay === "policy" || props.overlay === "brief" || props.overlay === "prepare"
+    ? props.overlay : homeView;
   const currentRepoSlug = singleProject?.origin
     ? `${singleProject.origin.owner}/${singleProject.origin.repository}`
     : primaryProjectOriginRepo;
@@ -2097,6 +2087,9 @@ function FactoryWorkspace(props: {
     props.onFactoryFocusChange(focusSnapshot);
   }, [focusSnapshot, props.onFactoryFocusChange]);
 
+  const committedFocus = useRef(focusSnapshot);
+  useLayoutEffect(() => { committedFocus.current = focusSnapshot; }, [focusSnapshot]);
+
   const uiCommandContextRef = useRef<FactoryUiCommandContext>({} as FactoryUiCommandContext);
   uiCommandContextRef.current = {
     projectOptions: props.projects,
@@ -2104,44 +2097,38 @@ function FactoryWorkspace(props: {
     findProjectPr: (projectKey, number) => allQueueItems.find((item) =>
       item.projectKey === projectKey && (item.row.pr?.number ?? item.row.run?.prNumber) === number)?.row,
     projectKey: singleProject?.key,
-    currentRepositorySlug: singleProject ? currentRepoSlug : undefined,
     currentMode: currentVoiceMode,
     rows: scopedRows,
     queueRows: voiceQueueRows,
-    selectedRow: activeDrawerItem?.row,
     focusedRow: activeDrawerItem?.row,
-    walkthroughQueue: undefined,
-    walkthroughPartition,
-    selectedTodoId: undefined,
-    queueSummary: voiceQueueSummary,
-    setHomeView: handleSelectHomeView,
-    selectProject: (project) => handleSelectScope(project.key),
-    select: (row) => {
-      const matched = itemByRowKey.get(row.key);
-      if (homeViewRef.current === "queue" && matched) setSelectedQueueId(matched.id);
-      else setBoardSelectedRowKey(row.key);
+    navigate: ({ project, mode, row }) => {
+      flushSync(() => {
+        if (project) handleSelectScope(project.key);
+        if (mode === "policy") {
+          if (props.overlay !== "policy" || project) props.openPolicyOverlay(project?.key);
+        } else if (mode === "brief") openBriefForProject(project?.key);
+        else if (mode === "prepare") props.setOverlay("prepare");
+        else if (mode) {
+          if (props.overlay) props.closeOverlay();
+          if (homeViewRef.current !== mode) handleSelectHomeView(mode);
+        }
+        if (row) {
+          const item = itemByRowKey.get(row.key);
+          if (homeViewRef.current === "queue" && item) setSelectedQueueId(item.id);
+          else setBoardSelectedRowKey(row.key);
+        }
+      });
+      return committedFocus.current;
     },
-    clearSelection: () => setBoardSelectedRowKey(undefined),
-    setTask: (task) => {
-      if (task === "brief") openBriefForProject();
-      else if (task === "decisions") handleSelectHomeView("backlog");
-      else if (task === "prepare") props.setOverlay("prepare");
-      else props.setOverlay(null);
-    },
-    setWalkthroughQueue: (queueId) => {
-      if (queueId !== undefined) handleSelectHomeView("queue");
-    },
-    setSelectedTodoId: () => undefined,
-    markPassed: () => undefined,
-    onTogglePolicy: (show) => {
-      if (show) props.openPolicyOverlay();
-      else props.closeOverlay();
-    },
-    onFactoryFocusChange: props.onFactoryFocusChange,
     publishOperatorFocus: api?.publishOperatorFocus,
   };
   useEffect(() => {
-    props.onRegisterCommandRunner((command) => runFactoryUiCommand(command, uiCommandContextRef.current));
+    // Registration can drain commands during a React effect. Commit each navigation
+    // after that effect so its receipt sees the drawer the operator can see.
+    props.onRegisterCommandRunner(async (command) => {
+      await Promise.resolve();
+      return runFactoryUiCommand(command, uiCommandContextRef.current);
+    });
     return () => props.onRegisterCommandRunner(null);
   }, [props.onRegisterCommandRunner]);
 
