@@ -112,6 +112,12 @@ import {
   type FactoryUiCommandContext,
 } from "./factory-voice-focus";
 import type { SubmitPreparation } from "./prepare-for-merge";
+import {
+  cycleFactoryScopeFilter,
+  factoryScopeView,
+  revealFactoryScopeProject,
+  type FactoryScopeFilter,
+} from "./factory-scope-filter";
 import { useFactoryBackendCatalogs } from "./useFactoryBackendCatalogs";
 import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactoryFleetReads";
@@ -523,23 +529,13 @@ function FactoryWorkspace(props: {
   const homeViewRef = useRef<FactoryHomeView>(homeView);
   homeViewRef.current = homeView;
   const [boardViewMode, setBoardViewMode] = useState<FactoryViewMode>(initialPrefs.viewMode);
-  const [scope, setScope] = useState<"all" | string>(() => {
+  const [scopeFilter, setScopeFilter] = useState<FactoryScopeFilter | undefined>(() => {
     if (props.added?.key && props.projects.some((p) => p.key === props.added?.key)) {
-      return props.added.key;
+      return { include: [props.added.key], exclude: [] };
     }
-    if (initialPrefs.scope !== "all" && props.projects.some((p) => p.key === initialPrefs.scope)) {
-      return initialPrefs.scope;
-    }
-    return "all";
-  });
-  const [selectedProjectKeys, setSelectedProjectKeys] = useState<Set<string> | null>(() => {
-    if (props.added?.key && props.projects.some((p) => p.key === props.added?.key)) {
-      return new Set([props.added.key]);
-    }
-    if (initialPrefs.scope !== "all" && props.projects.some((p) => p.key === initialPrefs.scope)) {
-      return new Set([initialPrefs.scope]);
-    }
-    return null;
+    if (initialPrefs.scopeFilter) return initialPrefs.scopeFilter;
+    if (initialPrefs.scope !== "all") return { include: [initialPrefs.scope], exclude: [] };
+    return undefined;
   });
   const [trackingProjectKey, setTrackingProjectKey] = useState<string | undefined>(undefined);
   const [hideBotsByScope, setHideBotsByScope] = useState<Record<string, boolean>>(
@@ -617,20 +613,12 @@ function FactoryWorkspace(props: {
     [props.projects],
   );
 
-  // Resolve valid scope (if selected project was removed, fall back to All tracked).
-  const activeSelectedKeys = useMemo(() => {
-    if (!selectedProjectKeys) return null;
-    const valid = new Set<string>();
-    for (const key of selectedProjectKeys) {
-      if (projectByKey.has(key)) valid.add(key);
-    }
-    if (valid.size === 0 || valid.size === props.projects.length) return null;
-    return valid;
-  }, [projectByKey, props.projects.length, selectedProjectKeys]);
-
-  const activeScope: "all" | string = activeSelectedKeys
-    ? (activeSelectedKeys.size === 1 ? [...activeSelectedKeys][0]! : "all")
-    : (scope === "all" || projectByKey.has(scope) ? scope : "all");
+  // Keys of projects that are no longer tracked are ignored, so a removed
+  // project falls back to the rest of the filter, or to All tracked.
+  const projectKeys = useMemo(() => props.projects.map((p) => p.key), [props.projects]);
+  const scopeView = useMemo(() => factoryScopeView(scopeFilter, projectKeys), [projectKeys, scopeFilter]);
+  const activeSelectedKeys = scopeView.visibleKeys;
+  const activeScope = scopeView.scope;
   const singleProject = activeScope === "all"
     ? undefined
     : projectByKey.get(activeScope);
@@ -677,9 +665,8 @@ function FactoryWorkspace(props: {
     const match = props.projects.find((p) => p.key === props.added?.key);
     if (!match) return;
     handledAddedRef.current = props.added;
-    setScope(match.key);
-    setSelectedProjectKeys(new Set([match.key]));
-    writeFactoryViewPreferences({ scope: match.key });
+    setScopeFilter({ include: [match.key], exclude: [] });
+    writeFactoryViewPreferences({ scope: match.key, scopeFilter: { include: [match.key], exclude: [] } });
     if (online) void fleet.readProjects([match]);
   }, [fleet, online, props.added, props.projects]);
 
@@ -1476,9 +1463,11 @@ function FactoryWorkspace(props: {
       props.adding?.addPath(picked.path, picked.tracked === false && picked.origin ? picked.key : undefined);
       return;
     }
-    setScope(nextScope);
-    setSelectedProjectKeys(nextScope === "all" ? null : new Set([nextScope]));
-    writeFactoryViewPreferences({ scope: nextScope });
+    const nextFilter: FactoryScopeFilter | undefined = nextScope === "all"
+      ? undefined
+      : { include: [nextScope], exclude: [] };
+    setScopeFilter(nextFilter);
+    writeFactoryViewPreferences({ scope: nextScope, scopeFilter: nextFilter });
     if (nextScope !== "all") {
       setRecentProjectKeys(recordRecentFactoryProjectKey(nextScope));
     }
@@ -1495,29 +1484,23 @@ function FactoryWorkspace(props: {
     }
   }, [fleet, online, props.adding, props.pickerProjects, props.projects]);
 
-  const handleToggleScopeProject = useCallback((projectKey: string, included: boolean) => {
-    const current = new Set<string>(
-      activeSelectedKeys
-        ? activeSelectedKeys
-        : props.projects.map((p) => p.key),
-    );
-    if (included) current.add(projectKey);
-    else current.delete(projectKey);
-    if (current.size === 0) {
-      const fallbackKey = selectedPrProject?.key ?? props.projects[0]?.key;
-      if (fallbackKey) current.add(fallbackKey);
-    }
-    const isAll = current.size === props.projects.length;
-    const nextScope: "all" | string = isAll ? "all" : current.size === 1 ? [...current][0]! : "all";
-    setSelectedProjectKeys(isAll ? null : current);
-    setScope(nextScope);
-    writeFactoryViewPreferences({ scope: nextScope });
+  const applyScopeFilter = useCallback((nextFilter: FactoryScopeFilter | undefined) => {
+    const next = factoryScopeView(nextFilter, projectKeys);
+    setScopeFilter(nextFilter);
+    writeFactoryViewPreferences({ scope: next.scope, scopeFilter: nextFilter });
     setPinnedRailOrder(undefined);
-    if (included && online) {
-      const target = projectByKey.get(projectKey);
-      if (target) void fleet.readProjects([target]);
-    }
-  }, [activeSelectedKeys, fleet, online, projectByKey, props.projects, selectedPrProject?.key]);
+    if (!online) return;
+    // Read only the projects this change brings into view.
+    const wasVisible = (key: string) => activeSelectedKeys === null || activeSelectedKeys.has(key);
+    const targets = props.projects.filter((p) => (
+      (next.visibleKeys === null || next.visibleKeys.has(p.key)) && !wasVisible(p.key)
+    ));
+    if (targets.length > 0) void fleet.readProjects(targets);
+  }, [activeSelectedKeys, fleet, online, projectKeys, props.projects]);
+
+  const handleCycleScopeProject = useCallback((projectKey: string) => {
+    applyScopeFilter(cycleFactoryScopeFilter(scopeFilter, projectKey));
+  }, [applyScopeFilter, scopeFilter]);
 
   const handleTrackSidebarProject = useCallback((project: FactoryProjectOption) => {
     if (trackingProjectKey) return;
@@ -1533,12 +1516,10 @@ function FactoryWorkspace(props: {
     }).then(
       () => {
         props.onMarkProjectTracked(project.key);
-        setSelectedProjectKeys((prev) => {
-          if (!prev) return null;
-          const next = new Set(prev);
-          next.add(project.key);
-          return next;
-        });
+        // A newly tracked project joins an "only these" selection.
+        setScopeFilter((prev) => (
+          prev ? revealFactoryScopeProject(prev, project.key, [...projectKeys, project.key]) : prev
+        ));
         const trackedProject: FactoryProjectOption = { ...project, tracked: true, requiresRegistration: undefined };
         if (online) void fleet.readProjects([trackedProject]);
         props.onRefreshProjects();
@@ -1550,7 +1531,7 @@ function FactoryWorkspace(props: {
     ).finally(() => {
       setTrackingProjectKey(undefined);
     });
-  }, [fleet, online, props, showToast, trackingProjectKey]);
+  }, [fleet, online, projectKeys, props, showToast, trackingProjectKey]);
 
   const handleUpdateLocalPolicy = useCallback(async (projectKey: string, patch: FactoryLocalProjectPolicy) => {
     if (!props.autopilot) return;
@@ -2160,6 +2141,7 @@ function FactoryWorkspace(props: {
         <FactoryViewBar
           scope={activeScope}
           selectedProjectKeys={activeSelectedKeys ?? undefined}
+          scopeFilter={scopeFilter}
           projects={props.pickerProjects}
           projectItemCounts={projectItemCounts}
           projectReadErrors={projectReadErrors}
@@ -2170,7 +2152,7 @@ function FactoryWorkspace(props: {
           scopeOpen={scopeOpen}
           onToggleScopeMenu={setScopeOpen}
           onSelectScope={handleSelectScope}
-          onToggleScopeProject={handleToggleScopeProject}
+          onCycleScopeProject={handleCycleScopeProject}
           onTrackProject={handleTrackSidebarProject}
           trackingProjectKey={trackingProjectKey}
           onAddProject={props.adding?.add}
@@ -2372,14 +2354,7 @@ function FactoryWorkspace(props: {
                 ));
                 if (!match) return;
                 if (activeSelectedKeys && !activeSelectedKeys.has(match.projectKey)) {
-                  const nextKeys = new Set(activeSelectedKeys);
-                  nextKeys.add(match.projectKey);
-                  const isAll = nextKeys.size === props.projects.length;
-                  setSelectedProjectKeys(isAll ? null : nextKeys);
-                  setScope(isAll ? "all" : nextKeys.size === 1 ? [...nextKeys][0]! : "all");
-                } else if (activeScope !== "all" && activeScope !== match.projectKey) {
-                  setScope(match.projectKey);
-                  setSelectedProjectKeys(null);
+                  applyScopeFilter(revealFactoryScopeProject(scopeFilter, match.projectKey, projectKeys));
                 }
                 if (match.section === "background") {
                   setBoardSelectedRowKey(match.id);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   CheckIcon,
@@ -10,9 +10,15 @@ import {
   SearchIcon,
 } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
 import { factoryCheckoutPathHints, partitionFactoryScopeProjects } from "./factory-scope-projects";
+import {
+  factoryScopeFilterState,
+  type FactoryScopeFilter,
+  type FactoryScopeFilterState,
+} from "./factory-scope-filter";
 
 export function sortAndFilterFactoryScopeProjects(params: {
   projects: readonly FactoryProjectOption[];
@@ -77,7 +83,10 @@ export function sortAndFilterFactoryScopeProjects(params: {
 
 export interface FactoryViewBarProps {
   scope: "all" | string;
+  /** The projects in view; absent when every project is. */
   selectedProjectKeys?: ReadonlySet<string>;
+  /** Each project's tri-state selection. Without it, a selected project reads as included. */
+  scopeFilter?: FactoryScopeFilter;
   projects: readonly FactoryProjectOption[];
   /** Rows per loaded project. A project that has not been read has no entry. */
   projectItemCounts: ReadonlyMap<string, number>;
@@ -90,7 +99,8 @@ export interface FactoryViewBarProps {
   scopeOpen: boolean;
   onToggleScopeMenu: (open: boolean) => void;
   onSelectScope: (next: "all" | string) => void;
-  onToggleScopeProject?: (projectKey: string, included: boolean) => void;
+  /** One click on a tracked project: neutral → only these → hidden → neutral. */
+  onCycleScopeProject?: (projectKey: string) => void;
   onTrackProject?: (project: FactoryProjectOption) => void;
   trackingProjectKey?: string;
   onAddProject?: () => void;
@@ -113,6 +123,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
   const {
     scope,
     selectedProjectKeys,
+    scopeFilter,
     projects,
     projectItemCounts,
     projectReadErrors,
@@ -123,7 +134,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     scopeOpen,
     onToggleScopeMenu,
     onSelectScope,
-    onToggleScopeProject,
+    onCycleScopeProject,
     onTrackProject,
     trackingProjectKey,
     onAddProject,
@@ -147,12 +158,16 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
   const filterInputRef = useRef<HTMLInputElement>(null);
   const [filterQuery, setFilterQuery] = useState("");
 
+  const closeScopeMenu = useCallback(() => onToggleScopeMenu(false), [onToggleScopeMenu]);
   useDismissableLayer({
     open: scopeOpen,
     surfaceRef: popoverRef,
     triggerRef,
-    onDismiss: () => onToggleScopeMenu(false),
+    onDismiss: closeScopeMenu,
   });
+  // The layer owns Escape only. A press on the trigger is left to its
+  // toggle; one anywhere else closes the popover.
+  useDismissOnOutsidePointer(scopeOpen, popoverRef, closeScopeMenu, triggerRef);
 
   const heldFocusRef = useRef(false);
   const wasOpenRef = useRef(scopeOpen);
@@ -263,8 +278,24 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     return scope === "all" || scope === projectKey;
   };
 
-  const allTrackedSelected = trackedProjects.length > 0
-    && trackedProjects.every((project) => isProjectSelected(project.key));
+  const projectFilterState = (projectKey: string): FactoryScopeFilterState => {
+    if (scopeFilter) return factoryScopeFilterState(scopeFilter, projectKey);
+    return selectedProjectKeys?.has(projectKey) ? "include" : "neutral";
+  };
+
+  // Saved keys of projects that are no longer tracked select nothing, so
+  // only a tracked row's state makes the filter active.
+  const filterActive = trackedProjects.some((project) => projectFilterState(project.key) !== "neutral");
+
+  const anyIncluded = trackedProjects.some((project) => projectFilterState(project.key) === "include");
+
+  const cycleProject = (projectKey: string) => {
+    if (onCycleScopeProject) {
+      onCycleScopeProject(projectKey);
+      return;
+    }
+    onSelectScope(projectFilterState(projectKey) === "include" ? "all" : projectKey);
+  };
 
   const selectedTrackedProjects = trackedProjects.filter((project) => isProjectSelected(project.key));
 
@@ -364,52 +395,67 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
               ) : null}
             </div>
 
-            <div className="factory-scope-menu__modes">
-              <button
-                type="button"
-                className="factory-scope-row factory-scope-row--all"
-                aria-pressed={allTrackedSelected}
-                data-testid="factory-scope-show-all"
-                onClick={() => {
-                  onSelectScope("all");
-                }}
-              >
-                <span className="factory-scope-row__mark" aria-hidden="true">
-                  {allTrackedSelected ? <CheckIcon size={13} /> : null}
-                </span>
-                <span className="factory-scope-row__name">Show all tracked projects</span>
-                <span className="factory-scope-row__meta factory-num">{totalItemCount} PRs</span>
-              </button>
-            </div>
-
             <div
               className="factory-scope-menu__list factory-scope-menu__list--v31"
               data-testid="factory-scope-list"
             >
               <div className="factory-scope-menu__grp">
                 <span>Tracked · {trackedProjects.length}</span>
-                <span>shown in Queue</span>
+                {filterActive ? (
+                  <button
+                    type="button"
+                    className="factory-scope-menu__clear"
+                    aria-label="Clear project selection"
+                    data-testid="factory-scope-clear"
+                    onClick={() => onSelectScope("all")}
+                  >
+                    Clear
+                  </button>
+                ) : (
+                  <span className="factory-num">{totalItemCount} {totalItemCount === 1 ? "PR" : "PRs"}</span>
+                )}
               </div>
 
               {sortedFilteredTracked.length > 0 ? (
                 sortedFilteredTracked.map((project) => {
                   const count = projectItemCounts.get(project.key);
                   const readError = projectReadErrors?.get(project.key);
-                  const checked = isProjectSelected(project.key);
+                  const visible = isProjectSelected(project.key);
+                  const state = projectFilterState(project.key);
                   const pathHint = trackedPathHints.get(project.key) ?? "";
+                  const metaText = count !== undefined
+                    ? `${count} ${count === 1 ? "PR" : "PRs"}`
+                    : readError !== undefined
+                      ? "Couldn't load"
+                      : busy && visible
+                        ? "Loading…"
+                        : "Not loaded";
+                  // Tri-state, so `aria-pressed` cannot describe it: the name
+                  // carries the state and what the next click does.
+                  const stateText = state === "include"
+                    ? "selected"
+                    : state === "exclude"
+                      ? "hidden"
+                      : visible ? "shown" : "not selected";
+                  const nextText = state === "include"
+                    ? "hide it instead"
+                    : state === "exclude"
+                      ? "stop filtering on it"
+                      : anyIncluded ? "add it to the selection" : "show only this project";
                   return (
-                    <label key={project.key} className="factory-scope-row tooltip-target" data-tooltip={project.path}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(event) => {
-                          if (onToggleScopeProject) {
-                            onToggleScopeProject(project.key, event.target.checked);
-                          } else {
-                            onSelectScope(event.target.checked ? project.key : "all");
-                          }
-                        }}
-                      />
+                    <button
+                      key={project.key}
+                      type="button"
+                      className="factory-scope-row factory-scope-row--filter tooltip-target"
+                      data-tooltip={project.path}
+                      data-scope-filter-state={state}
+                      data-visible={visible ? "true" : "false"}
+                      aria-label={`${project.label}: ${stateText}, ${metaText}. Click to ${nextText}.`}
+                      onClick={() => cycleProject(project.key)}
+                    >
+                      <span className={`factory-scope-row__box factory-scope-row__box--${state}`} aria-hidden="true">
+                        {state === "include" ? <CheckIcon size={11} /> : state === "exclude" ? "−" : null}
+                      </span>
                       <span className="factory-scope-row__name">{project.label}</span>{" "}
                       {pathHint ? <><span className="factory-scope-row__slug factory-mono">{pathHint}</span>{" "}</> : null}
                       <span
@@ -419,15 +465,9 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         data-nonzero={count !== undefined && count > 0 ? "true" : "false"}
                         data-tooltip={count === undefined ? readError : undefined}
                       >
-                        {count !== undefined
-                          ? `${count} ${count === 1 ? "PR" : "PRs"}`
-                          : readError !== undefined
-                            ? "Couldn't load"
-                            : busy && checked
-                              ? "Loading…"
-                              : "Not loaded"}
+                        {metaText}
                       </span>
-                    </label>
+                    </button>
                   );
                 })
               ) : trimmedQuery ? (

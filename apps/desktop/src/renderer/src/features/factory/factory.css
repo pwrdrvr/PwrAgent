@@ -7702,10 +7702,6 @@
   margin: 10px 10px 6px;
 }
 
-.factory-scope-menu__modes {
-  padding: 0 6px 6px;
-}
-
 .factory-scope-menu__list--v31 {
   border-top: 1px solid var(--border-subtle);
   padding: 4px 0 6px;
@@ -7733,25 +7729,86 @@
   color: var(--text-primary);
 }
 
-.factory-scope-row--all {
+/* A tracked project row cycles like the emoji chips: neutral → only these →
+   hidden → neutral. Scoped to the list so it outranks the list's generic
+   `> button` grid rule and keeps the label rows' box. */
+.factory-scope-menu__list > .factory-scope-row--filter {
+  display: flex;
+  gap: 10px;
   width: 100%;
-  padding: 5px 8px;
+  height: auto;
+  padding: 6px 14px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 0;
   background: none;
   font: inherit;
   font-size: 12.5px;
   text-align: left;
 }
 
-.factory-scope-row__mark {
+.factory-scope-menu__list > .factory-scope-row--filter:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.factory-scope-row__box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
   flex: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.factory-scope-row__box--include {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
   color: var(--accent);
+}
+
+.factory-scope-row__box--exclude {
+  border-style: dashed;
+  color: var(--danger-text);
+}
+
+/* Out of view: not picked while others are, or hidden. */
+.factory-scope-row--filter[data-visible="false"] .factory-scope-row__name {
+  color: var(--text-muted);
+}
+
+.factory-scope-row--filter[data-scope-filter-state="exclude"] .factory-scope-row__name {
+  text-decoration: line-through;
+  text-decoration-color: var(--danger-text);
+}
+
+/* The negative margin lines the label up with the PR counts below. */
+.factory-scope-menu__clear {
+  height: 20px;
+  margin-right: -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: none;
+  cursor: pointer;
+}
+
+.factory-scope-menu__clear:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.factory-scope-menu__clear:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .factory-scope-row:hover:not([data-disabled="true"]) {

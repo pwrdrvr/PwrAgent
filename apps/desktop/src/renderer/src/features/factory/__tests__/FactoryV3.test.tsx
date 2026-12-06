@@ -426,6 +426,80 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(mergedRow).toHaveAttribute("data-tombstone", "true");
   });
 
+  it("closes the merge-method menu on a press outside it, and only there", async () => {
+    stubFleetApi();
+    render(<FactoryWindow />);
+
+    const drawer = within(await screen.findByRole("complementary"));
+    const toggle = await drawer.findByRole("button", { name: "Squash" });
+    fireEvent.click(toggle);
+    const menu = drawer.getByRole("menu", { name: "Merge method" });
+
+    // A press inside the menu or on its trigger is left to their own clicks.
+    fireEvent.pointerDown(within(menu).getByRole("menuitemradio", { name: "Merge" }));
+    fireEvent.pointerDown(toggle);
+    expect(drawer.getByRole("menu", { name: "Merge method" })).toBeInTheDocument();
+
+    // Anywhere else on screen closes it without choosing a method.
+    fireEvent.pointerDown(drawer.getByTestId("factory-decision-primary"));
+    expect(drawer.queryByRole("menu", { name: "Merge method" })).toBeNull();
+    expect(toggle).toHaveTextContent("Squash");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(toggle);
+    expect(drawer.getByRole("menu", { name: "Merge method" })).toBeInTheDocument();
+    fireEvent.pointerDown(document.body);
+    expect(drawer.queryByRole("menu", { name: "Merge method" })).toBeNull();
+  });
+
+  it("narrows projects like the emoji filter: one click shows only it, more add, a second click hides it", async () => {
+    stubFleetApi();
+    render(<FactoryWindow />);
+
+    const queueTitles = () => screen.queryAllByTestId("factory-queue-row").map((row) => row.textContent ?? "");
+    const showsPwrAgent = () => queueTitles().some((text) => text.includes("Stabilize renderer queue keyboard focus"));
+    const showsPwrGit = () => queueTitles().some((text) => text.includes("Cache packfile index lookups per worktree"));
+    await waitFor(() => {
+      expect(showsPwrAgent()).toBe(true);
+      expect(showsPwrGit()).toBe(true);
+    });
+
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    // Found by its visible name, so the same steps drive the old checkbox rows.
+    const projectRow = (label: string) => [...screen.getByTestId("factory-scope-list").querySelectorAll(".factory-scope-row")]
+      .find((row) => row.querySelector(".factory-scope-row__name")?.textContent === label)!;
+    const clickProject = async (label: string) => {
+      await act(async () => { fireEvent.click(projectRow(label)); });
+    };
+
+    // Nothing selected shows everything; the first click shows only that project.
+    await clickProject("PwrGit");
+    await waitFor(() => expect(showsPwrGit()).toBe(true));
+    expect(showsPwrAgent()).toBe(false);
+
+    // A second project adds to the selection.
+    await clickProject("PwrAgent");
+    await waitFor(() => expect(showsPwrAgent()).toBe(true));
+    expect(showsPwrGit()).toBe(true);
+
+    // Clicking a selected project again hides it.
+    await clickProject("PwrGit");
+    await waitFor(() => expect(showsPwrGit()).toBe(false));
+    expect(showsPwrAgent()).toBe(true);
+    expect(projectRow("PwrGit")).toHaveAttribute("data-scope-filter-state", "exclude");
+
+    // Clear shows everything again.
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Clear project selection" })); });
+    await waitFor(() => expect(showsPwrGit()).toBe(true));
+    expect(showsPwrAgent()).toBe(true);
+    expect(screen.queryByRole("button", { name: /Show all tracked projects/i })).toBeNull();
+
+    // A press outside the popover closes it.
+    expect(screen.getByTestId("factory-scope-menu")).toBeInTheDocument();
+    await act(async () => { fireEvent.pointerDown(document.body); });
+    expect(screen.queryByTestId("factory-scope-menu")).toBeNull();
+  });
+
   it("isolates per-project errors in All projects mode and allows retrying just the failed project", async () => {
     const { pwragent, pwrgit } = makeShowcaseProjections();
     let failPwrGit = true;
@@ -996,7 +1070,7 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
 
     // Switch back to All tracked and open Backlog view.
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Show all tracked projects/i })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Clear project selection" })); });
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
     await act(async () => {
       fireEvent.click(screen.getByRole("tab", { name: /^Backlog/ }));

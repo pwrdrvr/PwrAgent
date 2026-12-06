@@ -602,11 +602,14 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     await screen.findByText(/Low-risk diff · review not required/);
     expect(screen.queryByText(/Docs only/i)).toBeNull();
 
-    // Finding #9: unchecking ThirdRepo hides its failure banner AND its Backlog to-do.
+    // Finding #9: hiding ThirdRepo hides its failure banner AND its Backlog to-do.
+    // The first click shows only ThirdRepo, the second hides it.
     expect(screen.getByText(/ThirdRepo: could not read/)).toBeVisible();
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
     const scopeMenu = await screen.findByTestId("factory-scope-menu");
-    await act(async () => { fireEvent.click(within(scopeMenu).getByRole("checkbox", { name: /^ThirdRepo/ })); });
+    await act(async () => { fireEvent.click(within(scopeMenu).getByRole("button", { name: /^ThirdRepo/ })); });
+    expect(screen.getByText(/ThirdRepo: could not read/)).toBeVisible();
+    await act(async () => { fireEvent.click(within(scopeMenu).getByRole("button", { name: /^ThirdRepo/ })); });
     expect(screen.queryByText(/ThirdRepo: could not read/)).toBeNull();
 
     // Finding #1 & #7: Autopilot panel uses platform-neutral backend label, switching every -> github persists maxRounds: 0 and displays "GitHub approval only", and TOML export includes preferred_backend + max_rounds.

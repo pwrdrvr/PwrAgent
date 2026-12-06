@@ -652,12 +652,12 @@ it("re-lists registered projects when the window regains focus without reading G
   expect(await screen.findByRole("heading", { name: "Watch every change on its way to main" })).toBeVisible();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   await click(await screen.findByTestId("factory-scope"));
-  expect(await screen.findByRole("checkbox", { name: /^Aster\b/ })).toBeVisible();
-  expect(screen.queryByRole("checkbox", { name: /^Cedar\b/ })).toBeNull();
+  expect(await screen.findByRole("button", { name: /^Aster\b/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Cedar\b/ })).toBeNull();
   expect(projects).toHaveBeenCalledTimes(2);
 
   await act(async () => { window.dispatchEvent(new Event("focus")); });
-  expect(await screen.findByRole("checkbox", { name: /^Cedar\b/ })).toBeVisible();
+  expect(await screen.findByRole("button", { name: /^Cedar\b/ })).toBeVisible();
   expect(projects).toHaveBeenCalledTimes(3);
 });
 
