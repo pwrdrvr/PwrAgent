@@ -5289,19 +5289,29 @@ export class DesktopBackendRegistry {
     const summary = this.threadInfoStore.findLocalSummary({
       ...(params.backend ? { backend: params.backend } : {}),
       threadId,
-    }) ?? this.findThreadListCachedSummary({
-      ...params,
-      threadId,
     });
+    // A persisted ACP session is already owner-held metadata, even before
+    // this process has listed it. Do not lose its applied access on a cold
+    // messaging admission, or scan unrelated cached inventories to find it.
+    const sessionBackend = summary?.source ?? params.backend;
+    const session = sessionBackend && isAcpBackendId(sessionBackend)
+      ? this.acpBackend.getSession(sessionBackend, threadId)
+      : undefined;
+    const observed = summary
+      ?? (session && !session.hidden ? this.acpBackend.sessionToThreadSummary(session) : undefined)
+      ?? this.findThreadListCachedSummary({
+        ...params,
+        threadId,
+      });
     // Remembered summaries survive list-cache invalidation. ACP mode changes
     // are owned by the session store; a selected-detail read must not restore
     // the old mode from a remembered row after its canonical update event.
-    const session = summary && isAcpBackendId(summary.source)
-      ? this.acpBackend.getSession(summary.source, threadId)
-      : undefined;
-    return summary && session
-      ? { ...summary, acpRuntime: session.acpRuntime, executionMode: session.executionMode ?? summary.executionMode }
-      : summary;
+    const appliedSession = session ?? (observed && isAcpBackendId(observed.source)
+      ? this.acpBackend.getSession(observed.source, threadId)
+      : undefined);
+    return observed && appliedSession
+      ? { ...observed, acpRuntime: appliedSession.acpRuntime, executionMode: appliedSession.executionMode ?? observed.executionMode }
+      : observed;
   }
 
   /** A start is visible as soon as the owner has committed its workspace,

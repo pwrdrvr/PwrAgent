@@ -274,16 +274,16 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     }
 
     const store = getDesktopOverlayStore();
-    const [overlay, cached] = await Promise.all([
-      store.getThreadOverlayState({
-        backend: request.backend,
-        threadId: request.threadId,
-      }),
-      Promise.resolve(this.registry.getCachedThreadSummary({
-        backend: request.backend,
-        threadId: request.threadId,
-      })),
-    ]);
+    const overlay = await store.getThreadOverlayState({
+      backend: request.backend,
+      threadId: request.threadId,
+    });
+    // Read synchronous owner state after the last I/O boundary. A mode change
+    // while the overlay read waits must be reflected in this admission.
+    const cached = this.registry.getCachedThreadSummary({
+      backend: request.backend,
+      threadId: request.threadId,
+    });
     const activeTurn = this.registry.getActiveTurnForThread(request);
     const pendingRequest = this.registry.getPendingRequestForThread(request);
     const threadStatus = this.registry.isThreadTurnOccupied(request)

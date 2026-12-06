@@ -684,6 +684,63 @@ describe("MessagingController", () => {
     },
   );
 
+  it("enforces global resume controls when Full Access comes from binding fallback settings", async () => {
+    const harness = await createHarness({
+      getThreadAdmissionState: async () => ({ threadStatus: "idle" }),
+      fullAccessControls: { allowEscalation: true, allowThreadResume: false, warningPolicy: "dismissable" },
+    });
+    const event = buildTextEvent("Fixture reply");
+    await harness.store.upsertBinding({
+      id: "fallback-access-binding", backend: "codex", threadId: "thread-1", channel: event.channel,
+      authorizedActorIds: ["user-1"], createdAt: 1000, updatedAt: 1000,
+      preferences: { executionMode: "full-access", updatedAt: 1000 },
+    });
+    await harness.controller.handleInboundEvent(event);
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(harness.delivered).toContainEqual(expect.objectContaining({ kind: "error", title: "Full Access blocked" }));
+  });
+
+  it("does not dispatch a Full Access reply after legacy actor admission is revoked during preparation", async () => {
+    const navigation = buildNavigationSnapshot();
+    navigation.threads[0]!.executionMode = "full-access";
+    let replying = false;
+    const harness = await createHarness({ navigation, fullAccessControls: async () => {
+      if (replying) harness.controller.updateAuthorizedActorIds([]);
+      return { allowEscalation: true, allowThreadResume: true, warningPolicy: "dismissable" };
+    } });
+    await bindThread(harness);
+    replying = true;
+    await harness.controller.handleInboundEvent(buildTextEvent("Fixture reply"));
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("takes Full Access reply grants from one current snapshot without yielding before dispatch", async () => {
+    const navigation = buildNavigationSnapshot();
+    navigation.threads[0]!.executionMode = "full-access";
+    const permissions = new Set<MessagingPermissionId>(["message.reply", "thread.resume", "thread.execution.full_access"]);
+    let finalCheck = false;
+    let queuedRevocation = false;
+    const harness = await createHarness({ navigation,
+      logger: { info: (message) => { if (message === "messaging starting turn") finalCheck = true; } },
+      rbacPolicy: { isEnforcing: () => true, resolve: () => {
+        const snapshot = new Set(permissions);
+        if (finalCheck && !queuedRevocation) {
+          queuedRevocation = true;
+          queueMicrotask(() => permissions.delete("message.reply"));
+        }
+        return { permissions: snapshot, roleIds: ["fixture"], matchedSubjects: [], rejected: false };
+      } },
+      startTurn: async (request) => {
+        expect(permissions.has("message.reply"), "dispatch must use grants that are still current").toBe(true);
+        return { backend: request.backend, threadId: request.threadId, turnId: "fixture-turn" };
+      },
+    });
+    await bindThread(harness);
+    await harness.controller.handleInboundEvent(buildTextEvent("Fixture reply"));
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    expect(harness.delivered).not.toContainEqual(expect.objectContaining({ title: "Turn could not start" }));
+  });
+
   it("attributes Full Access policy latency to bounded policy subspans", async () => {
     let clock = 1_000;
     const info = vi.fn();

@@ -261,6 +261,31 @@ describe("DesktopMessagingBackendBridge", () => {
     },
   );
 
+  it.each(["default", "full-access"] as const)(
+    "reads the applied %s mode after an asynchronous overlay read settles", async (nextMode) => {
+      let executionMode = nextMode === "default" ? "full-access" as const : "default" as const;
+      const registry = {
+        getCachedThreadSummary: () => ({
+          id: "thread-race", source: "acp:antigravity", title: "Fixture", linkedDirectories: [], executionMode,
+        }),
+        getActiveTurnForThread: () => undefined,
+        getPendingRequestForThread: () => undefined,
+        isThreadTurnOccupied: () => false,
+        getQueuedExecutionModeForThread: () => undefined,
+        getQueuedTurnsForThread: () => [],
+      } as unknown as DesktopBackendRegistry;
+      getThreadOverlayState.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        executionMode = nextMode;
+        return { backend: "acp:antigravity", threadId: "thread-race", extraLinkedDirectories: [] };
+      });
+      const state = await new DesktopMessagingBackendBridge(registry).getThreadAdmissionState({
+        backend: "acp:antigravity", threadId: "thread-race",
+      });
+      expect(state.thread?.executionMode).toBe(nextMode);
+    },
+  );
+
   it("resolves admission state from one thread cache and overlay only", async () => {
     getThreadOverlayState.mockResolvedValueOnce({
       backend: "codex",
