@@ -523,6 +523,62 @@ describe("probeWorktreeWorkingState", () => {
     expect(await probeWorktreeWorkingState("/not/a/repo", { runGit })).toBeUndefined();
   });
 
+  it("matches real git rev-list and merge-base for upstream/main in a 3-remote checkout", async () => {
+    const root = await mkdtemp(makeTempPrefix());
+    try {
+      await git(root, "init", "-b", "main");
+      await git(root, "config", "user.name", "PwrAgent Test");
+      await git(root, "config", "user.email", "test@example.com");
+      await git(root, "commit", "--allow-empty", "-m", "common ancestor");
+      const ancestor = (await git(root, "rev-parse", "HEAD")).trim();
+
+      // origin/main diverges by 3 commits (like pwrdrvr/PwrDisk).
+      await git(root, "commit", "--allow-empty", "-m", "origin 1");
+      await git(root, "commit", "--allow-empty", "-m", "origin 2");
+      await git(root, "commit", "--allow-empty", "-m", "origin 3");
+      const originTip = (await git(root, "rev-parse", "HEAD")).trim();
+      await git(root, "remote", "add", "origin", "git@github.com:pwrdrvr/PwrDisk.git");
+      await git(root, "remote", "add", "huntharo", "git@github.com:huntharo/disktree.git");
+      await git(root, "remote", "add", "upstream", "git@github.com:tobi/disktree.git");
+      await git(root, "update-ref", "refs/remotes/origin/main", originTip);
+      await git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+      await git(root, "update-ref", "refs/remotes/huntharo/main", ancestor);
+
+      // upstream/main advances by 2 commits from common ancestor.
+      await git(root, "checkout", "-b", "ci/memory-budget-gate", ancestor);
+      await git(root, "commit", "--allow-empty", "-m", "upstream 1");
+      await git(root, "commit", "--allow-empty", "-m", "upstream 2");
+      const upstreamTip = (await git(root, "rev-parse", "HEAD")).trim();
+      await git(root, "update-ref", "refs/remotes/upstream/main", upstreamTip);
+      await git(root, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main");
+
+      // Feature branch adds 1 commit on top of upstream/main.
+      await git(root, "commit", "--allow-empty", "-m", "ci memory budget test");
+
+      const expectedMergeBase = (await git(root, "merge-base", "HEAD", "refs/remotes/upstream/main")).trim();
+      const [expectedBehind, expectedAhead] = (
+        await git(root, "rev-list", "--left-right", "--count", "refs/remotes/upstream/main...HEAD")
+      ).trim().split(/\s+/).map(Number);
+
+      const state = await probeWorktreeWorkingState(root, {
+        runGit: async (_cwd, args) => git(root, ...args),
+      });
+
+      expect(state).toMatchObject({
+        baseBranch: "upstream/main",
+        baseRepository: "github.com/tobi/disktree",
+        baseCommit: expectedMergeBase,
+        baseTipCommit: upstreamTip,
+        baseBehindCommitCount: expectedBehind,
+        baseAheadCommitCount: expectedAhead,
+        isBehindBase: false,
+      });
+      expect(state).not.toHaveProperty("upstreamBranch");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("includes cheap untracked text additions in the dirty working-state totals", async () => {
     const tmpRoot = await mkdtemp(makeTempPrefix());
     try {

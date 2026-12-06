@@ -637,6 +637,244 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("passes attached open PR base hints without leaking detached PRs into base inference", async () => {
+    const worktreePath = "/worktrees/disktree";
+    const attachedHeadSha = "a".repeat(40);
+    const detachedHeadSha = "b".repeat(40);
+    const readWorkingStateEntries = vi.fn(async function* () {
+      yield {
+        worktreePath,
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseRepository: "github.com/tobi/disktree",
+        },
+      };
+    });
+    const overlayStore = {
+      ...createOverlayStoreMock({
+        overlays: {
+          "codex:thread-open-pr": {
+            backend: "codex",
+            threadId: "thread-open-pr",
+            extraLinkedDirectories: [],
+            detachedPrs: [{
+              provider: "github.com",
+              number: 99,
+              org: "pwrdrvr",
+              repo: "PwrDisk",
+              state: "passing",
+              lifecycleState: "open",
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              headSha: detachedHeadSha,
+              url: "https://github.com/pwrdrvr/PwrDisk/pull/99",
+            }],
+          },
+        },
+      }),
+      readThreadGitWorkingStateCache: vi.fn(async () => ({})),
+      writeThreadGitWorkingStateCacheEntry: vi.fn(async () => undefined),
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      gitWorkingStateService: {
+        readWorkingStateEntries,
+      } as unknown as GitWorkingStateService,
+      overlayStore,
+    });
+    const thread: AppServerThreadSummary & { prs: PrSummary[] } = {
+      id: "thread-open-pr",
+      title: "Add CI memory-budget tests",
+      titleSource: "explicit",
+      source: "codex",
+      projectKey: worktreePath,
+      linkedDirectories: [
+        {
+          id: "disktree",
+          kind: "worktree",
+          label: "disktree",
+          path: "/repos/disktree",
+          worktreePath,
+        },
+        {
+          id: "pwragent",
+          kind: "local",
+          label: "PwrAgnt",
+          path: "/repos/PwrAgnt",
+        },
+      ],
+      prs: [{
+        provider: "github.com",
+        number: 144,
+        org: "tobi",
+        repo: "disktree",
+        state: "passing",
+        lifecycleState: "open",
+        headRefName: "ci/memory-budget-gate",
+        baseRefName: "main",
+        headSha: attachedHeadSha,
+        url: "https://github.com/tobi/disktree/pull/144",
+      }],
+    };
+
+    try {
+      await registry.hydrateThreadGitWorkingStates(
+        [thread],
+        { probeMissing: true },
+      );
+      expect(readWorkingStateEntries).toHaveBeenCalledWith(
+        [worktreePath],
+        {
+          acceptedPushedCommitShasByWorktreePath: {
+            [worktreePath]: [attachedHeadSha, detachedHeadSha],
+          },
+          openPrBaseHintsByWorktreePath: {
+            [worktreePath]: [{
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              repositoryKey: "github.com/tobi/disktree",
+            }],
+          },
+        },
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("uses canonicalized PR state when thread.prs and overlay.prs overlap and deduplicate", async () => {
+    const worktreePath = "/worktrees/disktree-dedupe";
+    const retargetedHeadSha = "c".repeat(40);
+    const mergedHeadSha = "d".repeat(40);
+    const readWorkingStateEntries = vi.fn(async function* () {
+      yield {
+        worktreePath,
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+        },
+      };
+    });
+    const staleOpenPr: PrSummary = {
+      provider: "github.com",
+      number: 144,
+      org: "tobi",
+      repo: "disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "perf/old-stack-base",
+      headSha: retargetedHeadSha,
+      url: "https://github.com/tobi/disktree/pull/144",
+    };
+    const staleMergedPr: PrSummary = {
+      provider: "github.com",
+      number: 145,
+      org: "tobi",
+      repo: "disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "stale-merged-base",
+      headSha: mergedHeadSha,
+      url: "https://github.com/tobi/disktree/pull/145",
+    };
+    const overlayStore = {
+      ...createOverlayStoreMock({
+        overlays: {
+          "codex:thread-dedupe": {
+            backend: "codex",
+            threadId: "thread-dedupe",
+            extraLinkedDirectories: [],
+            prs: [staleOpenPr, staleMergedPr],
+            detachedPrs: [],
+          },
+        },
+      }),
+      readThreadGitWorkingStateCache: vi.fn(async () => ({})),
+      writeThreadGitWorkingStateCacheEntry: vi.fn(async () => undefined),
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      gitWorkingStateService: {
+        readWorkingStateEntries,
+      } as unknown as GitWorkingStateService,
+      overlayStore,
+    });
+    // Mirror DesktopAppServerService.canonicalizePrs: deduplicates overlapping
+    // thread.prs + overlay.prs and replaces stale fields with registry truth.
+    registry.setThreadPullRequestCanonicalizer(async (prs) => {
+      const seen = new Set<number>();
+      return prs.flatMap((pr) => {
+        if (seen.has(pr.number)) return [];
+        seen.add(pr.number);
+        if (pr.number === 144) {
+          return [{ ...pr, baseRefName: "main" }];
+        }
+        if (pr.number === 145) {
+          return [{ ...pr, lifecycleState: "merged" as const }];
+        }
+        return [pr];
+      });
+    });
+    const thread: AppServerThreadSummary & { prs: PrSummary[] } = {
+      id: "thread-dedupe",
+      title: "Deduplicated canonical PR hints",
+      titleSource: "explicit",
+      source: "codex",
+      projectKey: worktreePath,
+      linkedDirectories: [
+        {
+          id: "disktree",
+          kind: "worktree",
+          label: "disktree",
+          path: "/repos/disktree",
+          worktreePath,
+        },
+        {
+          id: "pwragent",
+          kind: "local",
+          label: "PwrAgnt",
+          path: "/repos/PwrAgnt",
+        },
+      ],
+      prs: [staleOpenPr, staleMergedPr],
+    };
+
+    try {
+      await registry.hydrateThreadGitWorkingStates(
+        [thread],
+        { probeMissing: true },
+      );
+      expect(readWorkingStateEntries).toHaveBeenCalledWith(
+        [worktreePath],
+        {
+          acceptedPushedCommitShasByWorktreePath: {
+            [worktreePath]: [retargetedHeadSha, mergedHeadSha],
+          },
+          openPrBaseHintsByWorktreePath: {
+            [worktreePath]: [{
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              repositoryKey: "github.com/tobi/disktree",
+            }],
+          },
+        },
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("does not start an automatic Git fleet for inactive history", async () => {
     const readWorkingStateEntries = vi.fn();
     const registry = createDesktopBackendRegistry({

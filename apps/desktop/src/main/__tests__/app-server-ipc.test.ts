@@ -15402,6 +15402,94 @@ describe("app server ipc", () => {
     });
   });
 
+  it("keeps detached PRs out of openPrBaseHints after attached PR alias deduplication and clears hints on dispose", async () => {
+    const {
+      getDesktopAppServerService,
+      resetAppServerServiceForTests,
+    } = await import("../app-server/desktop-app-server-service");
+    const service = getDesktopAppServerService();
+    const attachedHeadSha = "c".repeat(40);
+    const detachedHeadSha = "d".repeat(40);
+    const oldAliasPr = githubPr({
+      number: 144,
+      org: "tobi",
+      repo: "old-disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: attachedHeadSha,
+      url: "https://github.com/tobi/old-disktree/pull/144",
+    });
+    const newAliasPr = githubPr({
+      number: 144,
+      org: "tobi",
+      repo: "disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: attachedHeadSha,
+      url: "https://github.com/tobi/disktree/pull/144",
+    });
+    const detachedOpenPr = githubPr({
+      number: 200,
+      org: "pwrdrvr",
+      repo: "PwrDisk",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: detachedHeadSha,
+      url: "https://github.com/pwrdrvr/PwrDisk/pull/200",
+    });
+
+    const internal = service as unknown as {
+      rememberPublishedPrCommitShasForThread: (params: {
+        backend: "codex";
+        threadId: string;
+        worktreePath: string;
+        prs: PrSummary[];
+        detachedPrs: PrSummary[];
+      }) => string | undefined;
+      prRepositoryAliases: { learn: (requestedUrl: string | undefined, returned: Pick<PrSummary, "url"> | undefined) => boolean };
+      getWorktreePrHints: (worktreePath: string) => {
+        acceptedPushedCommitShas: string[];
+        openPrBaseHints: Array<{ headRefName: string; baseRefName: string; repositoryKey: string }>;
+      };
+    };
+
+    try {
+      // Before alias is learned, both attached entries are distinct keys (length 2).
+      internal.rememberPublishedPrCommitShasForThread({
+        backend: "codex",
+        threadId: "thread-alias",
+        worktreePath: "/repo/wt",
+        prs: [oldAliasPr, newAliasPr],
+        detachedPrs: [detachedOpenPr],
+      });
+      // Learning the repo rename collapses the two attached entries into one.
+      // Re-canonicalizing must not slice into trailing detachedOpenPr.
+      internal.prRepositoryAliases.learn(oldAliasPr.url, newAliasPr);
+
+      const hints = internal.getWorktreePrHints("/repo/wt");
+      expect(hints.acceptedPushedCommitShas.sort()).toEqual([attachedHeadSha, detachedHeadSha]);
+      expect(hints.openPrBaseHints).toEqual([{
+        headRefName: "ci/memory-budget-gate",
+        baseRefName: "main",
+        repositoryKey: "github.com/tobi/disktree",
+      }]);
+
+      await service.close();
+      expect(internal.getWorktreePrHints("/repo/wt")).toEqual({
+        acceptedPushedCommitShas: [],
+        openPrBaseHints: [],
+      });
+    } finally {
+      resetAppServerServiceForTests();
+    }
+  });
+
   it("registers forge tools that act only in the calling thread's repositories", async () => {
     listThreads.mockResolvedValue([{ id: "thread-1", source: "codex", title: "Fixture", linkedDirectories: [], updatedAt: 2000 }] as never);
     getThreadOverlayState.mockResolvedValue({ backend: "codex", threadId: "thread-1", executionMode: "default", prs: [] });

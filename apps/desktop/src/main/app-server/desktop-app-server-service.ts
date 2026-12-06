@@ -98,7 +98,11 @@ import { getThreadReviewService } from "../thread-reviews/thread-review-runtime"
 import { reviewContextPullRequests, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ReviewStackHoldObservation } from "../thread-reviews/review-auto-fix";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
-import { publishedPrCommitShas } from "../../shared/pull-request-publication";
+import {
+  openPrBaseHints,
+  publishedPrCommitShas,
+  type OpenPrBaseHint,
+} from "../../shared/pull-request-publication";
 import {
   THREAD_PR_WATCH_HISTORY_MAX_LIMIT,
   type ThreadPrAutoFixState,
@@ -1577,11 +1581,13 @@ class DesktopAppServerService {
     ThreadPrRefreshContext[]
   >();
   // Provider-observed PR commits are published even with stale local remote
-  // refs or a deleted source branch. Keep PR identities to read fresh status.
+  // refs or a deleted source branch. Keep PR identities to read fresh status,
+  // indexed by worktree so per-worktree lookups stay O(threads-in-worktree).
   private readonly publishedPrCommitsByThread = new Map<
     string,
-    { worktreePath: string; prs: PrSummary[] }
+    { worktreePath: string; attachedPrs: PrSummary[]; detachedPrs: PrSummary[] }
   >();
+  private readonly publishedPrThreadKeysByWorktree = new Map<string, Set<string>>();
   private threadSearchService: ThreadSearchService | null = null;
   private threadMigrationService: ThreadMigrationService | null = null;
   // Parent of the most recently picked directory, used as the "Add directory"
@@ -3565,11 +3571,24 @@ class DesktopAppServerService {
         backend: thread.source,
         threadId: thread.id,
         worktreePath: this.resolveThreadWorkingStatePath(thread),
-        prs: [
-          ...(thread.prs ?? []),
-          ...(detachedPrsByThreadKey.get(threadKey) ?? []),
-        ],
+        prs: thread.prs ?? [],
+        detachedPrs: detachedPrsByThreadKey.get(threadKey) ?? [],
       });
+    }
+  }
+
+  private removePublishedPrCommitsForThread(threadKey: string): void {
+    const previous = this.publishedPrCommitsByThread.get(threadKey);
+    if (!previous) {
+      return;
+    }
+    this.publishedPrCommitsByThread.delete(threadKey);
+    const keys = this.publishedPrThreadKeysByWorktree.get(previous.worktreePath);
+    if (keys) {
+      keys.delete(threadKey);
+      if (keys.size === 0) {
+        this.publishedPrThreadKeysByWorktree.delete(previous.worktreePath);
+      }
     }
   }
 
@@ -3578,38 +3597,85 @@ class DesktopAppServerService {
     threadId: string;
     worktreePath?: string;
     prs: PrSummary[];
+    detachedPrs?: PrSummary[];
   }): string | undefined {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const worktreePath = params.worktreePath?.trim()
       || this.worktreePathByThreadKey.get(threadKey);
     if (!worktreePath) {
-      this.publishedPrCommitsByThread.delete(threadKey);
+      this.removePublishedPrCommitsForThread(threadKey);
       return undefined;
     }
-    const prs = this.canonicalizePrs(params.prs);
-    if (prs.length === 0) {
-      this.publishedPrCommitsByThread.delete(threadKey);
+    const attachedPrs = this.canonicalizePrs(params.prs);
+    const detachedPrs = this.canonicalizePrs(params.detachedPrs ?? []);
+    if (attachedPrs.length === 0 && detachedPrs.length === 0) {
+      this.removePublishedPrCommitsForThread(threadKey);
       return worktreePath;
+    }
+    const previous = this.publishedPrCommitsByThread.get(threadKey);
+    if (previous && previous.worktreePath !== worktreePath) {
+      const prevKeys = this.publishedPrThreadKeysByWorktree.get(previous.worktreePath);
+      if (prevKeys) {
+        prevKeys.delete(threadKey);
+        if (prevKeys.size === 0) {
+          this.publishedPrThreadKeysByWorktree.delete(previous.worktreePath);
+        }
+      }
     }
     this.publishedPrCommitsByThread.set(threadKey, {
       worktreePath,
-      prs,
+      attachedPrs,
+      detachedPrs,
     });
+    let keys = this.publishedPrThreadKeysByWorktree.get(worktreePath);
+    if (!keys) {
+      keys = new Set<string>();
+      this.publishedPrThreadKeysByWorktree.set(worktreePath, keys);
+    }
+    keys.add(threadKey);
     return worktreePath;
   }
 
-  private getPublishedPrCommitShasForWorktree(worktreePath: string): string[] {
+  private getWorktreePrHints(worktreePath: string): {
+    acceptedPushedCommitShas: string[];
+    openPrBaseHints: OpenPrBaseHint[];
+  } {
     const accepted = new Set<string>();
+    const attachedPrs: PrSummary[] = [];
     const normalizedWorktreePath = worktreePath.trim();
-    for (const entry of this.publishedPrCommitsByThread.values()) {
-      if (entry.worktreePath !== normalizedWorktreePath) {
+    const threadKeys = this.publishedPrThreadKeysByWorktree.get(normalizedWorktreePath);
+    if (!threadKeys) {
+      return { acceptedPushedCommitShas: [], openPrBaseHints: [] };
+    }
+    for (const threadKey of threadKeys) {
+      const entry = this.publishedPrCommitsByThread.get(threadKey);
+      if (!entry || entry.worktreePath !== normalizedWorktreePath) {
         continue;
       }
-      for (const sha of publishedPrCommitShas(this.canonicalizePrs(entry.prs))) {
+      const canonicalAttached = entry.attachedPrs.length > 0
+        ? this.canonicalizePrs(entry.attachedPrs)
+        : [];
+      const canonicalDetached = entry.detachedPrs.length > 0
+        ? this.canonicalizePrs(entry.detachedPrs)
+        : [];
+      for (const sha of publishedPrCommitShas([
+        ...canonicalAttached,
+        ...canonicalDetached,
+      ])) {
         accepted.add(sha);
       }
+      if (canonicalAttached.length > 0) {
+        attachedPrs.push(...canonicalAttached);
+      }
     }
-    return [...accepted];
+    return {
+      acceptedPushedCommitShas: [...accepted],
+      openPrBaseHints: openPrBaseHints(attachedPrs),
+    };
+  }
+
+  private getPublishedPrCommitShasForWorktree(worktreePath: string): string[] {
+    return this.getWorktreePrHints(worktreePath).acceptedPushedCommitShas;
   }
 
   private applyCachedWorktreeWorkingState(
@@ -3708,11 +3774,13 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     let scheduled = 0;
     for (const worktreePath of worktreePaths) {
+      const { acceptedPushedCommitShas, openPrBaseHints } =
+        this.getWorktreePrHints(worktreePath);
       if (registry.scheduleWorktreeGitWorkingStateRefresh({
         worktreePath,
         ...(params.userAction ? { userAction: true } : {}),
-        acceptedPushedCommitShas:
-          this.getPublishedPrCommitShasForWorktree(worktreePath),
+        acceptedPushedCommitShas,
+        ...(openPrBaseHints.length > 0 ? { openPrBaseHints } : {}),
       })) {
         scheduled += 1;
       }
@@ -4116,8 +4184,11 @@ class DesktopAppServerService {
         });
         if (complete) {
           const live = new Set(canonical.threads.map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
-          for (const map of [this.prRefreshContextByThreadKey, this.worktreePathByThreadKey, this.publishedPrCommitsByThread, this.prDiscoveryAccessByThreadKey]) {
+          for (const map of [this.prRefreshContextByThreadKey, this.worktreePathByThreadKey, this.prDiscoveryAccessByThreadKey]) {
             for (const key of map.keys()) if (!live.has(key)) map.delete(key);
+          }
+          for (const key of [...this.publishedPrCommitsByThread.keys()]) {
+            if (!live.has(key)) this.removePublishedPrCommitsForThread(key);
           }
           const liveDirectories = new Set(index.directories.map((directory) => directory.key));
           for (const key of this.lastDirectoriesByKey.keys()) if (!liveDirectories.has(key)) this.lastDirectoriesByKey.delete(key);
@@ -7439,7 +7510,8 @@ class DesktopAppServerService {
     await this.rememberThreadPrAttachmentUpdate(params);
     const worktreePath = this.rememberPublishedPrCommitShasForThread({
       ...params,
-      prs: [...params.prs, ...(params.detachedPrs ?? [])],
+      prs: params.prs,
+      detachedPrs: params.detachedPrs,
     });
     if (worktreePath) {
       getDesktopBackendRegistry().invalidateWorktreeWorkingState(worktreePath);
@@ -11058,6 +11130,8 @@ class DesktopAppServerService {
     this.lastDirectoriesByKey.clear();
     this.worktreePathByThreadKey.clear();
     this.prRefreshContextByThreadKey.clear();
+    this.publishedPrCommitsByThread.clear();
+    this.publishedPrThreadKeysByWorktree.clear();
     await disposeDesktopBackendRegistry();
     await this.threadMigrationService?.dispose();
     this.threadMigrationService = null;

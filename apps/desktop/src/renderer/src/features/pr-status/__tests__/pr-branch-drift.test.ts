@@ -62,6 +62,7 @@ describe("findBranchDriftPr", () => {
   it("skips a PR into a different base than the one Git measured", () => {
     const intoRelease = pr(7, { headRefName: "feat/drift", baseRefName: "release/1.0" });
     const intoMain = pr(8, { headRefName: "feat/drift", baseRefName: "main" });
+    const intoVersion = pr(10, { headRefName: "feat/drift", baseRefName: "1.0" });
     const find = (baseBranch: string | undefined, prs: PrSummary[]) => findBranchDriftPr({
       prs,
       branch: "feat/drift",
@@ -70,6 +71,10 @@ describe("findBranchDriftPr", () => {
     });
     expect(find("origin/main", [intoRelease])).toBeUndefined();
     expect(find("origin/main", [intoRelease, intoMain])).toBe(intoMain);
+    expect(find("upstream/main", [intoRelease, intoMain])).toBe(intoMain);
+    expect(find("upstream/release/1.0", [intoRelease])).toBe(intoRelease);
+    expect(find("release/1.0", [intoVersion])).toBeUndefined();
+    expect(find("upstream/release/1.0", [intoVersion])).toBeUndefined();
     // An unknown side cannot disagree.
     expect(find(undefined, [intoRelease])).toBe(intoRelease);
     expect(find("main", [pr(9, { headRefName: "feat/drift" })])?.number).toBe(9);

@@ -780,6 +780,8 @@ export type ThreadGitWorkingState = {
   unpushedCommits: number;
   /** Best-effort git-derived branch this work appears to be based on. */
   baseBranch?: string;
+  /** Canonical host/owner/repo of the remote owning `baseBranch`, when remote-tracking. */
+  baseRepository?: string;
   /** Merge-base commit between HEAD and `baseBranch`. */
   baseCommit?: string;
   /** Current tip commit of `baseBranch` when probed. */
