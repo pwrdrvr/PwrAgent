@@ -3,9 +3,29 @@ import fc from "fast-check";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TranscriptUpdate } from "./transcript-fixture";
 
-async function open(page: Page) {
+const BUNDLED_TRANSCRIPT_FONTS = [
+  '400 13px "Geist Sans"',
+  '500 13px "Geist Sans"',
+  '600 13px "Geist Sans"',
+  '700 13px "Geist Sans"',
+  '800 13px "Geist Sans"',
+  '400 12px "Geist Mono"',
+  '500 12px "Geist Mono"',
+  '600 12px "Geist Mono"',
+  '700 12px "Geist Mono"',
+] as const;
+
+async function open(page: Page, options: { settleFonts?: boolean } = {}) {
   await page.goto("/transcript.html");
   await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  if (options.settleFonts !== false) {
+    // Load the bundled transcript faces before rendering so lazy font swaps
+    // cannot reflow rows between `before` and `after` measurements under CI load.
+    await page.evaluate(async (fonts) => {
+      await Promise.all(fonts.map((font) => document.fonts.load(font)));
+      await document.fonts.ready;
+    }, BUNDLED_TRANSCRIPT_FONTS);
+  }
 }
 
 type ReadingPosition = "gallery" | "near-tail" | "top";
@@ -850,7 +870,7 @@ test("command card disclosure controls keep their position when lazy fonts finis
     await route.continue();
   });
 
-  await open(page);
+  await open(page, { settleFonts: false });
   try {
     await page.evaluate(() => window.transcriptLayout.renderEntries([
       {
@@ -1020,11 +1040,133 @@ test("restores the same reading row after losing measured heights on remount", a
     });
   }
   await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
-  // Settle initial measurements before leaving the thread.
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  // Settle fonts and initial measurements before leaving the thread.
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
   const before = await readingPosition();
   await page.evaluate(() => window.transcriptLayout.reopen());
   await expect.poll(readingPosition).toEqual(before);
+});
+
+test("settles bundled fonts before measuring remount position against a wider fallback", async ({ page }) => {
+  let releaseFonts!: () => void;
+  const fontsGate = new Promise<void>((resolve) => {
+    releaseFonts = resolve;
+  });
+  let fontRequests = 0;
+  await page.route("**/*.woff2", async (route) => {
+    fontRequests += 1;
+    await fontsGate;
+    await route.continue();
+  });
+  await page.addInitScript(() => {
+    const style = document.createElement("style");
+    style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
+    document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
+  });
+  let opening: Promise<void> | undefined;
+  try {
+    let opened = false;
+    opening = open(page).then(() => {
+      opened = true;
+    });
+    await expect.poll(() => fontRequests).toBeGreaterThan(0);
+    expect(opened).toBe(false);
+    releaseFonts();
+    await opening;
+    expect(opened).toBe(true);
+    const sansLoaded = await page.evaluate(() =>
+      Array.from(document.fonts).some((font) => font.family.includes("Geist Sans") && font.status === "loaded"),
+    );
+    expect(sansLoaded).toBe(true);
+
+    await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+      type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat(i % 7 * 20)}`,
+    })), { height: 360 }));
+    const list = page.locator(".transcript-list__items");
+    await list.evaluate(el => {
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+      el.scrollTop = el.scrollHeight / 2;
+    });
+    const readingPosition = () => list.evaluate(el => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.bottom >= top;
+      });
+      return { id: row?.dataset.entryId, offset: row && Math.round(row.getBoundingClientRect().top - top) };
+    });
+    await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const before = await readingPosition();
+    await page.evaluate(() => window.transcriptLayout.reopen());
+    await expect.poll(readingPosition).toEqual(before);
+  } finally {
+    releaseFonts();
+    await opening?.catch(() => undefined);
+  }
+});
+
+test("keeps the anchored row top pinned across remount when a lazy font shrinks the row", async ({ page }) => {
+  let releaseFonts!: () => void;
+  const fontsGate = new Promise<void>((resolve) => {
+    releaseFonts = resolve;
+  });
+  let fontRequests = 0;
+  await page.route("**/*.woff2", async (route) => {
+    fontRequests += 1;
+    await fontsGate;
+    await route.continue();
+  });
+  await page.addInitScript(() => {
+    const style = document.createElement("style");
+    style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
+    document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
+  });
+  try {
+    await open(page, { settleFonts: false });
+    await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+      type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat((i % 7 + 1) * 20)}`,
+    })), { height: 360 }));
+    const list = page.locator(".transcript-list__items");
+    await list.evaluate(el => {
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+      el.scrollTop = el.scrollHeight / 2;
+    });
+    const rowBox = (id: string) => list.evaluate((el, entryId) => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = el.querySelector<HTMLElement>(`[data-entry-id="${entryId}"]`);
+      if (!row) return undefined;
+      const rect = row.getBoundingClientRect();
+      return { top: rect.top - top, height: rect.height };
+    }, id);
+    const readingRow = () => list.evaluate(el => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element =>
+        element.getBoundingClientRect().bottom >= top,
+      );
+      return row?.dataset.entryId;
+    });
+    await expect.poll(readingRow).toMatch(/^4\d$|^3\d$/);
+    await expect.poll(() => fontRequests).toBeGreaterThan(0);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const anchoredId = (await readingRow())!;
+    const before = (await rowBox(anchoredId))!;
+
+    await page.evaluate(() => window.transcriptLayout.reopen());
+    releaseFonts();
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const after = (await rowBox(anchoredId))!;
+    expect(after.height).toBeLessThan(before.height);
+    expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(1);
+  } finally {
+    releaseFonts();
+  }
 });
 
 test("keeps Find counts and native highlights equal to rendered text through streamed Markdown edits", async ({ page }) => {
