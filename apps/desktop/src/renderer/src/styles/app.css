@@ -7973,6 +7973,19 @@ button.stack-display__thread,
   gap: 6px;
 }
 
+/* A popover layer's PR chip, on its title line. */
+.stack-display__position:has(.stack-display__chip) {
+  align-items: center;
+  align-self: start;
+}
+
+/* As the `+N PRs` list's row chips, which outrank the base `.pr-chip`. */
+.stack-display__position .stack-display__chip {
+  height: 20px;
+  flex: none;
+  margin-block: -1px;
+}
+
 .stack-display__current {
   padding: 0 4px;
   border-radius: 3px;
@@ -7994,6 +8007,12 @@ button.stack-display__thread,
   background: var(--bg-panel-elevated);
   box-shadow: 0 12px 28px var(--shadow-tint-soft);
   color: var(--text-primary);
+}
+
+/* A layer's card sits above the popover, which outranks `.pr-status-card`,
+   so a card placed over the popover when there is no room beside it shows. */
+.pr-status-card.stack-popover__card {
+  z-index: 142;
 }
 
 .stack-popover .stack-display__list {

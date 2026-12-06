@@ -513,6 +513,11 @@ export function useViewportTooltip(options: {
      * claims the pointer on the way.
      */
     bridge?: boolean;
+    /**
+     * A card this one opened beside itself, such as a row's PR card: its own
+     * portal, outside this card's element. A press in it is a press in this card.
+     */
+    getNestedSurface?: () => HTMLElement | null;
   };
 }): {
   /**
@@ -1123,6 +1128,7 @@ export function useViewportTooltip(options: {
         interactiveRef.current
         && event.target instanceof Node
         && (tooltipRef.current?.contains(event.target)
+          || interactiveRef.current.getNestedSurface?.()?.contains(event.target)
           || (interactiveRef.current.dialogLabel && targetRef.current?.contains(event.target)))
       ) {
         return;

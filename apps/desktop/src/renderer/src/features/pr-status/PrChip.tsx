@@ -9,7 +9,7 @@ import {
   type MouseEvent,
 } from "react";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { CloseIcon, EyeIcon, MergeQueueIcon } from "../../icons";
+import { CloseIcon } from "../../icons";
 import {
   cardIsBesideSidebar,
   elementRect,
@@ -19,7 +19,6 @@ import {
 } from "../../lib/hover-card-bridge";
 import { TOOLTIP_HOVER_DELAY_MS, useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
 import { observeElementVisibility } from "../../lib/observe-element-visibility";
-import { statusPulseRef } from "../../lib/status-pulse";
 import type { PrChipWatch } from "../pr-watches/useThreadPrWatchIndicators";
 import { PrCardActions, type PrCardMerge } from "./PrCardActions";
 import { PrChipContextMenu } from "./PrChipContextMenu";
@@ -29,8 +28,8 @@ import {
   prStatusLabel,
   resolvePrChipPresentation,
   resolvePrChipQueueBadge,
-  type PrChipQueueBadge,
 } from "./pr-chip-state";
+import { PrChipDraftBar, PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrStatusCard } from "./PrStatusCard";
 import { prNumberLabel } from "./pr-rollup";
 import { showsStackTag, stackMembershipForPr } from "../stacks/stack-pr-data";
@@ -471,7 +470,8 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
         // any part of it is not asking about the thread.
         <span className={`${className} pr-chip--stacked`} data-hover-card-trigger="">
           {number}
-          <StackTag thread={stackThread} pr={pr} member={stack} onOpen={props.onOpen} />
+          <StackTag thread={stackThread} pr={pr} member={stack} onOpen={props.onOpen} watch={props.watch}
+            branchDrift={props.branchDrift} merge={merge} onDetach={props.onDetach} />
           {detach}
           {draftBar}
         </span>
@@ -490,69 +490,3 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     </>
   );
 });
-
-/**
- * What a PR chip shows about its PR: the status dot, the number with its
- * org/repo prefix, the merge queue badge, and the CI watch eye. Every chip
- * for one PR draws these through this component, the `+N PRs` list's row
- * chips included, so no surface can drop one of them while another shows
- * it. The draft bar is `PrChipDraftBar`; callers place it last, after a ✕.
- */
-export function PrChipFace(props: {
-  /** `prNumberLabel`'s text: `#12` or `org/repo#12`. */
-  label: string;
-  /** The `org/repo` part of `label`, or empty. */
-  repoPrefix: string;
-  /** Pulse the dot: checks failed and others still run. */
-  pulse: boolean;
-  queueBadge: PrChipQueueBadge | undefined;
-  watchingCi: boolean;
-  /** A stack layer row's node already draws the dot. */
-  hideDot?: boolean;
-}) {
-  const { label, repoPrefix, queueBadge } = props;
-  return (
-    <>
-      {props.hideDot ? null : (
-        <span
-          className="pr-chip__dot"
-          aria-hidden="true"
-          ref={props.pulse ? statusPulseRef : undefined}
-        />
-      )}
-      <span className="pr-chip__label">
-        {/* A long `org/repo` prefix ellipsizes; the number it names stays. */}
-        {repoPrefix ? <span className="pr-chip__repo">{repoPrefix}</span> : null}
-        {label.slice(repoPrefix.length)}
-      </span>
-      {queueBadge ? (
-        // The chip's name already says it in words (`prStatusLabel`).
-        <span
-          aria-hidden="true"
-          className={`pr-chip__queue pr-chip__queue--${queueBadge.state}`}
-        >
-          <MergeQueueIcon size={11} />
-          {queueBadge.state === "removed"
-            ? <CloseIcon size={9} />
-            : queueBadge.position ?? null}
-        </span>
-      ) : null}
-      {props.watchingCi ? (
-        // Not a target: the chip is the control, and the card explains it.
-        <span className="pr-chip__watch" aria-hidden="true">
-          <EyeIcon size={12} />
-        </span>
-      ) : null}
-    </>
-  );
-}
-
-/** The draft marker under an open draft PR's chip (`PrChipPresentation.isDraft`). */
-export function PrChipDraftBar() {
-  return <span className="pr-chip__draft-bar" aria-hidden="true" />;
-}
-
-/** The `org/repo` part of a `prNumberLabel` label, or empty. */
-export function prChipRepoPrefix(label: string, showRepoPrefix: boolean): string {
-  return showRepoPrefix ? label.slice(0, label.lastIndexOf("#")) : "";
-}
