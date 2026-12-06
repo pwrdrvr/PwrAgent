@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import type { ListCodexHooksResponse } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerNotification,
@@ -11,7 +12,10 @@ import type {
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { BackendClient } from "../app-server/backend-registry-types";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
-import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
+import {
+  AutomaticCommandTokenMiser,
+  buildAutomaticCommandWrapper,
+} from "../token-miser/automatic-command-reducer";
 import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
@@ -678,4 +682,34 @@ describe("Codex Token Miser v2 MBT lifecycle & scaling audit", () => {
       }
     },
   );
+
+  it("round-trips arbitrary commands through buildAutomaticCommandWrapper and unwrapAutomaticTokenMiserCommand", () => {
+    const commandArb = fc.array(
+      fc.stringMatching(/^[a-zA-Z0-9._/ ='"$|-]{1,40}$/),
+      { minLength: 1, maxLength: 4 },
+    ).map((lines) => lines.join("\n"));
+
+    fc.assert(
+      fc.property(
+        commandArb,
+        fc.constantFrom<"subshell" | "brace">("subshell", "brace"),
+        fc.integer({ min: 100, max: 50_000 }),
+        (command, shellMode, thresholdBytes) => {
+          const wrapped = buildAutomaticCommandWrapper({
+            command,
+            shellMode,
+            outPath: "/var/folders/tmp/pwragent-tm-123-abc.out",
+            donePath: "/var/folders/tmp/pwragent-tm-123-abc.done",
+            respPath: "/var/folders/tmp/pwragent-tm-123-abc.resp",
+            readyPath: "/var/folders/tmp/pwragent-tm-123-abc.ready",
+            thresholdBytes,
+          });
+          expect(unwrapAutomaticTokenMiserCommand(wrapped)).toBe(command);
+          const zshWrapped = `/bin/zsh -lc '${wrapped.replace(/'/g, "'\\''")}'`;
+          expect(unwrapAutomaticTokenMiserCommand(zshWrapped)).toBe(command);
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
 });

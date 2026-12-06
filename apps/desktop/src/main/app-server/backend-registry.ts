@@ -1,3 +1,4 @@
+import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { ArchiveDisplayDemand } from "./archive-display-demand";
 import { matchesFactoryOrigin } from "../factory/factory-repository";
 import type {
@@ -20681,8 +20682,8 @@ export class DesktopBackendRegistry {
     notification: AppServerNotification,
   ): AppServerNotification {
     if (
-      !this.automaticCommandTokenMiser
-      || (notification.method !== "item/started" && notification.method !== "item/completed")
+      notification.method !== "item/started"
+      && notification.method !== "item/completed"
     ) {
       return notification;
     }
@@ -20690,11 +20691,12 @@ export class DesktopBackendRegistry {
     if (item?.type !== "commandExecution" || typeof item.id !== "string") {
       return notification;
     }
-    const originalCommand = this.automaticCommandTokenMiser.getOriginalCommand(
+    const rawCommand = readOptionalString(item.command);
+    const originalCommand = this.automaticCommandTokenMiser?.getOriginalCommand(
       "codex",
       notification.params.threadId,
       item.id,
-    );
+    ) ?? (rawCommand ? unwrapAutomaticTokenMiserCommand(rawCommand) : undefined);
     if (!originalCommand) {
       return notification;
     }
@@ -20715,22 +20717,28 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
   ): AppServerPendingRequestNotification {
     if (
-      !this.automaticCommandTokenMiser
-      || (request.method !== "item/commandExecution/requestApproval"
-        && request.method !== "execCommandApproval")
+      request.method !== "item/commandExecution/requestApproval"
+      && request.method !== "execCommandApproval"
     ) {
       return request;
     }
     const params = request.params as Record<string, unknown>;
     const itemId = readOptionalString(params.itemId) ?? readOptionalString(params.callId);
-    if (!itemId) {
-      return request;
-    }
-    const originalCommand = this.automaticCommandTokenMiser.getOriginalCommand(
-      "codex",
-      request.params.threadId,
-      itemId,
-    );
+    const rawCommand = typeof params.command === "string"
+      ? params.command
+      : Array.isArray(params.command) && params.command.length > 0
+        && typeof params.command[params.command.length - 1] === "string"
+        ? params.command[params.command.length - 1] as string
+        : undefined;
+    const originalCommand = (
+      itemId
+        ? this.automaticCommandTokenMiser?.getOriginalCommand(
+            "codex",
+            request.params.threadId,
+            itemId,
+          )
+        : undefined
+    ) ?? (rawCommand ? unwrapAutomaticTokenMiserCommand(rawCommand) : undefined);
     if (!originalCommand) {
       return request;
     }
@@ -23990,6 +23998,15 @@ export class DesktopBackendRegistry {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Job Monitors may use only their lifecycle, read-only forge and MCP gateway tools." });
       }
     }
+    const supportsManagedOwnerDelivery = async (): Promise<boolean> => (
+      backend === "codex"
+      && Boolean(hostToolCall)
+      && this.resolveTokenMiserEnabledFn()
+      && await this.withCodexThreadClient(
+        hostToolCall!.threadId,
+        (client) => this.supportsTokenMiserCodeModeReducer(client),
+      )
+    );
     const toolSearchRouter = new AgentToolRouter([buildPwrAgentToolSearchDefinition([])]);
     if (hostToolCall && toolSearchRouter.acceptsDynamicToolCall(hostToolCall)) {
       if (backend !== "codex" || !this.isLiveDynamicToolCall(backend, hostToolCall)) {
@@ -24000,11 +24017,12 @@ export class DesktopBackendRegistry {
         });
       }
       const tokenMiserEnabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
+      const useManagedDelivery = tokenMiserEnabled && await supportsManagedOwnerDelivery();
       const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(
         await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
           caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
         }),
-        tokenMiserEnabled ? this.tokenMiserStore : undefined,
+        useManagedDelivery ? this.tokenMiserStore : undefined,
       )]);
       return await router.handleDynamicToolCall({ backend, call: hostToolCall });
     }
@@ -24014,18 +24032,13 @@ export class DesktopBackendRegistry {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "MCP gateway tools require an active turn on the owning thread." });
       }
       const enabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
-      return await new AgentToolRouter(buildMcpGatewayToolDefinitions(this.mcpGatewayTools, enabled ? this.tokenMiserStore : undefined))
+      const useManagedDelivery = enabled && await supportsManagedOwnerDelivery();
+      return await new AgentToolRouter(buildMcpGatewayToolDefinitions(this.mcpGatewayTools, useManagedDelivery ? this.tokenMiserStore : undefined))
         .handleDynamicToolCall({ backend, call: hostToolCall });
     }
     const directDelivery = backend === "codex"
       && Boolean(hostToolCall)
-      && !(
-        this.resolveTokenMiserEnabledFn()
-        && await this.withCodexThreadClient(
-          hostToolCall!.threadId,
-          (client) => this.supportsTokenMiserCodeModeReducer(client),
-        )
-      );
+      && !(await supportsManagedOwnerDelivery());
     const captureOnly = hostToolCall?.tool === "capture_token_miser_command"
       && (directDelivery
         || !this.isLiveDynamicToolCall(backend, hostToolCall)

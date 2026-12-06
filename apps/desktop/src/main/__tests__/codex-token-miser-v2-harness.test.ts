@@ -561,6 +561,27 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
       expect(readText).toContain("line 1");
       expect(readText).not.toContain("<pwragent_token_miser_retrieval");
 
+      // tool_search discovers read_token_miser_output and returns plain JSON (no XML wrapper).
+      const searchToolsResponse = await requestHandler!({
+        method: "item/tool/call",
+        params: {
+          requestId: "req-tool-search-1",
+          threadId,
+          turnId,
+          callId: "call-tool-search-1",
+          namespace: "pwragent",
+          tool: "tool_search",
+          arguments: { query: "read_token_miser_output" },
+        },
+      } as AppServerPendingRequestNotification) as {
+        success: boolean;
+        contentItems?: Array<{ type: string; text?: string }>;
+      };
+      expect(searchToolsResponse.success).toBe(true);
+      const searchToolsText = searchToolsResponse.contentItems?.[0]?.text ?? "";
+      expect(searchToolsText).toContain("read_token_miser_output");
+      expect(searchToolsText).not.toContain("<pwragent_token_miser_retrieval");
+
       const afterRetrieval = await tokenMiserStore.readMetadata(entry.objectId, threadId);
       expect(afterRetrieval?.retrievedCharacters).toBeGreaterThan(0);
 

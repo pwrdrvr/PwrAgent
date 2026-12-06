@@ -101,6 +101,29 @@ function readMeaningfulPathName(value: string | null | undefined): string | unde
 
 const MAX_COMMAND_LABEL_LENGTH = 72;
 
+const POSIX_QUOTED_PATH_RE = "'(?:[^'\\n]|'\\\\'')*";
+const SUBSHELL_TOKEN_MISER_WRAPPER_RE = new RegExp(
+  `^__tm_w=0\\nif \\( : >> ${POSIX_QUOTED_PATH_RE}\\.out' && : >> ${POSIX_QUOTED_PATH_RE}\\.done' \\) 2>/dev/null; then\\n  __tm_w=1\\nfi\\n\\( if \\[ "\\$__tm_w" -eq 1 \\]; then exec >\\| ${POSIX_QUOTED_PATH_RE}\\.out' 2>&1; fi\\n([\\s\\S]*)\\n\\)\\n__tm_rc=\\$\\?\\nif \\[ "\\$__tm_w" -eq 1 \\]; then\\n  __tm_sz=\\$\\(command wc -c < ${POSIX_QUOTED_PATH_RE}\\.out' 2>/dev/null \\| command tr -d '\\[:space:\\]'\\)\\n  if \\[ -n "\\$__tm_sz" \\] && \\[ "\\$__tm_sz" -gt \\d+ \\]; then\\n    printf '%s\\\\n' "\\$__tm_rc" >\\| ${POSIX_QUOTED_PATH_RE}\\.done'\\n    __tm_i=0\\n    while \\[ ! -s ${POSIX_QUOTED_PATH_RE}\\.ready' \\] && \\[ "\\$__tm_i" -lt \\d+ \\]; do\\n      command sleep 0\\.025 2>/dev/null \\|\\| command sleep 1\\n      __tm_i=\\$\\(\\(__tm_i \\+ 1\\)\\)\\n    done\\n    if \\[ -s ${POSIX_QUOTED_PATH_RE}\\.resp' \\]; then\\n      command cat ${POSIX_QUOTED_PATH_RE}\\.resp'\\n    else\\n      command cat ${POSIX_QUOTED_PATH_RE}\\.out'\\n    fi\\n  else\\n    command cat ${POSIX_QUOTED_PATH_RE}\\.out'\\n  fi\\nfi\\n\\(exit "\\$__tm_rc"\\)$`,
+);
+const BRACE_TOKEN_MISER_WRAPPER_RE = new RegExp(
+  `^\\{ ([\\s\\S]*)\\n\\} >\\| ${POSIX_QUOTED_PATH_RE}\\.out' 2>&1\\n__tm_rc=\\$\\?\\n__tm_sz=\\$\\(command wc -c < ${POSIX_QUOTED_PATH_RE}\\.out' 2>/dev/null \\| command tr -d '\\[:space:\\]'\\)\\nif \\[ -n "\\$__tm_sz" \\] && \\[ "\\$__tm_sz" -gt \\d+ \\]; then\\n  printf '%s\\\\n' "\\$__tm_rc" >\\| ${POSIX_QUOTED_PATH_RE}\\.done'\\n  __tm_i=0\\n  while \\[ ! -s ${POSIX_QUOTED_PATH_RE}\\.ready' \\] && \\[ "\\$__tm_i" -lt \\d+ \\]; do\\n    command sleep 0\\.025 2>/dev/null \\|\\| command sleep 1\\n    __tm_i=\\$\\(\\(__tm_i \\+ 1\\)\\)\\n  done\\n  if \\[ -s ${POSIX_QUOTED_PATH_RE}\\.resp' \\]; then\\n    command cat ${POSIX_QUOTED_PATH_RE}\\.resp'\\n  else\\n    command cat ${POSIX_QUOTED_PATH_RE}\\.out'\\n  fi\\nelse\\n  command cat ${POSIX_QUOTED_PATH_RE}\\.out'\\nfi\\n\\(exit "\\$__tm_rc"\\)$`,
+);
+
+function extractAutomaticTokenMiserOriginal(script: string): string | undefined {
+  if (!script.includes("__tm_rc=$?")) {
+    return undefined;
+  }
+  const subshellMatch = SUBSHELL_TOKEN_MISER_WRAPPER_RE.exec(script);
+  if (subshellMatch) {
+    return subshellMatch[1];
+  }
+  const braceMatch = BRACE_TOKEN_MISER_WRAPPER_RE.exec(script);
+  if (braceMatch) {
+    return braceMatch[1];
+  }
+  return undefined;
+}
+
 function readPosixScriptWord(text: string): { length: number; display: string; echoes: string[] } | undefined {
   let length = 0;
   let decodedScript = "";
@@ -138,7 +161,7 @@ function readPosixScriptWord(text: string): { length: number; display: string; e
   return { length, display: decodedScript, echoes: [decodedScript, escapedScript] };
 }
 
-function readCommandLabelText(command: string): { display: string; scriptEchoes?: string[] } {
+function readRawCommandLabelText(command: string): { display: string; scriptEchoes?: string[] } {
   const trimmed = command.trim();
   const posixWrapper = /^(?:\/\S+\/)?(?:ba|z)?sh\s+(-l?c|-C)\s+/.exec(trimmed);
   if (posixWrapper) {
@@ -170,6 +193,41 @@ function readCommandLabelText(command: string): { display: string; scriptEchoes?
     ? unwrapped
     : unwrapped.replace(/^(['"])([\s\S]*)\1$/, "$2");
   return { display };
+}
+
+/**
+ * Extracts the original user command from an automatic Token Miser v2 POSIX
+ * shell wrapper, whether raw or nested inside a shell `-lc` invocation (such
+ * as Codex's shlex-quoted `/bin/zsh -lc ...` transcript records).
+ */
+export function unwrapAutomaticTokenMiserCommand(command: string): string | undefined {
+  const trimmed = command.trim();
+  const direct = extractAutomaticTokenMiserOriginal(trimmed);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const parsed = readRawCommandLabelText(trimmed);
+  const fromDisplay = extractAutomaticTokenMiserOriginal(parsed.display);
+  if (fromDisplay !== undefined) {
+    return fromDisplay;
+  }
+  if (parsed.scriptEchoes) {
+    for (const echo of parsed.scriptEchoes) {
+      const fromEcho = extractAutomaticTokenMiserOriginal(echo);
+      if (fromEcho !== undefined) {
+        return fromEcho;
+      }
+    }
+  }
+  return undefined;
+}
+
+function readCommandLabelText(command: string): { display: string; scriptEchoes?: string[] } {
+  const tokenMiserOriginal = unwrapAutomaticTokenMiserCommand(command);
+  if (tokenMiserOriginal !== undefined) {
+    return readRawCommandLabelText(tokenMiserOriginal);
+  }
+  return readRawCommandLabelText(command);
 }
 
 /** Unwraps a shell invocation for display while keeping the script's formatting. */
