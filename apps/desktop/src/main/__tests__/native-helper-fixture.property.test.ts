@@ -59,6 +59,7 @@ describe("native helper fixture ownership", () => {
     "git-command-contract.test.ts",
     "git-runtime.test.ts",
     "git-working-state-service.test.ts",
+    "sidebar-checkout-launch-storm.property.test.ts",
     "stack-reader.property.test.ts",
   ])("prepares only the compiled Job launcher for standalone Windows %s runs", (filename) => {
     const suite = path.resolve("apps/desktop/src/main/__tests__", filename);

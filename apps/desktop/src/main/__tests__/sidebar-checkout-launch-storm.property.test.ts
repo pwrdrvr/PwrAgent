@@ -244,6 +244,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       "codex:repo-1-wt-0",
       "codex:repo-2-wt-0",
     ]);
+    expect(recorder.records).toEqual([]);
     expect(warmSteady.counts.total).toBe(0);
 
     // Counterexample 2: harmless `.git/config` branch-tracking updates across all 3
@@ -271,6 +272,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     now += 2_000;
     const subsetRows = fleet.repos.flatMap((repo) => repo.rows.slice(0, 4));
     const subset = await runSidebar(subsetRows, "codex");
+    expect(recorder.records).toEqual([]);
     expect(subset.counts.total).toBe(0);
     now += 500;
     await reader.read(
@@ -285,6 +287,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     );
     now += 500;
     const afterFlip = await runSidebar();
+    expect(recorder.records).toEqual([]);
     expect(afterFlip.counts.total).toBe(0);
 
     // Single-worktree branch switch while fresh invalidates only that worktree.

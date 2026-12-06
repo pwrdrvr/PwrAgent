@@ -28,6 +28,7 @@ const consumers = {
     "git-working-state-service.test.ts",
     "git-workspace-handoff-service.test.ts",
     "maintenance-workspace-git.property.test.ts",
+    "sidebar-checkout-launch-storm.property.test.ts",
     "stack-reader.property.test.ts",
     "thread-archive-coordinator-integration.test.ts",
     "thread-archive-coordinator.test.ts",

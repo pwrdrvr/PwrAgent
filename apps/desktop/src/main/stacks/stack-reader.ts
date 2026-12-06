@@ -209,6 +209,7 @@ type RegisteredWorktrees = {
   commonVersion: string;
   pending: Promise<WorktreeInventoryOutcome>;
   ready?: WorktreeRoster;
+  declined?: true;
 };
 
 type EffectiveConfig = {
@@ -484,6 +485,10 @@ export class StackReadObservation {
     return this.worktreeInventories.get(commonDir)?.ready;
   }
 
+  declinedWorktreeInventory(commonDir: string): boolean {
+    return this.worktreeInventories.get(commonDir)?.declined === true;
+  }
+
   rosterMember(checkout: Checkout): RosterMember | undefined {
     return this.rosterByCheckout.get(checkout);
   }
@@ -565,6 +570,7 @@ export class StackReadObservation {
     before: CheckoutIdentity,
     ready?: WorktreeRoster,
     rosterCache?: RosterCacheAccess,
+    wasDeclined = false,
   ): Promise<{ checkout?: Checkout; declinedConfigVersion?: string }> {
     if (!before.registeredWorktree || !before.commonVersion || this.hints.requiresGitDiscovery) return {};
     let inventory = this.worktreeInventories.get(before.commonDir);
@@ -575,11 +581,14 @@ export class StackReadObservation {
       inventory = entry;
       const outcome = await pending;
       if (outcome.status === "ready") ready = entry.ready = outcome.roster;
+      else if (outcome.status === "declined") entry.declined = true;
     }
     if (inventory.commonVersion !== before.commonVersion) return {};
     const outcome = await inventory.pending;
     if (outcome.status === "declined") {
-      if (!await this.hasCurrentRegistration(cwd, before)) return {};
+      // A witness taken before the declined roster settled can have changed
+      // while Git ran. A later witness already sees changes to that checkout.
+      if (!wasDeclined && !await this.hasCurrentRegistration(cwd, before)) return {};
       return { declinedConfigVersion: outcome.configVersion };
     }
     if (outcome.status !== "ready") return {};
@@ -1261,17 +1270,6 @@ async function regularFileOrMissingVersion(target: string, signal: AbortSignal):
   }
 }
 
-async function followedFileOrMissingVersion(target: string, signal: AbortSignal): Promise<string | undefined> {
-  signal.throwIfAborted();
-  try {
-    const info = await stat(target, { bigint: true });
-    return info.isFile() ? catalogVersion(info) : undefined;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : undefined;
-  }
-}
-
 async function configHasIncludes(configPath: string, expectedVersion: string, signal: AbortSignal): Promise<boolean | undefined> {
   signal.throwIfAborted();
   try {
@@ -1451,6 +1449,7 @@ async function collectWitnessedConfigFiles(
   initialPaths: readonly string[],
   homeDir: string | undefined,
   signal: AbortSignal,
+  heartbeat?: () => void,
 ): Promise<Map<string, string> | undefined> {
   const witnessed = new Map<string, string>();
   const queue: { configPath: string; depth: number }[] = [...new Set(initialPaths.map((target) => path.resolve(target)))]
@@ -1461,18 +1460,27 @@ async function collectWitnessedConfigFiles(
     const { configPath, depth } = queue.shift()!;
     if (witnessed.has(configPath)) continue;
     if (witnessed.size >= MAX_WITNESSED_GLOBAL_CONFIG_FILES) return undefined;
-    const version = await followedFileOrMissingVersion(configPath, signal);
-    if (!version) return undefined;
-    if (version === "missing") {
-      witnessed.set(configPath, version);
-      continue;
+    let info: BigIntStats;
+    try {
+      info = await stat(configPath, { bigint: true });
+      heartbeat?.();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        heartbeat?.();
+        witnessed.set(configPath, "missing");
+        continue;
+      }
+      return undefined;
     }
+    if (!info.isFile() || info.size > MAX_WITNESSED_CONFIG_BYTES) return undefined;
+    const version = catalogVersion(info);
     let text: string;
     try {
-      const info = await stat(configPath, { bigint: true });
-      if (!info.isFile() || info.size > MAX_WITNESSED_CONFIG_BYTES || catalogVersion(info) !== version) return undefined;
       text = await readFile(configPath, "utf8");
+      heartbeat?.();
       const after = await stat(configPath, { bigint: true });
+      heartbeat?.();
       if (!after.isFile() || catalogVersion(after) !== version) return undefined;
     } catch {
       return undefined;
@@ -1494,8 +1502,9 @@ async function witnessGlobalConfigFiles(
   homeDir: string | undefined,
   hash: ReturnType<typeof createHash>,
   signal: AbortSignal,
+  heartbeat?: () => void,
 ): Promise<boolean> {
-  const witnessed = await collectWitnessedConfigFiles(initialPaths, homeDir, signal);
+  const witnessed = await collectWitnessedConfigFiles(initialPaths, homeDir, signal, heartbeat);
   if (!witnessed) return false;
   for (const [configPath, version] of [...witnessed.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
     hash.update(`gcfg:${configPath}=${version}\0`);
@@ -1551,8 +1560,8 @@ async function observeConfigFilesWitness(
   homeDir: string | undefined,
   demand: PrMetadataDemand,
 ): Promise<string | undefined> {
-  return await runPrMetadataFileProbe(async (signal) => {
-    const witnessed = await collectWitnessedConfigFiles(rootConfigPaths, homeDir, signal);
+  return await runPrMetadataFileProbe(async (signal, heartbeat) => {
+    const witnessed = await collectWitnessedConfigFiles(rootConfigPaths, homeDir, signal, heartbeat);
     if (!witnessed) return undefined;
     return hashWitnessedConfigEntries(commonDir, envVersion, witnessed);
   }, demand);
@@ -1567,12 +1576,13 @@ async function observeWorktreesDirectoryWitness(
   commonDir: string,
   demand: PrMetadataDemand,
 ): Promise<string | undefined> {
-  return await runPrMetadataFileProbe(async (signal) => {
+  return await runPrMetadataFileProbe(async (signal, heartbeat) => {
     const hash = createHash("sha256");
     const worktreesDir = path.join(commonDir, "worktrees");
     let entries;
     try {
       entries = await readdir(worktreesDir, { withFileTypes: true });
+      heartbeat();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR") return "missing";
@@ -1590,6 +1600,7 @@ async function observeWorktreesDirectoryWitness(
         regularFileOrMissingVersion(path.join(entryDir, "config.worktree"), signal),
         regularFileOrMissingVersion(path.join(entryDir, "locked"), signal),
       ]);
+      heartbeat();
       if (!wtGitdir || !wtConfig || !wtLocked) return undefined;
       hash.update(`wt:${entry.name}:${wtGitdir}:${wtConfig}:${wtLocked}\0`);
     }
@@ -1610,7 +1621,7 @@ async function witnessEffectiveConfig(
   demand: PrMetadataDemand,
 ): Promise<RosterConfigWitness | undefined> {
   if (!envVersion || !config.allFileOrigins) return undefined;
-  return await runPrMetadataFileProbe(async (signal) => {
+  return await runPrMetadataFileProbe(async (signal, heartbeat) => {
     const env = process.env;
     const repoConfigPath = path.resolve(path.join(commonDir, "config"));
     const rootPaths = new Set<string>([repoConfigPath]);
@@ -1626,7 +1637,7 @@ async function witnessEffectiveConfig(
     if (env.XDG_CONFIG_HOME) rootPaths.add(path.join(env.XDG_CONFIG_HOME, "git", "config"));
     const homeDir = env.HOME || env.USERPROFILE;
     const rootConfigPaths = [...rootPaths].sort();
-    const witnessed = await collectWitnessedConfigFiles(rootConfigPaths, homeDir, signal);
+    const witnessed = await collectWitnessedConfigFiles(rootConfigPaths, homeDir, signal, heartbeat);
     if (!witnessed) return undefined;
 
     const covered = new Set<string>();
@@ -1634,6 +1645,7 @@ async function witnessEffectiveConfig(
       covered.add(normalizeOriginKey(configPath));
       if (version !== "missing") {
         const canonical = await realpath(configPath).catch(() => undefined);
+        heartbeat();
         if (canonical) covered.add(normalizeOriginKey(canonical));
       }
     }
@@ -1641,6 +1653,7 @@ async function witnessEffectiveConfig(
       signal.throwIfAborted();
       if (covered.has(normalizeOriginKey(origin))) continue;
       const canonical = await realpath(origin).catch(() => undefined);
+      heartbeat();
       if (!canonical || !covered.has(normalizeOriginKey(canonical))) return undefined;
     }
 
@@ -1670,14 +1683,17 @@ async function witnessLooseRefsTree(
   hash: ReturnType<typeof createHash>,
   counter: { entries: number },
   signal: AbortSignal,
+  heartbeat?: () => void,
 ): Promise<boolean> {
   signal.throwIfAborted();
   let entries;
   try {
     entries = await readdir(root, { withFileTypes: true });
+    heartbeat?.();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
+      heartbeat?.();
       hash.update(`${prefix}:missing\0`);
       return true;
     }
@@ -1692,9 +1708,10 @@ async function witnessLooseRefsTree(
     const fullPath = path.join(root, entry.name);
     const rel = `${prefix}/${entry.name}`;
     if (entry.isDirectory()) {
-      if (!await witnessLooseRefsTree(fullPath, rel, hash, counter, signal)) return false;
+      if (!await witnessLooseRefsTree(fullPath, rel, hash, counter, signal, heartbeat)) return false;
     } else if (entry.isFile()) {
       const version = await regularFileOrMissingVersion(fullPath, signal);
+      heartbeat?.();
       if (!version) return false;
       hash.update(`${rel}=${version}\0`);
     } else {
@@ -1716,7 +1733,7 @@ async function observeCloneStatusWitness(
   demand: PrMetadataDemand,
 ): Promise<string | undefined> {
   if (!envVersion) return undefined;
-  return await runPrMetadataFileProbe(async (signal) => {
+  return await runPrMetadataFileProbe(async (signal, heartbeat) => {
     const hash = createHash("sha256");
     hash.update(JSON.stringify([envVersion, clone.commonDir, clone.root, clone.cwd]));
     hash.update("\0");
@@ -1733,9 +1750,10 @@ async function observeCloneStatusWitness(
     }
     if (env.XDG_CONFIG_HOME) globalConfigPaths.add(path.join(env.XDG_CONFIG_HOME, "git", "config"));
     const homeDir = env.HOME || env.USERPROFILE;
-    if (!await witnessGlobalConfigFiles([...globalConfigPaths], homeDir, hash, signal)) return undefined;
+    if (!await witnessGlobalConfigFiles([...globalConfigPaths], homeDir, hash, signal, heartbeat)) return undefined;
 
     const commonInfo = await lstat(clone.commonDir, { bigint: true });
+    heartbeat();
     if (!commonInfo.isDirectory()) return undefined;
     hash.update(`common:${commonInfo.dev}:${commonInfo.ino}:${commonInfo.mode}:${commonInfo.uid}:${commonInfo.gid}:${commonInfo.birthtimeNs}\0`);
 
@@ -1746,13 +1764,16 @@ async function observeCloneStatusWitness(
     const worktreeConfigVersion = await regularFileOrMissingVersion(worktreeConfigPath, signal);
     const packedRefsVersion = await regularFileOrMissingVersion(path.join(clone.commonDir, "packed-refs"), signal);
     const reftableVersion = await regularFileOrMissingVersion(path.join(clone.commonDir, "reftable", "tables.list"), signal);
+    heartbeat();
     if (!headVersion || !configVersion || !worktreeConfigVersion || !packedRefsVersion || !reftableVersion) return undefined;
     if (configVersion !== "missing") {
       const includes = await configHasIncludes(configPath, configVersion, signal);
+      heartbeat();
       if (includes !== false) return undefined;
     }
     if (worktreeConfigVersion !== "missing") {
       const includes = await configHasIncludes(worktreeConfigPath, worktreeConfigVersion, signal);
+      heartbeat();
       if (includes !== false) return undefined;
     }
     hash.update(`head:${headVersion}\0cfg:${configVersion}\0wtcfg:${worktreeConfigVersion}\0packed:${packedRefsVersion}\0reftable:${reftableVersion}\0`);
@@ -1761,9 +1782,11 @@ async function observeCloneStatusWitness(
     let worktreeEntries;
     try {
       worktreeEntries = await readdir(worktreesDir, { withFileTypes: true });
+      heartbeat();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+      heartbeat();
       worktreeEntries = undefined;
     }
     if (!worktreeEntries) {
@@ -1784,9 +1807,11 @@ async function observeCloneStatusWitness(
           regularFileOrMissingVersion(path.join(entryDir, "reftable", "tables.list"), signal),
           regularFileOrMissingVersion(path.join(entryDir, "locked"), signal),
         ]);
+        heartbeat();
         if (!wtHead || !wtGitdir || !wtConfig || !wtReftable || !wtLocked) return undefined;
         if (wtConfig !== "missing") {
           const includes = await configHasIncludes(wtConfigPath, wtConfig, signal);
+          heartbeat();
           if (includes !== false) return undefined;
         }
         hash.update(`wt:${entry.name}:${wtHead}:${wtGitdir}:${wtConfig}:${wtReftable}:${wtLocked}\0`);
@@ -1795,10 +1820,10 @@ async function observeCloneStatusWitness(
 
     if (reftableVersion === "missing") {
       const counter = { entries: 0 };
-      if (!await witnessLooseRefsTree(path.join(clone.commonDir, "refs", "heads"), "refs/heads", hash, counter, signal)) {
+      if (!await witnessLooseRefsTree(path.join(clone.commonDir, "refs", "heads"), "refs/heads", hash, counter, signal, heartbeat)) {
         return undefined;
       }
-      if (!await witnessLooseRefsTree(path.join(clone.commonDir, "refs", "remotes"), "refs/remotes", hash, counter, signal)) {
+      if (!await witnessLooseRefsTree(path.join(clone.commonDir, "refs", "remotes"), "refs/remotes", hash, counter, signal, heartbeat)) {
         return undefined;
       }
     }
@@ -2071,6 +2096,7 @@ export class StackReader {
     const requireExternalConfigWitness = options.requireExternalConfigWitness === true;
     const nearest = candidates[0];
     const ready = nearest && hasHints && useWorktreeInventory ? observation.readyWorktreeInventory(nearest) : undefined;
+    const wasDeclined = Boolean(nearest && hasHints && useWorktreeInventory && observation.declinedWorktreeInventory(nearest));
     const identity = hasHints && candidates.length ? await hints.checkoutIdentity(cwd) : undefined;
     const before = identity && candidates.includes(identity.commonDir) ? identity : undefined;
     const checkRegistration = hasHints && useWorktreeInventory && before?.commonDir === nearest && before?.registeredWorktree;
@@ -2117,7 +2143,7 @@ export class StackReader {
             }
           : {}),
       };
-      const registration = await observation.registeredCheckout(cwd, before, ready, rosterCache);
+      const registration = await observation.registeredCheckout(cwd, before, ready, rosterCache, wasDeclined);
       if (registration.checkout) {
         inventoryDemand.signal?.throwIfAborted();
         return recordWitness(registration.checkout, true);
