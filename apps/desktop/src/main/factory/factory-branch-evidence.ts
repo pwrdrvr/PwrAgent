@@ -90,13 +90,20 @@ async function checkout(directory: string, withHead = false) {
   return realCommon ? { path: localPath, common: realCommon, headRef } : undefined;
 }
 
-async function readGitHubRemote(root: string, name: string) {
+async function readGitHubRemote(
+  root: string,
+  name: string,
+  resolveSsh?: (host: string) => Promise<string | undefined>,
+) {
   const url = await git(root, ["remote", "get-url", "--", name]);
-  return url ? resolveGitHubFetchUrl(url) : undefined;
+  return url ? resolveGitHubFetchUrl(url, resolveSsh) : undefined;
 }
 
-export function readFactoryOrigin(root: string) {
-  return readGitHubRemote(root, "origin");
+export function readFactoryOrigin(
+  root: string,
+  resolveSsh?: (host: string) => Promise<string | undefined>,
+) {
+  return readGitHubRemote(root, "origin", resolveSsh);
 }
 
 /** Git's check_refname_format(ref, 0) for printable ASCII refs. Non-ASCII

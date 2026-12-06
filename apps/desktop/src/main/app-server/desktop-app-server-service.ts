@@ -41,7 +41,7 @@ import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-p
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
-import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
+import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { trackedFactoryPath } from "../factory/factory-local-authority";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import type {
@@ -4238,11 +4238,14 @@ class DesktopAppServerService {
     }));
   }
 
-  private async resolveFactoryProject(directoryKey: string) {
+  private async resolveFactoryProject(
+    directoryKey: string,
+    resolveSsh?: (host: string) => Promise<string | undefined>,
+  ) {
     const tracked = getExistingDesktopConfigStore()?.read("factory").tracking?.[directoryKey];
     const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
     const directory = trackedFactoryPath(directoryKey, tracked, project);
-    return directory ? { path: directory, origin: await readFactoryOrigin(directory) } : undefined;
+    return directory ? { path: directory, origin: await readFactoryOrigin(directory, resolveSsh) } : undefined;
   }
 
   private factoryActionPorts() {
@@ -4296,14 +4299,20 @@ class DesktopAppServerService {
 
   readFactoryProjectsBatch(request: FactoryProjectsBatchRequest) {
     const activity = createFactoryActivitySnapshot();
+    const resolveSsh = createScopedSshResolver();
+    const refreshedRepos = new Set<string>();
     return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
-      const project = await this.resolveFactoryProject(item.projectKey);
+      const project = await this.resolveFactoryProject(item.projectKey, resolveSsh);
       if (!project?.origin) throw new Error("Registered project origin unavailable.");
       const repository = item.repository ?? project.origin.repo;
-      return this.readFactoryProject(
-        { projectKey: item.projectKey, repository, waitForReviewCoverage, ...(refresh ? { refresh: true } : {}) },
+      const repoKey = `${project.origin.host}/${project.origin.owner}/${project.origin.repo}`.toLowerCase();
+      const shouldRefresh = refresh && !refreshedRepos.has(repoKey);
+      const projection = await this.readFactoryProject(
+        { projectKey: item.projectKey, repository, waitForReviewCoverage, ...(shouldRefresh ? { refresh: true } : {}) },
         { ...project, activity },
       );
+      if (shouldRefresh && projection.inventory === "observed") refreshedRepos.add(repoKey);
+      return projection;
     });
   }
 
@@ -4756,13 +4765,14 @@ class DesktopAppServerService {
     // the list is read again whenever the Factory window regains focus. A read
     // still checks origin itself.
     const now = Date.now();
+    const resolveSsh = createScopedSshResolver();
     for (const [path, cached] of this.factoryOrigins) {
       if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(path);
     }
     const inspect = async (project: typeof projects[number]) => {
       let cached = this.factoryOrigins.get(project.path);
       if (!cached) {
-        cached = { at: now, origin: readFactoryOrigin(project.path).catch(() => undefined) };
+        cached = { at: now, origin: readFactoryOrigin(project.path, resolveSsh).catch(() => undefined) };
         this.factoryOrigins.set(project.path, cached);
       }
       const origin = await cached.origin;

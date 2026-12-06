@@ -290,6 +290,74 @@ it("excludes subthread and peer launchpad keys from listFactoryProjects", async 
   }
 });
 
+it.each([4, 8])("deduplicates refresh fetches across %i checkouts of 2 repositories in one readFactoryProjectsBatch", async (checkoutCount) => {
+  const fixture = createTempStateDb(`factory-batch-refresh-dedup-${checkoutCount}-`);
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const root = await mkdtemp(path.join(tmpdir(), `factory-dedup-${checkoutCount}-`));
+  const repos = ["Alpha", "Beta"] as const;
+  const projects: Array<{ projectKey: string; repository: string }> = [];
+  const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { variables?: { owner?: string; name?: string } };
+    const name = body.variables?.name ?? "Alpha";
+    return Response.json({
+      data: {
+        repository: {
+          id: `R_${name}`,
+          nameWithOwner: `pwrdrvr/${name}`,
+          createdAt: "2026-01-01T00:00:00Z",
+          pullRequests: { nodes: [], pageInfo: { hasNextPage: false } },
+        },
+      },
+    });
+  });
+  const client = new ForgeCiClient({
+    githubToken: async () => "fixture-token",
+    gitlab: { readApi: vi.fn() },
+    enabled: () => true,
+    takeToken: () => true,
+    fetch: fetcher,
+  });
+  vi.spyOn(appServerService, "getForgeCiClient").mockReturnValue(client);
+  vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue(undefined);
+  try {
+    for (let i = 0; i < checkoutCount; i++) {
+      const repo = repos[i % repos.length]!;
+      const dir = path.join(root, `checkout-${i}`);
+      await mkdir(dir);
+      await runGitCommand(dir, ["init", "--template=", "-b", "main"]);
+      await runGitCommand(dir, ["remote", "add", "origin", `https://github.com/pwrdrvr/${repo}.git`]);
+      const key = `directory:${dir}`;
+      await store.upsertDirectoryLaunchpad({
+        directoryKey: key,
+        directoryKind: "directory",
+        directoryLabel: `${repo}-${i}`,
+        directoryPath: dir,
+        backend: "codex",
+        executionMode: "default",
+        workMode: "local",
+        prompt: "",
+        createdAt: 1,
+        updatedAt: 1,
+        registeredAt: 1,
+      });
+      projects.push({ projectKey: key, repository: repo });
+    }
+    const rows = await appServerService.readFactoryProjectsBatch({ projects, refresh: true });
+    expect(rows).toHaveLength(checkoutCount);
+    expect(rows.every((row) => row.ok)).toBe(true);
+    // At most 1 GitHub GraphQL request per unique repository in one refresh batch,
+    // not O(checkoutCount) as sequential workers complete and start siblings.
+    expect(fetcher).toHaveBeenCalledTimes(repos.length);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("reads a parked or checked-out issue candidate without a forge call and keeps its identity after publication", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const root = await mkdtemp(path.join(tmpdir(), "factory-branch-"));

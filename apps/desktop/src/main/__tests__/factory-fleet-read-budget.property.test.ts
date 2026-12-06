@@ -13,6 +13,7 @@ import {
 } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import { ForgeHostTokenBuckets, PR_STATUS_TOKEN_BUCKET_CAPACITY } from "../pr-status/pr-status-token-bucket";
+import { createScopedSshResolver, resolveGitHubFetchUrl } from "../pr-status/git-remote";
 
 const HEAD_OID = "a".repeat(40);
 const BASE_OID = "b".repeat(40);
@@ -250,4 +251,38 @@ it("bounds the Factory board reserve, falls back to the shared budget, and refil
     ),
     { numRuns: 5 },
   );
+});
+
+it.each([16, 32, 64])("coalesces concurrent resolveGitHubFetchUrl SSH host lookups across %i repositories on one host", async (repoCount) => {
+  const resolveSsh = vi.fn(async (host: string) => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return host === "github.com" ? "github.com" : undefined;
+  });
+  const resolved = await Promise.all(
+    Array.from({ length: repoCount }, (_, i) => resolveGitHubFetchUrl(`git@github.com:pwrdrvr/Repo${i}.git`, resolveSsh)),
+  );
+  expect(resolved.every((r) => r?.host === "github.com")).toBe(true);
+  // Concurrent resolution of N SSH repos on 1 host must spawn 1 SSH lookup, not N.
+  expect(resolveSsh).toHaveBeenCalledTimes(1);
+});
+
+it.each([16, 32, 64])("reuses one SSH host lookup across sequential 4-wide fleet waves for %i repos and re-evaluates on a new scan", async (repoCount) => {
+  let hostResult = "github.com";
+  const resolveSsh = vi.fn(async () => hostResult);
+  const scoped = createScopedSshResolver(resolveSsh);
+  for (let start = 0; start < repoCount; start += 4) {
+    const wave = await Promise.all(
+      Array.from({ length: Math.min(4, repoCount - start) }, (_, j) =>
+        resolveGitHubFetchUrl(`git@github-alias:pwrdrvr/Repo${start + j}.git`, scoped)),
+    );
+    expect(wave.every((r) => r?.host === "github.com")).toBe(true);
+  }
+  expect(resolveSsh).toHaveBeenCalledTimes(1);
+
+  // A new scan creates a fresh scoped resolver so OpenSSH Include/Match changes take effect.
+  hostResult = "ghe.example.test";
+  const nextScan = createScopedSshResolver(resolveSsh);
+  const updated = await resolveGitHubFetchUrl("git@github-alias:pwrdrvr/Repo0.git", nextScan);
+  expect(updated?.host).toBe("ghe.example.test");
+  expect(resolveSsh).toHaveBeenCalledTimes(2);
 });

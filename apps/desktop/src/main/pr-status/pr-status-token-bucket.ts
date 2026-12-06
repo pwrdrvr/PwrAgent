@@ -35,7 +35,9 @@ export class PrStatusTokenBucket {
 
   tryTake(now = Date.now(), minimumRemaining = 0): boolean {
     this.tokens = this.refilled(now);
-    this.updatedAt = now;
+    // Never rewind the high-water mark on a backward clock step, or returning to
+    // the prior time would mint refill tokens for elapsed time that never passed.
+    this.updatedAt = Math.max(this.updatedAt, now);
 
     if (this.tokens < 1 + minimumRemaining) {
       return false;

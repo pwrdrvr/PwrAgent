@@ -59,6 +59,18 @@ function sameRepository(
     && a.name.toLowerCase() === b.name.toLowerCase();
 }
 
+function isOlderSameRepoObservation(
+  previous: FactoryProjectFleetEntry | undefined,
+  incoming: FactoryProjectProjection,
+): boolean {
+  return Boolean(
+    previous?.inventory?.inventory === "observed"
+    && incoming.inventory === "observed"
+    && sameRepository(previous.repository, incoming.repository)
+    && previous.inventory.authority.observedAt > incoming.authority.observedAt,
+  );
+}
+
 function sameBranchSubject(
   previous: FactoryProjectFleetEntry["branch"],
   next: FactoryBranchRow["branch"],
@@ -221,6 +233,10 @@ export function useFactoryFleetReads(params: {
           const prev = next.get(item.project.key);
           if (item.ok) {
             if (item.projection.inventory === "observed") anyObserved = true;
+            if (isOlderSameRepoObservation(prev, item.projection)) {
+              if (prev?.error) next.set(item.project.key, { ...prev, error: undefined });
+              continue;
+            }
             const reconciled = reconcileProjectEntry(prev, item.projection);
             next.set(item.project.key, {
               projectKey: item.project.key,
@@ -250,18 +266,32 @@ export function useFactoryFleetReads(params: {
         if (eligible.length === 1 && singleError) setError(singleError);
       } else {
         const batchResults: FactoryProjectsBatchResult = [];
+        const multiChunk = eligible.length > FACTORY_PROJECTS_BATCH_LIMIT;
+        let succeededChunks = 0;
+        let lastChunkError: unknown;
         for (let start = 0; start < eligible.length; start += FACTORY_PROJECTS_BATCH_LIMIT) {
           const chunk = eligible.slice(start, start + FACTORY_PROJECTS_BATCH_LIMIT);
-          const chunkResults = await readProjectsBatch({
-            projects: chunk.map((project) => ({
-              projectKey: project.key,
-              repository: project.origin?.repository,
-            })),
-            ...(refresh ? { refresh: true } : {}),
-            ...(waitForReviewCoverage !== undefined ? { waitForReviewCoverage } : {}),
-          });
-          if (fleetSeqRef.current !== seq) return false;
-          batchResults.push(...chunkResults);
+          try {
+            const chunkResults = await readProjectsBatch({
+              projects: chunk.map((project) => ({
+                projectKey: project.key,
+                repository: project.origin?.repository,
+              })),
+              ...(refresh ? { refresh: true } : {}),
+              ...(waitForReviewCoverage !== undefined ? { waitForReviewCoverage } : {}),
+            });
+            if (fleetSeqRef.current !== seq) return false;
+            succeededChunks += 1;
+            batchResults.push(...chunkResults);
+          } catch (cause) {
+            if (fleetSeqRef.current !== seq) return false;
+            if (!multiChunk) throw cause;
+            lastChunkError = cause;
+            const message = formatReadError(cause);
+            for (const project of chunk) {
+              batchResults.push({ projectKey: project.key, ok: false, message });
+            }
+          }
         }
         const projectByKey = new Map(eligible.map((project) => [project.key, project]));
         const next = new Map(entriesRef.current);
@@ -273,6 +303,10 @@ export function useFactoryFleetReads(params: {
           const prev = next.get(result.projectKey);
           if (result.ok) {
             if (result.projection.inventory === "observed") anyObserved = true;
+            if (isOlderSameRepoObservation(prev, result.projection)) {
+              if (prev?.error) next.set(result.projectKey, { ...prev, error: undefined });
+              continue;
+            }
             const reconciled = reconcileProjectEntry(prev, result.projection);
             next.set(result.projectKey, {
               projectKey: project.key,
@@ -298,6 +332,9 @@ export function useFactoryFleetReads(params: {
         if (anyObserved) succeededSeqRef.current = seq;
         succeeded = anyObserved && !anyFailed;
         setEntriesByProject(next);
+        if (multiChunk && succeededChunks === 0 && lastChunkError !== undefined) {
+          setError(formatReadError(lastChunkError));
+        }
       }
       return succeeded;
     } catch (cause) {
