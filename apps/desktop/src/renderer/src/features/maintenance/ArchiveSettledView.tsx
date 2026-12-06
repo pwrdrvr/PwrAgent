@@ -413,8 +413,6 @@ function ProjectGroup(props: {
   );
 }
 
-const EMPTY_PENDING: ReadonlySet<number> = new Set();
-
 /**
  * Unlock and Remove for worktrees an Archive Settled run kept because someone
  * else's Git lock holds them. The approval is the lock text the row shows;
@@ -422,7 +420,7 @@ const EMPTY_PENDING: ReadonlySet<number> = new Set();
  */
 type ArchiveSettledUnlock = {
   available: boolean;
-  pending: ReadonlySet<number>;
+  isPending: (order: number) => boolean;
   itemFor: (outcome: ArchiveSettledOutcome) => {
     current: ThreadMaintenanceRunItem;
     resolved?: ThreadMaintenanceRunItem;
@@ -433,6 +431,18 @@ type ArchiveSettledUnlock = {
   ) => void;
 };
 
+/** Prefer a completed removal, then the newer result, then the ledger's row. */
+function newerUnlockItem(
+  ledger: ThreadMaintenanceRunItem | undefined,
+  local: ThreadMaintenanceRunItem | undefined,
+): ThreadMaintenanceRunItem | undefined {
+  if (!ledger) return local;
+  if (!local) return ledger;
+  if (ledger.status === "done") return ledger;
+  if (local.status === "done") return local;
+  return (local.finishedOrder ?? 0) > (ledger.finishedOrder ?? 0) ? local : ledger;
+}
+
 function useArchiveSettledUnlock(
   run: ArchiveSettledRunView | undefined,
   api: Pick<DesktopApi, "removeLockedThreadWorktrees"> | undefined,
@@ -442,64 +452,64 @@ function useArchiveSettledUnlock(
   const runGroups = run?.allGroups;
   const runGroupsRef = useRef(runGroups);
   runGroupsRef.current = runGroups;
-  const [results, setResults] = useState<{
+  // Mutable refs + a version tick keep updates O(1) with no Map/Set cloning,
+  // and guard synchronously against same-tick double-clicks before commit.
+  const localRef = useRef<{
     groups: readonly ArchiveSettledOutcomeGroup[] | undefined;
-    rows: ReadonlyMap<number, ThreadMaintenanceRunItem>;
-  }>(() => ({ groups: runGroups, rows: new Map() }));
-  const [pending, setPending] = useState<{
-    groups: readonly ArchiveSettledOutcomeGroup[] | undefined;
-    orders: ReadonlySet<number>;
-  }>(() => ({ groups: runGroups, orders: new Set() }));
-  // Synchronous guard for double-clicks before React commits state.
-  const inFlightRef = useRef<{
-    groups: readonly ArchiveSettledOutcomeGroup[] | undefined;
-    orders: Set<number>;
-  }>({ groups: runGroups, orders: new Set() });
-  if (inFlightRef.current.groups !== runGroups) {
-    inFlightRef.current = { groups: runGroups, orders: new Set() };
+    rows: Map<number, ThreadMaintenanceRunItem>;
+    pending: Set<number>;
+  }>({ groups: runGroups, rows: new Map(), pending: new Set() });
+  if (localRef.current.groups !== runGroups) {
+    localRef.current = { groups: runGroups, rows: new Map(), pending: new Set() };
   }
+  const [localVersion, setLocalVersion] = useState(0);
 
-  const localRows = results.groups === runGroups ? results.rows : undefined;
-  const localPending = pending.groups === runGroups ? pending.orders : EMPTY_PENDING;
   const runUnlocked = run?.unlocked;
   const runUnlocking = run?.unlocking;
-  const pendingOrders = localPending.size > 0 && runUnlocking && runUnlocking.size > 0
-    ? new Set([...localPending, ...runUnlocking])
-    : localPending.size > 0
-      ? localPending
-      : runUnlocking ?? EMPTY_PENDING;
   const remove = api?.removeLockedThreadWorktrees;
 
+  const isPending = useCallback<ArchiveSettledUnlock["isPending"]>((order) => {
+    void localVersion;
+    return Boolean(runUnlocking?.has(order))
+      || (localRef.current.groups === runGroups && localRef.current.pending.has(order));
+  }, [localVersion, runGroups, runUnlocking]);
+
   const itemFor = useCallback<ArchiveSettledUnlock["itemFor"]>((outcome) => {
-    const resolved = localRows?.get(outcome.order) ?? runUnlocked?.get(outcome.order);
+    void localVersion;
+    const local = localRef.current.groups === runGroups ? localRef.current.rows.get(outcome.order) : undefined;
+    const resolved = newerUnlockItem(runUnlocked?.get(outcome.order), local);
     return resolved ? { current: resolved, resolved } : { current: outcomeAsMaintenanceItem(outcome) };
-  }, [localRows, runUnlocked]);
+  }, [localVersion, runGroups, runUnlocked]);
 
   const start = useCallback<ArchiveSettledUnlock["start"]>((outcome, current) => {
     if (!remove || !runGroups) return;
     if (runUnlocking?.has(outcome.order)) return;
-    if (inFlightRef.current.groups === runGroups && inFlightRef.current.orders.has(outcome.order)) return;
-    if ((localRows?.get(outcome.order) ?? runUnlocked?.get(outcome.order))?.status === "done") return;
+    const local = localRef.current.groups === runGroups ? localRef.current : undefined;
+    if (local?.pending.has(outcome.order)) return;
+    if (newerUnlockItem(runUnlocked?.get(outcome.order), local?.rows.get(outcome.order))?.status === "done") return;
     if (startUnlock && !startUnlock(outcome.order, runGroups)) return;
-    if (inFlightRef.current.groups !== runGroups) {
-      inFlightRef.current = { groups: runGroups, orders: new Set() };
+    if (localRef.current.groups !== runGroups) {
+      localRef.current = { groups: runGroups, rows: new Map(), pending: new Set() };
     }
-    inFlightRef.current.orders.add(outcome.order);
-    setPending((prev) => {
-      const next = new Set(prev.groups === runGroups ? prev.orders : []);
-      next.add(outcome.order);
-      return { groups: runGroups, orders: next };
-    });
+    const localState = localRef.current;
+    localState.pending.add(outcome.order);
+    setLocalVersion((version) => version + 1);
     const federationTarget = outcome.federationTarget ?? readRendererFederationTarget();
-    void remove({
-      ...(federationTarget ? { federationTarget } : {}),
-      worktrees: [{
-        backend: current.backend as AppServerBackendKind,
-        threadId: current.threadId,
-        worktreePath: current.path,
-        approvedLockReason: current.lockReason,
-      }],
-    })
+    let call: Promise<Awaited<ReturnType<typeof remove>>>;
+    try {
+      call = Promise.resolve(remove({
+        ...(federationTarget ? { federationTarget } : {}),
+        worktrees: [{
+          backend: current.backend as AppServerBackendKind,
+          threadId: current.threadId,
+          worktreePath: current.path,
+          approvedLockReason: current.lockReason,
+        }],
+      }));
+    } catch (error) {
+      call = Promise.reject(error);
+    }
+    void call
       .then(
         ({ results: replies }) => replies[0] ?? { status: "error" as const, message: "No result came back." },
         (error: unknown) => ({
@@ -508,26 +518,19 @@ function useArchiveSettledUnlock(
         }),
       )
       .then((response) => {
-        const nextItem = itemAfterUnlockAndRemove(current, response, outcome.order, Date.now());
-        if (inFlightRef.current.groups === runGroups) inFlightRef.current.orders.delete(outcome.order);
+        const nextOrder = (current.finishedOrder ?? 0) + 1;
+        const nextItem = itemAfterUnlockAndRemove(current, response, nextOrder, Date.now());
+        localState.pending.delete(outcome.order);
+        if (localState.rows.get(outcome.order)?.status !== "done") {
+          localState.rows.set(outcome.order, nextItem);
+        }
         recordUnlock?.(outcome.order, nextItem, runGroups);
         if (runGroupsRef.current !== runGroups) return;
-        setResults((prev) => {
-          if (prev.groups === runGroups && prev.rows.get(outcome.order)?.status === "done") return prev;
-          const next = new Map(prev.groups === runGroups ? prev.rows : []);
-          next.set(outcome.order, nextItem);
-          return { groups: runGroups, rows: next };
-        });
-        setPending((prev) => {
-          if (prev.groups !== runGroups) return prev;
-          const next = new Set(prev.orders);
-          next.delete(outcome.order);
-          return { groups: runGroups, orders: next };
-        });
+        setLocalVersion((version) => version + 1);
       });
-  }, [localRows, recordUnlock, remove, runGroups, runUnlocked, runUnlocking, startUnlock]);
+  }, [recordUnlock, remove, runGroups, runUnlocked, runUnlocking, startUnlock]);
 
-  return { available: Boolean(remove) && Boolean(run?.finished), pending: pendingOrders, itemFor, start };
+  return { available: Boolean(remove) && Boolean(run?.finished), isPending, itemFor, start };
 }
 
 /** Kept and failed threads, grouped by reason, closed until opened. A count
@@ -615,7 +618,7 @@ function OutcomeRow(props: {
     ? unlock.itemFor(item)
     : { current: outcomeAsMaintenanceItem(item), resolved: undefined };
   const unlockable = unlock?.available && offersUnlockAndRemove(current) ? current : undefined;
-  const unlocking = unlockable ? unlock!.pending.has(item.order) : false;
+  const unlocking = unlockable ? unlock!.isPending(item.order) : false;
   const showPath = Boolean(item.worktreePath && (item.locked || resolved));
   return (
     <li className="archive-settled__item" title={item.worktreePath}>

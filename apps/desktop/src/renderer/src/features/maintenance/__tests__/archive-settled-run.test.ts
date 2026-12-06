@@ -211,6 +211,61 @@ describe("ArchiveSettledLedger view cost", () => {
     expect(ledger.view().groups[0]).toMatchObject({ reason: "Reason 99.", count: 2 });
   });
 
+  it("keeps view() work O(1) per unlock rather than copying O(k^2) Map/Set entries", () => {
+    const measure = (k: number) => {
+      const ledger = new ArchiveSettledLedger(k);
+      for (let i = 0; i < k; i += 1) {
+        ledger.archived({ id: `t${i}`, source: "codex", title: `Thread ${i}` }, {
+          key: `codex:t${i}`,
+          cleanupPending: false,
+          cleanup: [{
+            removedWorktree: false,
+            deletedBranch: false,
+            worktreePath: `/contrived/w/${i}`,
+            skippedReason: "Locked worktree",
+            kept: { reason: "worktree-locked", worktreePath: `/contrived/w/${i}`, lockReason: "release prep" },
+          }],
+        });
+      }
+      ledger.finishArchiving();
+      const outcomes = allOutcomes(ledger.view());
+      const origMap = globalThis.Map;
+      const origSet = globalThis.Set;
+      let copied = 0;
+      class CountingMap<K, V> extends origMap<K, V> {
+        constructor(iterable?: Iterable<readonly [K, V]> | null) {
+          super(iterable as never);
+          if (iterable) copied += this.size;
+        }
+      }
+      class CountingSet<T> extends origSet<T> {
+        constructor(iterable?: Iterable<T> | null) {
+          super(iterable as never);
+          if (iterable) copied += this.size;
+        }
+      }
+      globalThis.Map = CountingMap as unknown as typeof Map;
+      globalThis.Set = CountingSet as unknown as typeof Set;
+      try {
+        for (let i = 0; i < k; i += 1) {
+          const outcome = outcomes[i]!;
+          ledger.startUnlock(outcome.order);
+          ledger.view();
+          const next = itemAfterUnlockAndRemove(outcomeAsMaintenanceItem(outcome), {
+            status: "removed", worktreePath: outcome.worktreePath!,
+          }, i + 1, 1000 + i);
+          ledger.recordUnlock(outcome.order, next);
+          ledger.view();
+        }
+      } finally {
+        globalThis.Map = origMap;
+        globalThis.Set = origSet;
+      }
+      return copied;
+    };
+    expect({ small: measure(50), large: measure(200) }).toEqual({ small: 0, large: 0 });
+  });
+
   it("keeps the largest groups as counts change, whatever order reasons arrive in", () => {
     // Enough entries and reasons to overflow the cap, so a reason arriving
     // late and growing has to be promoted past an earlier, smaller one.

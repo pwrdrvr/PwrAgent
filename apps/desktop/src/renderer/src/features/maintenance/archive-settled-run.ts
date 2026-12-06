@@ -33,6 +33,18 @@ export type ArchiveSettledOutcomeGroup = {
   items: readonly ArchiveSettledOutcome[];
 };
 
+/** O(1) read-only view of unlock outcomes by arrival `order`. */
+export type ArchiveSettledUnlockLookup = {
+  readonly size: number;
+  get(order: number): ThreadMaintenanceRunItem | undefined;
+};
+
+/** O(1) read-only view of in-flight unlock orders. */
+export type ArchiveSettledUnlockingLookup = {
+  readonly size: number;
+  has(order: number): boolean;
+};
+
 /** The run as its views draw it. */
 export type ArchiveSettledRunView = {
   /** Threads the run set out to archive. */
@@ -63,13 +75,13 @@ export type ArchiveSettledRunView = {
    * for Copy, which walks the whole run once. */
   allGroups: readonly ArchiveSettledOutcomeGroup[];
   /** Rows acted on via Unlock and Remove, keyed by outcome `order`. */
-  unlocked?: ReadonlyMap<number, ThreadMaintenanceRunItem>;
+  unlocked?: ArchiveSettledUnlockLookup;
   /** Outcome orders with an Unlock and Remove request currently in flight. */
-  unlocking?: ReadonlySet<number>;
+  unlocking?: ArchiveSettledUnlockingLookup;
 };
 
-const EMPTY_UNLOCKED: ReadonlyMap<number, ThreadMaintenanceRunItem> = new Map();
-const EMPTY_UNLOCKING: ReadonlySet<number> = new Set();
+const EMPTY_UNLOCKED: ArchiveSettledUnlockLookup = { size: 0, get: () => undefined };
+const EMPTY_UNLOCKING: ArchiveSettledUnlockingLookup = { size: 0, has: () => false };
 
 /** Groups a view carries. Reasons are usually a handful; when each thread
  * fails differently, the rest are counted, not drawn. */
@@ -109,6 +121,9 @@ export class ArchiveSettledLedger {
   private readonly lockedOrders = new Set<number>();
   private readonly pendingUnlocks = new Set<number>();
   private readonly unlocked = new Map<number, ThreadMaintenanceRunItem>();
+  private unlockedView: ArchiveSettledUnlockLookup = EMPTY_UNLOCKED;
+  private unlockingView: ArchiveSettledUnlockingLookup = EMPTY_UNLOCKING;
+  private removedUnlockCount = 0;
   private outcomeCount = 0;
   private keptCount = 0;
   private archivingDone = false;
@@ -173,24 +188,27 @@ export class ArchiveSettledLedger {
     if (!this.lockedOrders.has(order) || this.pendingUnlocks.has(order)) return false;
     if (this.unlocked.get(order)?.status === "done") return false;
     this.pendingUnlocks.add(order);
+    this.unlockingView = { size: this.pendingUnlocks.size, has: (key) => this.pendingUnlocks.has(key) };
     return true;
   }
 
   /** Record the result of Unlock and Remove for one locked outcome row. */
   recordUnlock(order: number, item: ThreadMaintenanceRunItem): void {
-    this.pendingUnlocks.delete(order);
+    if (this.pendingUnlocks.delete(order)) {
+      this.unlockingView = this.pendingUnlocks.size > 0
+        ? { size: this.pendingUnlocks.size, has: (key) => this.pendingUnlocks.has(key) }
+        : EMPTY_UNLOCKING;
+    }
     if (!this.lockedOrders.has(order)) return;
     if (this.unlocked.get(order)?.status === "done") return;
+    if (item.status === "done") this.removedUnlockCount += 1;
     this.unlocked.set(order, item);
+    this.unlockedView = { size: this.unlocked.size, get: (key) => this.unlocked.get(key) };
   }
 
   view(): ArchiveSettledRunView {
     const archived = this.archivedKeys.size;
     const failed = this.failedKeys.size;
-    let removedUnlocks = 0;
-    for (const item of this.unlocked.values()) {
-      if (item.status === "done") removedUnlocks += 1;
-    }
     return {
       total: this.total,
       archived,
@@ -201,15 +219,15 @@ export class ArchiveSettledLedger {
       stopRequested: this.stopRequested,
       finished: this.archivingDone && this.pending.size === 0,
       notArchived: this.archivingDone ? Math.max(0, this.total - archived - failed) : 0,
-      kept: Math.max(0, this.keptCount - removedUnlocks),
+      kept: Math.max(0, this.keptCount - this.removedUnlockCount),
       groups: this.top.map(({ kind, reason, items, count }) => ({ kind, reason, count, items })),
       otherGroups: {
         groups: this.groupList.length - this.top.length,
         outcomes: this.outcomeCount - this.top.reduce((sum, group) => sum + group.count, 0),
       },
       allGroups: this.groupList,
-      unlocked: this.unlocked.size > 0 ? new Map(this.unlocked) : EMPTY_UNLOCKED,
-      unlocking: this.pendingUnlocks.size > 0 ? new Set(this.pendingUnlocks) : EMPTY_UNLOCKING,
+      unlocked: this.unlockedView,
+      unlocking: this.unlockingView,
     };
   }
 

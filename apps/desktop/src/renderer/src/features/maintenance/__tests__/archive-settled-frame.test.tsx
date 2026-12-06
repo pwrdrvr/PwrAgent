@@ -388,4 +388,44 @@ describe("Unlock and Remove in Archive Settled outcomes", () => {
     expect(reopened.queryByRole("button", { name: /Unlock and remove/i })).toBeNull();
     expect(reopened.queryByText(/1 kept/)).toBeNull();
   });
+
+  it("prefers a newer ledger Removed state over a stale local relocked result", async () => {
+    const ledger = lockedLedger({ includeSnapshotLimit: false });
+    const desktopApi = makeUnlockApi(async () => ({
+      status: "kept",
+      worktreePath: "/contrived/worktrees/mxb3/harbor",
+      reason: "Locked worktree",
+      kept: { reason: "worktree-locked", worktreePath: "/contrived/worktrees/mxb3/harbor", lockReason: "hotfix in progress" },
+    }));
+    const state = (run = ledger.view()): ArchiveSettledState => ({
+      phase: "running",
+      scope: { option: ARCHIVE_SETTLED_AGE_OPTIONS[1]!, directories: [PROJECT], project: PROJECT },
+      projects: [],
+      selected: new Set(),
+      run,
+    });
+    const view = render(
+      <ArchiveSettledFrame dialogRef={() => {}} compact controller={controller(state())} directories={[PROJECT]}
+        defaultProject={PROJECT} desktopApi={desktopApi} onClose={vi.fn()} />,
+    );
+    const dialogEl = within(view.getByRole("dialog"));
+    fireEvent.click(dialogEl.getByRole("button", { name: /Git has it locked: release prep/ }));
+    await act(async () => {
+      fireEvent.click(dialogEl.getByRole("button", { name: "Unlock and remove MCP bearer token stored flag" }));
+    });
+    await dialogEl.findByText("hotfix in progress");
+
+    // Another surface records a completed removal on the shared ledger.
+    ledger.recordUnlock(0, {
+      itemId: "0", step: "threads", action: "removeCheckout", object: "MCP bearer token stored flag",
+      backend: "codex", threadId: "t-locked", path: "/contrived/worktrees/mxb3/harbor",
+      status: "done", finishedOrder: 2, finishedAt: Date.now(),
+    });
+    view.rerender(
+      <ArchiveSettledFrame dialogRef={() => {}} compact controller={controller(state())} directories={[PROJECT]}
+        defaultProject={PROJECT} desktopApi={desktopApi} onClose={vi.fn()} />,
+    );
+    expect(dialogEl.getByText("Removed")).toBeInTheDocument();
+    expect(dialogEl.queryByRole("button", { name: /Unlock and remove/i })).toBeNull();
+  });
 });
