@@ -2,13 +2,14 @@ import { isRecordedTranscriptAppend, transcriptArrayView } from "./transcript-ap
 import type {
   AppServerReadThreadResponse,
   AppServerThreadActivityDetail,
+  AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadMessage,
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import { applyCorrespondenceRevision, isCorrespondenceEntry } from "./transcript-correspondence";
-import { mergeDetailOutputFiles } from "../features/thread-detail/thread-output-files";
+import { mergeDetailOutputFiles } from "../features/thread-detail/live-transcript-activity";
 import { isTurnAnswer, lateWorkBelongsAboveAnswer } from "../features/thread-detail/turn-answer-placement";
 import {
   addTranscriptReviewSegmentToIndex,
@@ -34,6 +35,7 @@ export type TranscriptHistoryPage = {
 };
 
 export type LoadedTranscriptHistory = {
+  activityRevision: number;
   entryCount: number;
   messageCount: number;
   newestPage?: TranscriptHistoryPage;
@@ -78,6 +80,8 @@ export type TranscriptHistoryIndex = {
   retainedEntryPlacements: Map<string, CachedRetainedEntryPlacement>;
   review: TranscriptReviewHistoryIndex;
   turnPages: Map<string, TranscriptHistoryTurnPage[]>;
+  /** Built only for turns that receive a file after archival. */
+  fileCallLocations: Map<string, Map<string, { row: AppServerThreadActivityEntry; position: number }>>;
 };
 
 export function createTranscriptHistoryIndex(): TranscriptHistoryIndex {
@@ -96,6 +100,7 @@ export function createTranscriptHistoryIndex(): TranscriptHistoryIndex {
     retainedEntryPlacements: new Map(),
     review: createTranscriptReviewHistoryIndex(),
     turnPages: new Map(),
+    fileCallLocations: new Map(),
   };
 }
 
@@ -112,21 +117,34 @@ export function reviseArchivedOutputFiles(
   turnId: string,
   detail: AppServerThreadActivityDetail,
 ): LoadedTranscriptHistory | undefined {
-  for (const { page, entryIndexes } of index.turnPages.get(turnId) ?? []) {
-    for (const position of entryIndexes) {
-      const original = page.entries[position]!;
-      if (original.type !== "activity") continue;
-      const previous = index.warmEntryOverrides.get(original.id);
-      const row = previous?.value ?? original;
-      if (row.type !== "activity" || !row.details.some((item) => item.id === detail.id && item.status === "completed")) continue;
-      const revised = mergeDetailOutputFiles(row, detail);
-      if (revised !== row) {
-        index.warmEntryOverrides.set(row.id, { value: revised, previous, version: ++index.warmRevisionVersion });
-        index.activityRevision++;
+  const pages = index.turnPages.get(turnId);
+  if (!pages) return;
+  let locations = index.fileCallLocations.get(turnId);
+  if (!locations) {
+    locations = new Map();
+    for (const { page, entryIndexes } of pages) {
+      for (const entryIndex of entryIndexes) {
+        const original = page.entries[entryIndex]!;
+        const row = index.warmEntryOverrides.get(original.id)?.value ?? original;
+        if (row.type !== "activity") continue;
+        for (const [position, item] of row.details.entries()) {
+          if (!locations.has(item.id)) locations.set(item.id, { row, position });
+        }
       }
-      return { ...history };
     }
+    index.fileCallLocations.set(turnId, locations);
   }
+  const location = locations.get(detail.id);
+  if (!location) return;
+  const previous = index.warmEntryOverrides.get(location.row.id);
+  const row = previous?.value ?? location.row;
+  if (row.type !== "activity" || row.turn?.id !== turnId || row.details[location.position]?.id !== detail.id) return;
+  const revised = mergeDetailOutputFiles(row, detail, location.position);
+  if (revised !== row) {
+    index.warmEntryOverrides.set(row.id, { value: revised, previous, version: ++index.warmRevisionVersion });
+    index.activityRevision++;
+  }
+  return history.activityRevision === index.activityRevision ? history : { ...history, activityRevision: index.activityRevision };
 }
 
 function messagesForEntries(
@@ -201,7 +219,12 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
         return applyCorrespondenceRevision(latest?.type === "message" ? latest : original, entry, true);
       });
       for (const entry of updated) {
-        if (entry.type === "activity") params.index.activityRevision++;
+        if (entry.type === "activity") {
+          params.index.activityRevision++;
+          // An owner revision can regroup or reorder calls in this turn.
+          if (entry.turn?.id) params.index.fileCallLocations.delete(entry.turn.id);
+          else params.index.fileCallLocations.clear();
+        }
         params.index.warmEntryIds.add(entry.id);
         const entries = params.index.warmEntryOverrides;
         entries.set(entry.id, { value: entry, version, previous: entries.get(entry.id) });
@@ -304,6 +327,7 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       entryIndexesByTurn.set(turnId, entryIndexes);
     });
     for (const [turnId, entryIndexes] of entryIndexesByTurn) {
+      params.index.fileCallLocations.delete(turnId);
       const turnPages = params.index.turnPages.get(turnId) ?? [];
       // The insertion helper visits the oldest page first.
       if (position === "newer") turnPages.unshift({ entryIndexes, page });
@@ -313,6 +337,7 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
   }
 
   return {
+    activityRevision: params.index.activityRevision,
     entryCount: previousEntryCount + entries.length,
     messageCount: previousMessageCount + messages.length,
     newestPage,

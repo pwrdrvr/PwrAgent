@@ -1,6 +1,4 @@
 import type {
-  AppServerThreadActivityDetail,
-  AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadOutputFile,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -21,24 +19,6 @@ export function outputFileKey(file: AppServerThreadOutputFile): string {
   return file.kind === "resource"
     ? JSON.stringify([file.kind, file.server, file.sourceKey ?? file.connectionId, file.uri])
     : JSON.stringify([file.kind, file.documentId]);
-}
-
-/** Preserve the hydrated row and its sibling calls when only the returned files arrive late. */
-export function mergeDetailOutputFiles(row: AppServerThreadActivityEntry, detail: AppServerThreadActivityDetail) {
-  if (!detail.outputFiles?.length || detail.status !== "completed") return row;
-  const index = row.details.findIndex((item) => item.id === detail.id && item.status === "completed");
-  if (index < 0) return row;
-  const previous = row.details[index]!;
-  const files = new Map(previous.outputFiles?.map((file) => [outputFileKey(file), file]));
-  const initialSize = files.size;
-  for (const file of detail.outputFiles) {
-    const key = outputFileKey(file);
-    if (!files.has(key)) files.set(key, file);
-  }
-  if (files.size === initialSize) return row;
-  const details = row.details.slice();
-  details[index] = { ...previous, outputFiles: [...files.values()] };
-  return { ...row, details };
 }
 
 export function hasOutputFiles(entry: AppServerThreadEntry): boolean {

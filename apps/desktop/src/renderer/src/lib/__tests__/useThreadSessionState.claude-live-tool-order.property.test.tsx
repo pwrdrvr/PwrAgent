@@ -614,33 +614,66 @@ it("keeps a running Claude turn's tools in emission order around its commentary"
   await fc.assert(fc.asyncProperty(scenario, replay), { numRuns: 5 });
 });
 
-it.each([false, true])("revises the hydrated call when its output files arrive after completion (paged %s)", async (paged) => {
+type ToolStatus = "in_progress" | "completed";
+
+async function replayFileCompletions(paged: boolean, statuses: ToolStatus[], deliveries: number[]) {
   const sim = new ClaudeThreadSimulation(paged);
   sim.seedCompletedTurn("old");
-  const older = sim.read();
+  const snapshot = () => {
+    const response = sim.read();
+    for (const entry of response.replay.entries) {
+      if (entry.id !== "old-tool" || entry.type !== "activity") continue;
+      entry.status = statuses.includes("in_progress") ? "in_progress" : "completed";
+      entry.details = statuses.map((status, i) => ({
+        id: `call-${i}`, kind: "command", label: `Report ${i}`, status,
+        command: { source: "tool", displayCommand: `reports/generate(${i})`, output: "Accepted" },
+      }));
+    }
+    return response;
+  };
+  const older = snapshot();
   sim.seedCompletedTurn("new");
   const desktopApi: DesktopApi = {
     onAgentEvent: (listener) => { sim.emit = listener; return () => undefined; },
-    readThread: async (request) => request.before ? older : sim.read(),
+    readThread: async (request) => request.before ? older : snapshot(),
   };
   const thread = buildThread(sim.now);
   const { result, unmount } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+  const received = new Set<number>();
+  const file = (i: number) => ({ kind: "resource", server: "reports", uri: `reports:${i}`, name: `Report ${i}` });
   try {
     await waitFor(() => expect(result.current.entries.some((entry) => entry.id === "new-tool")).toBe(true));
     if (paged) await act(() => result.current.loadOlder());
     await waitFor(() => expect(result.current.entries.some((entry) => entry.id === "old-tool")).toBe(true));
-    const files = [{ kind: "resource", server: "reports", uri: "reports:1", name: "Forecast" }];
-    const event = { backend: "claude", notification: { method: "item/completed", params: {
-      threadId: thread.id, turnId: "old", item: { id: "old-tool", type: "dynamicToolCall",
-        status: "completed", toolName: "reports/generate", outputFiles: files },
-    } } } as AgentEvent;
-    for (let delivery = 0; delivery < 2; delivery++) {
+    for (const i of deliveries) {
+      const event = { backend: "claude", notification: { method: "item/completed", params: {
+        threadId: thread.id, turnId: "old", item: { id: `call-${i}`, type: "dynamicToolCall",
+          status: "completed", toolName: "reports/generate", outputFiles: [file(i)],
+          contentItems: [{ type: "inputText", text: `Accepted\n\nReady ${i}` }] },
+      } } } as AgentEvent;
       await act(async () => sim.emit(event));
+      received.add(i);
       const rows = result.current.entries.filter((entry) =>
-        entry.type === "activity" && entry.details.some((detail) => detail.id === "old-tool"));
-      expect(rows).toMatchObject([{ id: "old-tool", turn: { id: "old" }, details: [{ outputFiles: files }] }]);
+        entry.type === "activity" && entry.details.some((detail) => detail.id.startsWith("call-")));
+      expect(rows).toMatchObject([{ id: "old-tool", turn: { id: "old" },
+        status: statuses.some((status, j) => status === "in_progress" && !received.has(j)) ? "in_progress" : "completed",
+        details: statuses.map((status, j) => ({
+          id: `call-${j}`, label: `Report ${j}`, status: received.has(j) ? "completed" : status,
+          command: { displayCommand: `reports/generate(${j})`, output: received.has(j) ? `Accepted\n\nReady ${j}` : "Accepted" },
+          ...(received.has(j) ? { outputFiles: [file(j)] } : {}),
+        })),
+      }]);
     }
   } finally {
     unmount();
   }
-});
+}
+
+it.each([false, true])("revises the hydrated call when its output files arrive after completion (paged %s)", (paged) =>
+  replayFileCompletions(paged, ["completed"], [0, 0]));
+
+it("settles a running placeholder when a late file reaches an open viewer", () =>
+  replayFileCompletions(false, ["in_progress"], [0]));
+
+it("settles parked calls in their archived group in delivery order", () =>
+  replayFileCompletions(true, ["in_progress", "in_progress"], [1, 0, 1]));

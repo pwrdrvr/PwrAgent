@@ -74,7 +74,6 @@ import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/t
 import type { DesktopApi } from "./desktop-api";
 import { readRendererFederationTarget } from "./federation-window";
 import { isPendingEntryId } from "./pending-entry-id";
-import { mergeDetailOutputFiles } from "../features/thread-detail/thread-output-files";
 import { isPendingCodexBrowserCompletion } from "../features/thread-detail/codex-browser-completion";
 import {
   agentEventThreadIdentityKey,
@@ -104,6 +103,7 @@ import {
   formatChangedFileSummary,
   getNotificationItem,
   mergeActivityDetails,
+  mergeDetailOutputFiles,
   parseFileChangeOutput,
   readRendererSequence,
   summarizeActivityStatus,
@@ -2307,8 +2307,8 @@ function pruneOptimisticEntries(
       && !isEntryNewerThanHydratedTranscript(entry, latestResponseCreatedAt)
     );
   };
-  // A completed call can receive files after the snapshot that acknowledged
-  // its status. Carry just those files onto the current hydrated row.
+  // A parked call can finish after its group was hydrated. Keep its original slot.
+  const mergedFileDetails = new Set<AppServerThreadActivityDetail>();
   const fileRevisions = new Map<string, AppServerThreadActivityEntry>();
   for (const entry of optimisticEntries) {
     if (entry.type !== "activity") continue;
@@ -2318,7 +2318,10 @@ function pruneOptimisticEntries(
       if (!match) continue;
       const row = fileRevisions.get(match.id) ?? match;
       const revised = mergeDetailOutputFiles(row, detail);
-      if (revised !== row) fileRevisions.set(row.id, revised);
+      if (revised !== row) {
+        fileRevisions.set(row.id, revised);
+        mergedFileDetails.add(detail);
+      }
     }
   }
   const retained = optimisticEntries.map((entry) => {
@@ -2330,11 +2333,11 @@ function pruneOptimisticEntries(
     // both the replay row and the live row.
     const acknowledged = completedReplayToolDetails(response.replay.entries)
       .get(entry.turn?.id ?? "");
-    if (!acknowledged) {
+    if (!acknowledged && !mergedFileDetails.size) {
       return entry;
     }
     const details = entry.details.filter((detail) =>
-      detail.status !== "completed" || !acknowledged.has(detail.id)
+      detail.status !== "completed" || (!acknowledged?.has(detail.id) && !mergedFileDetails.has(detail))
     );
     return details.length === entry.details.length ? entry : {
       ...entry,
@@ -10079,6 +10082,7 @@ export function useThreadSessionState(params: {
               const warmRows = current.response && getReplayActivityIndex(current.response.replay.entries).byDetailId.get(detail.id);
               if (!warmRows?.some((row) => row.turn?.id === turn.id)) {
                 const revised = reviseArchivedOutputFiles(current.loadedHistory, historyIndex, turn.id, detail);
+                if (revised === current.loadedHistory) return current;
                 if (revised) return { ...current, loadedHistory: revised, lastTouchedAt: nextLastTouchedAt };
               }
             }
