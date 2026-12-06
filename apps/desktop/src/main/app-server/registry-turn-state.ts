@@ -189,6 +189,12 @@ export class RegistryTurnState {
       : this.otherProviderTurnsByThread.has(buildThreadIdentityKey(backend, threadId));
   }
 
+  hasOtherRegisteredCodexTurn(threadId: string, turnId: string): boolean {
+    return this.codex(threadId).turns.some(
+      (turn) => turn.phase === "announced" && turn.turnId !== turnId,
+    );
+  }
+
   /** Threads with a registered turn or an active status reported by Codex, in no particular order. */
   *threadsWithObservedTurns(): Iterable<Pick<TurnIdentity, "backend" | "threadId">> {
     for (const [threadId, state] of this.activities) {

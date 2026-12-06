@@ -4185,6 +4185,7 @@ function DesktopAppShell(props: {
         ),
         activeFederationOwnerLabel,
         activeFederationTarget,
+        activeTurnConfirmed: session.activeTurnConfirmed,
         activeTurnId: session.activeTurnId,
         activeTurnStartedAt: session.activeTurnStartedAt,
         terminals,

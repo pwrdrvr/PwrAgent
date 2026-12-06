@@ -538,6 +538,7 @@ export type { ComposerReviewSetup } from "./useReviewCardStart";
 export type ComposerProps = {
   codexSkillProfiles?: readonly CodexSkillProfile[];
   onOpenCodexSkillProfiles?: () => void;
+  activeTurnConfirmed?: boolean;
   activeTurnId?: string;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
@@ -3696,7 +3697,9 @@ function useComposerController(props: ComposerProps) {
     const inputWrapRef = useRef<HTMLDivElement>(null);
     const autocompleteListRef = useRef<HTMLDivElement>(null);
     const activeTurnIdRef = useRef<string | undefined>(props.activeTurnId);
-    const confirmedActiveTurnIdRef = useRef<string | undefined>(undefined);
+    const confirmedActiveTurnIdRef = useRef<string | undefined>(
+      props.activeTurnConfirmed ? props.activeTurnId : undefined,
+    );
     const terminalTurnKeysRef = useRef(new Set<string>());
     // Queued rows with an owner-side Edit or Delete in flight. A second click
     // would cancel an entry the first already took and report it as no longer
@@ -6191,7 +6194,7 @@ function useComposerController(props: ComposerProps) {
   };
   const updateActiveTurnId = (
     nextTurnId?: string,
-    options?: { review?: boolean },
+    options?: { confirmed?: boolean; review?: boolean },
   ): boolean => {
     if (nextTurnId && terminalTurnKeysRef.current.has(`${composerScopeKey}:${nextTurnId}`)) {
       return false;
@@ -6201,7 +6204,11 @@ function useComposerController(props: ComposerProps) {
     } else if (!nextTurnId || activeReviewTurnIdRef.current !== nextTurnId) {
       activeReviewTurnIdRef.current = undefined;
     }
-    if (!nextTurnId || confirmedActiveTurnIdRef.current !== nextTurnId) {
+    if (!nextTurnId) {
+      confirmedActiveTurnIdRef.current = undefined;
+    } else if (options?.confirmed) {
+      confirmedActiveTurnIdRef.current = nextTurnId;
+    } else if (confirmedActiveTurnIdRef.current !== nextTurnId) {
       confirmedActiveTurnIdRef.current = undefined;
     }
     activeTurnIdRef.current = nextTurnId;
@@ -7324,7 +7331,9 @@ function useComposerController(props: ComposerProps) {
   }, [composerScopeKey]);
 
   useEffect(() => {
-    updateActiveTurnId(props.activeTurnId);
+    updateActiveTurnId(props.activeTurnId, {
+      confirmed: Boolean(props.activeTurnId && props.activeTurnConfirmed),
+    });
 
     if (!props.activeTurnId) {
       updateSending(false);
@@ -7332,7 +7341,7 @@ function useComposerController(props: ComposerProps) {
       setSteering(false);
       steeringRequestIdRef.current = undefined;
     }
-  }, [props.activeTurnId]);
+  }, [composerScopeKey, props.activeTurnConfirmed, props.activeTurnId]);
 
   useEffect(() => {
     if (!props.desktopApi?.onAgentEvent || !props.thread) {

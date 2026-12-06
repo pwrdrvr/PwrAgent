@@ -15427,6 +15427,23 @@ export class DesktopBackendRegistry {
     if (output.length === 0) {
       return;
     }
+    const activeTurn = this.getActiveTurnForThread({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    if (activeTurn && activeTurn.turnId !== params.turnId) {
+      return;
+    }
+    if (params.backend === "codex" && !activeTurn) {
+      const pendingTurnId = this.context.turnState.pendingStartedTurnId(params.threadId);
+      if (
+        this.threadHasActiveTurn(params.threadId, "codex")
+        || this.context.turnState.hasOtherRegisteredCodexTurn(params.threadId, params.turnId)
+        || (pendingTurnId !== undefined && pendingTurnId !== params.turnId)
+      ) {
+        return;
+      }
+    }
 
     await this.emit({
       backend: params.backend,
@@ -27461,6 +27478,15 @@ export class DesktopBackendRegistry {
             event.notification.params.threadId,
           );
         }
+        // Recheck after post-status awaits: a newer Codex turn can start while
+        // branch adoption or mode flushing suspends, advancing the lifecycle
+        // watermark past this stale status before queue release or fan-out.
+        if (
+          delivery.codexStatusSequence !== undefined
+          && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(threadId)
+        ) {
+          return statusType !== "systemError" || hasActiveCodexReviewTurn ? false : undefined;
+        }
       }
       if (hasActiveCodexReviewTurn) {
         // Codex review/start currently returns the real review turn id, then
@@ -27579,6 +27605,16 @@ export class DesktopBackendRegistry {
   }
 
   private async observeTurnListeners(delivery: TurnEventDelivery): Promise<void> {
+    const { event } = delivery;
+    if (
+      event.backend === "codex"
+      && event.notification.method === "thread/status/changed"
+      && delivery.codexStatusSequence !== undefined
+      && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(event.notification.params.threadId)
+      && readStatusType(event.notification.params.status) !== "systemError"
+    ) {
+      return;
+    }
     delivery.event = { ...delivery.event, navigationDirectoryScope: this.navigationDirectoryScope.forEvent(delivery.event) };
     await this.emitToListeners(delivery.event);
   }

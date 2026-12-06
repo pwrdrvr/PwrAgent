@@ -768,6 +768,7 @@ export type ThreadViewProps = {
   emptyTitle?: string;
   activeFederationOwnerLabel?: string;
   activeFederationTarget?: FederationRemoteTarget;
+  activeTurnConfirmed?: boolean;
   activeTurnId?: string;
   activeTurnStartedAt?: number;
   /**
@@ -3218,6 +3219,7 @@ export function ThreadView(props: ThreadViewProps) {
           pickingDirectory: props.pickingDirectory,
         }
       : {
+          activeTurnConfirmed: props.activeTurnConfirmed,
           activeTurnId: props.activeTurnId,
           addOptimisticReviewEntry: props.addOptimisticReviewEntry,
           bindOptimisticReviewEntryToTurn: props.bindOptimisticReviewEntryToTurn,
