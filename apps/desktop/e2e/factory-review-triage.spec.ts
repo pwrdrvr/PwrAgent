@@ -37,11 +37,12 @@ const REPO = {
 };
 
 const POLICY: FactoryPolicy = {
+  policySource: "local",
   source: {
     ref: "refs/remotes/origin/main",
     commitOid: BASE_OID,
     path: ".pwragent/factory.toml",
-    found: true,
+    found: false,
   },
   autopilot: {
     mode: "semi_auto",
@@ -413,7 +414,16 @@ async function serveReviewTriageBoard(electronApp: ElectronApplication) {
 
         ipcMain.removeHandler(input.autopilotChannel);
         let currentPolicy = input.policy;
-        ipcMain.handle(input.autopilotChannel, (_event, command: { action?: string; projectKey?: string; patch?: { autopilotMode?: "off" | "observe" | "semi_auto"; riskRouting?: { allowLowRiskFastPath?: boolean; allowGithubApprovedReady?: boolean }; preferredBackend?: string } }): FactoryAutopilotProjectSnapshot => {
+        ipcMain.handle(input.autopilotChannel, (_event, command: {
+          action?: string;
+          projectKey?: string;
+          patch?: {
+            autopilotMode?: "off" | "observe" | "semi_auto";
+            riskRouting?: { allowLowRiskFastPath?: boolean; allowGithubApprovedReady?: boolean };
+            reviewPolicy?: { maxRounds?: number };
+            preferredBackend?: string;
+          };
+        }): FactoryAutopilotProjectSnapshot => {
           const projectKey = command?.projectKey ?? "directory:/aster";
           if (command?.action === "update_local_policy" && command.patch) {
             currentPolicy = {
@@ -421,6 +431,12 @@ async function serveReviewTriageBoard(electronApp: ElectronApplication) {
               autopilot: {
                 ...currentPolicy.autopilot,
                 mode: command.patch.autopilotMode ?? currentPolicy.autopilot.mode,
+              },
+              review: {
+                ...currentPolicy.review,
+                ...(command.patch.reviewPolicy?.maxRounds !== undefined
+                  ? { maxRounds: command.patch.reviewPolicy.maxRounds }
+                  : {}),
               },
               riskRouting: {
                 ...currentPolicy.riskRouting,
