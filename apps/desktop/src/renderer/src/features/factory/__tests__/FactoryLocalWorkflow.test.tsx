@@ -250,7 +250,7 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     const prePrSection = screen.getByTestId("factory-prepr-section");
     expect(within(prePrSection).getByText("Running local audit")).toBeInTheDocument();
     expect(screen.getByText("✓ Bug-hunted")).toBeInTheDocument();
-    expect(screen.getByTestId("factory-pacing")).toHaveTextContent("1 local in progress");
+    expect(screen.getByTestId("factory-pacing")).toHaveTextContent("1 local");
   });
 
   it("renders dashed local cards in Kanban's Local · pre-PR column", () => {
@@ -507,5 +507,81 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     fireEvent.click(screen.getByTestId("factory-postpr-step-cat"));
     expect(onRunStep).toHaveBeenCalledWith(postPrSteps[0]);
     expect(await screen.findByText("✓ Cat")).toBeInTheDocument();
+  });
+
+  it("keeps local draft text without trimming spaces or saving on every keystroke, and preserves shared scope in Save as snippet", () => {
+    const sharedWorkflowId = "custom:shared-audit";
+    const projects = [
+      { key: "directory:/Users/dev/PwrAgnt", label: "PwrAgnt", path: "/Users/dev/PwrAgnt", tracked: true },
+      { key: "directory:/Users/dev/OtherRepo", label: "OtherRepo", path: "/Users/dev/OtherRepo", tracked: true },
+    ];
+    const library: FactoryWorkflowLibrarySnapshot = {
+      workflows: [
+        {
+          id: sharedWorkflowId,
+          name: "Shared Audit",
+          builtin: false,
+          revision: 1,
+          steps: [
+            { id: "commit", kind: "commit", label: "Commit", gate: "auto", enabled: true, when: "always" },
+            { id: "audit", kind: "prompt", label: "Bug", badge: "Bug", gate: "auto", enabled: true, when: "always", text: "Check edge cases" },
+            { id: "open_pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true, when: "always" },
+          ],
+        },
+      ],
+      snippets: [],
+      assignments: {
+        "directory:/Users/dev/PwrAgnt": { workflowId: sharedWorkflowId },
+        "directory:/Users/dev/OtherRepo": { workflowId: sharedWorkflowId },
+      },
+    };
+    const onSaveLibrary = vi.fn();
+
+    render(
+      <FactoryWorkflowSection
+        project={projects[0]!}
+        projects={projects}
+        library={library}
+        skills={SAMPLE_SKILLS}
+        configuredHarnesses={["codex", "claude"]}
+        onSaveLibrary={onSaveLibrary}
+        onOpenLibrary={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit steps" }));
+    fireEvent.click(screen.getByRole("button", { name: /Edit for all 2 projects/i }));
+    // Expand the `audit` step card to edit its label (second "Edit" button is for step index 1).
+    const editButtons = screen.getAllByRole("button", { name: "Edit" });
+    fireEvent.click(editButtons[1]!);
+
+    const labelInput = screen.getByLabelText("Label") as HTMLInputElement;
+    // Typing a trailing space must NOT strip the space or fire onSaveLibrary synchronously!
+    fireEvent.change(labelInput, { target: { value: "Bug " } });
+    expect(labelInput.value).toBe("Bug ");
+    expect(onSaveLibrary).not.toHaveBeenCalled();
+
+    // Clearing the field must NOT snap back to "Custom prompt" mid-typing!
+    fireEvent.change(labelInput, { target: { value: "" } });
+    expect(labelInput.value).toBe("");
+    expect(onSaveLibrary).not.toHaveBeenCalled();
+
+    // Typing a multi-word name and blurring commits cleanly once!
+    fireEvent.change(labelInput, { target: { value: "Bug Hunt" } });
+    expect(labelInput.value).toBe("Bug Hunt");
+    expect(onSaveLibrary).not.toHaveBeenCalled();
+    fireEvent.blur(labelInput);
+    expect(onSaveLibrary).toHaveBeenCalledTimes(1);
+    const savedAfterBlur = onSaveLibrary.mock.calls[0]![0] as FactoryWorkflowLibrarySnapshot;
+    expect(savedAfterBlur.workflows[0]!.steps[1]!.label).toBe("Bug Hunt");
+    expect(savedAfterBlur.assignments["directory:/Users/dev/PwrAgnt"]?.override).toBeUndefined();
+
+    // Clicking "Save as snippet" while editScopeChoice === "shared" must update library.workflows (NOT fork an override!).
+    fireEvent.click(screen.getByRole("button", { name: "Save as snippet" }));
+    expect(onSaveLibrary).toHaveBeenCalledTimes(2);
+    const savedSnippetLib = onSaveLibrary.mock.calls[1]![0] as FactoryWorkflowLibrarySnapshot;
+    expect(savedSnippetLib.snippets).toHaveLength(1);
+    expect(savedSnippetLib.workflows[0]!.steps[1]!.snippetId).toBe(savedSnippetLib.snippets[0]!.id);
+    expect(savedSnippetLib.assignments["directory:/Users/dev/PwrAgnt"]?.override).toBeUndefined();
   });
 });

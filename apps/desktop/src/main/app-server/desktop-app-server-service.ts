@@ -81,6 +81,7 @@ import {
   collectFactoryLocalItems,
   collectFactoryProjectSkills,
   openFactoryLocalPullRequest,
+  settleFactoryWorkflowRun,
 } from "../factory/factory-local-threads";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
@@ -4454,6 +4455,7 @@ class DesktopAppServerService {
     const workflowRunStore = createFactoryWorkflowRunStorage();
     const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
     const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+    const repoWorkflows = await this.readRepoFactoryWorkflows(projectKeys);
 
     return await collectFactoryLocalItems(
       {
@@ -4495,10 +4497,8 @@ class DesktopAppServerService {
           }
         },
         readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
-        saveWorkflowRun: (run) => {
-          workflowRunStore.upsert(run);
-        },
         readWorkflowLibrary: () => library,
+        readRepoWorkflow: (projectKey) => repoWorkflows.get(projectKey),
         readProjectAutopilotMode: (projectKey) => factoryConfig?.projectPolicies?.[projectKey]?.autopilotMode ?? "off",
         projectLabel: (projectKey) => {
           const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
@@ -4509,24 +4509,133 @@ class DesktopAppServerService {
     );
   }
 
+  private async readRepoFactoryWorkflows(
+    projectKeys: readonly string[],
+  ): Promise<Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>> {
+    const map = new Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>();
+    const uniqueKeys = [...new Set(projectKeys)];
+    await Promise.all(
+      uniqueKeys.map(async (projectKey) => {
+        try {
+          const project = await this.resolveFactoryProject(projectKey);
+          if (!project?.path) return;
+          const { policy } = await this.factoryPolicyReader.readDefaultBranchPolicy(project.path);
+          if (policy.workflow && policy.workflow.steps.length > 0) {
+            map.set(projectKey, policy.workflow);
+          }
+        } catch {
+          // Ignore unreadable repo policies; profile workflow library remains fallback.
+        }
+      }),
+    );
+    return map;
+  }
+
+  private async settleFactoryWorkflowRunForThread(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    options?: { turnFailed?: { message?: string } },
+  ): Promise<void> {
+    try {
+      const workflowRunStore = createFactoryWorkflowRunStorage();
+      const existing = workflowRunStore.get(identity.backend, identity.threadId);
+      if (!existing?.running) return;
+      let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+      try {
+        registry = getDesktopBackendRegistry();
+      } catch {
+        registry = undefined;
+      }
+      let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+      const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+      const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+      const trackedKeys = Object.entries(factoryConfig?.tracking ?? {})
+        .filter(([, tracked]) => Boolean(tracked))
+        .map(([key]) => key);
+      const repoWorkflows = await this.readRepoFactoryWorkflows(trackedKeys);
+
+      await settleFactoryWorkflowRun(
+        {
+          listThreads: async () => {
+            const localThreads = registry
+              ? await registry.listThreads({ callerReason: "factory-local-settle", enrichDirectories: true })
+              : [];
+            const hydratedLocal = await hydrateRetainedThreadOverlayData(this.getOverlayStore(), localThreads);
+            return hydratedLocal.map((thread) => {
+              const worktreePath = this.resolveThreadWorkingStatePath(thread);
+              const cached = worktreePath
+                ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
+                : undefined;
+              return {
+                ...thread,
+                ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
+              } as unknown as NavigationThreadSummary;
+            });
+          },
+          hasActiveTurn: (id) => registry?.getActiveTurnForThread(id) !== undefined,
+          isLiveReviewRunning: (id) => {
+            if (!registry) return false;
+            for (const live of registry.reviewsInProgress()) {
+              if (live.parentBackend === id.backend && live.parentThreadId === id.threadId) {
+                return true;
+              }
+            }
+            return false;
+          },
+          iterateThreadReviews: (id) => {
+            try {
+              const store = (reviews ??= createThreadReviewStorage());
+              return typeof store?.iterate === "function" ? store.iterate({ ...id, status: "all" }) : [];
+            } catch {
+              return [];
+            }
+          },
+          readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+          saveWorkflowRun: (run) => {
+            workflowRunStore.upsert(run);
+          },
+          readWorkflowLibrary: () => library,
+          readRepoWorkflow: (projectKey) => repoWorkflows.get(projectKey),
+          readProjectAutopilotMode: (projectKey) => factoryConfig?.projectPolicies?.[projectKey]?.autopilotMode ?? "off",
+          projectLabel: (projectKey) => {
+            const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
+            return path.basename(folder) || folder;
+          },
+        },
+        identity,
+        options,
+      );
+    } catch {
+      // Never throw out of background turn/review settlement.
+    }
+  }
+
   async openFactoryLocalPullRequest(request: FactoryOpenLocalPrRequestPayload) {
     const items = await this.readFactoryLocalItems({ projectKeys: [request.projectKey] });
     const item = items.find((candidate) => candidate.backend === request.backend && candidate.threadId === request.threadId);
+    if (!item) {
+      throw new Error("This local thread is no longer eligible in Factory.");
+    }
+    if (item.peer) {
+      throw new Error(`This thread runs on ${item.peer.instanceLabel}. Open the pull request from that host.`);
+    }
+    if (!item.worktreePath) {
+      throw new Error("This local thread has no local checkout path.");
+    }
     const project = await this.resolveFactoryProject(request.projectKey);
     if (!project?.origin) {
       throw new Error("This project has no confirmed GitHub origin.");
     }
-    const cwd = item?.worktreePath ?? project.path;
-    const rebaseRequired = Boolean(item?.plan.some((entry) => entry.step.kind === "rebase" && entry.step.enabled !== false));
+    const cwd = item.worktreePath;
+    const rebaseRequired = Boolean(item.plan.some((entry) => entry.step.kind === "rebase" && entry.step.enabled !== false));
 
     return await openFactoryLocalPullRequest(
       {
         resolveWorktree: async () => ({
           cwd,
           origin: project.origin!,
-          title: item?.title ?? "Local changes",
-          baseBranch: item?.baseBranch ?? "main",
-          badges: item?.badges ?? [],
+          title: item.title,
+          baseBranch: item.baseBranch,
+          badges: item.badges,
           rebaseRequired,
         }),
         requestGithub: (...args) => this.getForgeCiClient().requestGithub(...args),
@@ -12448,6 +12557,11 @@ class DesktopAppServerService {
         ? observedStatus as AppServerThreadTurnMetadata["status"]
         : notification.method === "turn/failed" ? "failed" : notification.method === "turn/cancelled" ? "cancelled" : undefined;
       const turnId = notification.params.turnId;
+      const didFail = status === "failed" || status === "cancelled" || status === "interrupted";
+      void this.settleFactoryWorkflowRunForThread(
+        { backend: event.backend, threadId: notification.params.threadId },
+        didFail ? { turnFailed: { message: `Turn ${status}` } } : undefined,
+      );
       task = this.getThreadDependencyCoordinator().handleThreadEvent(
         { backend: event.backend, threadId: notification.params.threadId },
         status && turnId ? { id: turnId, status } : undefined,

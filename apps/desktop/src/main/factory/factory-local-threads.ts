@@ -16,6 +16,7 @@ import {
   resolveEffectiveProjectWorkflow,
   resolveStepPromptText,
   resolveWorkflowPromptSkills,
+  type FactoryLocalGitSummary,
   type FactoryLocalItem,
   type FactoryLocalReviewState,
   type FactoryProjectSkillCatalogEntry,
@@ -31,6 +32,7 @@ import {
   defaultThreadGitRunner,
   type ThreadGitRunner,
 } from "../app-server/thread-git-actions";
+import { isAcceptableBranchName } from "../app-server/thread-git-action-rules";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
 
@@ -192,13 +194,248 @@ export interface FactoryLocalItemsPorts {
   isLiveReviewRunning: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
   iterateThreadReviews: (identity: { backend: AppServerBackendKind; threadId: string }) => Iterable<ThreadReview>;
   readWorkflowRun: (backend: AppServerBackendKind, threadId: string) => FactoryWorkflowRun | undefined;
-  saveWorkflowRun?: (run: FactoryWorkflowRun) => void;
   readWorkflowLibrary: () => FactoryWorkflowLibrarySnapshot;
   readProjectAutopilotMode: (projectKey: string) => FactoryAutopilotMode;
   readRepoWorkflow?: (projectKey: string) => { name?: string; steps: FactoryWorkflowStep[] } | undefined;
   projectLabel: (projectKey: string) => string;
   hasOpenPullRequest?: (identity: { backend: AppServerBackendKind; threadId: string }, thread: NavigationThreadSummary) => boolean;
+  /** Resolves real git HEAD OID for a local checkout (defaults to `git rev-parse HEAD`). */
+  readHeadOid?: (cwd: string) => Promise<string | undefined> | string | undefined;
+  git?: ThreadGitRunner;
   now?: () => number;
+}
+
+const HEAD_READ_TIMEOUT_MS = 5_000;
+const HEAD_READ_CONCURRENCY = 4;
+
+async function readCheckoutHeadOid(
+  cwd: string,
+  ports: Pick<FactoryLocalItemsPorts, "readHeadOid" | "git">,
+): Promise<string | undefined> {
+  try {
+    if (ports.readHeadOid) {
+      const value = (await ports.readHeadOid(cwd))?.trim();
+      return value || undefined;
+    }
+    const git = ports.git ?? defaultThreadGitRunner;
+    const value = (await git(cwd, ["rev-parse", "HEAD"], { timeoutMs: HEAD_READ_TIMEOUT_MS })).trim();
+    return /^[0-9a-f]{7,64}$/i.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ReconcileSettledWorkflowRunInput {
+  run: FactoryWorkflowRun;
+  steps: readonly FactoryWorkflowStep[];
+  headOid?: string;
+  agentRunning: boolean;
+  review: FactoryLocalReviewState;
+  git: FactoryLocalGitSummary;
+  turnFailed?: { message?: string };
+  now: number;
+}
+
+/**
+ * Pure settlement transition for an in-flight `run.running` step once its turn/review
+ * finishes. Always clears `run.running` when settled, and only records `done` when the
+ * step's actual post-conditions hold (never blindly marking dirty commits, open-finding
+ * reviews, conflicted/behind rebases, or failed turns as done).
+ */
+export function reconcileSettledWorkflowRun(
+  input: ReconcileSettledWorkflowRunInput,
+): { run: FactoryWorkflowRun; changed: boolean } {
+  const { run, steps, headOid, agentRunning, review, git, turnFailed, now } = input;
+  if (!run.running || agentRunning || review.status === "running") {
+    return { run, changed: false };
+  }
+
+  const runningStep = steps.find((step) => step.id === run.running!.stepId);
+  const appendLog = (
+    base: FactoryWorkflowRun,
+    entry: Omit<NonNullable<FactoryWorkflowRun["log"]>[number], "at">,
+  ): FactoryWorkflowRun => ({
+    ...base,
+    log: [...(base.log ?? []), { ...entry, at: now }].slice(-24),
+    updatedAt: now,
+  });
+
+  if (!runningStep) {
+    return {
+      run: { ...run, running: undefined, updatedAt: now },
+      changed: true,
+    };
+  }
+
+  if (turnFailed) {
+    const reason = turnFailed.message?.trim() || `${runningStep.label} did not finish cleanly.`;
+    return {
+      run: appendLog(
+        {
+          ...run,
+          running: undefined,
+          failed: { stepId: runningStep.id, ...(headOid ? { headOid } : {}), reason, at: now },
+        },
+        { stepId: runningStep.id, stepLabel: runningStep.label, event: "failed", headOid, detail: reason },
+      ),
+      changed: true,
+    };
+  }
+
+  const recordDone = (doneHeadOid: string, includeBadge: boolean): { run: FactoryWorkflowRun; changed: boolean } => {
+    const doneEntry = {
+      stepId: runningStep.id,
+      headOid: doneHeadOid,
+      at: now,
+      ...(includeBadge && runningStep.badge ? { badge: runningStep.badge } : {}),
+    };
+    return {
+      run: appendLog(
+        {
+          ...run,
+          running: undefined,
+          failed: undefined,
+          done: [...run.done.filter((entry) => entry.stepId !== runningStep.id), doneEntry],
+        },
+        { stepId: runningStep.id, stepLabel: runningStep.label, event: "passed", headOid: doneHeadOid },
+      ),
+      changed: true,
+    };
+  };
+
+  if (runningStep.kind === "commit") {
+    const isClean = git.dirtyFiles + git.untrackedFiles === 0;
+    if (isClean && headOid) {
+      return recordDone(headOid, false);
+    }
+    return {
+      run: { ...run, running: undefined, updatedAt: now },
+      changed: true,
+    };
+  }
+
+  if (runningStep.kind === "review") {
+    const reviewHead = review.headOid ?? headOid;
+    if (review.status === "clean" && reviewHead) {
+      return recordDone(reviewHead, true);
+    }
+    // Open findings or dismissed/absent review: clear `running` so findings surface immediately.
+    return {
+      run: { ...run, running: undefined, updatedAt: now },
+      changed: true,
+    };
+  }
+
+  if (runningStep.kind === "rebase") {
+    if (git.rebaseInProgress || (git.conflictedFiles && git.conflictedFiles.length > 0)) {
+      const reason = "Rebase left conflicts that need resolution.";
+      return {
+        run: appendLog(
+          {
+            ...run,
+            running: undefined,
+            failed: { stepId: runningStep.id, ...(headOid ? { headOid } : {}), reason, at: now },
+          },
+          { stepId: runningStep.id, stepLabel: runningStep.label, event: "failed", headOid, detail: reason },
+        ),
+        changed: true,
+      };
+    }
+    const stillBehind = Boolean(git.isBehindBase) || (git.baseBehindCommitCount ?? 0) > 0;
+    if (!stillBehind && headOid) {
+      return recordDone(headOid, true);
+    }
+    return {
+      run: { ...run, running: undefined, updatedAt: now },
+      changed: true,
+    };
+  }
+
+  if (runningStep.kind === "prompt") {
+    if (headOid) {
+      return recordDone(headOid, true);
+    }
+    return {
+      run: { ...run, running: undefined, updatedAt: now },
+      changed: true,
+    };
+  }
+
+  // `open_pr` or any unknown step: clear `running`.
+  return {
+    run: { ...run, running: undefined, updatedAt: now },
+    changed: true,
+  };
+}
+
+export interface SettleFactoryWorkflowRunPorts extends FactoryLocalItemsPorts {
+  saveWorkflowRun: (run: FactoryWorkflowRun) => void;
+}
+
+/**
+ * Event-driven settlement write called on turn/review completion.
+ * Exits immediately with zero Git or SQLite work when no step is `running`.
+ */
+export async function settleFactoryWorkflowRun(
+  ports: SettleFactoryWorkflowRunPorts,
+  identity: { backend: AppServerBackendKind; threadId: string },
+  options?: { turnFailed?: { message?: string } },
+): Promise<boolean> {
+  const existingRun = ports.readWorkflowRun(identity.backend, identity.threadId);
+  if (!existingRun?.running) return false;
+
+  const now = ports.now?.() ?? Date.now();
+  const threads = await ports.listThreads();
+  const thread = threads.find((candidate) => candidate.source === identity.backend && candidate.id === identity.threadId);
+  if (!thread) return false;
+  if (thread.federation?.ref.target.scope === "remote") return false;
+
+  const primaryDir = thread.linkedDirectories[0];
+  const projectKey = normalizeProjectKey(thread);
+  if (!projectKey || !primaryDir) return false;
+
+  const agentRunning = ports.hasActiveTurn(identity)
+    || thread.threadStatus === "active"
+    || thread.hasActiveSubAgent === true
+    || thread.hasBackgroundTasks === true;
+  const review = summarizeThreadReview(
+    ports.iterateThreadReviews(identity),
+    ports.isLiveReviewRunning(identity),
+  );
+  if (agentRunning || review.status === "running") return false;
+
+  const library = ports.readWorkflowLibrary();
+  const effectiveWorkflow = resolveEffectiveProjectWorkflow(
+    projectKey,
+    library,
+    ports.readRepoWorkflow?.(projectKey),
+  );
+  const gitState = thread.gitWorkingState;
+  const headOid = await readCheckoutHeadOid(primaryDir.path, ports);
+  const gitSummary: FactoryLocalGitSummary = {
+    dirtyFiles: gitState?.dirtyFiles ?? 0,
+    dirtyAdditions: gitState?.dirtyAdditions ?? 0,
+    dirtyDeletions: gitState?.dirtyDeletions ?? 0,
+    untrackedFiles: gitState?.untrackedFiles ?? 0,
+    unpushedCommits: gitState?.unpushedCommits ?? 0,
+    ...(gitState?.baseAheadCommitCount !== undefined ? { baseAheadCommitCount: gitState.baseAheadCommitCount } : {}),
+    ...(gitState?.baseBehindCommitCount !== undefined ? { baseBehindCommitCount: gitState.baseBehindCommitCount } : {}),
+    ...(gitState?.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
+  };
+
+  const { run: reconciled, changed } = reconcileSettledWorkflowRun({
+    run: existingRun,
+    steps: effectiveWorkflow.steps,
+    headOid,
+    agentRunning: false,
+    review,
+    git: gitSummary,
+    turnFailed: options?.turnFailed,
+    now,
+  });
+  if (!changed) return false;
+  ports.saveWorkflowRun(reconciled);
+  return true;
 }
 
 function summarizeThreadReview(
@@ -251,10 +488,13 @@ function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
 }
 
 function normalizeProjectKey(thread: NavigationThreadSummary): string | undefined {
-  const primary = thread.linkedDirectories[0];
-  if (primary?.path) return `directory:${primary.path}`;
   if (thread.projectKey?.startsWith("directory:")) return thread.projectKey;
   if (thread.projectKey) return `directory:${thread.projectKey}`;
+  const checkoutKey = thread.checkoutProject?.key;
+  if (checkoutKey?.startsWith("directory:")) return checkoutKey;
+  if (checkoutKey) return `directory:${checkoutKey}`;
+  const primary = thread.linkedDirectories[0];
+  if (primary?.path) return `directory:${primary.path}`;
   return undefined;
 }
 
@@ -268,7 +508,13 @@ export async function collectFactoryLocalItems(
   const now = ports.now?.() ?? Date.now();
   const library = ports.readWorkflowLibrary();
   const threads = await ports.listThreads();
-  const items: FactoryLocalItem[] = [];
+  const eligibleThreads: Array<{
+    thread: NavigationThreadSummary;
+    projectKey: string;
+    primaryDir: NonNullable<NavigationThreadSummary["linkedDirectories"][number]>;
+    isRemote: boolean;
+    remoteInstanceId?: string;
+  }> = [];
 
   for (const thread of threads) {
     const projectKey = normalizeProjectKey(thread);
@@ -289,11 +535,40 @@ export async function collectFactoryLocalItems(
       trackedSet,
     );
     if (!eligible || !projectKey || !primaryDir) continue;
-
-    const identity = { backend: thread.source, threadId: thread.id };
     const federationTarget = thread.federation?.ref.target;
     const isRemote = federationTarget?.scope === "remote";
     const remoteInstanceId = federationTarget?.scope === "remote" ? federationTarget.instanceId : undefined;
+    eligibleThreads.push({ thread, projectKey, primaryDir, isRemote, remoteInstanceId });
+  }
+
+  // Resolve real git HEAD OIDs for local checkouts in parallel (bounded concurrency),
+  // deduplicated by checkout path so we never recycle stale run.done or baseCommit OIDs.
+  const headOidByPath = new Map<string, string | undefined>();
+  const localPathsToRead = [
+    ...new Set(
+      eligibleThreads
+        .filter((entry) => !entry.isRemote && Boolean(entry.primaryDir.path))
+        .map((entry) => entry.primaryDir.path),
+    ),
+  ];
+  if (localPathsToRead.length > 0) {
+    let cursor = 0;
+    const workerCount = Math.min(HEAD_READ_CONCURRENCY, localPathsToRead.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < localPathsToRead.length) {
+          const checkoutPath = localPathsToRead[cursor++]!;
+          const oid = await readCheckoutHeadOid(checkoutPath, ports);
+          headOidByPath.set(checkoutPath, oid);
+        }
+      }),
+    );
+  }
+
+  const items: FactoryLocalItem[] = [];
+
+  for (const { thread, projectKey, primaryDir, isRemote, remoteInstanceId } of eligibleThreads) {
+    const identity = { backend: thread.source, threadId: thread.id };
     const peerOnline = !isRemote || !thread.federation?.peerStatus || thread.federation.peerStatus === "connected";
     const agentRunning = peerOnline && (
       (!isRemote && ports.hasActiveTurn(identity))
@@ -316,40 +591,13 @@ export async function collectFactoryLocalItems(
     const branch = primaryDir.gitBranch?.trim() || undefined;
     const detached = !branch || branch === "HEAD";
     const baseBranch = gitState.baseBranch?.trim() || "main";
-    const headOid = gitState.baseTipCommit && gitState.baseAheadCommitCount === 0
-      ? gitState.baseTipCommit
-      : run?.done.at(-1)?.headOid ?? review.headOid ?? gitState.baseCommit;
+    const headOid = !isRemote
+      ? headOidByPath.get(primaryDir.path)
+      : (gitState.baseTipCommit && gitState.baseAheadCommitCount === 0
+        ? gitState.baseTipCommit
+        : review.headOid);
 
-    // Reconcile a started prompt/rebase/review step once its turn settles (single write on transition).
-    if (run?.running && !agentRunning && review.status !== "running") {
-      const runningStep = effectiveWorkflow.steps.find((s) => s.id === run!.running!.stepId);
-      if (
-        runningStep
-        && (
-          runningStep.kind === "prompt"
-          || runningStep.kind === "rebase"
-          || (runningStep.kind === "review" && review.status === "clean")
-        )
-      ) {
-        const doneAtHead = review.headOid ?? headOid ?? "";
-        const doneEntry = {
-          stepId: runningStep.id,
-          headOid: doneAtHead,
-          at: now,
-          ...(runningStep.badge ? { badge: runningStep.badge } : {}),
-        };
-        const reconciledRun: FactoryWorkflowRun = {
-          ...run,
-          done: [...run.done.filter((d) => d.stepId !== runningStep.id), doneEntry],
-          running: undefined,
-          updatedAt: now,
-        };
-        run = reconciledRun;
-        ports.saveWorkflowRun?.(reconciledRun);
-      }
-    }
-
-    const gitSummary = {
+    const gitSummary: FactoryLocalGitSummary = {
       dirtyFiles: gitState.dirtyFiles,
       dirtyAdditions: gitState.dirtyAdditions,
       dirtyDeletions: gitState.dirtyDeletions,
@@ -359,6 +607,19 @@ export async function collectFactoryLocalItems(
       ...(gitState.baseBehindCommitCount !== undefined ? { baseBehindCommitCount: gitState.baseBehindCommitCount } : {}),
       ...(gitState.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
     };
+
+    // Pure in-memory reconciliation on read (0 SQLite writes; event-driven settlement persists).
+    if (run?.running && !agentRunning && review.status !== "running") {
+      run = reconcileSettledWorkflowRun({
+        run,
+        steps: effectiveWorkflow.steps,
+        headOid,
+        agentRunning,
+        review,
+        git: gitSummary,
+        now,
+      }).run;
+    }
 
     const { plan, badges } = deriveLocalPrePrPlan(
       {
@@ -502,6 +763,9 @@ export async function openFactoryLocalPullRequest(
   let branch = (await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "")).trim();
   if (!branch) {
     const targetBranch = request.branchName?.trim() || slugifyBranchName(request.title || resolved.title);
+    if (!isAcceptableBranchName(targetBranch)) {
+      throw new Error(`"${targetBranch}" is not a valid branch name.`);
+    }
     await git(cwd, ["switch", "-c", targetBranch], { timeoutMs: 30_000 });
     branch = targetBranch;
   }
@@ -617,6 +881,9 @@ export async function advanceFactoryLocalStep(
   if (!item) {
     throw new Error("This local thread is no longer eligible in Factory.");
   }
+  if (item.peer) {
+    throw new Error(`This thread runs on ${item.peer.instanceLabel}. Advance or open its workflow on that host.`);
+  }
 
   const baseRun: FactoryWorkflowRun = ports.readWorkflowRun(request.backend, request.threadId) ?? {
     backend: request.backend,
@@ -720,7 +987,10 @@ export async function advanceFactoryLocalStep(
   }
 
   if (request.override === "skip") {
-    const headOid = item.headOid ?? "skipped";
+    const headOid = item.headOid ?? "";
+    if (!headOid) {
+      throw new Error("Cannot skip step without a resolved head commit.");
+    }
     const nextRun = appendLog(
       {
         ...baseRun,

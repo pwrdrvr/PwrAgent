@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   allFactoryWorkflows,
@@ -80,14 +80,34 @@ export function FactoryWorkflowSection(props: {
   const [expandedStepId, setExpandedStepId] = useState<string | undefined>(undefined);
   const [savingAsName, setSavingAsName] = useState<string | undefined>(undefined);
   const [deletedUndo, setDeletedUndo] = useState<{ step: FactoryWorkflowStep; index: number } | undefined>(undefined);
+  const [draftSteps, setDraftSteps] = useState<FactoryWorkflowStep[] | undefined>(undefined);
+  const draftStepsRef = useRef<FactoryWorkflowStep[] | undefined>(undefined);
+  draftStepsRef.current = draftSteps;
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const workflows = useMemo(() => allFactoryWorkflows(library.workflows), [library.workflows]);
   const resolved = useMemo(
     () => resolveEffectiveProjectWorkflow(project.key, library, repoWorkflow),
     [project.key, library, repoWorkflow],
   );
+  const displayedSteps = draftSteps ?? resolved.steps;
   const isRepoLocked = resolved.source === "repo";
   const controlsDisabled = Boolean(disabled || isRepoLocked);
+
+  useEffect(() => {
+    setDraftSteps(undefined);
+    if (flushTimerRef.current !== undefined) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = undefined;
+    }
+  }, [project.key, resolved.workflowId]);
+
+  useEffect(() => () => {
+    if (flushTimerRef.current !== undefined) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = undefined;
+    }
+  }, []);
 
   const sharedProjectCount = useMemo(() => {
     if (!resolved.baseWorkflow) return 0;
@@ -118,19 +138,23 @@ export function FactoryWorkflowSection(props: {
     return [...byId.values()];
   }, [library.snippets, project.key]);
 
-  const commitSteps = (nextStepsRaw: FactoryWorkflowStep[]) => {
+  const buildStepsLibraryPatch = (
+    nextStepsRaw: FactoryWorkflowStep[],
+    extraSnippets?: FactoryPromptSnippet[],
+  ): FactoryWorkflowLibrarySnapshot => {
     const nextSteps = normalizeWorkflowSteps(nextStepsRaw);
+    const snippets = extraSnippets ?? library.snippets;
     if (editScopeChoice === "shared" && resolved.baseWorkflow && !resolved.baseWorkflow.builtin) {
       const targetId = resolved.baseWorkflow.id;
       const nextWorkflows = library.workflows.map((wf) =>
         wf.id === targetId ? { ...wf, revision: wf.revision + 1, steps: nextSteps } : wf,
       );
-      void onSaveLibrary({ ...library, workflows: nextWorkflows });
-      return;
+      return { ...library, snippets, workflows: nextWorkflows };
     }
     const base = resolved.baseWorkflow ?? workflows[0]!;
-    void onSaveLibrary({
+    return {
       ...library,
+      snippets,
       assignments: {
         ...library.assignments,
         [project.key]: {
@@ -141,7 +165,44 @@ export function FactoryWorkflowSection(props: {
           },
         },
       },
-    });
+    };
+  };
+
+  const commitSteps = (nextStepsRaw: FactoryWorkflowStep[], options?: { preserveDraft?: boolean }) => {
+    if (flushTimerRef.current !== undefined) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = undefined;
+    }
+    if (!options?.preserveDraft) {
+      setDraftSteps(undefined);
+    }
+    void onSaveLibrary(buildStepsLibraryPatch(nextStepsRaw));
+  };
+
+  const flushPendingDraft = (clearDraft = true) => {
+    if (flushTimerRef.current !== undefined) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = undefined;
+    }
+    const pending = draftStepsRef.current;
+    if (pending) {
+      commitSteps(pending, { preserveDraft: !clearDraft });
+    } else if (clearDraft) {
+      setDraftSteps(undefined);
+    }
+  };
+
+  const updateStepDraft = (stepId: string, updater: (step: FactoryWorkflowStep) => FactoryWorkflowStep) => {
+    const base = draftStepsRef.current ?? resolved.steps;
+    const next = base.map((step) => (step.id === stepId ? updater(step) : step));
+    setDraftSteps(next);
+    if (flushTimerRef.current !== undefined) clearTimeout(flushTimerRef.current);
+    flushTimerRef.current = setTimeout(() => {
+      flushTimerRef.current = undefined;
+      if (draftStepsRef.current) {
+        commitSteps(draftStepsRef.current, { preserveDraft: true });
+      }
+    }, 450);
   };
 
   const handleAssignWorkflow = (workflowId: string) => {
@@ -214,21 +275,24 @@ export function FactoryWorkflowSection(props: {
   };
 
   const updateStep = (stepId: string, updater: (step: FactoryWorkflowStep) => FactoryWorkflowStep) => {
-    commitSteps(resolved.steps.map((step) => (step.id === stepId ? updater(step) : step)));
+    const base = draftStepsRef.current ?? resolved.steps;
+    commitSteps(base.map((step) => (step.id === stepId ? updater(step) : step)));
   };
 
   const moveStep = (index: number, delta: -1 | 1) => {
+    const base = draftStepsRef.current ?? resolved.steps;
     const target = index + delta;
     // Commit always stays index 0; every other step (including open_pr) can reorder freely!
-    if (index <= 0 || target <= 0 || target >= resolved.steps.length) return;
-    const next = [...resolved.steps];
+    if (index <= 0 || target <= 0 || target >= base.length) return;
+    const next = [...base];
     const [moved] = next.splice(index, 1);
     next.splice(target, 0, moved!);
     commitSteps(next);
   };
 
   const insertPromptStep = (snippetId?: string) => {
-    const id = makeStepId("prompt", resolved.steps);
+    const base = draftStepsRef.current ?? resolved.steps;
+    const id = makeStepId("prompt", base);
     const snippet = snippetId ? uniqueSnippets.find((s) => s.id === snippetId) : undefined;
     const newStep: FactoryWorkflowStep = {
       id,
@@ -240,7 +304,7 @@ export function FactoryWorkflowSection(props: {
       when: "always",
       ...(snippet ? { snippetId: snippet.id } : { text: "" }),
     };
-    const next = [...resolved.steps];
+    const next = [...base];
     const rebaseIndex = next.findIndex((step) => step.kind === "rebase");
     const openPrIndex = next.findIndex((step) => step.kind === "open_pr");
     const insertAt = rebaseIndex >= 0 ? rebaseIndex : (openPrIndex >= 0 ? openPrIndex : next.length);
@@ -250,9 +314,10 @@ export function FactoryWorkflowSection(props: {
   };
 
   const removePromptStep = (index: number) => {
-    const target = resolved.steps[index];
+    const base = draftStepsRef.current ?? resolved.steps;
+    const target = base[index];
     if (!target || target.kind !== "prompt") return;
-    const next = resolved.steps.filter((_, i) => i !== index);
+    const next = base.filter((_, i) => i !== index);
     commitSteps(next);
     setDeletedUndo({ step: target, index });
     window.setTimeout(() => {
@@ -262,34 +327,26 @@ export function FactoryWorkflowSection(props: {
 
   const handleSaveInlineAsSnippet = (step: FactoryWorkflowStep) => {
     if (!step.text?.trim()) return;
+    if (flushTimerRef.current !== undefined) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = undefined;
+    }
+    const base = draftStepsRef.current ?? resolved.steps;
     const taken = new Set(library.snippets.map((snippet) => snippet.id));
     const slug = step.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "snippet";
     const snippetId = taken.has(slug) ? makeCustomId(slug, taken) : slug;
     const newSnippet: FactoryPromptSnippet = {
       id: snippetId,
-      name: step.label,
+      name: step.label.trim() || "Custom prompt",
       scope: "profile",
       text: step.text,
       revision: 1,
     };
-    const nextSteps = resolved.steps.map((candidate) =>
+    const nextSteps = base.map((candidate) =>
       candidate.id === step.id ? { ...candidate, snippetId, text: undefined } : candidate,
     );
-    const nextLibrary: FactoryWorkflowLibrarySnapshot = {
-      ...library,
-      snippets: [...library.snippets, newSnippet],
-      assignments: {
-        ...library.assignments,
-        [project.key]: {
-          workflowId: resolved.baseWorkflow?.id ?? "pr-early",
-          override: {
-            basedOnRevision: resolved.baseWorkflow?.revision ?? 1,
-            steps: normalizeWorkflowSteps(nextSteps),
-          },
-        },
-      },
-    };
-    void onSaveLibrary(nextLibrary);
+    setDraftSteps(undefined);
+    void onSaveLibrary(buildStepsLibraryPatch(nextSteps, [...library.snippets, newSnippet]));
   };
 
   const sourceTag = resolved.source === "repo"
@@ -389,6 +446,7 @@ export function FactoryWorkflowSection(props: {
         {!controlsDisabled ? (
           editing ? (
             <button type="button" className="button button--ghost button--sm" onClick={() => {
+              flushPendingDraft(true);
               setEditing(false);
               setExpandedStepId(undefined);
             }}>
@@ -427,7 +485,7 @@ export function FactoryWorkflowSection(props: {
       ) : null}
 
       <ol className="factory-workflow-steps" data-testid="factory-workflow-steps">
-        {resolved.steps.map((step, index) => {
+        {displayedSteps.map((step, index) => {
           const enabled = isStepEnabled(step);
           const expanded = editing && editScopeChoice !== "ask" && expandedStepId === step.id;
           const resolvedPrompt = step.kind === "prompt"
@@ -436,7 +494,7 @@ export function FactoryWorkflowSection(props: {
           const coverage = resolvedPrompt
             ? summarizePromptSkillCoverage(resolvedPrompt.text, skills, configuredHarnesses)
             : undefined;
-          const openPrIndex = resolved.steps.findIndex((s) => s.kind === "open_pr");
+          const openPrIndex = displayedSteps.findIndex((s) => s.kind === "open_pr");
           const phaseLabel = step.kind === "open_pr"
             ? (step.gate === "auto" ? "Opens automatically" : "Asks first")
             : index > openPrIndex && openPrIndex >= 0
@@ -549,7 +607,8 @@ export function FactoryWorkflowSection(props: {
                       className="factory-input"
                       maxLength={MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH}
                       value={step.label}
-                      onChange={(event) => updateStep(step.id, (current) => ({ ...current, label: event.target.value }))}
+                      onChange={(event) => updateStepDraft(step.id, (current) => ({ ...current, label: event.target.value }))}
+                      onBlur={() => flushPendingDraft(true)}
                     />
                   </label>
 
@@ -563,10 +622,11 @@ export function FactoryWorkflowSection(props: {
                           maxLength={MAX_FACTORY_WORKFLOW_BADGE_LENGTH}
                           placeholder="e.g. Audited"
                           value={step.badge ?? ""}
-                          onChange={(event) => updateStep(step.id, (current) => ({
+                          onChange={(event) => updateStepDraft(step.id, (current) => ({
                             ...current,
                             badge: event.target.value.slice(0, MAX_FACTORY_WORKFLOW_BADGE_LENGTH),
                           }))}
+                          onBlur={() => flushPendingDraft(true)}
                         />
                         <div className="factory-ap-help">Shown on the thread once this step passes (≤ 18 chars).</div>
                       </div>
@@ -789,7 +849,8 @@ export function FactoryWorkflowSection(props: {
                         <div className="factory-scard__composer-wrap">
                           <FactorySkillPromptComposer
                             value={step.text ?? ""}
-                            onChange={(nextText) => updateStep(step.id, (current) => ({ ...current, text: nextText }))}
+                            onChange={(nextText) => updateStepDraft(step.id, (current) => ({ ...current, text: nextText }))}
+                            onBlur={() => flushPendingDraft(true)}
                             skills={skills}
                             configuredHarnesses={configuredHarnesses}
                             ariaLabel={`Prompt for ${step.label}`}
@@ -871,6 +932,7 @@ export function FactoryWorkflowLibraryView(props: {
 }) {
   const { project, projects, library, skills, configuredHarnesses, onSaveLibrary, onBack } = props;
   const [editingSnippetKey, setEditingSnippetKey] = useState<string | undefined>(undefined);
+  const [editingSnippetDraft, setEditingSnippetDraft] = useState<string>("");
   const [newSnippetName, setNewSnippetName] = useState<string | undefined>(undefined);
   const [newSnippetText, setNewSnippetText] = useState("");
   const workflows = useMemo(() => allFactoryWorkflows(library.workflows), [library.workflows]);
@@ -930,6 +992,7 @@ export function FactoryWorkflowLibraryView(props: {
   }, [library.snippets]);
 
   const handleUpdateSnippet = (target: FactoryPromptSnippet, nextText: string) => {
+    if (nextText === target.text) return;
     void onSaveLibrary({
       ...library,
       snippets: library.snippets.map((snippet) =>
@@ -1087,7 +1150,15 @@ export function FactoryWorkflowLibraryView(props: {
                       <button
                         type="button"
                         className="button button--ghost button--sm"
-                        onClick={() => setEditingSnippetKey(isEditing ? undefined : key)}
+                        onClick={() => {
+                          if (isEditing) {
+                            handleUpdateSnippet(snippet, editingSnippetDraft);
+                            setEditingSnippetKey(undefined);
+                          } else {
+                            setEditingSnippetDraft(snippet.text);
+                            setEditingSnippetKey(key);
+                          }
+                        }}
                       >
                         {isEditing ? "Done" : "Edit"}
                       </button>
@@ -1095,7 +1166,10 @@ export function FactoryWorkflowLibraryView(props: {
                         <button
                           type="button"
                           className="button button--ghost button--sm"
-                          onClick={() => handleOverrideSnippetForProject(snippet)}
+                          onClick={() => {
+                            setEditingSnippetDraft(snippet.text);
+                            handleOverrideSnippetForProject(snippet);
+                          }}
                         >
                           Override for {project.label}
                         </button>
@@ -1104,8 +1178,9 @@ export function FactoryWorkflowLibraryView(props: {
                   </div>
                   {isEditing ? (
                     <FactorySkillPromptComposer
-                      value={snippet.text}
-                      onChange={(nextText) => handleUpdateSnippet(snippet, nextText)}
+                      value={editingSnippetDraft}
+                      onChange={setEditingSnippetDraft}
+                      onBlur={() => handleUpdateSnippet(snippet, editingSnippetDraft)}
                       skills={skills}
                       configuredHarnesses={configuredHarnesses}
                       ariaLabel={`Edit snippet ${snippet.name}`}

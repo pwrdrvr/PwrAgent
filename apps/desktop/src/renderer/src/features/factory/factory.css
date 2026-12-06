@@ -8820,7 +8820,10 @@
 .factory-local-overview,
 .factory-local-log {
   display: grid;
-  gap: 10px;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
 }
 
 .factory-local-overview__list,
@@ -8829,7 +8832,13 @@
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 8px;
+  gap: 6px;
+}
+
+.factory-local-overview__list code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
 }
 
 .factory-local-log__entry {

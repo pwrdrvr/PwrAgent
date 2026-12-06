@@ -45,9 +45,11 @@ import type {
 } from "@pwragent/shared/factory-projection";
 import { partitionWalkthroughQueues } from "@pwragent/shared/factory-walkthrough";
 import {
+  isStepEnabled,
   partitionWorkflowStepsByPhase,
   resolveEffectiveProjectWorkflow,
   resolveStepPromptText,
+  resolveWorkflowPromptSkills,
   type FactoryAdvanceLocalStepOverrideKind,
   type FactoryLocalItem,
   type FactoryProjectSkill,
@@ -1461,21 +1463,28 @@ function FactoryWorkspace(props: {
     return available.length > 0 ? available : ["codex", "claude", "acp:antigravity"];
   }, [backendCatalogs.local]);
 
+  const workflowSaveSeqRef = useRef(0);
+
   const handleSaveWorkflowLibrary = useCallback(async (next: FactoryWorkflowLibrarySnapshot) => {
     const saveLibrary = api?.saveFactoryWorkflowLibrary;
     if (!saveLibrary) return;
+    const seq = ++workflowSaveSeqRef.current;
     setAutopilotBusy(true);
     setAutopilotError(undefined);
     try {
       const saved = await saveLibrary(next);
+      if (seq !== workflowSaveSeqRef.current) return;
       setWorkflowLibrary(saved);
       setLocalRefreshNonce((n) => n + 1);
       const label = effectiveAutopilotProject?.label ?? "profile";
       setAutopilotSavedLabel(`✓ Saved workflow · ${label}`);
     } catch (cause) {
+      if (seq !== workflowSaveSeqRef.current) return;
       setAutopilotError(cause instanceof Error ? cause.message : "Could not save workflow.");
     } finally {
-      setAutopilotBusy(false);
+      if (seq === workflowSaveSeqRef.current) {
+        setAutopilotBusy(false);
+      }
     }
   }, [api?.saveFactoryWorkflowLibrary, effectiveAutopilotProject?.label]);
 
@@ -1988,7 +1997,9 @@ function FactoryWorkspace(props: {
       snoozeItem(activeDrawerItem);
     },
     onOpenThread: () => {
-      const ref = activeDrawerItem?.row.linkedThread?.threadRef ?? activeDrawerItem?.row.pr?.localState?.threads[0]?.threadRef;
+      const ref = activeDrawerItem?.localItem?.threadRef
+        ?? activeDrawerItem?.row.linkedThread?.threadRef
+        ?? activeDrawerItem?.row.pr?.localState?.threads[0]?.threadRef;
       if (ref) void props.openThread(ref);
     },
     onOpenGithub: () => {
@@ -2209,7 +2220,7 @@ function FactoryWorkspace(props: {
       )
       : undefined;
     const postPrSteps = effectiveWorkflow
-      ? partitionWorkflowStepsByPhase(effectiveWorkflow.steps).postPr
+      ? partitionWorkflowStepsByPhase(effectiveWorkflow.steps).postPr.filter(isStepEnabled)
       : [];
     const ownerThreadRef = item.row.pr?.localState?.threads[0]?.threadRef ?? item.row.linkedThread?.threadRef;
     const postPrWorkflow = effectiveWorkflow && postPrSteps.length > 0 && ownerThreadRef
@@ -2235,17 +2246,43 @@ function FactoryWorkspace(props: {
             return;
           }
           if (!props.submit) throw new Error("Prompt submission is unavailable.");
-          const promptText = step.kind === "rebase"
-            ? `Rebase this branch cleanly onto ${item.baseRef}, verify tests/lint still pass, and push the updated branch.`
-            : resolveStepPromptText(step, item.projectKey, workflowLibrary?.snippets ?? []).text;
-          if (!promptText.trim()) throw new Error(`Step "${step.label}" has no prompt text.`);
+          let promptText: string;
+          let skillWarnings: string[] = [];
+          if (step.kind === "rebase") {
+            promptText = `Rebase this branch cleanly onto ${item.baseRef}, verify tests/lint still pass, and push the updated branch.`;
+          } else {
+            const rawText = resolveStepPromptText(step, item.projectKey, workflowLibrary?.snippets ?? []).text;
+            if (!rawText.trim()) throw new Error(`Step "${step.label}" has no prompt text.`);
+            let projectSkills = skillsByProject[item.projectKey];
+            if (projectSkills === undefined && api?.listFactoryProjectSkills) {
+              try {
+                const catalog = await api.listFactoryProjectSkills({ projectKey: item.projectKey });
+                projectSkills = catalog.skills;
+                setSkillsByProject((prev) => ({ ...prev, [item.projectKey]: catalog.skills }));
+              } catch {
+                projectSkills = undefined;
+              }
+            }
+            const resolvedSkills = resolveWorkflowPromptSkills({
+              text: rawText,
+              harness: backend,
+              worktreeRoot: federationTarget ? undefined : project?.path,
+              availableSkills: projectSkills,
+            });
+            promptText = resolvedSkills.text;
+            skillWarnings = resolvedSkills.warnings;
+          }
           await props.submit({
             threadId: parsed.threadId,
             backend,
             federationTarget,
             input: [{ type: "text", text: promptText }],
           });
-          showToast(`Sent ${step.label} to thread`);
+          showToast(
+            skillWarnings.length > 0
+              ? `Sent ${step.label} (${skillWarnings[0]})`
+              : `Sent ${step.label} to thread`,
+          );
         },
       }
       : undefined;

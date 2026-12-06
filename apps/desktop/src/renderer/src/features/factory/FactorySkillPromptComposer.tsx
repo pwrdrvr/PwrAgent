@@ -171,6 +171,7 @@ function HighlightMatch({ name, query }: { name: string; query: string }) {
 export function FactorySkillPromptComposer(props: {
   value: string;
   onChange: (next: string) => void;
+  onBlur?: () => void;
   skills: readonly FactoryProjectSkill[];
   configuredHarnesses: readonly string[];
   disabled?: boolean;
@@ -181,6 +182,7 @@ export function FactorySkillPromptComposer(props: {
   const {
     value,
     onChange,
+    onBlur,
     skills,
     configuredHarnesses,
     disabled,
@@ -403,6 +405,7 @@ export function FactorySkillPromptComposer(props: {
         }}
         onClick={(event) => setCursor(event.currentTarget.selectionStart ?? value.length)}
         onKeyUp={(event) => setCursor(event.currentTarget.selectionStart ?? value.length)}
+        onBlur={() => onBlur?.()}
         onKeyDown={handleKeyDown}
       />
       {value.trim() ? (

@@ -142,7 +142,9 @@ function QueueRailRow(props: {
             >
               {localStageLabel}
             </span>
-            <span className="factory-rail-row__reason">{item.reasonLine}</span>
+            {visibleLocalBadges.length === 0 ? (
+              <span className="factory-rail-row__reason">{item.reasonLine}</span>
+            ) : null}
             {visibleLocalBadges.map((badge) => (
               <span
                 key={`${badge.stepId}:${badge.label}`}
@@ -441,13 +443,13 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         {prePrOpenCount > 0 ? (
           <>
             <button type="button" onClick={() => onJumpBoard("kanban")}>
-              {prePrOpenCount} local in progress
+              {prePrOpenCount} local
             </button>
             <span>·</span>
           </>
         ) : null}
         <button type="button" onClick={() => onJumpBoard("timeline")}>
-          {activeBackgroundCount} {prePrOpenCount > 0 ? "PR in background" : "active in background"}
+          {activeBackgroundCount} {prePrOpenCount > 0 ? "in background" : "active in background"}
         </button>
         {draftCount > 0 ? (
           <>
