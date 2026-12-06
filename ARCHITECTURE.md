@@ -378,6 +378,11 @@ results for one second and negative or unconfirmed results for five seconds.
 After that window, filesystem identity decides whether Git needs to run. External
 branch changes therefore become visible on the next admitted read; missing paths
 and failed probes retry after the negative window. No watcher or timer is required.
+When a worktree's `.git` file names a missing `.git/worktrees/<name>`
+directory, enrichment keeps the inferred repository path and skips Git. Later
+admitted reads check the filesystem again, so restoring the directory or
+repointing the file resumes ordinary discovery. Git discovery overrides still
+go through Git.
 `GitDirectoryService` and `GitWorkingStateService` use the same admission primitive
 for their status reads, retaining their three-second default freshness windows.
 

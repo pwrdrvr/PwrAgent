@@ -38,12 +38,29 @@ export function gitPointerTarget(parent: string, target: string): string {
   return path.isAbsolute(target) ? target : parent + path.sep + target;
 }
 
+export function inferRepositoryFromGitdir(gitdirPath: string): {
+  inferredRepositoryPath?: string;
+  inferredWorktreeAdminName?: string;
+} {
+  const normalized = path.resolve(gitdirPath).replace(/[\\/]+$/, "");
+  const match = normalized.match(/^(.*)[\\/]\.git[\\/]worktrees[\\/]([^\\/]+)$/);
+  if (!match) {
+    return {};
+  }
+
+  return {
+    inferredRepositoryPath: path.resolve(match[1]),
+    inferredWorktreeAdminName: match[2],
+  };
+}
+
 export type GitDirectoryObservation = {
   repository: boolean;
   relationship: string;
   localRelationship?: string;
   head: string;
   checkoutRoot?: string;
+  missingWorktreeRepository?: string;
   gitDirectory?: string;
   dotGitDirectory?: boolean;
   separateGitDirectory?: boolean;
@@ -207,7 +224,21 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     if (!dotGit.directory && !gitdirPointer) return undefined;
     const adminTarget = gitdirPointer ? gitPointerTarget(parent, gitdirPointer) : dotGitPath;
     const admin = await observeFile(adminTarget);
-    if (!admin?.directory) return undefined;
+    if (!admin?.directory) {
+      if (!options.navigation && !admin && gitdirPointer) {
+        const { inferredRepositoryPath } = inferRepositoryFromGitdir(adminTarget);
+        if (inferredRepositoryPath) {
+          return {
+            repository: false,
+            checkoutRoot: parent,
+            missingWorktreeRepository: inferredRepositoryPath,
+            relationship: JSON.stringify([resolved, parent, dotGit.signature, link, "missing-worktree-admin"]),
+            head: "",
+          };
+        }
+      }
+      return undefined;
+    }
     signal?.throwIfAborted();
     const gitdir = gitdirPointer ? await realpath(adminTarget) : dotGitPath;
     const commonPath = path.join(gitdir, "commondir");

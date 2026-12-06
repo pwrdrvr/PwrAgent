@@ -85,10 +85,11 @@ export function createThreadDirectoryEnricher(options: { now?: () => number } = 
 
   async function refresh(key: string, caller: DirectoryEnrichmentCaller): Promise<ThreadDirectoryEnrichment> {
     let observationErrors = 0;
-    const before = await observe(key).catch(() => {
+    const observed = await observe(key).catch(() => {
       observationErrors += 1;
       return undefined;
     });
+    const before = observed?.missingWorktreeRepository && hasGitDiscoveryOverrides() ? undefined : observed;
     gitSubprocessDiagnostics.observeRepository(key, before?.commonDirectory);
     const cached = cache.get(key);
     const sameRelationship = before
@@ -99,6 +100,7 @@ export function createThreadDirectoryEnricher(options: { now?: () => number } = 
       caller,
       reason: !before ? "observation-unavailable"
         : sameRelationship && cached.observation.head === before.head ? "cache-hit"
+        : before.missingWorktreeRepository ? "missing-worktree-admin"
         : !before.repository ? "unversioned"
         : !cached ? "cold"
         : sameRelationship ? "head-changed" : "relationship-changed",
@@ -110,7 +112,10 @@ export function createThreadDirectoryEnricher(options: { now?: () => number } = 
     cache.delete(key);
     let value: ThreadDirectoryEnrichment;
     if (before && !before.repository) {
-      value = { linkedDirectories: [buildFallbackLinkedDirectory(key)] };
+      const directory = before.missingWorktreeRepository
+        ? buildCheckoutLinkedDirectory(before.missingWorktreeRepository, before.checkoutRoot)
+        : buildFallbackLinkedDirectory(key);
+      value = { linkedDirectories: [directory] };
     } else if (sameRelationship) {
       const branch = await runGit(key, ["rev-parse", "--abbrev-ref", "HEAD"], context)
         .catch(() => undefined);

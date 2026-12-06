@@ -260,6 +260,46 @@ describe("directory enrichment invalidation", () => {
     expect((await enrich(repo)).observedGitBranch).toBe("main");
   });
 
+  it("skips Git for a dangling worktree link across listings and resumes when its owner returns", async () => {
+    const run = await initializeRealGit();
+    const worktree = path.join(root, "linked");
+    await run(["-C", repo, "worktree", "add", "-b", "feature/repair", worktree]);
+    const moved = path.join(root, "moved-repo");
+    await fs.rename(repo, moved);
+    const enrich = createExpiredEnricher();
+    const cwd = path.join(worktree, "sub");
+    await fs.mkdir(cwd);
+    for (const caller of ["thread-list", "selected-thread", "verified-directory-list"] as const) {
+      const result = await enrich(cwd, caller);
+      expect(result.observedGitBranch).toBeUndefined();
+      expect(result.linkedDirectories).toMatchObject([{
+        path: repo.replace(/\\/g, "/"), worktreePath: worktree.replace(/\\/g, "/"), kind: "worktree",
+      }]);
+    }
+    expect(git).not.toHaveBeenCalled();
+    await fs.rename(moved, repo);
+    expect((await enrich(cwd, "thread-list")).observedGitBranch).toBe("feature/repair");
+    expect(git).toHaveBeenCalled();
+  });
+
+  it("checks Git discovery overrides even after observing a dangling worktree link", async () => {
+    const worktree = path.join(root, "linked");
+    await fs.mkdir(worktree);
+    await fs.writeFile(path.join(worktree, ".git"), `gitdir: ${path.join(repo, ".git", "worktrees", "missing")}\n`);
+    const enrich = createExpiredEnricher();
+    expect((await enrich(worktree)).observedGitBranch).toBeUndefined();
+    vi.stubEnv("GIT_DIR", path.join(repo, ".git"));
+    try {
+      expect((await enrich(worktree)).observedGitBranch).toBe("main");
+      expect(git).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    git.mockClear();
+    expect((await enrich(worktree)).observedGitBranch).toBeUndefined();
+    expect(git).not.toHaveBeenCalled();
+  });
+
   it("discovers a new nested repository without expiring the outer mapping", async () => {
     const nested = path.join(repo, "nested");
     await fs.mkdir(nested);

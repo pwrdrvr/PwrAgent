@@ -5,7 +5,7 @@ import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildPwrAgentChildProcessEnv } from "../../child-process-env";
 import { getMainLogger } from "../../log";
 import { runGitCommand } from "../../app-server/git-executable";
-import { readBoundedGitPointer } from "./directory-observation";
+import { inferRepositoryFromGitdir, readBoundedGitPointer } from "./directory-observation";
 
 import {
   directoryEnrichmentDiagnostics,
@@ -116,22 +116,6 @@ async function findDotGitPath(startPath: string): Promise<string | undefined> {
     }
     currentPath = parentPath;
   }
-}
-
-function inferRepositoryFromGitdir(gitdirPath: string): {
-  inferredRepositoryPath?: string;
-  inferredWorktreeAdminName?: string;
-} {
-  const normalized = path.resolve(gitdirPath).replace(/[\\/]+$/, "");
-  const match = normalized.match(/^(.*)[\\/]\.git[\\/]worktrees[\\/]([^\\/]+)$/);
-  if (!match) {
-    return {};
-  }
-
-  return {
-    inferredRepositoryPath: path.resolve(match[1]),
-    inferredWorktreeAdminName: match[2],
-  };
 }
 
 async function readGitMetadataEvidence(
@@ -312,12 +296,11 @@ export async function loadThreadDirectoryEnrichment(
   } catch (error) {
     const gitMetadataFallback = await buildLinkedDirectoryFromGitMetadata(currentPath);
     if (gitMetadataFallback.directory) {
-      threadDirectoryLog.warn("recovered worktree directory relationship from .git metadata", {
-        projectKey,
-        currentPath,
+      threadDirectoryLog.debug("recovered worktree directory relationship from .git metadata", {
+        caller: context.caller,
+        worktreePath: gitMetadataFallback.directory.worktreePath,
+        repositoryPath: gitMetadataFallback.directory.path,
         error: error instanceof Error ? error.message : String(error),
-        gitMetadata: gitMetadataFallback.evidence,
-        linkedDirectory: gitMetadataFallback.directory,
       });
       return {
         linkedDirectories: [gitMetadataFallback.directory],
