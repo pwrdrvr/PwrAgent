@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { Profiler } from "react";
+import { Profiler, type ReactNode } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-rendering-options";
@@ -3728,6 +3728,131 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       vi.unstubAllGlobals();
     }
   });
+
+  // Oracle: expanded work-phase, activity, and detail headers pin at the
+  // scroller's content edge (below its top padding), one 28px step apart, and a
+  // table header inside them pins under the innermost. Its top inset is the
+  // scroller's padding plus one step per pinned header, or 0 with none pinned.
+  // Measured in Chromium with app.css: the group pins at 12px, the activity at
+  // 40px, so a table inset of 2 × 28 = 56px sat 12px inside the activity band.
+  // A warning activity pins neither its own header nor its detail rows.
+  type PinNode = { kind: "group" | "activity" | "warning" | "detail"; expanded: boolean };
+  const pinNestings: Array<{ name: string; path: PinNode[]; pinned: number }> = [
+    { name: "no transcript headers", path: [], pinned: 0 },
+    { name: "an expanded work phase", path: [{ kind: "group", expanded: true }], pinned: 1 },
+    {
+      name: "a work phase and an activity",
+      path: [{ kind: "group", expanded: true }, { kind: "activity", expanded: true }],
+      pinned: 2,
+    },
+    {
+      name: "a work phase, an activity, and a detail",
+      path: [
+        { kind: "group", expanded: true },
+        { kind: "activity", expanded: true },
+        { kind: "detail", expanded: true },
+      ],
+      pinned: 3,
+    },
+    {
+      name: "a collapsed activity",
+      path: [{ kind: "activity", expanded: false }],
+      pinned: 0,
+    },
+    {
+      name: "a detail inside a warning activity",
+      path: [{ kind: "warning", expanded: true }, { kind: "detail", expanded: true }],
+      pinned: 0,
+    },
+  ];
+
+  it.each(pinNestings)(
+    "pins a table header under the innermost pinned transcript header: $name",
+    ({ path, pinned }) => {
+      const scrollerPaddingTop = 12;
+      vi.stubGlobal("CSS", {
+        supports: (property: string, value?: string) =>
+          (property === "animation-timeline" && value === "view()")
+          || (property === "view-timeline-name" && value === "--table-sticky-y")
+          || (property === "animation-range" && value === "exit-crossing 0px exit-crossing 1px"),
+      });
+      const callbacks: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          private readonly record: { callback: ResizeObserverCallback; targets: Set<Element> };
+          constructor(callback: ResizeObserverCallback) {
+            this.record = { callback, targets: new Set<Element>() };
+            callbacks.push(this.record);
+          }
+          observe(target: Element) {
+            this.record.targets.add(target);
+          }
+          unobserve(target: Element) {
+            this.record.targets.delete(target);
+          }
+          disconnect() {
+            this.record.targets.clear();
+          }
+        },
+      );
+
+      try {
+        const className = (node: PinNode) =>
+          node.kind === "group"
+            ? "transcript-work-phase-group"
+            : node.kind === "detail"
+              ? "transcript-activity__detail"
+              : node.kind === "warning"
+                ? "transcript-activity transcript-activity--warning"
+                : "transcript-activity";
+        const tree = path.reduceRight<ReactNode>(
+          (child, node) => (
+            <div className={className(node)} data-expanded={node.expanded ? "true" : "false"}>
+              {child}
+            </div>
+          ),
+          <ThreadMarkdown text={comparisonMatrixMarkdown} />,
+        );
+        const { container } = render(
+          <div
+            className="transcript-list__items"
+            style={{ overflowY: "auto", height: "400px", paddingTop: `${scrollerPaddingTop}px` }}
+          >
+            <div className="transcript-list__content">{tree}</div>
+          </div>,
+        );
+
+        const ancestor = container.querySelector<HTMLDivElement>(".transcript-list__items")!;
+        const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+        const table = container.querySelector<HTMLTableElement>(".thread-markdown__table")!;
+        const thead = table.querySelector("thead")!;
+        const tableTop = 60;
+        ancestor.getBoundingClientRect = () =>
+          ({ top: 100, bottom: 500, left: 0, right: 800, width: 800, height: 400, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+        wrap.getBoundingClientRect = () =>
+          ({ top: tableTop - 1, bottom: tableTop + 521, left: 0, right: 800, width: 800, height: 522, x: 0, y: tableTop - 1, toJSON: () => ({}) }) as DOMRect;
+        table.getBoundingClientRect = () =>
+          ({ top: tableTop, bottom: tableTop + 520, left: 0, right: 800, width: 800, height: 520, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+        thead.getBoundingClientRect = () =>
+          ({ top: tableTop, bottom: tableTop + 40, left: 0, right: 800, width: 800, height: 40, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+
+        const stickyObserver = callbacks.find((entry) => entry.targets.has(wrap));
+        expect(stickyObserver).toBeDefined();
+        act(() => {
+          stickyObserver!.callback(
+            [{ target: wrap } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        });
+
+        const expectedInset = pinned > 0 ? scrollerPaddingTop + pinned * 28 : 0;
+        expect(wrap.style.getPropertyValue("--table-sticky-top-inset")).toBe(`${expectedInset}px`);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("handles IntersectionObserver exit+enter batches without W->R thrash, non-scrollable ancestors, tHead removal, and work-phase inset changes", () => {
     const ioRecords: Array<{ callback: IntersectionObserverCallback; targets: Set<Element> }> = [];
