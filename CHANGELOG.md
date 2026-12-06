@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.8 - 2026-12-06
+
+- Factory - Work with local threads and policies, configure PR workflows, and compose with skills. Find projects more easily in the scope picker and track semi-automatic work on headless owners.
+- Pull Requests - Merge eligible GitLab merge requests and show merge actions only when the connected forge account has write permission. Resolve base branches more reliably in repositories with multiple remotes.
+- Token Miser - Use automatic Token Miser v2 with upstream Codex on supported POSIX setups. Improve Claude command-output handling and reduce noisy search output.
+- Transcript - Keep your reading position when new output arrives and keep Jump to latest above pinned rows. Show message times in the conversation without separate role labels.
+- Performance and Maintenance - Reduce repeated Git launches and sidebar CPU bursts. Handle locked worktrees from Archive Settled and avoid per-thread toasts during bulk maintenance.
+
 ## v1.6.7 - 2026-12-05
 
 - Factory - Find stale to-dos, keep queue snoozes across sessions, and work through queued decisions by voice. Start a revert PR from Factory, and filter the project picker to find active projects faster.
