@@ -145,6 +145,12 @@ describe("createOwnerFactoryAutopilot", () => {
     expect(run.policy.autopilot.mode).toBe("observe");
     expect(snapshot.observeEntries.length).toBeGreaterThanOrEqual(1);
 
+    for (const changedFiles of [Array(501).fill("file.ts"), ["file.ts", "x".repeat(513)]]) {
+      await expect(runtime.command({ action: "assess_risk", projectKey, runId: run.id,
+        commitOid: run.headOid, band: "low", changedFiles })).rejects.toThrow(/changed files/i);
+      expect(runtime.engine.readRun(projectKey, run.id)?.prFilesHeadOid).toBeUndefined();
+    }
+
     const paused = await runtime.command({
       action: "pause",
       projectKey,
@@ -235,6 +241,10 @@ describe("createOwnerFactoryAutopilot", () => {
     const onError = vi.fn();
     const restartedRuntime = createOwnerFactoryAutopilot({
       store,
+      resolveProjectDir: async () => "/example/aster",
+      policyReader: { readDefaultBranchPolicy: async () => ({ policy: {
+        ...attached.policy, autopilot: { ...attached.policy.autopilot, mode: "off" },
+      }, warnings: [] }) },
       leaseHeld: () => true,
       readGuards,
       onTransition: async () => {
@@ -274,6 +284,7 @@ describe("createOwnerFactoryAutopilot", () => {
     });
     const updated = restartedRuntime.engine.readRun(projectKey, attached.id);
     expect(updated?.verification?.checksState).toBe("passed");
+    expect(updated?.policy.autopilot.mode).toBe("off");
     expect(onError.mock.calls[0]?.[1]).toMatchObject({
       runId: attached.id,
       error: "Simulated async side-effect error",
@@ -293,6 +304,7 @@ describe("createOwnerFactoryAutopilot", () => {
     const snoozeThread = vi.fn(async () => {});
     const closePrAndSettle = vi.fn(async () => ({ closed: true, settled: true }));
     const dispatchThreadMessage = vi.fn(async () => ({ turnStatus: "started" as const, reviewStatus: "scheduled" as const }));
+    let mode: "semi_auto" | "off" | "observe" = "semi_auto";
     const onClientMergeCandidate = vi.fn(async () => {});
     const readRunSpendUsd = vi.fn(() => 2.75);
 
@@ -304,7 +316,7 @@ describe("createOwnerFactoryAutopilot", () => {
         readDefaultBranchPolicy: async () => ({
           policy: {
             source: { ref: "refs/remotes/origin/main", commitOid: base1, path: ".pwragent/factory.toml", found: true },
-            autopilot: { mode: "semi_auto", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+            autopilot: { mode, dailySpendUsd: 30, maxConcurrentRuns: 3 },
             intake: { label: "factory", redMain: true },
             triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
             verify: { commands: [], uiPaths: [] },
@@ -380,6 +392,21 @@ describe("createOwnerFactoryAutopilot", () => {
     expect(queued.runs.find((r) => r.id === pr10Run.id)?.clientMergeQueue?.status).toBe("waiting");
     expect(onClientMergeCandidate).toHaveBeenCalledTimes(1);
 
+    const observed = { prNumber: 10, title: "PR 10", url: pr10Url, headOid: head1, lifecycle: "open" as const,
+      checksState: "passed" as const, changedFiles: ["docs/guide.md"], mergeableState: "clean" as const };
+    await runtime.syncInventory({ action: "sync_inventory", projectKey, repository: "northwind-labs/Aster",
+      repositoryId: "repo-A", pullRequests: [observed] }, () => true);
+    expect(onClientMergeCandidate).toHaveBeenCalledTimes(2);
+    for (const disabled of ["observe", "off"] as const) {
+      mode = disabled;
+      await expect(runtime.command({ action: "queue_client_auto_merge", projectKey, prNumber: 12,
+        prUrl: "https://github.com/northwind-labs/Aster/pull/12", headOid: head1 })).rejects.toThrow(/requires Semi-auto/);
+      await runtime.syncInventory({ action: "sync_inventory", projectKey, repository: "northwind-labs/Aster",
+        repositoryId: "repo-A", pullRequests: [observed] }, () => true);
+      expect(onClientMergeCandidate).toHaveBeenCalledTimes(2);
+      expect(runtime.engine.listRuns(projectKey).some((run) => run.prNumber === 12)).toBe(false);
+    }
+    mode = "semi_auto";
     const cancelled = await runtime.command({
       action: "cancel_client_auto_merge",
       projectKey,

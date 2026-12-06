@@ -50,6 +50,7 @@ export type ThreadPullRequestMergeDeps = {
     method: ThreadTodoMergeMethod;
     assertCanMerge: (url: string) => void;
     deadlineAt?: number;
+    expectedHeadSha?: string;
     /** The open lower layers of the PR's GitHub stack the operator chose to merge with it. */
     mergeOpenLayersBelow?: number[];
   }, thread: ThreadPullRequestMergeTarget) => Promise<ThreadPullRequestMergeResult>;
@@ -122,7 +123,7 @@ export async function readThreadPullRequestMerge(
 export async function mergeThreadPullRequest(
   deps: ThreadPullRequestMergeDeps,
   request: unknown,
-  options?: { deadlineAt?: number },
+  options?: { deadlineAt?: number; expectedHeadSha?: string },
 ): Promise<MergeThreadPullRequestResponse> {
   const thread = readTarget(request);
   const { url, method, rememberMethod, mergeOpenLayersBelow } = (request ?? {}) as Partial<MergeThreadPullRequestRequest>;
@@ -159,6 +160,7 @@ export async function mergeThreadPullRequest(
     pullRequest: attached,
     method,
     assertCanMerge: (target) => deps.assertNotHeld(thread, target),
+    ...(options?.expectedHeadSha ? { expectedHeadSha: options.expectedHeadSha } : {}),
     ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
     ...(layersBelow ? { mergeOpenLayersBelow: layersBelow } : {}),
   }, thread);

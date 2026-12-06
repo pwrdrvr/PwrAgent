@@ -874,6 +874,7 @@ export function createFactoryAgentToolsHandler(
           changedLines: pr.activity?.size && pr.activity.size.additions + pr.activity.size.deletions,
           reviewDecision: pr.activity?.review,
           riskRouting: policy.riskRouting,
+          requireExactHeadReview: policy.review.coverage === "exact_head",
           hasRecentAgentCompletion: hasRecentFactoryCompletion(threads, factoryAgentRunActivity(run), now),
           awaitingApproval,
           postMergeFailure,

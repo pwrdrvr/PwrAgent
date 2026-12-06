@@ -1,4 +1,6 @@
 {
+  "factory-headless-client-merge-blocked": {"commits": 3, "note": "One green inventory observation, followed by the armed merge attempt and its terminal result.", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
+  "factory-headless-client-merge-merged": {"commits": 3, "note": "One green inventory observation, followed by the armed merge attempt and its terminal result.", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
   "factory-profile-tracking": {"commits": 0, "note": "Tracking, repeating and untracking a sidebar project only changes profile preferences.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-headless-unchanged-poll": {"commits": 0, "note": "Repeated identical GitHub inventory at the owner scheduler entry point performs zero commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-operator-notices": {"commits": 2, "note": "One to-do insert per merge or revert notice, with its existing queue change event.", "observedWalBytes": 57712, "rowsChanged": 2, "statements": 2},

@@ -152,8 +152,7 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
   if (uncovered) return uncovered;
   const headShort = evidence.revision?.headOid?.slice(0, 7);
   const reviewCovered = pr.localState?.reviewCoverage?.verdict === "covered"
-    || pr.localState?.managedReview === "settled"
-    || pr.activity?.review === "approved";
+    || pr.localState?.managedReview === "settled";
   if (evidence.ci === "passed" && reviewCovered) {
     return {
       lane: "Waiting",

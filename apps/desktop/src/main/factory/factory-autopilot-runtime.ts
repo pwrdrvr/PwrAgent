@@ -1,4 +1,5 @@
 import {
+  evaluateClientAutoMergeReadiness,
   FactoryAutopilotEngine,
   type FactoryAutopilotGuardState,
   type FactoryAutopilotStore,
@@ -178,6 +179,7 @@ export interface FactoryAutopilotRuntimeOptions {
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   policyReader?: DefaultBranchPolicyReader;
+  requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
   updateLocalPolicy?: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void>;
   setProjectTracking?: (projectKey: string, tracked: boolean) => Promise<void>;
@@ -467,9 +469,11 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
       const band = input.band === "low" || input.band === "medium" || input.band === "high"
         ? input.band
         : undefined;
-      const changedFiles = Array.isArray(input.changedFiles)
-        ? input.changedFiles.filter((file): file is string => typeof file === "string" && file.length <= 512).slice(0, 500)
-        : undefined;
+      const changedFiles = input.changedFiles;
+      if (changedFiles !== undefined && (!Array.isArray(changedFiles) || changedFiles.length > 500
+        || !changedFiles.every((file) => typeof file === "string" && file.length > 0 && file.length <= 512))) {
+        throw new Error("Risk assessment requires complete changed files within the supported limits.");
+      }
       const sensitiveMatches = Array.isArray(input.sensitiveMatches)
         ? input.sensitiveMatches.flatMap((raw) => {
           const item = asRecord(raw);
@@ -484,6 +488,7 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         runId: requireText(input.runId, "runId", 128),
         commitOid,
         changedFiles,
+        filesIncomplete: input.filesIncomplete === true,
         band,
         score: typeof input.score === "number" && Number.isFinite(input.score) ? input.score : undefined,
         jevMissing: typeof input.jevMissing === "boolean" ? input.jevMissing : undefined,
@@ -972,7 +977,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       throw new Error("Select a registered first-party Factory project.");
     }
     const parsed = await policyReader.readDefaultBranchPolicy(projectDir);
-    return effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
+    const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
+    if (!options.requireExactHeadReview?.()) return result;
+    return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
   }
 
   function requireLease(): void {
@@ -1122,8 +1129,15 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       policy,
       items: batchItems,
     });
-    for (const transition of transitions) {
-      if (transition.changed && (!active || active())) await options.onTransition?.(transition);
+    for (const [index, transition] of transitions.entries()) {
+      if (!options.leaseHeld() || (active && !active())) return;
+      if (transition.changed) await options.onTransition?.(transition);
+      const run = transition.run;
+      if (run.clientMergeQueue?.status !== "waiting" || !options.onClientMergeCandidate) continue;
+      const pr = batchItems[index]!;
+      if (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce") continue;
+      if (!evaluateClientAutoMergeReadiness(run, pr, pr.guards ?? {}).ready) continue;
+      await options.onClientMergeCandidate(run, pr);
     }
   }
 
@@ -1295,6 +1309,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           kind: "risk_assessed",
           commitOid: parsed.commitOid,
           changedFiles: parsed.changedFiles,
+          filesIncomplete: parsed.filesIncomplete,
           band: parsed.band,
           score: parsed.score,
           jevMissing: parsed.jevMissing,
@@ -1586,10 +1601,14 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
       case "queue_client_auto_merge": {
         requireLease();
+        const { policy } = await readPolicy(parsed.projectKey);
+        if (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce") {
+          throw new Error("Client auto-merge requires Semi-auto or Enforce mode.");
+        }
+        requireLease();
         let run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
         const repository = run?.repository || inferRepositoryFromPrUrl(parsed.prUrl, parsed.projectKey);
         if (!run) {
-          const { policy } = await readPolicy(parsed.projectKey);
           const created = engine.attachOrUpdateManualPr({
             projectKey: parsed.projectKey,
             repository,
@@ -1699,7 +1718,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
             prUrl: event.url || run.prUrl,
             threadId: extractRunThreadId(run),
           });
-          const effectiveMode = options.readLocalPolicy ? (await readPolicy(run.projectKey)).policy.autopilot.mode : undefined;
+          const effectiveMode = (await readPolicy(run.projectKey)).policy.autopilot.mode;
           if (!options.leaseHeld()) return;
           const observedHead = event.headSha || pr.headSha || run.headOid;
           const transition = engine.applyEvent(run.projectKey, run.id, {

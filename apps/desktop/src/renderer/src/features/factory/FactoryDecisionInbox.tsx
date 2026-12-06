@@ -107,6 +107,7 @@ function FactoryMergeLane(props: {
       </div>
       <ul className="factory-decision-cards">
         {cards.map((card) => {
+          const threadUrl = threadTodoUrl(card);
           const pr = card.action?.type === "merge_pull_request" && EXPLICIT_REVIEW_PULL_REQUEST_URL.exec(card.action.pullRequest);
           const method = resolveThreadTodoMergeMethod(card, mergeMethods);
           const methodLabel = THREAD_TODO_MERGE_METHOD_LABELS[method];
@@ -182,9 +183,11 @@ function FactoryMergeLane(props: {
                     </button>
                   )
                 ) : null}
-                <button type="button" className="button button--secondary" onClick={() => onOpenThread(threadTodoUrl(card))}>
-                  Open thread
-                </button>
+                {threadUrl ? (
+                  <button type="button" className="button button--secondary" onClick={() => onOpenThread(threadUrl)}>
+                    Open thread
+                  </button>
+                ) : null}
                 {canResolve ? (
                   <button
                     type="button"
@@ -237,6 +240,7 @@ function FactoryDecisionsLane(props: {
       </div>
       <ul className="factory-decision-cards">
         {cards.map((card) => {
+          const threadUrl = threadTodoUrl(card);
           const kindBadge = card.kind === "review" ? "Spec / Review"
             : card.kind === "handoff" ? "Follow-up" : "Blocker / Decision";
           const blockers = threadTodoBlockingItems(card);
@@ -278,9 +282,11 @@ function FactoryDecisionsLane(props: {
               ) : null}
               {card.error ? <p className="factory-warning" role="alert">{card.error}</p> : null}
               <div className="factory-decision-card__actions">
-                <button type="button" className="button button--primary" onClick={() => onOpenThread(threadTodoUrl(card))}>
-                  Open thread
-                </button>
+                {threadUrl ? (
+                  <button type="button" className="button button--primary" onClick={() => onOpenThread(threadUrl)}>
+                    Open thread
+                  </button>
+                ) : null}
                 {canResolve && blockers.length === 0 ? (
                   <button
                     type="button"

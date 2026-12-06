@@ -10,7 +10,7 @@ export function normalizeGithubMergeableState(mergeable: unknown, status: unknow
   if (mergeable === "CONFLICTING" || status === "DIRTY") return "conflicting";
   if (status === "BLOCKED" || status === "BEHIND" || status === "UNSTABLE" || status === "DRAFT") return "blocked";
   if (status === "CLEAN") return "clean";
-  return mergeable === "MERGEABLE" ? "mergeable" : "unknown";
+  return mergeable === "MERGEABLE" && (status === "HAS_HOOKS" || status === undefined || status === null) ? "mergeable" : "unknown";
 }
 
 export interface FactoryProjectOption {

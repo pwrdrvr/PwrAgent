@@ -183,7 +183,7 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
     const attached = engine.attachOrUpdateManualPr({
       projectKey,
       repository: "northwind-labs/Aster",
-      repositoryId: "repo-A",
+      repositoryId: "northwind-labs/Aster",
       prNumber: 612,
       title: "Observe post-merge only",
       url: "https://github.com/northwind-labs/Aster/pull/612",
@@ -204,6 +204,7 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
     await postMerge.handleTransition(merged);
     await postMerge.observeMainCommits({
       projectKey,
+      repository: { slug: "northwind-labs/Aster", id: "repo-A" },
       commits: [{ oid: revertOid, subject: 'Revert "Observe post-merge only" (#612)', body: `This reverts commit ${mergeOid}.` }],
     });
 

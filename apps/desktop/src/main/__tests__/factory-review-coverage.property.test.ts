@@ -1031,6 +1031,7 @@ describe("Factory agent tools and board review coverage agreement", () => {
         draft: false,
         headOid: movedHead,
         baseOid: BASE,
+        checksPassedAtHead: true,
         mergeableState: "clean",
         changedFiles: ["apps/desktop/src/main/factory/factory-board-loader.ts"],
         humanApprovals: [{

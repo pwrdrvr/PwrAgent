@@ -18,6 +18,7 @@ import {
   type FactoryTriageResult,
   type FactoryVerificationEvidence,
 } from "@pwragent/shared/factory-autopilot";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
 import {
   buildStewardUndoNote,
@@ -113,6 +114,7 @@ export type FactoryRunEvent =
   }
   | {
     kind: "pr_observed";
+    repository?: string;
     prNumber: number;
     prUrl: string;
     title?: string;
@@ -175,6 +177,7 @@ export type FactoryRunEvent =
   | {
     kind: "risk_assessed";
     commitOid: string;
+    filesIncomplete?: boolean;
     changedFiles?: string[];
     band?: FactoryRiskBand;
     score?: number;
@@ -334,6 +337,7 @@ export function createManualPrRun(input: {
     headOid: input.headOid,
     baseOid: input.baseOid,
     changedFiles: [...(input.changedFiles ?? [])],
+    ...(input.headOid && input.changedFiles !== undefined ? { prFilesHeadOid: input.headOid } : { prFilesIncomplete: true }),
     spec: { required: false, approved: true },
     verification: input.headOid && input.checksState
       ? {
@@ -699,6 +703,35 @@ function applyReviewTriageCompleted(input: {
     next.queuedInMergeQueue = false;
   }
   return true;
+}
+
+function observePrFiles(run: FactoryRun, event: Extract<FactoryRunEvent, { kind: "pr_observed" }>, headChanged: boolean): void {
+  const { changedFiles, headOid } = event;
+  if (event.filesIncomplete || (headOid && headOid !== run.prFilesHeadOid && changedFiles === undefined)) {
+    run.prFilesIncomplete = true;
+    delete run.prFilesHeadOid;
+  } else if (headOid && changedFiles !== undefined) {
+    if (run.seats?.commitOid === headOid) {
+      const previousPaths = new Set(run.changedFiles);
+      const samePaths = previousPaths.size === new Set(changedFiles).size && changedFiles.every((path) => previousPaths.has(path));
+      if (run.prFilesHeadOid !== headOid || !samePaths) {
+        // The old risk band was assessed against different files. Retain approvals for
+        // this commit and use strict seats until the complete diff is assessed.
+        run.seats = evaluateSeats({
+          policy: run.policy,
+          commitOid: headOid,
+          changedFiles,
+          jevMissing: true,
+          sensitiveMatches: run.seats.sensitiveMatches,
+          approvals: run.seats.approvals,
+        });
+      }
+    }
+    run.prFilesHeadOid = headOid;
+    delete run.prFilesIncomplete;
+  }
+  if (headOid && changedFiles !== undefined) run.changedFiles = [...changedFiles];
+  else if (headChanged) run.changedFiles = [];
 }
 
 export function reduceFactoryRun(
@@ -1137,6 +1170,14 @@ export function reduceFactoryRun(
       const headChanged = Boolean(event.headOid && next.headOid && event.headOid !== next.headOid);
       next.prNumber = event.prNumber;
       next.prUrl = event.prUrl;
+      if (event.repository && next.source.kind === "manual_pr" && next.repository !== event.repository) {
+        next.repository = event.repository;
+        next.source = { ...next.source, repository: event.repository, url: event.prUrl };
+        if (next.clientMergeQueue?.status === "waiting" || next.clientMergeQueue?.status === "blocked") {
+          next.clientMergeQueue = { ...next.clientMergeQueue, status: "cancelled", updatedAt: event.at,
+            lastReason: "Repository changed. Re-arm client auto-merge at the new PR URL." };
+        }
+      }
       if (event.title) next.title = event.title;
       next.referenceLabel = `#${event.prNumber}`;
       if (event.draft !== undefined) next.prDraft = event.draft;
@@ -1147,10 +1188,7 @@ export function reduceFactoryRun(
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
       if (event.baseOid !== undefined) next.baseOid = event.baseOid;
-      if (event.filesIncomplete === true || (headChanged && event.changedFiles === undefined)) next.prFilesIncomplete = true;
-      else if (event.changedFiles !== undefined) delete next.prFilesIncomplete;
-      if (event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
-      else if (headChanged) next.changedFiles = [];
+      observePrFiles(next, event, headChanged);
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
 
       if (event.headOid) {
@@ -1661,6 +1699,11 @@ export function reduceFactoryRun(
       for (const comment of next.review.pendingComments ?? []) {
         addressed.add(comment.id);
       }
+      if (next.headOid !== event.headOid) {
+        next.changedFiles = [];
+        delete next.prFilesHeadOid;
+        next.prFilesIncomplete = true;
+      }
       next.headOid = event.headOid;
       next.queuedInMergeQueue = false;
       if (next.clientMergeQueue && (next.clientMergeQueue.status === "waiting" || next.clientMergeQueue.status === "blocked")) {
@@ -1725,7 +1768,15 @@ export function reduceFactoryRun(
       if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
+      if (event.filesIncomplete) {
+        next.prFilesIncomplete = true;
+        delete next.prFilesHeadOid;
+      }
       if (event.changedFiles !== undefined) {
+        if (!event.filesIncomplete) {
+          next.prFilesHeadOid = event.commitOid;
+          delete next.prFilesIncomplete;
+        }
         next.changedFiles = [...event.changedFiles];
       }
       const existingApprovals = next.seats?.approvals ?? [];
@@ -2098,6 +2149,9 @@ export function evaluateClientAutoMergeReadiness(
   if (!entry || entry.status !== "waiting") {
     return { ready: false, cancel: false, reason: "Client auto-merge is not armed." };
   }
+  if (entry.prNumber !== run.prNumber || normalizeFactoryPrUrl(entry.prUrl) !== normalizeFactoryPrUrl(run.prUrl)) {
+    return { ready: false, cancel: true, reason: "PR target changed. Re-arm client auto-merge for the current repository." };
+  }
   if (run.status === "paused" || run.status === "taken_over") {
     return { ready: false, cancel: false, reason: `Run is ${run.status}.` };
   }
@@ -2126,7 +2180,7 @@ export function evaluateClientAutoMergeReadiness(
   if (guards.forgeAutomationPaused) {
     return { ready: false, cancel: false, reason: "Forge Automation is paused for this project." };
   }
-  if (run.prFilesIncomplete) {
+  if (run.prFilesIncomplete || run.prFilesHeadOid !== entry.headOid) {
     return { ready: false, cancel: false, reason: "Waiting for the complete changed-file list." };
   }
   if (prState.checksState !== "passed") {
@@ -2315,7 +2369,7 @@ function evaluateReadyTransitions(
   }
 
   if (run.stage === "land") {
-    if (run.prFilesIncomplete) return;
+    if (run.prFilesIncomplete || run.prFilesHeadOid !== head) return;
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     if (!checksPassed || !verifierDone) {
       run.stage = "verify";
@@ -2676,6 +2730,7 @@ export class FactoryAutopilotEngine {
 
     return this.applyEventWithGuards(existing, {
       kind: "pr_observed",
+      repository: input.repository,
       effectiveMode: input.policy.autopilot.mode,
       filesIncomplete: input.filesIncomplete,
       prNumber: input.prNumber,
@@ -2805,6 +2860,7 @@ export class FactoryAutopilotEngine {
       const prevSpendToday = computeSpendSince([existing], startOfDay);
       const reduced = this.applyEventWithGuards(existing, {
         kind: "pr_observed",
+        repository: input.repository,
         filesIncomplete: pr.filesIncomplete,
         effectiveMode: input.policy.autopilot.mode,
         prNumber: pr.prNumber,

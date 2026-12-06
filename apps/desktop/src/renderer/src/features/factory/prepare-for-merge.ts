@@ -37,7 +37,8 @@ export function factoryThreadTargetUrl(target: FactoryThreadTarget): string {
 }
 
 /** Builds a navigation thread URL for a local or federated to-do card. */
-export function threadTodoUrl(card: Pick<ThreadTodo, "backend" | "threadId" | "federationTarget">): string {
+export function threadTodoUrl(card: Pick<ThreadTodo, "backend" | "threadId" | "federationTarget" | "ownerKind">): string | undefined {
+  if (card.ownerKind === "project") return undefined;
   return buildThreadUrl({
     backend: card.backend,
     threadId: card.threadId,

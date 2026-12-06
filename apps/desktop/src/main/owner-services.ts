@@ -5,6 +5,7 @@ import { syncFactoryHeadlessInventory } from "./factory/factory-headless-invento
 import { raiseFactoryRunNotice } from "./factory/factory-run-notice";
 import { startFactoryInventoryScheduler } from "./factory/factory-inventory-scheduler";
 import { factoryDispatchThread, resolveFactoryDispatchBackend } from "./factory/factory-dispatch-backend";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
 import {
@@ -41,6 +42,7 @@ import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import {
   closeGithubPullRequest,
   createClientAutoMergeCoordinator,
+  type ClientMergeLiveState,
   dispatchWalkthroughMessageAndReview,
   executeClosePrAndSettle,
   fetchGithubPrLiveSnapshot,
@@ -729,6 +731,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
   };
   const squashMergeAutopilotPr = async (params: {
+    live?: ClientMergeLiveState;
     run?: { projectKey: string; repository: string; prUrl?: string; threads: { builder?: string; steward?: string } };
     projectKey: string;
     repository: string;
@@ -750,7 +753,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     if (guards.mergeHeld) throw new Error("Blocked by active Continue After merge hold.");
     if (guards.forgeAutomationPaused) throw new Error("Forge Automation is paused for this project.");
     if (params.headOid && params.repository) {
-      const live = await fetchGithubPrLiveSnapshot({
+      const live = params.live ?? await fetchGithubPrLiveSnapshot({
         requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
         repository: params.repository,
         prNumber: params.prNumber,
@@ -781,6 +784,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           url: params.prUrl,
           method: "squash",
         },
+        { expectedHeadSha: params.headOid },
       );
       recordTerminalPrLifecycle(params.prUrl, "merged");
       return { merged: true, summary: result.summary };
@@ -788,6 +792,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     const fetcher = new GithubPrFetcher();
     const result = await fetcher.mergePullRequest({
       pullRequest: params.prUrl,
+      expectedHeadSha: params.headOid,
       method: "squash",
       assertCanMerge: () => {},
       checkStackOrder: true,
@@ -803,6 +808,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   };
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
+    requireExactHeadReview: () => settings.resolveFactoryRequireExactHeadReview(),
     readLocalPolicy: (key) => getDesktopConfigStore().read("factory").projectPolicies?.[key],
     updateLocalPolicy: async (projectKey, patch) => {
       await settings.writeConfigPatchTargeted({ factory: { projectPolicy: { projectKey, patch } } });
@@ -930,9 +936,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         prNumber,
       });
       if (!snapshot) return;
+      const { policy } = await factoryAutopilot!.readPolicy(projectKey);
+      if (!federationLease.snapshot().leaseHeld) return;
       let targetRun = run;
       if (!targetRun) {
-        const { policy } = await factoryAutopilot!.readPolicy(projectKey);
         const created = factoryAutopilot!.engine.attachOrUpdateManualPr({
           projectKey,
           repository,
@@ -955,6 +962,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       } else {
         const observed = factoryAutopilot!.engine.applyEvent(projectKey, targetRun.id, {
           kind: "pr_observed",
+          effectiveMode: policy.autopilot.mode,
           prNumber,
           prUrl,
           headOid: snapshot.headOid ?? targetRun.headOid,
@@ -1028,7 +1036,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           commitOid: snapshot.headOid,
           change: {
             files: snapshot.changedFiles.map((path) => ({ path, additions: 0, deletions: 0 })),
-            truncated: false,
+            truncated: snapshot.changedFilesTruncated === true,
             additions: 0,
             deletions: 0,
             changedFiles: snapshot.changedFiles.length,
@@ -1054,13 +1062,15 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
   }
   function notifyFactoryRun(run: FactoryRun, key: string, title: string, detail: string) {
-    const linked = run.prUrl && resolveAutopilotLinkedThreads().byPrUrl[run.prUrl.trim().replace(/\/+$/, "").toLowerCase()];
-    return raiseFactoryRunNotice(getThreadTodoService(), run, { key, title, detail }, linked ? linked.threadRef : undefined, (owner) => {
+    const available = (owner: { backend: AppServerBackendKind; threadId: string }, fromOverlay = false) => {
       const summary = registry.getCachedThreadSummary(owner);
-      if (!summary || summary.archivedAt !== undefined) return false;
+      if ((!fromOverlay && !summary) || summary?.archivedAt !== undefined) return false;
       const key = buildThreadIdentityKey(owner.backend, owner.threadId);
       return !getDesktopOverlayStore().readManagedSubAgentThreadKeysForOwners([key]).has(key);
-    });
+    };
+    const linked = run.prUrl && service.factoryNoticeThread(run.prUrl, (owner) => available(owner, true));
+    return raiseFactoryRunNotice(getThreadTodoService(), run, { key, title, detail }, linked ? buildThreadUrl(linked) : undefined,
+      linked ? undefined : available);
   }
   if (factoryAutopilot) {
     const scheduler = startFactoryInventoryScheduler({
@@ -1079,7 +1089,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       },
       mode: async (key) => (await factoryAutopilot.readPolicy(key)).policy.autopilot.mode,
       sync: async (project, active) => {
-        await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key), active, factoryAutopilot,
+        const allowed = () => active() && service.factoryAllowsBackgroundPolling(project.key);
+        if (!allowed()) return;
+        await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key, allowed), allowed, factoryAutopilot,
           (...args) => service.getForgeCiClient().requestGithub(...args),
           async (input) => { await factoryAutopilotPostMergeRef?.observeMainCommits(input); });
       },
@@ -1087,21 +1099,34 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
     ownerSubscriptions.add(scheduler.stop);
     factoryClientAutoMergeRef = createClientAutoMergeCoordinator(factoryAutopilot.engine, {
+      readLiveState: (run, prNumber) => fetchGithubPrLiveSnapshot({
+        repository: run.repository, prNumber,
+        requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+      }),
       readGuards: (run) => evaluateProjectAutopilotGuards({
         projectKey: run.projectKey,
         repository: run.repository,
         prUrl: run.prUrl,
         threadId: parseThreadUrl(run.threads.builder ?? run.threads.steward ?? "")?.threadId,
       }),
-      squashMergePullRequest: async ({ run, prNumber, prUrl, headOid }) =>
-        await squashMergeAutopilotPr({
+      squashMergePullRequest: async ({ run, live, prNumber, prUrl, headOid }) => {
+        const mode = (await factoryAutopilot.readPolicy(run.projectKey)).policy.autopilot.mode;
+        const current = factoryAutopilot.engine.readRun(run.projectKey, run.id);
+        if (!federationLease.snapshot().leaseHeld || (mode !== "semi_auto" && mode !== "enforce")
+          || current?.clientMergeQueue?.status !== "merging" || current.clientMergeQueue.armedAt !== run.clientMergeQueue?.armedAt
+          || current.headOid !== headOid || normalizeFactoryPrUrl(current.prUrl) !== normalizeFactoryPrUrl(prUrl) || current.repository !== run.repository) {
+          throw new Error("Factory no longer authorizes this client merge.");
+        }
+        return await squashMergeAutopilotPr({
+          live,
           run,
           projectKey: run.projectKey,
           repository: run.repository,
           prNumber,
           prUrl,
           headOid,
-        }),
+        });
+      },
       onTransition: dispatchAutopilotTransition,
       onError: (message, details) => mainLog.warn(message, details),
     });

@@ -435,12 +435,18 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
   const [error, setError] = useState<string>();
   const pick = api?.pickDirectoryFromDisk;
   const register = api?.registerDirectoryFromDisk;
-  const addPath = useCallback((folder?: string) => {
+  const track = api?.factoryAutopilot;
+  const addPath = useCallback((folder?: string, projectKey?: string) => {
     if (!pick || !register) return;
     setBusy(true);
     setError(undefined);
     void (async () => {
       try {
+        if (projectKey && track) {
+          await track({ action: "set_project_tracking", projectKey, tracked: true });
+          onAdded(projectKey);
+          return;
+        }
         const picked = folder ? { canceled: false as const, path: folder } : await pick();
         if (picked.canceled) return;
         const result = await register({ path: picked.path });
@@ -452,7 +458,7 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
         setBusy(false);
       }
     })();
-  }, [onAdded, pick, register]);
+  }, [onAdded, pick, register, track]);
   return pick && register ? { add: () => addPath(), addPath, busy, error } : undefined;
 }
 
@@ -991,6 +997,7 @@ function FactoryWorkspace(props: {
           body: detail?.change?.body,
           policyAlwaysHumanMatches: row.run?.seats?.alwaysHumanMatches,
           alwaysHumanPatterns: ap?.policy?.seats?.alwaysHuman,
+          requireExactHeadReview: ap?.policy?.review?.coverage === "exact_head",
           riskRouting: ap?.policy?.riskRouting,
           policyPending: Boolean(hasAutopilot && !ap?.policy),
         });
@@ -1461,7 +1468,7 @@ function FactoryWorkspace(props: {
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);
     if (picked?.requiresRegistration && !picked.tracked) {
-      props.adding?.addPath(picked.path);
+      props.adding?.addPath(picked.path, picked.tracked === false && picked.origin ? picked.key : undefined);
       return;
     }
     setScope(nextScope);

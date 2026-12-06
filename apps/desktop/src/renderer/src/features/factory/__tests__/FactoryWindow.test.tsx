@@ -407,8 +407,9 @@ it("loads the latest selection after the pending read without retrying the first
 it.each([false, true])("uses updated draft metadata for cached PR evidence with linked=%s", async (linked) => {
   const { read } = depot(2);
   await load();
+  const firstPr = await screen.findByRole("button", { name: /^Improve cache 1\s+#1\b/ });
   if (linked) await confirmPublication(read);
-  else await click(prRow(1));
+  else await click(firstPr);
 
   const inventory = list(2);
   inventory.pullRequests[0] = { ...inventory.pullRequests[0]!, title: "Improve cache 1", draft: true };
@@ -682,6 +683,21 @@ it("registers a pinned project only when selected and opens its board after regi
   expect(register.mock.calls).toEqual([[{ path: aster.path }], [{ path: aster.path }]]);
   expect(pick).not.toHaveBeenCalled();
   expect(read).toHaveBeenCalledWith(expect.objectContaining({ projectKey, repository: repo.name }));
+});
+
+it("re-enables an opted-out GitHub project without registering the directory again", async () => {
+  const pin = { ...aster, tracked: false, requiresRegistration: true };
+  const autopilot = vi.fn().mockResolvedValue(undefined);
+  const register = vi.fn();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: vi.fn().mockResolvedValueOnce([pin]).mockResolvedValue([aster]),
+    readFactoryProject: async () => list(2), openFactoryThread: vi.fn(), pickDirectoryFromDisk: vi.fn(),
+    registerDirectoryFromDisk: register, factoryAutopilot: autopilot,
+  });
+  render(<FactoryWindow />);
+  await selectScopeProject(/^Aster\b/);
+  await waitFor(() => expect(autopilot).toHaveBeenCalledWith({ action: "set_project_tracking", projectKey, tracked: true }));
+  expect(register).not.toHaveBeenCalled();
 });
 
 it("clears the active project when only its pin survives a relist", async () => {

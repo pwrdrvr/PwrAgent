@@ -1,7 +1,8 @@
+import { normalizeGithubMergeableState } from "@pwragent/shared/factory-projection";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { landingRisk } from "@pwragent/shared/factory-landing-risk";
-import { factoryRunHasThread, groupFactoryChangedFiles, hasRecentFactoryCompletion } from "@pwragent/shared/factory-proof";
+import { factoryMergeability, factoryRunHasThread, groupFactoryChangedFiles, hasRecentFactoryCompletion } from "@pwragent/shared/factory-proof";
 import type { FactoryBatchItem } from "@pwragent/shared/factory-proof";
 import {
   buildFactoryBatchMergePlan, classifyFactoryQueueBucket, classifyFactoryRollback, extractFactoryUserSummary, summarizeFactoryBlastRadius,
@@ -198,4 +199,21 @@ it("matches detectRevertCommitOnMain identically via createMainBranchRevertIndex
     ),
     { numRuns: Number(process.env.MBT_RUNS ?? 60) },
   );
+});
+
+it("requires exact review before either shortcut when exact-head policy applies", () => {
+  for (const reviewCoverage of [undefined, { ...green.reviewCoverage!, mode: "exact_head" as const, reviewedHead: "old" }]) {
+    expect(classifyFactoryQueueBucket({ ...green, reviewCoverage, requireExactHeadReview: true,
+      reviewDecision: "approved", changedFiles: ["docs/readme.md"] }).bucket).toBe("needs_you");
+  }
+});
+
+it.each(["UNKNOWN", "FUTURE_STATE"])("holds conflict-free heads with pending branch rules (%s)", (status) => {
+  expect(normalizeGithubMergeableState("MERGEABLE", status)).toBe("unknown");
+});
+
+it("uses cached mergeability only when inventory supplied no branch-rule result", () => {
+  const pr = { localState: { mergeable: "mergeable" } } as NonNullable<Parameters<typeof factoryMergeability>[0]>;
+  expect(factoryMergeability(pr)).toBe("mergeable");
+  expect(factoryMergeability({ ...pr, activity: { mergeable: "unknown" } })).toBe("unknown");
 });

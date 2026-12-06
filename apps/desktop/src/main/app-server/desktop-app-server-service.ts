@@ -4304,8 +4304,36 @@ class DesktopAppServerService {
     });
   }
 
-  /** Background observation reads forge facts only. Review evaluation belongs to a board/detail request. */
-  async readFactoryInventory(projectKey: string) {
+  factoryNoticeThread(prUrl: string, available: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean = () => true) {
+    const ref = parsePrRefFromUrl(prUrl);
+    if (!ref) return undefined;
+    const key = getPrStatusKey({ provider: ref.host, org: ref.owner, repo: ref.repo, number: ref.number });
+    const overlay = this.getOverlayStore();
+    const pick = (prKey: string) => {
+      let settled: { backend: AppServerBackendKind; threadId: string } | undefined;
+      for (const row of overlay.readLocalThreadAttachmentsForPr?.(prKey) ?? []) {
+        if (!available(row)) continue;
+        const owner = { backend: row.backend, threadId: row.threadId };
+        if (row.settledAt === undefined) return owner;
+        settled ??= owner;
+      }
+      return settled;
+    };
+    const direct = pick(key);
+    if (direct) return direct;
+    for (const alias of this.prRepositoryAliases.equivalentStatusKeys(key)) {
+      const owner = pick(alias);
+      if (owner) return owner;
+    }
+    return undefined;
+  }
+
+  factoryAllowsBackgroundPolling(projectKey: string): boolean {
+    return this.backgroundPrPollingEnabled && projectAllowsForgePolling(getProjectForgeAutomationIndex().get(projectKey));
+  }
+
+  /** Background observation reads forge facts only. */
+  async readFactoryInventory(projectKey: string, active = () => true) {
     const project = await this.resolveFactoryProject(projectKey);
     if (project?.origin?.host !== "github.com" || project.origin.owner.includes("/")) return undefined;
     return collectFactoryProject({ projectKey, repository: project.origin.repo, refresh: true }, {
@@ -4313,7 +4341,10 @@ class DesktopAppServerService {
       resolveProject: async () => project,
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readReview: () => undefined,
-      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+      github: (...args) => {
+        if (!active()) throw new Error("Factory background polling paused.");
+        return this.getForgeCiClient().requestGithub(...args);
+      },
     });
   }
 

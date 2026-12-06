@@ -376,6 +376,7 @@ export function createFactoryAutopilotLanding(
 
     const transition = engine.applyEvent(input.projectKey, input.runId, {
       kind: "risk_assessed",
+      filesIncomplete: input.change.truncated || input.change.files.length !== input.change.changedFiles,
       commitOid: input.commitOid,
       changedFiles: input.change.files.map((file) => file.path),
       band,

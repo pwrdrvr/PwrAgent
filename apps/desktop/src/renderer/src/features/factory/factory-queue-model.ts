@@ -415,6 +415,7 @@ export function buildFactoryQueueItem(params: {
   alwaysHumanPatterns?: readonly string[];
   riskRouting?: FactoryQueueInput["riskRouting"];
   policyPending?: boolean;
+  requireExactHeadReview?: boolean;
   sentForHead?: boolean;
 }): FactoryQueueItem {
   const { projectKey, projectLabel, repositorySlug, row } = params;
@@ -499,6 +500,7 @@ export function buildFactoryQueueItem(params: {
       : (activityAdditions !== undefined && activityDeletions !== undefined ? activityAdditions + activityDeletions : undefined),
     riskRouting: params.riskRouting,
     policyPending: params.policyPending,
+    requireExactHeadReview: params.requireExactHeadReview,
     reviewDecision: pr?.activity?.review,
     hasRecentAgentCompletion: hasRecentFactoryCompletion(pr?.localState?.threads, factoryAgentRunActivity(run))
       || hasRecentFactoryCompletion(undefined, row.linkedThread?.updatedAt),

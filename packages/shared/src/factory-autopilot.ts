@@ -194,9 +194,10 @@ export type FactoryRunSource =
   };
 
 export function factoryRunMatchesRepository(run: FactoryRun, repository: string, repositoryId: string): boolean {
-  return run.repository.toLowerCase() === repository.toLowerCase()
-    && (run.source.kind !== "manual_pr" || run.source.repositoryId === repositoryId
-      || run.source.repositoryId.toLowerCase() === repository.toLowerCase() || repositoryId === repository);
+  if (run.source.kind === "manual_pr" && !run.source.repositoryId.includes("/") && !repositoryId.includes("/")) {
+    return run.source.repositoryId === repositoryId;
+  }
+  return run.repository.toLowerCase() === repository.toLowerCase();
 }
 
 export type FactoryRunStepKind =
@@ -440,6 +441,8 @@ export interface FactoryRun {
   prDraft?: boolean;
   prFirstParty?: boolean;
   prFilesIncomplete?: boolean;
+  /** Exact head on which all changed files were observed. Legacy rows acquire this on refresh. */
+  prFilesHeadOid?: string;
   prLifecycle?: "open" | "closed" | "merged";
   mergeableState?: FactoryPrMergeableState;
   headOid?: string;
@@ -629,6 +632,7 @@ export type FactoryAutopilotCommand =
   }
   | {
     action: "assess_risk";
+    filesIncomplete?: boolean;
     projectKey: string;
     runId: string;
     commitOid: string;

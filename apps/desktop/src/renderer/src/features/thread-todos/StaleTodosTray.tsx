@@ -88,7 +88,7 @@ export function StaleTodosTray(props: StaleTodosTrayProps) {
                   <div className="stale-todos-tray__row-top">
                     <span className="stale-todos-tray__item-title">{todo.title}</span>
                     {threadTitle ? (
-                      onOpenThread ? (
+                      onOpenThread && todo.ownerKind !== "project" ? (
                         <button
                           type="button"
                           className="stale-todos-tray__thread-link"
