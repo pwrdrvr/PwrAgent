@@ -129,6 +129,7 @@ export function useArchiveSettledView(props: {
   const unlock = useArchiveSettledUnlock(
     state.phase === "running" ? state.run : undefined,
     props.desktopApi,
+    controller.startUnlock,
     controller.recordUnlock,
   );
   const toggleExpanded = (key: string) => setExpanded((current) => {
@@ -435,6 +436,7 @@ type ArchiveSettledUnlock = {
 function useArchiveSettledUnlock(
   run: ArchiveSettledRunView | undefined,
   api: Pick<DesktopApi, "removeLockedThreadWorktrees"> | undefined,
+  startUnlock?: ArchiveSettledController["startUnlock"],
   recordUnlock?: ArchiveSettledController["recordUnlock"],
 ): ArchiveSettledUnlock {
   const runGroups = run?.allGroups;
@@ -448,13 +450,25 @@ function useArchiveSettledUnlock(
     groups: readonly ArchiveSettledOutcomeGroup[] | undefined;
     orders: ReadonlySet<number>;
   }>(() => ({ groups: runGroups, orders: new Set() }));
-  const pendingRef = useRef(pending);
-  pendingRef.current = pending;
+  // Synchronous guard for double-clicks before React commits state.
+  const inFlightRef = useRef<{
+    groups: readonly ArchiveSettledOutcomeGroup[] | undefined;
+    orders: Set<number>;
+  }>({ groups: runGroups, orders: new Set() });
+  if (inFlightRef.current.groups !== runGroups) {
+    inFlightRef.current = { groups: runGroups, orders: new Set() };
+  }
 
   const localRows = results.groups === runGroups ? results.rows : undefined;
-  const pendingOrders = pending.groups === runGroups ? pending.orders : EMPTY_PENDING;
-  const remove = api?.removeLockedThreadWorktrees;
+  const localPending = pending.groups === runGroups ? pending.orders : EMPTY_PENDING;
   const runUnlocked = run?.unlocked;
+  const runUnlocking = run?.unlocking;
+  const pendingOrders = localPending.size > 0 && runUnlocking && runUnlocking.size > 0
+    ? new Set([...localPending, ...runUnlocking])
+    : localPending.size > 0
+      ? localPending
+      : runUnlocking ?? EMPTY_PENDING;
+  const remove = api?.removeLockedThreadWorktrees;
 
   const itemFor = useCallback<ArchiveSettledUnlock["itemFor"]>((outcome) => {
     const resolved = localRows?.get(outcome.order) ?? runUnlocked?.get(outcome.order);
@@ -463,7 +477,14 @@ function useArchiveSettledUnlock(
 
   const start = useCallback<ArchiveSettledUnlock["start"]>((outcome, current) => {
     if (!remove || !runGroups) return;
-    if (pendingRef.current.groups === runGroups && pendingRef.current.orders.has(outcome.order)) return;
+    if (runUnlocking?.has(outcome.order)) return;
+    if (inFlightRef.current.groups === runGroups && inFlightRef.current.orders.has(outcome.order)) return;
+    if ((localRows?.get(outcome.order) ?? runUnlocked?.get(outcome.order))?.status === "done") return;
+    if (startUnlock && !startUnlock(outcome.order, runGroups)) return;
+    if (inFlightRef.current.groups !== runGroups) {
+      inFlightRef.current = { groups: runGroups, orders: new Set() };
+    }
+    inFlightRef.current.orders.add(outcome.order);
     setPending((prev) => {
       const next = new Set(prev.groups === runGroups ? prev.orders : []);
       next.add(outcome.order);
@@ -488,9 +509,11 @@ function useArchiveSettledUnlock(
       )
       .then((response) => {
         const nextItem = itemAfterUnlockAndRemove(current, response, outcome.order, Date.now());
+        if (inFlightRef.current.groups === runGroups) inFlightRef.current.orders.delete(outcome.order);
         recordUnlock?.(outcome.order, nextItem, runGroups);
         if (runGroupsRef.current !== runGroups) return;
         setResults((prev) => {
+          if (prev.groups === runGroups && prev.rows.get(outcome.order)?.status === "done") return prev;
           const next = new Map(prev.groups === runGroups ? prev.rows : []);
           next.set(outcome.order, nextItem);
           return { groups: runGroups, rows: next };
@@ -502,7 +525,7 @@ function useArchiveSettledUnlock(
           return { groups: runGroups, orders: next };
         });
       });
-  }, [recordUnlock, remove, runGroups]);
+  }, [localRows, recordUnlock, remove, runGroups, runUnlocked, runUnlocking, startUnlock]);
 
   return { available: Boolean(remove) && Boolean(run?.finished), pending: pendingOrders, itemFor, start };
 }

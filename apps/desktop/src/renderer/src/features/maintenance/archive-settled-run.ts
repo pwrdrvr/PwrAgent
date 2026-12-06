@@ -64,9 +64,12 @@ export type ArchiveSettledRunView = {
   allGroups: readonly ArchiveSettledOutcomeGroup[];
   /** Rows acted on via Unlock and Remove, keyed by outcome `order`. */
   unlocked?: ReadonlyMap<number, ThreadMaintenanceRunItem>;
+  /** Outcome orders with an Unlock and Remove request currently in flight. */
+  unlocking?: ReadonlySet<number>;
 };
 
 const EMPTY_UNLOCKED: ReadonlyMap<number, ThreadMaintenanceRunItem> = new Map();
+const EMPTY_UNLOCKING: ReadonlySet<number> = new Set();
 
 /** Groups a view carries. Reasons are usually a handful; when each thread
  * fails differently, the rest are counted, not drawn. */
@@ -104,6 +107,7 @@ export class ArchiveSettledLedger {
    * its place. */
   private readonly top: Group[] = [];
   private readonly lockedOrders = new Set<number>();
+  private readonly pendingUnlocks = new Set<number>();
   private readonly unlocked = new Map<number, ThreadMaintenanceRunItem>();
   private outcomeCount = 0;
   private keptCount = 0;
@@ -160,9 +164,23 @@ export class ArchiveSettledLedger {
     return groups === this.groupList;
   }
 
+  /**
+   * Mark a locked outcome row as having an Unlock and Remove request in flight.
+   * Returns false if the row is not locked, is already in flight, or was
+   * already removed.
+   */
+  startUnlock(order: number): boolean {
+    if (!this.lockedOrders.has(order) || this.pendingUnlocks.has(order)) return false;
+    if (this.unlocked.get(order)?.status === "done") return false;
+    this.pendingUnlocks.add(order);
+    return true;
+  }
+
   /** Record the result of Unlock and Remove for one locked outcome row. */
   recordUnlock(order: number, item: ThreadMaintenanceRunItem): void {
+    this.pendingUnlocks.delete(order);
     if (!this.lockedOrders.has(order)) return;
+    if (this.unlocked.get(order)?.status === "done") return;
     this.unlocked.set(order, item);
   }
 
@@ -191,6 +209,7 @@ export class ArchiveSettledLedger {
       },
       allGroups: this.groupList,
       unlocked: this.unlocked.size > 0 ? new Map(this.unlocked) : EMPTY_UNLOCKED,
+      unlocking: this.pendingUnlocks.size > 0 ? new Set(this.pendingUnlocks) : EMPTY_UNLOCKING,
     };
   }
 

@@ -189,6 +189,17 @@ export function useArchiveSettledRun(params: {
     if (ledger) setState((state) => state.phase === "running" ? { ...state, run: ledger.view() } : state);
   }, []);
 
+  const startUnlock = useCallback((
+    order: number,
+    runGroups?: readonly ArchiveSettledOutcomeGroup[],
+  ): boolean => {
+    const ledger = ledgerRef.current;
+    if (!ledger || (runGroups && !ledger.ownsGroups(runGroups))) return false;
+    if (!ledger.startUnlock(order)) return false;
+    setState((state) => state.phase === "running" ? { ...state, run: ledger.view() } : state);
+    return true;
+  }, []);
+
   const recordUnlock = useCallback((
     order: number,
     item: ThreadMaintenanceRunItem,
@@ -208,7 +219,9 @@ export function useArchiveSettledRun(params: {
     setState({ phase: "idle" });
   }, []);
 
-  return useMemo(() => ({ state, find, toggle, start, stop, reset, recordUnlock }), [find, recordUnlock, reset, start, state, stop, toggle]);
+  return useMemo(() => ({ state, find, toggle, start, stop, reset, startUnlock, recordUnlock }), [
+    find, recordUnlock, reset, start, startUnlock, state, stop, toggle,
+  ]);
 }
 
 export type ArchiveSettledController = ReturnType<typeof useArchiveSettledRun>;

@@ -153,15 +153,27 @@ describe("ArchiveSettledLedger", () => {
       expect(ledger.view().kept).toBe(2);
 
       let current = outcomeAsMaintenanceItem(lockedOutcome!);
+      let removedSeen = false;
       for (const [step, response] of responses.entries()) {
-        current = itemAfterUnlockAndRemove(current, response, step + 1, 200 + step);
-        ledger.recordUnlock(lockedOutcome!.order, current);
+        const started = ledger.startUnlock(lockedOutcome!.order);
+        expect(started).toBe(!removedSeen);
+        // Duplicate start while already in flight (or after done) is refused.
+        expect(ledger.startUnlock(lockedOutcome!.order)).toBe(false);
+        expect(ledger.view().unlocking?.has(lockedOutcome!.order)).toBe(!removedSeen);
+        const next = itemAfterUnlockAndRemove(current, response, step + 1, 200 + step);
+        ledger.recordUnlock(lockedOutcome!.order, next);
+        expect(ledger.view().unlocking?.has(lockedOutcome!.order)).toBe(false);
+        if (!removedSeen) {
+          current = next;
+          if (next.status === "done") removedSeen = true;
+        }
       }
       const view = ledger.view();
-      const expectedKept = current.status === "done" ? 1 : 2;
+      const expectedKept = removedSeen ? 1 : 2;
       expect(view.kept).toBe(expectedKept);
+      expect(view.unlocked?.get(lockedOutcome!.order)?.status).toBe(removedSeen ? "done" : current.status);
       const text = archiveSettledRunText(view, "harbor");
-      if (current.status === "done") expect(text).toContain("Locked (/contrived/locked) — Removed");
+      if (removedSeen) expect(text).toContain("Locked (/contrived/locked) — Removed");
       else if (current.status === "failed") expect(text).toContain("Removal failed");
     }));
   });

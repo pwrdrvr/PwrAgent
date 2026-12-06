@@ -19,7 +19,16 @@ afterEach(cleanup);
 const PROJECT = { key: "/contrived/harbor", kind: "directory", label: "harbor" };
 
 function controller(state: ArchiveSettledState): ArchiveSettledController {
-  return { state, find: vi.fn(), toggle: vi.fn(), start: vi.fn(), stop: vi.fn(), reset: vi.fn(), recordUnlock: vi.fn() };
+  return {
+    state,
+    find: vi.fn(),
+    toggle: vi.fn(),
+    start: vi.fn(),
+    stop: vi.fn(),
+    reset: vi.fn(),
+    startUnlock: vi.fn(() => true),
+    recordUnlock: vi.fn(),
+  };
 }
 
 function running(finish: boolean): ArchiveSettledState {
@@ -183,6 +192,12 @@ function StatefulMaintenanceDialog(props: {
     start: vi.fn(),
     stop: vi.fn(),
     reset: vi.fn(),
+    startUnlock: (order, groups) => {
+      if (groups && !props.ledger.ownsGroups(groups)) return false;
+      if (!props.ledger.startUnlock(order)) return false;
+      setRun(props.ledger.view());
+      return true;
+    },
     recordUnlock: (order, item, groups) => {
       if (groups && !props.ledger.ownsGroups(groups)) return;
       props.ledger.recordUnlock(order, item);
@@ -334,5 +349,43 @@ describe("Unlock and Remove in Archive Settled outcomes", () => {
     });
     await waitFor(() => expect(otherDialog.getByText("Another thread uses this worktree.")).toBeInTheDocument());
     expect(otherDialog.queryByRole("button", { name: /Unlock and remove/i })).toBeNull();
+  });
+
+  it("keeps in-flight pending state across tab switches and blocks synchronous double-clicks", async () => {
+    let answer: (response: RemoveLockedThreadWorktreeResponse) => void = () => {};
+    const desktopApi = makeUnlockApi(async () => await new Promise<RemoveLockedThreadWorktreeResponse>((resolve) => {
+      answer = resolve;
+    }));
+    render(<StatefulMaintenanceDialog ledger={lockedLedger({ includeSnapshotLimit: false })} compact={false} desktopApi={desktopApi} />);
+    const dialogEl = within(screen.getByRole("dialog"));
+    fireEvent.click(dialogEl.getByRole("button", { name: /Git has it locked: release prep/ }));
+    const button = dialogEl.getByRole("button", { name: "Unlock and remove MCP bearer token stored flag" });
+
+    // Two synchronous clicks in one tick must send only a single IPC.
+    act(() => {
+      button.click();
+      button.click();
+    });
+    expect(desktopApi.removeLockedThreadWorktrees).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+    expect(button).toHaveTextContent("Removing…");
+
+    // Switching tabs while the removal is in flight keeps the button disabled.
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("radio", { name: "Combined" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("radio", { name: "Settled threads" }));
+    const reopened = within(screen.getByRole("dialog"));
+    fireEvent.click(reopened.getByRole("button", { name: /Git has it locked: release prep/ }));
+    const reopenedButton = reopened.getByRole("button", { name: "Unlock and remove MCP bearer token stored flag" });
+    expect(reopenedButton).toBeDisabled();
+    expect(reopenedButton).toHaveTextContent("Removing…");
+    fireEvent.click(reopenedButton);
+    expect(desktopApi.removeLockedThreadWorktrees).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      answer({ status: "removed", worktreePath: "/contrived/worktrees/mxb3/harbor" });
+    });
+    await waitFor(() => expect(reopened.getByText("Removed")).toBeInTheDocument());
+    expect(reopened.queryByRole("button", { name: /Unlock and remove/i })).toBeNull();
+    expect(reopened.queryByText(/1 kept/)).toBeNull();
   });
 });
