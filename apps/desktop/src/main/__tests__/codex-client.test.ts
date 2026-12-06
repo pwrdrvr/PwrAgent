@@ -15463,6 +15463,94 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("warns once per connection when helper threads retain one global instruction source, keeps warning for multiple sources, and resets after close", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({
+      command: "codex",
+      directoryResolver: async () => [],
+    });
+    const runHelper = (threadId: string, instructionSources: string[]) => {
+      MockTransport.threadStartResult = {
+        thread: { id: threadId },
+        instructionSources,
+      };
+      MockTransport.turnStartResult = {
+        thread: { id: threadId },
+        turn: {
+          id: `turn-${threadId}`,
+          output: [{ type: "text", text: JSON.stringify({ title: `Title ${threadId}` }) }],
+        },
+      };
+      return client.generateTitle({
+        prompt: "Name the thread from this prompt",
+        promptVersion: "thread-title-v1",
+        schema: {
+          type: "object",
+          required: ["title"],
+          properties: { title: { type: "string" } },
+        },
+        schemaName: "thread_title",
+        timeoutMs: 5_000,
+      });
+    };
+
+    try {
+      codexClientLogWarn.mockClear();
+      codexClientLogDebug.mockClear();
+
+      await expect(runHelper("helper-1", ["/Users/fixture-user/.codex/AGENTS.md"])).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-1",
+      });
+      await expect(runHelper("helper-2", ["/Users/fixture-user/.codex/AGENTS.md"])).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-2",
+      });
+
+      const singleSourceWarns = codexClientLogWarn.mock.calls.filter(
+        ([message]) => message === "codex helper thread retained global instruction source",
+      );
+      expect(singleSourceWarns).toEqual([
+        [
+          "codex helper thread retained global instruction source",
+          { threadId: "helper-1", instructionSourceCount: 1 },
+        ],
+      ]);
+      expect(codexClientLogDebug).toHaveBeenCalledWith(
+        "codex helper thread retained global instruction source",
+        { threadId: "helper-2", instructionSourceCount: 1 },
+      );
+
+      // Unexpected additional instruction sources (> 1) must still warn every time.
+      await expect(
+        runHelper("helper-3", ["/Users/fixture-user/.codex/AGENTS.md", "/repo/AGENTS.md"]),
+      ).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-3",
+      });
+      expect(codexClientLogWarn).toHaveBeenCalledWith(
+        "codex helper thread retained global instruction source",
+        { threadId: "helper-3", instructionSourceCount: 2 },
+      );
+
+      // Closing resets per-connection warning deduplication for the next connection.
+      await client.close();
+      codexClientLogWarn.mockClear();
+      codexClientLogDebug.mockClear();
+
+      await expect(runHelper("helper-4", ["/Users/fixture-user/.codex/AGENTS.md"])).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-4",
+      });
+      expect(codexClientLogWarn).toHaveBeenCalledWith(
+        "codex helper thread retained global instruction source",
+        { threadId: "helper-4", instructionSourceCount: 1 },
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
   it("rejects any MCP tools that survive the helper thread overlay", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     MockTransport.threadStartResult = {

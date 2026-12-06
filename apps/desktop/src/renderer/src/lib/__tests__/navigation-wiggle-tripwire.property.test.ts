@@ -1,11 +1,13 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { NAVIGATION_BROWSE_MODES } from "@pwragent/shared/contracts/navigation";
 import type { NavigationLoadedRows, NavigationPresentedThread, NavigationDirectoryView } from "../navigation-loaded-rows";
 import {
   NAVIGATION_WIGGLE_MAX_PENDING,
   NAVIGATION_WIGGLE_RING_CAPACITY,
   NAVIGATION_WIGGLE_WINDOW_MS,
   NavigationWiggleTripwire,
+  formatNavigationWiggleEvent,
   navigationWiggleTripwire,
 } from "../navigation-wiggle-tripwire";
 
@@ -402,5 +404,97 @@ describe("NavigationWiggleTripwire", () => {
       }),
       { numRuns: 20 },
     );
+  });
+
+  it("formats dev console warnings as a single readable string instead of [object Object]", () => {
+    expect(
+      formatNavigationWiggleEvent({
+        atMs: 20_100,
+        elapsedMs: 374,
+        kind: "row",
+        pattern: "drop-restore",
+        subjectTag: 7,
+        backend: "codex",
+        scope: "inbox",
+        previousValue: 1,
+        droppedValue: 0,
+        restoredValue: 1,
+        dropTrigger: "thread/status/changed",
+        restoreTrigger: "navigation/refresh",
+      }),
+    ).toBe(
+      "[pwragent:navigation-wiggle] kind=row pattern=drop-restore subjectTag=7 backend=codex scope=inbox values=1->0->1 elapsedMs=374 dropTrigger=thread/status/changed restoreTrigger=navigation/refresh",
+    );
+  });
+
+  it("property: dev console warnings flatten to readable content-free strings without [object Object]", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const eventArb = fc.record({
+        id: fc.stringMatching(/^secret-thread-[a-z0-9]{6,12}$/),
+        title: fc.stringMatching(/^PRIVATE_PROMPT_[A-Za-z0-9]{6,12}$/),
+        backend: fc.constantFrom("codex", "claude", "acp:antigravity"),
+        scope: fc.constantFrom(...NAVIGATION_BROWSE_MODES, "snoozed", "settled"),
+        subAgents: fc.integer({ min: 1, max: 3 }),
+        dtMs: fc.integer({ min: 10, max: 500 }),
+      });
+
+      fc.assert(
+        fc.property(eventArb, (sample) => {
+          warnSpy.mockClear();
+          let clock = 20_000;
+          const tripwire = new NavigationWiggleTripwire({
+            now: () => clock,
+            devConsoleLogging: true,
+            onWiggle: (event) => tripwire.warnIfDev(event),
+          });
+          const present = makeRows([
+            makeThread(sample.id, {
+              source: sample.backend as NavigationPresentedThread["source"],
+              title: sample.title,
+              nativeSubAgentCount: sample.subAgents,
+              nativeSubAgentGroupPresent: true,
+            }),
+          ]);
+          const dropped = makeRows([
+            makeThread(sample.id, {
+              source: sample.backend as NavigationPresentedThread["source"],
+              title: sample.title,
+              nativeSubAgentCount: 0,
+              nativeSubAgentGroupPresent: false,
+            }),
+          ]);
+
+          tripwire.observeLoadedRows(undefined, present, "seed", sample.scope);
+          clock += 50;
+          tripwire.observeLoadedRows(present, dropped, "thread/subAgents/updated", sample.scope);
+          clock += sample.dtMs;
+          tripwire.observeLoadedRows(dropped, present, "navigation/refresh", sample.scope);
+
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+          const args = warnSpy.mock.calls[0]!;
+          // Electron's webContents console-message event flattens arguments via
+          // string coercion, so any plain object argument renders as "[object Object]".
+          const flattened = args.map((arg) => String(arg)).join(" ");
+          expect(args).toHaveLength(1);
+          expect(typeof args[0]).toBe("string");
+          expect(flattened).not.toContain("[object Object]");
+          expect(flattened).toContain("[pwragent:navigation-wiggle]");
+          expect(flattened).toContain("kind=subagents");
+          expect(flattened).toContain("pattern=drop-restore");
+          expect(flattened).toContain(`backend=${sample.backend}`);
+          expect(flattened).toContain(`scope=${sample.scope}`);
+          expect(flattened).toContain(`values=${sample.subAgents}->0->${sample.subAgents}`);
+          expect(flattened).toContain(`elapsedMs=${sample.dtMs}`);
+          expect(flattened).toContain("dropTrigger=thread/subAgents/updated");
+          expect(flattened).toContain("restoreTrigger=navigation/refresh");
+          expect(flattened).not.toContain(sample.id);
+          expect(flattened).not.toContain(sample.title);
+        }),
+        { numRuns: 20 },
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

@@ -8953,6 +8953,7 @@ export class CodexAppServerClient {
   private readonly pendingFirstTurnShellEnvironments = new Map<string, string | undefined>();
   private readonly helperThreadIds = new Set<string>();
   private readonly pendingHelperThreadStarts = new Set<Promise<string | undefined>>();
+  private warnedHelperGlobalInstructionSource = false;
   private readonly helperTurnWaiters = new Map<
     string,
     {
@@ -10068,6 +10069,7 @@ export class CodexAppServerClient {
     this.threadGoalSupport = "unknown";
     this.availableHelperModels = [];
     this.helperModelsRead = false;
+    this.warnedHelperGlobalInstructionSource = false;
     this.rejectHelperTurnWaiters(helperTurnError);
     this.invalidateThreadListings();
     this.threadListTextCache.clear();
@@ -13562,10 +13564,22 @@ export class CodexAppServerClient {
         // AGENTS.md. The helper cwd and project-doc budget still exclude
         // project instructions, while the remaining global source is bounded
         // to one fresh copy because every helper uses a new ephemeral thread.
-        this.host.logger.warn("codex helper thread retained global instruction source", {
+        const logPayload = {
           threadId: helperThreadId,
           instructionSourceCount: instructionSources.length,
-        });
+        };
+        if (instructionSources.length > 1 || !this.warnedHelperGlobalInstructionSource) {
+          if (instructionSources.length === 1) {
+            this.warnedHelperGlobalInstructionSource = true;
+          }
+          this.host.logger.warn("codex helper thread retained global instruction source", logPayload);
+        } else {
+          logCodexClientDebug(
+            this.host.logger,
+            "codex helper thread retained global instruction source",
+            logPayload,
+          );
+        }
       }
       if (protocolCompatibility.supportsThreadScopedMcpServerStatus) {
         await this.attestHelperHasNoMcpTools(
