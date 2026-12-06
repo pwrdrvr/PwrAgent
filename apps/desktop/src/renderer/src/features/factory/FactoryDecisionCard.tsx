@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useRef, useState, type ReactNode } from "react";
 import {
   BanIcon,
   CheckIcon,
@@ -7,6 +7,7 @@ import {
   PauseIcon,
   RefreshIcon,
 } from "../../icons";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { FactoryScanner } from "./FactoryPrimitives";
 import type { FactoryPrActionKind, FactoryPrNextAction } from "./factory-pr-next-action";
@@ -120,12 +121,17 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
   const methodTriggerRef = useRef<HTMLButtonElement>(null);
   const methodMenuRef = useRef<HTMLDivElement>(null);
 
+  const closeMethodMenu = useCallback(() => setMethodMenuOpen(false), []);
+
   useMenuNavigation({
     open: methodMenuOpen,
     menuRef: methodMenuRef,
     triggerRef: methodTriggerRef,
-    onClose: () => setMethodMenuOpen(false),
+    onClose: closeMethodMenu,
   });
+  // `useMenuNavigation` owns the keyboard only. A press on the trigger is
+  // left to its toggle; one anywhere else closes the menu.
+  useDismissOnOutsidePointer(methodMenuOpen, methodMenuRef, closeMethodMenu, methodTriggerRef);
 
   const phase = runtime?.phase ?? "idle";
   const pr = item.row.pr;

@@ -426,6 +426,32 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(mergedRow).toHaveAttribute("data-tombstone", "true");
   });
 
+  it("closes the merge-method menu on a press outside it, and only there", async () => {
+    stubFleetApi();
+    render(<FactoryWindow />);
+
+    const drawer = within(await screen.findByRole("complementary"));
+    const toggle = await drawer.findByRole("button", { name: "Squash" });
+    fireEvent.click(toggle);
+    const menu = drawer.getByRole("menu", { name: "Merge method" });
+
+    // A press inside the menu or on its trigger is left to their own clicks.
+    fireEvent.pointerDown(within(menu).getByRole("menuitemradio", { name: "Merge" }));
+    fireEvent.pointerDown(toggle);
+    expect(drawer.getByRole("menu", { name: "Merge method" })).toBeInTheDocument();
+
+    // Anywhere else on screen closes it without choosing a method.
+    fireEvent.pointerDown(drawer.getByTestId("factory-decision-primary"));
+    expect(drawer.queryByRole("menu", { name: "Merge method" })).toBeNull();
+    expect(toggle).toHaveTextContent("Squash");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(toggle);
+    expect(drawer.getByRole("menu", { name: "Merge method" })).toBeInTheDocument();
+    fireEvent.pointerDown(document.body);
+    expect(drawer.queryByRole("menu", { name: "Merge method" })).toBeNull();
+  });
+
   it("isolates per-project errors in All projects mode and allows retrying just the failed project", async () => {
     const { pwragent, pwrgit } = makeShowcaseProjections();
     let failPwrGit = true;
