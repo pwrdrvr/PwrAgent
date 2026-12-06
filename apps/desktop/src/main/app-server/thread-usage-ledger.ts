@@ -4177,6 +4177,16 @@ export class ThreadUsageLedger {
     const scopeKey = params.backend === "codex"
       ? params.threadId
       : `${params.backend}:${params.threadId}`;
+    if (isAcpBackendId(params.backend) || params.backend === "claude") {
+      // Context-window replay backends track active context fill rather than a
+      // session-cumulative counter. Compaction shrinks the active window, so
+      // clear the cursor and rotate the epoch so post-compaction gates advance
+      // even when the compacted context stays below the pre-compaction peak
+      // (and never trip the >50% drop reset against a new post-compaction gate).
+      const cursorKey = [params.backend, params.threadId].join(":");
+      this.liveTokenMiserRequestCursor.delete(cursorKey);
+      this.tokenMiserRequestEpochByCursor.set(cursorKey, randomUUID());
+    }
     const needsRestore = !this.restoredTokenMiserReplayThreads.has(scopeKey);
     // Retain the observed boundary while legacy gates may still be imported.
     // The marker write can fail even after the SQLite gates were restored.

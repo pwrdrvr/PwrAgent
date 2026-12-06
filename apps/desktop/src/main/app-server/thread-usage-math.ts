@@ -1347,18 +1347,29 @@ function resolveTokenMiserOriginalModel(
   pricingContext: { at: number; fastMode?: boolean; serviceTier?: string },
 ): string | undefined {
   if (!rawModel) return undefined;
-  if (!rawModel.includes(",")) return rawModel;
   const candidates = rawModel
     .split(",")
     .map((part) => part.trim())
     .filter((part, index, list) => part.length > 0 && list.indexOf(part) === index);
-  const priced = candidates.filter((model) => Boolean(estimateTokenUsageCost({
-    ...pricingContext,
-    cachedInputTokens: 0,
-    model,
-    outputTokens: 0,
-    uncachedInputTokens: 1,
-  })));
+  const priced: string[] = [];
+  for (const candidate of candidates) {
+    const bare = candidate.replace(/\[(?:1m|200k)\]$/i, "").trim();
+    const forms = bare && bare !== candidate ? [candidate, bare] : [candidate];
+    for (const form of forms) {
+      if (
+        estimateTokenUsageCost({
+          ...pricingContext,
+          cachedInputTokens: 0,
+          model: form,
+          outputTokens: 0,
+          uncachedInputTokens: 1,
+        })
+      ) {
+        if (!priced.includes(form)) priced.push(form);
+        break;
+      }
+    }
+  }
   if (priced.length === 0) return undefined;
   // Multi-model Claude turn lines (e.g. "claude-haiku-5-5, claude-opus-5-5")
   // include auxiliary Haiku turns alongside the primary tool-calling model.
@@ -1371,20 +1382,20 @@ export function buildTokenMiserSubAgentAccounting(params: {
   legacyCachedReplayCount?: number;
   parentUsageLine?: ThreadUsageLineRecord;
 }): ThreadSubAgentSummary["tokenMiserAccounting"] {
-  // Prefer the live parent line; fall back to the model stamped at creation.
-  // The stamp is what lets a review-turn gate price at all — the reviewer has
-  // no usage line — and what keeps a mid-turn gate priced before its parent
-  // line lands.
+  // Prefer the live parent line when it resolves to a priced model; otherwise
+  // fall back to the model stamped at creation. The stamp prices review-turn
+  // and mid-turn gates before a parent line lands, and preserves resolved
+  // Claude catalog IDs when the parent line still carries an unpriced alias.
   const originalServiceTier =
     params.parentUsageLine?.serviceTier ?? params.entry.parentServiceTier;
-  const originalModel = resolveTokenMiserOriginalModel(
-    params.parentUsageLine?.model ?? params.entry.parentModel,
-    {
-      at: params.entry.createdAt,
-      fastMode: params.parentUsageLine?.fastMode,
-      serviceTier: originalServiceTier,
-    },
-  );
+  const originalPricingContext = {
+    at: params.entry.createdAt,
+    fastMode: params.parentUsageLine?.fastMode,
+    serviceTier: originalServiceTier,
+  };
+  const originalModel =
+    resolveTokenMiserOriginalModel(params.parentUsageLine?.model, originalPricingContext)
+    ?? resolveTokenMiserOriginalModel(params.entry.parentModel, originalPricingContext);
   const policyPassThrough =
     params.entry.disposition === "passed_through"
     && !params.entry.helperUsage;
@@ -1490,11 +1501,14 @@ export function tokenMiserMonitorId(entry: TokenMiserObjectMetadata): string {
 export function priceBoundedCommandDelivery(entry: TokenMiserObjectMetadata, parent?: ThreadUsageLineRecord) {
   if (!parent?.model) return undefined;
   const { serviceTier, fastMode } = parent;
-  const model = resolveTokenMiserOriginalModel(parent.model, {
+  const pricingContext = {
     at: entry.createdAt,
     fastMode,
     serviceTier,
-  });
+  };
+  const model =
+    resolveTokenMiserOriginalModel(parent.model, pricingContext)
+    ?? resolveTokenMiserOriginalModel(entry.parentModel, pricingContext);
   if (!model) return undefined;
   const cost = (uncachedInputTokens: number) => estimateTokenUsageCost({
     at: entry.createdAt, model, serviceTier, fastMode,

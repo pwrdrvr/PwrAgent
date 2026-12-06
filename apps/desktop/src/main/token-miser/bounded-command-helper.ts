@@ -401,22 +401,35 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
       ? AUTOMATIC_HELPER_OVER_CAP_SUMMARY_MAX_BYTES
       : AUTOMATIC_HELPER_SUMMARY_MAX_BYTES;
     const evaluated = await withDeadline(lifetime, AUTOMATIC_HELPER_TIMEOUT_MS, async signal => {
-      const result = await generate({
-        helper: target.helper, model: target.model, requireExactModel: target.exact, reasoningEffort: target.effort, disableExecution: true,
-        system: exceedsProviderCap ? automaticOverCapHelperInstructions : automaticHelperInstructions,
-        prompt: signals + "\n" + helperBody, signal,
-        timeoutMs: AUTOMATIC_HELPER_RPC_TIMEOUT_MS, turnTimeoutMs: AUTOMATIC_HELPER_TIMEOUT_MS,
-        schema: {
-          type: "object",
-          properties: {
-            disposition: { type: "string", enum: ["pass_through", "summarize"] },
-            summary: { type: "string" },
+      let result: UsageResult;
+      try {
+        result = await generate({
+          helper: target.helper, model: target.model, requireExactModel: target.exact, reasoningEffort: target.effort, disableExecution: true,
+          system: exceedsProviderCap ? automaticOverCapHelperInstructions : automaticHelperInstructions,
+          prompt: signals + "\n" + helperBody, signal,
+          timeoutMs: AUTOMATIC_HELPER_RPC_TIMEOUT_MS, turnTimeoutMs: AUTOMATIC_HELPER_TIMEOUT_MS,
+          schema: {
+            type: "object",
+            properties: {
+              disposition: { type: "string", enum: ["pass_through", "summarize"] },
+              summary: { type: "string" },
+            },
+            required: ["disposition", "summary"],
+            additionalProperties: false,
           },
-          required: ["disposition", "summary"],
-          additionalProperties: false,
-        },
-        isMatch: row => (row.disposition === "pass_through" || row.disposition === "summarize") && typeof row.summary === "string",
-      });
+          isMatch: row => (row.disposition === "pass_through" || row.disposition === "summarize") && typeof row.summary === "string",
+        });
+      } catch (error) {
+        if (!signal.aborted) {
+          tokenMiserLog.warn("Token Miser automatic helper did not complete", {
+            backend: route.origin, threadId: route.threadId,
+            helperBackend: target.backend, requestedModel: target.model,
+            status: "failed", reason: error instanceof Error ? error.message : String(error),
+            elapsedMs: Date.now() - helperStartedAt,
+          });
+        }
+        return { action: "digest" as const, ...(scores ? { scores } : {}) };
+      }
       const helperElapsedMs = Date.now() - helperStartedAt;
       const helperUsage: TokenMiserHelperUsage | undefined = result.tokenUsage ? {
         ...(result.accountKey ? { accountKey: result.accountKey } : {}),
@@ -437,7 +450,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
             elapsedMs: helperElapsedMs,
           });
         }
-        await recordStandaloneUsage?.();
+        await recordStandaloneUsage?.().catch(() => undefined);
         return { action: "digest" as const, ...(scores ? { scores } : {}) };
       }
       const parsed = result.object as { disposition?: unknown; summary?: unknown } | null;
@@ -470,7 +483,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
           ...(recordStandaloneUsage ? { recordStandaloneUsage } : {}),
         };
       }
-      await recordStandaloneUsage?.();
+      await recordStandaloneUsage?.().catch(() => undefined);
       return { action: "digest" as const, ...(scores ? { scores } : {}) };
     });
     if (!evaluated && !lifetime.aborted) {
