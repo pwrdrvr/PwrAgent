@@ -28,6 +28,7 @@ const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $n
       state
       isDraft
       headRefOid
+      commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
       mergeCommit { oid }
       baseRefOid
       mergeable
@@ -85,6 +86,7 @@ export interface GithubPrLiveSnapshot {
   draft: boolean;
   headOid?: string;
   baseOid?: string;
+  checksPassedAtHead: boolean;
   mergeCommitSha?: string;
   mergeableState: FactoryPrMergeableState;
   reviewDecision?: "approved" | "changes_requested" | "review_required";
@@ -130,6 +132,9 @@ export async function fetchGithubPrLiveSnapshot(params: {
       : "open";
   const draft = pr.isDraft === true;
   const headOid = typeof pr.headRefOid === "string" && pr.headRefOid ? pr.headRefOid : undefined;
+  const commits = (pr.commits as { nodes?: Array<{ commit?: { oid?: string; statusCheckRollup?: { state?: string } } }> } | null)?.nodes;
+  const commit = commits?.length === 1 ? commits[0]?.commit : undefined;
+  const checksPassedAtHead = Boolean(headOid && commit?.oid === headOid && commit.statusCheckRollup?.state === "SUCCESS");
   const baseOid = typeof pr.baseRefOid === "string" && pr.baseRefOid ? pr.baseRefOid : undefined;
   const mergeableState = normalizeGithubMergeableState(
     typeof pr.mergeable === "string" ? pr.mergeable : undefined,
@@ -228,6 +233,7 @@ export async function fetchGithubPrLiveSnapshot(params: {
     draft,
     headOid,
     baseOid,
+    checksPassedAtHead,
     mergeableState,
     ...(typeof (pr.mergeCommit as { oid?: unknown } | null)?.oid === "string"
       ? { mergeCommitSha: (pr.mergeCommit as { oid: string }).oid } : {}),
@@ -567,11 +573,16 @@ export async function executeClosePrAndSettle(
   return { closed: true, settled: true };
 }
 
+export type ClientMergeLiveState = Pick<GithubPrLiveSnapshot,
+  "repositoryId" | "headOid" | "lifecycle" | "draft" | "mergeableState" | "checksPassedAtHead">;
+
 export interface ClientAutoMergeCoordinatorPorts {
+  readLiveState: (run: FactoryRun, prNumber: number) => Promise<ClientMergeLiveState | undefined>;
   readGuards: (run: FactoryRun) => Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
   squashMergePullRequest: (params: {
     run: FactoryRun;
+    live: ClientMergeLiveState;
     prNumber: number;
     prUrl: string;
     headOid: string;
@@ -642,17 +653,30 @@ export function createClientAutoMergeCoordinator(
       const key = `${latest.id}:${decision.headOid}`;
       if (inFlight.has(key)) return;
       inFlight.add(key);
+      let attempting = false;
       try {
+        const live = await ports.readLiveState(latest, decision.prNumber);
+        const current = engine.readRun(latest.projectKey, latest.id);
+        if (!live || !current || current.clientMergeQueue?.status !== "waiting"
+          || current.clientMergeQueue.armedAt !== latest.clientMergeQueue.armedAt
+          || current.prUrl !== latest.prUrl || current.repository !== latest.repository
+          || current.prLifecycle !== "open" || live.lifecycle !== "open" || !live.checksPassedAtHead) return;
+        if (current.source.kind === "manual_pr" && !current.source.repositoryId.includes("/")
+          && live.repositoryId !== current.source.repositoryId) return;
+        const verified = evaluateClientAutoMergeReadiness(current, { ...live, checksState: "passed" }, guards);
+        if (!verified.ready || verified.headOid !== decision.headOid || verified.prUrl !== decision.prUrl) return;
         const merging = engine.applyEvent(latest.projectKey, latest.id, {
           kind: "client_merge_status_updated",
           status: "merging",
           reason: `Squash-merging commit ${decision.headOid.slice(0, 7)}…`,
           at: Date.now(),
         });
+        attempting = true;
         if (merging && ports.onTransition) await ports.onTransition(merging);
 
         const result = await ports.squashMergePullRequest({
           run: merging?.run ?? latest,
+          live,
           prNumber: decision.prNumber,
           prUrl: decision.prUrl,
           headOid: decision.headOid,
@@ -671,6 +695,8 @@ export function createClientAutoMergeCoordinator(
           prNumber: decision.prNumber,
           error: message,
         });
+        const queue = engine.readRun(latest.projectKey, latest.id)?.clientMergeQueue;
+        if (!attempting || queue?.status !== "merging" || queue.armedAt !== latest.clientMergeQueue.armedAt) return;
         const blocked = engine.applyEvent(latest.projectKey, latest.id, {
           kind: "client_merge_status_updated",
           status: "blocked",

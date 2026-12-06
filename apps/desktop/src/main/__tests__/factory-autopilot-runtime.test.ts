@@ -145,6 +145,12 @@ describe("createOwnerFactoryAutopilot", () => {
     expect(run.policy.autopilot.mode).toBe("observe");
     expect(snapshot.observeEntries.length).toBeGreaterThanOrEqual(1);
 
+    for (const changedFiles of [Array(501).fill("file.ts"), ["file.ts", "x".repeat(513)]]) {
+      await expect(runtime.command({ action: "assess_risk", projectKey, runId: run.id,
+        commitOid: run.headOid, band: "low", changedFiles })).rejects.toThrow(/changed files/i);
+      expect(runtime.engine.readRun(projectKey, run.id)?.prFilesHeadOid).toBeUndefined();
+    }
+
     const paused = await runtime.command({
       action: "pause",
       projectKey,

@@ -273,10 +273,19 @@ describe("createClientAutoMergeCoordinator", () => {
   it("refuses merge while checks are pending or conflicts exist, then squash-merges once checks pass on exact head", async () => {
     const { engine, run } = setupRun("semi_auto");
     const squashMergePullRequest = vi.fn(async () => ({ merged: true, summary: "Squash merged #205" }));
+    const fresh = { headOid: HEAD_A, draft: false, lifecycle: "open" as const, mergeableState: "clean" as const,
+      checksPassedAtHead: false, repositoryId: "repo-A" };
     const coordinator = createClientAutoMergeCoordinator(engine, {
+      readLiveState: async () => fresh,
       readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
       squashMergePullRequest,
     });
+
+    await coordinator.evaluateRun(run, { headOid: HEAD_A, lifecycle: "open", draft: false,
+      checksState: "passed", mergeableState: "clean" });
+    expect(squashMergePullRequest).not.toHaveBeenCalled();
+    expect(engine.readRun(run.projectKey, run.id)?.clientMergeQueue?.status).toBe("waiting");
+    fresh.checksPassedAtHead = true;
 
     // Pending checks -> does not merge.
     await coordinator.evaluateRun(run, {
@@ -339,6 +348,7 @@ describe("createClientAutoMergeCoordinator", () => {
     const { engine, run } = setupRun("semi_auto");
     const squashMergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
     const coordinator = createClientAutoMergeCoordinator(engine, {
+      readLiveState: async () => undefined,
       readGuards: () => ({ handsOff: false, mergeHeld: true, forgeAutomationPaused: false }),
       squashMergePullRequest,
     });
@@ -417,6 +427,19 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
     expect(snap?.humanApprovals[0]?.actor).toBe("alice");
     expect(snap?.reviewComments).toHaveLength(1);
     expect(snap?.reviewComments[0]?.body).toBe("Guard empty cache key");
+  });
+
+  it.each([
+    [HEAD_A, "SUCCESS", true], [HEAD_B, "SUCCESS", false], [HEAD_A, "PENDING", false], [HEAD_A, "FAILURE", false],
+  ] as const)("uses only successful live checks for the pinned head (%s, %s)", async (oid, state, expected) => {
+    const snap = await fetchGithubPrLiveSnapshot({
+      repository: "org/repo", prNumber: 3,
+      requestGithub: async () => ({ data: { repository: { pullRequest: {
+        state: "OPEN", isDraft: false, headRefOid: HEAD_A,
+        commits: { nodes: [{ commit: { oid, statusCheckRollup: { state } } }] },
+      } } } }),
+    });
+    expect(snap?.checksPassedAtHead).toBe(expected);
   });
 
   it.each(["BEHIND", "UNSTABLE", "BLOCKED"])("holds %s heads and retains incomplete-file and repository evidence", async (state) => {

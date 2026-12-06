@@ -285,7 +285,7 @@ export function factoryMergeability(pr?: FactoryProjectPullRequest): FactoryPrMe
   const local = pr?.localState?.mergeable;
   if (local === "conflicting") return local;
   const inventory = pr?.activity?.mergeable;
-  return inventory && inventory !== "unknown" ? inventory : local ?? "unknown";
+  return inventory ?? local ?? "unknown";
 }
 
 export function compareFactoryNeedsPriority(

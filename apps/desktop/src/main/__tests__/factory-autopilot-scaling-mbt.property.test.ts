@@ -5,7 +5,7 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryAutopilotStore } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import { buildPullRequestStatusKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { setDesktopOverlayStoreForTests, resetDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
 import { resolveProjectForgeAutomation } from "@pwragent/shared/project-forge-automation";
 import { initializeDesktopAppServerService, disposeDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import { getProjectForgeAutomationIndex, disposeProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
@@ -28,6 +28,7 @@ import {
   createClientAutoMergeCoordinator,
   resolveLinkedThreadsForPrUrls,
 } from "../factory/factory-autopilot-live-pr";
+import * as gitExecutable from "../app-server/git-executable";
 import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { factoryRows, rowToWalkthroughCandidate } from "../../renderer/src/features/factory/factory-board";
 
@@ -106,23 +107,27 @@ async function openTempDb() {
 }
 
 describe("Factory Autopilot scaling audit probes", () => {
-  it("looks up one attachment key per notice as the number of unrelated threads grows", () => {
+  it("indexes all eligible overlay attachments once per snapshot, including settled threads", async () => {
+    const { db } = await openTempDb();
+    const overlay = new SqliteOverlayStore(db);
+    setDesktopOverlayStoreForTests(overlay);
     const service = initializeDesktopAppServerService();
-    cleanups.push(disposeDesktopAppServerService);
-    const index = service["primaryPrThreadsByKey"];
-    const lookup = vi.spyOn(index, "get");
+    cleanups.push(disposeDesktopAppServerService, resetDesktopOverlayStoreForTests);
     for (const size of [25, 50, 100]) {
       for (let number = 1; number <= size; number++) {
-        index.set(buildThreadIdentityKey("codex", String(number)), [buildPullRequestStatusKey({
-          provider: "github.com", org: "factory", repo: "fixture", number,
-        })]);
+        await overlay.setThreadPullRequests({ backend: "codex", threadId: String(number), prs: [{
+          url: `https://github.com/factory/fixture/pull/${number}`, number,
+          provider: "github.com", org: "factory", repo: "fixture", state: "passing",
+        }] });
       }
-      lookup.mockClear();
-      for (const number of [1, size, size + 1]) {
-        expect(service.factoryNoticeThread(`https://github.com/factory/fixture/pull/${number}`))
-          .toEqual(number <= size ? { backend: "codex", threadId: String(number) } : undefined);
+      overlay.setThreadsSettled({ threads: [{ backend: "codex", threadId: "1" }], settled: true, at: 123 });
+      const rows = overlay.listLocalThreadPullRequestAttachments();
+      const scans = vi.spyOn(rows, Symbol.iterator);
+      for (const number of [1, size, size + 1, 1]) {
+        const owner = service.factoryNoticeThread(`https://github.com/factory/fixture/pull/${number}`);
+        expect(owner).toEqual(number <= size ? { backend: "codex", threadId: String(number) } : undefined);
       }
-      expect(lookup).toHaveBeenCalledTimes(3);
+      expect(scans).toHaveBeenCalledTimes(1);
     }
   });
 
@@ -142,16 +147,22 @@ describe("Factory Autopilot scaling audit probes", () => {
     const measurements: Array<{ n: number; listRunsCalls: number; listRunsRowsReturned: number }> = [];
 
     for (const n of [25, 50, 100]) {
-      const { db } = await openTempDb();
+      const { db, dir } = await openTempDb();
       const rawStore = new SqliteFactoryAutopilotStore(db);
       const { store, counters } = instrumentStore(rawStore);
       let clock = 1_790_000_000_000;
-      const policy = semiAutoPolicy();
+      await gitExecutable.runGitCommand(dir, ["init", "--template=", "-b", "main"]);
+      await gitExecutable.runGitCommand(dir, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Default branch"]);
+      const gitCalls = vi.spyOn(gitExecutable, "runGitCommand");
+      cleanups.push(() => { gitCalls.mockRestore(); });
+      const candidate = vi.fn(async () => {});
       const runtime = createOwnerFactoryAutopilot({
         store,
         leaseHeld: () => true,
-        resolveProjectDir: async () => "/example/aster",
-        policyReader: { readDefaultBranchPolicy: async () => ({ policy, warnings: [] }) },
+        resolveProjectDir: async () => dir,
+        readLocalPolicy: () => ({ autopilotMode: "semi_auto" }),
+        onClientMergeCandidate: candidate,
         now: () => ++clock,
       });
 
@@ -164,7 +175,8 @@ describe("Factory Autopilot scaling audit probes", () => {
         draft: false,
         firstParty: true,
         lifecycle: "open" as const,
-        checksState: "passed" as const,
+        changedFiles: ["src/cache.ts"], mergeableState: "clean" as const,
+        checksState: "pending" as const,
       }));
 
       // Cold sync seeds the n runs.
@@ -176,10 +188,15 @@ describe("Factory Autopilot scaling audit probes", () => {
         pullRequests: prs,
       });
 
+      for (const run of runtime.engine.listRuns(PROJECT_KEY, n)) {
+        runtime.engine.applyEvent(PROJECT_KEY, run.id, { kind: "client_merge_queued", prNumber: run.prNumber!,
+          prUrl: run.prUrl!, headOid: HEAD_A, armedBy: "operator", at: ++clock });
+      }
+      gitCalls.mockClear();
       // Reset counters and measure steady-state sync_inventory of n PRs against n existing runs.
       counters.listRunsCalls = 0;
       counters.listRunsRowsReturned = 0;
-      await runtime.command({
+      await runtime.syncInventory({
         action: "sync_inventory",
         projectKey: PROJECT_KEY,
         repository: REPO,
@@ -187,6 +204,8 @@ describe("Factory Autopilot scaling audit probes", () => {
         pullRequests: prs,
       });
 
+      expect(gitCalls.mock.calls.map(([, args]) => args[0])).toEqual(["for-each-ref"]);
+      expect(candidate).not.toHaveBeenCalled();
       measurements.push({
         n,
         listRunsCalls: counters.listRunsCalls,
@@ -372,6 +391,8 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
 
       const squashMergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
       const coordinator = createClientAutoMergeCoordinator(runtime.engine, {
+        readLiveState: async () => ({ headOid: HEAD_A, draft: false, lifecycle: "open", mergeableState: "clean",
+          repositoryId: REPO_ID, checksPassedAtHead: true }),
         readGuards: async () => {
           // Simulate a concurrent event mutating the run while readGuards is awaiting.
           if (raceAction === "cancel") {

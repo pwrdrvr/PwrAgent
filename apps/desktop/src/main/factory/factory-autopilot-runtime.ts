@@ -1,4 +1,5 @@
 import {
+  evaluateClientAutoMergeReadiness,
   FactoryAutopilotEngine,
   type FactoryAutopilotGuardState,
   type FactoryAutopilotStore,
@@ -468,9 +469,11 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
       const band = input.band === "low" || input.band === "medium" || input.band === "high"
         ? input.band
         : undefined;
-      const changedFiles = Array.isArray(input.changedFiles)
-        ? input.changedFiles.filter((file): file is string => typeof file === "string" && file.length <= 512).slice(0, 500)
-        : undefined;
+      const changedFiles = input.changedFiles;
+      if (changedFiles !== undefined && (!Array.isArray(changedFiles) || changedFiles.length > 500
+        || !changedFiles.every((file) => typeof file === "string" && file.length > 0 && file.length <= 512))) {
+        throw new Error("Risk assessment requires complete changed files within the supported limits.");
+      }
       const sensitiveMatches = Array.isArray(input.sensitiveMatches)
         ? input.sensitiveMatches.flatMap((raw) => {
           const item = asRecord(raw);
@@ -485,6 +488,7 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         runId: requireText(input.runId, "runId", 128),
         commitOid,
         changedFiles,
+        filesIncomplete: input.filesIncomplete === true,
         band,
         score: typeof input.score === "number" && Number.isFinite(input.score) ? input.score : undefined,
         jevMissing: typeof input.jevMissing === "boolean" ? input.jevMissing : undefined,
@@ -1131,13 +1135,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       const run = transition.run;
       if (run.clientMergeQueue?.status !== "waiting" || !options.onClientMergeCandidate) continue;
       const pr = batchItems[index]!;
-      const current = (await readPolicy(parsed.projectKey)).policy.autopilot.mode;
-      if (options.leaseHeld() && (!active || active()) && (current === "semi_auto" || current === "enforce")) {
-        await options.onClientMergeCandidate(run, {
-          lifecycle: pr.lifecycle, draft: pr.draft, headOid: pr.headOid,
-          checksState: pr.checksState, mergeableState: pr.mergeableState,
-        });
-      }
+      if (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce") continue;
+      if (!evaluateClientAutoMergeReadiness(run, pr, pr.guards ?? {}).ready) continue;
+      await options.onClientMergeCandidate(run, pr);
     }
   }
 
@@ -1309,6 +1309,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           kind: "risk_assessed",
           commitOid: parsed.commitOid,
           changedFiles: parsed.changedFiles,
+          filesIncomplete: parsed.filesIncomplete,
           band: parsed.band,
           score: parsed.score,
           jevMissing: parsed.jevMissing,

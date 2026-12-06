@@ -2,7 +2,7 @@ import { normalizeGithubMergeableState } from "@pwragent/shared/factory-projecti
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { landingRisk } from "@pwragent/shared/factory-landing-risk";
-import { factoryRunHasThread, groupFactoryChangedFiles, hasRecentFactoryCompletion } from "@pwragent/shared/factory-proof";
+import { factoryMergeability, factoryRunHasThread, groupFactoryChangedFiles, hasRecentFactoryCompletion } from "@pwragent/shared/factory-proof";
 import type { FactoryBatchItem } from "@pwragent/shared/factory-proof";
 import {
   buildFactoryBatchMergePlan, classifyFactoryQueueBucket, classifyFactoryRollback, extractFactoryUserSummary, summarizeFactoryBlastRadius,
@@ -210,4 +210,10 @@ it("requires exact review before either shortcut when exact-head policy applies"
 
 it.each(["UNKNOWN", "FUTURE_STATE"])("holds conflict-free heads with pending branch rules (%s)", (status) => {
   expect(normalizeGithubMergeableState("MERGEABLE", status)).toBe("unknown");
+});
+
+it("uses cached mergeability only when inventory supplied no branch-rule result", () => {
+  const pr = { localState: { mergeable: "mergeable" } } as NonNullable<Parameters<typeof factoryMergeability>[0]>;
+  expect(factoryMergeability(pr)).toBe("mergeable");
+  expect(factoryMergeability({ ...pr, activity: { mergeable: "unknown" } })).toBe("unknown");
 });

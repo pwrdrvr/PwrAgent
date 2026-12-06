@@ -18,6 +18,7 @@ import {
   type FactoryTriageResult,
   type FactoryVerificationEvidence,
 } from "@pwragent/shared/factory-autopilot";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
 import {
   buildStewardUndoNote,
@@ -704,6 +705,35 @@ function applyReviewTriageCompleted(input: {
   return true;
 }
 
+function observePrFiles(run: FactoryRun, event: Extract<FactoryRunEvent, { kind: "pr_observed" }>, headChanged: boolean): void {
+  const { changedFiles, headOid } = event;
+  if (event.filesIncomplete || (headOid && headOid !== run.prFilesHeadOid && changedFiles === undefined)) {
+    run.prFilesIncomplete = true;
+    delete run.prFilesHeadOid;
+  } else if (headOid && changedFiles !== undefined) {
+    if (run.seats?.commitOid === headOid) {
+      const previousPaths = new Set(run.changedFiles);
+      const samePaths = previousPaths.size === new Set(changedFiles).size && changedFiles.every((path) => previousPaths.has(path));
+      if (run.prFilesHeadOid !== headOid || !samePaths) {
+        // The old risk band was assessed against different files. Retain approvals for
+        // this commit and use strict seats until the complete diff is assessed.
+        run.seats = evaluateSeats({
+          policy: run.policy,
+          commitOid: headOid,
+          changedFiles,
+          jevMissing: true,
+          sensitiveMatches: run.seats.sensitiveMatches,
+          approvals: run.seats.approvals,
+        });
+      }
+    }
+    run.prFilesHeadOid = headOid;
+    delete run.prFilesIncomplete;
+  }
+  if (headOid && changedFiles !== undefined) run.changedFiles = [...changedFiles];
+  else if (headChanged) run.changedFiles = [];
+}
+
 export function reduceFactoryRun(
   current: FactoryRun,
   event: FactoryRunEvent,
@@ -1143,6 +1173,10 @@ export function reduceFactoryRun(
       if (event.repository && next.source.kind === "manual_pr" && next.repository !== event.repository) {
         next.repository = event.repository;
         next.source = { ...next.source, repository: event.repository, url: event.prUrl };
+        if (next.clientMergeQueue?.status === "waiting" || next.clientMergeQueue?.status === "blocked") {
+          next.clientMergeQueue = { ...next.clientMergeQueue, status: "cancelled", updatedAt: event.at,
+            lastReason: "Repository changed. Re-arm client auto-merge at the new PR URL." };
+        }
       }
       if (event.title) next.title = event.title;
       next.referenceLabel = `#${event.prNumber}`;
@@ -1154,15 +1188,7 @@ export function reduceFactoryRun(
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
       if (event.baseOid !== undefined) next.baseOid = event.baseOid;
-      if (event.filesIncomplete || (event.headOid && event.headOid !== next.prFilesHeadOid && event.changedFiles === undefined)) {
-        next.prFilesIncomplete = true;
-        delete next.prFilesHeadOid;
-      } else if (event.headOid && event.changedFiles !== undefined) {
-        next.prFilesHeadOid = event.headOid;
-        delete next.prFilesIncomplete;
-      }
-      if (event.headOid && event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
-      else if (headChanged) next.changedFiles = [];
+      observePrFiles(next, event, headChanged);
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
 
       if (event.headOid) {
@@ -1742,11 +1768,12 @@ export function reduceFactoryRun(
       if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
+      if (event.filesIncomplete) {
+        next.prFilesIncomplete = true;
+        delete next.prFilesHeadOid;
+      }
       if (event.changedFiles !== undefined) {
-        if (event.filesIncomplete) {
-          next.prFilesIncomplete = true;
-          delete next.prFilesHeadOid;
-        } else {
+        if (!event.filesIncomplete) {
           next.prFilesHeadOid = event.commitOid;
           delete next.prFilesIncomplete;
         }
@@ -2121,6 +2148,9 @@ export function evaluateClientAutoMergeReadiness(
   const entry = run.clientMergeQueue;
   if (!entry || entry.status !== "waiting") {
     return { ready: false, cancel: false, reason: "Client auto-merge is not armed." };
+  }
+  if (entry.prNumber !== run.prNumber || normalizeFactoryPrUrl(entry.prUrl) !== normalizeFactoryPrUrl(run.prUrl)) {
+    return { ready: false, cancel: true, reason: "PR target changed. Re-arm client auto-merge for the current repository." };
   }
   if (run.status === "paused" || run.status === "taken_over") {
     return { ready: false, cancel: false, reason: `Run is ${run.status}.` };

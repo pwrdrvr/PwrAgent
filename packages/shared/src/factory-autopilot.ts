@@ -632,6 +632,7 @@ export type FactoryAutopilotCommand =
   }
   | {
     action: "assess_risk";
+    filesIncomplete?: boolean;
     projectKey: string;
     runId: string;
     commitOid: string;

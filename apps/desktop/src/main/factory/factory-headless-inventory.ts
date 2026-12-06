@@ -14,6 +14,7 @@ export async function readFactoryHeadlessOutcomes(
   inventory: FactoryProjectProjection,
   runs: readonly FactoryRun[],
   request: ForgeCiClient["requestGithub"],
+  active = () => true,
 ): Promise<{ terminal: FactoryAutopilotSyncPrInput[]; commits: MainBranchCommit[] }> {
   const { host, owner, name, id } = inventory.repository;
   const terminal: FactoryAutopilotSyncPrInput[] = [];
@@ -60,6 +61,7 @@ export async function readFactoryHeadlessOutcomes(
         ${defaultBranchField}
       }
     }`;
+    if (!active()) return { terminal: [], commits: [] };
     const raw = await request({ host, owner, repo: name, provider: "github" }, {
       graphql: true, path: "", body: { query, variables: { owner, name } },
     }) as { errors?: unknown[]; data?: { repository?: {
@@ -105,7 +107,7 @@ export async function syncFactoryHeadlessInventory(
   }, active);
   if (!active()) return;
   const runs = runtime.engine.listRuns(projectKey, 200);
-  const { terminal, commits } = await readFactoryHeadlessOutcomes(inventory, runs, request);
+  const { terminal, commits } = await readFactoryHeadlessOutcomes(inventory, runs, request, active);
   if (!active()) return;
   if (terminal.length) {
     await runtime.syncInventory({

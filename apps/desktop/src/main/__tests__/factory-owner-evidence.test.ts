@@ -677,7 +677,7 @@ it("reads each listed PR's author, size, review decision and the rollup of its o
     }),
     // GitHub reported the rollup of an older commit; it says nothing about this head.
     listed(2, { oid: older, statusCheckRollup: { state: "SUCCESS" } }),
-    listed(3, { oid: headOid, statusCheckRollup: null }),
+    listed(3, { oid: headOid, statusCheckRollup: null }, { mergeable: "MERGEABLE", mergeStateStatus: "UNKNOWN" }),
     listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
   ] as never;
   const ports = collector(fixture);
@@ -696,9 +696,9 @@ it("reads each listed PR's author, size, review decision and the rollup of its o
       changedFiles: ["package.json", "pnpm-lock.yaml"],
       files: [{ path: "package.json", additions: 10, deletions: 2 }, { path: "pnpm-lock.yaml", additions: 2, deletions: 1 }],
     },
-    { isBot: false, mergeable: "unknown" },
+    { isBot: false },
     { checks: "absent", isBot: false, mergeable: "unknown" },
-    { checks: "pending", isBot: false, mergeable: "unknown" },
+    { checks: "pending", isBot: false },
   ]);
   expect(result.selected).toBeUndefined();
 });

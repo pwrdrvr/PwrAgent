@@ -385,6 +385,15 @@ type RemoteThreadPinSnapshotUpdate = {
   instanceLabel: string;
 };
 
+type LocalThreadPrAttachment = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  title?: string;
+  snoozedUntil?: number;
+  settledAt?: number;
+  prs: PrSummary[];
+};
+
 type RemoteThreadTargetRow = {
   instance_id: string;
   instance_label: string;
@@ -1087,14 +1096,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   private localThreadPrAttachmentsCache?: {
     dataVersion: number;
     threadChanges: number;
-    rows: Array<{
-      backend: AppServerBackendKind;
-      threadId: string;
-      title?: string;
-      snoozedUntil?: number;
-      settledAt?: number;
-      prs: PrSummary[];
-    }>;
+    rows: LocalThreadPrAttachment[];
+    byPr?: Map<string, LocalThreadPrAttachment[]>;
   };
   private readonly subAgentTable: ThreadSubAgentTable;
   private readonly usageActivityTable: ThreadUsageActivityTable;
@@ -6283,14 +6286,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
    * Lists non-archived, non-tombstoned local threads that carry at least one
    * pull-request attachment, along with their snooze/settle state. Read-only.
    */
-  listLocalThreadPullRequestAttachments(): Array<{
-    backend: AppServerBackendKind;
-    threadId: string;
-    title?: string;
-    snoozedUntil?: number;
-    settledAt?: number;
-    prs: PrSummary[];
-  }> {
+  listLocalThreadPullRequestAttachments(): LocalThreadPrAttachment[] {
     const inTransaction = this.stateDb.raw.inTransaction;
     const dataVersion = this.stateDb.raw.pragma("data_version", { simple: true }) as number;
     const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
@@ -6326,14 +6322,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       settled_at: number | null;
       prs: string | null;
     }>;
-    const results: Array<{
-      backend: AppServerBackendKind;
-      threadId: string;
-      title?: string;
-      snoozedUntil?: number;
-      settledAt?: number;
-      prs: PrSummary[];
-    }> = [];
+    const results: LocalThreadPrAttachment[] = [];
     for (const row of rows) {
       let parsedPrs: unknown;
       try {
@@ -6361,6 +6350,24 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       this.localThreadPrAttachmentsCache = { dataVersion, threadChanges, rows: results };
     }
     return results;
+  }
+
+  /** Reuse the overlay snapshot and its invalidation for PR-scoped notice ownership. */
+  readLocalThreadAttachmentsForPr(key: string): readonly LocalThreadPrAttachment[] {
+    const rows = this.listLocalThreadPullRequestAttachments();
+    const cache = this.localThreadPrAttachmentsCache;
+    if (cache?.rows === rows && cache.byPr) return cache.byPr.get(key) ?? [];
+    const byPr = new Map<string, LocalThreadPrAttachment[]>();
+    for (const row of rows) {
+      for (const pr of row.prs) {
+        const prKey = buildPullRequestStatusKey(pr);
+        const owners = byPr.get(prKey);
+        if (owners) owners.push(row);
+        else byPr.set(prKey, [row]);
+      }
+    }
+    if (cache?.rows === rows) cache.byPr = byPr;
+    return byPr.get(key) ?? [];
   }
 
   /**
@@ -15669,6 +15676,7 @@ export type OverlayStoreLike = Pick<
   listRecentThreadLockNotes?: SqliteOverlayStore["listRecentThreadLockNotes"];
   rememberRecentThreadLockNote?: SqliteOverlayStore["rememberRecentThreadLockNote"];
   forgetRecentThreadLockNote?: SqliteOverlayStore["forgetRecentThreadLockNote"];
+  readLocalThreadAttachmentsForPr?: SqliteOverlayStore["readLocalThreadAttachmentsForPr"];
   listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
   readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
 };

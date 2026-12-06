@@ -870,12 +870,35 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
     expect(first.run.prFilesIncomplete).toBe(true);
     expect(factoryAgentRunActivity({ ...first.run, linkedThread: { backend: "codex", threadId: "old",
       threadRef: "pwragent://thread/old", updatedAt: 100, running: false, openPrCount: 1, canCloseAndSettle: false } })).toBe(100);
+    engine.applyEvent(PROJECT_KEY, first.run.id, {
+      kind: "client_merge_queued", prNumber: 5, prUrl: pr.url, headOid: HEADS[0], armedBy: "operator", at: Date.now(),
+    });
     const repository = "org/renamed";
     const url = `https://github.com/${repository}/pull/5`;
     const [renamed] = engine.syncManualPrBatch({ ...scope, repository, items: [{ ...pr, url, changedFiles: ["docs/guide.md"] }] });
     expect(renamed!.run).toMatchObject({ id: first.run.id, repository, sourceKey: first.run.sourceKey, source: { repository, url } });
+    expect(renamed!.run.clientMergeQueue?.status).toBe("cancelled");
     const pushed = engine.applyEvent(PROJECT_KEY, first.run.id, { kind: "steward_pushed", previousHeadOid: HEADS[0], headOid: HEADS[1], summary: "Fix", at: Date.now() });
     expect(pushed.run).toMatchObject({ changedFiles: [], prFilesIncomplete: true });
+  });
+
+  it("reassesses seats when a complete same-head list reveals a protected file", () => {
+    const engine = new FactoryAutopilotEngine(new InMemoryFactoryAutopilotStore());
+    const scope = { projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID, policy: makePolicy("enforce", false) };
+    const pr = { prNumber: 3, title: "PR", url: "https://github.com/org/repo/pull/3", headOid: HEADS[0] };
+    const first = engine.attachOrUpdateManualPr({ ...scope, ...pr });
+    engine.applyEvent(PROJECT_KEY, first.run.id, { kind: "risk_assessed", commitOid: HEADS[0], band: "low",
+      changedFiles: ["guide.md"], filesIncomplete: true, at: Date.now() });
+    const [complete] = engine.syncManualPrBatch({ ...scope, items: [{ ...pr, changedFiles: ["guide.md", "AGENTS.md"] }] });
+    expect(complete!.run.seats?.alwaysHumanMatches).toContain("AGENTS.md");
+    expect(complete!.run.seats?.satisfied).toBe(false);
+    expect(complete!.effects.some((effect) => effect.kind === "enqueue")).toBe(false);
+
+    const assessed = engine.applyEvent(PROJECT_KEY, first.run.id, {
+      kind: "risk_assessed", commitOid: HEADS[0], band: "low", changedFiles: ["guide.md", "AGENTS.md"], at: Date.now(),
+    });
+    const [reordered] = engine.syncManualPrBatch({ ...scope, items: [{ ...pr, changedFiles: ["AGENTS.md", "guide.md"] }] });
+    expect(reordered!.run.seats).toEqual(assessed.run.seats);
   });
 
   it("reuses a legacy slug-only run and discards its old files on a head-only update", () => {

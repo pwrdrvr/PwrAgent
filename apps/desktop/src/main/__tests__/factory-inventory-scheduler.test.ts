@@ -119,6 +119,13 @@ it("chunks large missing-PR outcome queries to <= 50 aliases and skips wasted re
 
   await readFactoryHeadlessOutcomes(inventory, runs, request as never);
   expect(queries).toHaveLength(3);
+  let allowed = true;
+  const pauseAfterFirst = vi.fn(async () => {
+    allowed = false;
+    return { data: { repository: { id: "R" } } };
+  });
+  await readFactoryHeadlessOutcomes(inventory, runs, pauseAfterFirst, () => allowed);
+  expect(pauseAfterFirst).toHaveBeenCalledTimes(1);
   for (const query of queries) {
     const aliasCount = (query.match(/\bpr\d+:\s*pullRequest\(/g) ?? []).length;
     expect(aliasCount).toBeLessThanOrEqual(50);

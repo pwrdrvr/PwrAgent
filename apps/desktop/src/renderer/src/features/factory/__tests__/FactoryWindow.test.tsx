@@ -407,8 +407,9 @@ it("loads the latest selection after the pending read without retrying the first
 it.each([false, true])("uses updated draft metadata for cached PR evidence with linked=%s", async (linked) => {
   const { read } = depot(2);
   await load();
+  const firstPr = await screen.findByRole("button", { name: /^Improve cache 1\s+#1\b/ });
   if (linked) await confirmPublication(read);
-  else await click(prRow(1));
+  else await click(firstPr);
 
   const inventory = list(2);
   inventory.pullRequests[0] = { ...inventory.pullRequests[0]!, title: "Improve cache 1", draft: true };

@@ -238,7 +238,8 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
     : undefined;
   const activity: FactoryPullRequestActivity = {
     isBot: record(node.author).__typename === "Bot" || /(?:\[bot\]$|^(?:dependabot|renovate)$)/i.test(author ?? ""),
-    mergeable: normalizeGithubMergeableState(node.mergeable, node.mergeStateStatus),
+    ...(node.mergeable !== undefined || node.mergeStateStatus !== undefined
+      ? { mergeable: normalizeGithubMergeableState(node.mergeable, node.mergeStateStatus) } : {}),
     ...(changedFiles ? { files: fileStats } : {}),
     ...(author ? { author } : {}),
     ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
