@@ -194,10 +194,10 @@ describe("DesktopMessagingBackendBridge", () => {
     expect(progress.at(-1)?.federationRefresh).toEqual({ pendingPeers: 0, failedPeers: 0 });
   });
 
-  it("dispatches an ordinary Telegram reply to an attached Antigravity session using applied access", async () => {
+  it.each(["acp:antigravity", "claude"] as const)("dispatches an ordinary Telegram reply using the authoritative %s access", async (backend) => {
     const db = openInMemoryStateDb();
     const store = new SqliteMessagingStore(db);
-    const thread = { id: "fixture-session", source: "acp:antigravity" as const,
+    const thread = { id: "fixture-session", source: backend,
       title: "Fixture", linkedDirectories: [], executionMode: "full-access" as const };
     const submitTurn = vi.fn(async () => ({ status: "started", entry: { id: "fixture-entry", backend: thread.source, threadId: thread.id }, turnId: "fixture-turn" }));
     const registry = {
@@ -224,7 +224,7 @@ describe("DesktopMessagingBackendBridge", () => {
       await controller.handleInboundEvent({ id: "fixture-message", kind: "text", channel,
         actor: { platformUserId: "42" }, receivedAt: 1000, text: "Fixture reply" });
       expect(submitTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        backend: thread.source, threadId: thread.id, executionMode: "full-access",
+        backend: thread.source, threadId: thread.id, executionMode: backend === "claude" ? "default" : "full-access",
       }));
       expect((await store.getBinding("fixture-binding"))?.preferences?.executionMode).toBeUndefined();
     } finally {
@@ -236,7 +236,7 @@ describe("DesktopMessagingBackendBridge", () => {
 
   // The applied owner mode, not stale overlay metadata, controls process-backed
   // providers. This must agree with registry resolveThread/selected detail.
-  it.each(["acp:antigravity", "acp:grok", "claude"] as const)(
+  it.each(["acp:antigravity", "acp:grok"] as const)(
     "preserves %s applied access across stale overlays and mode changes", async (backend) => {
       let executionMode: "default" | "full-access" = "full-access";
       const registry = {

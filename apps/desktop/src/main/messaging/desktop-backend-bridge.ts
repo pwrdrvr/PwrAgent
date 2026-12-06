@@ -1603,13 +1603,12 @@ function buildAdmissionThreadSummary(params: {
   return {
     ...summary,
     inbox: "inbox" in summary ? summary.inbox : { inInbox: false },
-    // Match registry selected-detail/resolveThread: these modes belong to
-    // the applied session. Overlay metadata can retain an older selection.
+    // The registry refreshes these ACP modes from their applied sessions.
+    // Other remembered summaries, including Claude's, can lag selections
+    // persisted in the overlay and must not overrule an explicit downgrade.
     executionMode: summary.source === "acp:antigravity" || summary.source === "acp:grok"
       ? summary.executionMode
-      : summary.source === "claude"
-        ? summary.executionMode ?? overlay?.executionMode
-        : overlay?.executionMode ?? summary.executionMode,
+      : overlay?.executionMode ?? summary.executionMode,
     fastMode: overlay?.fastMode ?? summary.fastMode,
     gitBranch: overlay?.gitBranch ?? summary.gitBranch,
     linkedDirectories:
