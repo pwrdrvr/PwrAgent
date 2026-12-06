@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
-  factoryCheckoutPathHint,
+  factoryCheckoutPathHints,
   factoryProjectRepositoryIdentity,
   partitionFactoryScopeProjects,
 } from "../factory-scope-projects";
@@ -156,12 +156,29 @@ describe("partitionFactoryScopeProjects", () => {
   });
 });
 
-describe("factoryCheckoutPathHint", () => {
+describe("factoryCheckoutPathHints", () => {
   it.each([
-    ["/Users/dev/.pwragent/worktrees/mxb90rsa/PwrAgnt", "mxb90rsa/PwrAgnt"],
-    ["C:\\src\\pwrdrvr\\PwrAgnt", "pwrdrvr/PwrAgnt"],
-    ["/PwrAgnt", "PwrAgnt"],
-  ])("names %s by its last two folders", (input, expected) => {
-    expect(factoryCheckoutPathHint(input)).toBe(expected);
+    [["/Users/dev/.pwragent/worktrees/mxb90rsa/PwrAgnt", "/Users/dev/pwrdrvr/PwrAgnt"], ["mxb90rsa/PwrAgnt", "pwrdrvr/PwrAgnt"]],
+    // Found by FactoryViewBar.property.test.tsx: the last two folders match.
+    [["/Users/dev/src/a/PwrAgnt", "/Users/dev/wt/a/PwrAgnt"], ["src/a/PwrAgnt", "wt/a/PwrAgnt"]],
+    [["C:\\src\\pwrdrvr\\PwrAgnt", "C:\\wt\\k2\\PwrAgnt"], ["pwrdrvr/PwrAgnt", "k2/PwrAgnt"]],
+    // One path ends the other: the shorter shows all of itself.
+    [["/a/x/PwrAgnt", "/b/a/x/PwrAgnt"], ["a/x/PwrAgnt", "b/a/x/PwrAgnt"]],
+  ])("tells %j apart", (paths, expected) => {
+    const hints = factoryCheckoutPathHints(paths);
+    expect(paths.map((checkoutPath) => hints.get(checkoutPath))).toEqual(expected);
+  });
+
+  it("gives every distinct path a distinct hint", () => {
+    fc.assert(fc.property(
+      fc.uniqueArray(
+        fc.array(fc.constantFrom("a", "b", "src", "wt"), { minLength: 1, maxLength: 5 }).map((parts) => `/${parts.join("/")}/PwrAgnt`),
+        { minLength: 2, maxLength: 8 },
+      ),
+      (paths) => {
+        const hints = factoryCheckoutPathHints(paths);
+        expect(new Set(paths.map((checkoutPath) => hints.get(checkoutPath))).size).toBe(paths.length);
+      },
+    ));
   });
 });

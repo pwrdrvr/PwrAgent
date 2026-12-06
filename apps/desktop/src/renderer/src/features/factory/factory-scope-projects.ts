@@ -76,8 +76,17 @@ export function partitionFactoryScopeProjects(
   return { tracked, untrackedRepositories: [...groups.values()], untrackable: [...untrackable.values()] };
 }
 
-/** The last two folders of a checkout path, enough to tell same-named checkouts apart. */
-export function factoryCheckoutPathHint(checkoutPath: string): string {
-  const segments = checkoutPath.split(/[\\/]+/).filter(Boolean);
-  return segments.slice(-2).join("/");
+/**
+ * Path endings that tell same-named checkouts apart: the fewest trailing
+ * folders, at least two, that differ for every path in the group.
+ */
+export function factoryCheckoutPathHints(checkoutPaths: readonly string[]): Map<string, string> {
+  const segments = checkoutPaths.map((checkoutPath) => checkoutPath.split(/[\\/]+/).filter(Boolean));
+  const longest = Math.max(2, ...segments.map((parts) => parts.length));
+  let hints: string[] = [];
+  for (let depth = 2; depth <= longest; depth += 1) {
+    hints = segments.map((parts) => parts.slice(-depth).join("/"));
+    if (new Set(hints).size === hints.length) break;
+  }
+  return new Map(checkoutPaths.map((checkoutPath, index) => [checkoutPath, hints[index]!]));
 }

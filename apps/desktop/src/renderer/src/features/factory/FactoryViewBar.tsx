@@ -12,7 +12,7 @@ import {
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
-import { factoryCheckoutPathHint, partitionFactoryScopeProjects } from "./factory-scope-projects";
+import { factoryCheckoutPathHints, partitionFactoryScopeProjects } from "./factory-scope-projects";
 
 export function sortAndFilterFactoryScopeProjects(params: {
   projects: readonly FactoryProjectOption[];
@@ -192,18 +192,27 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     [untrackedRepositories],
   );
 
-  const duplicateTrackedLabels = useMemo(() => {
-    const seen = new Set<string>();
-    const duplicates = new Set<string>();
+  // Tracked projects that share a name show enough of their path to tell apart.
+  const trackedPathHints = useMemo(() => {
+    const byLabel = new Map<string, FactoryProjectOption[]>();
     for (const project of trackedProjects) {
-      if (seen.has(project.label)) duplicates.add(project.label);
-      seen.add(project.label);
+      const group = byLabel.get(project.label);
+      if (group) group.push(project);
+      else byLabel.set(project.label, [project]);
     }
-    return duplicates;
+    const hints = new Map<string, string>();
+    for (const group of byLabel.values()) {
+      if (group.length < 2) continue;
+      const byPath = factoryCheckoutPathHints(group.map((project) => project.path));
+      for (const project of group) hints.set(project.key, byPath.get(project.path)!);
+    }
+    return hints;
   }, [trackedProjects]);
 
+  // Factory re-renders on every pull request detail it reads, so sort only
+  // while the menu shows the lists.
   const sortedFilteredTracked = useMemo(
-    () => sortAndFilterFactoryScopeProjects({
+    () => !scopeOpen ? [] : sortAndFilterFactoryScopeProjects({
       projects: trackedProjects,
       query: filterQuery,
       projectReviewCounts,
@@ -211,11 +220,11 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
       projectLastActivityAt,
       recentProjectKeys,
     }),
-    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, trackedProjects],
+    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, scopeOpen, trackedProjects],
   );
 
   const sortedFilteredUntracked = useMemo(
-    () => sortAndFilterFactoryScopeProjects({
+    () => !scopeOpen ? [] : sortAndFilterFactoryScopeProjects({
       projects: untrackedRepositories.map((group) => group.project),
       query: filterQuery,
       projectReviewCounts,
@@ -229,13 +238,14 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
       projectLastActivityAt,
       projectReviewCounts,
       recentProjectKeys,
+      scopeOpen,
       untrackedRepositories,
       untrackedRepositoryByKey,
     ],
   );
 
   const sortedFilteredUntrackable = useMemo(
-    () => sortAndFilterFactoryScopeProjects({
+    () => !scopeOpen ? [] : sortAndFilterFactoryScopeProjects({
       projects: untrackableProjects,
       query: filterQuery,
       projectReviewCounts,
@@ -243,7 +253,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
       projectLastActivityAt,
       recentProjectKeys,
     }),
-    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, untrackableProjects],
+    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, scopeOpen, untrackableProjects],
   );
 
   const trimmedQuery = filterQuery.trim().toLowerCase();
@@ -386,9 +396,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   const count = projectItemCounts.get(project.key);
                   const readError = projectReadErrors?.get(project.key);
                   const checked = isProjectSelected(project.key);
-                  const pathHint = duplicateTrackedLabels.has(project.label)
-                    ? factoryCheckoutPathHint(project.path)
-                    : "";
+                  const pathHint = trackedPathHints.get(project.key) ?? "";
                   return (
                     <label key={project.key} className="factory-scope-row tooltip-target" data-tooltip={project.path}>
                       <input
