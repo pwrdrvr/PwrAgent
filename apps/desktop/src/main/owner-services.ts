@@ -93,7 +93,6 @@ import { disposeScheduledThreadActionService } from "./scheduled-actions/schedul
 import { disposeAppState, stopProfileRuntimeHeartbeatRefresh } from "./storage/desktop-state-lifecycle";
 import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
-  DesktopProviderModelDefaults,
   DesktopSettingsConfigPatch,
 } from "@pwragent/shared/contracts/settings";
 import { type OwnerHostServices, getOwnerHostServices, rendererSubscribers } from "./owner-host";
@@ -526,7 +525,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       if (!result.acquired) throw new Error(`Profile ${kind} lease is held by another runtime (${result.holder.instanceId}); stop that owner before starting Outpost.`);
     }
   }
-  const config = initializeDesktopConfigStore({ appVersion: host.application.getVersion() });
+  const launchpadStore = getDesktopOverlayStore();
+  const config = initializeDesktopConfigStore({
+    appVersion: host.application.getVersion(),
+    applyProviderModelDefaults: (previous, next) => launchpadStore.applyProviderModelDefaults(previous, next),
+  });
   if (host.runtimePolicy?.exclusiveProfileOwner && host.runtimePolicy.codexCommand) {
     await config.write({ onboarding: { completed: true }, models: { codex: { path: host.runtimePolicy.codexCommand } } }, ["onboarding", "models"]);
   }
@@ -2121,14 +2124,8 @@ wireOwnerRendererEvents();
     factoryAutopilot,
     factoryDeliveryLoop,
     prewarm: prewarmInitialThreadList,
-    onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
+    onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch) => {
       if (!isRunning()) return;
-      if (previousProviderDefaults) {
-        getDesktopOverlayStore().applyProviderModelDefaults(
-          previousProviderDefaults,
-          getDesktopSettingsService().resolveProviderModelDefaults(),
-        );
-      }
       // The registry observes the normalized provider domain, including
       // external file replacements. Await the same deduplicated invalidation
       // here so a direct Settings write cannot return ahead of its runtime

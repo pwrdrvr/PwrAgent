@@ -3946,9 +3946,16 @@ describe("bootstrapApp", async () => {
       (registerSettingsIpcHandlersMock.mock.calls[index][1] as { isOwnerRunning: () => boolean }).isOwnerRunning;
     const bootstrapRunning = settingsLifetime(0);
     expect(bootstrapRunning()).toBe(true);
+    const settingsWrites = Promise.withResolvers<void>();
+    disposeSettingsIpcHandlersMock.mockReturnValueOnce(settingsWrites.promise);
     const first = activate!({ profile: "default" });
+    await Promise.resolve();
+    expect(bootstrapRunning()).toBe(true);
+    expect(disposeSettingsIpcHandlersMock).toHaveBeenCalledTimes(1);
+    settingsWrites.resolve();
     await vi.waitFor(() => expect(currentMode).toBeNull());
     expect(bootstrapRunning()).toBe(false);
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledTimes(1);
     // Second concurrent call arrives while bootstrap teardown is still in flight
     // and isBootstrapProfile() returns false.
     const second = activate!({ profile: "default" });

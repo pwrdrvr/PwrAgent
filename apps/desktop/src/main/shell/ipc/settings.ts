@@ -45,7 +45,6 @@ import type {
   DesktopMessagingContactLookupRequest,
   DesktopMessagingContactLookupResponse,
   DesktopMessagingSettingsProjection,
-  DesktopProviderModelDefaults,
   DesktopSettingsConfigPatch,
   DesktopSettingsSecretName,
   DesktopSettingsSecretWriteResponse,
@@ -149,6 +148,8 @@ import {
   TOKEN_MISER_READ_USAGE_CHANNEL,
   SETTINGS_READ_BOOTSTRAP_CHANNEL,
   SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL,
+  SETTINGS_RECEIVING_FOLDER_CHANNEL,
+  SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL,
   SETTINGS_READ_MESSAGING_CHANNEL,
   SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL,
   SETTINGS_REPLACE_SECRET_CHANNEL,
@@ -1887,22 +1888,33 @@ function createProviderCatalogRefresh(
   });
 }
 
+const pendingSettingsWrites = new Set<Promise<unknown>>();
+
+async function trackSettingsWrite<T>(write: Promise<T>): Promise<T> {
+  pendingSettingsWrites.add(write);
+  try {
+    return await write;
+  } finally {
+    pendingSettingsWrites.delete(write);
+  }
+}
+
 export function registerSettingsIpcHandlers(
-  service?: DesktopSettingsService,
+  injectedService?: DesktopSettingsService,
   options?: {
     isOwnerRunning?: () => boolean;
-    onConfigPatchWritten?: (
-      patch: DesktopSettingsConfigPatch,
-      previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>,
-    ) => void | Promise<void>;
+    onConfigPatchWritten?: (patch: DesktopSettingsConfigPatch) => void | Promise<void>;
   },
 ): void {
   const isOwnerRunning = options?.isOwnerRunning ?? (() => true);
+  const service = getService(injectedService);
+  const messagingStateForReply = (atAdmission: ReturnType<typeof readMessagingRuntimeState>) =>
+    isOwnerRunning() ? readMessagingRuntimeState() : atAdmission;
   registerReceivingFolderIpc();
-  registerWorktreeFolderIpc(() => getService(service).resolveWorktreeFolder());
+  registerWorktreeFolderIpc(() => service.resolveWorktreeFolder());
   disposeAntigravitySetup?.();
   disposeAntigravitySetup = registerAntigravitySetupIpc({
-    refresh: (probeCapabilities, installedCommand) => refreshAntigravitySetup(getService(service), probeCapabilities, installedCommand),
+    refresh: (probeCapabilities, installedCommand) => refreshAntigravitySetup(service, probeCapabilities, installedCommand),
     readBillingStatus: () => {
       const record = new AcpAgentService().getInstalledAgent("acp:antigravity");
       return getAntigravityBillingDetector().getStatus({
@@ -1912,15 +1924,14 @@ export function registerSettingsIpcHandlers(
       });
     },
     refreshBillingStatus: async (signal) => {
-      const settingsService = getService(service);
       const store = new AcpAgentService();
       let record = store.getInstalledAgent("acp:antigravity");
       let launch = record?.launchDescriptor;
       if (!launch) {
-        launch = await refreshAntigravitySetup(settingsService, false).catch(() => undefined);
+        launch = await refreshAntigravitySetup(service, false).catch(() => undefined);
         record = store.getInstalledAgent("acp:antigravity");
       }
-      const env = await settingsService.resolveTerminalSpawnEnvAsync().catch(() => process.env);
+      const env = await service.resolveTerminalSpawnEnvAsync().catch(() => process.env);
       return await getAntigravityBillingDetector().refresh({
         launch,
         env,
@@ -1941,11 +1952,11 @@ export function registerSettingsIpcHandlers(
   });
   disposeGrokSetup?.();
   disposeGrokSetup = registerGrokSetupIpc({
-    refresh: (probeCapabilities) => refreshGrokSetup(getService(service), probeCapabilities),
+    refresh: (probeCapabilities) => refreshGrokSetup(service, probeCapabilities),
     updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
     externalUpdate: {
       readTarget: () => externalGrokTarget(new AcpAgentService().getInstalledAgent("acp:grok")),
-      resolveEnv: async () => await getService(service).resolveTerminalSpawnEnvAsync()
+      resolveEnv: async () => await service.resolveTerminalSpawnEnvAsync()
         .catch(() => process.env),
       record: (target, result) => {
         const store = new AcpAgentService();
@@ -2065,12 +2076,12 @@ export function registerSettingsIpcHandlers(
 
   ipcMain.removeHandler(TOKEN_MISER_READ_USAGE_CHANNEL);
   ipcMain.handle(TOKEN_MISER_READ_USAGE_CHANNEL, async () =>
-    await getService(service).readTokenMiserUsage(),
+    await service.readTokenMiserUsage(),
   );
 
   ipcMain.removeHandler(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL);
   ipcMain.handle(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL, async () =>
-    await discoverGithubEnterpriseAccounts(getService(service).resolveGhCommandPreference()),
+    await discoverGithubEnterpriseAccounts(service.resolveGhCommandPreference()),
   );
 
   ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
@@ -2095,8 +2106,8 @@ export function registerSettingsIpcHandlers(
           // Reading settings can outlive its window and the owner that admitted it.
           const runtimeState = readMessagingRuntimeState();
           const snapshot = applyRuntimeMessagingSnapshot(
-            await getService(service).readSettingsProjection(),
-            runtimeState,
+            await service.readSettingsProjection(),
+            messagingStateForReply(runtimeState),
           );
           return { snapshot };
         },
@@ -2140,8 +2151,8 @@ export function registerSettingsIpcHandlers(
       const runtimeState = readMessagingRuntimeState();
       return {
         snapshot: applyRuntimeMessagingProjection(
-          await getService(service).readMessagingProjection(),
-          runtimeState,
+          await service.readMessagingProjection(),
+          messagingStateForReply(runtimeState),
         ),
       };
     },
@@ -2152,7 +2163,7 @@ export function registerSettingsIpcHandlers(
     SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL,
     (): ReadDesktopFullAccessPolicyResponse => ({
       fullAccessRiskWarningDismissed:
-        getService(service).readFullAccessRiskWarningDismissed(),
+        service.readFullAccessRiskWarningDismissed(),
     }),
   );
 
@@ -2163,7 +2174,6 @@ export function registerSettingsIpcHandlers(
       _event,
       request: WriteDesktopSettingsConfigRequest,
     ): Promise<DesktopSettingsWriteResponse> => {
-      const activeService = getService(service);
       if (request.patch.messaging?.telegram?.connections !== undefined) {
         throw new Error("Use Telegram connection setup to change these settings.");
       }
@@ -2173,9 +2183,6 @@ export function registerSettingsIpcHandlers(
         delete request.patch.applications.git.managed;
         delete request.patch.applications.git.managedPrevious;
       }
-      const previousProviderDefaults = request.patch.models?.providerDefaults !== undefined
-        ? activeService.resolveProviderModelDefaults()
-        : undefined;
       const discoveryPermit = (
         request.patch.models?.codex?.path !== undefined
         || request.patch.models?.codex?.managedBuilds !== undefined
@@ -2185,12 +2192,9 @@ export function registerSettingsIpcHandlers(
         ? issueProviderDiscoveryPermit("settings-user-action")
         : undefined;
       const runtimeState = readMessagingRuntimeState();
-      const update = await activeService.writeConfigPatchTargeted(
-        request.patch,
-        discoveryPermit,
-      );
+      const update = await trackSettingsWrite(service.writeConfigPatchTargeted(request.patch, discoveryPermit));
       if (isOwnerRunning()) {
-        await options?.onConfigPatchWritten?.(request.patch, previousProviderDefaults);
+        await options?.onConfigPatchWritten?.(request.patch);
       }
       const messagingChanged = messagingPatchTouchesRuntime(request.patch);
       if (isOwnerRunning()) {
@@ -2203,17 +2207,12 @@ export function registerSettingsIpcHandlers(
         ) {
           clearGitHubRemoteCache();
         }
-        if (service && messagingChanged) await applyLatestMessagingRuntimeConfig(activeService);
+        if (injectedService && messagingChanged) await applyLatestMessagingRuntimeConfig(service);
       }
-      const snapshot = await activeService.readSettingsProjection();
-      // A messaging write can change its own effective state. Only sample the
-      // result from the owner that accepted the write, while it is still live.
-      const responseState = messagingChanged && isOwnerRunning()
-        ? readMessagingRuntimeState()
-        : runtimeState;
+      const snapshot = await service.readSettingsProjection();
       return {
         update,
-        snapshot: applyRuntimeMessagingSnapshot(snapshot, responseState),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)),
       };
     },
   );
@@ -2225,13 +2224,9 @@ export function registerSettingsIpcHandlers(
       _event,
       request: ReplaceDesktopSettingsSecretRequest,
     ): Promise<DesktopSettingsSecretWriteResponse> => {
-      const activeService = getService(service);
-      const state = await activeService.replaceSecret(
-        request.secret,
-        request.value,
-      );
-      if (messagingSecretTouchesRuntime(request.secret)) {
-        await applyLatestMessagingRuntimeConfig(activeService);
+      const state = await trackSettingsWrite(service.replaceSecret(request.secret, request.value));
+      if (isOwnerRunning() && messagingSecretTouchesRuntime(request.secret)) {
+        await applyLatestMessagingRuntimeConfig(service);
       }
       return { secret: request.secret, state };
     },
@@ -2244,10 +2239,9 @@ export function registerSettingsIpcHandlers(
       _event,
       request: ClearDesktopSettingsSecretRequest,
     ): Promise<DesktopSettingsSecretWriteResponse> => {
-      const activeService = getService(service);
-      const state = await activeService.clearSecret(request.secret);
-      if (messagingSecretTouchesRuntime(request.secret)) {
-        await applyLatestMessagingRuntimeConfig(activeService);
+      const state = await trackSettingsWrite(service.clearSecret(request.secret));
+      if (isOwnerRunning() && messagingSecretTouchesRuntime(request.secret)) {
+        await applyLatestMessagingRuntimeConfig(service);
       }
       return { secret: request.secret, state };
     },
@@ -2257,42 +2251,42 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     SETTINGS_API_KEY_CREATE_CHANNEL,
     async (_event, request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
-      await getService(service).createApiKey(request),
+      await service.createApiKey(request),
   );
 
   ipcMain.removeHandler(SETTINGS_API_KEY_UPDATE_CHANNEL);
   ipcMain.handle(
     SETTINGS_API_KEY_UPDATE_CHANNEL,
     async (_event, request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
-      await getService(service).updateApiKey(request),
+      await service.updateApiKey(request),
   );
 
   ipcMain.removeHandler(SETTINGS_API_KEY_ROTATE_CHANNEL);
   ipcMain.handle(
     SETTINGS_API_KEY_ROTATE_CHANNEL,
     async (_event, request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
-      await getService(service).rotateApiKey(request),
+      await service.rotateApiKey(request),
   );
 
   ipcMain.removeHandler(SETTINGS_API_KEY_DELETE_CHANNEL);
   ipcMain.handle(
     SETTINGS_API_KEY_DELETE_CHANNEL,
     async (_event, request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> =>
-      await getService(service).deleteApiKey(request),
+      await service.deleteApiKey(request),
   );
 
   ipcMain.removeHandler(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL);
   ipcMain.handle(
     SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
     async (_event, request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> =>
-      await getService(service).promoteLegacyApiKey(request),
+      await service.promoteLegacyApiKey(request),
   );
 
   ipcMain.removeHandler(SETTINGS_API_KEY_TEST_CHANNEL);
   ipcMain.handle(
     SETTINGS_API_KEY_TEST_CHANNEL,
     async (_event, request: TestApiKeyRequest): Promise<TestApiKeyResponse> =>
-      await getService(service).testApiKey(request),
+      await service.testApiKey(request),
   );
 
   ipcMain.removeHandler(SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL);
@@ -2302,8 +2296,7 @@ export function registerSettingsIpcHandlers(
       _event,
       request: SetCodexModelProviderApiKeyRequest,
     ): Promise<SetCodexModelProviderApiKeyResponse> => {
-      const activeService = getService(service);
-      await activeService.setCodexModelProviderApiKey(request.providerId, request.apiKey);
+      await service.setCodexModelProviderApiKey(request.providerId, request.apiKey);
       return { providerId: request.providerId, hasApiKey: Boolean(request.apiKey?.trim()) };
     },
   );
@@ -2315,17 +2308,16 @@ export function registerSettingsIpcHandlers(
       _event,
       request: TestCodexModelProviderRequest,
     ): Promise<CodexModelProviderTestResult> => {
-      const activeService = getService(service);
       // Validate the draft exactly as a save would, so a test cannot reach a
       // URL that Settings would refuse to store.
       const [provider] = validateCodexModelProviders([request.provider]);
       // A stored key goes only to the URL it was saved with. A draft that
       // points somewhere else must bring its own key or select an eligible named key.
-      const saved = activeService.resolveCodexModelProviders()
+      const saved = service.resolveCodexModelProviders()
         .find((entry) => entry.id === provider.id);
       const namedKeyId = request.apiKeyId ?? provider.apiKeyId;
       const fromNamedKey = namedKeyId
-        ? await activeService.resolveNamedApiKeyById(
+        ? await service.resolveNamedApiKeyById(
             namedKeyId,
             "codex_model_provider",
             provider.baseUrl,
@@ -2334,13 +2326,13 @@ export function registerSettingsIpcHandlers(
       const apiKey = request.apiKey?.trim()
         || fromNamedKey
         || (!namedKeyId && !saved?.apiKeyId && request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
-          ? (await activeService.resolveCodexModelProviderKeys())[provider.id]
+          ? (await service.resolveCodexModelProviderKeys())[provider.id]
           : undefined);
       return await new CodexModelProviderCatalog({
         resolveProviders: () => [provider],
         resolveKeys: async () => (apiKey ? { [provider.id]: apiKey } : {}),
         verifyPortable: async (draft, key) => await verifyPortableProvider(draft, key,
-          await resolveCodexCommandForProfileWorkflow(activeService)),
+          await resolveCodexCommandForProfileWorkflow(service)),
       }).test(provider, apiKey);
     },
   );
@@ -2355,7 +2347,7 @@ export function registerSettingsIpcHandlers(
       const providerIds = Array.isArray(request?.providerIds)
         ? request.providerIds.filter((id): id is string => typeof id === "string")
         : undefined;
-      await getService(service).refreshCodexModelProviderCatalogs(providerIds);
+      await service.refreshCodexModelProviderCatalogs(providerIds);
     },
   );
 
@@ -2366,7 +2358,7 @@ export function registerSettingsIpcHandlers(
       // Main picks the Codex homes. The request names no path, so a
       // renderer cannot use this to read an arbitrary file.
       await scanCodexModelProviderImports(
-        codexConfigHomesFromProfiles(getService(service).readCodexProfiles()),
+        codexConfigHomesFromProfiles(service.readCodexProfiles()),
       ),
   );
 
@@ -2376,7 +2368,7 @@ export function registerSettingsIpcHandlers(
     async (event) =>
       isFederationWindowWebContents(event?.sender)
         ? undefined
-        : await getService(service).readManagedCodexTrackTags(),
+        : await service.readManagedCodexTrackTags(),
   );
 
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL);
@@ -2396,15 +2388,11 @@ export function registerSettingsIpcHandlers(
           "Codex discovery requires a Settings or setup user-action intent.",
         );
       }
-      const activeService = getService(service);
-      const before = activeService.readSelectedCodexSelection?.();
+      const before = service.readSelectedCodexSelection?.();
       const runtimeState = readMessagingRuntimeState();
-      const snapshot = applyRuntimeMessagingSnapshot(
-        await activeService.refreshCodexDiscovery(
-          issueProviderDiscoveryPermit(request.discoveryIntent),
-          { installOpenAiCodex: request.installOpenAiCodex === true },
-        ),
-        runtimeState,
+      const snapshot = await service.refreshCodexDiscovery(
+        issueProviderDiscoveryPermit(request.discoveryIntent),
+        { installOpenAiCodex: request.installOpenAiCodex === true },
       );
       const after = selectedCodexSelectionFromSnapshot(snapshot);
       const discoveryErroredWithoutSelection =
@@ -2420,7 +2408,7 @@ export function registerSettingsIpcHandlers(
           codex: true,
         });
       }
-      return { snapshot };
+      return { snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)) };
     },
   );
 
@@ -2452,7 +2440,7 @@ export function registerSettingsIpcHandlers(
       const generation = beginCodexProfileLogin(profile);
       try {
         const command = await resolveCodexCommandForProfileWorkflow(
-          getService(service),
+          service,
         );
         const manager = attachCodexLoginManager(profile, generation);
         if (!manager) {
@@ -2484,7 +2472,7 @@ export function registerSettingsIpcHandlers(
         }
         if (login.authenticated && (codexAuthState.isBlocked(codexHome)
           || pendingCodexProviderRecovery.has(codexHome.replace(/\\/g, "/")))) {
-          const status = await checkCodexProfileAuthStatus(getService(service), { profile });
+          const status = await checkCodexProfileAuthStatus(service, { profile });
           return { ...login, authenticated: status.authenticated, detail: status.detail };
         }
         return login;
@@ -2542,7 +2530,7 @@ export function registerSettingsIpcHandlers(
       _event,
       request: CheckDesktopCodexAuthProfileStatusRequest,
     ): Promise<CheckDesktopCodexAuthProfileStatusResponse> => {
-      const status = await checkCodexProfileAuthStatus(getService(service), request);
+      const status = await checkCodexProfileAuthStatus(service, request);
       if (status.authenticated) {
         cancelCodexProfileLogin(status.profile);
       }
@@ -2564,7 +2552,7 @@ export function registerSettingsIpcHandlers(
         return await recentProjectDiscoveryRuns.run(
           owner,
           request.part ?? "all",
-          async (signal) => await discoverRecentProjectsForOnboarding(getService(service), request, signal),
+          async (signal) => await discoverRecentProjectsForOnboarding(service, request, signal),
         );
       } finally {
         event.sender.removeListener("destroyed", cancel);
@@ -2712,8 +2700,8 @@ export function registerSettingsIpcHandlers(
     SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
     async (): Promise<ReadDesktopSettingsResponse> => {
       const runtimeState = readMessagingRuntimeState();
-      const snapshot = await getService(service).refreshGitDiscovery();
-      return { snapshot: applyRuntimeMessagingSnapshot(snapshot, runtimeState) };
+      const snapshot = await service.refreshGitDiscovery();
+      return { snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)) };
     },
   );
 
@@ -2722,9 +2710,9 @@ export function registerSettingsIpcHandlers(
     SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
     async (_event, request: ManagedGitActionRequest): Promise<ManagedGitActionResponse> => {
       const runtimeState = readMessagingRuntimeState();
-      const { snapshot, error } = await getService(service).managedGitAction(request);
+      const { snapshot, error } = await service.managedGitAction(request);
       return {
-        snapshot: applyRuntimeMessagingSnapshot(snapshot, runtimeState),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)),
         ...(error ? { error } : {}),
       };
     },
@@ -2761,7 +2749,7 @@ export function registerSettingsIpcHandlers(
       import("../../messaging/line-rich-menu-setup"),
       import("@pwragent/messaging-provider-line/rich-menu.png?asset"),
     ]);
-    return await runLineRichMenuSetup(getService(service).resolveLineChannelAccessTokenSync(), request, imagePath);
+    return await runLineRichMenuSetup(service.resolveLineChannelAccessTokenSync(), request, imagePath);
   });
 
   ipcMain.removeHandler(SETTINGS_LIST_DECISION_MODELS_CHANNEL);
@@ -2772,10 +2760,9 @@ export function registerSettingsIpcHandlers(
         ? request.provider
         : undefined;
       if (!provider) return { ok: false, detail: "Unknown decision provider." };
-      const settings = getService(service);
       return await listDecisionModels(provider, {
-        settings: settings.resolveDecisionModelSettings(),
-        apiKey: await settings.resolveDecisionApiKey(provider),
+        settings: service.resolveDecisionModelSettings(),
+        apiKey: await service.resolveDecisionApiKey(provider),
       });
     },
   );
@@ -2837,7 +2824,7 @@ export function registerSettingsIpcHandlers(
       const slackProvider = await import("@pwragent/messaging-provider-slack");
       // The token stays in main; only the app ID it carries reaches the URL.
       const target = slackProvider.buildSlackAppSettingsUrl(
-        getService(service).resolveSlackAppTokenSync(),
+        service.resolveSlackAppTokenSync(),
       );
       if (!isSafeExternalOpenUrl(target.url)) {
         throw new Error("Refused to open an unsafe Slack app URL.");
@@ -2850,18 +2837,17 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     SETTINGS_OPEN_SLACK_APP_MESSAGES_CHANNEL,
     async (): Promise<OpenSlackAppMessagesResponse> => {
-      const settings = getService(service);
       const slackProvider = await import("@pwragent/messaging-provider-slack");
       // Tokens stay in main; only the IDs they lead to reach the URL.
       const appId = slackProvider.slackAppIdFromAppToken(
-        settings.resolveSlackAppTokenSync(),
+        service.resolveSlackAppTokenSync(),
       );
       if (!appId) {
         throw new Error(
           "Save the App-Level Token first. PwrAgent reads your app's ID from it.",
         );
       }
-      const botToken = settings.resolveSlackBotTokenSync();
+      const botToken = service.resolveSlackBotTokenSync();
       const teamId = botToken
         ? await slackProvider.readSlackTeamId(botToken)
         : undefined;
@@ -2899,7 +2885,7 @@ export function registerSettingsIpcHandlers(
       request: ListDiscordThreadPermissionChannelsRequest,
     ): Promise<ListDiscordThreadPermissionChannelsResponse> => {
       const config = await loadDesktopMessagingConfigFromSettings(
-        getService(service),
+        service,
         process.env,
       );
       const discordProvider = await import("@pwragent/messaging-provider-discord");
@@ -2918,7 +2904,7 @@ export function registerSettingsIpcHandlers(
       request: InspectDiscordThreadPermissionsRequest,
     ): Promise<InspectDiscordThreadPermissionsResponse> => {
       const config = await loadDesktopMessagingConfigFromSettings(
-        getService(service),
+        service,
         process.env,
       );
       const discordProvider = await import("@pwragent/messaging-provider-discord");
@@ -2938,7 +2924,7 @@ export function registerSettingsIpcHandlers(
       request: OpenDiscordThreadPermissionRequest = {},
     ): Promise<OpenDiscordThreadPermissionResponse> => {
       const config = await loadDesktopMessagingConfigFromSettings(
-        getService(service),
+        service,
         process.env,
       );
       const discordProvider = await import("@pwragent/messaging-provider-discord");
@@ -2970,7 +2956,7 @@ export function registerSettingsIpcHandlers(
       _event,
       request: DesktopMessagingContactLookupRequest,
     ): Promise<DesktopMessagingContactLookupResponse> =>
-      await resolveMessagingContact(getService(service), request),
+      await resolveMessagingContact(service, request),
   );
 
   ipcMain.removeHandler(ONBOARDING_COMPLETE_CODEX_BOOTSTRAP_CHANNEL);
@@ -2980,18 +2966,17 @@ export function registerSettingsIpcHandlers(
       _event,
       request?: CompleteOnboardingCodexBootstrapRequest,
     ): Promise<CompleteOnboardingCodexBootstrapResponse> => {
-      const activeService = getService(service);
       const runtimeState = readMessagingRuntimeState();
       // Persist the wizard signal idempotently. The patch writer
       // skips the file write entirely when both values already match
       // what's on disk.
-      await activeService.writeConfigPatchTargeted({
+      await trackSettingsWrite(service.writeConfigPatchTargeted({
         onboarding: {
           completed: true,
           completedSource: "wizard",
         },
-      });
-      const snapshot = await activeService.readSettingsProjection();
+      }));
+      const snapshot = await service.readSettingsProjection();
       if (isOwnerRunning()) {
         await options?.onConfigPatchWritten?.({ onboarding: { completed: true, completedSource: "wizard" } });
       }
@@ -3023,14 +3008,14 @@ export function registerSettingsIpcHandlers(
       }
 
       return {
-        snapshot: applyRuntimeMessagingSnapshot(snapshot, runtimeState),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)),
         connectInitiated: shouldConnect,
       };
     },
   );
 }
 
-export function disposeSettingsIpcHandlers(): void {
+export async function disposeSettingsIpcHandlers(): Promise<void> {
   disposeAntigravitySetup?.();
   disposeAntigravitySetup = undefined;
   disposeGrokSetup?.();
@@ -3089,5 +3074,11 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_OPEN_DISCORD_THREAD_PERMISSION_CHANNEL);
   ipcMain.removeHandler(SETTINGS_RESOLVE_MESSAGING_CONTACT_CHANNEL);
   ipcMain.removeHandler(ONBOARDING_COMPLETE_CODEX_BOOTSTRAP_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_RECEIVING_FOLDER_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL);
+  ipcMain.removeHandler(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_MANAGED_GIT_ACTION_CHANNEL);
   disposeCredentialTester();
+  // Graduation waits here before closing the admitting profile's stores.
+  await Promise.allSettled(pendingSettingsWrites);
 }
