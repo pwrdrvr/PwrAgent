@@ -7259,6 +7259,7 @@ export class DesktopBackendRegistry {
   }
 
   async listSkills(params: {
+    refresh?: boolean;
     backend?: AppServerBackendKind;
     catalog?: AppServerListSkillsRequest["catalog"];
     cwd?: string;
@@ -7315,6 +7316,29 @@ export class DesktopBackendRegistry {
         }
         return { commands: commandSession.availableCommands, skills: [], ...(cwd ? { cwd: path.resolve(cwd) } : {}) };
       };
+
+      if (backend === "acp:grok" && session && params.catalog !== "commands") {
+        // Paths are specific to Grok's session. The repository command cache
+        // can contain commands observed in a sibling worktree.
+        let skills = session.availableSkills;
+        let error: string | undefined;
+        if (session.cwd && (skills === undefined || params.refresh)) {
+          try {
+            using lease = await this.acpBackend.acquireClientForSession(backend, session.sessionId);
+            skills = await lease.client.listGrokSkills?.(session.cwd, session.sessionId) ?? skills;
+          } catch (cause) {
+            error = cause instanceof Error ? cause.message : String(cause);
+          }
+        }
+        const commands = params.catalog === "skills" ? undefined
+          : session.availableCommands ?? (await readCommands()).commands;
+        return { data: [{
+          cwd: session.cwd,
+          skills: skills ?? [],
+          ...(commands ? { commands } : {}),
+          ...(error ? { errors: [error] } : {}),
+        }] };
+      }
 
       if (backend !== "acp:antigravity" || params.catalog === "commands") {
         return { data: [await readCommands()] };

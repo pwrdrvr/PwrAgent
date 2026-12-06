@@ -114,6 +114,7 @@ function classifySkillOriginCore(
     case "admin":
     case "claude-managed":
       return { kind: "admin", label: "Admin" };
+    case "grok-user":
     case "antigravity-user":
     case "claude-user":
       return { kind: "personal", label: "Personal" };

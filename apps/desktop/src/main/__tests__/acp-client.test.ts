@@ -3978,6 +3978,33 @@ describe("AcpAgentClient", () => {
     ]);
   });
 
+  it("replaces the Grok skill catalog with just the invocable files in each advertisement", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const initial = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const { sessionId } = initial;
+      const file = "/skills/release/SKILL.md";
+      const skill = {
+        name: "release", description: "Prepare a release",
+        _meta: { bareName: "release", qualifiedName: "user:release", scope: "user", path: file },
+      };
+      const workflow = { name: "deploy", _meta: { workflowPath: "/workflows/deploy.rhai" } };
+      for (const advertised of [[skill, workflow, { name: "compact" }], [workflow]]) {
+        transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: advertised });
+        await client.ensureSession(initial);
+        const session = store.getSession("acp:grok", sessionId);
+        expect(session?.availableCommands?.map(({ name }) => name)).toEqual(advertised.map(({ name }) => name));
+        expect(session?.availableSkills).toEqual(advertised.includes(skill)
+          ? [{ name: "release", description: "Prepare a release", scope: "grok-user", path: file, enabled: true }]
+          : []);
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("stores available command updates as session metadata", async () => {
     let now = 1000;
     const transport = new FakeAcpAgentTransport();

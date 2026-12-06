@@ -8707,6 +8707,7 @@ function localBackendOperations(
         })
         : await registry.listSkills({
           backend,
+          refresh: request.refresh,
           catalog: request.catalog,
           cwd: request.cwd,
           cwds: request.cwds,

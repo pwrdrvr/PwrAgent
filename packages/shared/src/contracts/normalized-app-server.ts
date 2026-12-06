@@ -2400,6 +2400,8 @@ export type PersistThreadUsageActivityResponse = {
 
 export type AppServerListSkillsRequest = {
   backend?: AppServerBackendKind;
+  /** Request a fresh provider skill listing when available. */
+  refresh?: boolean;
   /** Antigravity can read either catalog independently. Omit for both. */
   catalog?: "skills" | "commands";
   cwd?: string;
@@ -3505,6 +3507,8 @@ export type AppServerNotification =
       params: {
         threadId: string;
         commands: AppServerAvailableCommandSummary[];
+        /** Full skill replacement when the provider identifies skills in the advertisement. */
+        skills?: AppServerSkillSummary[];
         /** Workspace where this command list was observed, when known. */
         cwd?: string;
       };

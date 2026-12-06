@@ -364,6 +364,7 @@ export type AcpRuntimeClient = Pick<
       | "hasActiveTurns"
       | "hasOpenSessions"
       | "hasRetainableSessions"
+      | "listGrokSkills"
       | "listRewindPoints"
       | "offersThoughtLevel"
       | "ownsSession"
@@ -5142,6 +5143,7 @@ export class AcpBackendAdapter {
               params: {
                 threadId: sessionId,
                 commands: session?.availableCommands ?? [],
+                ...(session?.availableSkills ? { skills: session.availableSkills } : {}),
                 ...(cwd ? { cwd: path.resolve(cwd) } : {}),
               },
             },

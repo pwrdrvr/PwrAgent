@@ -12,6 +12,7 @@ import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools"
 import { ACP_AGENT_ELICITATION_META_KEY } from "@pwragent/shared/mcp-elicitation-purpose";
 import { buildAcpAgentInstructionBlock } from "../../shared/agent-instruction-delivery.js";
 import { isAcpCompactPromptBlocks, isAcpSlashCommandPrompt } from "./acp-compact";
+import { grokAdvertisedSkill, grokListedSkills } from "./grok-skills.js";
 import { extractAcpContentImageParts } from "./acp-tool-images.js";
 import { resolveAntigravitySandboxGitDirectories } from "./antigravity-sandbox-git-dirs.js";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args.js";
@@ -21,6 +22,7 @@ import type {
   AppServerMcpElicitationRequestNotification,
   AppServerMcpElicitationSchema,
   AppServerPendingRequestNotification,
+  AppServerSkillSummary,
   AppServerThreadMessageEntry,
   AppServerThreadReasoningEntry,
   AppServerThreadReplay,
@@ -205,6 +207,7 @@ const ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS = 2_147_483_647;
 const ACP_CONTROL_PROMPT_REQUEST_TIMEOUT_MS = 60 * 60_000;
 const ACP_TERMINAL_RESPONSE_GRACE_MS = 5_000;
 const ACP_PROVIDER_STATUS_REQUEST_TIMEOUT_MS = 20_000;
+const GROK_SKILLS_LIST_TIMEOUT_MS = 20_000;
 const ACP_REWIND_REQUEST_TIMEOUT_MS = 20_000;
 const ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS = 20_000;
 const ACP_MAX_OPEN_URL_ELICITATIONS = 64;
@@ -1221,6 +1224,21 @@ export class AcpAgentClient {
       sessionId: protocolSessionId,
       taskId: params.taskId,
     });
+  }
+
+  async listGrokSkills(cwd: string, sessionId: string): Promise<AppServerSkillSummary[] | undefined> {
+    try {
+      const result = await this.options.transport.request("_x.ai/skills/list", {
+        cwd,
+        sessionId: this.protocolSessionIdFor(sessionId),
+        refresh: true,
+      }, GROK_SKILLS_LIST_TIMEOUT_MS);
+      return grokListedSkills(result);
+    } catch (error) {
+      // Older builds may advertise commands without implementing the list extension.
+      if (error instanceof Error && error.message.startsWith("json-rpc error (-32601)")) return undefined;
+      throw error;
+    }
   }
 
   /** ACP v2 RPC: list configurable LLM providers (`providers/list`). */
@@ -4967,7 +4985,7 @@ export class AcpAgentClient {
     }
     this.options.store.upsertSession({
       ...metadata,
-      availableCommands: normalizeAvailableCommandsUpdate(
+      ...normalizeAvailableCommandsUpdate(
         update,
         this.options.backendId,
       ),
@@ -6199,7 +6217,7 @@ function readUpdateText(update: Record<string, unknown>): string | undefined {
 function normalizeAvailableCommandsUpdate(
   update: Record<string, unknown>,
   backend: AcpBackendId,
-): AppServerAvailableCommandSummary[] {
+): Pick<AcpSessionMetadata, "availableCommands" | "availableSkills"> {
   const rawCommands = Array.isArray(update.availableCommands)
     ? update.availableCommands
     : Array.isArray(update.available_commands)
@@ -6207,6 +6225,7 @@ function normalizeAvailableCommandsUpdate(
       : [];
   const commands = new Map<string, AppServerAvailableCommandSummary>();
 
+  const skills = backend === "acp:grok" ? new Map<string, AppServerSkillSummary>() : undefined;
   for (const rawCommand of rawCommands) {
     const command = asRecord(rawCommand);
     const name = readNonEmptyString(command, "name");
@@ -6218,6 +6237,10 @@ function normalizeAvailableCommandsUpdate(
     // ACP's command `input` is `{ hint }` (v2 adds `type: "text"`). Qwen
     // sends an empty hint for commands that take nothing.
     const argumentHint = readNonEmptyString(asRecord(command?.input), "hint");
+    if (skills && command) {
+      const skill = grokAdvertisedSkill(command);
+      if (skill?.path) skills.set(skill.path, skill);
+    }
     commands.set(name, {
       name,
       backend,
@@ -6229,7 +6252,10 @@ function normalizeAvailableCommandsUpdate(
     });
   }
 
-  return [...commands.values()];
+  return {
+    availableCommands: [...commands.values()],
+    ...(skills ? { availableSkills: [...skills.values()] } : {}),
+  };
 }
 
 function readNonEmptyString(

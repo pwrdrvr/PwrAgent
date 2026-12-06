@@ -26922,9 +26922,10 @@ describe("Composer", () => {
     })));
   });
 
-  it("inserts skill markdown from autocomplete and sends it through startTurn", async () => {
+  it.each(["codex", "acp:grok"] as const)("inserts skill markdown from autocomplete and sends it through %s startTurn", async (backend) => {
+    const path = backend === "acp:grok" ? "/repo/.grok/skills/frontend-design/SKILL.md" : "/repo/.codex/skills/frontend-design/SKILL.md";
     const startTurn = vi.fn(async () => ({
-      backend: "codex" as const,
+      backend,
       threadId: "thread-1",
       turnId: "turn-1",
     }));
@@ -26939,15 +26940,15 @@ describe("Composer", () => {
           {
             name: "frontend-design",
             description: "Design and verify renderer UI work.",
-            path: "/Users/fixture-user/.codex/skills/frontend-design/SKILL.md",
+            path,
             enabled: true,
           },
         ]}
         thread={{
           id: "thread-1",
-          title: "Build Codex client",
+          title: "Build client",
           titleSource: "explicit",
-          source: "codex",
+          source: backend,
           linkedDirectories: [],
           inbox: { inInbox: false },
         }}
@@ -26969,12 +26970,12 @@ describe("Composer", () => {
 
     await waitFor(() => {
       expect(startTurn).toHaveBeenCalledWith({
-        backend: "codex",
+        backend,
         threadId: "thread-1",
         input: [
           {
             type: "text",
-            text: "Use [$frontend-design](/Users/fixture-user/.codex/skills/frontend-design/SKILL.md)",
+            text: `Use [$frontend-design](${path})`,
           },
         ],
       });

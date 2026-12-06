@@ -3357,6 +3357,60 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("uses Grok's session advertisement for picker reads and its exact workspace for a rescan", async () => {
+    const backend = "acp:grok" as const;
+    const threadId = "grok-catalog";
+    const cwd = path.resolve("/worktrees/topic");
+    const file = path.join(cwd, ".grok", "skills", "release", "SKILL.md");
+    const skill = { name: "release", path: file, scope: "repo" };
+    const transport = new FakeAcpAgentTransport({
+      "session/new": { sessionId: threadId },
+      "_x.ai/skills/list": { result: { skills: [
+        { ...skill, enabled: true, user_invocable: true },
+        { ...skill, name: "model-only", user_invocable: false },
+        { ...skill, name: "disabled", enabled: false },
+      ] } },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    try {
+      await registry.startThread({ backend, cwd, executionMode: "default" });
+      const request = { backend, threadId, cwd: "/sibling-worktree", catalog: "skills" as const };
+      // Also covers stored sessions created before PwrAgent retained skill metadata.
+      expect((await registry.listSkills(request)).data[0]?.skills).toEqual([{ ...skill, enabled: true }]);
+      const advertised = { ...skill, name: "user-release" };
+      transport.emitSessionUpdate(threadId, {
+        sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "user-release", _meta: {
+          bareName: advertised.name, qualifiedName: "repo:user-release", path: file, scope: skill.scope,
+        } }, { name: "compact" }],
+      });
+      const entry = (await registry.listSkills({ ...request, catalog: undefined })).data[0];
+      expect(entry?.skills).toEqual([{ ...advertised, enabled: true }]);
+      expect(entry?.commands?.map(({ name }) => name)).toEqual(["user-release", "compact"]);
+      expect((await registry.listSkills({ ...request, refresh: true })).data[0]?.skills).toEqual([{ ...skill, enabled: true }]);
+      const listings = transport.requests.filter(({ method }) => method === "_x.ai/skills/list");
+      expect(listings.map(({ params }) => params)).toEqual([
+        { cwd, sessionId: threadId, refresh: true },
+        { cwd, sessionId: threadId, refresh: true },
+      ]);
+      vi.spyOn(transport, "request").mockRejectedValueOnce(new Error("Grok catalog unavailable"));
+      expect((await registry.listSkills({ ...request, catalog: undefined, refresh: true })).data[0]).toMatchObject({
+        skills: [{ ...advertised, enabled: true }],
+        commands: [{ name: "user-release" }, { name: "compact" }],
+        errors: ["Grok catalog unavailable"],
+      });
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("returns ACP provider commands from session metadata", async () => {
     const session: AcpSessionMetadata = {
       backendId: "acp:kimi",

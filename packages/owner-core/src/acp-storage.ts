@@ -1,6 +1,7 @@
 import type {
   AcpBackendId,
   AppServerAvailableCommandSummary,
+  AppServerSkillSummary,
   AppServerThreadTitleSource,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -39,6 +40,8 @@ export type AcpSessionMetadata = {
   approvalPolicy?: "deny-all";
   acpRuntime?: BackendAcpSessionRuntimeState;
   availableCommands?: AppServerAvailableCommandSummary[];
+  /** Grok’s invocable skills from this session’s most recent command advertisement. */
+  availableSkills?: AppServerSkillSummary[];
   status: "active" | "idle" | "failed" | "unknown";
   hidden?: boolean;
   hasConversationHistory?: boolean;

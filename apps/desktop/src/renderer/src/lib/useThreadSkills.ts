@@ -200,6 +200,7 @@ export function useThreadSkills(params: {
       try {
         const response = await desktopApi.listSkills({
           backend: skillTarget.backend,
+          ...(skillTarget.backend === "acp:grok" && skillTarget.threadId && options.force ? { refresh: true } : {}),
           ...(skillTarget.backend === "acp:antigravity"
             ? { catalog: options.commandsOnly ? "commands" : "skills" }
             : {}),
@@ -218,7 +219,7 @@ export function useThreadSkills(params: {
         commitState((current) => ({
           ...current,
           [key]: {
-            error: undefined,
+            error: skillTarget.backend === "acp:grok" ? response.data.find((entry) => entry.errors?.length)?.errors?.[0] : undefined,
             loadedAt: now(),
             loading: false,
             response,
@@ -298,7 +299,11 @@ export function useThreadSkills(params: {
       // loaded, a commands-only entry would pass for the whole list and keep
       // the picker from asking; the next load reads the catalog this update
       // came from. Leaving the version alone keeps a load in flight.
-      if (backend === "claude" && !stateByThreadKeyRef.current[commandKey]?.response) {
+      const advertisedSkills = backend === "acp:grok" && Array.isArray(event.notification.params.skills)
+        ? event.notification.params.skills as AppServerSkillSummary[]
+        : undefined;
+      if ((backend === "claude" || (backend === "acp:grok" && !advertisedSkills))
+        && !stateByThreadKeyRef.current[commandKey]?.response) {
         return;
       }
       requestVersionsRef.current[commandKey] =
@@ -315,9 +320,9 @@ export function useThreadSkills(params: {
               {
                 ...(typeof cwd === "string" ? { cwd } : {}),
                 commands,
-                // The update carries commands only. A backend that lists its
-                // skills beside them (Claude) keeps the ones already loaded.
-                skills: current[commandKey]?.response?.data.flatMap((entry) => entry.skills) ?? [],
+                // Grok replaces both catalogs together. A commands-only
+                // notification (e.g. Claude) preserves the known skills.
+                skills: advertisedSkills ?? current[commandKey]?.response?.data.flatMap((entry) => entry.skills) ?? [],
               },
             ],
           },

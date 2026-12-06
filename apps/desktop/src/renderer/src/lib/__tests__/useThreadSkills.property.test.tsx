@@ -314,6 +314,38 @@ it.each([
   }
 });
 
+it("keeps the latest Grok advertisement when an older refresh resolves, including an empty replacement", async () => {
+  const thread: NavigationThreadSummary = {
+    id: "grok-session", source: "acp:grok", title: "Release", titleSource: "explicit",
+    inbox: { inInbox: false }, linkedDirectories: [],
+  };
+  const skill = { name: "release", path: "/skills/release/SKILL.md" };
+  const stale = { backend: "acp:grok" as const, fetchedAt: 1, data: [{ skills: [] }] };
+  let finish!: (value: typeof stale) => void;
+  const listSkills = vi.fn(() => new Promise<typeof stale>((resolve) => { finish = resolve; }));
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = { listSkills, onAgentEvent: (listener) => { emit = listener; return () => {}; } };
+  const { result, unmount } = renderHook(() => useThreadSkills({ thread, desktopApi }));
+  const advertise = (skills: typeof skill[]) => emit({
+    backend: "acp:grok", notification: {
+      method: "thread/availableCommands/updated", params: { threadId: thread.id, commands: [{ name: "compact" }], skills },
+    },
+  });
+  try {
+    let request!: Promise<void>;
+    await act(async () => { request = result.current.ensureLoaded({ force: true }); });
+    await act(async () => { advertise([skill]); });
+    await act(async () => { finish(stale); await request; await result.current.ensureLoaded(); });
+    expect(result.current.skills.map(({ path }) => path)).toEqual([skill.path]);
+    expect(result.current.providerCommands.map(({ name }) => name)).toEqual(["compact"]);
+    expect(listSkills).toHaveBeenCalledTimes(1);
+    await act(async () => { advertise([]); });
+    expect(result.current.skills).toEqual([]);
+  } finally {
+    unmount();
+  }
+});
+
 it("loads Antigravity skills while an unopened launchpad's slash-command probe is pending", async () => {
   const draft = { ...launchpad(0, false), backend: "acp:antigravity" as const };
   const skill = { name: "prepare", path: "/project-0/.agents/skills/prepare/SKILL.md" };
