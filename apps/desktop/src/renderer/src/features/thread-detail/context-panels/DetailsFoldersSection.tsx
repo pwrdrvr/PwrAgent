@@ -601,6 +601,8 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
                 pr={pr}
                 showRepoPrefix={needsRepoPrefix(props.thread, pr, props.thread.prs ?? [])}
                 cardPlacement="inline"
+                // The card sits partly outside an unpinned rail.
+                onCardOpenChange={props.onPortaledInteractionChange}
                 onOpen={openExternalUrl}
               />
               <span className="details-row__text">

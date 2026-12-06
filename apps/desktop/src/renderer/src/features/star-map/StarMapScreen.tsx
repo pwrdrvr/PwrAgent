@@ -6321,8 +6321,10 @@ export function StarMapScreen(props: StarMapScreenProps) {
           if (jumpOpen) return;
           // A card's enterable PR card portals to document.body: it is in
           // this React tree but not in the map. Its Escape closes that
-          // card only.
+          // card only, and so does Escape on the chip whose card is open,
+          // which is how the keyboard reaches it.
           if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
+          if (event.target instanceof Element && event.target.closest("[data-pr-chip][aria-describedby]")) return;
           event.stopPropagation();
           // Escape unwinds the selection; with nothing left to drop it
           // deliberately does nothing. The map lives in its own OS window

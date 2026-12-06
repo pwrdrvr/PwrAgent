@@ -771,5 +771,13 @@ describe("star map selection in the projects lens", () => {
 
     await act(async () => {});
     expect(selectedShells()).toHaveLength(before);
+
+    // The keyboard opens the card by focusing the chip, which is inside the
+    // map; Escape there closes the card and keeps the selection too.
+    fireEvent.focus(chip);
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).not.toBeNull());
+    fireEvent.keyDown(chip, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).toBeNull());
+    expect(selectedShells()).toHaveLength(before);
   });
 });

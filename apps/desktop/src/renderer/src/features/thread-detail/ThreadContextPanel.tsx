@@ -1277,6 +1277,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
               onRefreshNavigation={props.onRefreshNavigation}
               onSetThreadPrAutoDispatch={props.onSetThreadPrAutoDispatch}
               thread={thread}
+              onPortaledInteractionChange={handlePortaledInteractionChange}
             />
             <div data-details-section="activity">
               <PrActivityPanel
