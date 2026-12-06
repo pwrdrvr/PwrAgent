@@ -1,9 +1,18 @@
-import { createContext, useContext, type ComponentProps } from "react";
+import { createContext, useContext, type ComponentProps, type ContextType } from "react";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { ThreadIcon } from "../../icons";
-import { prStackTimeLabel } from "../pr-status/pr-rollup";
-import { isPrStatusUnknown, prStatusLabel, resolveLifecycleState, resolvePrChipPresentation } from "../pr-status/pr-chip-state";
+import { PrChipDraftBar, PrChipFace } from "../pr-status/PrChipFace";
+import { prNumberLabel, prStackTimeLabel } from "../pr-status/pr-rollup";
+import {
+  isPrStatusUnknown,
+  prChipModifierClasses,
+  prStatusLabel,
+  resolveLifecycleState,
+  resolvePrChipPresentation,
+  resolvePrChipQueueBadge,
+} from "../pr-status/pr-chip-state";
+import type { PopoverRowCard } from "../pr-status/usePopoverRowCard";
 import { describeStackLayerHealth, knownPrStatus, reconcileStackMerge, stackLayerReadiness, stackRepository, stackThreadKey } from "./stack-pr-data";
 
 export const StackNavigationContext = createContext<{
@@ -85,26 +94,65 @@ function readLayerPr(stack: StackSummary, layer: StackLayer, candidates: readonl
   } satisfies PrSummary;
 }
 
+/**
+ * The layer's PR chip, as the `+N PRs` list draws it. It is a pointer
+ * shortcut beside the row's button, not a second control: the row's button
+ * opens the PR, and resting on the row shows its card.
+ */
+function LayerChip({ pr }: { pr: PrSummary }) {
+  const presentation = resolvePrChipPresentation(pr);
+  return (
+    <span aria-hidden="true" className={["pr-chip", "stack-display__chip", ...prChipModifierClasses(presentation)].join(" ")}>
+      <PrChipFace label={prNumberLabel(pr, false)} repoPrefix="" pulse={presentation.hasFailingChecksStillRunning}
+        queueBadge={resolvePrChipQueueBadge(pr)} watchingCi={false} hideDot />
+      {presentation.isDraft ? <PrChipDraftBar /> : null}
+    </span>
+  );
+}
+
 function layerStatus(pr: PrSummary | undefined) {
   if (!pr) return undefined;
   if (resolveLifecycleState(pr) === "merged") return prStackTimeLabel(pr) ?? "merged";
   return knownPrStatus(prStatusLabel(pr));
 }
 
-export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen }: {
+/** Every layer's PR, as its row shows it. */
+export function stackLayerPrs(stack: StackSummary, thread: NavigationThreadSummary, navigation?: StackNavigation) {
+  const thisThreadKey = stackThreadKey(thread);
+  return stack.layers.map((layer) => {
+    const other = layer.thread?.key !== thisThreadKey ? layer.thread : undefined;
+    const owner = other && navigation?.findThread(thread, other.key);
+    return readLayerPr(stack, layer, [...(owner?.prs ?? []), ...(thread.prs ?? [])]);
+  });
+}
+
+type StackNavigation = NonNullable<ContextType<typeof StackNavigationContext>>;
+
+export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowCard }: {
   stack: StackSummary;
   thread: NavigationThreadSummary;
   /** Set for one PR's popover, absent when the rail marks every attached layer. */
   currentPr?: PrSummary;
   onOpen: (url: string) => void;
   onThreadOpen?: () => void;
+  /**
+   * The popover's layers wear their PR chips, and resting on a layer or
+   * focusing it shows its PR's card. The position then leads the metadata,
+   * as it does in the `+N PRs` list.
+   */
+  rowCard?: PopoverRowCard;
 }) {
   const navigation = useContext(StackNavigationContext);
   const thisThreadKey = stackThreadKey(thread);
+  const layerPrs = stackLayerPrs(stack, thread, navigation);
   return (
     <>
       <StackHeading count={stack.layers.length} trunk={stack.trunk} inferred={stack.inferred} />
-      <ol className="stack-display__list" reversed>
+      {/* A scrolled list moves the row out from under its card. */}
+      <ol className="stack-display__list" reversed onScroll={rowCard ? () => {
+        rowCard.forgetCrossedRow();
+        rowCard.hide();
+      } : undefined}>
         {stack.layers.toReversed().map((layer, index) => {
           const layerPosition = stack.layers.length - index;
           const other = layer.thread?.key !== thisThreadKey ? layer.thread : undefined;
@@ -113,18 +161,26 @@ export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen }: {
             ? layer.thread?.key === thisThreadKey || thread.prs?.some((pr) =>
               pr.number === layer.pullRequest?.number && stackRepository(pr) === stack.repository)
             : stackRepository(currentPr) === stack.repository && currentPr.number === layer.pullRequest?.number;
-          const pr = readLayerPr(stack, layer, [...(owner?.prs ?? []), ...(thread.prs ?? [])]);
+          const pr = layerPrs[layerPosition - 1];
           const title = pr?.title?.trim() || layer.pullRequest?.title?.trim() || layer.branch;
-          const prefix = layer.pullRequest ? `#${layer.pullRequest.number}` : "no PR yet";
+          const position = `${layerPosition}/${stack.layers.length}`;
+          const number = layer.pullRequest ? `#${layer.pullRequest.number}` : "no PR yet";
+          const prefix = !rowCard ? number : pr ? position : `${position} · ${number}`;
+          const chip = rowCard && pr ? <LayerChip pr={pr} /> : null;
           const { label: health, stale } = describeStackLayerHealth(layer, pr);
           const url = pr?.url;
           return (
             <li key={layerPosition} className="stack-display__layer" data-position={layerPosition}
-              data-stale={stale || undefined} data-current={current || undefined}>
+              data-stale={stale || undefined} data-current={current || undefined}
+              onMouseEnter={chip ? (event) => rowCard!.enterRow(pr!, event.currentTarget, { x: event.clientX, y: event.clientY }) : undefined}
+              onMouseLeave={chip ? (event) => rowCard!.leaveRow(event.currentTarget) : undefined}>
               <StackNode pr={pr} kind={layer.pullRequest ? undefined : "branch"} />
               <div className="stack-display__text">
                 {url ? (
                   <button type="button" className="stack-display__title stack-display__open" title={title}
+                    aria-describedby={chip ? rowCard!.describedBy(url) : undefined}
+                    onFocus={chip ? (event) => rowCard!.showRowCard(pr!, event.currentTarget.closest("li")!, true) : undefined}
+                    onBlur={chip ? (event) => rowCard!.blurRow(event.relatedTarget) : undefined}
                     onClick={() => onOpen(url)}>
                     {title}
                   </button>
@@ -142,7 +198,7 @@ export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen }: {
               </div>
               <div className="stack-display__position">
                 {current && currentPr ? <span className="stack-display__current">This PR</span> : null}
-                {layerPosition}/{stack.layers.length}
+                {rowCard ? chip : position}
               </div>
             </li>
           );

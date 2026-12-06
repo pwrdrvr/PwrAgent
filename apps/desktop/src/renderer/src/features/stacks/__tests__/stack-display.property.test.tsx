@@ -1,14 +1,18 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { compactStackMembership, type StackLayer, type StackSummary } from "@pwragent/shared/stacks/stack-status";
+import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { ThreadRow } from "../../navigation/ThreadRow";
 import { PrChip } from "../../pr-status/PrChip";
 import { PrRollupChip } from "../../pr-status/PrRollupChip";
 import { PullRequestsPanel } from "../../thread-detail/context-panels/PullRequestsPanel";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 const amberStates = [
   { layer: { health: "parent_merged" }, text: "parent merged · needs sync" },
@@ -77,7 +81,8 @@ it("draws the stack top first and keeps actionable status in the metadata on all
         const meta = [...list.querySelectorAll(".stack-display__status, .pr-rollup-popover__status")];
         expect(meta).toHaveLength(height);
         for (const line of meta) expect(line.textContent?.trim()).not.toMatch(/^·/);
-        const prefix = surface === rollup ? `${height}/${height}` : `#${top.number}`;
+        // The popovers' rows wear the PR's chip, so their position leads.
+        const prefix = surface === rail ? `#${top.number}` : `${height}/${height}`;
         expect(meta[0]!.textContent).toBe(`${prefix}${draft ? " · draft" : ""} · ${warning.text}`);
         expect(meta[0]!.querySelector(".stack-display__warning")?.textContent).toBe(warning.text);
         expect(meta[1]!.textContent).toContain(warning.layer.health === "parent_merged"
@@ -140,7 +145,7 @@ function checkMergedLayerDisplay(health: "needs_push" | "needs_restack" | "held"
         surface.querySelector(`[data-position="${height}"] .stack-display__warning`)?.textContent),
     }).toEqual({
       tagWarning: operation ? "true" : null,
-      lowerStatuses: [`#10 · ${mergedLabel}${operation}`, `1/${height} · ${mergedLabel}${operation}`, `#10 · ${mergedLabel}${operation}`],
+      lowerStatuses: [`1/${height} · ${mergedLabel}${operation}`, `1/${height} · ${mergedLabel}${operation}`, `#10 · ${mergedLabel}${operation}`],
       lowerStale: [false, false, false],
       lowerAccessibleName: `Open example/ledger#10, Ledger change 1 (merged${operation}) in browser`,
       upperWarnings: ["needs push", "needs push", "needs push"],
@@ -256,4 +261,96 @@ it("marks every part of a stacked PR pill and the rollup as a chip with its own 
     expect(part).not.toBeNull();
     expect(part!.closest("[data-hover-card-trigger]")).not.toBeNull();
   }
+});
+
+/** Each layer row's chip, and the card resting on the row shows. */
+function readLayerChipsAndCards(surface: HTMLElement) {
+  return [...surface.querySelectorAll<HTMLElement>(".stack-display__list > [data-position]")].map((row) => {
+    fireEvent.mouseEnter(row);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    const card = screen.queryByRole("tooltip");
+    return {
+      position: row.getAttribute("data-position"),
+      chip: row.querySelector(".pr-chip")?.textContent,
+      draft: Boolean(row.querySelector(".pr-chip__draft-bar")),
+      card: card?.textContent?.match(/example\/ledger#\d+/)?.[0],
+      described: Boolean(card) && row.querySelector("button")?.getAttribute("aria-describedby") === card!.id,
+    };
+  });
+}
+
+// The stack popover and the `+N PRs` list both show a stack's PRs. Each
+// layer with a PR wears that PR's chip, and resting on it shows the PR's
+// card, whichever of the two the operator opened.
+it("gives every stack layer the same PR chip and card in the stack popover as in the PR list", () => {
+  fc.assert(fc.property(fc.integer({ min: 2, max: 6 }), fc.boolean(), (height, draft) => {
+    const { prs, thread } = fixture(height, false, undefined, draft);
+    const expected = prs.toReversed().map((pr, index) => ({
+      position: String(pr.number - 9),
+      chip: `#${pr.number}`,
+      draft: draft && index === 0,
+      card: `example/ledger#${pr.number}`,
+      described: true,
+    }));
+    vi.useFakeTimers();
+    const stackView = render(<PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()}
+      showRepoPrefix={false} showStackTag />);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
+      expect(readLayerChipsAndCards(screen.getByRole("dialog", { name: /^Stack for/ }))).toEqual(expected);
+    } finally {
+      stackView.unmount();
+    }
+    const listView = render(<PrRollupChip stackThread={thread} prs={prs} onOpen={vi.fn()}
+      threadTitle={thread.title} repoPrefixedUrls="" />);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /^\d+ pull requests/ }));
+      expect(readLayerChipsAndCards(screen.getByRole("group", { name: /^Pull requests for/ }))).toEqual(expected);
+    } finally {
+      listView.unmount();
+      vi.useRealTimers();
+    }
+  }), { numRuns: 5 });
+});
+
+it("keeps the stack popover open for a press in a layer's card", () => {
+  const { prs, thread } = fixture(3, false);
+  vi.useFakeTimers();
+  render(<PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} showRepoPrefix={false} showStackTag />);
+  fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
+  const popover = screen.getByRole("dialog", { name: /^Stack for/ });
+  fireEvent.mouseEnter(popover.querySelector('[data-position="2"]')!);
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  const card = screen.getByRole("tooltip");
+  fireEvent.pointerDown(card);
+  fireEvent.mouseDown(card);
+  expect(screen.getByRole("dialog", { name: /^Stack for/ })).toBe(popover);
+  expect(screen.getByRole("tooltip")).toBe(card);
+
+  // A press elsewhere closes both.
+  fireEvent.pointerDown(document.body);
+  fireEvent.mouseDown(document.body);
+  expect(screen.queryByRole("dialog", { name: /^Stack for/ })).toBeNull();
+  expect(screen.queryByRole("tooltip")).toBeNull();
+});
+
+it("shows the focused layer's card when the keyboard opens the stack, not a click", () => {
+  const { prs, thread } = fixture(3, false);
+  vi.useFakeTimers();
+  render(<PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} showRepoPrefix={false} showStackTag />);
+  const tag = screen.getByRole("button", { name: /^Stack position/ });
+
+  fireEvent.click(tag);
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  const top = screen.getByRole("dialog", { name: /^Stack for/ }).querySelector<HTMLElement>(".stack-display__open")!;
+  expect(document.activeElement).toBe(top);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.keyDown(top, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: /^Stack for/ })).toBeNull();
+
+  fireEvent.keyDown(tag, { key: "Enter" });
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  expect(screen.getByRole("tooltip").textContent).toContain("example/ledger#12");
+  fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+  expect(screen.getByRole("tooltip").textContent).toContain("example/ledger#11");
 });
