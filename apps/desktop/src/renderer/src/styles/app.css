@@ -34376,6 +34376,12 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
      the first message a beat below the transcript-area top edge (the
      fade overlays this band). */
   padding: 12px 12px 10px 16px;
+  /* Its own stacking context, so the z-indexes its rows declare (pinned
+     activity headers at 4-6 with an opaque surface, sticky Markdown table
+     headers at 3-4) stay local. Unisolated, they outranked the fades (2),
+     the jump button (3), and the locked-thread dim (4) beside the scroller:
+     an expanded "Turn usage" row at the bottom covered the jump button. */
+  isolation: isolate;
 }
 
 /* The scroller is tabIndex=0 only so keyboard users can scroll it (axe
