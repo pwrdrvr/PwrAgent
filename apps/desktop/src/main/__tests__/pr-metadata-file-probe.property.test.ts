@@ -8,8 +8,9 @@ describe("runPrMetadataFileProbe progress-aware stall watchdog", () => {
   });
 
   // Counterexample for Windows CI flake (#5114): 4 concurrent multi-step
-  // probes (3 active + 1 queued) each making steady progress (20 steps x 25ms
-  // = 500ms total) must all complete instead of aborting at 250ms and
+  // probes (3 active + 1 queued) each making steady progress (20 steps x 75ms
+  // = 1,500ms total, strictly exceeding both POSIX 500ms and Windows 1,000ms
+  // default inactivity timeouts) must all complete instead of aborting and
   // fast-failing the queued 4th probe.
   it("completes concurrent multi-step probes that make steady progress past a single-step timeout", async () => {
     vi.useFakeTimers();
@@ -18,7 +19,7 @@ describe("runPrMetadataFileProbe progress-aware stall watchdog", () => {
       runPrMetadataFileProbe(async (signal, heartbeat) => {
         for (let step = 0; step < 20; step++) {
           signal.throwIfAborted();
-          await new Promise<void>((resolve) => setTimeout(resolve, 25));
+          await new Promise<void>((resolve) => setTimeout(resolve, 75));
           signal.throwIfAborted();
           heartbeat?.();
         }
@@ -26,7 +27,7 @@ describe("runPrMetadataFileProbe progress-aware stall watchdog", () => {
       });
 
     const probes = Promise.all([0, 1, 2, 3].map(runCompositeProbe));
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(4_000);
     expect(await probes).toEqual(["ok:0", "ok:1", "ok:2", "ok:3"]);
   });
 
@@ -108,5 +109,42 @@ describe("runPrMetadataFileProbe progress-aware stall watchdog", () => {
     expect(await runaway).toBeUndefined();
     await vi.advanceTimersByTimeAsync(200);
     expect(runawayAborted).toBe(true);
+  });
+
+  it("does not extend inactivityTimer when heartbeat is called after demand cancellation", async () => {
+    vi.useFakeTimers();
+
+    const demandController = new AbortController();
+    const cancelReason = new Error("demand cancelled");
+    let settled = false;
+    const probe = runPrMetadataFileProbe(
+      async (_signal, heartbeat) => {
+        for (let step = 0; step < 20; step++) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 100));
+          heartbeat();
+        }
+        return "finished";
+      },
+      { signal: demandController.signal },
+      { inactivityTimeoutMs: 200, maxDurationMs: 5_000 },
+    ).then(
+      () => {
+        settled = true;
+        return "resolved";
+      },
+      (error: unknown) => {
+        settled = true;
+        return error;
+      },
+    );
+
+    await vi.advanceTimersByTimeAsync(150);
+    demandController.abort(cancelReason);
+    // Inactivity timer last reset at t=100ms, so without post-abort resets it
+    // expires at t=300ms (well before maxDurationMs=5,000ms).
+    await vi.advanceTimersByTimeAsync(250);
+    expect(settled).toBe(true);
+    expect(await probe).toBe(cancelReason);
+    await vi.advanceTimersByTimeAsync(2_000);
   });
 });

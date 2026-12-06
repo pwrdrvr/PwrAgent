@@ -1642,6 +1642,7 @@ async function witnessEffectiveConfig(
 
     const covered = new Set<string>();
     for (const [configPath, version] of witnessed) {
+      signal.throwIfAborted();
       covered.add(normalizeOriginKey(configPath));
       if (version !== "missing") {
         const canonical = await realpath(configPath).catch(() => undefined);

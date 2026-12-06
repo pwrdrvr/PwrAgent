@@ -150,7 +150,7 @@ export async function runPrMetadataFileProbe<T>(
       resolveTimeout?.();
     };
     const heartbeat = () => {
-      if (settled || timedOut) return;
+      if (settled || timedOut || signal.aborted) return;
       clearTimeout(inactivityTimer);
       inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
     };
