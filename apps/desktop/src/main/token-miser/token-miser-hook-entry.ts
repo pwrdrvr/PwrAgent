@@ -1,16 +1,15 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { request } from "node:http";
-import { readTokenMiserHookInput } from "./token-miser-hook-input.js";
+import {
+  ANTIGRAVITY_PRE_TOOL_USE_FLAG,
+  CODEX_PRE_TOOL_USE_FLAG,
+  readTokenMiserHookInput,
+  resolveTokenMiserHookDispatch,
+} from "./token-miser-hook-input.js";
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const REQUEST_TIMEOUT_MS = 55_000;
-const ANTIGRAVITY_PRE_TOOL_USE_TIMEOUT_MS = 3_000;
-const CODEX_PRE_TOOL_USE_TIMEOUT_MS = 3_000;
-const CODEX_POST_TOOL_USE_TIMEOUT_MS = 5_000;
-const ANTIGRAVITY_PRE_TOOL_USE_FLAG = "--antigravity-pre-tool-use";
-const CODEX_PRE_TOOL_USE_FLAG = "--codex-pre-tool-use";
 const TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV =
   "PWRAGENT_TOKEN_MISER_BRIDGE_DESCRIPTOR_PATH";
 
@@ -38,62 +37,27 @@ async function main(): Promise<void> {
       }
       return;
     }
-    if (isAntigravityPreToolUse) {
-      const targetUrl = new URL("/v1/antigravity/pre-tool-use", descriptor.url).toString();
-      const hookOutput = await postHookPayload(
-        { ...descriptor, url: targetUrl },
-        rawHookPayload,
-        ANTIGRAVITY_PRE_TOOL_USE_TIMEOUT_MS,
-      );
+    const dispatch = resolveTokenMiserHookDispatch({
+      modeArg,
+      rawHookPayload,
+      descriptorUrl: descriptor.url,
+    });
+    if (!dispatch) {
+      return;
+    }
+    const hookOutput = await postHookPayload(
+      { ...descriptor, url: dispatch.targetUrl },
+      rawHookPayload,
+      dispatch.timeoutMs,
+    );
+    if (dispatch.writeOutput === "always_ask_fallback") {
       writeFileSync(
         1,
         `${JSON.stringify(hookOutput ?? { decision: "ask" })}\n`,
       );
       return;
     }
-    if (isCodexPreToolUse) {
-      const targetUrl = new URL("/v1/codex/pre-tool-use", descriptor.url).toString();
-      const hookOutput = await postHookPayload(
-        { ...descriptor, url: targetUrl },
-        rawHookPayload,
-        CODEX_PRE_TOOL_USE_TIMEOUT_MS,
-      );
-      if (hookOutput) {
-        writeFileSync(1, `${JSON.stringify(hookOutput)}\n`);
-      }
-      return;
-    }
-    let parsedPayload: Record<string, unknown> | undefined;
-    try {
-      const value: unknown = JSON.parse(rawHookPayload);
-      if (value && typeof value === "object" && !Array.isArray(value)) {
-        parsedPayload = value as Record<string, unknown>;
-      }
-    } catch {
-      return;
-    }
-    if (!parsedPayload) {
-      return;
-    }
-    const isLegacyForkPostToolUse =
-      parsedPayload.token_miser_acceptance_version === 1
-      || typeof parsedPayload.is_code_mode_nested === "boolean";
-    if (!isLegacyForkPostToolUse) {
-      if (
-        parsedPayload.hook_event_name === "PostToolUse"
-        && parsedPayload.tool_name === "Bash"
-      ) {
-        const targetUrl = new URL("/v1/codex/post-tool-use", descriptor.url).toString();
-        await postHookPayload(
-          { ...descriptor, url: targetUrl },
-          rawHookPayload,
-          CODEX_POST_TOOL_USE_TIMEOUT_MS,
-        );
-      }
-      return;
-    }
-    const hookOutput = await postHookPayload(descriptor, rawHookPayload, REQUEST_TIMEOUT_MS);
-    if (hookOutput) {
+    if (dispatch.writeOutput === "when_present" && hookOutput) {
       // A successful write is not acceptance: Codex parses and selects the
       // replacement only after this subprocess exits. The supporting fork
       // acknowledges hookSpecificOutput.response_id through the reducer

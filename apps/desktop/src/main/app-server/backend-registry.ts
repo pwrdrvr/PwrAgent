@@ -20669,12 +20669,13 @@ export class DesktopBackendRegistry {
     if (!originalCommand) {
       return notification;
     }
+    const { commandActions: _commandActions, ...restItem } = item;
     return {
       ...notification,
       params: {
         ...notification.params,
         item: {
-          ...item,
+          ...restItem,
           command: originalCommand,
         },
       },
@@ -20705,7 +20706,11 @@ export class DesktopBackendRegistry {
       return request;
     }
     if (request.method === "item/commandExecution/requestApproval") {
-      const { proposedExecpolicyAmendment: _proposedExecpolicyAmendment, ...restParams } = request.params;
+      const {
+        proposedExecpolicyAmendment: _proposedExecpolicyAmendment,
+        commandActions: _commandActions,
+        ...restParams
+      } = request.params;
       return {
         ...request,
         params: {
@@ -24440,7 +24445,12 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     threadOverride: boolean | undefined,
   ): boolean {
-    if (backend === "codex" || backend === "claude" || backend === "acp:antigravity") {
+    if (backend === "codex") {
+      return process.platform !== "win32"
+        && this.resolveTokenMiserBoundedCommands()
+        && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
+    }
+    if (backend === "claude" || backend === "acp:antigravity") {
       return process.platform !== "win32"
         && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn())
         && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());

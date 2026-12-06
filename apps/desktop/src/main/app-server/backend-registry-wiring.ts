@@ -979,10 +979,16 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
     });
     tokenMiserServiceValue = tokenMiserService;
+    const isLegacyCodexTokenMiserActive = () =>
+      ports.resolveTokenMiserEnabledFn()
+      && ports.tokenMiserReducerCapabilityState === "supported";
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
       isEnabledForThread: async (backend, threadId) => {
         if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        if (backend === "codex" && isLegacyCodexTokenMiserActive()) {
           return false;
         }
         return ports.resolveAutomaticTokenMiserEnabled(
@@ -1049,7 +1055,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           : { decision: "ask" };
       },
       handleCodexPreToolUse: async (payload) => {
-        if (!automaticCommandTokenMiser) return undefined;
+        if (!automaticCommandTokenMiser || isLegacyCodexTokenMiserActive()) return undefined;
         const parsed = parseCodexPreToolUsePayload(payload);
         if (!parsed) return undefined;
         const turnId = parsed.turnId || context.turnState.activeTurnIdForThread({
@@ -1094,6 +1100,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       store: tokenMiserStore,
       isEnabledForThread: async (backend, threadId) => {
         if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        if (
+          backend === "codex"
+          && ports.resolveTokenMiserEnabledFn()
+          && ports.tokenMiserReducerCapabilityState === "supported"
+        ) {
           return false;
         }
         return ports.resolveAutomaticTokenMiserEnabled(
@@ -1240,7 +1253,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                     )
               ) ? ports.tokenMiserStore : undefined,
               tokenMiserDirectDelivery: context.backend === "codex"
-                && ports.tokenMiserReducerCapabilityState !== "supported",
+                && !(ports.resolveTokenMiserEnabledFn() && ports.tokenMiserReducerCapabilityState === "supported"),
               tokenMiserFocused: context.backend === "codex" ? ports.tokenMiserService?.focused : undefined,
               boundedCommandCapture: ["acp:antigravity", "claude", "codex"].includes(context.backend) && ports.resolveTokenMiserBoundedCommands()
                 ? ports.boundedCommandCapture : undefined,

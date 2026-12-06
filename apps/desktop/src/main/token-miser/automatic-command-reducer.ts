@@ -36,6 +36,7 @@ export const AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES = 10_240;
 
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
+const MAX_REMEMBERED_ORIGINAL_COMMANDS = 512;
 const DEFAULT_SLOT_TTL_MS = 2 * 60 * 60_000; // 2 hours: never unlink files under live long-running commands
 const WRAPPER_POLL_INTERVAL_MS = 25;
 const WRAPPER_WAIT_HEADROOM_MS = 3_000;
@@ -621,6 +622,12 @@ type InFlightPostToolUse = {
 export class AutomaticCommandTokenMiser {
   private readonly slots = new Map<string, ActiveSlot>();
   private readonly inFlightPostToolUse = new Set<InFlightPostToolUse>();
+  private readonly rememberedOriginalCommands = new Map<string, {
+    backend: AutomaticCommandBackend;
+    threadId: string;
+    turnId: string;
+    command: string;
+  }>();
   private closed = false;
   private nextSweepAt = 0;
   private sweep?: Promise<void>;
@@ -645,7 +652,27 @@ export class AutomaticCommandTokenMiser {
     threadId: string,
     toolUseId: string,
   ): string | undefined {
-    return this.slots.get(this.slotKey(backend, threadId, toolUseId))?.originalCommand;
+    const key = this.slotKey(backend, threadId, toolUseId);
+    return this.slots.get(key)?.originalCommand
+      ?? this.rememberedOriginalCommands.get(key)?.command;
+  }
+
+  private rememberOriginalCommand(
+    key: string,
+    entry: {
+      backend: AutomaticCommandBackend;
+      threadId: string;
+      turnId: string;
+      command: string;
+    },
+  ): void {
+    this.rememberedOriginalCommands.delete(key);
+    this.rememberedOriginalCommands.set(key, entry);
+    while (this.rememberedOriginalCommands.size > MAX_REMEMBERED_ORIGINAL_COMMANDS) {
+      const oldestKey = this.rememberedOriginalCommands.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.rememberedOriginalCommands.delete(oldestKey);
+    }
   }
 
   async prepareCommand(params: {
@@ -749,6 +776,12 @@ export class AutomaticCommandTokenMiser {
     slot.ttlTimer.unref?.();
 
     this.slots.set(key, slot);
+    this.rememberOriginalCommand(key, {
+      backend: params.backend,
+      threadId: params.threadId,
+      turnId: params.turnId,
+      command: params.command,
+    });
     this.schedulePoll(key, slot);
 
     return {
@@ -1350,6 +1383,15 @@ export class AutomaticCommandTokenMiser {
       }
     }
     await Promise.all(matching.map(([key, slot]) => this.disposeSlot(key, slot, true)));
+    for (const [key, remembered] of this.rememberedOriginalCommands.entries()) {
+      if (
+        remembered.backend === backend
+        && remembered.threadId === threadId
+        && (turnId === undefined || remembered.turnId === turnId)
+      ) {
+        this.rememberedOriginalCommands.delete(key);
+      }
+    }
   }
 
   async close(): Promise<void> {
@@ -1359,6 +1401,7 @@ export class AutomaticCommandTokenMiser {
     }
     const all = [...this.slots.entries()];
     await Promise.all(all.map(([key, slot]) => this.disposeSlot(key, slot, true)));
+    this.rememberedOriginalCommands.clear();
   }
 
   private async disposeSlot(key: string, slot: ActiveSlot, discardStaged: boolean): Promise<void> {

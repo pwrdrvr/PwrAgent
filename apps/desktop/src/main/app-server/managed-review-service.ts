@@ -862,7 +862,8 @@ export class ManagedReviewService {
     let checkoutRoot: string | undefined;
     let codexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let reviewContext: AppServerReviewContext | undefined;
-    let tokenMiserEnabled = false;
+    let legacyTokenMiserEnabled = false;
+    let codexTokenMiserEnabled = false;
     try {
       if (params.backend === "codex" && !pinnedBranchReview) {
         await this.host().flushQueuedAgentChange(params.threadId, true);
@@ -876,8 +877,10 @@ export class ManagedReviewService {
         : undefined;
       if (reviewBackend === "codex" && !pinnedBranchReview) {
         const threadOverride = params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined;
-        tokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(threadOverride);
-        if (tokenMiserEnabled || this.host().resolveCodexTokenMiserEnabledForOverride(threadOverride)) {
+        legacyTokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(threadOverride);
+        codexTokenMiserEnabled = legacyTokenMiserEnabled
+          || this.host().resolveCodexTokenMiserEnabledForOverride(threadOverride);
+        if (codexTokenMiserEnabled) {
           await this.host().prepareTokenMiserRuntime();
         }
       }
@@ -1009,17 +1012,17 @@ export class ManagedReviewService {
         const tokenMiserConfig =
           await this.host().buildSupportedCodexTokenMiserConfig({
             client,
-            enabled: tokenMiserEnabled,
+            enabled: legacyTokenMiserEnabled,
           });
         const dynamicTools =
           await this.host().buildSupportedCodexDynamicToolsRefresh({
             client,
             threadId: params.threadId,
-            tokenMiserEnabled,
+            tokenMiserEnabled: codexTokenMiserEnabled,
             codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
           });
         const agentToolsMcpConfig = overlay?.codexAgentToolsMcp
-          ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, tokenMiserEnabled)
+          ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, codexTokenMiserEnabled)
           : undefined;
         const config = mergeCodexThreadConfigs(tokenMiserConfig, agentToolsMcpConfig);
         const startReview = client.startReview.bind(client);
@@ -1058,7 +1061,8 @@ export class ManagedReviewService {
             pinnedBranchReview,
             target: params.target,
             terminals,
-            tokenMiserEnabled,
+            tokenMiserEnabled: legacyTokenMiserEnabled,
+            codexTokenMiserEnabled,
           })
         : params.backend === "codex"
           ? await this.host().withCodexThreadClient(params.threadId, startWithClient)
@@ -1234,6 +1238,7 @@ export class ManagedReviewService {
     target: StartReviewRequest["target"];
     terminals: ReviewStartOwner;
     tokenMiserEnabled: boolean;
+    codexTokenMiserEnabled?: boolean;
   }): Promise<{ threadId: string; reviewThreadId: string; turnId: string }> {
     // Only a same-provider review can inherit the parent's live session state;
     // another provider's agent runtime and execution mode do not transfer.
@@ -1335,7 +1340,7 @@ export class ManagedReviewService {
         client,
         enabled: params.tokenMiserEnabled,
       });
-    const tokenMiserDynamicTools = params.tokenMiserEnabled
+    const tokenMiserDynamicTools = (params.codexTokenMiserEnabled ?? params.tokenMiserEnabled)
       ? buildCodexTokenMiserDynamicToolSpecs(this.host().tokenMiserStore, this.host().tokenMiserService?.focused)
       : [];
     const candidateLedger = localMemberRole() !== "contained";

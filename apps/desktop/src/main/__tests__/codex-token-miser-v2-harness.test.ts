@@ -415,6 +415,7 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
           turnId,
           itemId: "call-codex-1",
           command: wrappedCommand!,
+          commandActions: [{ type: "read", path: "/tmp/pwragent-tm-wrapper.out" }],
           proposedExecpolicyAmendment: ["__tm_w=0"],
         },
       } as AppServerPendingRequestNotification);
@@ -428,6 +429,7 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
       )!;
       expect((approvalEvent.notification.params as Record<string, unknown>).command).toBe(originalCommand);
       expect((approvalEvent.notification.params as Record<string, unknown>).proposedExecpolicyAmendment).toBeUndefined();
+      expect((approvalEvent.notification.params as Record<string, unknown>).commandActions).toBeUndefined();
       await registry.submitServerRequest({
         backend: "codex",
         threadId,
@@ -437,7 +439,7 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
       });
       await approvalPromise;
 
-      // 3. item/started displays the exact original command.
+      // 3. item/started displays the exact original command and clears wrapper-derived commandActions.
       await notificationHandler!({
         method: "item/started",
         params: {
@@ -447,12 +449,15 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
             id: "call-codex-1",
             type: "commandExecution",
             command: wrappedCommand!,
+            commandActions: [{ type: "read", path: "/tmp/pwragent-tm-wrapper.out" }],
             status: "inProgress",
           },
         },
       } as AppServerNotification);
       const startedEvent = emittedEvents.find((e) => e.notification.method === "item/started")!;
-      expect(((startedEvent.notification.params as { item?: { command?: string } }).item)?.command).toBe(originalCommand);
+      const startedItem = (startedEvent.notification.params as { item?: Record<string, unknown> }).item;
+      expect(startedItem?.command).toBe(originalCommand);
+      expect(startedItem?.commandActions).toBeUndefined();
 
       // 4. Execute the wrapped command in real /bin/sh.
       const shellResult = await runShellAsync(wrappedCommand!);
@@ -483,7 +488,9 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
       });
       expect(postRes.status).toBe(200);
 
-      // Subsequent item/completed is idempotent and never double-commits.
+      // Subsequent item/completed is idempotent, still restores original command
+      // even after PostToolUse disposed the active slot, and clears wrapper commandActions.
+      expect(reducer.activeSlotCount).toBe(0);
       await notificationHandler!({
         method: "item/completed",
         params: {
@@ -493,11 +500,16 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
             id: "call-codex-1",
             type: "commandExecution",
             command: wrappedCommand!,
+            commandActions: [{ type: "read", path: "/tmp/pwragent-tm-wrapper.out" }],
             status: "failed",
             aggregatedOutput: shellResult.stdout,
           },
         },
       } as AppServerNotification);
+      const completedEvent = emittedEvents.find((e) => e.notification.method === "item/completed")!;
+      const completedItem = (completedEvent.notification.params as { item?: Record<string, unknown> }).item;
+      expect(completedItem?.command).toBe(originalCommand);
+      expect(completedItem?.commandActions).toBeUndefined();
 
       const stored = await tokenMiserStore.listMetadata(threadId);
       expect(stored).toHaveLength(1);
@@ -665,6 +677,88 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
         expect(reducer.activeSlotCount).toBe(0);
       });
       expect(await tokenMiserStore.listMetadata(threadId)).toHaveLength(1);
+
+      // 10. Ending the turn clears remembered original-command mappings.
+      expect(reducer.getOriginalCommand("codex", threadId, "call-codex-1")).toBe(originalCommand);
+      await notificationHandler!({
+        method: "turn/completed",
+        params: { threadId, turn: { id: turnId } },
+      } as AppServerNotification);
+      expect(reducer.getOriginalCommand("codex", threadId, "call-codex-1")).toBeUndefined();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "aligns legacy/v2 gating and skips v2 PreToolUse shell wrapping when the legacy pwrdrvr/codex reducer is active",
+    async () => {
+      let legacyEnabled = true;
+      let boundedCommandsEnabled = false;
+      const codexClient = {
+        close: async () => {},
+        getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [],
+        onNotification: () => () => {},
+        onRequest: () => () => {},
+      } as unknown as BackendClient;
+
+      tokenMiserStore = new TokenMiserStore(path.join(directory, "tm-legacy-vs-v2-objects"));
+      registry = createDesktopBackendRegistry({
+        codexClient,
+        overlayStore,
+        tokenMiserStore,
+        resolveTokenMiserEnabled: () => legacyEnabled,
+        resolveTokenMiserBoundedCommands: () => boundedCommandsEnabled,
+      });
+
+      const internals = registry as unknown as {
+        resolveAutomaticTokenMiserEnabled(backend: string, override: boolean | undefined): boolean;
+        tokenMiserReducerCapabilityState?: "supported" | "unsupported";
+        automaticCommandTokenMiser?: AutomaticCommandTokenMiser;
+      };
+
+      // With only legacy token_miser_enabled=true and bounded_commands=false,
+      // automatic Codex v2 is off (matching prepareTokenMiserRuntime's automaticV2Enabled).
+      expect(internals.resolveAutomaticTokenMiserEnabled("codex", undefined)).toBe(false);
+
+      // With both flags on AND a supported legacy pwrdrvr/codex fork runtime,
+      // automatic v2 must skip shell wrapping so the fork's reducer is not double-gated.
+      boundedCommandsEnabled = true;
+      internals.tokenMiserReducerCapabilityState = "supported";
+      expect(internals.resolveAutomaticTokenMiserEnabled("codex", undefined)).toBe(true);
+
+      const autoMiser = internals.automaticCommandTokenMiser!;
+      const threadId = "legacy-fork-thread";
+      const turnId = "legacy-fork-turn";
+      registryModules(registry).turnState.registerTurn({
+        backend: "codex",
+        threadId,
+        turnId,
+      });
+
+      const forkPrepared = await autoMiser.prepareCommand({
+        backend: "codex",
+        threadId,
+        turnId,
+        toolUseId: "call-fork-1",
+        toolName: "Bash",
+        command: "pnpm test",
+      });
+      expect(forkPrepared).toBeUndefined();
+
+      // Once legacy token_miser_enabled is turned off (even if capability state
+      // was still cached as "supported"), automatic v2 takes over cleanly.
+      legacyEnabled = false;
+      const v2Prepared = await autoMiser.prepareCommand({
+        backend: "codex",
+        threadId,
+        turnId,
+        toolUseId: "call-v2-1",
+        toolName: "Bash",
+        command: "pnpm test",
+      });
+      expect(v2Prepared).toBeDefined();
+      expect(v2Prepared?.wrappedCommand).toContain("__tm_w=0");
+      await autoMiser.discardToolCall("codex", threadId, "call-v2-1");
     },
   );
 });
