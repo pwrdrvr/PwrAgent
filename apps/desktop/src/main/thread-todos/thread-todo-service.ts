@@ -30,10 +30,10 @@ import {
   type InitialThreadContinueAfter,
   type ResolvedInitialThreadContinueAfter,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import { pullRequestMergeMethods } from "@pwragent/shared/pull-request-merge-offer";
 import {
   DEFAULT_THREAD_TODO_MERGE_METHOD,
   THREAD_TODO_MAX_OPEN_PER_THREAD,
-  THREAD_TODO_MERGE_METHODS,
   THREAD_TODO_PLACEMENT_LOCK_MESSAGES,
   THREAD_TODO_SETUP_FAILURE_MAX_LENGTH,
   THREAD_TODO_RESOLUTION_RESULTS,
@@ -1213,7 +1213,7 @@ export class ThreadTodoService {
       }
       if (action.type === "merge_pull_request") {
         const method = settleMergeMethod({
-          offered: THREAD_TODO_MERGE_METHODS,
+          offered: pullRequestMergeMethods({ url: action.pullRequest }),
           requested: options.mergeMethod,
           remembered: project ? this.store.getProjectMergeMethod(project.key) : undefined,
           fallback: this.defaultMergeMethod(),

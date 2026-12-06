@@ -6,6 +6,8 @@ import {
   parseGitHubPullRequestUrl,
   parsePullRequestUrl,
   PullRequestLinkProvider,
+  usePullRequestLinks,
+  type PullRequestLinkContextValue,
 } from "../../../lib/pull-request-links";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
@@ -883,4 +885,74 @@ describe("parsePullRequestUrl", () => {
       url: href,
     });
   });
+});
+
+describe("PullRequestLinkProvider live update scaling", () => {
+  it.each([50, 100, 200])(
+    "notifies only the changed PR subscriber and preserves referential identity across %i PRs",
+    (prCount) => {
+      let store: PullRequestLinkContextValue | undefined;
+      function CaptureStore() {
+        store = usePullRequestLinks();
+        return null;
+      }
+
+      const initialPrs = Array.from({ length: prCount }, (_, index) =>
+        prSummary({
+          number: index + 1,
+          title: `PR #${index + 1}`,
+          url: `https://github.com/ExampleOrg/catalog-service/pull/${index + 1}`,
+          viewerCanMerge: true,
+          allowedMergeMethods: ["squash", "merge"],
+          mergeQueue: undefined,
+        }),
+      );
+      const initialThread = threadSummary(initialPrs);
+      const { rerender } = render(
+        <PullRequestLinkProvider activeThread={initialThread} threads={[initialThread]}>
+          <CaptureStore />
+        </PullRequestLinkProvider>,
+      );
+      expect(store).toBeDefined();
+
+      const beforeSnapshots = initialPrs.map((pr) => store!.getSnapshot(pr));
+      const notifications = new Array<number>(prCount).fill(0);
+      const unsubscribes = initialPrs.map((pr, index) =>
+        store!.subscribe(pr, () => {
+          notifications[index] += 1;
+        }),
+      );
+
+      // Clone every PR object (matching fresh navigation snapshots) while
+      // flipping viewerCanMerge only on the target PR.
+      const targetIndex = Math.floor(prCount / 2);
+      const updatedPrs = initialPrs.map((pr, index) => ({
+        ...pr,
+        allowedMergeMethods: [...(pr.allowedMergeMethods ?? [])],
+        ...(index === targetIndex ? { viewerCanMerge: false } : {}),
+      }));
+      const updatedThread = threadSummary(updatedPrs);
+      rerender(
+        <PullRequestLinkProvider activeThread={updatedThread} threads={[updatedThread]}>
+          <CaptureStore />
+        </PullRequestLinkProvider>,
+      );
+
+      const totalNotifications = notifications.reduce((sum, count) => sum + count, 0);
+      expect(totalNotifications).toBe(1);
+      expect(notifications[targetIndex]).toBe(1);
+      for (let i = 0; i < prCount; i += 1) {
+        const afterSnapshot = store!.getSnapshot(initialPrs[i]!);
+        if (i === targetIndex) {
+          expect(afterSnapshot.viewerCanMerge).toBe(false);
+        } else {
+          expect(afterSnapshot).toBe(beforeSnapshots[i]);
+        }
+      }
+
+      for (const unsubscribe of unsubscribes) {
+        unsubscribe();
+      }
+    },
+  );
 });

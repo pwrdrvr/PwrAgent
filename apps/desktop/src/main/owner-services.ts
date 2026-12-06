@@ -102,6 +102,7 @@ import { initializeDesktopSettingsService } from "./settings/desktop-settings-si
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
 import { disposeDesktopAppServerService, getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
 import { GithubPrFetcher, setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
+import { setGitLabThreadMergeObserver } from "./pr-status/gitlab-pr-fetcher";
 import { createGitHubRepositoryParentLookup } from "./pr-status/github-repository-parent";
 import { initializeDesktopFederationRuntime } from "./federation/federation-runtime";
 import { initializeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
@@ -2256,6 +2257,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   registry?.setThreadPrWatchesPeerHandler(undefined);
   registry?.setThreadPullRequestRefreshHandler(undefined);
   setGithubThreadMergeObserver(undefined);
+  setGitLabThreadMergeObserver(undefined);
   registry?.setProjectForgeAutomationHandler(undefined);
   try {
     await appServerService?.close();
@@ -2515,6 +2517,7 @@ export function wireAppServerOwnerServices(): void {
       await appServerService.refreshOwnedThreadPullRequests(request),
   );
   setGithubThreadMergeObserver((...args) => appServerService.runObservedThreadPullRequestMerge(...args));
+  setGitLabThreadMergeObserver((...args) => appServerService.runObservedThreadPullRequestMerge(...args));
   getDesktopBackendRegistry().setProjectForgeAutomationHandler({
     set: async (request) => await appServerService.setProjectForgeAutomation({
       directoryKey: request.directoryKey,

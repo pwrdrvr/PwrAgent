@@ -81,6 +81,7 @@ class World {
   ci: Ci = "pending";
   lifecycle: "open" | "merged" = "open";
   base = "main";
+  viewerCanMerge?: boolean;
   stackUnavailable = false;
   heldBy?: string;
   lowerPolled = true;
@@ -128,6 +129,7 @@ class World {
       state: this.ci,
       checkState: this.ci,
       lifecycleState: this.lifecycle,
+      ...(this.viewerCanMerge !== undefined ? { viewerCanMerge: this.viewerCanMerge } : {}),
     };
   }
 
@@ -1556,6 +1558,80 @@ describe("PR offers in a never-merge project", () => {
       harness.world.ci = "passing";
       await transition(harness, { checkState: { from: "pending", to: "passing" } });
       expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("suppresses and withdraws merge offers when the viewer has no merge permission, while keeping review offers", async () => {
+    const harness = createHarness(openInMemoryStateDb(), async () => THREAD);
+    try {
+      harness.world.ci = "passing";
+      harness.world.viewerCanMerge = true;
+      await transition(harness, { checkState: { from: "pending", to: "passing" } });
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+      await reviewChanged(harness, recordReview(harness.world, 0));
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+
+      // Losing write permission withdraws the open merge card and refuses agent merge cards.
+      harness.world.viewerCanMerge = false;
+      expect(await harness.coordinator.mergeOfferRefusal(THREAD, PR_KEY)).toContain("do not have permission to merge #7");
+      await transition(harness, { viewerCanMerge: { from: true, to: false } });
+      expect(openOfferCards(harness.todos)).toEqual([]);
+      const withdrawn = harness.todos.list({ ...THREAD, status: "all" })
+        .find((todo) => todo.action?.type === "merge_pull_request");
+      expect(withdrawn?.result).toBe("Withdrawn: you do not have permission to merge this pull request");
+
+      // A new change on a non-writable repo still raises a review offer, never a merge offer.
+      await push(harness, harness.world.newChange());
+      harness.world.ci = "passing";
+      await transition(harness, { checkState: { from: "pending", to: "passing" } });
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+      await reviewChanged(harness, recordReview(harness.world, 0));
+      expect(openOfferCards(harness.todos)).toEqual([]);
+
+      // Regaining write permission raises the merge offer for the reviewed head.
+      harness.world.viewerCanMerge = true;
+      await transition(harness, { viewerCanMerge: { from: false, to: true } });
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+
+      // Closing/merging in the same observation that flips viewerCanMerge to false
+      // (as GitLab returns can_merge=false on a merged MR) retires as closed, not no_permission.
+      harness.world.lifecycle = "merged";
+      harness.world.viewerCanMerge = false;
+      await transition(harness, {
+        lifecycleState: { from: "open", to: "merged" },
+        viewerCanMerge: { from: true, to: false },
+      });
+      expect(openOfferCards(harness.todos)).toEqual([]);
+      const closedCard = harness.todos.list({ ...THREAD, status: "all" })
+        .filter((todo) => todo.action?.type === "merge_pull_request")
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      expect(closedCard?.result).toBe("The pull request closed");
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("does not raise a merge card if viewerCanMerge turns false while assessPr is in flight", async () => {
+    const harness = createHarness(openInMemoryStateDb(), async () => THREAD);
+    try {
+      harness.world.ci = "passing";
+      harness.world.viewerCanMerge = true;
+      const change = harness.world.newChange();
+      harness.world.head = harness.world.commit(change);
+      recordReview(harness.world, 0);
+      // Rebase onto a new commit with the same change so assessPr reads change identity asynchronously.
+      harness.world.head = harness.world.commit(change);
+      let flipped = false;
+      harness.world.beforeChangeIdentity = () => {
+        flipped = true;
+        harness.world.viewerCanMerge = false;
+      };
+      const evaluation = await harness.coordinator.evaluate(THREAD, PR_KEY);
+      expect(flipped).toBe(true);
+      expect(evaluation).toBeUndefined();
+      expect(openOfferCards(harness.todos)).toEqual([]);
     } finally {
       harness.close();
     }

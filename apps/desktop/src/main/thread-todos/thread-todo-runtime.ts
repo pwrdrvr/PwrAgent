@@ -54,6 +54,7 @@ import { getMainLogger } from "../log.js";
 import { buildPullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { resolveGitHubRepoForCheckoutAction } from "../pr-status/git-remote";
 import { parsePrRefFromUrl } from "../pr-status/github-graphql-client";
+import { mergeForgePullRequest } from "../pr-status/forge-thread-pull-request-merge";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher.js";
 import { readPullRequestBase } from "../pr-status/pull-request-base-lookup";
 import { createThreadTodoStorage } from "../storage/desktop-runtime-storage.js";
@@ -922,7 +923,7 @@ export function createThreadTodoRunners(params: {
         backend: request.sourceBackend, threadId: request.sourceThreadId, pullRequest,
       }, (thread) => overlay.readThreadPullRequestUrls(thread));
       assertNotHeld(request.pullRequest);
-      return await new GithubPrFetcher().mergePullRequest({
+      return await mergeForgePullRequest({
         ...request, thread: { backend: request.sourceBackend, threadId: request.sourceThreadId },
         assertCanMerge: assertNotHeld, checkStackOrder: true,
       });

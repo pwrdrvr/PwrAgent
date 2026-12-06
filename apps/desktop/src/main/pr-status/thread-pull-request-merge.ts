@@ -114,11 +114,12 @@ export async function readThreadPullRequestMerge(
 }
 
 /**
- * Merge one of a thread's attached GitHub PRs from its PR card. Main checks
- * what the renderer cannot be trusted to: the PR is the thread's, it is on
- * GitHub (the operator's `gh` lands it), the method is one of the three, and
- * no Continue After wait holds the merge. A base branch that needs a merge
- * queue gets the PR queued instead, as a to-do merge card does.
+ * Merge one of a thread's attached GitHub PRs or GitLab MRs from its PR card.
+ * Main checks what the renderer cannot be trusted to: the PR is the thread's,
+ * it belongs to a supported forge (GitHub or GitLab), the method is valid for
+ * that forge, and no Continue After wait holds the merge. A base branch that
+ * needs a merge queue or merge train gets queued instead, as a to-do merge
+ * card does.
  */
 export async function mergeThreadPullRequest(
   deps: ThreadPullRequestMergeDeps,
@@ -132,8 +133,14 @@ export async function mergeThreadPullRequest(
   const reference = typeof url === "string" ? parsePullRequestReferenceUrl(url) : undefined;
   const identity = typeof url === "string" ? pullRequestIdentity(url) : undefined;
   if (!reference || !identity) throw new Error("That is not a pull request URL.");
-  if (reference.kind !== "github") {
-    throw new Error("Merging from the PR card works for GitHub pull requests only.");
+  if (reference.kind !== "github" && reference.kind !== "gitlab") {
+    throw new Error("Merging from the PR card works for GitHub pull requests and GitLab merge requests only.");
+  }
+  if (reference.kind === "gitlab" && method === "rebase") {
+    throw new Error("GitLab merges with the project's merge method. Use merge or squash.");
+  }
+  if (reference.kind === "gitlab" && layersBelow?.length) {
+    throw new Error("GitHub stack layer merges are only supported on GitHub.");
   }
   const attached = deps.readThreadPullRequestUrls(thread)
     .find((candidate) => pullRequestIdentity(candidate) === identity);
@@ -165,8 +172,11 @@ export async function mergeThreadPullRequest(
     ...(layersBelow ? { mergeOpenLayersBelow: layersBelow } : {}),
   }, thread);
   if (merged.queued) void deps.refresh(thread).catch((error: unknown) => deps.onRefreshFailed?.(error));
+  const prefix = reference.kind === "gitlab" ? "!" : "#";
   return {
-    summary: merged.summary.includes("#") ? merged.summary : `${merged.summary} #${reference.number}`,
+    summary: merged.summary.includes("#") || merged.summary.includes("!")
+      ? merged.summary
+      : `${merged.summary} ${prefix}${reference.number}`,
     ...(merged.queued ? { queued: true } : {}),
   };
 }

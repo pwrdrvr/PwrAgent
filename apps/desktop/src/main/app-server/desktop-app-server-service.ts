@@ -603,6 +603,7 @@ import {
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import type { ThreadPullRequestMergeResult } from "../pr-status/thread-pull-request-merge";
 import { setPullRequestBaseLookup } from "../pr-status/pull-request-base-lookup";
+import { setSharedGitLabPrFetcher } from "../pr-status/forge-thread-pull-request-merge";
 import { selectDiscoveryDueThreadKeys, selectRecentPrDiscoveryThreads } from "../pr-status/pr-discovery";
 
 /** Listener registered via `onPrStatusTransition`. */
@@ -6543,10 +6544,11 @@ class DesktopAppServerService {
     const readinessGuidance = reviewReadiness
       .filter((entry) => entry.readiness !== "closed")
       .map((entry) => {
+        const matchedPr = primaryPrs.find((pr) => pr.url === entry.prUrl);
         // A PR into a branch the project still merges into reads as in any project.
         const blocked = neverMerge && !projectMergesPullRequest(
           forgeProject?.automation,
-          primaryPrs.find((pr) => pr.number === entry.prNumber)?.baseRefName,
+          matchedPr?.baseRefName,
         );
         return describePrReviewReadiness({
           prNumber: entry.prNumber,
@@ -6556,6 +6558,7 @@ class DesktopAppServerService {
           ...(entry.openFindings !== undefined ? { openFindings: entry.openFindings } : {}),
           ...(blocked ? { neverMergeProject: neverMerge } : {}),
           ...(blocked && mergeBranches.length ? { mergeBranches } : {}),
+          ...(matchedPr?.viewerCanMerge === false ? { noMergePermission: true } : {}),
         });
       });
     const automationGuidance = autoFixEnabled && forgeProject && projectBlocksAutoFix
@@ -11036,6 +11039,10 @@ class DesktopAppServerService {
     this.threadMigrationService = null;
   }
 
+  getGitLabPrFetcher(): GitLabPrFetcher {
+    return this.getPrFetcher().gitlab;
+  }
+
   private getPrFetcher(): ForgePrFetcher {
     if (!this.prFetcher) {
       this.prFetcher = new ForgePrFetcher({
@@ -11248,11 +11255,21 @@ class DesktopAppServerService {
     pullRequest: string,
   ): Promise<string | undefined> {
     const pr = this.findPrimaryAttachedPr(thread, pullRequest);
-    // Before the owner and coordinator gates: a never-merge project refuses
-    // every merge card, whoever owns the PR's offers.
-    const live = pr && (this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr);
+    // Before the owner and coordinator gates: a never-merge project or
+    // read-only repository refuses every merge card, whoever owns the PR's
+    // offers. Fall back to URL lookup in the status registry when the PR is
+    // not in the thread's primary repository.
+    const ref = !pr ? parsePullRequestReferenceUrl(pullRequest) : undefined;
+    const live = pr
+      ? (this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr)
+      : ref
+        ? this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))?.pr
+        : undefined;
     const neverMerge = this.projectNeverMergeRefusal(thread, live);
     if (neverMerge) return `${neverMerge} This card was not raised.`;
+    if (live?.viewerCanMerge === false) {
+      return `You do not have permission to merge #${live.number}. This card was not raised.`;
+    }
     const coordinator = this.prReviewOfferCoordinator;
     if (!coordinator || !pr) return undefined;
     const hold = await this.prStackHold(pr);
@@ -12247,6 +12264,7 @@ export let appServerService: DesktopAppServerService;
 export function initializeDesktopAppServerService(): DesktopAppServerService {
   // Reads the live binding, so a service swapped in by a test answers too.
   setPullRequestBaseLookup((thread, pullRequest) => appServerService?.readThreadPullRequestBaseRef(thread, pullRequest));
+  setSharedGitLabPrFetcher(() => appServerService?.getGitLabPrFetcher());
   return appServerService ??= new DesktopAppServerService();
 }
 

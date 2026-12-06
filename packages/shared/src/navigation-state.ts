@@ -786,6 +786,7 @@ export function serializeNavigationSnapshotForHash(params: {
         mergeState: pr.mergeState ?? null,
         mergeQueue: pr.mergeQueue ?? null,
         allowedMergeMethods: pr.allowedMergeMethods ?? null,
+        viewerCanMerge: pr.viewerCanMerge ?? null,
         githubStack: pr.githubStack ?? null,
         url: pr.url,
       })),

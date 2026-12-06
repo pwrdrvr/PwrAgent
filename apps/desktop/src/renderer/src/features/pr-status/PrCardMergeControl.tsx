@@ -170,7 +170,9 @@ export function PrCardMergeControl(props: {
           onClick={() => run(confirm.method, confirm.remember)}
         >
           {offer.kind === "queue" ? <MergeQueueIcon size={12} /> : <MergeIcon size={12} />}
-          {offer.kind === "queue" ? plan?.kind === "with_layers_below" ? `Add ${plan.count} PRs to queue` : "Add to queue"
+          {offer.kind === "queue"
+            ? plan?.kind === "with_layers_below" ? `Add ${plan.count} PRs to queue`
+              : offer.noun === "merge train" ? "Add to merge train" : "Add to queue"
             : plan?.kind === "with_layers_below" ? pullRequestMergeButtonLabel(confirm.method, plan)
             : THREAD_TODO_MERGE_METHOD_LABELS[confirm.method].verb}
         </button>
@@ -180,7 +182,9 @@ export function PrCardMergeControl(props: {
     control = (
       <span className="pr-status-card__merge-status">
         <PendingSpinner pairing="paired" size="sm" />
-        {offer.kind === "queue" ? "Adding to queue…" : "Merging…"}
+        {offer.kind === "queue"
+          ? offer.noun === "merge train" ? "Adding to merge train…" : "Adding to queue…"
+          : "Merging…"}
       </span>
     );
   } else if (offer.kind === "held") {
