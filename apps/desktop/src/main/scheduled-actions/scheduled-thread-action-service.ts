@@ -545,6 +545,9 @@ export class ScheduledThreadActionService {
     // row, changes nothing. The first cancel already settled everything.
     if (current.status === "cancelled") return { action: current };
     if (current.status === "failed") {
+      if (current.kind === "notification") {
+        throw new Error("This notice can no longer be cancelled. It may already have been delivered.");
+      }
       // Dismissing a failure only takes its row out of the queue. A thread
       // born from this action keeps its failed scheduled start.
       const dismissed = this.options.store.dismissFailed(current.id, this.now());
