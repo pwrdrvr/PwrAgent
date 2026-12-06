@@ -5942,6 +5942,9 @@
 
 .factory-rail-row {
   position: relative;
+  /* Keeps the z-index on the row's lines inside the row so they stay beneath
+     the stuck section header instead of painting over it. */
+  isolation: isolate;
   display: grid;
   grid-template-rows: 36px 20px;
   align-content: start;

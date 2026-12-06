@@ -4,6 +4,61 @@ import { expect, test } from "@playwright/test";
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-1-screenshots");
 
+// Rule: a stuck queue-rail section header paints over every row scrolled
+// beneath it. Each row's title and meta lines carry their own z-index, so
+// unless the row isolates them they compete with the header and, coming
+// later in the DOM, paint over its label, count, and Merge all button.
+test("queue rail rows scroll beneath the stuck section header", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 520 });
+  await page.goto("/factory-v3-1.html?theme=dark");
+  await expect(page.getByTestId("factory-merge-all")).toBeVisible();
+  // Row text is pointer-events: none so clicks reach the row's select button,
+  // which hides it from elementFromPoint. Re-enable hit testing so the probe
+  // follows paint order.
+  await page.addStyleTag({ content: ".factory-rail-row * { pointer-events: auto !important; }" });
+
+  const result = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".factory-rail__scroll")!;
+    const head = document.querySelector<HTMLElement>(
+      "section[aria-label='Ready to land'] .factory-rail-section__head",
+    )!;
+    const rowHeight = document.querySelector<HTMLElement>(".factory-rail-row")!.offsetHeight;
+    const failures: string[] = [];
+    let rowsUnderHead = 0;
+    for (let top = 0; top <= rowHeight * 2; top += 4) {
+      scroller.scrollTop = top;
+      const band = head.getBoundingClientRect();
+      const underneath = [...document.querySelectorAll<HTMLElement>(".factory-rail-row")].some((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.top < band.bottom - 1 && rect.bottom > band.top + 1;
+      });
+      if (underneath) rowsUnderHead += 1;
+      const probes = [...head.children].map((child) => {
+        const rect = child.getBoundingClientRect();
+        return { name: child.className || child.textContent || child.tagName, x: rect.left + rect.width / 2 };
+      });
+      for (let x = band.left + 4; x < band.right - 4; x += 24) probes.push({ name: "band", x });
+      const y = band.top + band.height / 2;
+      for (const probe of probes) {
+        const hit = document.elementFromPoint(probe.x, y);
+        if (!hit || !head.contains(hit)) {
+          failures.push(`scrollTop=${top} ${probe.name} @${Math.round(probe.x)}: ${hit?.className ?? "nothing"}`);
+        }
+      }
+    }
+    return {
+      scrolls: scroller.scrollHeight > scroller.clientHeight,
+      rowsUnderHead,
+      failures: failures.slice(0, 8),
+      failureCount: failures.length,
+    };
+  });
+
+  expect(result.scrolls).toBe(true);
+  expect(result.rowsUnderHead).toBeGreaterThan(0);
+  expect(result.failures).toEqual([]);
+});
+
 for (const theme of ["dark", "light"] as const) {
   test(`Factory v3.1 usability layout & screenshots (${theme})`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
