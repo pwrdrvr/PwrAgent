@@ -283,9 +283,9 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     return selectedProjectKeys?.has(projectKey) ? "include" : "neutral";
   };
 
-  const filterActive = scopeFilter
-    ? scopeFilter.include.length > 0 || scopeFilter.exclude.length > 0
-    : selectedProjectKeys !== undefined;
+  // Saved keys of projects that are no longer tracked select nothing, so
+  // only a tracked row's state makes the filter active.
+  const filterActive = trackedProjects.some((project) => projectFilterState(project.key) !== "neutral");
 
   const anyIncluded = trackedProjects.some((project) => projectFilterState(project.key) === "include");
 
@@ -423,6 +423,13 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   const visible = isProjectSelected(project.key);
                   const state = projectFilterState(project.key);
                   const pathHint = trackedPathHints.get(project.key) ?? "";
+                  const metaText = count !== undefined
+                    ? `${count} ${count === 1 ? "PR" : "PRs"}`
+                    : readError !== undefined
+                      ? "Couldn't load"
+                      : busy && visible
+                        ? "Loading…"
+                        : "Not loaded";
                   // Tri-state, so `aria-pressed` cannot describe it: the name
                   // carries the state and what the next click does.
                   const stateText = state === "include"
@@ -443,7 +450,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       data-tooltip={project.path}
                       data-scope-filter-state={state}
                       data-visible={visible ? "true" : "false"}
-                      aria-label={`${project.label}: ${stateText}. Click to ${nextText}.`}
+                      aria-label={`${project.label}: ${stateText}, ${metaText}. Click to ${nextText}.`}
                       onClick={() => cycleProject(project.key)}
                     >
                       <span className={`factory-scope-row__box factory-scope-row__box--${state}`} aria-hidden="true">
@@ -458,13 +465,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         data-nonzero={count !== undefined && count > 0 ? "true" : "false"}
                         data-tooltip={count === undefined ? readError : undefined}
                       >
-                        {count !== undefined
-                          ? `${count} ${count === 1 ? "PR" : "PRs"}`
-                          : readError !== undefined
-                            ? "Couldn't load"
-                            : busy && visible
-                              ? "Loading…"
-                              : "Not loaded"}
+                        {metaText}
                       </span>
                     </button>
                   );

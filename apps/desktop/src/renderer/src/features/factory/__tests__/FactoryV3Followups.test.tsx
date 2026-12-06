@@ -892,7 +892,7 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
       "streaming-sitemaps Not loaded",
       "PwrAgnt pwrdrvr/PwrAgnt 3 checkouts",
     ]);
-    expect(within(list).getByRole("button", { name: /^finicky: selected\./ }))
+    expect(within(list).getByRole("button", { name: /^finicky: selected, Couldn't load\./ }))
       .toHaveAttribute("data-scope-filter-state", "include");
 
     // Tracking the repository registers its primary clone, not a worktree.
@@ -902,5 +902,41 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     // Clear drops the selection and shows every tracked project.
     fireEvent.click(screen.getByRole("button", { name: "Clear project selection" }));
     expect(onSelectScope).toHaveBeenCalledWith("all");
+  });
+
+  it("offers Clear only while a tracked project is selected or hidden", () => {
+    const tracked: FactoryProjectOption = { key: "directory:/example/aster", label: "aster", path: "/example/aster", tracked: true };
+    const renderBar = (scopeFilter: { include: string[]; exclude: string[] }) => render(
+      <FactoryViewBar
+        scope="all"
+        scopeFilter={scopeFilter}
+        projects={[tracked]}
+        projectItemCounts={new Map([[tracked.key, 2]])}
+        totalItemCount={2}
+        scopeOpen
+        onToggleScopeMenu={vi.fn()}
+        onSelectScope={vi.fn()}
+        onCycleScopeProject={vi.fn()}
+        homeView="queue"
+        onSelectHomeView={vi.fn()}
+        queueCount={0}
+        backlogCount={0}
+        boardViewMode="kanban"
+        onSelectBoardViewMode={vi.fn()}
+        busy={false}
+        online
+        onRefresh={vi.fn()}
+        onOpenShortcuts={vi.fn()}
+      />,
+    );
+
+    // A saved key for a project that is no longer tracked selects nothing.
+    const stale = renderBar({ include: ["directory:/example/untracked"], exclude: [] });
+    expect(screen.queryByRole("button", { name: "Clear project selection" })).toBeNull();
+    expect(screen.getByRole("button", { name: /^aster: shown, 2 PRs\./ })).toBeVisible();
+    stale.unmount();
+
+    renderBar({ include: [], exclude: [tracked.key] });
+    expect(screen.getByRole("button", { name: "Clear project selection" })).toBeVisible();
   });
 });
