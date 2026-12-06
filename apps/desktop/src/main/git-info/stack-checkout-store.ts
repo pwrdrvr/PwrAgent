@@ -216,6 +216,8 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
           registeredWorktree: observed.registeredWorktree === true,
           version: JSON.stringify([observed.relationship, observed.head, observed.registeredWorktree, commonDir, runtime, installedGitVersion,
             env.HOME, env.USERPROFILE, env.XDG_CONFIG_HOME, env.SUDO_UID]),
+          localVersion: JSON.stringify([observed.localRelationship ?? observed.relationship, observed.head, observed.registeredWorktree, commonDir, runtime, installedGitVersion,
+            env.HOME, env.USERPROFILE, env.XDG_CONFIG_HOME, env.SUDO_UID]),
         };
       }, demand);
     },

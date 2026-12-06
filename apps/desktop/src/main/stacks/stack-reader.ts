@@ -55,8 +55,9 @@ const MAX_CLONE_STATUS_ENTRIES = 512;
 const MAX_WITNESSED_WORKTREES = 256;
 const MAX_WITNESSED_REF_ENTRIES = 1_024;
 const MAX_WITNESSED_CONFIG_BYTES = 1024 * 1024;
-const MAX_WITNESSED_GLOBAL_INCLUDE_DEPTH = 2;
-const MAX_WITNESSED_GLOBAL_CONFIG_FILES = 16;
+const MAX_WITNESSED_GLOBAL_INCLUDE_DEPTH = 10;
+const MAX_WITNESSED_GLOBAL_CONFIG_FILES = 64;
+const MAX_CACHED_ROSTERS = 512;
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 type CatalogObservation = { catalog: CatalogRead; version?: string };
@@ -153,11 +154,56 @@ type CheckoutLookup = Checkout | "unavailable" | undefined;
 type InventoryCheckoutResult = { cwd: string; checkout: CheckoutLookup; corroborated: boolean };
 type Clone = Checkout & { catalog: CatalogRead };
 type CheckoutIdentity = NonNullable<Awaited<ReturnType<ReturnType<typeof createStackCheckoutHints>["checkoutIdentity"]>>>;
-type WorktreeRoster = { seed: Checkout; roots: ReadonlySet<string>; configVersion: string; remoteCandidates: string[] };
+type RosterConfigWitness = {
+  commonDir: string;
+  envVersion: string;
+  fullConfigWitness: string;
+  discoveryConfigVersion: string;
+  rootConfigPaths: readonly string[];
+  homeDir: string | undefined;
+};
+type WorktreeRoster = {
+  seed: Checkout;
+  roots: ReadonlySet<string>;
+  configVersion: string;
+  remoteCandidates: string[];
+  configWitness?: RosterConfigWitness;
+};
 type WorktreeInventoryOutcome =
   | { status: "ready"; roster: WorktreeRoster }
   | { status: "declined"; configVersion?: string }
   | { status: "unavailable" };
+type CachedRosterDecision =
+  | {
+      status: "declined";
+      envVersion: string;
+      commonVersion: string;
+      fullConfigWitness: string;
+      discoveryConfigVersion: string;
+      rootConfigPaths: readonly string[];
+      homeDir: string | undefined;
+      expiresAt: number;
+    }
+  | {
+      status: "ready";
+      envVersion: string;
+      commonVersion: string;
+      fullConfigWitness: string;
+      worktreesWitness: string;
+      rootConfigPaths: readonly string[];
+      homeDir: string | undefined;
+      roster: WorktreeRoster;
+      expiresAt: number;
+    };
+type RosterCacheAccess = {
+  get: (commonDir: string) => CachedRosterDecision | undefined;
+  set: (commonDir: string, entry: CachedRosterDecision) => void;
+  touch: (commonDir: string, entry: CachedRosterDecision) => void;
+  delete: (commonDir: string) => void;
+  now: () => number;
+  hasCorroboratedSeedCache: () => boolean;
+  claimTtlRevalidation?: (commonDir: string, cost: number) => boolean;
+};
 type RosterMember = { roster: WorktreeRoster; gitDir: string };
 type RegisteredWorktrees = {
   commonVersion: string;
@@ -168,8 +214,9 @@ type RegisteredWorktrees = {
 type EffectiveConfig = {
   raw: string;
   settings: string[];
+  localSettings: string[];
   origins: Set<string>;
-  firstSystemOrigin?: string;
+  systemOrigins: Set<string>;
   allFileOrigins: boolean;
 };
 
@@ -177,14 +224,16 @@ function parseEffectiveConfig(cwd: string, stdout: string): EffectiveConfig | un
   const records = stdout.split("\0");
   if (records.pop() !== "" || records.length % 3 !== 0) return undefined;
   const settings: string[] = [];
+  const localSettings: string[] = [];
   const origins = new Set<string>();
-  let firstSystemOrigin: string | undefined;
+  const systemOrigins = new Set<string>();
   let allFileOrigins = true;
   for (let index = 0; index < records.length; index += 3) {
     const scope = records[index]!;
     const origin = records[index + 1]!;
     const setting = records[index + 2]!;
     settings.push(setting);
+    if (scope === "local") localSettings.push(setting);
     if (origin.startsWith("file:")) {
       const target = origin.slice("file:".length);
       if (!target || /[\r\n\uFFFD]/.test(target)) {
@@ -192,19 +241,30 @@ function parseEffectiveConfig(cwd: string, stdout: string): EffectiveConfig | un
       } else {
         const resolved = path.resolve(cwd, target);
         origins.add(resolved);
-        if (scope === "system" && !firstSystemOrigin) firstSystemOrigin = resolved;
+        if (scope === "system") systemOrigins.add(resolved);
       }
     } else {
       allFileOrigins = false;
     }
   }
-  return { raw: stdout, settings, origins, firstSystemOrigin, allFileOrigins };
+  return { raw: stdout, settings, localSettings, origins, systemOrigins, allFileOrigins };
 }
 
-function configCanVaryAcrossWorktrees(settings: readonly string[], commonDir: string): boolean {
+function normalizeGitdirPrefix(value: string): string {
+  return value.split(path.sep).join("/").replace(/\/+/g, "/").toLowerCase();
+}
+
+function configCanVaryAcrossWorktrees(
+  settings: readonly string[],
+  commonDir: string,
+  homeDirs?: readonly string[],
+): boolean {
   // Standard linked worktrees have canonical Git directories immediately
   // below this path. Compare conservatively across both gitdir case modes.
-  const adminPrefix = path.join(commonDir, "worktrees").split(path.sep).join("/").toLowerCase() + "/";
+  const adminPrefix = normalizeGitdirPrefix(path.join(commonDir, "worktrees")).replace(/\/?$/, "/");
+  const normalizedHomes = homeDirs
+    ?.filter((dir) => path.isAbsolute(dir))
+    .map((dir) => normalizeGitdirPrefix(dir).replace(/\/+$/, ""));
   return settings.some((setting) => {
     const key = setting.split("\n", 1)[0];
     // The extension permits a worktree config file. Each registered member,
@@ -213,10 +273,28 @@ function configCanVaryAcrossWorktrees(settings: readonly string[], commonDir: st
     if (!key.startsWith("includeif.")) return false;
     // Remote URLs are shared if all other includes and config scopes are shared.
     if (key.startsWith("includeif.hasconfig:remote.*.url:") && key.endsWith(".path")) return false;
-    const pattern = /^includeif\.gitdir(?:\/i)?:((?:[A-Za-z]:)?\/[^*?\[\\\r\n]+)\.path$/.exec(key)?.[1]?.toLowerCase();
-    if (!pattern) return true;
-    // A trailing slash in a literal pattern includes its descendants.
-    return pattern.startsWith(adminPrefix) || (pattern.endsWith("/") && adminPrefix.startsWith(pattern));
+    const rawPattern = /^includeif\.gitdir(?:\/i)?:([^*?\[\\\r\n]+)\.path$/.exec(key)?.[1]?.toLowerCase();
+    if (!rawPattern) return true;
+    const expanded: string[] = [];
+    if (rawPattern.startsWith("~/")) {
+      if (!normalizedHomes?.length) return true;
+      const suffix = rawPattern.slice(2);
+      for (const home of normalizedHomes) expanded.push(`${home}/${suffix}`.replace(/\/+/g, "/"));
+    } else if (/^(?:[a-z]:)?\//.test(rawPattern)) {
+      expanded.push(rawPattern.replace(/\/+/g, "/"));
+    } else {
+      // Relative patterns (e.g. `foo/` or `./foo/`) can match individual worktrees.
+      return true;
+    }
+    return expanded.some((pattern) => {
+      if (pattern.split("/").includes("..")) return true;
+      // A literal ancestor directory ending in `/` covers the entire
+      // `<commonDir>/worktrees/` tree uniformly across every standard linked
+      // worktree (including the seed whose `--includes` already expanded it).
+      if (pattern.endsWith("/") && adminPrefix.startsWith(pattern)) return false;
+      // Any pattern entering `<commonDir>/worktrees/` can target one worktree.
+      return pattern.startsWith(adminPrefix);
+    });
   });
 }
 
@@ -315,6 +393,9 @@ export class StackReadObservation {
   private readonly preflightCheckoutVersions = new Map<string, string | undefined>();
   private readonly catalogs = new Map<string, Promise<CatalogObservation>>();
   private readonly worktreeInventories = new Map<string, RegisteredWorktrees>();
+  private readonly configWitnessCache = new Map<string, Promise<string | undefined>>();
+  private readonly worktreesWitnessCache = new Map<string, Promise<string | undefined>>();
+  private readonly seedValidityCache = new Map<string, Promise<boolean>>();
   // A fresh lookup can replace a checkout at the same path. Its predecessor's
   // roster and identity cannot vouch for that new Git result.
   private readonly rosterByCheckout = new WeakMap<Checkout, RosterMember>();
@@ -348,10 +429,14 @@ export class StackReadObservation {
   }
 
   /** Cap synchronous TTL revalidations in one background navigation pass. */
-  claimBackgroundTtlRevalidation(cwd: string, limit: number): boolean {
-    if (!this.reservedTtlRevalidations.delete(cwd)
-      && this.backgroundTtlRevalidations + this.reservedTtlRevalidations.size >= limit) return false;
-    this.backgroundTtlRevalidations += 1;
+  claimBackgroundTtlRevalidation(cwd: string, limit: number, cost = 1): boolean {
+    const effectiveCost = Math.min(Math.max(1, cost), Math.max(1, limit));
+    const wasReserved = this.reservedTtlRevalidations.delete(cwd);
+    const used = this.backgroundTtlRevalidations + this.reservedTtlRevalidations.size;
+    if (used + effectiveCost > limit && !(wasReserved && this.backgroundTtlRevalidations === 0)) {
+      return false;
+    }
+    this.backgroundTtlRevalidations += effectiveCost;
     return true;
   }
 
@@ -409,21 +494,82 @@ export class StackReadObservation {
       const member = this.rosterMember(checkout);
       if (member) rosters.add(member.roster);
     }
-    return await inventoryStillMatches(rosters, this.demand.signal, async ({ seed, configVersion }) => {
+    return await inventoryStillMatches(rosters, this.demand.signal, async ({ seed, configVersion, configWitness }) => {
+      if (configWitness) {
+        const currentEnv = this.hints.gitEnvironmentVersion();
+        if (currentEnv === configWitness.envVersion) {
+          // Always sample disk fresh here (not memoized) so config edits or
+          // seed deletion/replacement while this observation was in flight
+          // invalidate immediately.
+          const [current, seedValid] = await Promise.all([
+            observeConfigFilesWitness(
+              configWitness.commonDir,
+              configWitness.envVersion,
+              configWitness.rootConfigPaths,
+              configWitness.homeDir,
+              this.inventoryDemand,
+            ),
+            this.isSeedStillValid(seed.root, configWitness.commonDir, false),
+          ]);
+          if (current !== undefined) return seedValid && current === configWitness.fullConfigWitness;
+        }
+      }
       const config = await readEffectiveConfig(seed.root, this.inventoryDemand, this, "roster-recheck").catch(() => undefined);
       return config !== undefined && effectiveConfigVersion(config) === configVersion;
     });
+  }
+
+  private async isSeedStillValid(seedRoot: string, commonDir: string, useMemo: boolean): Promise<boolean> {
+    const check = async () => {
+      const identity = await this.hints.checkoutIdentity(seedRoot);
+      return identity?.registeredWorktree === true
+        && identity.root === seedRoot
+        && identity.commonDir === commonDir;
+    };
+    if (!useMemo) return await check();
+    const key = JSON.stringify([seedRoot, commonDir]);
+    let pending = this.seedValidityCache.get(key);
+    if (!pending) {
+      pending = check();
+      this.seedValidityCache.set(key, pending);
+    }
+    return await pending;
+  }
+
+  observeCachedConfigWitness(
+    commonDir: string,
+    envVersion: string,
+    rootConfigPaths: readonly string[],
+    homeDir: string | undefined,
+  ): Promise<string | undefined> {
+    const key = JSON.stringify([commonDir, envVersion, rootConfigPaths, homeDir]);
+    let pending = this.configWitnessCache.get(key);
+    if (!pending) {
+      pending = observeConfigFilesWitness(commonDir, envVersion, rootConfigPaths, homeDir, this.inventoryDemand);
+      this.configWitnessCache.set(key, pending);
+    }
+    return pending;
+  }
+
+  private observeCachedWorktreesWitness(commonDir: string): Promise<string | undefined> {
+    let pending = this.worktreesWitnessCache.get(commonDir);
+    if (!pending) {
+      pending = observeWorktreesDirectoryWitness(commonDir, this.inventoryDemand);
+      this.worktreesWitnessCache.set(commonDir, pending);
+    }
+    return pending;
   }
 
   async registeredCheckout(
     cwd: string,
     before: CheckoutIdentity,
     ready?: WorktreeRoster,
+    rosterCache?: RosterCacheAccess,
   ): Promise<{ checkout?: Checkout; declinedConfigVersion?: string }> {
     if (!before.registeredWorktree || !before.commonVersion || this.hints.requiresGitDiscovery) return {};
     let inventory = this.worktreeInventories.get(before.commonDir);
     if (!inventory) {
-      const pending = this.readRegisteredWorktrees(cwd, before);
+      const pending = this.resolveRegisteredWorktrees(cwd, before, rosterCache);
       const entry: RegisteredWorktrees = { commonVersion: before.commonVersion, pending };
       this.worktreeInventories.set(before.commonDir, entry);
       inventory = entry;
@@ -447,51 +593,151 @@ export class StackReadObservation {
     return { checkout };
   }
 
+  private async resolveRegisteredWorktrees(
+    cwd: string,
+    before: CheckoutIdentity,
+    rosterCache?: RosterCacheAccess,
+  ): Promise<WorktreeInventoryOutcome> {
+    const envVersion = this.hints.gitEnvironmentVersion();
+    const cached = rosterCache && envVersion ? rosterCache.get(before.commonDir) : undefined;
+    if (cached && envVersion && cached.envVersion === envVersion && cached.commonVersion === before.commonVersion) {
+      const currentFullConfig = await this.observeCachedConfigWitness(
+        before.commonDir,
+        envVersion,
+        cached.rootConfigPaths,
+        cached.homeDir,
+      );
+      if (currentFullConfig === cached.fullConfigWitness) {
+        const worktreesMatch = cached.status === "declined"
+          || (
+            await this.observeCachedWorktreesWitness(before.commonDir) === cached.worktreesWitness
+            && await this.isSeedStillValid(cached.roster.seed.root, before.commonDir, true)
+          );
+        if (worktreesMatch) {
+          const fresh = cached.expiresAt > rosterCache!.now();
+          const revalidationCost = cached.status === "ready" ? 3 : 1;
+          if (fresh || (rosterCache?.claimTtlRevalidation && !rosterCache.claimTtlRevalidation(before.commonDir, revalidationCost))) {
+            rosterCache!.touch(before.commonDir, cached);
+            return cached.status === "declined"
+              ? { status: "declined", configVersion: cached.discoveryConfigVersion }
+              : { status: "ready", roster: cached.roster };
+          }
+        } else {
+          rosterCache!.delete(before.commonDir);
+        }
+      } else {
+        rosterCache!.delete(before.commonDir);
+      }
+    }
+    return await this.readRegisteredWorktrees(cwd, before, rosterCache);
+  }
+
   private async hasCurrentRegistration(cwd: string, before: CheckoutIdentity): Promise<boolean> {
     const current = await this.hints.checkoutIdentity(cwd);
     return current?.registeredWorktree === true && current.version === before.version;
   }
 
-  private async readRegisteredWorktrees(cwd: string, before: CheckoutIdentity): Promise<WorktreeInventoryOutcome> {
+  private async readRegisteredWorktrees(
+    cwd: string,
+    before: CheckoutIdentity,
+    rosterCache?: RosterCacheAccess,
+  ): Promise<WorktreeInventoryOutcome> {
     const demand = this.inventoryDemand;
-    const seed = this.checkoutLookup(cwd, demand, checkoutPathClass(before.physicalDirectory, before.root));
-    const checkout = await seed;
-    if (!checkout || checkout === "unavailable" || checkout.root !== before.root || checkout.commonDir !== before.commonDir) {
+    const skipEagerSeed = Boolean(rosterCache?.hasCorroboratedSeedCache());
+    let seed: Promise<CheckoutLookup> | undefined;
+    let checkout: CheckoutLookup | undefined;
+    const ensureSeed = async (): Promise<Checkout | undefined> => {
+      if (!seed) {
+        seed = this.checkoutLookup(cwd, demand, checkoutPathClass(before.physicalDirectory, before.root));
+      }
+      checkout = await seed;
+      if (!checkout || checkout === "unavailable" || checkout.root !== before.root || checkout.commonDir !== before.commonDir) {
+        return undefined;
+      }
+      return checkout;
+    };
+    if (!skipEagerSeed && !await ensureSeed()) {
+      rosterCache?.delete(before.commonDir);
       return { status: "unavailable" };
     }
     let outcome: WorktreeInventoryOutcome = { status: "unavailable" };
+    let cachedEntry: CachedRosterDecision | undefined;
     try {
       // Follow unconditional includes in all config scopes. Git reports
       // conditional directives even when their target is disabled at the seed.
-      const config = await readEffectiveConfig(checkout.root, demand, this);
+      const config = await readEffectiveConfig(before.root, demand, this);
       const configVersion = effectiveConfigVersion(config);
-      if (configCanVaryAcrossWorktrees(config.settings, before.commonDir)) {
-        const declinedConfigVersion = await witnessDeclinedRosterConfigVersion(
-          before.commonDir,
-          this.hints.gitEnvironmentVersion(),
-          config,
-          demand,
-        );
-        outcome = { status: "declined", configVersion: declinedConfigVersion };
-      } else {
-        const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, { origin: this, operation: "roster-list", pathClass: "root" });
-        const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
-          (branch || entries.includes("detached")) && !entries.some((entry) => /^prunable(?: |$)/.test(entry)))
-          .map(({ path }) => path));
-        if (roots.has(checkout.root)) {
-          outcome = {
-            status: "ready",
-            roster: { seed: checkout, roots, configVersion, remoteCandidates: rosterRemoteCandidates(config.settings) },
+      const envVersion = this.hints.gitEnvironmentVersion();
+      const homeDir = process.env.HOME || process.env.USERPROFILE;
+      let homeDirs: string[] | undefined;
+      if (homeDir && path.isAbsolute(homeDir)) {
+        const canonicalHome = await runPrMetadataFileProbe(() => realpath(homeDir), demand);
+        if (canonicalHome) {
+          homeDirs = canonicalHome === homeDir ? [homeDir] : [homeDir, canonicalHome];
+        }
+      }
+      const configWitness = await witnessEffectiveConfig(before.commonDir, envVersion, config, demand);
+      if (configCanVaryAcrossWorktrees(config.settings, before.commonDir, homeDirs)) {
+        if (configWitness && envVersion && rosterCache) {
+          cachedEntry = {
+            status: "declined",
+            envVersion,
+            commonVersion: before.commonVersion,
+            fullConfigWitness: configWitness.fullConfigWitness,
+            discoveryConfigVersion: configWitness.discoveryConfigVersion,
+            rootConfigPaths: configWitness.rootConfigPaths,
+            homeDir: configWitness.homeDir,
+            expiresAt: rosterCache.now() + 30_000,
           };
+        }
+        outcome = { status: "declined", configVersion: configWitness?.discoveryConfigVersion };
+      } else {
+        const verifiedSeed = await ensureSeed();
+        if (verifiedSeed) {
+          const output = await git(verifiedSeed.root, ["worktree", "list", "--porcelain", "-z"], demand, { origin: this, operation: "roster-list", pathClass: "root" });
+          const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
+            (branch || entries.includes("detached")) && !entries.some((entry) => /^prunable(?: |$)/.test(entry)))
+            .map(({ path }) => path));
+          if (roots.has(verifiedSeed.root)) {
+            const roster: WorktreeRoster = {
+              seed: verifiedSeed,
+              roots,
+              configVersion,
+              remoteCandidates: rosterRemoteCandidates(config.settings),
+              ...(configWitness ? { configWitness } : {}),
+            };
+            if (configWitness && envVersion && rosterCache) {
+              const worktreesWitness = await observeWorktreesDirectoryWitness(before.commonDir, demand);
+              if (worktreesWitness) {
+                cachedEntry = {
+                  status: "ready",
+                  envVersion,
+                  commonVersion: before.commonVersion,
+                  fullConfigWitness: configWitness.fullConfigWitness,
+                  worktreesWitness,
+                  rootConfigPaths: configWitness.rootConfigPaths,
+                  homeDir: configWitness.homeDir,
+                  roster,
+                  expiresAt: rosterCache.now() + 30_000,
+                };
+              }
+            }
+            outcome = { status: "ready", roster };
+          }
         }
       }
     } catch {
       demand.signal?.throwIfAborted();
     }
-    if (await this.hasCurrentRegistration(cwd, before)) return outcome;
+    if (await this.hasCurrentRegistration(cwd, before)) {
+      if (cachedEntry) rosterCache?.set(before.commonDir, cachedEntry);
+      else if (outcome.status === "unavailable") rosterCache?.delete(before.commonDir);
+      return outcome;
+    }
+    rosterCache?.delete(before.commonDir);
     // The exact lookup predates a changed registration. Discard it so the
     // fallback observes the seed's current checkout even if the roster failed.
-    if (this.checkouts.get(cwd) === seed) this.checkouts.delete(cwd);
+    if (seed && this.checkouts.get(cwd) === seed) this.checkouts.delete(cwd);
     return { status: "unavailable" };
   }
 
@@ -849,6 +1095,7 @@ function observeStackAttachments(checkouts: ReadonlyMap<string, Checkout>, obser
 async function resolveAttachmentCheckouts(
   rows: readonly StackThreadRow[], checkouts: ReadonlyMap<string, Checkout>, clones: ReadonlyMap<string, Checkout>,
   observation: StackReadObservation,
+  lookupFallback?: (cwd: string) => Promise<CheckoutLookup>,
 ): Promise<Map<string, CheckoutLookup>> {
   const { hints, inventoryDemand } = observation;
   const resolved = new Map<string, CheckoutLookup>();
@@ -880,6 +1127,7 @@ async function resolveAttachmentCheckouts(
       const registered = physical && rosteredRoots.get(physical);
       if (registered) return [cwd, registered.checkout] as const;
     }
+    if (lookupFallback) return [cwd, await lookupFallback(cwd)] as const;
     // The selected executable can depend on config outside the checkout.
     // Ask Git for current provenance when the filesystem cannot prove it.
     return [cwd, await locateCheckout(cwd, observation, inventoryDemand)] as const;
@@ -1038,11 +1286,104 @@ async function configHasIncludes(configPath: string, expectedVersion: string, si
   }
 }
 
+function findSectionHeaderClose(line: string): number {
+  let inQuotes = false;
+  for (let index = 1; index < line.length; index++) {
+    const ch = line[index]!;
+    if (inQuotes) {
+      if (ch === "\\") {
+        index++;
+        if (index >= line.length) return -1;
+      } else if (ch === "\"") {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === "\"") inQuotes = true;
+    else if (ch === "]") return index;
+  }
+  return -1;
+}
+
+function lineContinues(rawLine: string, startsInQuotes: boolean): { continues: boolean; inQuotes: boolean } {
+  let inQuotes = startsInQuotes;
+  let index = 0;
+  while (index < rawLine.length) {
+    const ch = rawLine[index]!;
+    if (ch === "\\") {
+      if (index === rawLine.length - 1) return { continues: true, inQuotes };
+      index += 2;
+      continue;
+    }
+    if (ch === "\"") {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && (ch === "#" || ch === ";")) {
+      return { continues: false, inQuotes: false };
+    }
+    index++;
+  }
+  return { continues: false, inQuotes };
+}
+
+function parseGitConfigPathValue(rawValue: string): string | undefined {
+  let value = "";
+  let inQuotes = false;
+  let trailingSpaceStart = -1;
+  for (let index = 0; index < rawValue.length; index++) {
+    const ch = rawValue[index]!;
+    if (inQuotes) {
+      if (ch === "\\") {
+        index++;
+        if (index >= rawValue.length) return undefined;
+        const escaped = rawValue[index]!;
+        if (escaped === "\\" || escaped === "\"") {
+          value += escaped;
+          trailingSpaceStart = -1;
+        } else {
+          // Reject control or unknown escapes conservatively so Git decides.
+          return undefined;
+        }
+      } else if (ch === "\"") {
+        inQuotes = false;
+      } else {
+        value += ch;
+        trailingSpaceStart = -1;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inQuotes = true;
+      trailingSpaceStart = -1;
+    } else if (ch === "#" || ch === ";") {
+      break;
+    } else if (ch === "\\") {
+      index++;
+      if (index >= rawValue.length) return undefined;
+      const escaped = rawValue[index]!;
+      if (escaped === "\\" || escaped === "\"") {
+        value += escaped;
+        trailingSpaceStart = -1;
+      } else {
+        return undefined;
+      }
+    } else if (ch === " " || ch === "\t") {
+      if (trailingSpaceStart < 0) trailingSpaceStart = value.length;
+      value += ch;
+    } else {
+      trailingSpaceStart = -1;
+      value += ch;
+    }
+  }
+  if (inQuotes) return undefined;
+  if (trailingSpaceStart >= 0) value = value.slice(0, trailingSpaceStart);
+  return value || undefined;
+}
+
 /**
  * Parse literal `path = ...` entries inside `[include]` / `[includeIf]` sections
- * of a global Git config. Returns `undefined` when any include directive uses
- * escapes, continuations, or syntax that cannot be resolved safely, so the
- * caller falls back to live Git.
+ * of a Git config. Returns `undefined` when an include directive uses line
+ * continuations or syntax that cannot be resolved safely, so the caller falls
+ * back to live Git.
  */
 function parseGlobalConfigIncludeTargets(
   text: string,
@@ -1051,46 +1392,57 @@ function parseGlobalConfigIncludeTargets(
 ): string[] | undefined {
   const targets: string[] = [];
   let inInclude = false;
+  let inContinuation = false;
+  let continuationInQuotes = false;
+  const parseIncludeDirective = (entry: string): boolean => {
+    if (entry.endsWith("\\")) return false;
+    const match = /^path\s*=\s*(.+)$/i.exec(entry);
+    if (!match) return true;
+    const value = parseGitConfigPathValue(match[1]!.trim());
+    if (!value) return false;
+    if (value.startsWith("~/") || value.startsWith("~\\")) {
+      if (!homeDir) return false;
+      targets.push(path.resolve(homeDir, value.slice(2)));
+    } else if (value.startsWith("~")) {
+      return false;
+    } else {
+      targets.push(path.isAbsolute(value) ? value : path.resolve(path.dirname(configPath), value));
+    }
+    return true;
+  };
   for (const rawLine of text.split(/\r?\n/)) {
+    if (inContinuation) {
+      if (inInclude) return undefined;
+      const next = lineContinues(rawLine, continuationInQuotes);
+      inContinuation = next.continues;
+      continuationInQuotes = next.continues ? next.inQuotes : false;
+      continue;
+    }
     const line = rawLine.trim();
     if (!line || line.startsWith("#") || line.startsWith(";")) continue;
     if (line.startsWith("[")) {
-      const closeIndex = line.indexOf("]");
+      const closeIndex = findSectionHeaderClose(line);
       if (closeIndex < 0) return undefined;
       const header = line.slice(0, closeIndex + 1);
       inInclude = /^\[\s*include(?:if)?(?:\s|"|\])/i.test(header);
       const trailing = line.slice(closeIndex + 1).trim();
-      if (inInclude && trailing && !trailing.startsWith("#") && !trailing.startsWith(";")) {
-        return undefined;
+      if (!trailing || trailing.startsWith("#") || trailing.startsWith(";")) continue;
+      if (inInclude) {
+        if (!parseIncludeDirective(trailing)) return undefined;
+      } else {
+        const next = lineContinues(trailing, false);
+        inContinuation = next.continues;
+        continuationInQuotes = next.continues ? next.inQuotes : false;
       }
       continue;
     }
-    if (!inInclude) continue;
-    if (rawLine.endsWith("\\")) return undefined;
-    const match = /^path\s*=\s*(.+)$/i.exec(line);
-    if (!match) continue;
-    let value = match[1]!.trim();
-    if (value.startsWith("\"")) {
-      const endQuote = value.indexOf("\"", 1);
-      if (endQuote < 0) return undefined;
-      const rest = value.slice(endQuote + 1).trim();
-      if (rest && !rest.startsWith("#") && !rest.startsWith(";")) return undefined;
-      value = value.slice(1, endQuote);
-      if (value.includes("\\")) return undefined;
-    } else {
-      const commentIndex = value.search(/[;#]/);
-      if (commentIndex >= 0) value = value.slice(0, commentIndex).trim();
-      if (value.includes("\"") || value.includes("\\")) return undefined;
+    if (!inInclude) {
+      const next = lineContinues(rawLine, false);
+      inContinuation = next.continues;
+      continuationInQuotes = next.continues ? next.inQuotes : false;
+      continue;
     }
-    if (!value) return undefined;
-    if (value.startsWith("~/") || value.startsWith("~\\")) {
-      if (!homeDir) return undefined;
-      targets.push(path.resolve(homeDir, value.slice(2)));
-    } else if (value.startsWith("~")) {
-      return undefined;
-    } else {
-      targets.push(path.isAbsolute(value) ? value : path.resolve(path.dirname(configPath), value));
-    }
+    if (!parseIncludeDirective(line)) return undefined;
   }
   return targets;
 }
@@ -1111,8 +1463,10 @@ async function collectWitnessedConfigFiles(
     if (witnessed.size >= MAX_WITNESSED_GLOBAL_CONFIG_FILES) return undefined;
     const version = await followedFileOrMissingVersion(configPath, signal);
     if (!version) return undefined;
-    witnessed.set(configPath, version);
-    if (version === "missing") continue;
+    if (version === "missing") {
+      witnessed.set(configPath, version);
+      continue;
+    }
     let text: string;
     try {
       const info = await stat(configPath, { bigint: true });
@@ -1123,6 +1477,8 @@ async function collectWitnessedConfigFiles(
     } catch {
       return undefined;
     }
+    const contentHash = createHash("sha256").update(text).digest("hex");
+    witnessed.set(configPath, `${version}:${contentHash}`);
     const includes = parseGlobalConfigIncludeTargets(text, configPath, homeDir);
     if (!includes) return undefined;
     if (includes.length && depth >= MAX_WITNESSED_GLOBAL_INCLUDE_DEPTH) return undefined;
@@ -1151,24 +1507,114 @@ function normalizeOriginKey(target: string): string {
   return process.platform === "win32" ? target.toLowerCase() : target;
 }
 
+const DISCOVERY_LOCAL_SETTING_KEY = /^(?:core|extensions|include|includeif|remote|safe|worktree)\./;
+
+function discoveryLocalSettingsDigest(localSettings: readonly string[]): string {
+  const hash = createHash("sha256");
+  for (const setting of localSettings) {
+    const key = setting.split("\n", 1)[0] ?? "";
+    if (DISCOVERY_LOCAL_SETTING_KEY.test(key)) {
+      hash.update(setting);
+      hash.update("\0");
+    }
+  }
+  return hash.digest("hex");
+}
+
+function hashWitnessedConfigEntries(
+  commonDir: string,
+  envVersion: string,
+  witnessed: ReadonlyMap<string, string>,
+  excludePath?: string,
+  extraSuffix?: string,
+): string {
+  const excludeKey = excludePath ? normalizeOriginKey(path.resolve(excludePath)) : undefined;
+  const hash = createHash("sha256");
+  hash.update(JSON.stringify([envVersion, commonDir]));
+  hash.update("\0");
+  for (const [configPath, version] of [...witnessed.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
+    if (excludeKey && normalizeOriginKey(configPath) === excludeKey) continue;
+    hash.update(`dcfg:${configPath}=${version}\0`);
+  }
+  if (extraSuffix !== undefined) hash.update(`local:${extraSuffix}\0`);
+  return hash.digest("hex");
+}
+
 /**
- * Compute a seed-independent config witness when roster admission declines due
- * to conditional includes or worktree-varying config. Witnesses every root
- * config file and every declared `[include]` / `[includeIf]` target file
- * regardless of whether the condition matched at the seed worktree, and fails
- * closed if any Git-observed origin is outside the witnessed graph.
+ * Pure disk re-check of a previously witnessed config graph (no Git spawn).
+ * Returns the exact `fullConfigWitness` produced by `witnessEffectiveConfig`.
  */
-async function witnessDeclinedRosterConfigVersion(
+async function observeConfigFilesWitness(
+  commonDir: string,
+  envVersion: string,
+  rootConfigPaths: readonly string[],
+  homeDir: string | undefined,
+  demand: PrMetadataDemand,
+): Promise<string | undefined> {
+  return await runPrMetadataFileProbe(async (signal) => {
+    const witnessed = await collectWitnessedConfigFiles(rootConfigPaths, homeDir, signal);
+    if (!witnessed) return undefined;
+    return hashWitnessedConfigEntries(commonDir, envVersion, witnessed);
+  }, demand);
+}
+
+/**
+ * Pure disk witness of `<commonDir>/worktrees` for caching accepted rosters
+ * across observations. Changes to worktree membership, `gitdir` backlinks,
+ * `config.worktree`, or `locked` markers invalidate immediately.
+ */
+async function observeWorktreesDirectoryWitness(
+  commonDir: string,
+  demand: PrMetadataDemand,
+): Promise<string | undefined> {
+  return await runPrMetadataFileProbe(async (signal) => {
+    const hash = createHash("sha256");
+    const worktreesDir = path.join(commonDir, "worktrees");
+    let entries;
+    try {
+      entries = await readdir(worktreesDir, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+      return undefined;
+    }
+    if (entries.length > MAX_WITNESSED_WORKTREES) return undefined;
+    entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+    hash.update(`wtdir:${entries.length}\0`);
+    for (const entry of entries) {
+      signal.throwIfAborted();
+      if (!entry.isDirectory()) return undefined;
+      const entryDir = path.join(worktreesDir, entry.name);
+      const [wtGitdir, wtConfig, wtLocked] = await Promise.all([
+        regularFileOrMissingVersion(path.join(entryDir, "gitdir"), signal),
+        regularFileOrMissingVersion(path.join(entryDir, "config.worktree"), signal),
+        regularFileOrMissingVersion(path.join(entryDir, "locked"), signal),
+      ]);
+      if (!wtGitdir || !wtConfig || !wtLocked) return undefined;
+      hash.update(`wt:${entry.name}:${wtGitdir}:${wtConfig}:${wtLocked}\0`);
+    }
+    return hash.digest("hex");
+  }, demand);
+}
+
+/**
+ * Compute a seed-independent config witness over every root config file and
+ * every declared `[include]` / `[includeIf]` target file regardless of whether
+ * conditional includes matched at the seed worktree. Fails closed if any
+ * Git-observed origin is outside the witnessed graph.
+ */
+async function witnessEffectiveConfig(
   commonDir: string,
   envVersion: string | undefined,
   config: EffectiveConfig,
   demand: PrMetadataDemand,
-): Promise<string | undefined> {
+): Promise<RosterConfigWitness | undefined> {
   if (!envVersion || !config.allFileOrigins) return undefined;
   return await runPrMetadataFileProbe(async (signal) => {
     const env = process.env;
-    const rootPaths = new Set<string>([path.join(commonDir, "config")]);
-    if (config.firstSystemOrigin) rootPaths.add(config.firstSystemOrigin);
+    const repoConfigPath = path.resolve(path.join(commonDir, "config"));
+    const rootPaths = new Set<string>([repoConfigPath]);
+    for (const systemOrigin of config.systemOrigins) rootPaths.add(systemOrigin);
     if (env.HOME) {
       rootPaths.add(path.join(env.HOME, ".gitconfig"));
       rootPaths.add(path.join(env.HOME, ".config", "git", "config"));
@@ -1179,7 +1625,8 @@ async function witnessDeclinedRosterConfigVersion(
     }
     if (env.XDG_CONFIG_HOME) rootPaths.add(path.join(env.XDG_CONFIG_HOME, "git", "config"));
     const homeDir = env.HOME || env.USERPROFILE;
-    const witnessed = await collectWitnessedConfigFiles([...rootPaths], homeDir, signal);
+    const rootConfigPaths = [...rootPaths].sort();
+    const witnessed = await collectWitnessedConfigFiles(rootConfigPaths, homeDir, signal);
     if (!witnessed) return undefined;
 
     const covered = new Set<string>();
@@ -1197,13 +1644,23 @@ async function witnessDeclinedRosterConfigVersion(
       if (!canonical || !covered.has(normalizeOriginKey(canonical))) return undefined;
     }
 
-    const hash = createHash("sha256");
-    hash.update(JSON.stringify([envVersion, commonDir]));
-    hash.update("\0");
-    for (const [configPath, version] of [...witnessed.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
-      hash.update(`dcfg:${configPath}=${version}\0`);
-    }
-    return hash.digest("hex");
+    const fullConfigWitness = hashWitnessedConfigEntries(commonDir, envVersion, witnessed);
+    const localDigest = discoveryLocalSettingsDigest(config.localSettings);
+    const discoveryConfigVersion = hashWitnessedConfigEntries(
+      commonDir,
+      envVersion,
+      witnessed,
+      repoConfigPath,
+      localDigest,
+    );
+    return {
+      commonDir,
+      envVersion,
+      fullConfigWitness,
+      discoveryConfigVersion,
+      rootConfigPaths,
+      homeDir,
+    };
   }, demand);
 }
 
@@ -1484,11 +1941,18 @@ function possibleInferredLayers(threads: readonly StackThreadRow[], knownPrs: re
   return eligible;
 }
 
+type CachedInventoryCheckout = {
+  version: string;
+  localVersion?: string;
+  declinedConfigVersion?: string;
+  checkout: CheckoutLookup;
+  expiresAt: number;
+};
+
 export class StackReader {
   private readonly pendingInventoryCheckouts = new Map<string, SharedPrMetadataRead<InventoryCheckoutResult>>();
-  private readonly inventoryCheckouts = new Map<string, {
-    version: string; checkout: CheckoutLookup; expiresAt: number;
-  }>();
+  private readonly inventoryCheckouts = new Map<string, CachedInventoryCheckout>();
+  private readonly cachedRosters = new Map<string, CachedRosterDecision>();
   private readonly pendingCloneStatuses = new Map<string, SharedPrMetadataRead<CloneGitStatus>>();
   private readonly cloneStatuses = new Map<string, CachedCloneGitStatus>();
   private inventoryCheckoutCapacity = MAX_INVENTORY_CHECKOUTS;
@@ -1557,8 +2021,9 @@ export class StackReader {
   private claimBackgroundTtlRevalidation(
     cwd: string,
     observation: StackReadObservation,
+    cost = 1,
   ): boolean {
-    if (observation.claimBackgroundTtlRevalidation(cwd, this.backgroundTtlRevalidationBudget)) {
+    if (observation.claimBackgroundTtlRevalidation(cwd, this.backgroundTtlRevalidationBudget, cost)) {
       this.deferredTtlRevalidations.delete(cwd);
       return true;
     }
@@ -1569,17 +2034,41 @@ export class StackReader {
     return false;
   }
 
+  private touchCachedRoster(commonDir: string, entry: CachedRosterDecision): void {
+    this.cachedRosters.delete(commonDir);
+    this.cachedRosters.set(commonDir, entry);
+    while (this.cachedRosters.size > MAX_CACHED_ROSTERS) {
+      this.cachedRosters.delete(this.cachedRosters.keys().next().value!);
+    }
+  }
+
+  private setCachedRoster(commonDir: string, entry: CachedRosterDecision): void {
+    this.deferredTtlRevalidations.delete(`roster:${commonDir}`);
+    this.touchCachedRoster(commonDir, entry);
+  }
+
+  private deleteCachedRoster(commonDir: string): void {
+    this.cachedRosters.delete(commonDir);
+    this.deferredTtlRevalidations.delete(`roster:${commonDir}`);
+  }
+
   private async readInventoryCheckout(
     cwd: string,
     observation: StackReadObservation,
     candidates: readonly string[],
     useWorktreeInventory = false,
-    options: { allowUnavailableCache?: boolean; budgetTtlRevalidation?: boolean; hasHints?: boolean } = {},
+    options: {
+      allowUnavailableCache?: boolean;
+      budgetTtlRevalidation?: boolean;
+      hasHints?: boolean;
+      requireExternalConfigWitness?: boolean;
+    } = {},
   ): Promise<CheckoutLookup> {
     const { hints, inventoryDemand } = observation;
     const hasHints = options.hasHints !== false;
     const allowUnavailableCache = options.allowUnavailableCache === true;
     const budgetTtlRevalidation = options.budgetTtlRevalidation === true;
+    const requireExternalConfigWitness = options.requireExternalConfigWitness === true;
     const nearest = candidates[0];
     const ready = nearest && hasHints && useWorktreeInventory ? observation.readyWorktreeInventory(nearest) : undefined;
     const identity = hasHints && candidates.length ? await hints.checkoutIdentity(cwd) : undefined;
@@ -1600,10 +2089,35 @@ export class StackReader {
       }
       return checkout;
     };
-    let cacheVersion: string | undefined = checkRegistration ? undefined : version;
-    let requireTtl = false;
+    let cacheVersion: string | undefined = checkRegistration || requireExternalConfigWitness ? undefined : version;
+    let declinedConfigVersion: string | undefined;
+    let requireTtl = requireExternalConfigWitness;
     if (checkRegistration) {
-      const registration = await observation.registeredCheckout(cwd, before, ready);
+      const rosterCache: RosterCacheAccess = {
+        get: (commonDir) => this.cachedRosters.get(commonDir),
+        set: (commonDir, entry) => this.setCachedRoster(commonDir, entry),
+        touch: (commonDir, entry) => this.touchCachedRoster(commonDir, entry),
+        delete: (commonDir) => this.deleteCachedRoster(commonDir),
+        now: () => this.now(),
+        hasCorroboratedSeedCache: () => {
+          const existing = this.inventoryCheckouts.get(key);
+          return Boolean(
+            existing
+            && existing.checkout
+            && existing.checkout !== "unavailable"
+            && existing.checkout.root === before.root
+            && existing.checkout.commonDir === before.commonDir
+            && existing.localVersion === before.localVersion,
+          );
+        },
+        ...(budgetTtlRevalidation
+          ? {
+              claimTtlRevalidation: (commonDir: string, cost: number) =>
+                this.claimBackgroundTtlRevalidation(`roster:${commonDir}`, observation, cost),
+            }
+          : {}),
+      };
+      const registration = await observation.registeredCheckout(cwd, before, ready, rosterCache);
       if (registration.checkout) {
         inventoryDemand.signal?.throwIfAborted();
         return recordWitness(registration.checkout, true);
@@ -1613,18 +2127,61 @@ export class StackReader {
       // identity and the observed effective config version with a bounded TTL
       // so repeated sidebar scans do not re-spawn rev-parse per worktree while
       // edits to external Git config invalidate immediately.
-      if (registration.declinedConfigVersion && version) {
-        cacheVersion = JSON.stringify([version, "roster-declined", registration.declinedConfigVersion]);
+      if (registration.declinedConfigVersion && version && before.localVersion) {
+        declinedConfigVersion = registration.declinedConfigVersion;
+        cacheVersion = JSON.stringify([before.localVersion, "roster-declined", declinedConfigVersion]);
         requireTtl = true;
+      }
+    } else if (
+      (before?.registeredWorktree || requireExternalConfigWitness)
+      && before?.localVersion
+      && !hints.requiresGitDiscovery
+    ) {
+      // Reuse the repo's fresh, disk-witnessed roster config on narrower passes
+      // (single-backend, selected-detail, or PR attachment subdirectories) so
+      // they share the same external-config-witnessed cache key without
+      // thrashing or extending expired roster witnesses.
+      const cachedRoster = this.cachedRosters.get(before.commonDir);
+      const envVersion = hints.gitEnvironmentVersion();
+      const rosterUsable = cachedRoster?.status === "declined"
+        || (requireExternalConfigWitness && cachedRoster?.status === "ready");
+      if (
+        rosterUsable
+        && cachedRoster
+        && envVersion
+        && cachedRoster.envVersion === envVersion
+        && cachedRoster.commonVersion === before.commonVersion
+        && cachedRoster.expiresAt > this.now()
+      ) {
+        const currentFullConfig = await observation.observeCachedConfigWitness(
+          before.commonDir,
+          envVersion,
+          cachedRoster.rootConfigPaths,
+          cachedRoster.homeDir,
+        );
+        if (currentFullConfig === cachedRoster.fullConfigWitness) {
+          declinedConfigVersion = cachedRoster.status === "declined"
+            ? cachedRoster.discoveryConfigVersion
+            : cachedRoster.roster.configWitness?.discoveryConfigVersion ?? cachedRoster.fullConfigWitness;
+          cacheVersion = JSON.stringify([before.localVersion, "roster-declined", declinedConfigVersion]);
+          requireTtl = true;
+        } else {
+          this.deleteCachedRoster(before.commonDir);
+          if (this.inventoryCheckouts.get(key)?.declinedConfigVersion) this.inventoryCheckouts.delete(key);
+        }
       }
     }
 
     const cached = this.inventoryCheckouts.get(key);
-    if (
-      cacheVersion
-      && cached?.version === cacheVersion
+    const cacheMatches = Boolean(
+      cached
+      && cacheVersion
       && (cached.checkout !== "unavailable" || allowUnavailableCache)
-    ) {
+      && (declinedConfigVersion
+        ? cached.localVersion === before?.localVersion && cached.declinedConfigVersion === declinedConfigVersion
+        : !cached.declinedConfigVersion && cached.version === version),
+    );
+    if (cacheMatches && cached) {
       const fresh = cached.expiresAt > this.now();
       if (fresh || (budgetTtlRevalidation && !this.claimBackgroundTtlRevalidation(cwd, observation))) {
         // Refresh recency on hits so active directories survive eviction.
@@ -1635,7 +2192,11 @@ export class StackReader {
           : recordWitness(cached.checkout && { ...cached.checkout, cwd }, true);
       }
     }
-    if (!cached || (cacheVersion && cached.version !== cacheVersion) || (!cacheVersion && !checkRegistration)) {
+    if (
+      !cached
+      || (cacheVersion && !cacheMatches)
+      || (!cacheVersion && (!checkRegistration || Boolean(cached.declinedConfigVersion)))
+    ) {
       this.inventoryCheckouts.delete(key);
     }
 
@@ -1645,7 +2206,13 @@ export class StackReader {
       const expiresAt = requireTtl || checkout === "unavailable" || hints.installedGitVersion ? this.now() + 30_000 : Infinity;
       this.deferredTtlRevalidations.delete(cwd);
       this.inventoryCheckouts.delete(key);
-      this.inventoryCheckouts.set(key, { version: cacheVersion, checkout, expiresAt });
+      this.inventoryCheckouts.set(key, {
+        version: version ?? cacheVersion,
+        ...(before?.localVersion ? { localVersion: before.localVersion } : {}),
+        ...(declinedConfigVersion ? { declinedConfigVersion } : {}),
+        checkout,
+        expiresAt,
+      });
       while (this.inventoryCheckouts.size > this.inventoryCheckoutCapacity) {
         this.inventoryCheckouts.delete(this.inventoryCheckouts.keys().next().value!);
       }
@@ -1924,6 +2491,15 @@ export class StackReader {
         const nearest = candidates?.[0];
         if (nearest) checkoutCounts.set(nearest, (checkoutCounts.get(nearest) ?? 0) + 1);
       }
+      if (this.deferredTtlRevalidations.size) {
+        for (const key of this.deferredTtlRevalidations) {
+          if (!key.startsWith("roster:")) continue;
+          const commonDir = key.slice("roster:".length);
+          if ((checkoutCounts.get(commonDir) ?? 0) < 5) continue;
+          if (!observation.reserveBackgroundTtlRevalidation(key, this.backgroundTtlRevalidationBudget)) break;
+          this.deferredTtlRevalidations.delete(key);
+        }
+      }
     }
     let retargetedHints: typeof hints | undefined;
     const rediscoveredClones = new Set<string>();
@@ -2034,7 +2610,23 @@ export class StackReader {
       return { ...row, prs };
     })) : local;
     demand.signal?.throwIfAborted();
-    const attachmentCheckouts = await resolveAttachmentCheckouts(rows, checkouts, cloneCheckouts, observation);
+    const attachmentCheckouts = await resolveAttachmentCheckouts(
+      rows,
+      checkouts,
+      cloneCheckouts,
+      observation,
+      backgroundNavigation && !hints.requiresGitDiscovery
+        ? async (cwd) => {
+            const candidates = await hints.possibleCommonDirs(cwd);
+            if (!candidates) return await locateCheckout(cwd, observation, inventoryDemand);
+            return await this.readInventoryCheckout(cwd, observation, candidates, false, {
+              allowUnavailableCache: backgroundNavigation,
+              budgetTtlRevalidation: backgroundNavigation,
+              requireExternalConfigWitness: true,
+            });
+          }
+        : undefined,
+    );
     // Scoped admission used the initial catalog. A change during discovery
     // requires fresh admission before projection can assert settlement.
     if (scopedClones.size && await scopedCatalogsChanged()) return await retryProjection();

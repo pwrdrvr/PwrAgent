@@ -1037,9 +1037,10 @@ describe("stack checkout demand", () => {
           return row(cwd, name);
         }));
         // Exercise both sides of the five-checkout roster threshold against
-        // one real fixture. The wide scan does not cache its live roster seed,
-        // so warm the narrow inventory last before retargeting the alias.
-        for (const [count, expected] of [[3, [alias]], [2, []]] as const) {
+        // one real fixture. Both the wide roster path and the narrow path reuse
+        // their disk-witnessed cache across warm observations until the alias
+        // is retargeted below.
+        for (const [count, expected] of [[3, []], [2, []]] as const) {
           const inventory = [...rows, ...nested.slice(0, count)];
           const warmed = await read(inventory);
           expect(warmed.stacks[0]?.repository).toBe("github.com:fixture/primary");
