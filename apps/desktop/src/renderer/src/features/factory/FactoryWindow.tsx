@@ -942,7 +942,7 @@ function FactoryWorkspace(props: {
         failed.push({ projectKey: project.key, label: project.label, error: entry.error });
       }
       if (!entry?.inventory && !entry?.branch) {
-        counts.set(project.key, 0);
+        // No count: the picker must not show an unread or failed project as empty.
         reviewCounts.set(project.key, 0);
         cache.delete(project.key);
         continue;
@@ -1036,6 +1036,11 @@ function FactoryWorkspace(props: {
       failedProjects: failed,
     };
   }, [autopilotSnapshots, fleet.entriesByProject, props.autopilot, props.projects]);
+
+  const projectReadErrors = useMemo(
+    () => new Map(failedProjects.map((failure) => [failure.projectKey, failure.error])),
+    [failedProjects],
+  );
 
   const scopedQueueItems = useMemo(() => {
     if (activeSelectedKeys) {
@@ -2157,6 +2162,7 @@ function FactoryWorkspace(props: {
           selectedProjectKeys={activeSelectedKeys ?? undefined}
           projects={props.pickerProjects}
           projectItemCounts={projectItemCounts}
+          projectReadErrors={projectReadErrors}
           projectReviewCounts={projectReviewCounts}
           projectLastActivityAt={projectLastActivityAt}
           recentProjectKeys={recentProjectKeys}

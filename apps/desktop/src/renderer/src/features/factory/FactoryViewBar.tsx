@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
+  CheckIcon,
   ChevronDownIcon,
   HelpCircleIcon,
   PackageIcon,
@@ -11,6 +12,7 @@ import {
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
+import { factoryCheckoutPathHint, partitionFactoryScopeProjects } from "./factory-scope-projects";
 
 export function sortAndFilterFactoryScopeProjects(params: {
   projects: readonly FactoryProjectOption[];
@@ -77,7 +79,10 @@ export interface FactoryViewBarProps {
   scope: "all" | string;
   selectedProjectKeys?: ReadonlySet<string>;
   projects: readonly FactoryProjectOption[];
+  /** Rows per loaded project. A project that has not been read has no entry. */
   projectItemCounts: ReadonlyMap<string, number>;
+  /** Read failures for projects that have no rows to show. */
+  projectReadErrors?: ReadonlyMap<string, string>;
   projectReviewCounts?: ReadonlyMap<string, number>;
   projectLastActivityAt?: ReadonlyMap<string, number>;
   recentProjectKeys?: readonly string[];
@@ -110,6 +115,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     selectedProjectKeys,
     projects,
     projectItemCounts,
+    projectReadErrors,
     projectReviewCounts,
     projectLastActivityAt,
     recentProjectKeys,
@@ -172,22 +178,29 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     };
   }, [scopeOpen]);
 
-  const { trackedProjects, untrackedGithubProjects, untrackableProjects } = useMemo(() => {
-    const tracked: FactoryProjectOption[] = [];
-    const untrackedGh: FactoryProjectOption[] = [];
-    const untrackable: FactoryProjectOption[] = [];
-    for (const project of projects) {
-      const isTracked = project.tracked ?? !project.requiresRegistration;
-      if (isTracked) tracked.push(project);
-      else if (project.origin || project.tracked === undefined) untrackedGh.push(project);
-      else untrackable.push(project);
-    }
+  const { trackedProjects, untrackedRepositories, untrackableProjects } = useMemo(() => {
+    const partition = partitionFactoryScopeProjects(projects);
     return {
-      trackedProjects: tracked,
-      untrackedGithubProjects: untrackedGh,
-      untrackableProjects: untrackable,
+      trackedProjects: partition.tracked,
+      untrackedRepositories: partition.untrackedRepositories,
+      untrackableProjects: partition.untrackable,
     };
   }, [projects]);
+
+  const untrackedRepositoryByKey = useMemo(
+    () => new Map(untrackedRepositories.map((group) => [group.project.key, group])),
+    [untrackedRepositories],
+  );
+
+  const duplicateTrackedLabels = useMemo(() => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const project of trackedProjects) {
+      if (seen.has(project.label)) duplicates.add(project.label);
+      seen.add(project.label);
+    }
+    return duplicates;
+  }, [trackedProjects]);
 
   const sortedFilteredTracked = useMemo(
     () => sortAndFilterFactoryScopeProjects({
@@ -203,14 +216,22 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
 
   const sortedFilteredUntracked = useMemo(
     () => sortAndFilterFactoryScopeProjects({
-      projects: untrackedGithubProjects,
+      projects: untrackedRepositories.map((group) => group.project),
       query: filterQuery,
       projectReviewCounts,
       projectItemCounts,
       projectLastActivityAt,
       recentProjectKeys,
-    }),
-    [filterQuery, projectItemCounts, projectLastActivityAt, projectReviewCounts, recentProjectKeys, untrackedGithubProjects],
+    }).map((project) => untrackedRepositoryByKey.get(project.key)!),
+    [
+      filterQuery,
+      projectItemCounts,
+      projectLastActivityAt,
+      projectReviewCounts,
+      recentProjectKeys,
+      untrackedRepositories,
+      untrackedRepositoryByKey,
+    ],
   );
 
   const sortedFilteredUntrackable = useMemo(
@@ -252,8 +273,9 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
         onSelectScope(sortedFilteredTracked[0]!.key);
         onToggleScopeMenu(false);
       } else if (trimmedQuery.length > 0 && sortedFilteredUntracked.length > 0) {
-        if (onTrackProject) onTrackProject(sortedFilteredUntracked[0]!);
-        else onSelectScope(sortedFilteredUntracked[0]!.key);
+        const repository = sortedFilteredUntracked[0]!.project;
+        if (onTrackProject) onTrackProject(repository);
+        else onSelectScope(repository.key);
         onToggleScopeMenu(false);
       } else if (trimmedQuery.length === 0) {
         onSelectScope("all");
@@ -288,9 +310,9 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
         >
           <PackageIcon size={14} />
           <span className="factory-scope-trigger__label">{scopeLabel}</span>
-          {untrackedGithubProjects.length > 0 ? (
+          {untrackedRepositories.length > 0 ? (
             <span className="factory-scope-trigger__hint">
-              +{untrackedGithubProjects.length} untracked
+              +{untrackedRepositories.length} untracked
             </span>
           ) : null}
           <ChevronDownIcon size={12} />
@@ -333,17 +355,21 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
             </div>
 
             <div className="factory-scope-menu__modes">
-              <label className="factory-scope-row factory-scope-row--all">
-                <input
-                  type="checkbox"
-                  checked={allTrackedSelected}
-                  onChange={() => {
-                    onSelectScope("all");
-                  }}
-                />
+              <button
+                type="button"
+                className="factory-scope-row factory-scope-row--all"
+                aria-pressed={allTrackedSelected}
+                data-testid="factory-scope-show-all"
+                onClick={() => {
+                  onSelectScope("all");
+                }}
+              >
+                <span className="factory-scope-row__mark" aria-hidden="true">
+                  {allTrackedSelected ? <CheckIcon size={13} /> : null}
+                </span>
                 <span className="factory-scope-row__name">Show all tracked projects</span>
                 <span className="factory-scope-row__meta factory-num">{totalItemCount} PRs</span>
-              </label>
+              </button>
             </div>
 
             <div
@@ -357,10 +383,14 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
 
               {sortedFilteredTracked.length > 0 ? (
                 sortedFilteredTracked.map((project) => {
-                  const count = projectItemCounts.get(project.key) ?? 0;
+                  const count = projectItemCounts.get(project.key);
+                  const readError = projectReadErrors?.get(project.key);
                   const checked = isProjectSelected(project.key);
+                  const pathHint = duplicateTrackedLabels.has(project.label)
+                    ? factoryCheckoutPathHint(project.path)
+                    : "";
                   return (
-                    <label key={project.key} className="factory-scope-row">
+                    <label key={project.key} className="factory-scope-row" title={project.path}>
                       <input
                         type="checkbox"
                         checked={checked}
@@ -373,11 +403,19 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         }}
                       />
                       <span className="factory-scope-row__name">{project.label}</span>{" "}
+                      {pathHint ? <><span className="factory-scope-row__slug factory-mono">{pathHint}</span>{" "}</> : null}
                       <span
                         className="factory-scope-row__meta factory-num"
-                        data-nonzero={count > 0 ? "true" : "false"}
+                        data-nonzero={count !== undefined && count > 0 ? "true" : "false"}
+                        title={count === undefined ? readError : undefined}
                       >
-                        {count} {count === 1 ? "PR" : "PRs"}
+                        {count !== undefined
+                          ? `${count} ${count === 1 ? "PR" : "PRs"}`
+                          : readError !== undefined
+                            ? "Couldn't load"
+                            : busy && checked
+                              ? "Loading…"
+                              : "Not loaded"}
                       </span>
                     </label>
                   );
@@ -394,14 +432,14 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     <span>In sidebar · not tracked · {sortedFilteredUntracked.length}</span>
                     <span>check to track</span>
                   </div>
-                  {sortedFilteredUntracked.map((project) => {
+                  {sortedFilteredUntracked.map(({ project, checkoutCount }) => {
                     const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "";
                     const isTracking = trackingProjectKey === project.key;
-                    const knownCount = projectItemCounts.get(project.key);
                     return (
                       <label
                         key={project.key}
                         className="factory-scope-row"
+                        title={project.path}
                         data-busy={isTracking ? "true" : undefined}
                       >
                         <input
@@ -415,9 +453,11 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         />
                         <span className="factory-scope-row__name">{project.label}</span>{" "}
                         {slug ? <><span className="factory-scope-row__slug factory-mono">{slug}</span>{" "}</> : null}
-                        <span className="factory-scope-row__meta factory-num">
-                          {isTracking ? "Tracking…" : knownCount !== undefined ? `${knownCount} PRs` : "—"}
-                        </span>
+                        {isTracking ? (
+                          <span className="factory-scope-row__meta">Tracking…</span>
+                        ) : checkoutCount > 1 ? (
+                          <span className="factory-scope-row__meta factory-num">{checkoutCount} checkouts</span>
+                        ) : null}
                       </label>
                     );
                   })}
