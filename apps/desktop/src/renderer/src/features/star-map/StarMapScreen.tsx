@@ -10,6 +10,12 @@ import {
   ThreadPrWatchIndicatorsContext,
   useThreadPrWatchIndicators,
 } from "../pr-watches/useThreadPrWatchIndicators";
+import { useThreadPrWatchActions } from "../pr-watches/useThreadPrWatchActions";
+import {
+  ThreadDependencyIndicatorsContext,
+  useThreadDependencyIndicators,
+  useThreadDependencyIndicatorsValue,
+} from "../thread-dependencies/useThreadDependencyIndicators";
 import {
   memo,
   useCallback,
@@ -3353,12 +3359,18 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const dismissUndoNotice = useCallback((id: string) => dispatchUndoNotice({ type: "dismiss", id }), []);
   const pushThreadUndo = useThreadActionUndo(desktopApi, showUndoNotice, dismissUndoNotice);
   // The cards' PR chips draw the sidebar's eye and card: this window lists
-  // the watches that wake its threads, and merges a thread's attached PR,
-  // reporting the result in its own notice stack.
+  // the watches and merge build waits that wake its threads, stops and arms
+  // them, and merges a thread's attached PR, reporting failures in its own
+  // notice stack. It has no composer, so it cannot ask an agent to watch CI,
+  // and no Continue After dialog to open.
   const threadPrWatchIndicators = useThreadPrWatchIndicators(desktopApi);
+  const prWatchActions = useThreadPrWatchActions(desktopApi, showUndoNotice);
   const threadPrWatchContext = useMemo(
-    () => ({ byThreadKey: threadPrWatchIndicators }),
-    [threadPrWatchIndicators],
+    () => ({ byThreadKey: threadPrWatchIndicators, ...prWatchActions }),
+    [threadPrWatchIndicators, prWatchActions],
+  );
+  const threadDependencyContext = useThreadDependencyIndicatorsValue(
+    useThreadDependencyIndicators(desktopApi), undefined,
   );
   const [cardError, setCardError] = useState<string | undefined>(undefined);
 
@@ -6300,6 +6312,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
   };
 
   return (
+    <ThreadDependencyIndicatorsContext.Provider value={threadDependencyContext}>
     <ThreadPrWatchIndicatorsContext.Provider value={threadPrWatchContext}>
     <PullRequestMergeProvider desktopApi={desktopApi} showNotice={showUndoNotice}>
     <ThreadProvidersContext.Provider value={threadProviders}>
@@ -7222,5 +7235,6 @@ export function StarMapScreen(props: StarMapScreenProps) {
     </ThreadProvidersContext.Provider>
     </PullRequestMergeProvider>
     </ThreadPrWatchIndicatorsContext.Provider>
+    </ThreadDependencyIndicatorsContext.Provider>
   );
 }

@@ -1,7 +1,16 @@
 import "./foreground-fixture";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  buildPullRequestStatusKey,
+  type NavigationThreadSummary,
+  type PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  THREAD_DEPENDENCY_MERGE_BUILD_WAITING_REASON,
+  type ThreadDependency,
+} from "@pwragent/shared/contracts/thread-dependencies";
+import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { StarMapScreen } from "../StarMapScreen";
 
@@ -779,5 +788,80 @@ describe("star map selection in the projects lens", () => {
     fireEvent.keyDown(chip, { key: "Escape" });
     await waitFor(() => expect(document.querySelector(".pr-status-card")).toBeNull());
     expect(selectedShells()).toHaveLength(before);
+
+    // The chip's own menu portals the same way; a modifier press on it,
+    // even between its items, is not a press on the card.
+    fireEvent.contextMenu(chip, { clientX: 20, clientY: 20 });
+    const menu = await screen.findByRole("menu");
+    const separator = menu.querySelector<HTMLElement>("[role='separator']") ?? menu;
+    fireEvent.pointerDown(separator, { button: 0, shiftKey: true, clientX: 20, clientY: 20 });
+    fireEvent.pointerUp(window, { clientX: 20, clientY: 20 });
+    await act(async () => {});
+    expect(selectedShells()).toHaveLength(before);
+  });
+
+  it("offers the sidebar's watch actions and lists a merge build wait on a thread card's PR", async () => {
+    // The map's window lists the watches and Continue After waits that wake
+    // its threads and runs the sidebar's actions on them, so a thread card's
+    // PR card and chip menu say and do what the sidebar row's do.
+    const ciWatch: ThreadPullRequestWatchSummary = {
+      watchId: "watch-ci", backend: "codex", threadId: "t0",
+      prKey: buildPullRequestStatusKey(ATTACHED_PR), prUrl: ATTACHED_PR.url, prNumber: ATTACHED_PR.number,
+      headSha: "0123456789abcdef0123456789abcdef01234567", notifyOn: ["success", "failure"],
+      createdAt: 1, failureHandledByAutoFix: false, kind: "checks",
+    };
+    const condition = { backend: "codex" as const, threadId: "t0", when: "merge_build" as const, prUrl: ATTACHED_PR.url };
+    const mergeBuildWait: ThreadDependency = {
+      id: "wait-merge-build", backend: "codex", threadId: "t0", mode: "all", onFailure: "notify", status: "waiting",
+      wakeOn: "failure", automatic: true, conditions: [condition],
+      evidence: [{
+        condition, state: "waiting", reason: THREAD_DEPENDENCY_MERGE_BUILD_WAITING_REASON,
+        observedAt: 1, prUrl: ATTACHED_PR.url,
+      }],
+      createdAt: 1, updatedAt: 1,
+    };
+    const manageThreadPrWatches = vi.fn(async (request: { action: string }) => request.action === "active"
+      ? { ok: true, active: [ciWatch] }
+      : { ok: true });
+    const manageThreadDependencies = vi.fn(async (request: { action: string }) => request.action === "active"
+      ? { dependencies: [mergeBuildWait], mergeHolds: [] }
+      : { dependencies: [], mergeHolds: [] });
+    const desktopApi = buildMutatingDesktopApi({
+      manageThreadPrWatches,
+      manageThreadDependencies,
+    } as unknown as Partial<DesktopApi>);
+    renderMap(1, { desktopApi, prs: [ATTACHED_PR] });
+    await ready();
+
+    const chip = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+      if (!element) throw new Error("no PR chip");
+      return element;
+    });
+    // The card lists both waits, and says the chip's menu stops them.
+    await waitFor(() => expect(chip.querySelector(".pr-chip__watch")).not.toBeNull());
+    fireEvent.focus(chip);
+    const card = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(".pr-status-card");
+      if (!element?.textContent?.includes("Merge build")) throw new Error("no merge build row");
+      return element;
+    });
+    expect(card.textContent).toContain("Waiting for CI");
+    expect(card.textContent).toContain("Right-click the chip to stop a watch.");
+    fireEvent.blur(chip);
+
+    const chooseFromChipMenu = async (name: string) => {
+      fireEvent.contextMenu(chip, { clientX: 20, clientY: 20 });
+      const menu = await screen.findByRole("menu");
+      fireEvent.click(within(menu).getByRole("menuitem", { name: new RegExp(`^${name}`) }));
+    };
+    await chooseFromChipMenu("Stop Waiting for CI");
+    await waitFor(() => expect(manageThreadPrWatches).toHaveBeenCalledWith(expect.objectContaining({
+      action: "cancel", backend: "codex", threadId: "t0", watchId: "watch-ci",
+    })));
+    await chooseFromChipMenu("Stop Watching Merge Build");
+    await waitFor(() => expect(manageThreadDependencies).toHaveBeenCalledWith(expect.objectContaining({
+      action: "cancel", dependencyId: "wait-merge-build",
+    })));
   });
 });

@@ -27,6 +27,8 @@ export const ThreadRowPrChip = memo(function ThreadRowPrChip(
       {...chip}
       watch={resolvePrChipWatch(watches, chip.pr, autoFixRepository)}
       stackThread={thread}
+      // The row's own menu takes over where the row supplies one.
+      menuThread={thread}
       showStackTag
       cardActions
       merge={merge}

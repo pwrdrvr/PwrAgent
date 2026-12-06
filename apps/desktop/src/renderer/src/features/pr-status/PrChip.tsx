@@ -96,6 +96,11 @@ type PrChipProps = {
    */
   onCardOpenChange?: (open: boolean) => void;
   stackThread?: NavigationThreadSummary;
+  /**
+   * The chip's thread, for its own menu (no `onOpenContextMenu`): that menu
+   * then offers the thread's watch actions as well as the copy items.
+   */
+  menuThread?: NavigationThreadSummary;
   showStackTag?: boolean;
   onVisibilityChange?: (visible: boolean) => void;
 };
@@ -148,8 +153,9 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
   // Creating this element is not rendering it: it stays an inert object until
   // `show` hands it to the portal on hover/focus, so a sidebar full of chips
   // mounts exactly zero cards.
-  // Only a supplied menu can stop a watch; the standalone menu copies.
-  const watchStopHint = Boolean(props.onOpenContextMenu);
+  // A supplied menu, or the standalone one given the chip's thread, can stop
+  // a watch; a standalone menu without it only copies.
+  const watchStopHint = Boolean(props.onOpenContextMenu || props.menuThread);
   const onDetach = props.onDetach;
   const merge = cardActions ? props.merge : undefined;
   // The dialog returns focus to the chip, which outlives the card.
@@ -476,6 +482,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
           pr={pr}
           onDetach={props.onDetach ? () => props.onDetach?.(pr) : undefined}
           returnFocusTo={contextMenuInvokerRef.current}
+          thread={props.menuThread}
           onClose={() => setContextMenuPosition(undefined)}
         />
       ) : null}
