@@ -31196,12 +31196,12 @@ button.stack-display__thread,
 
 /* Pointer-transparent, so the transcript under the dim still scrolls and
    selects; only the card takes the pointer. Above the transcript and composer
-   (`.transcript-list__scroll-bottom` is 3), below the column's own undimmed
+   (`.transcript-list__scroll-bottom` is 7), below the column's own undimmed
    overlays (`.thread-todo-stack` is 29, `.thread-find` is 30). */
 .thread-lock-layer {
   position: absolute;
   inset: 0;
-  z-index: 4;
+  z-index: 8;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -34376,12 +34376,6 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
      the first message a beat below the transcript-area top edge (the
      fade overlays this band). */
   padding: 12px 12px 10px 16px;
-  /* Its own stacking context, so the z-indexes its rows declare (pinned
-     activity headers at 4-6 with an opaque surface, sticky Markdown table
-     headers at 3-4) stay local. Unisolated, they outranked the fades (2),
-     the jump button (3), and the locked-thread dim (4) beside the scroller:
-     an expanded "Turn usage" row at the bottom covered the jump button. */
-  isolation: isolate;
 }
 
 /* The scroller is tabIndex=0 only so keyboard users can scroll it (axe
@@ -34535,9 +34529,12 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   position: absolute;
   left: 50%;
   bottom: 14px;
-  /* Above the bottom-fade overlay (z-index: 2) so the chevron button
-     stays clickable. */
-  z-index: 3;
+  /* The scroller is not its own stacking context: its pinned rows (activity
+     headers at 4-6 with an opaque surface, sticky Markdown table headers at
+     3-4) share this one so they ride above the fades (2). The button sits
+     above all of them; at 3, an expanded "Turn usage" row resting at the
+     bottom of the transcript painted over its top half. */
+  z-index: 7;
   display: inline-flex;
   width: 34px;
   height: 34px;
