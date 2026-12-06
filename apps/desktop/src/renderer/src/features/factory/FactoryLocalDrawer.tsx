@@ -246,7 +246,7 @@ export function FactoryLocalDrawer(props: {
             <span className="factory-prepr-stepper__count">
               {activeStepIndex >= 0 ? `Step ${activeStepIndex + 1} of ${item.plan.length}` : `${item.plan.length} steps`}
             </span>
-            <button type="button" className="button button--ghost button--sm" onClick={onEditWorkflow}>
+            <button type="button" className="button button--ghost factory-btn--sm" onClick={onEditWorkflow}>
               Edit workflow
             </button>
           </div>
@@ -402,7 +402,7 @@ export function FactoryLocalDrawer(props: {
               <div className="factory-local-commit-box__actions">
                 <button
                   type="button"
-                  className="button button--primary button--sm"
+                  className="button button--primary factory-btn--sm"
                   disabled={busy || !commitMessage.trim()}
                   onClick={() => {
                     const msg = commitMessage.trim();
@@ -419,7 +419,7 @@ export function FactoryLocalDrawer(props: {
                 </button>
                 <button
                   type="button"
-                  className="button button--ghost button--sm"
+                  className="button button--ghost factory-btn--sm"
                   onClick={() => setCommitDialogOpen(false)}
                 >
                   Cancel
@@ -432,7 +432,7 @@ export function FactoryLocalDrawer(props: {
             <div className="factory-decision-card__override">
               <button
                 type="button"
-                className="button button--ghost button--sm"
+                className="button button--ghost factory-btn--sm"
                 disabled={busy}
                 onClick={handleOpenPrNowClick}
               >
@@ -453,14 +453,14 @@ export function FactoryLocalDrawer(props: {
               <div className="factory-workflow-banner__actions">
                 <button
                   type="button"
-                  className="button button--primary button--sm"
+                  className="button button--primary factory-btn--sm"
                   onClick={handleOpenPrNowClick}
                 >
                   Confirm Open PR
                 </button>
                 <button
                   type="button"
-                  className="button button--ghost button--sm"
+                  className="button button--ghost factory-btn--sm"
                   onClick={() => setConfirmOpenPrNow(false)}
                 >
                   Cancel
@@ -474,7 +474,7 @@ export function FactoryLocalDrawer(props: {
               <>
                 <span>Autopilot is off for {item.projectLabel}; each step waits for you.</span>
                 {onSetupSemiAuto ? (
-                  <button type="button" className="button button--ghost button--sm" onClick={onSetupSemiAuto}>
+                  <button type="button" className="button button--ghost factory-btn--sm" onClick={onSetupSemiAuto}>
                     Set up Semi-auto
                   </button>
                 ) : null}
@@ -490,7 +490,7 @@ export function FactoryLocalDrawer(props: {
                 </span>
                 <button
                   type="button"
-                  className="button button--ghost button--sm"
+                  className="button button--ghost factory-btn--sm"
                   onClick={() => onAdvanceStep({
                     stepId: nextStep?.step.id ?? "commit",
                     override: isHeld ? "release_hold" : "hold",

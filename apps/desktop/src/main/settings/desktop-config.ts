@@ -2995,11 +2995,17 @@ function normalizeDesktopConfig(
         integratedTerminal?.windows_shell,
       ),
     },
-    factory: {
-      ...readFactoryProjectSettings(factory?.projects),
-      workflowLibrary: readFactoryWorkflowLibrary(factory),
-      requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
-    },
+    factory: (() => {
+      const workflowLibrary = readFactoryWorkflowLibrary(factory);
+      const hasWorkflowLibrary = workflowLibrary.workflows.length > 0
+        || workflowLibrary.snippets.length > 0
+        || Object.keys(workflowLibrary.assignments).length > 0;
+      return {
+        ...readFactoryProjectSettings(factory?.projects),
+        ...(hasWorkflowLibrary ? { workflowLibrary } : {}),
+        requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
+      };
+    })(),
     ui: {
       sidebarHidden: readBoolean(ui?.sidebar_hidden),
       contextRailPinned: readBoolean(ui?.context_rail_pinned),

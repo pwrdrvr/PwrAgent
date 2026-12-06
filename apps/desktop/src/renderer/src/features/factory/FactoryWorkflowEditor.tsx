@@ -371,7 +371,7 @@ export function FactoryWorkflowSection(props: {
             </span>
             <button
               type="button"
-              className="button button--ghost button--sm"
+              className="button button--ghost factory-btn--sm"
               onClick={onOpenLibrary}
             >
               Library
@@ -406,12 +406,12 @@ export function FactoryWorkflowSection(props: {
             {resolved.libraryChangedSinceOverride ? " Library changed since you customized." : ""}
           </span>
           <div className="factory-workflow-banner__actions">
-            <button type="button" className="button button--ghost button--sm" onClick={handleResetOverride}>
+            <button type="button" className="button button--ghost factory-btn--sm" onClick={handleResetOverride}>
               Reset to Library
             </button>
             <button
               type="button"
-              className="button button--ghost button--sm"
+              className="button button--ghost factory-btn--sm"
               onClick={() => setSavingAsName(`${resolved.workflowName} (${project.label})`)}
             >
               Save to Library as…
@@ -430,10 +430,10 @@ export function FactoryWorkflowSection(props: {
             value={savingAsName}
             onChange={(event) => setSavingAsName(event.target.value)}
           />
-          <button type="button" className="button button--primary button--sm" onClick={handleSaveCopyToLibrary}>
+          <button type="button" className="button button--primary factory-btn--sm" onClick={handleSaveCopyToLibrary}>
             Save
           </button>
-          <button type="button" className="button button--ghost button--sm" onClick={() => setSavingAsName(undefined)}>
+          <button type="button" className="button button--ghost factory-btn--sm" onClick={() => setSavingAsName(undefined)}>
             Cancel
           </button>
         </div>
@@ -445,7 +445,7 @@ export function FactoryWorkflowSection(props: {
         </span>
         {!controlsDisabled ? (
           editing ? (
-            <button type="button" className="button button--ghost button--sm" onClick={() => {
+            <button type="button" className="button button--ghost factory-btn--sm" onClick={() => {
               flushPendingDraft(true);
               setEditing(false);
               setExpandedStepId(undefined);
@@ -453,7 +453,7 @@ export function FactoryWorkflowSection(props: {
               Done
             </button>
           ) : (
-            <button type="button" className="button button--ghost button--sm" onClick={handleBeginEdit}>
+            <button type="button" className="button button--ghost factory-btn--sm" onClick={handleBeginEdit}>
               Edit steps
             </button>
           )
@@ -468,14 +468,14 @@ export function FactoryWorkflowSection(props: {
           <div className="factory-workflow-banner__actions">
             <button
               type="button"
-              className="button button--secondary button--sm"
+              className="button button--secondary factory-btn--sm"
               onClick={() => setEditScopeChoice("shared")}
             >
               Edit for all {sharedProjectCount} projects
             </button>
             <button
               type="button"
-              className="button button--primary button--sm"
+              className="button button--primary factory-btn--sm"
               onClick={() => setEditScopeChoice("override")}
             >
               Customize for {project.label}
@@ -565,7 +565,7 @@ export function FactoryWorkflowSection(props: {
                     ) : null}
                     <button
                       type="button"
-                      className="button button--ghost button--sm"
+                      className="button button--ghost factory-btn--sm"
                       onClick={() => setExpandedStepId(expanded ? undefined : step.id)}
                     >
                       {expanded ? "Close" : "Edit"}
@@ -858,7 +858,7 @@ export function FactoryWorkflowSection(props: {
                           {step.text?.trim() ? (
                             <button
                               type="button"
-                              className="button button--ghost button--sm"
+                              className="button button--ghost factory-btn--sm"
                               onClick={() => handleSaveInlineAsSnippet(step)}
                             >
                               Save as snippet
@@ -877,7 +877,7 @@ export function FactoryWorkflowSection(props: {
 
       {editing && editScopeChoice !== "ask" ? (
         <div className="factory-workflow-add-row">
-          <button type="button" className="button button--secondary button--sm" onClick={() => insertPromptStep()}>
+          <button type="button" className="button button--secondary factory-btn--sm" onClick={() => insertPromptStep()}>
             + Prompt step
           </button>
           {uniqueSnippets.length > 0 ? (
@@ -901,7 +901,7 @@ export function FactoryWorkflowSection(props: {
           <span>Removed &quot;{deletedUndo.step.label}&quot;.</span>
           <button
             type="button"
-            className="button button--ghost button--sm"
+            className="button button--ghost factory-btn--sm"
             onClick={() => {
               const restored = [...resolved.steps];
               restored.splice(Math.min(deletedUndo.index, restored.length), 0, deletedUndo.step);
@@ -1049,7 +1049,7 @@ export function FactoryWorkflowLibraryView(props: {
   return (
     <div className="factory-workflow-library" data-testid="factory-workflow-library">
       <div className="factory-workflow-library__head">
-        <button type="button" className="button button--ghost button--sm" onClick={onBack}>
+        <button type="button" className="button button--ghost factory-btn--sm" onClick={onBack}>
           ← {project.label}
         </button>
         <h3>Workflow &amp; Snippet Library</h3>
@@ -1070,10 +1070,10 @@ export function FactoryWorkflowLibraryView(props: {
             <div className="factory-lib-card__foot">
               <span className="factory-ap-help">{usageSummary(workflow.id)}</span>
               <div className="factory-lib-card__actions">
-                <button type="button" className="button button--secondary button--sm" onClick={() => handleUseForProject(workflow.id)}>
+                <button type="button" className="button button--secondary factory-btn--sm" onClick={() => handleUseForProject(workflow.id)}>
                   Use for {project.label}
                 </button>
-                <button type="button" className="button button--ghost button--sm" onClick={() => handleDuplicateWorkflow(workflow)}>
+                <button type="button" className="button button--ghost factory-btn--sm" onClick={() => handleDuplicateWorkflow(workflow)}>
                   Duplicate
                 </button>
               </div>
@@ -1087,7 +1087,7 @@ export function FactoryWorkflowLibraryView(props: {
           <span className="factory-ap-field__label">Prompt snippets</span>
           <button
             type="button"
-            className="button button--secondary button--sm"
+            className="button button--secondary factory-btn--sm"
             onClick={() => {
               setNewSnippetName("");
               setNewSnippetText("");
@@ -1118,10 +1118,10 @@ export function FactoryWorkflowLibraryView(props: {
               ariaLabel="New snippet prompt"
             />
             <div className="factory-lib-card__actions">
-              <button type="button" className="button button--primary button--sm" onClick={handleCreateSnippet}>
+              <button type="button" className="button button--primary factory-btn--sm" onClick={handleCreateSnippet}>
                 Create snippet
               </button>
-              <button type="button" className="button button--ghost button--sm" onClick={() => setNewSnippetName(undefined)}>
+              <button type="button" className="button button--ghost factory-btn--sm" onClick={() => setNewSnippetName(undefined)}>
                 Cancel
               </button>
             </div>
@@ -1149,7 +1149,7 @@ export function FactoryWorkflowLibraryView(props: {
                     <div className="factory-lib-card__actions">
                       <button
                         type="button"
-                        className="button button--ghost button--sm"
+                        className="button button--ghost factory-btn--sm"
                         onClick={() => {
                           if (isEditing) {
                             handleUpdateSnippet(snippet, editingSnippetDraft);
@@ -1165,7 +1165,7 @@ export function FactoryWorkflowLibraryView(props: {
                       {snippet.scope === "profile" ? (
                         <button
                           type="button"
-                          className="button button--ghost button--sm"
+                          className="button button--ghost factory-btn--sm"
                           onClick={() => {
                             setEditingSnippetDraft(snippet.text);
                             handleOverrideSnippetForProject(snippet);
