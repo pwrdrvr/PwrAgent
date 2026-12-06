@@ -9213,8 +9213,12 @@ export class CodexAppServerClient {
         const status = readStringFromRecord(params, "status");
         const error = readStringFromRecord(params, "error");
         const threadId = extractRequestMetadata(params).threadId;
+        const isHelperThread = Boolean(
+          threadId && (this.helperThreadIds.has(threadId) || this.retiredHelperThreadIds.has(threadId)),
+        );
         if (
-          name
+          !isHelperThread
+          && name
           && (status === "starting"
             || status === "ready"
             || status === "failed"
@@ -9270,10 +9274,13 @@ export class CodexAppServerClient {
         this.takeGuardianDenialLimitMessage(method, params),
       );
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
+      const isThreadUnloadedNotice = method === "thread/closed"
+        || (method === "thread/status/changed" && readThreadStatus(params) === "notLoaded");
       if (helperThreadId && this.helperThreadIds.has(helperThreadId)) {
-        if (method === "thread/closed") {
+        if (isThreadUnloadedNotice) {
           this.subscribedThreads.delete(helperThreadId);
           this.keptSubAgentThreads.delete(helperThreadId);
+          this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         }
         this.handleHelperThreadNotification(normalized.method, normalized);
         if (isLiveTurnActivityMethod(method, normalized.method)) {
@@ -9282,9 +9289,10 @@ export class CodexAppServerClient {
         return;
       }
       if (helperThreadId && this.retiredHelperThreadIds.has(helperThreadId)) {
-        if (method === "thread/closed") {
+        if (isThreadUnloadedNotice) {
           this.subscribedThreads.delete(helperThreadId);
           this.keptSubAgentThreads.delete(helperThreadId);
+          this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         }
         if (isLiveTurnActivityMethod(method, normalized.method)) {
           this.noteLiveTurnActivity();
@@ -9306,6 +9314,7 @@ export class CodexAppServerClient {
         // Codex unloaded it; the next operation must resume it first.
         this.subscribedThreads.delete(helperThreadId);
         this.keptSubAgentThreads.delete(helperThreadId);
+        this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         this.noteThreadUnloaded(helperThreadId);
         this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
           kind: "turn-ended",
@@ -13814,6 +13823,9 @@ export class CodexAppServerClient {
           RETIRED_HELPER_THREAD_MAX_SIZE,
         );
         this.helperThreadIds.delete(helperThreadId);
+        this.subscribedThreads.delete(helperThreadId);
+        this.keptSubAgentThreads.delete(helperThreadId);
+        this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         this.helperThreadPredicates.delete(helperThreadId);
         this.helperThreadToolHandlers.delete(helperThreadId);
         this.helperToolTurnThreadIds.delete(helperThreadId);

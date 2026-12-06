@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import {
   CodexAppServerClient,
   type CodexClientOptions,
@@ -630,6 +631,221 @@ describe("Codex notification recognition and helper-thread isolation", () => {
       });
       expect(second).toMatchObject({ status: "ok", object: { title: "answer-2" } });
       expect(notifications).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("clears helper subscription tracking on failed unsubscribe so idle sweeps send zero thread/read RPCs", async () => {
+    // Pinned MBT counterexample: helper thread/unsubscribe times out or reports not loaded,
+    // followed by thread/status/changed (notLoaded) and an idle-thread sweep.
+    const helperThreadId = "helper-unsub-failed-1";
+    const readThreadIds: string[] = [];
+    let clock = 1_000_000;
+
+    const { client, notifications, emitServerMessage, flush } = createFakeCodexClient(
+      (method, params) => {
+        switch (method) {
+          case "model/list":
+            return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
+          case "account/read":
+            return { account: { email: "test@example.com" } };
+          case "config/read":
+            return { config: { mcp_servers: {} } };
+          case "thread/start":
+            return { thread: { id: helperThreadId, cwd: "/tmp/helper" }, instructionSources: [] };
+          case "mcpServerStatus/list":
+            return { data: [], nextCursor: null };
+          case "turn/start":
+            return {
+              turn: {
+                id: "turn-helper-unsub-fail",
+                items: [{ type: "agentMessage", text: JSON.stringify({ summary: "ok" }) }],
+              },
+            };
+          case "thread/unsubscribe":
+            throw new Error("request timed out");
+          case "thread/read":
+            readThreadIds.push(String((params as { threadId?: string })?.threadId ?? ""));
+            return { thread: { id: helperThreadId, status: { type: "notLoaded" } } };
+          default:
+            return {};
+        }
+      },
+      { now: () => clock },
+    );
+
+    try {
+      const result = await client.generateStructuredObject({
+        helper: "token_miser_focused_summaries",
+        model: "gpt-5.4-mini",
+        prompt: "Summarize output.",
+        schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
+        isMatch: (value): value is Record<string, unknown> =>
+          typeof value === "object" && value !== null && "summary" in value,
+      });
+      expect(result.status).toBe("ok");
+
+      emitServerMessage({
+        jsonrpc: "2.0",
+        method: "thread/status/changed",
+        params: { threadId: helperThreadId, status: { type: "notLoaded" } },
+      });
+      await flush();
+
+      expect(client.getSubscribedThreadCount()).toBe(0);
+      clock += 600_000;
+      await client.unsubscribeIdleThreads({ idleMs: 60_000, isThreadBusy: () => false });
+      expect(readThreadIds).toEqual([]);
+      expect(notifications).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("ignores helper MCP startup status updates and clears interactive entries on thread/closed", async () => {
+    const helperThreadId = "helper-mcp-status-1";
+    const { client, emitServerMessage, flush } = createFakeCodexClient(
+      (method) => {
+        switch (method) {
+          case "model/list":
+            return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
+          case "account/read":
+            return { account: { email: "test@example.com" } };
+          case "config/read":
+            return { config: { mcp_servers: {} } };
+          case "thread/start":
+            return { thread: { id: helperThreadId, cwd: "/tmp/helper" }, instructionSources: [] };
+          case "mcpServerStatus/list":
+            return { data: [], nextCursor: null };
+          case "turn/start":
+            return {
+              turn: {
+                id: "turn-helper-mcp",
+                items: [{ type: "agentMessage", text: JSON.stringify({ summary: "ok" }) }],
+              },
+            };
+          case "thread/unsubscribe":
+            return {};
+          default:
+            return {};
+        }
+      },
+    );
+
+    try {
+      await client.generateStructuredObject({
+        helper: "token_miser_focused_summaries",
+        model: "gpt-5.4-mini",
+        prompt: "Summarize output.",
+        schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
+        isMatch: (value): value is Record<string, unknown> =>
+          typeof value === "object" && value !== null && "summary" in value,
+      });
+
+      const internals = client as unknown as {
+        mcpStartupStatusByContext: Map<string, Map<string, unknown>>;
+      };
+
+      emitServerMessage({
+        jsonrpc: "2.0",
+        method: "mcpServer/startupStatus/updated",
+        params: { threadId: helperThreadId, name: "srv", status: "ready" },
+      });
+      emitServerMessage({
+        jsonrpc: "2.0",
+        method: "mcpServer/startupStatus/updated",
+        params: { threadId: "interactive-mcp-1", name: "srv", status: "ready" },
+      });
+      await flush();
+
+      expect(internals.mcpStartupStatusByContext.has(`thread:${helperThreadId}`)).toBe(false);
+      expect(internals.mcpStartupStatusByContext.has("thread:interactive-mcp-1")).toBe(true);
+
+      emitServerMessage({
+        jsonrpc: "2.0",
+        method: "thread/closed",
+        params: { threadId: "interactive-mcp-1" },
+      });
+      await flush();
+
+      expect(internals.mcpStartupStatusByContext.has("thread:interactive-mcp-1")).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("keeps leaked notifications, navigation refreshes, and retired-helper tracking bounded past the 256-entry cap", async () => {
+    const n = 270;
+    let seq = 0;
+    const { client, logs, notifications, emitServerMessage, flush } = createFakeCodexClient(
+      (method) => {
+        switch (method) {
+          case "model/list":
+            return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
+          case "account/read":
+            return { account: { email: "test@example.com" } };
+          case "config/read":
+            return { config: { mcp_servers: {} } };
+          case "thread/start":
+            return { thread: { id: `bounded-helper-${++seq}`, cwd: "/tmp/helper" }, instructionSources: [] };
+          case "mcpServerStatus/list":
+            return { data: [], nextCursor: null };
+          case "turn/start":
+            return {
+              turn: {
+                id: `turn-${seq}`,
+                items: [{ type: "agentMessage", text: JSON.stringify({ summary: "ok" }) }],
+              },
+            };
+          case "thread/unsubscribe":
+            return {};
+          default:
+            return {};
+        }
+      },
+    );
+
+    try {
+      await client.getInitializeResult();
+      const internals = client as unknown as {
+        retiredHelperThreadIds: Map<string, true>;
+        threadUnloadGenerations: Map<string, number>;
+        activeThreadListingGeneration: number;
+      };
+      const listingGenBefore = internals.activeThreadListingGeneration;
+
+      for (let i = 1; i <= n; i += 1) {
+        await client.generateStructuredObject({
+          helper: "token_miser_focused_summaries",
+          model: "gpt-5.4-mini",
+          prompt: "Summarize output.",
+          schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
+          isMatch: (value): value is Record<string, unknown> =>
+            typeof value === "object" && value !== null && "summary" in value,
+        });
+        emitServerMessage({
+          jsonrpc: "2.0",
+          method: "thread/status/changed",
+          params: { threadId: `bounded-helper-${i}`, status: { type: "notLoaded" } },
+        });
+        emitServerMessage({
+          jsonrpc: "2.0",
+          method: "thread/closed",
+          params: { threadId: `bounded-helper-${i}` },
+        });
+      }
+      await flush();
+
+      expect(notifications).toEqual([]);
+      expect(
+        notifications.filter((ev) => navigationQueryEventRequiresRefresh(ev.method, ev.params)),
+      ).toEqual([]);
+      expect(internals.activeThreadListingGeneration).toBe(listingGenBefore);
+      expect(logs.filter((entry) => entry.event === "unknown codex notification")).toEqual([]);
+      expect(client.getSubscribedThreadCount()).toBe(0);
+      expect(internals.threadUnloadGenerations.size).toBe(0);
+      expect(internals.retiredHelperThreadIds.size).toBe(256);
     } finally {
       await client.close();
     }
