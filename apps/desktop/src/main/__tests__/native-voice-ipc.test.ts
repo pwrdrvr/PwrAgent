@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { NATIVE_VOICE_CAMERA_CHANNEL, NATIVE_VOICE_CAMERA_FRAME_CHANNEL, NATIVE_VOICE_CAMERA_CUE_CHANNEL, NATIVE_VOICE_CAMERA_REPEAT_CHANNEL } from "../../shared/native-voice-camera";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { VoiceCameraConversationLine, VoiceCameraObservation, VoiceCameraRepeatVerdict } from "../../shared/native-voice-camera";
@@ -55,6 +56,8 @@ vi.mock("../shell/window-channels", () => ({
 }));
 import { nativeVoiceMediaRules, registerNativeVoiceIpcHandlers } from "../shell/ipc/native-voice";
 import { readOperatorFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
+import { buildPwrAgentStarMapToolDefinitions } from "../agent-tools/pwragent-star-map-agent-tools";
+import { createStarMapAgentToolsHandler } from "../star-map/star-map-agent-tools-service";
 type MediaRuleArgs = Parameters<typeof nativeVoiceMediaRules.check>;
 // The session handlers live in permission-policy.ts and call these rules for
 // "media" from the app's main frame; drive the rules in the handlers' shape.
@@ -406,6 +409,54 @@ describe("native voice IPC permission boundary", () => {
     await expect(mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!({ sender: { id: 79 } }, { ...offer, threadId: "sample-voice-manager", mode: "conductor" }))
       .rejects.toThrow("Invalid voice mode");
     expect(mocks.start).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: "sample-coding-thread" }));
+  });
+
+  it("reports idle Factory focus as current until the selection changes or the window closes", async () => {
+    resetOperatorFocusRegistry();
+    onTestFinished(resetOperatorFocusRegistry);
+    const main = Object.assign(new EventEmitter(), { id: 95, isDestroyed: () => false });
+    const factory = { id: 96, once: vi.fn(), isDestroyed: vi.fn(() => false) };
+    mocks.mainWindowIds.add(main.id);
+    mocks.factoryWindowIds.add(factory.id);
+    onTestFinished(() => {
+      mocks.mainWindowIds.delete(main.id);
+      mocks.factoryWindowIds.delete(factory.id);
+    });
+    const publish = mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!;
+    const tool = buildPwrAgentStarMapToolDefinitions(createStarMapAgentToolsHandler({ readFocus: readOperatorFocus }))
+      .find((definition) => definition.name === "read_operator_focus")!;
+    const read = () => tool.dispatch({}, { backend: "codex", threadId: "sample-voice-manager", transport: "mcp" });
+    const unavailable = { ok: false, code: "focus_not_published" };
+    await expect(read()).resolves.toMatchObject(unavailable);
+
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const mainFocus = { view: "thread", lens: "inbox" };
+    await publish({ sender: main }, mainFocus);
+    const queue = { mode: "queue", repository: "pwrdrvr/PwrAgent", queuePrNumbers: [4255, 4371] };
+    const selected = { view: "factory", factory: { ...queue, focusedPr: { number: 4371, title: "Relay Codex agent tools" } } };
+    await publish({ sender: factory }, selected);
+    vi.setSystemTime(568_206);
+    await expect(read()).resolves.toMatchObject({
+      ok: true, data: { selectionStatus: "current", msSinceLastPublish: 558_206, ageMs: 558_206, focus: selected },
+    });
+
+    const changed = { view: "factory", factory: { ...queue, focusedPr: { number: 4255 } } };
+    await publish({ sender: factory }, changed);
+    await expect(read()).resolves.toMatchObject({
+      ok: true, data: { selectionStatus: "current", msSinceLastPublish: 0, focus: changed },
+    });
+    const cleared = { view: "factory", factory: queue };
+    await publish({ sender: factory }, cleared);
+    const result = await read();
+    expect(result.ok && result.data).toEqual({
+      selectionStatus: "current", msSinceLastPublish: 0, ageMs: 0, focus: cleared,
+    });
+    factory.isDestroyed.mockReturnValue(true);
+    await expect(read()).resolves.toMatchObject({ ok: true, data: { selectionStatus: "current", focus: mainFocus } });
+    // Electron removes the final window's publication when its WebContents emits destroyed.
+    main.emit("destroyed");
+    await expect(read()).resolves.toMatchObject(unavailable);
   });
 
   it("opens the manager and accepts focus only from a local main window", async () => {

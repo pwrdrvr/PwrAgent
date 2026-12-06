@@ -787,13 +787,13 @@ describe("read_operator_focus", () => {
     },
   };
 
-  it("reports the operator's selection and how stale it is", async () => {
+  it("reports the selected thread and time since publication", async () => {
     const handler = createStarMapAgentToolsHandler({
       readFocus: () => ({ focus, receivedAt: 4_000 }),
       now: () => 4_250,
     });
     const response = await handler({ operation: "read_operator_focus", context: {}, args: {} });
-    expect(response).toEqual({ ok: true, data: { ageMs: 250, focus } });
+    expect(response).toEqual({ ok: true, data: { selectionStatus: "current", msSinceLastPublish: 250, ageMs: 250, focus } });
   });
 
   it("asks the operator instead of guessing when no window has published", async () => {
@@ -814,5 +814,13 @@ describe("read_operator_focus", () => {
     expect(rejected.ok).toBe(false);
     const accepted: AgentToolDispatchResult = await definition.dispatch({}, context);
     expect(accepted.ok).toBe(true);
+  });
+
+  it("advertises how to identify the current Factory item after an idle period", () => {
+    const tool = buildPwrAgentStarMapToolDefinitions(undefined).find((entry) => entry.name === "read_operator_focus")!;
+    expect(tool.description).toContain("focusedPr");
+    expect(tool.description).toContain("focusedTodoId");
+    expect(tool.description).toContain("ageMs");
+    expect(tool.description).toContain("idle selection stays current");
   });
 });

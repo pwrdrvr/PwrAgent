@@ -160,10 +160,12 @@ function descriptionForOperation(
       ].join(" ");
     case "read_operator_focus":
       return [
-        "Read the operator's main-window selection to resolve \"this thread\".",
-        "Returns view, lens, selected backend/threadId/title and instanceId/instanceLabel for a peer.",
+        "Read the current PwrAgent selection in a local main or Factory window. Use for \"this thread\", \"this PR\", or \"what am I looking at?\"",
+        "In Factory, focus.factory.mode names the view and focusedPr or focusedTodoId identifies the selected item when present. Queue lists describe other available items as well.",
+        "For a thread, returns view, lens, selected backend/threadId/title and instanceId/instanceLabel for a peer.",
         "A new-thread launchpad reports projectKey, peer instanceId and composer settings instead.",
-        "Selection can change between calls. Fails if no main window has published focus.",
+        "msSinceLastPublish (also returned as ageMs) measures time since the window published. An idle selection stays current. Read again for a new question.",
+        "Fails if no open local main or Factory window has published focus.",
       ].join(" ");
   }
 }

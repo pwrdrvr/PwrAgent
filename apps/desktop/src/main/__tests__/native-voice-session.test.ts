@@ -242,6 +242,8 @@ describe("native voice ownership", () => {
     // realtime model then answers again before the operator says anything.
     expect(director.backend.start).toHaveBeenCalledWith(expect.objectContaining({ prompt: NATIVE_VOICE_PROMPTS.director, includeStartupContext: false }));
     expect(NATIVE_VOICE_PROMPTS.director).toContain("read_operator_focus");
+    expect(NATIVE_VOICE_PROMPTS.director).toContain("including on follow-ups");
+    expect(NATIVE_VOICE_PROMPTS.director).toContain("idle selection stays current");
     await director.manager.stopOwner(1);
   });
 
