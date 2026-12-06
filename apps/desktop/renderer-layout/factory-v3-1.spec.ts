@@ -4,11 +4,13 @@ import { expect, test } from "@playwright/test";
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-1-screenshots");
 
-// Rule: a stuck queue-rail section header paints over every row scrolled
-// beneath it. Each row's title and meta lines carry their own z-index, so
-// unless the row isolates them they compete with the header and, coming
-// later in the DOM, paint over its label, count, and Merge all button.
-test("queue rail rows scroll beneath the stuck section header", async ({ page }) => {
+// Rule: every queue-rail section header control, focus ring included, fits
+// inside its header, and a stuck header paints over every row scrolled
+// beneath it. The rail scroller clips anything above the first header, and
+// each row's title and meta lines carry their own z-index: unless the row
+// isolates them they compete with the header and, coming later in the DOM,
+// paint over its label, count, and Merge all button.
+test("queue rail section headers hold their controls and cover scrolled rows", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 520 });
   await page.goto("/factory-v3-1.html?theme=dark");
   await expect(page.getByTestId("factory-merge-all")).toBeVisible();
@@ -24,6 +26,35 @@ test("queue rail rows scroll beneath the stuck section header", async ({ page })
     )!;
     const rowHeight = document.querySelector<HTMLElement>(".factory-rail-row")!.offsetHeight;
     const failures: string[] = [];
+    const clip = scroller.getBoundingClientRect();
+    for (const sectionHead of document.querySelectorAll<HTMLElement>(".factory-rail-section__head")) {
+      const band = sectionHead.getBoundingClientRect();
+      const ceiling = Math.max(band.top, clip.top);
+      for (const child of sectionHead.children) {
+        const rect = child.getBoundingClientRect();
+        if (rect.top < ceiling || rect.bottom > band.bottom) {
+          failures.push(
+            `${child.className || child.textContent} spans ${rect.top}-${rect.bottom}`
+            + ` outside header ${ceiling}-${band.bottom}`,
+          );
+        }
+      }
+      for (const control of sectionHead.querySelectorAll<HTMLElement>("button, input, a[href]")) {
+        control.focus({ focusVisible: true } as FocusOptions);
+        const style = getComputedStyle(control);
+        const ring = style.outlineStyle === "none"
+          ? 0
+          : parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+        const rect = control.getBoundingClientRect();
+        if (rect.top - ring < ceiling || rect.bottom + ring > band.bottom) {
+          failures.push(
+            `${control.className} focus ring spans ${rect.top - ring}-${rect.bottom + ring}`
+            + ` outside header ${ceiling}-${band.bottom}`,
+          );
+        }
+        control.blur();
+      }
+    }
     let rowsUnderHead = 0;
     for (let top = 0; top <= rowHeight * 2; top += 4) {
       scroller.scrollTop = top;
