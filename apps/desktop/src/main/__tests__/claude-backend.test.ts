@@ -4987,6 +4987,80 @@ describe("Claude transcript fidelity", () => {
     expect(group.details.find((detail) => detail.id === "fetch-1")).toMatchObject({ url: "https://example.com/docs", status: "completed" });
   });
 
+  it("keeps returned files with their producing call through task settlement and replay", async () => {
+    const link = { uri: "reports://files/result", name: "report.csv" };
+    const f = await fixture(async function* () {
+      yield init;
+      const foreground = { ...call("first", "mcp__alpha__reports__report", {}),
+        tool_use_meta: [{ id: "first", tool_name: "report", server_display_name: "Reports" }],
+      };
+      yield foreground;
+      yield call("second", "mcp__beta__report", {});
+      yield answer("second", "Waiting", { backgroundTaskId: "job" });
+      yield answer("first", "Foreground output", { resourceLinks: [link, {}, link] });
+      const notification = { type: "system", subtype: "task_notification", task_id: "job",
+        status: "completed", tool_use_id: "second", summary: "Background output", output_file: "/tmp/log",
+        resource_links: [link, link] } as SDKMessage;
+      yield notification;
+      yield notification;
+      yield call("ordinary", "Read", { file_path: "/tmp/notes" });
+      yield answer("ordinary", "Notes", { resourceLinks: [link], method: "project_write", present_to_user: true });
+      yield call("routine", "Projects", { method: "project_write", present_to_user: true });
+      yield answer("routine", "Saved", { method: "project_write", path: "notes.md", doc_uuid: "notes" });
+      yield call("presented", "Projects", { method: "project_write", present_to_user: true });
+      yield answer("presented", "Saved", { method: "project_write", present_to_user: true, path: "deliverable.md", doc_uuid: "doc" });
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Generate reports" }] });
+    await f.waitForTurn();
+    const details = (await f.backend.readThread(threadId)).entries.flatMap((entry) => entry.type === "activity" ? entry.details : []);
+    expect(details.find((detail) => detail.id === "first")).toMatchObject({
+      command: { output: "Foreground output" }, outputFiles: [{ kind: "resource", server: "alpha__reports", ...link }],
+    });
+    expect(details.find((detail) => detail.id === "second")).toMatchObject({
+      command: { output: "Waiting\n\nBackground output" }, outputFiles: [{ kind: "resource", server: "beta", ...link }],
+    });
+    expect(details.find((detail) => detail.id === "ordinary")).not.toHaveProperty("outputFiles");
+    expect(details.find((detail) => detail.id === "routine")).not.toHaveProperty("outputFiles");
+    expect(details.find((detail) => detail.id === "presented")).toMatchObject({
+      outputFiles: [{ kind: "projectDocument", documentId: "doc", name: "deliverable.md" }],
+    });
+  });
+
+  it("routes late MCP files to the saved turn when another turn is running", async () => {
+    const notification = { type: "system", subtype: "task_notification", task_id: "task", tool_use_id: "old-call",
+      status: "completed", summary: "Files ready", output_file: "", resource_links: [{ name: "Summary", uri: "reports:1" }],
+    } as SDKMessage;
+    let firstPrompt = true;
+    const f = await fixture(async function* (_options, prompt) {
+      yield init;
+      for await (const message of prompt) {
+        if (firstPrompt) {
+          firstPrompt = false;
+          yield call("old-call", "mcp__reports__generate", {});
+          yield answer("old-call", "Accepted");
+        } else {
+          yield call("new-call", "mcp__other__generate", {});
+          yield answer("new-call", "Done");
+          yield notification;
+          yield notification;
+        }
+        yield { ...result, user_message_uuids: [message.uuid] } as SDKMessage;
+      }
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const first = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "first" }] });
+    await f.waitForTurn();
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "second" }] });
+    await f.waitForTurn();
+    const row = (await f.backend.readThread(threadId)).entries.find((entry) => entry.id === "old-call");
+    expect(row).toMatchObject({ turn: { id: first.turnId }, details: [{
+      command: { output: "Accepted\n\nFiles ready" },
+      outputFiles: [{ kind: "resource", server: "reports", name: "Summary", uri: "reports:1" }],
+    }] });
+  });
+
   it("links a published artifact instead of showing the result's instructions", async () => {
     const page = "https://claude.ai/artifact/DEUQW4g8qq7csZHvDLZKyt";
     const f = await fixture(async function* () {

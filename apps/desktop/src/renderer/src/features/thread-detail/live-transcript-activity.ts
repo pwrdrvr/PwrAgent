@@ -1,3 +1,4 @@
+import { isThreadOutputFile } from "./thread-output-files";
 import {
   buildSubAgentActivityDetail,
   isSubAgentActivityDetail,
@@ -816,6 +817,8 @@ export function buildLiveToolDetails(
     && typeof artifactRecord.change === "string"
       ? artifactRecord as AppServerThreadActivityDetail["artifact"]
       : undefined;
+  const outputFiles = itemType === "dynamictoolcall" && Array.isArray(item.outputFiles)
+    ? item.outputFiles.filter(isThreadOutputFile) : undefined;
   const artifactUrl = itemType === "dynamictoolcall" ? readString(item, "artifactUrl") : undefined;
   const usesDedicatedArtifactRow = Boolean(artifact && artifact.change !== "touched");
   const commandDetail =
@@ -865,6 +868,7 @@ export function buildLiveToolDetails(
       ...(itemType === "commandexecution" && typeof item.path === "string" ? { path: item.path } : {}),
       ...(artifactUrl ? { url: artifactUrl } : {}),
       ...(artifact ? { artifact } : {}),
+      ...(outputFiles?.length ? { outputFiles } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(commandDetail ? { command: commandDetail } : {}),
       ...(browserUse ? { browserUse } : {}),

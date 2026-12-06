@@ -1253,6 +1253,12 @@ export type AppServerThreadArtifactRef = AppServerThreadArtifactDetail & {
   touchedAt?: number;
 };
 
+export type AppServerResourceOwner = { server: string; connectionId?: string };
+
+export type AppServerThreadOutputFile =
+  | (AppServerResourceOwner & { kind: "resource"; uri: string; name: string; mimeType?: string; title?: string })
+  | { kind: "projectDocument"; documentId: string; name: string };
+
 export type AppServerThreadActivityDetail = {
   id: string;
   kind: "read" | "write" | "command";
@@ -1268,6 +1274,9 @@ export type AppServerThreadActivityDetail = {
   guardianReview?: AppServerThreadGuardianReviewDetail;
   imageGeneration?: AppServerThreadImageGenerationDetail;
   artifact?: AppServerThreadArtifactDetail;
+  /** Origin of Claude output metadata, retained for task notifications after a resume. */
+  outputSource?: AppServerResourceOwner | "project_write";
+  outputFiles?: AppServerThreadOutputFile[];
 };
 
 export type AppServerThreadActivityEntry = {

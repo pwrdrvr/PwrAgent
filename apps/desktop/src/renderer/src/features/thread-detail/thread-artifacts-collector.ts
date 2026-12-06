@@ -1,3 +1,4 @@
+import { collectThreadOutputFiles, hasOutputFiles } from "./thread-output-files";
 import type {
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
@@ -10,11 +11,11 @@ import {
 import {
   appendedTranscriptPages,
   segmentedTranscriptDisplay,
+  isTranscriptAppend,
   type SegmentedTranscriptDisplay,
 } from "../../lib/segmented-transcript";
 
 const REFOLDED_TAIL_ENTRIES = 32;
-const PREFIX_ANCHOR_SAMPLES = 16;
 
 export type ThreadArtifactsCollectInput = {
   entries: readonly AppServerThreadEntry[];
@@ -51,46 +52,51 @@ function sameEntries(
 }
 
 export function createThreadArtifactsCollector(): ThreadArtifactsCollector {
+  return createEntryCollector((entry) => artifactRefsFromEntry(entry).length > 0, collectThreadArtifacts);
+}
+
+export function createThreadOutputFilesCollector() {
+  return createEntryCollector(hasOutputFiles, collectThreadOutputFiles);
+}
+
+function createEntryCollector<T>(
+  includes: (entry: AppServerThreadEntry) => boolean,
+  collectRecords: (entries: readonly AppServerThreadEntry[]) => T[],
+) {
   let foldedHistory: SegmentedTranscriptDisplay | undefined;
   let foldedCount = 0;
-  let prefixAnchors: Array<{ index: number; entry: AppServerThreadEntry }> = [];
-  let foldedArtifactEntries: AppServerThreadEntry[] = [];
-  let lastCandidateEntries: AppServerThreadEntry[] = [];
-  let lastRecords: ThreadArtifactRecord[] = [];
+  let previousPlain: readonly AppServerThreadEntry[] | undefined;
+  let foldedMatches: AppServerThreadEntry[] = [];
+  let lastFolded: AppServerThreadEntry[] | undefined;
+  let lastFoldedLength = 0;
+  let lastTail: AppServerThreadEntry[] = [];
+  let lastRecords: T[] = [];
 
   const reset = (): void => {
     foldedHistory = undefined;
     foldedCount = 0;
-    prefixAnchors = [];
-    foldedArtifactEntries = [];
+    previousPlain = undefined;
+    foldedMatches = [];
   };
 
-  const captureAnchors = (entries: readonly AppServerThreadEntry[]): void => {
-    prefixAnchors = [];
-    if (foldedCount === 0) {
-      return;
+  const prefixUnchanged = (entries: readonly AppServerThreadEntry[]): boolean => {
+    if (!previousPlain || entries.length < foldedCount) return false;
+    if (previousPlain === entries || isTranscriptAppend(previousPlain, entries)) return true;
+    // A late notification can replace any historical call, including a row between sampled anchors.
+    for (let index = 0; index < foldedCount; index++) {
+      if (previousPlain[index] !== entries[index]) return false;
     }
-    const step = Math.max(1, Math.floor(foldedCount / PREFIX_ANCHOR_SAMPLES));
-    for (let index = 0; index < foldedCount; index += step) {
-      prefixAnchors.push({ index, entry: entries[index]! });
-    }
-    const last = foldedCount - 1;
-    if (prefixAnchors[prefixAnchors.length - 1]?.index !== last) {
-      prefixAnchors.push({ index: last, entry: entries[last]! });
-    }
+    return true;
   };
-
-  const anchorsHold = (entries: readonly AppServerThreadEntry[]): boolean =>
-    prefixAnchors.every((anchor) => entries[anchor.index] === anchor.entry);
 
   const foldEntry = (entry: AppServerThreadEntry): void => {
-    if (artifactRefsFromEntry(entry).length > 0) {
-      foldedArtifactEntries.push(entry);
+    if (includes(entry)) {
+      foldedMatches.push(entry);
     }
   };
 
   return {
-    collect(input) {
+    collect(input: ThreadArtifactsCollectInput) {
       const segments = segmentedTranscriptDisplay(input.entries);
       const entries = segments?.tail ?? input.entries;
 
@@ -129,8 +135,7 @@ export function createThreadArtifactsCollector(): ThreadArtifactsCollector {
       } else {
         const reusable =
           !foldedHistory
-          && entries.length >= foldedCount
-          && anchorsHold(entries);
+          && prefixUnchanged(entries);
         if (!reusable) {
           reset();
         }
@@ -141,41 +146,32 @@ export function createThreadArtifactsCollector(): ThreadArtifactsCollector {
         for (let offset = foldedCount; offset < commitThrough; offset += 1) {
           foldEntry(entries[offset]!);
         }
-        if (commitThrough > foldedCount) {
-          foldedCount = commitThrough;
-          captureAnchors(entries);
-        }
+        foldedCount = commitThrough;
+        previousPlain = entries;
       }
 
-      const tailArtifactEntries: AppServerThreadEntry[] = [];
+      const tailMatches: AppServerThreadEntry[] = [];
       const tailStart = segments ? 0 : foldedCount;
       for (let index = tailStart; index < entries.length; index += 1) {
         const entry = entries[index]!;
-        if (artifactRefsFromEntry(entry).length > 0) {
-          tailArtifactEntries.push(entry);
+        if (includes(entry)) {
+          tailMatches.push(entry);
         }
       }
       if (
         input.livePendingEntry
-        && artifactRefsFromEntry(input.livePendingEntry).length > 0
+        && includes(input.livePendingEntry)
       ) {
-        tailArtifactEntries.push(input.livePendingEntry);
+        tailMatches.push(input.livePendingEntry);
       }
 
-      const candidateEntries =
-        tailArtifactEntries.length === 0
-          ? foldedArtifactEntries
-          : foldedArtifactEntries.length === 0
-            ? tailArtifactEntries
-            : [...foldedArtifactEntries, ...tailArtifactEntries];
-
-      if (sameEntries(lastCandidateEntries, candidateEntries)) {
+      if (lastFolded === foldedMatches && lastFoldedLength === foldedMatches.length && sameEntries(lastTail, tailMatches)) {
         return lastRecords;
       }
-      // Snapshot the array so future pushes into `foldedArtifactEntries` cannot
-      // mutate `lastCandidateEntries` in place.
-      lastCandidateEntries = [...candidateEntries];
-      lastRecords = collectThreadArtifacts(candidateEntries);
+      lastFolded = foldedMatches;
+      lastFoldedLength = foldedMatches.length;
+      lastTail = tailMatches;
+      lastRecords = collectRecords(tailMatches.length ? [...foldedMatches, ...tailMatches] : foldedMatches);
       return lastRecords;
     },
   };

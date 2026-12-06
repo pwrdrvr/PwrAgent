@@ -20,6 +20,7 @@ import {
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import {
   createThreadArtifactsCollector,
+  createThreadOutputFilesCollector,
   type ThreadArtifactsCollector,
 } from "./thread-artifacts-collector";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
@@ -2509,6 +2510,11 @@ export function ThreadView(props: ThreadViewProps) {
       }),
     [pendingRailActivityEntry, props.transcriptEntries, threadArtifactsCollector],
   );
+  const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
+  const outputFiles = useMemo(() => selectedThread?.source === "claude" ? outputFilesCollector.collect({
+    entries: props.transcriptEntries,
+    livePendingEntry: pendingRailActivityEntry,
+  }) : undefined, [selectedThread?.source, outputFilesCollector, props.transcriptEntries, pendingRailActivityEntry]);
   const [artifactsRevealKey, setArtifactsRevealKey] = useState(0);
   const showArtifactsInDetails = useCallback(() => {
     onActiveContextTabChange("edits");
@@ -3842,6 +3848,7 @@ export function ThreadView(props: ThreadViewProps) {
       ? {
           activeTurnId: props.activeTurnId,
           artifacts: threadArtifacts,
+          outputFiles,
           artifactsRevealKey,
           editedFileGroups,
           editedFileCommitStates,

@@ -25,6 +25,7 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   createThreadArtifactsCollector,
+  createThreadOutputFilesCollector,
   type ThreadArtifactsCollector,
 } from "../thread-detail/thread-artifacts-collector";
 import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
@@ -771,6 +772,10 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         : undefined,
     [artifactsCollector, contextDemand, session.entries],
   );
+  const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
+  const outputFiles = useMemo(() => contextDemand && thread.source === "claude"
+    ? outputFilesCollector.collect({ entries: session.entries }) : undefined,
+  [contextDemand, thread.source, session.entries, outputFilesCollector]);
   const contextOpen = Boolean(props.contextOpen);
   const onToggleContext = props.onToggleContext;
   const [artifactsRevealKey, setArtifactsRevealKey] = useState(0);
@@ -793,12 +798,14 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     publishStarMapCardContext(cardKey, {
       activeTurnId: session.activeTurnId,
       artifacts,
+      outputFiles,
       artifactsRevealKey,
       editedFileGroups,
       pricing,
     });
   }, [
     artifacts,
+    outputFiles,
     artifactsRevealKey,
     cardKey,
     contextDemand,

@@ -63,6 +63,7 @@ import { getMainLogger } from "../log";
 import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { withRetainedFilePaths } from "../app-server/retained-file-paths";
+import { claudeMcpToolNames, claudeOutputSource, claudeResourceFiles, claudeResultFiles } from "./claude-output-files";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
 import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
@@ -616,7 +617,7 @@ type LiveSession = {
   /** Re-reads the wakes when the soonest one stops holding the session. */
   wakeExpiryTimer?: ReturnType<typeof setTimeout>;
   /** Tool rows a task may still settle, with the desktop turn that shows them. */
-  toolRows: Map<string, { entry: AppServerThreadActivityEntry; turnId: string }>;
+  toolRows: Map<string, { entry: AppServerThreadActivityEntry; turnId: string; taskSettled?: boolean }>;
   /** Tool calls answered with a background placeholder and not yet settled. */
   launchedToolUseIds: Set<string>;
   /** The Claude session this process resumed; a fork resumes its source's. */
@@ -2959,7 +2960,10 @@ export class ClaudeBackend {
     if (before.some((task) => !active.has(task.taskId)) || (settled && !settled.task.ambient)) {
       live.lastNotificationSeq = live.messageSeq;
     }
-    if (settled) await this.settleTaskToolCall(live, settled);
+    if (settled) {
+      const links = message.subtype === "task_notification" ? message.resource_links : undefined;
+      await this.settleTaskToolCall(live, settled, links);
+    }
   }
 
   /**
@@ -3060,12 +3064,24 @@ export class ClaudeBackend {
    * tool row stays running until the task's notification settles it, which
    * can be after the turn that made the call has ended.
    */
-  private async settleTaskToolCall(live: LiveSession, { task, summary }: ClaudeTaskSettlement): Promise<void> {
-    if (task.toolUseId) live.launchedToolUseIds.delete(task.toolUseId);
-    const row = task.toolUseId ? live.toolRows.get(task.toolUseId) : undefined;
-    if (!row || row.entry.status !== "in_progress") return;
-    const { entry } = row;
+  private async settleTaskToolCall(live: LiveSession, { task, summary }: ClaudeTaskSettlement, links: unknown): Promise<void> {
+    if (!task.toolUseId) return;
+    live.launchedToolUseIds.delete(task.toolUseId);
     const threadId = live.session.thread.id;
+    let row = live.toolRows.get(task.toolUseId);
+    // A parked MCP call can report after its placeholder and turn were saved,
+    // even in a resumed process. Look up only the call named by the notification.
+    if (!row && task.status === "completed" && Array.isArray(links) && links.length) {
+      const saved = (await this.store.transcript(threadId)).entryById(task.toolUseId);
+      if (saved?.type === "activity" && saved.turn) row = { entry: { ...saved }, turnId: saved.turn.id };
+    }
+    if (!row) return;
+    const { entry } = row;
+    const files = task.status === "completed" ? claudeResourceFiles(entry.details[0]?.outputSource, links) : [];
+    if (entry.status !== "in_progress") {
+      if (entry.status !== "completed" || !files.length || entry.details[0]?.outputFiles?.length) return;
+    }
+    row.taskSettled = true;
     entry.status = task.status === "completed" ? "completed" : task.status === "stopped" ? "cancelled" : "failed";
     const command = claudeShellCommand(entry.details[0]);
     const toolCall = entry.details[0].command?.source === "tool" ? entry.details[0].command : undefined;
@@ -3085,6 +3101,7 @@ export class ClaudeBackend {
         id: outputId, kind: entry.details[0].kind, label: `${entry.summary} output`, markdown: output, status: entry.status,
       }];
     }
+    if (files.length) entry.details[0] = { ...entry.details[0], outputFiles: files };
     if (live.turn && row.turnId === live.turn.turnId) {
       await this.appendTurnEntries(threadId, live.turn, [entry]);
     } else {
@@ -3653,6 +3670,7 @@ export class ClaudeBackend {
           }
         }
       }
+      const mcpToolNames = claudeMcpToolNames(message);
       for (const block of message.message.content) {
         if (block.type !== "tool_use") continue;
         const report = block.name === CLAUDE_REPORT_FINDINGS_TOOL ? parseClaudeFindingsReport(block.input) : undefined;
@@ -3692,6 +3710,8 @@ export class ClaudeBackend {
             : { type: "activity" as const, id: block.id, summary: detail!.label, status: "in_progress" as const, details: [detail!] }),
           createdAt: Date.now(), turn: { id: turnId },
         };
+        const source = claudeOutputSource(block.name, input, mcpToolNames?.get(block.id));
+        if (source) activity.details[0].outputSource = source;
         turn.entries.set(block.id, activity);
         if (CLAUDE_ARTIFACT_TOOLS.has(block.name)) {
           turn.artifactCalls.set(block.id, { action: claudeArtifactAction(block.name, input), input });
@@ -3709,8 +3729,10 @@ export class ClaudeBackend {
       }
     }
     if (message.type === "user" && Array.isArray(message.message.content)) {
-      for (const block of message.message.content) {
-        if (block.type !== "tool_result") continue;
+      const results = message.message.content.filter((block) => block.type === "tool_result");
+      // The SDK metadata belongs to the envelope. A batched result has no unique owner.
+      const fileResult = results.length === 1 ? message.tool_use_result : undefined;
+      for (const block of results) {
         const pendingReport = turn.pendingReports.get(block.tool_use_id);
         if (pendingReport) {
           turn.pendingReports.delete(block.tool_use_id);
@@ -3734,6 +3756,8 @@ export class ClaudeBackend {
         }
         const entry = turn.entries.get(block.tool_use_id);
         if (entry?.type !== "activity") continue;
+        // A redelivered placeholder cannot undo a file-bearing settlement.
+        if (live.toolRows.get(block.tool_use_id)?.taskSettled && entry.details[0]?.outputFiles?.length) continue;
         // A background launch answers with a placeholder. The task's
         // notification completes the row.
         const launchedTask = !block.is_error
@@ -3792,6 +3816,9 @@ export class ClaudeBackend {
             status: entry.status,
           }];
         }
+        const files = !block.is_error && !launchedTask
+          ? claudeResultFiles(entry.details[0].outputSource, fileResult) : [];
+        if (files.length) entry.details[0] = { ...entry.details[0], outputFiles: files };
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.hasCompletedToolActivity = true;
         if (launchedTask) continue;
@@ -4590,6 +4617,7 @@ function claudeActivityItem(entry: AppServerThreadActivityEntry, output?: string
       : args ? { arguments: args } : {}),
     ...(detail?.url ? { artifactUrl: detail.url } : {}),
     ...(detail?.artifact ? { artifact: detail.artifact } : {}),
+    ...(detail?.outputFiles ? { outputFiles: detail.outputFiles } : {}),
     ...(contentItems.length ? { contentItems } : {}),
   };
 }

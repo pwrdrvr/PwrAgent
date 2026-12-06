@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
+  AppServerThreadOutputFile,
   AppServerBackendKind,
   AppServerThreadActivityDetail,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -43,6 +44,7 @@ import {
   type ImageDiffController,
 } from "../image-diff/ImageDiffPreview";
 import { ImageDiffLightbox } from "../image-diff/ImageDiffLightbox";
+import { ThreadOutputFiles } from "../ThreadOutputFiles";
 import { ThreadArtifactsSection } from "./ThreadArtifactsSection";
 
 type EditsPanelProps = {
@@ -50,6 +52,7 @@ type EditsPanelProps = {
   threadId?: string;
   /** Published, updated, read, and deleted artifacts for the open thread (newest first). */
   artifacts?: readonly ThreadArtifactRecord[];
+  outputFiles?: readonly AppServerThreadOutputFile[];
   /** Incremented when a turn-card overflow link asks to jump to the Artifacts section. */
   artifactsRevealKey?: number;
   /** Newest-first accumulated edited-file groups for the open thread. */
@@ -583,6 +586,7 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
         {dockTooltip.tooltipNode}
       </div>
       <div ref={bodyRef} className="edits-panel__body">
+        {props.outputFiles?.length ? <ThreadOutputFiles files={props.outputFiles} /> : null}
         {hasArtifacts ? (
           <ThreadArtifactsSection
             artifacts={artifacts}
@@ -625,7 +629,7 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
             showSingleGroupHeader
           />
         ) : (
-          !hasArtifacts
+          !hasArtifacts && !props.outputFiles?.length
           && !hasOtherChanges
           && !hasUnpublishedCommits
           && !otherChanges.loading

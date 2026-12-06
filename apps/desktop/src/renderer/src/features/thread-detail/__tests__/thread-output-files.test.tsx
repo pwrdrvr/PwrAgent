@@ -1,0 +1,55 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import type { AppServerThreadEntry, AppServerThreadOutputFile } from "@pwragent/shared/contracts/normalized-app-server";
+import { ThreadOutputFiles } from "../ThreadOutputFiles";
+import { createThreadOutputFilesCollector } from "../thread-artifacts-collector";
+import { buildLiveToolDetails } from "../live-transcript-activity";
+import { buildTranscriptRenderItems } from "../transcript-render-items";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+it("keeps equal server-owned URIs distinct, deduplicates replay and opens only web files", () => {
+  const files: AppServerThreadOutputFile[] = [
+    { kind: "resource", server: "alpha", uri: "file:///reports/report.csv", name: "Report A" },
+    { kind: "resource", server: "beta", uri: "file:///reports/report.csv", name: "Report B" },
+    { kind: "resource", server: "alpha", uri: "reports://documents/1", name: "Invoice" },
+    { kind: "resource", server: "alpha", uri: "https://user:secret@example.org/a", name: "Private" },
+    { kind: "resource", server: "alpha", uri: "https://example.org/result.csv", name: "Web report" },
+  ];
+  const details = buildLiveToolDetails({
+    type: "dynamicToolCall", id: "call", toolName: "alpha/report", status: "completed", outputFiles: files,
+  }, undefined, "item/completed");
+  const entry: AppServerThreadEntry = {
+    type: "activity", id: "activity", summary: "Reports", details, turn: { id: "turn", status: "completed" },
+  };
+  const entries = [entry, entry];
+  expect(buildTranscriptRenderItems({ entries, activeTurnId: "turn" }).some((row) => row.type === "turnArtifacts")).toBe(false);
+  const card = buildTranscriptRenderItems({ entries }).at(-1);
+  expect(card).toMatchObject({ type: "turnArtifacts", turnId: "turn", artifacts: [], outputFiles: files });
+  const inDetails = createThreadOutputFilesCollector().collect({ entries });
+  expect(inDetails).toEqual(files);
+  const open = vi.spyOn(window, "open").mockImplementation(() => null);
+  render(<ThreadOutputFiles files={inDetails} />);
+  expect(screen.getAllByRole("listitem")).toHaveLength(files.length);
+  expect(screen.getAllByRole("button", { name: /^Open / })).toHaveLength(1);
+  expect(screen.getAllByRole("button", { name: /^Copy URI/ })).toHaveLength(files.length);
+  fireEvent.click(screen.getByRole("button", { name: "Open Web report" }));
+  expect(open).toHaveBeenCalledWith("https://example.org/result.csv", "_blank", "noopener,noreferrer");
+});
+
+it("picks up a late file on an earlier call between unchanged history rows", () => {
+  const entries: AppServerThreadEntry[] = Array.from({ length: 120 }, (_, id) => ({
+    type: "activity", id: String(id), summary: "Call", details: [], turn: { id: "turn" },
+  }));
+  const collector = createThreadOutputFilesCollector();
+  expect(collector.collect({ entries })).toEqual([]);
+  const file = { kind: "resource" as const, server: "alpha", uri: "reports:1", name: "Forecast" };
+  const replaced = entries.slice();
+  replaced[1] = { type: "activity", id: "1", summary: "Call", turn: { id: "turn" },
+    details: [{ id: "1", kind: "command", label: "Call", status: "completed", outputFiles: [file] }],
+  };
+  expect(collector.collect({ entries: replaced })).toEqual([file]);
+});
