@@ -637,6 +637,116 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("passes attached open PR base hints without leaking detached PRs into base inference", async () => {
+    const worktreePath = "/worktrees/disktree";
+    const attachedHeadSha = "a".repeat(40);
+    const detachedHeadSha = "b".repeat(40);
+    const readWorkingStateEntries = vi.fn(async function* () {
+      yield {
+        worktreePath,
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseRepository: "github.com/tobi/disktree",
+        },
+      };
+    });
+    const overlayStore = {
+      ...createOverlayStoreMock({
+        overlays: {
+          "codex:thread-open-pr": {
+            backend: "codex",
+            threadId: "thread-open-pr",
+            extraLinkedDirectories: [],
+            detachedPrs: [{
+              provider: "github.com",
+              number: 99,
+              org: "pwrdrvr",
+              repo: "PwrDisk",
+              state: "passing",
+              lifecycleState: "open",
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              headSha: detachedHeadSha,
+              url: "https://github.com/pwrdrvr/PwrDisk/pull/99",
+            }],
+          },
+        },
+      }),
+      readThreadGitWorkingStateCache: vi.fn(async () => ({})),
+      writeThreadGitWorkingStateCacheEntry: vi.fn(async () => undefined),
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      gitWorkingStateService: {
+        readWorkingStateEntries,
+      } as unknown as GitWorkingStateService,
+      overlayStore,
+    });
+    const thread: AppServerThreadSummary & { prs: PrSummary[] } = {
+      id: "thread-open-pr",
+      title: "Add CI memory-budget tests",
+      titleSource: "explicit",
+      source: "codex",
+      projectKey: worktreePath,
+      linkedDirectories: [
+        {
+          id: "disktree",
+          kind: "worktree",
+          label: "disktree",
+          path: "/repos/disktree",
+          worktreePath,
+        },
+        {
+          id: "pwragent",
+          kind: "local",
+          label: "PwrAgnt",
+          path: "/repos/PwrAgnt",
+        },
+      ],
+      prs: [{
+        provider: "github.com",
+        number: 144,
+        org: "tobi",
+        repo: "disktree",
+        state: "passing",
+        lifecycleState: "open",
+        headRefName: "ci/memory-budget-gate",
+        baseRefName: "main",
+        headSha: attachedHeadSha,
+        url: "https://github.com/tobi/disktree/pull/144",
+      }],
+    };
+
+    try {
+      await registry.hydrateThreadGitWorkingStates(
+        [thread],
+        { probeMissing: true },
+      );
+      expect(readWorkingStateEntries).toHaveBeenCalledWith(
+        [worktreePath],
+        {
+          acceptedPushedCommitShasByWorktreePath: {
+            [worktreePath]: [attachedHeadSha, detachedHeadSha],
+          },
+          openPrBaseHintsByWorktreePath: {
+            [worktreePath]: [{
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              repositoryKey: "github.com/tobi/disktree",
+            }],
+          },
+        },
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("does not start an automatic Git fleet for inactive history", async () => {
     const readWorkingStateEntries = vi.fn();
     const registry = createDesktopBackendRegistry({

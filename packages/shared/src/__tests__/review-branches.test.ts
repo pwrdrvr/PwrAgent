@@ -76,6 +76,87 @@ describe("buildReviewBranchOptions", () => {
     expect(options[0]).toBe("origin/agent/github-pr-auto-fix-settings");
     expect(options).not.toContain("agent/github-pr-auto-fix-settings");
   });
+
+  it("prefers a remote-qualified inferred base matching the PR target over origin/main", () => {
+    const options = buildReviewBranchOptions({
+      directory: {
+        gitStatus: {
+          currentBranch: "ci/memory-budget-gate",
+          branches: ["main", "ci/memory-budget-gate"],
+          baseBranches: ["origin/main", "upstream/main"],
+        },
+      },
+      thread: {
+        gitBranch: "ci/memory-budget-gate",
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseAheadCommitCount: 1,
+          baseBehindCommitCount: 0,
+        },
+        prs: [
+          pullRequest({
+            org: "tobi",
+            repo: "disktree",
+            baseRefName: "main",
+            headRefName: "ci/memory-budget-gate",
+          }),
+        ],
+      } as NavigationThreadSummary,
+    });
+
+    expect(options[0]).toBe("upstream/main");
+  });
+
+  it("keeps a stacked PR target ahead of upstream/main and does not confuse release/1.0 with 1.0", () => {
+    const stacked = buildReviewBranchOptions({
+      thread: {
+        gitBranch: "ci/memory-budget-gate",
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseAheadCommitCount: 3,
+        },
+        prs: [
+          pullRequest({
+            baseRefName: "perf/compact-tree",
+            headRefName: "ci/memory-budget-gate",
+          }),
+        ],
+      } as NavigationThreadSummary,
+    });
+    expect(stacked[0]).toBe("perf/compact-tree");
+
+    const version = buildReviewBranchOptions({
+      thread: {
+        gitBranch: "feat/version",
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/release/1.0",
+          baseAheadCommitCount: 1,
+        },
+        prs: [
+          pullRequest({
+            baseRefName: "1.0",
+            headRefName: "feat/version",
+          }),
+        ],
+      } as NavigationThreadSummary,
+    });
+    expect(version[0]).toBe("1.0");
+  });
 });
 
 describe("findPreferredReviewWorkspaceCwd", () => {

@@ -160,7 +160,11 @@ import {
 } from "@pwragent/shared/contracts/usage-activity";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { joinConcurrent } from "../../shared/concurrent-work";
-import { publishedPrCommitShas } from "../../shared/pull-request-publication";
+import {
+  openPrBaseHints,
+  publishedPrCommitShas,
+  type OpenPrBaseHint,
+} from "../../shared/pull-request-publication";
 import {
   attributeCodexProviderUsageLine,
   codexProviderIdOfModel,
@@ -2110,6 +2114,7 @@ export class DesktopBackendRegistry {
     {
       userAction?: boolean;
       acceptedPushedCommitShas: string[] | undefined;
+      openPrBaseHints: OpenPrBaseHint[] | undefined;
       rerunRequested: boolean;
       running: boolean;
     }
@@ -8794,6 +8799,7 @@ export class DesktopBackendRegistry {
   scheduleWorktreeGitWorkingStateRefresh(params: {
     userAction?: boolean;
     acceptedPushedCommitShas?: string[];
+    openPrBaseHints?: OpenPrBaseHint[];
     worktreePath: string;
   }): boolean {
     const worktreePath = params.worktreePath.trim();
@@ -8805,6 +8811,7 @@ export class DesktopBackendRegistry {
     if (existingFocused) {
       existingFocused.acceptedPushedCommitShas =
         params.acceptedPushedCommitShas;
+      existingFocused.openPrBaseHints = params.openPrBaseHints;
       existingFocused.userAction ||= params.userAction;
       if (existingFocused.running) {
         existingFocused.rerunRequested = true;
@@ -8816,6 +8823,7 @@ export class DesktopBackendRegistry {
     const focused = {
       userAction: params.userAction,
       acceptedPushedCommitShas: params.acceptedPushedCommitShas,
+      openPrBaseHints: params.openPrBaseHints,
       rerunRequested: false,
       running: false,
     };
@@ -8837,6 +8845,7 @@ export class DesktopBackendRegistry {
           await this.probeFocusedWorktreeGitWorkingState(
             worktreePath,
             focused.acceptedPushedCommitShas,
+            focused.openPrBaseHints,
             userAction,
           );
         } catch (error) {
@@ -8868,6 +8877,7 @@ export class DesktopBackendRegistry {
   private async probeFocusedWorktreeGitWorkingState(
     worktreePath: string,
     acceptedPushedCommitShas: string[] | undefined,
+    openPrBaseHintsForWorktree: OpenPrBaseHint[] | undefined,
     userAction?: boolean,
   ): Promise<void> {
     for await (const entry of this.gitWorkingStateService.readWorkingStateEntries(
@@ -8877,6 +8887,13 @@ export class DesktopBackendRegistry {
         acceptedPushedCommitShasByWorktreePath: {
           [worktreePath]: acceptedPushedCommitShas,
         },
+        ...(openPrBaseHintsForWorktree?.length
+          ? {
+              openPrBaseHintsByWorktreePath: {
+                [worktreePath]: openPrBaseHintsForWorktree,
+              },
+            }
+          : {}),
       },
     )) {
       await this.rememberThreadGitWorkingStateCacheEntry({
@@ -8925,14 +8942,19 @@ export class DesktopBackendRegistry {
   private async probeThreadGitWorkingStates<
     Thread extends AppServerThreadSummary,
   >(threads: Thread[], worktreePaths: string[]): Promise<void> {
-    const acceptedPushedCommitShasByWorktreePath =
-      await this.readAcceptedPublishedPrCommitShasByWorktreePath(
-        threads,
-        worktreePaths,
-      );
+    const {
+      acceptedPushedCommitShasByWorktreePath,
+      openPrBaseHintsByWorktreePath,
+    } = await this.readWorktreePrHintsByWorktreePath(threads, worktreePaths);
+    const hasOpenPrBaseHints = Object.values(openPrBaseHintsByWorktreePath).some(
+      (hints) => hints.length > 0,
+    );
     for await (const entry of this.gitWorkingStateService.readWorkingStateEntries(
       worktreePaths,
-      { acceptedPushedCommitShasByWorktreePath },
+      {
+        acceptedPushedCommitShasByWorktreePath,
+        ...(hasOpenPrBaseHints ? { openPrBaseHintsByWorktreePath } : {}),
+      },
     )) {
       await this.rememberThreadGitWorkingStateCacheEntry({
         ...entry,
@@ -8941,21 +8963,30 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private async readAcceptedPublishedPrCommitShasByWorktreePath<
+  private async readWorktreePrHintsByWorktreePath<
     Thread extends AppServerThreadSummary,
   >(
     threads: Thread[],
     worktreePaths: string[],
-  ): Promise<Record<string, string[]>> {
+  ): Promise<{
+    acceptedPushedCommitShasByWorktreePath: Record<string, string[]>;
+    openPrBaseHintsByWorktreePath: Record<string, OpenPrBaseHint[]>;
+  }> {
     const acceptedByWorktreePath = new Map(
       worktreePaths.map((worktreePath) => [worktreePath, new Set<string>()]),
+    );
+    const attachedPrsByWorktreePath = new Map(
+      worktreePaths.map((worktreePath) => [worktreePath, [] as PrSummary[]]),
     );
     await Promise.all(threads.map(async (thread) => {
       const worktreePath = resolveThreadWorkingStatePath(thread);
       const accepted = worktreePath
         ? acceptedByWorktreePath.get(worktreePath)
         : undefined;
-      if (!accepted) {
+      const attachedBucket = worktreePath
+        ? attachedPrsByWorktreePath.get(worktreePath)
+        : undefined;
+      if (!accepted || !attachedBucket) {
         return;
       }
       const overlay = await this.overlayStore.getThreadOverlayState({
@@ -8963,11 +8994,9 @@ export class DesktopBackendRegistry {
         threadId: thread.id,
       });
       const visiblePrs = (thread as Thread & { prs?: PrSummary[] }).prs ?? [];
-      const prs = [
-        ...visiblePrs,
-        ...(overlay?.prs ?? []),
-        ...(overlay?.detachedPrs ?? []),
-      ];
+      const attachedPrs = [...visiblePrs, ...(overlay?.prs ?? [])];
+      const detachedPrs = overlay?.detachedPrs ?? [];
+      const prs = [...attachedPrs, ...detachedPrs];
       let canonicalPrs = prs;
       if (this.forgeToolBridge.pullRequestCanonicalizer && prs.length > 0) {
         try {
@@ -8982,13 +9011,30 @@ export class DesktopBackendRegistry {
       for (const commitSha of publishedPrCommitShas(canonicalPrs)) {
         accepted.add(commitSha);
       }
+      // Detached PRs still supply published-commit ancestry, but must never
+      // steer the branch's base-branch inference.
+      if (attachedPrs.length > 0) {
+        attachedBucket.push(
+          ...(canonicalPrs.length === prs.length
+            ? canonicalPrs.slice(0, attachedPrs.length)
+            : attachedPrs),
+        );
+      }
     }));
-    return Object.fromEntries(
-      [...acceptedByWorktreePath].map(([worktreePath, commitShas]) => [
-        worktreePath,
-        [...commitShas].sort(),
-      ]),
-    );
+    return {
+      acceptedPushedCommitShasByWorktreePath: Object.fromEntries(
+        [...acceptedByWorktreePath].map(([worktreePath, commitShas]) => [
+          worktreePath,
+          [...commitShas].sort(),
+        ]),
+      ),
+      openPrBaseHintsByWorktreePath: Object.fromEntries(
+        [...attachedPrsByWorktreePath].map(([worktreePath, attachedPrs]) => [
+          worktreePath,
+          openPrBaseHints(attachedPrs),
+        ]),
+      ),
+    };
   }
 
   private applyCachedThreadGitWorkingStates<Thread extends AppServerThreadSummary>(

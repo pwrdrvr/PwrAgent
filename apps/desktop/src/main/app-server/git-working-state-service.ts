@@ -16,8 +16,15 @@ import type {
 import { readStatusWithoutNestedWorktrees } from "@pwragent/shared/nested-worktree-pathspec";
 import { GitReadCache, type GitReadRequest } from "../git-info/read-cache";
 import { forgeRepositoryName, repositoryKey } from "../pr-status/forge-repository-names";
-import { parseGitFetchRemotes, readGitHubFetchRemotes } from "../pr-status/git-remote";
+import {
+  parseForgeRemote,
+  parseGitFetchRemotes,
+  readGitHubFetchRemotes,
+  type GitHubRepoRef,
+  type GitRemote,
+} from "../pr-status/git-remote";
 import type { GitHubRepositoryParentLookup } from "../pr-status/github-repository-parent";
+import type { OpenPrBaseHint } from "../../shared/pull-request-publication";
 import { streamGitCommand, runGitCommand } from "./git-executable";
 
 function normalizeAbsolutePath(value: string): string {
@@ -52,9 +59,14 @@ type AcceptedPushedCommitOptions = {
   acceptedPushedCommitShas?: string[];
 };
 
+type WorktreeWorkingStateProbeOptions = AcceptedPushedCommitOptions & {
+  openPrBaseHints?: OpenPrBaseHint[];
+};
+
 type WorktreeBaseState = Pick<
   ThreadGitWorkingState,
   | "baseBranch"
+  | "baseRepository"
   | "baseCommit"
   | "baseTipCommit"
   | "baseBehindCommitCount"
@@ -65,17 +77,24 @@ type WorktreeBaseState = Pick<
 >;
 
 type ResolvedWorktreeBaseState = {
+  ref: string;
   baseBranch: string;
+  baseRepository?: string;
   baseCommit: string;
   baseTipCommit: string;
   baseBehindCommitCount: number;
   baseAheadCommitCount: number;
   isBehindBase: boolean;
+  sourceRank: number;
+  isShadowedByRemote: boolean;
+  remotePriority: number;
 };
 
 type BaseBranchCandidate = {
   ref: string;
   label: string;
+  baseRepository?: string;
+  parsed?: ParsedBranchRef;
   sourceRank: number;
   baseTipCommit?: string;
   baseBehindCommitCount?: number;
@@ -87,6 +106,18 @@ type BaseBranchRefState = {
   baseTipCommit: string;
   baseBehindCommitCount?: number;
   baseAheadCommitCount?: number;
+  symref?: string;
+};
+
+type ParsedBranchRef =
+  | { kind: "local"; branch: string }
+  | { kind: "remote"; remote: string; branch: string };
+
+type RemoteMatcher = {
+  remotes: GitRemote[];
+  remoteNamesByDescLength: string[];
+  hasSlashRemote: boolean;
+  repoByRemoteName: Map<string, GitHubRepoRef>;
 };
 
 function buildAcceptedPushedCommitSet(
@@ -99,14 +130,45 @@ function buildAcceptedPushedCommitSet(
   );
 }
 
+function normalizeOpenPrBaseHints(
+  hints: readonly OpenPrBaseHint[] | undefined,
+): OpenPrBaseHint[] {
+  if (!hints?.length) {
+    return [];
+  }
+  const byKey = new Map<string, OpenPrBaseHint>();
+  for (const hint of hints) {
+    const headRefName = hint.headRefName.trim();
+    const baseRefName = hint.baseRefName.trim();
+    const repoKey = hint.repositoryKey.trim().toLowerCase();
+    if (!headRefName || !baseRefName || !repoKey) {
+      continue;
+    }
+    const key = `${repoKey}\0${headRefName}\0${baseRefName}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { headRefName, baseRefName, repositoryKey: repoKey });
+    }
+  }
+  return [...byKey.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([, hint]) => hint);
+}
+
 function buildWorkingStateCacheKey(
   worktreePath: string,
   acceptedPushedCommitShas: string[] | undefined,
+  openPrBaseHints: readonly OpenPrBaseHint[] | undefined,
 ): string {
   const accepted = [...buildAcceptedPushedCommitSet(acceptedPushedCommitShas)]
     .sort()
     .join(",");
-  return accepted ? `${worktreePath}\0${accepted}` : worktreePath;
+  const prHints = normalizeOpenPrBaseHints(openPrBaseHints)
+    .map((hint) => `${hint.repositoryKey}\x1f${hint.headRefName}\x1f${hint.baseRefName}`)
+    .join("\x1e");
+  if (!accepted && !prHints) {
+    return worktreePath;
+  }
+  return `${worktreePath}\0${accepted}\0${prHints}`;
 }
 
 /**
@@ -180,7 +242,7 @@ function parseGitLines(output: string | undefined): string[] {
 
 function parseBaseBranchRefStates(output: string | undefined): BaseBranchRefState[] {
   return parseGitLines(output).flatMap((line) => {
-    const [rawRef, baseTipCommit, rawAheadBehind] = line.split("\0");
+    const [rawRef, baseTipCommit, rawAheadBehind, rawSymref] = line.split("\0");
     const ref = rawRef?.trim();
     if (!ref) {
       return [];
@@ -188,6 +250,7 @@ function parseBaseBranchRefStates(output: string | undefined): BaseBranchRefStat
     const [rawAhead, rawBehind] = (rawAheadBehind ?? "").trim().split(/\s+/);
     const ahead = Number.parseInt(rawAhead ?? "", 10);
     const behind = Number.parseInt(rawBehind ?? "", 10);
+    const symref = rawSymref?.trim();
     return [{
       ref,
       baseTipCommit: baseTipCommit?.trim() ?? "",
@@ -199,6 +262,7 @@ function parseBaseBranchRefStates(output: string | undefined): BaseBranchRefStat
             baseAheadCommitCount: behind,
           }
         : {}),
+      ...(symref ? { symref } : {}),
     }];
   });
 }
@@ -210,47 +274,151 @@ function normalizeBaseBranchLabel(refName: string): string {
     .replace(/^refs\/remotes\//, "");
 }
 
-function remoteAgnosticBranchName(refName: string): string {
-  return normalizeBaseBranchLabel(refName).replace(
-    /^[^/]+\/(?=(?:main|master|develop|development|trunk)$|(?:release|releases|stable|support|maintenance)\/)/,
-    "",
-  );
+function normalizeParsedRepo(repo: GitHubRepoRef | undefined): GitHubRepoRef | undefined {
+  if (!repo) {
+    return undefined;
+  }
+  return repo.host === "ssh.github.com" ? { ...repo, host: "github.com" } : repo;
 }
 
-function isLikelyBaseBranch(refName: string): boolean {
-  const branch = remoteAgnosticBranchName(refName);
+function buildRemoteMatcher(remotesOutput: string): RemoteMatcher {
+  const remotes = parseGitFetchRemotes(remotesOutput);
+  const remoteNames = new Set<string>();
+  for (const { name } of remotes) {
+    remoteNames.add(name);
+  }
+  for (const line of parseGitLines(remotesOutput)) {
+    if (!line.includes("\t")) {
+      remoteNames.add(line);
+    }
+  }
+  const remoteNamesByDescLength = [...remoteNames].sort((left, right) => right.length - left.length);
+  const hasSlashRemote = remoteNamesByDescLength.some((name) => name.includes("/"));
+  const repoByRemoteName = new Map<string, GitHubRepoRef>();
+  for (const { name, repo } of readGitHubFetchRemotes(remotes)) {
+    if (!repoByRemoteName.has(name)) {
+      repoByRemoteName.set(name, repo);
+    }
+  }
+  for (const { name, url } of remotes) {
+    if (repoByRemoteName.has(name) || !url) {
+      continue;
+    }
+    const parsed = normalizeParsedRepo(parseForgeRemote(url));
+    if (parsed) {
+      repoByRemoteName.set(name, parsed);
+    }
+  }
+  return { remotes, remoteNamesByDescLength, hasSlashRemote, repoByRemoteName };
+}
+
+function parseBranchRef(refName: string, matcher: RemoteMatcher): ParsedBranchRef | undefined {
+  const trimmed = refName.trim();
+  if (trimmed.startsWith("refs/heads/")) {
+    const branch = trimmed.slice("refs/heads/".length);
+    return branch ? { kind: "local", branch } : undefined;
+  }
+  if (trimmed.startsWith("refs/remotes/")) {
+    const rest = trimmed.slice("refs/remotes/".length);
+    if (!rest) {
+      return undefined;
+    }
+    if (matcher.hasSlashRemote) {
+      for (const name of matcher.remoteNamesByDescLength) {
+        if (rest.startsWith(`${name}/`)) {
+          const branch = rest.slice(name.length + 1);
+          return branch ? { kind: "remote", remote: name, branch } : undefined;
+        }
+      }
+    }
+    const slash = rest.indexOf("/");
+    if (slash <= 0 || slash === rest.length - 1) {
+      return undefined;
+    }
+    return {
+      kind: "remote",
+      remote: rest.slice(0, slash),
+      branch: rest.slice(slash + 1),
+    };
+  }
+  return undefined;
+}
+
+function isLikelyBaseBranchName(branch: string): boolean {
   return (
     /^(main|master|develop|development|trunk)$/.test(branch) ||
     /^(release|releases|stable|support|maintenance)\//.test(branch)
   );
 }
 
-function isCurrentBranchRef(refName: string, currentBranch?: string): boolean {
+function formatBaseBranchLabel(refName: string, parsed: ParsedBranchRef | undefined): string {
+  if (!parsed) {
+    return normalizeBaseBranchLabel(refName);
+  }
+  if (parsed.kind === "local" || parsed.remote === "origin") {
+    return parsed.branch;
+  }
+  return `${parsed.remote}/${parsed.branch}`;
+}
+
+function isCurrentBranchRef(
+  refName: string,
+  currentBranch: string | undefined,
+  matcher: RemoteMatcher,
+): boolean {
   if (!currentBranch) {
     return false;
   }
-  const label = normalizeBaseBranchLabel(refName);
-  return label === currentBranch || label.endsWith(`/${currentBranch}`);
+  const parsed = parseBranchRef(refName, matcher);
+  if (parsed) {
+    return parsed.branch === currentBranch;
+  }
+  return normalizeBaseBranchLabel(refName) === currentBranch;
+}
+
+function resolveBaseRepositoryKey(
+  parsed: ParsedBranchRef | undefined,
+  matcher: RemoteMatcher,
+): string | undefined {
+  if (parsed?.kind !== "remote") {
+    return undefined;
+  }
+  const repo = matcher.repoByRemoteName.get(parsed.remote);
+  return repo ? repositoryKey(forgeRepositoryName(repo)) : undefined;
 }
 
 function addBaseBranchCandidate(
   candidates: BaseBranchCandidate[],
-  seen: Set<string>,
+  seenRefs: Set<string>,
   ref: string | undefined,
   sourceRank: number,
   refStates: ReadonlyMap<string, BaseBranchRefState>,
-): void {
+  matcher: RemoteMatcher,
+): boolean {
   const refName = ref?.trim() ?? "";
-  const label = remoteAgnosticBranchName(refName);
-  if (!refName || !label || label === "HEAD" || seen.has(label)) {
-    return;
+  if (!refName) {
+    return false;
   }
-  seen.add(label);
-  const refState = refStates.get(refName) ?? refStates.get(`refs/${refName}`)
-    ?? refStates.get(`refs/heads/${refName}`) ?? refStates.get(`refs/remotes/${refName}`);
+  const refState = refStates.get(refName)
+    ?? refStates.get(`refs/${refName}`)
+    ?? refStates.get(`refs/heads/${refName}`)
+    ?? refStates.get(`refs/remotes/${refName}`);
+  const canonicalRef = refState?.ref ?? refName;
+  const parsed = parseBranchRef(canonicalRef, matcher);
+  if (parsed?.branch === "HEAD") {
+    return false;
+  }
+  const label = formatBaseBranchLabel(canonicalRef, parsed);
+  if (!label || label === "HEAD" || seenRefs.has(canonicalRef)) {
+    return false;
+  }
+  seenRefs.add(canonicalRef);
+  const baseRepository = resolveBaseRepositoryKey(parsed, matcher);
   candidates.push({
-    ref: refState?.ref ?? refName,
+    ref: canonicalRef,
     label,
+    ...(baseRepository ? { baseRepository } : {}),
+    ...(parsed ? { parsed } : {}),
     sourceRank,
     ...(refState?.baseTipCommit
       ? { baseTipCommit: refState.baseTipCommit }
@@ -262,31 +430,47 @@ function addBaseBranchCandidate(
       ? {}
       : { baseAheadCommitCount: refState.baseAheadCommitCount }),
   });
+  return true;
 }
 
-function isBetterBaseState(
-  state: ResolvedWorktreeBaseState & { sourceRank: number },
-  best: (ResolvedWorktreeBaseState & { sourceRank: number }) | undefined,
+function compareBaseStates(
+  left: ResolvedWorktreeBaseState,
+  right: ResolvedWorktreeBaseState,
+): number {
+  if (left.sourceRank !== right.sourceRank) {
+    return left.sourceRank - right.sourceRank;
+  }
+  if (left.baseAheadCommitCount !== right.baseAheadCommitCount) {
+    return left.baseAheadCommitCount - right.baseAheadCommitCount;
+  }
+  if (left.isShadowedByRemote !== right.isShadowedByRemote) {
+    return left.isShadowedByRemote ? 1 : -1;
+  }
+  if (left.baseBehindCommitCount !== right.baseBehindCommitCount) {
+    return left.baseBehindCommitCount - right.baseBehindCommitCount;
+  }
+  if (left.remotePriority !== right.remotePriority) {
+    return left.remotePriority - right.remotePriority;
+  }
+  return left.ref.localeCompare(right.ref);
+}
+
+function remoteMatchesRepositoryKey(
+  repo: GitHubRepoRef | undefined,
+  targetRepositoryKey: string,
 ): boolean {
-  if (!best) {
-    return true;
+  if (!repo) {
+    return false;
   }
-  if (state.sourceRank !== best.sourceRank) {
-    return state.sourceRank < best.sourceRank;
-  }
-  if (state.baseAheadCommitCount !== best.baseAheadCommitCount) {
-    return state.baseAheadCommitCount < best.baseAheadCommitCount;
-  }
-  if (state.baseBehindCommitCount !== best.baseBehindCommitCount) {
-    return state.baseBehindCommitCount < best.baseBehindCommitCount;
-  }
-  return state.baseBranch.localeCompare(best.baseBranch) < 0;
+  return repositoryKey(repo) === targetRepositoryKey
+    || repositoryKey(forgeRepositoryName(repo)) === targetRepositoryKey;
 }
 
 async function resolveWorktreeBaseState(
   runGitNoLocks: (args: string[]) => Promise<string>,
   remotes: Promise<string | undefined>,
   resolveRepositoryParent?: GitHubRepositoryParentLookup,
+  openPrBaseHints?: readonly OpenPrBaseHint[],
 ): Promise<WorktreeBaseState | undefined> {
   const headCommit = (
     await runGitNoLocks(["rev-parse", "--verify", "HEAD^{commit}"]).catch(
@@ -303,11 +487,11 @@ async function resolveWorktreeBaseState(
   const currentBranch = rawCurrentBranch && rawCurrentBranch !== "HEAD"
     ? rawCurrentBranch
     : undefined;
-  if (currentBranch && isLikelyBaseBranch(currentBranch)) {
+  if (currentBranch && isLikelyBaseBranchName(currentBranch)) {
     return undefined;
   }
 
-  const [configuredBase, remoteHead, refsOutput] = await Promise.all([
+  const [configuredBase, remoteHeadRaw, refsOutput, remotesOutput] = await Promise.all([
     currentBranch
       ? runGitNoLocks([
           "config",
@@ -323,7 +507,7 @@ async function resolveWorktreeBaseState(
       "refs/heads",
       "refs/remotes",
       "--sort=-committerdate",
-      "--format=%(refname)%00%(objectname)%00%(ahead-behind:HEAD)",
+      "--format=%(refname)%00%(objectname)%00%(ahead-behind:HEAD)%00%(symref)",
     ]).catch(() =>
       runGitNoLocks([
         "for-each-ref",
@@ -333,39 +517,105 @@ async function resolveWorktreeBaseState(
         "--format=%(refname)",
       ]).catch(() => ""),
     ),
+    remotes,
   ]);
 
+  const remoteHead = remoteHeadRaw.trim();
+  const matcher = buildRemoteMatcher(remotesOutput ?? "");
   const refStates = parseBaseBranchRefStates(refsOutput);
   const refStateByRef = new Map(refStates.map((state) => [state.ref, state]));
-  const candidates: BaseBranchCandidate[] = [];
-  const seen = new Set<string>();
-  addBaseBranchCandidate(candidates, seen, configuredBase, 0, refStateByRef);
-  if (!isCurrentBranchRef(remoteHead, currentBranch)) {
-    addBaseBranchCandidate(candidates, seen, remoteHead, 10, refStateByRef);
+  const remoteHeadTargets = new Set<string>();
+  if (remoteHead) {
+    remoteHeadTargets.add(remoteHead);
+  }
+  for (const refState of refStates) {
+    const parsed = parseBranchRef(refState.ref, matcher);
+    if (parsed?.kind === "remote" && parsed.branch === "HEAD" && refState.symref) {
+      remoteHeadTargets.add(refState.symref);
+    }
+  }
+  // A non-standard default branch (such as `next` advertised via remote HEAD)
+  // is itself a base branch, not a feature branch behind a release branch.
+  if (
+    currentBranch
+    && [...remoteHeadTargets].some((target) => isCurrentBranchRef(target, currentBranch, matcher))
+  ) {
+    return undefined;
   }
 
+  const candidates: BaseBranchCandidate[] = [];
+  const seenRefs = new Set<string>();
+  addBaseBranchCandidate(candidates, seenRefs, configuredBase, 0, refStateByRef, matcher);
+
+  if (currentBranch && openPrBaseHints?.length) {
+    for (const hint of normalizeOpenPrBaseHints(openPrBaseHints)) {
+      if (hint.headRefName !== currentBranch || hint.baseRefName === currentBranch) {
+        continue;
+      }
+      let matchedRemoteName = false;
+      let matchedRemoteRef = false;
+      for (const remoteName of matcher.remoteNamesByDescLength) {
+        const repo = matcher.repoByRemoteName.get(remoteName);
+        if (!remoteMatchesRepositoryKey(repo, hint.repositoryKey)) {
+          continue;
+        }
+        matchedRemoteName = true;
+        const remoteRef = `refs/remotes/${remoteName}/${hint.baseRefName}`;
+        if (refStateByRef.has(remoteRef)) {
+          addBaseBranchCandidate(candidates, seenRefs, remoteRef, 5, refStateByRef, matcher);
+          matchedRemoteRef = true;
+        }
+      }
+      // Only fall back to a local branch for a non-conventional (stacked) PR
+      // base whose remote ref has not been fetched. Falling back for `main`
+      // when `upstream/main` is unfetched would promote stale local `main`
+      // (which usually tracks `origin/main`) ahead of `origin/main`.
+      if (matchedRemoteName && !matchedRemoteRef && !isLikelyBaseBranchName(hint.baseRefName)) {
+        const localRef = `refs/heads/${hint.baseRefName}`;
+        if (refStateByRef.has(localRef)) {
+          addBaseBranchCandidate(candidates, seenRefs, localRef, 6, refStateByRef, matcher);
+        }
+      }
+    }
+  }
+
+  for (const target of remoteHeadTargets) {
+    if (!isCurrentBranchRef(target, currentBranch, matcher)) {
+      addBaseBranchCandidate(candidates, seenRefs, target, 10, refStateByRef, matcher);
+    }
+  }
+
+  let legacySubprocessCandidates = candidates.filter(
+    (entry) => entry.baseBehindCommitCount === undefined || entry.baseAheadCommitCount === undefined,
+  ).length;
   for (const refState of refStates) {
-    const label = refState.ref;
+    const parsed = parseBranchRef(refState.ref, matcher);
     if (
-      label === "refs/remotes/origin/HEAD" ||
-      isCurrentBranchRef(label, currentBranch) ||
-      !isLikelyBaseBranch(label)
+      !parsed
+      || parsed.branch === "HEAD"
+      || isCurrentBranchRef(refState.ref, currentBranch, matcher)
+      || !isLikelyBaseBranchName(parsed.branch)
     ) {
       continue;
     }
-    addBaseBranchCandidate(candidates, seen, label, 10, refStateByRef);
-    if (candidates.length >= MAX_BASE_BRANCH_CANDIDATES) {
-      break;
+    const needsSubprocess =
+      refState.baseBehindCommitCount === undefined
+      || refState.baseAheadCommitCount === undefined;
+    if (needsSubprocess && legacySubprocessCandidates >= MAX_BASE_BRANCH_CANDIDATES) {
+      continue;
+    }
+    if (addBaseBranchCandidate(candidates, seenRefs, refState.ref, 10, refStateByRef, matcher) && needsSubprocess) {
+      legacySubprocessCandidates += 1;
     }
   }
 
-  let best:
-    | (ResolvedWorktreeBaseState & {
-        sourceRank: number;
-      })
-    | undefined;
-
-  const ranked: Array<ResolvedWorktreeBaseState & { sourceRank: number }> = [];
+  const evaluated: Array<{
+    candidate: BaseBranchCandidate;
+    baseCommit: string;
+    baseTipCommit: string;
+    baseBehindCommitCount: number;
+    baseAheadCommitCount: number;
+  }> = [];
   for (const candidate of candidates) {
     const baseTipCommit = candidate.baseTipCommit ?? (
       await runGitNoLocks([
@@ -407,17 +657,63 @@ async function resolveWorktreeBaseState(
       baseBehindCommitCount = parseGitCount(baseBehindOutput);
       baseAheadCommitCount = parseGitCount(baseAheadOutput);
     }
-    const state: ResolvedWorktreeBaseState & { sourceRank: number } = {
-      baseBranch: candidate.label,
+    evaluated.push({
+      candidate,
       baseCommit,
       baseTipCommit,
       baseBehindCommitCount,
       baseAheadCommitCount,
-      isBehindBase: baseBehindCommitCount > 0,
+    });
+  }
+
+  // A stale local branch (e.g. `refs/heads/main` still at the branch point)
+  // must not beat its remote tracking ref (`refs/remotes/origin/main`) when
+  // the remote ref has the same or smaller ahead distance from HEAD.
+  const minRemoteAheadByRankAndBranch = new Map<string, number>();
+  for (const entry of evaluated) {
+    const parsed = entry.candidate.parsed;
+    if (parsed?.kind !== "remote") {
+      continue;
+    }
+    const key = `${entry.candidate.sourceRank}\0${parsed.branch}`;
+    const existing = minRemoteAheadByRankAndBranch.get(key);
+    if (existing === undefined || entry.baseAheadCommitCount < existing) {
+      minRemoteAheadByRankAndBranch.set(key, entry.baseAheadCommitCount);
+    }
+  }
+
+  let best: ResolvedWorktreeBaseState | undefined;
+  const ranked: ResolvedWorktreeBaseState[] = [];
+  for (const entry of evaluated) {
+    const { candidate } = entry;
+    const parsed = candidate.parsed;
+    const isShadowedByRemote = candidate.sourceRank > 0
+      && parsed?.kind === "local"
+      && (minRemoteAheadByRankAndBranch.get(`${candidate.sourceRank}\0${parsed.branch}`) ?? Infinity)
+        <= entry.baseAheadCommitCount;
+    const remotePriority =
+      candidate.ref === remoteHead || (parsed?.kind === "remote" && parsed.remote === "origin")
+        ? 0
+        : parsed?.kind === "remote" && remoteHeadTargets.has(candidate.ref)
+          ? 1
+          : parsed?.kind === "remote"
+            ? 2
+            : 3;
+    const state: ResolvedWorktreeBaseState = {
+      ref: candidate.ref,
+      baseBranch: candidate.label,
+      ...(candidate.baseRepository ? { baseRepository: candidate.baseRepository } : {}),
+      baseCommit: entry.baseCommit,
+      baseTipCommit: entry.baseTipCommit,
+      baseBehindCommitCount: entry.baseBehindCommitCount,
+      baseAheadCommitCount: entry.baseAheadCommitCount,
+      isBehindBase: entry.baseBehindCommitCount > 0,
       sourceRank: candidate.sourceRank,
+      isShadowedByRemote,
+      remotePriority,
     };
 
-    if (isBetterBaseState(state, best)) {
+    if (!best || compareBaseStates(state, best) < 0) {
       best = state;
     }
     ranked.push(state);
@@ -428,31 +724,48 @@ async function resolveWorktreeBaseState(
   }
   if (!best.baseCommit) {
     // The ahead/behind atom gives every candidate's ranking in one Git
-    // process. Resolve the merge-base only for the winner. If a ref is
-    // disconnected, try the remaining ranked candidates in order without
-    // paying per-candidate processes in the normal connected case.
-    ranked.sort((left, right) => isBetterBaseState(left, right) ? -1 : 1);
-    for (const candidate of ranked) {
-      const candidateRef = candidates.find(
-        (entry) => entry.label === candidate.baseBranch,
-      )?.ref ?? candidate.baseBranch;
-      const baseCommit = (
-        await runGitNoLocks(["merge-base", "HEAD", candidateRef]).catch(
-          () => "",
-        )
-      ).trim();
-      if (baseCommit) {
-        best = { ...candidate, baseCommit };
-        break;
+    // process. Resolve the merge-base for the winner first without sorting;
+    // only fall back through remaining ranked candidates if the winner is
+    // disconnected from HEAD.
+    const winnerBaseCommit = (
+      await runGitNoLocks(["merge-base", "HEAD", best.ref]).catch(() => "")
+    ).trim();
+    if (winnerBaseCommit) {
+      best = { ...best, baseCommit: winnerBaseCommit };
+    } else {
+      ranked.sort(compareBaseStates);
+      let attempts = 0;
+      for (const candidate of ranked) {
+        if (candidate.ref === best.ref) {
+          continue;
+        }
+        if (attempts >= MAX_BASE_BRANCH_CANDIDATES) {
+          break;
+        }
+        attempts += 1;
+        const baseCommit = (
+          await runGitNoLocks(["merge-base", "HEAD", candidate.ref]).catch(
+            () => "",
+          )
+        ).trim();
+        if (baseCommit) {
+          best = { ...candidate, baseCommit };
+          break;
+        }
+      }
+      if (!best.baseCommit) {
+        return undefined;
       }
     }
-    if (!best.baseCommit) {
-      return undefined;
-    }
   }
-  const { sourceRank: _sourceRank, ...state } = best;
-  const baseRef = candidates.find((entry) => entry.label === state.baseBranch)?.ref ?? state.baseBranch;
-  const upstream = resolveUpstreamDrift(refStateByRef, baseRef, (await remotes) ?? "", resolveRepositoryParent);
+  const {
+    ref: baseRef,
+    sourceRank: _sourceRank,
+    isShadowedByRemote: _isShadowedByRemote,
+    remotePriority: _remotePriority,
+    ...state
+  } = best;
+  const upstream = resolveUpstreamDrift(refStateByRef, baseRef, matcher, resolveRepositoryParent);
   return upstream ? { ...state, ...upstream } : state;
 }
 
@@ -463,26 +776,57 @@ const UPSTREAM_REMOTE = "upstream";
 function resolveUpstreamDrift(
   refStates: ReadonlyMap<string, BaseBranchRefState>,
   baseRef: string,
-  remotesOutput: string,
+  matcher: RemoteMatcher,
   resolveRepositoryParent?: GitHubRepositoryParentLookup,
 ): Pick<WorktreeBaseState, "upstreamBranch" | "upstreamBehindCommitCount"> | undefined {
-  const remotes = parseGitFetchRemotes(remotesOutput);
-  const trackingRef = baseRef.startsWith("refs/remotes/") ? normalizeBaseBranchLabel(baseRef) : undefined;
-  // Remote names can themselves contain slashes. Use the longest configured
-  // prefix before taking the branch suffix.
-  const baseRemote = trackingRef ? remotes.map(({ name }) => name)
-    .filter((name) => trackingRef.startsWith(`${name}/`))
-    .sort((left, right) => right.length - left.length)[0] ?? trackingRef.split("/")[0]
+  const parsed = parseBranchRef(baseRef, matcher);
+  const baseRemote = parsed?.kind === "remote" ? parsed.remote : undefined;
+  const branch = parsed ? parsed.branch : normalizeBaseBranchLabel(baseRef);
+  const githubRemotes = resolveRepositoryParent && matcher.remotes.length > 1
+    ? readGitHubFetchRemotes(matcher.remotes)
+    : [];
+  const upstreamRemote = resolveRepositoryParent && githubRemotes.length > 1
+    ? readForkParentRemote(githubRemotes, resolveRepositoryParent, baseRemote ?? "origin", branch, refStates)
     : undefined;
-  const branch = trackingRef && baseRemote ? trackingRef.slice(baseRemote.length + 1) : normalizeBaseBranchLabel(baseRef);
-  const upstreamRemote = resolveRepositoryParent && remotes.length > 1
-    ? readForkParentRemote(readGitHubFetchRemotes(remotes), resolveRepositoryParent, baseRemote ?? "origin", branch, refStates)
-    : undefined;
+  if (
+    !upstreamRemote
+    && baseRemote
+    && baseRemote !== "origin"
+    && resolveRepositoryParent
+    && isKnownForkParentRemote(githubRemotes, resolveRepositoryParent, baseRemote)
+  ) {
+    return undefined;
+  }
   const upstreamBranch = `${upstreamRemote ?? UPSTREAM_REMOTE}/${branch}`;
   const upstreamRef = `refs/remotes/${upstreamBranch}`;
   if (baseRef === upstreamRef) return undefined;
   const behind = refStates.get(upstreamRef)?.baseBehindCommitCount;
   return behind === undefined ? undefined : { upstreamBranch, upstreamBehindCommitCount: behind };
+}
+
+function isKnownForkParentRemote(
+  remotes: ReturnType<typeof readGitHubFetchRemotes>,
+  resolveRepositoryParent: GitHubRepositoryParentLookup,
+  candidateParentRemote: string,
+): boolean {
+  try {
+    const candidate = remotes.find(({ name }) => name === candidateParentRemote);
+    if (!candidate) return false;
+    const candidateKeys = new Set([
+      repositoryKey(candidate.repo),
+      repositoryKey(forgeRepositoryName(candidate.repo)),
+    ]);
+    for (const remote of remotes) {
+      if (remote.name === candidateParentRemote) continue;
+      const parent = resolveRepositoryParent(remote.repo);
+      if (parent && candidateKeys.has(repositoryKey(parent))) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function readForkParentRemote(
@@ -1032,7 +1376,7 @@ export async function probeWorktreeWorkingState(
     runGit?: GitCommandRunner;
     gitEnv?: NodeJS.ProcessEnv;
     resolveRepositoryParent?: GitHubRepositoryParentLookup;
-  } & AcceptedPushedCommitOptions = {},
+  } & WorktreeWorkingStateProbeOptions = {},
 ): Promise<ThreadGitWorkingState | undefined> {
   const runGit = options.runGit ?? defaultRunGit;
   const gitEnv = options.gitEnv;
@@ -1047,7 +1391,12 @@ export async function probeWorktreeWorkingState(
     runGitNoLocks(["diff", "--numstat", "HEAD"]).catch(() => undefined),
     readWorktreeStatus(worktreePath, runGitNoLocks).catch(() => undefined),
     remotes,
-    resolveWorktreeBaseState(runGitNoLocks, remotes, options.resolveRepositoryParent).catch(() => undefined),
+    resolveWorktreeBaseState(
+      runGitNoLocks,
+      remotes,
+      options.resolveRepositoryParent,
+      options.openPrBaseHints,
+    ).catch(() => undefined),
   ]);
   if (numstatOutput === undefined && statusOutput === undefined) {
     return undefined;
@@ -1110,6 +1459,7 @@ export type WorktreeWorkingStateEntry = {
 
 export type GitWorkingStateEntryOptions = GitReadRequest & {
   acceptedPushedCommitShasByWorktreePath?: Record<string, string[] | undefined>;
+  openPrBaseHintsByWorktreePath?: Record<string, OpenPrBaseHint[] | undefined>;
 };
 
 export type ResolveEditCommitStatesOptions = AcceptedPushedCommitOptions;
@@ -1161,6 +1511,8 @@ export class GitWorkingStateService {
           userAction: options.userAction, caller: options.caller,
           acceptedPushedCommitShas:
             options.acceptedPushedCommitShasByWorktreePath?.[worktreePath],
+          openPrBaseHints:
+            options.openPrBaseHintsByWorktreePath?.[worktreePath],
         }),
       }),
       {
@@ -1172,19 +1524,24 @@ export class GitWorkingStateService {
 
   async readWorkingState(
     worktreePath: string,
-    options: AcceptedPushedCommitOptions & GitReadRequest = {},
+    options: WorktreeWorkingStateProbeOptions & GitReadRequest = {},
   ): Promise<ThreadGitWorkingState | undefined> {
     const key = worktreePath?.trim();
     if (!key) {
       return undefined;
     }
-    const cacheKey = buildWorkingStateCacheKey(key, options.acceptedPushedCommitShas);
+    const cacheKey = buildWorkingStateCacheKey(
+      key,
+      options.acceptedPushedCommitShas,
+      options.openPrBaseHints,
+    );
 
     return this.cache.read(cacheKey, () => probeWorktreeWorkingState(key, {
       runGit: this.runGit,
       gitEnv: this.gitEnv,
       resolveRepositoryParent: this.resolveRepositoryParent,
       acceptedPushedCommitShas: options.acceptedPushedCommitShas,
+      openPrBaseHints: options.openPrBaseHints,
     }), options);
   }
 

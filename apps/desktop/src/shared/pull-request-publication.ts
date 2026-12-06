@@ -1,4 +1,14 @@
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  normalizePullRequestProvider,
+  type PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+
+export type OpenPrBaseHint = {
+  headRefName: string;
+  baseRefName: string;
+  /** Canonical lowercase `host/owner/repo` of the PR's destination repository. */
+  repositoryKey: string;
+};
 
 /** Provider-observed PR commits were published, regardless of PR lifecycle.
  * Their ancestry remains evidence when local remote refs are stale or deleted.
@@ -8,4 +18,36 @@ export function publishedPrCommitShas(prs: PrSummary[]): string[] {
     .flatMap((pr) => [pr.headSha ?? "", ...(pr.commitShas ?? [])])
     .map((sha) => sha.trim().toLowerCase())
     .filter((sha) => /^[0-9a-f]{40}$/.test(sha)))];
+}
+
+/**
+ * Attached open PR targets for a worktree, used to disambiguate multi-remote
+ * and stacked base branches without extra Git or forge calls. Detached and
+ * terminal PRs are excluded.
+ */
+export function openPrBaseHints(prs: PrSummary[]): OpenPrBaseHint[] {
+  const byKey = new Map<string, OpenPrBaseHint>();
+  for (const pr of prs) {
+    const lifecycle = pr.lifecycleState
+      ?? (pr.state === "merged" || pr.state === "closed" ? pr.state : "open");
+    if (lifecycle !== "open") {
+      continue;
+    }
+    const headRefName = pr.headRefName?.trim();
+    const baseRefName = pr.baseRefName?.trim();
+    const provider = normalizePullRequestProvider(pr.provider).trim().toLowerCase();
+    const org = pr.org?.trim().toLowerCase();
+    const repo = pr.repo?.trim().toLowerCase();
+    if (!headRefName || !baseRefName || !provider || !org || !repo) {
+      continue;
+    }
+    const repositoryKey = `${provider === "ssh.github.com" ? "github.com" : provider}/${org}/${repo}`;
+    const key = `${repositoryKey}\0${headRefName}\0${baseRefName}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { headRefName, baseRefName, repositoryKey });
+    }
+  }
+  return [...byKey.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([, hint]) => hint);
 }

@@ -68,7 +68,10 @@ async function probeFork({
     }),
   };
   const state = await probeWorktreeWorkingState("/repo/wt", options);
-  expect(state).toMatchObject({ baseBranch: branch, baseBehindCommitCount: baseOnParent ? behind : 0 });
+  const expectedBaseBranch = baseOnParent && parentRemote !== "origin"
+    ? `${parentRemote}/${branch}`
+    : branch;
+  expect(state).toMatchObject({ baseBranch: expectedBaseBranch, baseBehindCommitCount: baseOnParent ? behind : 0 });
   expect(calls).toHaveLength(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
   return state;
 }
