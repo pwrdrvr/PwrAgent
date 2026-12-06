@@ -1,7 +1,7 @@
 import "./foreground-fixture";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { StarMapScreen } from "../StarMapScreen";
 
@@ -47,9 +47,26 @@ function buildMutatingDesktopApi(overrides?: Partial<DesktopApi>): DesktopApi {
   } as unknown as DesktopApi;
 }
 
-function thread(id: string): NavigationThreadSummary {
+const ATTACHED_PR: PrSummary = {
+  provider: "github.com",
+  org: "acme",
+  repo: "orbit",
+  number: 12,
+  title: "Change 12",
+  url: "https://github.com/acme/orbit/pull/12",
+  baseRefName: "main",
+  state: "passing",
+  checkState: "passing",
+  lifecycleState: "open",
+  reviewState: "ready_for_review",
+  mergeState: "mergeable",
+  allowedMergeMethods: ["squash"],
+};
+
+function thread(id: string, prs?: PrSummary[]): NavigationThreadSummary {
   return {
     id,
+    ...(prs ? { prs } : {}),
     title: `Thread ${id}`,
     titleSource: "generated",
     linkedDirectories: [],
@@ -64,6 +81,8 @@ function renderMap(
   overrides?: {
     desktopApi?: DesktopApi;
     onRefreshLocalThreads?: () => Promise<void>;
+    /** Attached to the first thread. */
+    prs?: PrSummary[];
   },
 ) {
   const desktopApi = overrides?.desktopApi ?? buildDesktopApi();
@@ -71,7 +90,7 @@ function renderMap(
     <StarMapScreen
       desktopApi={desktopApi}
       localThreads={Array.from({ length: threadCount }, (_, index) =>
-        thread(`t${index}`),
+        thread(`t${index}`, index === 0 ? overrides?.prs : undefined),
       )}
       sessionKeys={{}}
       localInstanceLabel="Mac-Mini-M4"
@@ -710,5 +729,47 @@ describe("star map selection in the projects lens", () => {
     await waitFor(() => {
       expect(screen.queryByText(/cards? selected/)).toBeNull();
     });
+  });
+
+  it("keeps a thread card's PR card input off the map, and merges from it", async () => {
+    // The chip's card is the sidebar's: enterable, with Copy URL and merge.
+    // It portals to document.body but stays in the card's React tree, so its
+    // presses and keys bubble to the shell's drag and the map's Escape.
+    const desktopApi = buildMutatingDesktopApi({
+      readThreadPullRequestMerge: vi.fn(async () => ({ fallback: "squash" as const })),
+      mergeThreadPullRequest: vi.fn(async () => ({ summary: "Squash-merged #12" })),
+      manageThreadDependencies: vi.fn(async () => ({ dependencies: [], mergeHolds: [] })),
+    } as unknown as Partial<DesktopApi>);
+    renderMap(4, { desktopApi, prs: [ATTACHED_PR] });
+    await ready();
+    await sweepEverything();
+    await waitFor(() => expect(selectedShells().length).toBeGreaterThan(1));
+    const before = selectedShells().length;
+
+    const chip = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+      if (!element) throw new Error("no PR chip");
+      return element;
+    });
+    fireEvent.focus(chip);
+    const card = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(".pr-status-card");
+      if (!element) throw new Error("no PR card");
+      return element;
+    });
+    // The map's window merges a thread's attached PR, as the sidebar does.
+    await waitFor(() => expect(card.querySelector(".pr-status-card__actions--merge")).not.toBeNull());
+    const copyUrl = [...card.querySelectorAll<HTMLElement>(".pr-status-card__action")]
+      .find((button) => button.textContent === "Copy URL");
+    if (!copyUrl) throw new Error("no Copy URL");
+
+    // A modifier press on the card would take the thread out of the selection.
+    fireEvent.pointerDown(copyUrl, { button: 0, shiftKey: true, clientX: 10, clientY: 10 });
+    fireEvent.pointerUp(window, { clientX: 10, clientY: 10 });
+    // Escape closes the card; it is not a request to drop the selection.
+    fireEvent.keyDown(copyUrl, { key: "Escape" });
+
+    await act(async () => {});
+    expect(selectedShells()).toHaveLength(before);
   });
 });

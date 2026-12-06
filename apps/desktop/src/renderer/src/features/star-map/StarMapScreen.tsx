@@ -5,6 +5,11 @@ import { appNoticeReducer, INITIAL_APP_NOTICE_STATE } from "../notifications/app
 import { detachedRestoreNotices } from "../workspace-recovery/detached-restore-notice";
 import { useThreadActionUndo } from "../../lib/useThreadActionUndo";
 import { useStarMapForeground } from "./useStarMapForeground";
+import { PullRequestMergeProvider } from "../pr-status/pull-request-merge-context";
+import {
+  ThreadPrWatchIndicatorsContext,
+  useThreadPrWatchIndicators,
+} from "../pr-watches/useThreadPrWatchIndicators";
 import {
   memo,
   useCallback,
@@ -3347,6 +3352,14 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const showUndoNotice = useCallback((notice: AppNoticeToastNotice) => dispatchUndoNotice({ type: "show", notice }), []);
   const dismissUndoNotice = useCallback((id: string) => dispatchUndoNotice({ type: "dismiss", id }), []);
   const pushThreadUndo = useThreadActionUndo(desktopApi, showUndoNotice, dismissUndoNotice);
+  // The cards' PR chips draw the sidebar's eye and card: this window lists
+  // the watches that wake its threads, and merges a thread's attached PR,
+  // reporting the result in its own notice stack.
+  const threadPrWatchIndicators = useThreadPrWatchIndicators(desktopApi);
+  const threadPrWatchContext = useMemo(
+    () => ({ byThreadKey: threadPrWatchIndicators }),
+    [threadPrWatchIndicators],
+  );
   const [cardError, setCardError] = useState<string | undefined>(undefined);
 
   /**
@@ -6287,6 +6300,8 @@ export function StarMapScreen(props: StarMapScreenProps) {
   };
 
   return (
+    <ThreadPrWatchIndicatorsContext.Provider value={threadPrWatchContext}>
+    <PullRequestMergeProvider desktopApi={desktopApi} showNotice={showUndoNotice}>
     <ThreadProvidersContext.Provider value={threadProviders}>
     <ThreadProviderCatalogsContext.Provider value={parentProviderCatalogs ?? starMapProviderCatalogs}>
     <div
@@ -6304,6 +6319,10 @@ export function StarMapScreen(props: StarMapScreenProps) {
           // bubbles here through the React tree. Closing a palette is not
           // also a request to drop the cards the operator gathered.
           if (jumpOpen) return;
+          // A card's enterable PR card portals to document.body: it is in
+          // this React tree but not in the map. Its Escape closes that
+          // card only.
+          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
           event.stopPropagation();
           // Escape unwinds the selection; with nothing left to drop it
           // deliberately does nothing. The map lives in its own OS window
@@ -7199,5 +7218,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     </div>
     </ThreadProviderCatalogsContext.Provider>
     </ThreadProvidersContext.Provider>
+    </PullRequestMergeProvider>
+    </ThreadPrWatchIndicatorsContext.Provider>
   );
 }

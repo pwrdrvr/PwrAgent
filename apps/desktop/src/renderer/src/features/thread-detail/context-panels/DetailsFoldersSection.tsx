@@ -22,7 +22,8 @@ import {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { copyText } from "../../../lib/copy-text";
 import type { NavigationDirectoryView } from "../../../lib/navigation-loaded-rows";
-import { PrChip } from "../../pr-status/PrChip";
+import { needsRepoPrefix } from "../../navigation/ThreadRow";
+import { ThreadRowPrChip } from "../../navigation/ThreadRowPrChips";
 import { BranchPicker, buildLocalBranchPickerOptions } from "../../composer/BranchPicker";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../../composer/native-picker-boundary";
 import { ProjectPicker } from "../../composer/ProjectPicker";
@@ -593,7 +594,15 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
           ) : null}
           {targetPrs.map((pr, index) => (
             <li key={`${pr.provider}/${pr.org}/${pr.repo}#${pr.number}`} className="details-row details-row--pr">
-              <PrChip pr={pr} showRepoPrefix={false} onOpen={openExternalUrl} />
+              {/* The sidebar row's chip and card, opening beside the chip: the
+                  thread's PRs are its attachments, so the card can merge them. */}
+              <ThreadRowPrChip
+                thread={props.thread}
+                pr={pr}
+                showRepoPrefix={needsRepoPrefix(props.thread, pr, props.thread.prs ?? [])}
+                cardPlacement="inline"
+                onOpen={openExternalUrl}
+              />
               <span className="details-row__text">
                 {props.onShowPullRequests ? (
                   <button type="button" className="details-row__title details-row__title-button"
