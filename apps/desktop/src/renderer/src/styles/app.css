@@ -44831,13 +44831,14 @@ div.composer-error-row__toggle {
   padding: 6px 12px;
   color: var(--text-secondary);
   font-size: 11px;
+  line-height: 1.4;
 }
 
 .transcript-command__meta-left {
   display: inline-flex;
   min-width: 0;
   flex: 1 1 160px;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
 }
 
