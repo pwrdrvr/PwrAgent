@@ -817,15 +817,16 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     const filterInput = screen.getByTestId("factory-scope-filter");
     expect(filterInput).toHaveFocus();
     const list = screen.getByTestId("factory-scope-list");
-    const initialRows = within(list).getAllByRole("checkbox");
+    const trackedRows = () => [...list.querySelectorAll("[data-scope-filter-state]")];
+    const initialRows = trackedRows();
     expect(initialRows).toHaveLength(31);
-    expect(initialRows[0]?.closest("label")).toHaveTextContent("streaming-sitemaps");
-    expect(initialRows[1]?.closest("label")).toHaveTextContent("PwrAgnt");
+    expect(initialRows[0]).toHaveTextContent("streaming-sitemaps");
+    expect(initialRows[1]).toHaveTextContent("PwrAgnt");
 
     // Typing "pwr" filters down to matching repos with prefix match ("PwrAgnt") ranked #1 above "docs.pwrsnap.com".
     fireEvent.change(filterInput, { target: { value: "pwr" } });
-    const filteredRows = within(list).getAllByRole("checkbox");
-    expect(filteredRows.map((el) => el.closest("label")?.textContent?.trim())).toEqual([
+    const filteredRows = trackedRows();
+    expect(filteredRows.map((el) => el.textContent?.trim())).toEqual([
       "PwrAgnt 5 PRs",
       // No count was read for it, so it must not claim to be empty.
       "docs.pwrsnap.com Not loaded",
@@ -837,7 +838,7 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     expect(onToggleScopeMenu).toHaveBeenCalledWith(false);
   });
 
-  it("lists each untracked repository once, says when a count is missing, and offers Show all as an action", () => {
+  it("lists each untracked repository once, says when a count is missing, and offers Clear while a project is selected", () => {
     const checkout = (folder: string, name: string, owner: string, tracked: boolean): FactoryProjectOption => ({
       key: `directory:${folder}/${name}`,
       label: name,
@@ -886,20 +887,20 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
 
     expect(screen.getByTestId("factory-scope")).toHaveTextContent("+1 untracked");
     const list = screen.getByTestId("factory-scope-list");
-    expect(within(list).getAllByRole("checkbox").map((el) => el.closest("label")?.textContent?.trim())).toEqual([
+    expect([...list.querySelectorAll(".factory-scope-row")].map((el) => el.textContent?.trim())).toEqual([
       "finicky Couldn't load",
       "streaming-sitemaps Not loaded",
       "PwrAgnt pwrdrvr/PwrAgnt 3 checkouts",
     ]);
+    expect(within(list).getByRole("button", { name: /^finicky: selected\./ }))
+      .toHaveAttribute("data-scope-filter-state", "include");
 
     // Tracking the repository registers its primary clone, not a worktree.
     fireEvent.click(within(list).getByRole("checkbox", { name: /PwrAgnt/ }));
     expect(onTrackProject).toHaveBeenCalledWith(expect.objectContaining({ path: "/Users/dev/pwrdrvr/PwrAgnt" }));
 
-    // Show all is an action, not a checkbox that cannot be cleared.
-    const showAll = screen.getByRole("button", { name: /Show all tracked projects/i });
-    expect(showAll).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(showAll);
+    // Clear drops the selection and shows every tracked project.
+    fireEvent.click(screen.getByRole("button", { name: "Clear project selection" }));
     expect(onSelectScope).toHaveBeenCalledWith("all");
   });
 });

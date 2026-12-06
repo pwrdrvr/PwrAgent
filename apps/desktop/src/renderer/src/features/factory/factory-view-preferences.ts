@@ -6,13 +6,18 @@
  *
  * Legacy `"list"` preferences migrate cleanly to `"kanban"` on read.
  */
+import { normalizeFactoryScopeFilter, type FactoryScopeFilter } from "./factory-scope-filter";
+
 export type FactoryHomeView = "queue" | "board" | "backlog";
 export type FactoryViewMode = "kanban" | "timeline";
 
 export interface FactoryViewPreferences {
   homeView: FactoryHomeView;
   viewMode: FactoryViewMode;
+  /** The single project in view, or "all". Kept for windows that predate `scopeFilter`. */
   scope: "all" | string;
+  /** Which projects are shown or hidden; absent when every project is shown. */
+  scopeFilter?: FactoryScopeFilter;
   hideBotsByScope?: Record<string, boolean>;
 }
 
@@ -32,6 +37,7 @@ type StoredPreferences = Partial<{
   homeView: string;
   viewMode: string;
   scope: string;
+  scopeFilter: Partial<FactoryScopeFilter>;
   hideBotsByScope: Record<string, unknown>;
   version: number;
 }>;
@@ -61,9 +67,16 @@ export function readFactoryViewPreferences(): FactoryViewPreferences {
         if (typeof value === "boolean") hideBotsByScope[key] = value;
       }
     }
-    return Object.keys(hideBotsByScope).length > 0
-      ? { homeView, viewMode, scope, hideBotsByScope }
-      : { homeView, viewMode, scope };
+    const scopeFilter = parsed.scopeFilter && typeof parsed.scopeFilter === "object" && !Array.isArray(parsed.scopeFilter)
+      ? normalizeFactoryScopeFilter(parsed.scopeFilter)
+      : undefined;
+    return {
+      homeView,
+      viewMode,
+      scope,
+      ...(scopeFilter ? { scopeFilter } : {}),
+      ...(Object.keys(hideBotsByScope).length > 0 ? { hideBotsByScope } : {}),
+    };
   } catch {
     return DEFAULT_FACTORY_VIEW_PREFERENCES;
   }
