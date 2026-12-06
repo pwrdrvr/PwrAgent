@@ -85,11 +85,12 @@ export function createThreadDirectoryEnricher(options: { now?: () => number } = 
 
   async function refresh(key: string, caller: DirectoryEnrichmentCaller): Promise<ThreadDirectoryEnrichment> {
     let observationErrors = 0;
-    const observed = await observe(key).catch(() => {
+    // The checkout on disk cannot validate the repository selected by Git's
+    // environment. Its unchanged HEAD is not evidence for reusing a branch.
+    const before = hasGitDiscoveryOverrides() ? undefined : await observe(key).catch(() => {
       observationErrors += 1;
       return undefined;
     });
-    const before = observed?.missingWorktreeRepository && hasGitDiscoveryOverrides() ? undefined : observed;
     gitSubprocessDiagnostics.observeRepository(key, before?.commonDirectory);
     const cached = cache.get(key);
     const sameRelationship = before

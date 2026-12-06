@@ -263,11 +263,11 @@ export async function loadThreadDirectoryEnrichment(
     const [worktreePaths, observedGitBranch, gitMetadata] = await Promise.all([
       readWorktrees(repoRoot),
       discovery[1] || runGit(currentPath, ["rev-parse", "--abbrev-ref", "HEAD"], context).catch(() => undefined),
-      readGitMetadataEvidence(currentPath),
+      hasGitDiscoveryOverrides() ? undefined : readGitMetadataEvidence(currentPath),
     ]);
     const primaryPath = path.resolve(worktreePaths[0] || repoRoot);
     const currentWorktreePath = path.resolve(repoRoot);
-    const gitFileRepositoryPath = gitMetadata.inferredRepositoryPath
+    const gitFileRepositoryPath = gitMetadata?.inferredRepositoryPath
       ? path.resolve(gitMetadata.inferredRepositoryPath)
       : undefined;
     const isWorktree =
@@ -277,7 +277,7 @@ export async function loadThreadDirectoryEnrichment(
       ? gitFileRepositoryPath
       : primaryPath;
 
-    if (isToolManagedWorktreePath(currentPath) && !isWorktree) {
+    if (gitMetadata && isToolManagedWorktreePath(currentPath) && !isWorktree) {
       threadDirectoryLog.warn("managed worktree path classified as local by git", {
         projectKey,
         currentPath,

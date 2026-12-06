@@ -226,8 +226,16 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     if (!dotGit.directory && !gitdirPointer) return undefined;
     const adminTarget = gitdirPointer ? gitPointerTarget(parent, gitdirPointer) : dotGitPath;
     const admin = await observeFile(adminTarget);
-    if (!admin?.directory) {
-      if (!options.navigation && !admin && gitdirPointer) {
+    signal?.throwIfAborted();
+    const gitdir = gitdirPointer && admin?.directory ? await realpath(adminTarget) : adminTarget;
+    const headPath = path.join(gitdir, "HEAD");
+    // A reusable stack checkout must defer to Git for HEAD symlinks.
+    const head = admin?.directory ? await fileState(headPath, signal, !options.requireRegularHead) : undefined;
+    if (!admin?.directory || !head?.file) {
+      // Git can accept a symbolic HEAD pointing to an unborn ref. Only treat
+      // HEAD as missing after checking the directory entry itself.
+      if (!options.navigation && gitdirPointer
+        && (!admin?.directory || (!head && !await fileState(headPath, signal, false)))) {
         const { inferredRepositoryPath } = inferRepositoryFromGitdir(adminTarget);
         if (inferredRepositoryPath) {
           return {
@@ -241,8 +249,6 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
       }
       return undefined;
     }
-    signal?.throwIfAborted();
-    const gitdir = gitdirPointer ? await realpath(adminTarget) : dotGitPath;
     const commonPath = path.join(gitdir, "commondir");
     const commonState = await observeFile(commonPath);
     const common = parseGitPathPointer(await pointer(commonPath, commonState, signal));
@@ -256,10 +262,6 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     const config = await observeCommon(configPath);
     const worktreeConfig = await fileState(path.join(gitdir, "config.worktree"), signal, !options.requireRegularHead);
     const backlink = await observeFile(path.join(gitdir, "gitdir"));
-    // A reusable checkout identity must defer to Git for HEAD symlinks. The
-    // same referent can outlive a literal target change that Git rejects.
-    const head = await fileState(path.join(gitdir, "HEAD"), signal, !options.requireRegularHead);
-    if (!head?.file) return undefined;
     if (options.navigation) {
       const owner = process.getuid?.();
       if (owner !== undefined && (dotGit.owner !== BigInt(owner)
