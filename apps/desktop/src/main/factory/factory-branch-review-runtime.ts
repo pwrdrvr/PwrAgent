@@ -3,6 +3,7 @@ import type { DesktopFederationRuntime } from "../federation/federation-runtime"
 import { getProcessRuntimeIdentity } from "../profile";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { createFactoryAdmissionStorage, createFactoryBranchReviewStorage } from "../storage/factory-admission-storage";
+import { registeredFactoryProject } from "./factory-local-authority";
 import { FactoryBranchReview } from "./factory-branch-review";
 import { matchesFactoryOrigin } from "./factory-repository";
 
@@ -17,10 +18,7 @@ export function createOwnerFactoryBranchReview(
       const machineId = instanceId && federation.factoryExecutorHost(instanceId)?.machineId;
       return instanceId && machineId && leaseHeld() ? { instanceId, machineId } : undefined;
     },
-    project: async (projectKey) => {
-      const project = await getDesktopOverlayStore().getDirectoryLaunchpad({ directoryKey: projectKey });
-      return project?.registeredAt && project.federationTarget?.scope !== "remote" ? project.directoryPath : undefined;
-    },
+    project: registeredFactoryProject,
     originMatches: matchesFactoryOrigin,
     threadReady: async ({ target }) => {
       const key = { backend: "codex" as const, threadId: target.threadId };

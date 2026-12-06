@@ -677,6 +677,21 @@ it("registers a pinned project only when selected and opens its board after regi
   expect(read).toHaveBeenCalledWith(expect.objectContaining({ projectKey, repository: repo.name }));
 });
 
+it("re-enables an opted-out GitHub project without registering the directory again", async () => {
+  const pin = { ...aster, tracked: false, requiresRegistration: true };
+  const autopilot = vi.fn().mockResolvedValue(undefined);
+  const register = vi.fn();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: vi.fn().mockResolvedValueOnce([pin]).mockResolvedValue([aster]),
+    readFactoryProject: async () => list(2), openFactoryThread: vi.fn(), pickDirectoryFromDisk: vi.fn(),
+    registerDirectoryFromDisk: register, factoryAutopilot: autopilot,
+  });
+  render(<FactoryWindow />);
+  await selectScopeProject(/^Aster\b/);
+  await waitFor(() => expect(autopilot).toHaveBeenCalledWith({ action: "set_project_tracking", projectKey, tracked: true }));
+  expect(register).not.toHaveBeenCalled();
+});
+
 it("clears the active project when only its pin survives a relist", async () => {
   const pin = { ...aster, requiresRegistration: true };
   const projects = vi.fn().mockResolvedValueOnce([pin]).mockResolvedValueOnce([aster]).mockResolvedValue([pin]);

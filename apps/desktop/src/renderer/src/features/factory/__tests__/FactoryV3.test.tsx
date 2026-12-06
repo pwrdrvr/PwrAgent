@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
+import { threadTodoUrl } from "../prepare-for-merge";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type {
   FactoryMergeRequest,
@@ -356,6 +357,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("exposes a thread navigation URL only for reminders owned by a thread", () => {
+  const thread = { backend: "codex", threadId: "thread-id" } as const;
+  expect(threadTodoUrl(thread)).toBeTruthy();
+  expect(threadTodoUrl({ ...thread, ownerKind: "project", threadId: "directory:/projects/fixture" })).toBeUndefined();
+});
+
 describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
   it("migrates legacy stored 'list' board preference cleanly to 'kanban' and defaults home to Queue + All projects", () => {
     window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ viewMode: "list" }));
@@ -393,6 +400,7 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     });
     expect(within(proofStrip).getByRole("button", { name: /Tests/ })).toBeVisible();
     expect(within(proofStrip).getByRole("button", { name: /Docs/ })).toBeVisible();
+    expect(within(proofStrip).getByRole("button", { name: /Deps \/ Config/ })).toBeVisible();
     // Expand Logic file group to inspect exact changed path.
     await act(async () => {
       fireEvent.click(within(proofStrip).getByRole("button", { name: /Logic/ }));

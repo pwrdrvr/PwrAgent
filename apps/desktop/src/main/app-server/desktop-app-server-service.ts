@@ -4303,8 +4303,23 @@ class DesktopAppServerService {
     });
   }
 
-  /** Background observation reads forge facts only. Review evaluation belongs to a board/detail request. */
-  async readFactoryInventory(projectKey: string) {
+  factoryNoticeThread(prUrl: string) {
+    const ref = parsePrRefFromUrl(prUrl);
+    if (!ref) return undefined;
+    const key = getPrStatusKey({ provider: ref.host, org: ref.owner, repo: ref.repo, number: ref.number });
+    for (const threadKey of this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(key)) ?? []) {
+      const thread = parseThreadIdentityKey(threadKey);
+      if (thread) return thread;
+    }
+    return undefined;
+  }
+
+  factoryAllowsBackgroundPolling(projectKey: string): boolean {
+    return this.backgroundPrPollingEnabled && projectAllowsForgePolling(getProjectForgeAutomationIndex().get(projectKey));
+  }
+
+  /** Background observation reads forge facts only. */
+  async readFactoryInventory(projectKey: string, active = () => true) {
     const project = await this.resolveFactoryProject(projectKey);
     if (project?.origin?.host !== "github.com" || project.origin.owner.includes("/")) return undefined;
     return collectFactoryProject({ projectKey, repository: project.origin.repo, refresh: true }, {
@@ -4312,7 +4327,10 @@ class DesktopAppServerService {
       resolveProject: async () => project,
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readReview: () => undefined,
-      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+      github: (...args) => {
+        if (!active()) throw new Error("Factory background polling paused.");
+        return this.getForgeCiClient().requestGithub(...args);
+      },
     });
   }
 

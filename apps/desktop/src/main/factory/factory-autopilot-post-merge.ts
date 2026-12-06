@@ -15,7 +15,7 @@ import {
   type MainBranchCommit,
   type ManagedReviewRevertEvalCase,
 } from "@pwragent/owner-core/factory-autopilot-post-merge";
-import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { factoryRunMatchesRepository, type FactoryRun } from "@pwragent/shared/factory-autopilot";
 
 export interface FactoryAutopilotPostMergePorts {
   /** Sends a notification / ping to the requester after the PR merges. */
@@ -226,8 +226,7 @@ export function createFactoryAutopilotPostMerge(
     const mergedRuns = runs.filter((run) =>
       (run.prLifecycle === "merged" || Boolean(run.postMerge))
       && !run.postMerge?.revertCommitOid
-      && (!input.repository || (run.repository.toLowerCase() === input.repository.slug.toLowerCase()
-        && (run.source.kind !== "manual_pr" || run.source.repositoryId === input.repository.id))));
+      && (!input.repository || factoryRunMatchesRepository(run, input.repository.slug, input.repository.id)));
     if (mergedRuns.length === 0) return [];
 
     const transitions: FactoryAutopilotTransitionResult[] = [];

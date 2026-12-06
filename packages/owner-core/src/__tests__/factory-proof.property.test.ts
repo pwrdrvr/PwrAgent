@@ -1,3 +1,4 @@
+import { normalizeGithubMergeableState } from "@pwragent/shared/factory-projection";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { landingRisk } from "@pwragent/shared/factory-landing-risk";
@@ -134,4 +135,15 @@ it.each([[0, true], [48, true], [49, false], [-1, false]] as const)("checks a li
   const updatedAt = now - hours * 3_600_000;
   expect(hasRecentFactoryCompletion([{ updatedAt }], undefined, now)).toBe(expected);
   expect(hasRecentFactoryCompletion([], updatedAt, now)).toBe(expected);
+});
+
+it("requires exact review before either shortcut when exact-head policy applies", () => {
+  for (const reviewCoverage of [undefined, { ...green.reviewCoverage!, mode: "exact_head" as const, reviewedHead: "old" }]) {
+    expect(classifyFactoryQueueBucket({ ...green, reviewCoverage, requireExactHeadReview: true,
+      reviewDecision: "approved", changedFiles: ["docs/readme.md"] }).bucket).toBe("needs_you");
+  }
+});
+
+it.each(["UNKNOWN", "FUTURE_STATE"])("holds conflict-free heads with pending branch rules (%s)", (status) => {
+  expect(normalizeGithubMergeableState("MERGEABLE", status)).toBe("unknown");
 });

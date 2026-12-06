@@ -9,6 +9,7 @@ import { factoryAdmissionSubject, type FactoryAdmissionRow } from "@pwragent/own
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import * as profile from "../profile";
+import * as factoryAuthority from "../factory/factory-local-authority";
 import * as gitExecutable from "../app-server/git-executable";
 import { createOwnerFactoryBranchReview } from "../factory/factory-branch-review-runtime";
 import { getReviewAutoFixArming } from "../thread-reviews/review-auto-fix";
@@ -160,6 +161,16 @@ async function fixture(workItem?: FactoryWorkItem) {
     },
   };
 }
+
+it("honors the same project tracking decision as admission before starting a review", async () => {
+  const authority = vi.spyOn(factoryAuthority, "registeredFactoryProject").mockResolvedValue(undefined);
+  const h = await fixture();
+  h.approve();
+  await expect(h.command("start")).rejects.toThrow("Factory project is unavailable");
+  authority.mockResolvedValue(h.project);
+  expect(await h.command("start")).toMatchObject({ status: "started" });
+  expect(authority).toHaveBeenCalledWith(h.request.projectKey);
+});
 
 it("reviews a Jira-tracked GitHub branch through the CLI and isolates other sites", async () => {
   const workItem = { provider: "jira", siteId: "fixture-cloud", id: "12345" } as const;

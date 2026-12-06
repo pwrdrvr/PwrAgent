@@ -113,6 +113,7 @@ export type FactoryRunEvent =
   }
   | {
     kind: "pr_observed";
+    repository?: string;
     prNumber: number;
     prUrl: string;
     title?: string;
@@ -175,6 +176,7 @@ export type FactoryRunEvent =
   | {
     kind: "risk_assessed";
     commitOid: string;
+    filesIncomplete?: boolean;
     changedFiles?: string[];
     band?: FactoryRiskBand;
     score?: number;
@@ -334,6 +336,7 @@ export function createManualPrRun(input: {
     headOid: input.headOid,
     baseOid: input.baseOid,
     changedFiles: [...(input.changedFiles ?? [])],
+    ...(input.headOid && input.changedFiles !== undefined ? { prFilesHeadOid: input.headOid } : { prFilesIncomplete: true }),
     spec: { required: false, approved: true },
     verification: input.headOid && input.checksState
       ? {
@@ -1137,6 +1140,10 @@ export function reduceFactoryRun(
       const headChanged = Boolean(event.headOid && next.headOid && event.headOid !== next.headOid);
       next.prNumber = event.prNumber;
       next.prUrl = event.prUrl;
+      if (event.repository && next.source.kind === "manual_pr" && next.repository !== event.repository) {
+        next.repository = event.repository;
+        next.source = { ...next.source, repository: event.repository, url: event.prUrl };
+      }
       if (event.title) next.title = event.title;
       next.referenceLabel = `#${event.prNumber}`;
       if (event.draft !== undefined) next.prDraft = event.draft;
@@ -1147,9 +1154,14 @@ export function reduceFactoryRun(
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
       if (event.baseOid !== undefined) next.baseOid = event.baseOid;
-      if (event.filesIncomplete === true || (headChanged && event.changedFiles === undefined)) next.prFilesIncomplete = true;
-      else if (event.changedFiles !== undefined) delete next.prFilesIncomplete;
-      if (event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
+      if (event.filesIncomplete || (event.headOid && event.headOid !== next.prFilesHeadOid && event.changedFiles === undefined)) {
+        next.prFilesIncomplete = true;
+        delete next.prFilesHeadOid;
+      } else if (event.headOid && event.changedFiles !== undefined) {
+        next.prFilesHeadOid = event.headOid;
+        delete next.prFilesIncomplete;
+      }
+      if (event.headOid && event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
       else if (headChanged) next.changedFiles = [];
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
 
@@ -1661,6 +1673,11 @@ export function reduceFactoryRun(
       for (const comment of next.review.pendingComments ?? []) {
         addressed.add(comment.id);
       }
+      if (next.headOid !== event.headOid) {
+        next.changedFiles = [];
+        delete next.prFilesHeadOid;
+        next.prFilesIncomplete = true;
+      }
       next.headOid = event.headOid;
       next.queuedInMergeQueue = false;
       if (next.clientMergeQueue && (next.clientMergeQueue.status === "waiting" || next.clientMergeQueue.status === "blocked")) {
@@ -1726,6 +1743,13 @@ export function reduceFactoryRun(
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       if (event.changedFiles !== undefined) {
+        if (event.filesIncomplete) {
+          next.prFilesIncomplete = true;
+          delete next.prFilesHeadOid;
+        } else {
+          next.prFilesHeadOid = event.commitOid;
+          delete next.prFilesIncomplete;
+        }
         next.changedFiles = [...event.changedFiles];
       }
       const existingApprovals = next.seats?.approvals ?? [];
@@ -2126,7 +2150,7 @@ export function evaluateClientAutoMergeReadiness(
   if (guards.forgeAutomationPaused) {
     return { ready: false, cancel: false, reason: "Forge Automation is paused for this project." };
   }
-  if (run.prFilesIncomplete) {
+  if (run.prFilesIncomplete || run.prFilesHeadOid !== entry.headOid) {
     return { ready: false, cancel: false, reason: "Waiting for the complete changed-file list." };
   }
   if (prState.checksState !== "passed") {
@@ -2312,7 +2336,7 @@ function evaluateReadyTransitions(
   }
 
   if (run.stage === "land") {
-    if (run.prFilesIncomplete) return;
+    if (run.prFilesIncomplete || run.prFilesHeadOid !== head) return;
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     if (!checksPassed || !verifierDone) {
       run.stage = "verify";
@@ -2670,6 +2694,7 @@ export class FactoryAutopilotEngine {
 
     return this.applyEventWithGuards(existing, {
       kind: "pr_observed",
+      repository: input.repository,
       effectiveMode: input.policy.autopilot.mode,
       filesIncomplete: input.filesIncomplete,
       prNumber: input.prNumber,
@@ -2799,6 +2824,7 @@ export class FactoryAutopilotEngine {
       const prevSpendToday = computeSpendSince([existing], startOfDay);
       const reduced = this.applyEventWithGuards(existing, {
         kind: "pr_observed",
+        repository: input.repository,
         filesIncomplete: pr.filesIncomplete,
         effectiveMode: input.policy.autopilot.mode,
         prNumber: pr.prNumber,

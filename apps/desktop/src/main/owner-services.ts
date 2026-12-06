@@ -802,6 +802,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   };
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
+    requireExactHeadReview: () => settings.resolveFactoryRequireExactHeadReview(),
     readLocalPolicy: (key) => getDesktopConfigStore().read("factory").projectPolicies?.[key],
     updateLocalPolicy: async (projectKey, patch) => {
       await settings.writeConfigPatchTargeted({ factory: { projectPolicy: { projectKey, patch } } });
@@ -928,9 +929,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         prNumber,
       });
       if (!snapshot) return;
+      const { policy } = await factoryAutopilot!.readPolicy(projectKey);
+      if (!federationLease.snapshot().leaseHeld) return;
       let targetRun = run;
       if (!targetRun) {
-        const { policy } = await factoryAutopilot!.readPolicy(projectKey);
         const created = factoryAutopilot!.engine.attachOrUpdateManualPr({
           projectKey,
           repository,
@@ -953,6 +955,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       } else {
         const observed = factoryAutopilot!.engine.applyEvent(projectKey, targetRun.id, {
           kind: "pr_observed",
+          effectiveMode: policy.autopilot.mode,
           prNumber,
           prUrl,
           headOid: snapshot.headOid ?? targetRun.headOid,
@@ -1026,7 +1029,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           commitOid: snapshot.headOid,
           change: {
             files: snapshot.changedFiles.map((path) => ({ path, additions: 0, deletions: 0 })),
-            truncated: false,
+            truncated: snapshot.changedFilesTruncated === true,
             additions: 0,
             deletions: 0,
             changedFiles: snapshot.changedFiles.length,
@@ -1052,8 +1055,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
   }
   function notifyFactoryRun(run: FactoryRun, key: string, title: string, detail: string) {
-    const linked = run.prUrl && resolveAutopilotLinkedThreads().byPrUrl[run.prUrl.trim().replace(/\/+$/, "").toLowerCase()];
-    return raiseFactoryRunNotice(getThreadTodoService(), run, { key, title, detail }, linked ? linked.threadRef : undefined, (owner) => {
+    const linked = run.prUrl && service.factoryNoticeThread(run.prUrl);
+    return raiseFactoryRunNotice(getThreadTodoService(), run, { key, title, detail }, linked ? buildThreadUrl(linked) : undefined, (owner) => {
       const summary = registry.getCachedThreadSummary(owner);
       if (!summary || summary.archivedAt !== undefined) return false;
       const key = buildThreadIdentityKey(owner.backend, owner.threadId);
@@ -1077,7 +1080,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       },
       mode: async (key) => (await factoryAutopilot.readPolicy(key)).policy.autopilot.mode,
       sync: async (project, active) => {
-        await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key), active, factoryAutopilot,
+        const allowed = () => active() && service.factoryAllowsBackgroundPolling(project.key);
+        if (!allowed()) return;
+        await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key, allowed), allowed, factoryAutopilot,
           (...args) => service.getForgeCiClient().requestGithub(...args),
           async (input) => { await factoryAutopilotPostMergeRef?.observeMainCommits(input); });
       },

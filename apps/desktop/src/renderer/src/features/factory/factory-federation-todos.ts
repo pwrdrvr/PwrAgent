@@ -235,7 +235,7 @@ export function filterProjectDecisionTodos(
         const prKey = prUrlKey(card.action.pullRequest);
         if (prKey && prs.has(prKey)) return true;
       }
-      return boardThreadRefs.has(cardThread) || threads.has(cardThread);
+      return !!cardThread && (boardThreadRefs.has(cardThread) || threads.has(cardThread));
     }
 
     if (card.targetProject) {
@@ -255,7 +255,7 @@ export function filterProjectDecisionTodos(
 
     // A new worktree can file its card under its own checkout. Recover the project
     // from this operator's accepted handoff while respecting explicit destinations.
-    if (!threads.has(cardThread) && !boardThreadRefs.has(cardThread)) return false;
+    if (!cardThread || (!threads.has(cardThread) && !boardThreadRefs.has(cardThread))) return false;
     const isManagedWorktree = !card.sourceProject || isToolManagedWorktreePath(card.sourceProject.path);
     if (card.action?.type === "merge_pull_request") {
       return prs.has(prUrlKey(card.action.pullRequest)) || (isManagedWorktree && openPrThreads.has(cardThread));
@@ -404,6 +404,7 @@ export function buildHandoffStatusIndex(
   if (cards) {
     for (const card of cards) {
       const ref = threadTodoUrl(card);
+      if (!ref) continue;
       if (card.action?.type === "merge_pull_request") {
         mergeThreads.add(ref);
         const key = prUrlKey(card.action.pullRequest);
@@ -558,6 +559,7 @@ export function deriveCrossHostMorningHandoffs(params: {
     const cardPrUrl = card.action?.type === "merge_pull_request" ? card.action.pullRequest : undefined;
     if (!instanceId && !cardPrUrl) continue;
     const threadRef = threadTodoUrl(card);
+    if (!threadRef) continue;
     const prKey = prUrlKey(cardPrUrl);
     if ((prKey && seenPrKeys.has(prKey)) || seenThreadRefs.has(threadRef)) continue;
     if (prKey) seenPrKeys.add(prKey);

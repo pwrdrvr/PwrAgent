@@ -5,6 +5,10 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryAutopilotStore } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { buildPullRequestStatusKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { resolveProjectForgeAutomation } from "@pwragent/shared/project-forge-automation";
+import { initializeDesktopAppServerService, disposeDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import { getProjectForgeAutomationIndex, disposeProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type {
   FactoryAutopilotProjectSnapshot,
@@ -102,6 +106,38 @@ async function openTempDb() {
 }
 
 describe("Factory Autopilot scaling audit probes", () => {
+  it("looks up one attachment key per notice as the number of unrelated threads grows", () => {
+    const service = initializeDesktopAppServerService();
+    cleanups.push(disposeDesktopAppServerService);
+    const index = service["primaryPrThreadsByKey"];
+    const lookup = vi.spyOn(index, "get");
+    for (const size of [25, 50, 100]) {
+      for (let number = 1; number <= size; number++) {
+        index.set(buildThreadIdentityKey("codex", String(number)), [buildPullRequestStatusKey({
+          provider: "github.com", org: "factory", repo: "fixture", number,
+        })]);
+      }
+      lookup.mockClear();
+      for (const number of [1, size, size + 1]) {
+        expect(service.factoryNoticeThread(`https://github.com/factory/fixture/pull/${number}`))
+          .toEqual(number <= size ? { backend: "codex", threadId: String(number) } : undefined);
+      }
+      expect(lookup).toHaveBeenCalledTimes(3);
+    }
+  });
+
+  it("allows background Factory requests only while both profile and project permit polling", () => {
+    const service = initializeDesktopAppServerService();
+    cleanups.push(disposeDesktopAppServerService, disposeProjectForgeAutomationIndex);
+    for (const enabled of [false, true]) {
+      service["backgroundPrPollingEnabled"] = enabled;
+      for (const paused of [true, false]) {
+        getProjectForgeAutomationIndex().set(PROJECT_KEY, resolveProjectForgeAutomation({ paused }));
+        expect(service.factoryAllowsBackgroundPolling(PROJECT_KEY)).toBe(enabled && !paused);
+      }
+    }
+  });
+
   it("keeps sync_inventory SQLite listRuns work O(1) calls / O(n) rows across n = 25, 50, 100 PRs (no O(n^2) scan)", async () => {
     const measurements: Array<{ n: number; listRunsCalls: number; listRunsRowsReturned: number }> = [];
 
@@ -321,6 +357,9 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
         checksState: "passed",
       }) as FactoryRun;
 
+      runtime.engine.applyEvent(PROJECT_KEY, run.id, {
+        kind: "pr_observed", prNumber: 601, prUrl, headOid: HEAD_A, changedFiles: ["src/cache.ts"], at: ++clock,
+      });
       runtime.engine.applyEvent(PROJECT_KEY, run.id, {
         kind: "client_merge_queued",
         prNumber: 601,

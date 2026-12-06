@@ -1,3 +1,4 @@
+import { factoryAgentRunActivity } from "@pwragent/shared/factory-proof";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type {
@@ -861,6 +862,22 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
     expect(next!.run.id).not.toBe(first!.run.id);
   });
 
+  it("retains stable repository identity through a rename and requires positive file evidence across pushes", () => {
+    const engine = new FactoryAutopilotEngine(new InMemoryFactoryAutopilotStore());
+    const scope = { projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID, policy: makePolicy("semi_auto", false) };
+    const pr = { prNumber: 5, title: "PR", url: "https://github.com/org/repo/pull/5", headOid: HEADS[0] };
+    const first = engine.attachOrUpdateManualPr({ ...scope, ...pr });
+    expect(first.run.prFilesIncomplete).toBe(true);
+    expect(factoryAgentRunActivity({ ...first.run, linkedThread: { backend: "codex", threadId: "old",
+      threadRef: "pwragent://thread/old", updatedAt: 100, running: false, openPrCount: 1, canCloseAndSettle: false } })).toBe(100);
+    const repository = "org/renamed";
+    const url = `https://github.com/${repository}/pull/5`;
+    const [renamed] = engine.syncManualPrBatch({ ...scope, repository, items: [{ ...pr, url, changedFiles: ["docs/guide.md"] }] });
+    expect(renamed!.run).toMatchObject({ id: first.run.id, repository, sourceKey: first.run.sourceKey, source: { repository, url } });
+    const pushed = engine.applyEvent(PROJECT_KEY, first.run.id, { kind: "steward_pushed", previousHeadOid: HEADS[0], headOid: HEADS[1], summary: "Fix", at: Date.now() });
+    expect(pushed.run).toMatchObject({ changedFiles: [], prFilesIncomplete: true });
+  });
+
   it("reuses a legacy slug-only run and discards its old files on a head-only update", () => {
     const engine = new FactoryAutopilotEngine(new InMemoryFactoryAutopilotStore());
     const scope = { projectKey: PROJECT_KEY, repository: REPOSITORY, policy: makePolicy("observe", false) };
@@ -909,6 +926,7 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
             repositoryId: REPO_ID,
             prNumber: 940,
             title: "Semi-auto client merge invariant",
+            changedFiles: ["src/cache.ts"],
             url: "https://github.com/org/repo/pull/940",
             policy,
             headOid: HEADS[0],

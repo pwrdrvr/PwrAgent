@@ -144,6 +144,7 @@ export interface FactoryAutopilotRuntimeOptions {
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   policyReader?: DefaultBranchPolicyReader;
+  requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
   updateLocalPolicy?: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void>;
   setProjectTracking?: (projectKey: string, tracked: boolean) => Promise<void>;
@@ -934,7 +935,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       throw new Error("Select a registered first-party Factory project.");
     }
     const parsed = await policyReader.readDefaultBranchPolicy(projectDir);
-    return effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
+    const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
+    if (!options.requireExactHeadReview?.()) return result;
+    return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
   }
 
   function requireLease(): void {
@@ -1078,8 +1081,19 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       policy,
       items: batchItems,
     });
-    for (const transition of transitions) {
-      if (transition.changed && (!active || active())) await options.onTransition?.(transition);
+    for (const [index, transition] of transitions.entries()) {
+      if (!options.leaseHeld() || (active && !active())) return;
+      if (transition.changed) await options.onTransition?.(transition);
+      const run = transition.run;
+      if (run.clientMergeQueue?.status !== "waiting" || !options.onClientMergeCandidate) continue;
+      const pr = batchItems[index]!;
+      const current = (await readPolicy(parsed.projectKey)).policy.autopilot.mode;
+      if (options.leaseHeld() && (!active || active()) && (current === "semi_auto" || current === "enforce")) {
+        await options.onClientMergeCandidate(run, {
+          lifecycle: pr.lifecycle, draft: pr.draft, headOid: pr.headOid,
+          checksState: pr.checksState, mergeableState: pr.mergeableState,
+        });
+      }
     }
   }
 
@@ -1542,10 +1556,14 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
       case "queue_client_auto_merge": {
         requireLease();
+        const { policy } = await readPolicy(parsed.projectKey);
+        if (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce") {
+          throw new Error("Client auto-merge requires Semi-auto or Enforce mode.");
+        }
+        requireLease();
         let run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
         const repository = run?.repository || inferRepositoryFromPrUrl(parsed.prUrl, parsed.projectKey);
         if (!run) {
-          const { policy } = await readPolicy(parsed.projectKey);
           const created = engine.attachOrUpdateManualPr({
             projectKey: parsed.projectKey,
             repository,
@@ -1655,7 +1673,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
             prUrl: event.url || run.prUrl,
             threadId: extractRunThreadId(run),
           });
-          const effectiveMode = options.readLocalPolicy ? (await readPolicy(run.projectKey)).policy.autopilot.mode : undefined;
+          const effectiveMode = (await readPolicy(run.projectKey)).policy.autopilot.mode;
           if (!options.leaseHeld()) return;
           const observedHead = event.headSha || pr.headSha || run.headOid;
           const transition = engine.applyEvent(run.projectKey, run.id, {

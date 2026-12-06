@@ -66,6 +66,7 @@ export interface FactoryQueueInput {
   reviewDecision?: "approved" | "changes_requested" | "review_required";
   riskRouting?: FactoryRiskRouting;
   policyPending?: boolean;
+  requireExactHeadReview?: boolean;
   hasRecentAgentCompletion?: boolean;
   awaitingApproval?: boolean;
   postMergeFailure?: boolean;
@@ -288,12 +289,18 @@ export function factoryRunHasThread(run?: Pick<FactoryRun, "threads" | "linkedTh
 
 /** An inventory-only run has a fresh creation time even for a six-week-old draft. */
 export function factoryAgentRunActivity(run?: FactoryRun): number | undefined {
-  if (!run || (run.source.kind === "manual_pr" && !factoryRunHasThread(run))) return undefined;
-  return run.updatedAt;
+  if (!run) return undefined;
+  let latest = run.linkedThread?.updatedAt;
+  for (const step of run.steps) {
+    if (step.completedAt && ["spec_drafted", "builder_opened_pr", "verifier_passed", "verifier_failed", "review_round", "review_settled", "steward_push"].includes(step.kind)) {
+      latest = Math.max(latest ?? 0, step.completedAt);
+    }
+  }
+  return latest;
 }
 
 export function factoryRunFilesAtHead(run: FactoryRun | undefined, head?: string): string[] | undefined {
-  return head && run?.headOid === head && !run.prFilesIncomplete && run.changedFiles.length ? run.changedFiles : undefined;
+  return head && run?.headOid === head && run.prFilesHeadOid === head && !run.prFilesIncomplete ? run.changedFiles : undefined;
 }
 
 export function hasRecentFactoryCompletion(threads?: readonly { updatedAt?: number }[], runUpdatedAt?: number, now = Date.now()): boolean {
@@ -326,8 +333,10 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
   if (input.checks === "failed") return human("blocked", "CI failed");
   if (input.checks !== "passed") return background("checks pending");
   const coverage = input.reviewCoverage;
+  const exact = input.requireExactHeadReview || coverage?.mode === "exact_head";
   const reviewed = coverage?.verdict === "covered" && coverage.currentHead === input.headOid
-    && (coverage.mode !== "exact_head" || coverage.reviewedHead === input.headOid);
+    && (!exact || coverage.reviewedHead === input.headOid);
+  if (exact && !reviewed) return human("needs_review", "needs exact-head review");
   const readyReason = reviewed ? "reviewed"
     : input.reviewDecision === "approved" && input.riskRouting?.allowGithubApprovedReady !== false ? "github_approved"
     : isLowRiskFactoryDiff(input) ? "low_risk" : undefined;

@@ -248,6 +248,7 @@ describe("createClientAutoMergeCoordinator", () => {
       repositoryId: "repo-A",
       prNumber: 205,
       title: "Harden cache eviction",
+      changedFiles: ["src/cache.ts"],
       url: "https://github.com/northwind-labs/Aster/pull/205",
       policy,
       headOid: HEAD_A,

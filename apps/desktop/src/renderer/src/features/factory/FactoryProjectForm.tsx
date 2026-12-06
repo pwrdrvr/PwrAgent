@@ -49,7 +49,7 @@ export function FactoryProjectBar(props: {
         onPickFromDisk={props.adding?.add} picking={props.adding?.busy} pickError={props.adding?.error}
         onSelect={(directory) => {
           const project = props.projects.find((candidate) => candidate.key === directory.key);
-          if (project?.requiresRegistration) props.adding?.addPath(project.path);
+          if (project?.requiresRegistration) props.adding?.addPath(project.path, project.tracked === false && project.origin ? project.key : undefined);
           else if (project) props.onSelect(project);
         }} />
       {props.adding?.error ? <span className="factory-warning" role="alert">{props.adding.error}</span> : null}
@@ -112,7 +112,7 @@ export function FactoryProjectBar(props: {
 }
 
 /** Registers a folder through the composer's dialog, then names the project it became. */
-export type AddProjectState = { add: () => void; addPath: (path: string) => void; busy: boolean; error?: string };
+export type AddProjectState = { add: () => void; addPath: (path: string, projectKey?: string) => void; busy: boolean; error?: string };
 
 export function FactoryBranchForm(props: {
   scope?: FactoryScope;

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { FactoryChangedFileGroupName } from "@pwragent/shared/factory-proof";
+import { FACTORY_CHANGED_FILE_GROUP_LABELS, type FactoryChangedFileGroupName } from "@pwragent/shared/factory-proof";
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -9,7 +9,7 @@ import {
 } from "../../icons";
 import type { FactoryQueueItem } from "./factory-queue-model";
 
-const FILE_GROUP_ORDER: readonly FactoryChangedFileGroupName[] = ["Logic", "Tests", "Docs"];
+const FILE_GROUP_ORDER: readonly FactoryChangedFileGroupName[] = ["Logic", "Tests", "Docs", "deps_config"];
 
 function formatCiProof(item: FactoryQueueItem): { tone: "ok" | "bad" | "warn" | "info"; value: string; detail?: string } {
   const { evidence, row } = item;
@@ -128,7 +128,7 @@ export function FactoryProofStrip(props: {
   const { item, loading } = props;
   const [openGroup, setOpenGroup] = useState<FactoryChangedFileGroupName | null>(null);
   const { blast, fileGroups, rollback, summary } = item;
-  const totalListedFiles = fileGroups.Logic.length + fileGroups.Tests.length + fileGroups.Docs.length;
+  const totalListedFiles = FILE_GROUP_ORDER.reduce((count, group) => count + fileGroups[group].length, 0);
   const fileCount = blast.totalFiles || item.row.pr?.activity?.size?.files || 0;
   const additions = blast.additions || item.row.pr?.activity?.size?.additions || 0;
   const deletions = blast.deletions || item.row.pr?.activity?.size?.deletions || 0;
@@ -162,7 +162,7 @@ export function FactoryProofStrip(props: {
                 onClick={() => setOpenGroup(isOpen ? null : groupName)}
               >
                 <ChevronRightIcon size={11} className="factory-proof__chev" />
-                <span>{groupName}</span>
+                <span>{FACTORY_CHANGED_FILE_GROUP_LABELS[groupName]}</span>
                 <span className="factory-num">{list.length}</span>
               </button>
             );
