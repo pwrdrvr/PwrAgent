@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -346,6 +347,8 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       await runGitCommand(projectPath, ["branch", "target+ipc", actualBase]);
       const plus = await read({ ...params, candidate: { ...candidate, branch: "fixture+ipc", baseRef: "refs/heads/target+ipc" } });
       expect(plus.candidate).toMatchObject({ headOid: actualHead, baseOid: actualBase });
+      const gitEntryChecks = () => lstat.mock.calls.filter(([target]) => String(target).endsWith(`${path.sep}.git`)).length;
+      const lstat = vi.spyOn(fs.promises, "lstat");
       expect(await appServerService.listFactoryProjects()).toEqual([
         {
           key,
@@ -357,7 +360,10 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
           repositoryKeys: ["github.com/pwrdrvr/synthetic"],
         },
       ]);
-      // Factory re-lists on every window focus; that must not run Git per project each time.
+      // A clone's `.git` is a directory, so it is not reported as a linked worktree.
+      expect(gitEntryChecks()).toBe(1);
+      // Factory re-lists on every window focus; that must not run Git or
+      // re-check `.git` per project each time.
       const relist = vi.spyOn(gitExecutable, "runGitCommand");
       expect(await appServerService.listFactoryProjects()).toEqual([
         {
@@ -371,7 +377,9 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         },
       ]);
       expect(relist).not.toHaveBeenCalled();
+      expect(gitEntryChecks()).toBe(1);
       relist.mockRestore();
+      lstat.mockRestore();
       const git = vi.spyOn(gitExecutable, "runGitCommand");
       const unpublished = await read(params);
       const gitCalls = git.mock.calls.map(([, args]) => args);

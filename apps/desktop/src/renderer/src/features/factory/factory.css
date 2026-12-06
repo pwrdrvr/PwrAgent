@@ -7720,8 +7720,24 @@
 }
 
 .factory-scope-row--all {
+  width: 100%;
   padding: 5px 8px;
+  border: 0;
   border-radius: 6px;
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.factory-scope-row__mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--accent);
 }
 
 .factory-scope-row:hover:not([data-disabled="true"]) {

@@ -996,7 +996,7 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
 
     // Switch back to All tracked and open Backlog view.
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
-    await act(async () => { fireEvent.click(screen.getByRole("checkbox", { name: /Show all tracked projects/i })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Show all tracked projects/i })); });
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
     await act(async () => {
       fireEvent.click(screen.getByRole("tab", { name: /^Backlog/ }));

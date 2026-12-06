@@ -1347,7 +1347,12 @@ const FACTORY_ORIGIN_TTL_MS = 30_000;
 
 class DesktopAppServerService {
   /** Origins by project path. Factory re-lists projects on every focus of its window. */
-  private readonly factoryOrigins = new Map<string, { at: number; origin: Promise<FactoryOrigin | undefined> }>();
+  private readonly factoryOrigins = new Map<string, {
+    at: number;
+    origin: Promise<FactoryOrigin | undefined>;
+    /** Whether the folder is a linked worktree; read the first time the project list needs it. */
+    linkedWorktree?: Promise<boolean>;
+  }>();
   private readonly factoryForgeCache = new FactoryForgeCache();
   private readonly factoryPolicyReader = createGitDefaultBranchPolicyReader();
   private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
@@ -4756,7 +4761,10 @@ class DesktopAppServerService {
         cached = { at: now, origin: readFactoryOrigin(project.path).catch(() => undefined) };
         this.factoryOrigins.set(project.path, cached);
       }
-      const origin = await cached.origin;
+      // A linked worktree's `.git` is a file naming the clone's Git directory.
+      cached.linkedWorktree ??= fs.promises.lstat(path.join(project.path, ".git"))
+        .then((entry) => entry.isFile(), () => false);
+      const [origin, linkedWorktree] = await Promise.all([cached.origin, cached.linkedWorktree]);
       const githubOrigin = origin?.host === "github.com" && !origin.owner.includes("/")
         ? { owner: origin.owner, repository: origin.repo }
         : undefined;
@@ -4776,6 +4784,7 @@ class DesktopAppServerService {
         ...(githubOrigin ? { origin: githubOrigin } : {}),
         ...(repositoryKey ? { repositoryKey } : {}),
         ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),
+        ...(linkedWorktree ? { linkedWorktree: true as const } : {}),
       };
     };
     // Limit simultaneous Git subprocesses when a large sidebar opens cold.

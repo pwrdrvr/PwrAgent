@@ -32,6 +32,11 @@ export interface FactoryProjectOption {
   repositoryKey?: string;
   /** Normalized configured fetch remotes, including fork and upstream. */
   repositoryKeys?: readonly string[];
+  /**
+   * The directory is a linked Git worktree (its `.git` is a file), not the
+   * repository's own clone. The picker tracks a clone over its worktrees.
+   */
+  linkedWorktree?: true;
 }
 
 export interface FactoryProjectReadRequest {

@@ -827,12 +827,79 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     const filteredRows = within(list).getAllByRole("checkbox");
     expect(filteredRows.map((el) => el.closest("label")?.textContent?.trim())).toEqual([
       "PwrAgnt 5 PRs",
-      "docs.pwrsnap.com 0 PRs",
+      // No count was read for it, so it must not claim to be empty.
+      "docs.pwrsnap.com Not loaded",
     ]);
 
     // Pressing Enter selects the top match ("PwrAgnt") and closes the menu.
     fireEvent.keyDown(filterInput, { key: "Enter" });
     expect(onSelectScope).toHaveBeenCalledWith("directory:/example/PwrAgnt");
     expect(onToggleScopeMenu).toHaveBeenCalledWith(false);
+  });
+
+  it("lists each untracked repository once, says when a count is missing, and offers Show all as an action", () => {
+    const checkout = (folder: string, name: string, owner: string, tracked: boolean): FactoryProjectOption => ({
+      key: `directory:${folder}/${name}`,
+      label: name,
+      path: `${folder}/${name}`,
+      tracked,
+      ...(tracked ? {} : { requiresRegistration: true as const }),
+      repositoryKey: `github.com/${owner}/${name}`.toLowerCase(),
+      origin: { owner, repository: name },
+    });
+    const projects = [
+      checkout("/Users/dev/finicky-src", "finicky", "northwind-labs", true),
+      checkout("/Users/dev/sitemaps", "streaming-sitemaps", "northwind-labs", true),
+      checkout("/Users/dev/.pwragent/worktrees/aa11", "PwrAgnt", "pwrdrvr", false),
+      checkout("/Users/dev/pwrdrvr", "PwrAgnt", "pwrdrvr", false),
+      checkout("/Users/dev/.pwragent/worktrees/bb22", "PwrAgnt", "pwrdrvr", false),
+      // Another checkout of a tracked repository is not offered again.
+      checkout("/Users/dev/.pwragent/worktrees/cc33", "finicky", "northwind-labs", false),
+    ];
+    const onSelectScope = vi.fn();
+    const onTrackProject = vi.fn();
+
+    render(
+      <FactoryViewBar
+        scope="directory:/Users/dev/finicky-src/finicky"
+        selectedProjectKeys={new Set(["directory:/Users/dev/finicky-src/finicky"])}
+        projects={projects}
+        projectItemCounts={new Map()}
+        projectReadErrors={new Map([["directory:/Users/dev/finicky-src/finicky", "GitHub rate limit"]])}
+        totalItemCount={0}
+        scopeOpen
+        onToggleScopeMenu={vi.fn()}
+        onSelectScope={onSelectScope}
+        onTrackProject={onTrackProject}
+        homeView="queue"
+        onSelectHomeView={vi.fn()}
+        queueCount={0}
+        backlogCount={0}
+        boardViewMode="kanban"
+        onSelectBoardViewMode={vi.fn()}
+        busy={false}
+        online
+        onRefresh={vi.fn()}
+        onOpenShortcuts={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("factory-scope")).toHaveTextContent("+1 untracked");
+    const list = screen.getByTestId("factory-scope-list");
+    expect(within(list).getAllByRole("checkbox").map((el) => el.closest("label")?.textContent?.trim())).toEqual([
+      "finicky Couldn't load",
+      "streaming-sitemaps Not loaded",
+      "PwrAgnt pwrdrvr/PwrAgnt 3 checkouts",
+    ]);
+
+    // Tracking the repository registers its primary clone, not a worktree.
+    fireEvent.click(within(list).getByRole("checkbox", { name: /PwrAgnt/ }));
+    expect(onTrackProject).toHaveBeenCalledWith(expect.objectContaining({ path: "/Users/dev/pwrdrvr/PwrAgnt" }));
+
+    // Show all is an action, not a checkbox that cannot be cleared.
+    const showAll = screen.getByRole("button", { name: /Show all tracked projects/i });
+    expect(showAll).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(showAll);
+    expect(onSelectScope).toHaveBeenCalledWith("all");
   });
 });
