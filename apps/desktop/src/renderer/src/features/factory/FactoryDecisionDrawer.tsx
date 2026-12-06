@@ -14,6 +14,7 @@ import type {
   FactoryReceiptProjection,
 } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import type { FactoryWorkflowStep } from "@pwragent/shared/factory-workflow";
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -158,6 +159,12 @@ export function FactoryDecisionDrawer(props: {
   onMethodChange?: (method: "squash" | "merge" | "rebase") => void;
   onNextItem?: () => void;
   onRevertBrief?: () => void;
+  /** Optional post-PR workflow steps (PR Early workflows with steps after `open_pr`). */
+  postPrWorkflow?: {
+    workflowName: string;
+    steps: readonly FactoryWorkflowStep[];
+    onRunStep: (step: FactoryWorkflowStep) => Promise<void>;
+  };
   onClosePr?: () => void;
   closePrBusy?: boolean;
   autopilotOff?: boolean;
@@ -169,6 +176,8 @@ export function FactoryDecisionDrawer(props: {
   const run = row.run;
   const [activeTab, setActiveTab] = useState<FactoryDrawerTabId>("overview");
   const [copiedLink, setCopiedLink] = useState(false);
+  const [postPrStepBusyId, setPostPrStepBusyId] = useState<string | null>(null);
+  const [postPrStepDoneIds, setPostPrStepDoneIds] = useState<Record<string, boolean>>({});
   const copyTimerRef = useRef<number | undefined>(undefined);
   const openRequestIdRef = useRef(0);
   const mountedRef = useRef(true);
@@ -773,6 +782,50 @@ export function FactoryDecisionDrawer(props: {
           autopilotOff={props.autopilotOff}
           onSetupSemiAuto={props.onSetupSemiAuto}
         />
+
+        {props.postPrWorkflow && props.postPrWorkflow.steps.length > 0 && ownerThread?.threadRef ? (
+          <section className="factory-postpr-workflow" data-testid="factory-postpr-workflow" aria-label="Post-PR workflow steps">
+            <div className="factory-postpr-workflow__head">
+              <span className="factory-postpr-workflow__eyebrow">
+                WORKFLOW · {props.postPrWorkflow.workflowName}
+              </span>
+              <span className="factory-postpr-workflow__meta">Post-PR steps</span>
+            </div>
+            <div className="factory-postpr-workflow__steps">
+              {props.postPrWorkflow.steps.map((step) => {
+                const running = postPrStepBusyId === step.id;
+                const sent = Boolean(postPrStepDoneIds[step.id]);
+                return (
+                  <button
+                    key={step.id}
+                    type="button"
+                    className="button button--secondary factory-btn--sm factory-postpr-workflow__btn"
+                    disabled={running || Boolean(postPrStepBusyId)}
+                    data-testid={`factory-postpr-step-${step.id}`}
+                    onClick={() => {
+                      setPostPrStepBusyId(step.id);
+                      setNavigationError("");
+                      void props.postPrWorkflow!.onRunStep(step).then(
+                        () => {
+                          if (!mountedRef.current) return;
+                          setPostPrStepDoneIds((prev) => ({ ...prev, [step.id]: true }));
+                        },
+                        (cause) => {
+                          if (!mountedRef.current) return;
+                          setNavigationError(formatFactoryError(cause, `Could not run ${step.label}.`));
+                        },
+                      ).finally(() => {
+                        if (mountedRef.current) setPostPrStepBusyId(null);
+                      });
+                    }}
+                  >
+                    {running ? `Starting ${step.label}…` : sent ? `✓ ${step.label}` : `Run ${step.label}`}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
 
         {navigationError ? (
           <p className="factory-warning factory-drawer__nav-error" role="alert">

@@ -3,6 +3,7 @@ import type {
   FactoryReviewTier1ProviderPreference,
   FactoryReviewTriageSnapshot,
 } from "./factory-review-triage";
+import type { FactoryWorkflowStep } from "./factory-workflow";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 export const FACTORY_AUTOPILOT_LANES = ["Needs you", "Agents working", "Waiting", "Intake"] as const;
@@ -147,6 +148,10 @@ export interface FactoryPolicy {
     byBand: Record<FactoryRiskBand, FactorySeatCount>;
     alwaysHuman: string[];
     agentApprovalCounts: false;
+  };
+  workflow?: {
+    name?: string;
+    steps: FactoryWorkflowStep[];
   };
 }
 

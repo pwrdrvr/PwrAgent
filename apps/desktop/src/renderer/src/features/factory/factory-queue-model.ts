@@ -24,13 +24,14 @@ import type {
   FactoryChangeSummary,
   FactoryEvidenceSnapshot,
 } from "@pwragent/shared/factory-projection";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import { formatFactoryHostLabel } from "./FactoryPrimitives";
 import {
   rollupPassedAtHead,
   type FactoryRow,
 } from "./factory-board";
 
-export type FactoryQueueSection = "ready" | "needs_you" | "background";
+export type FactoryQueueSection = "ready" | "needs_you" | "pre_pr" | "background";
 
 export type FactoryQueueReasonKind = "cant_undo" | "blocked" | "needs_review";
 
@@ -69,6 +70,8 @@ export interface FactoryQueueItem {
   projectLabel: string;
   repositorySlug?: string;
   row: FactoryRow;
+  /** Present when this queue item represents a local pre-PR thread rather than a PR. */
+  localItem?: FactoryLocalItem;
   evidence?: FactoryEvidenceSnapshot;
   change?: FactoryChangeSummary;
   headOid?: string;
@@ -106,12 +109,14 @@ export interface FactoryQueueItem {
 export interface FactoryQueuePartition {
   ready: FactoryQueueItem[];
   needs: FactoryQueueItem[];
+  /** Local threads still in pre-PR workflow steps (not waiting on operator attention). */
+  prePr: FactoryQueueItem[];
   background: FactoryQueueItem[];
   /** Background draft PRs not surfaced in Needs you, sorted freshest activity first. */
   draftItems: FactoryQueueItem[];
-  /** Flat ordered list of rail items: `ready` followed by `needs`. */
+  /** Flat ordered list of rail items: `ready` followed by `needs`, then `prePr`. */
   railOrder: FactoryQueueItem[];
-  /** Count of background items actively building / running checks (excludes drafts). */
+  /** Count of background PR items actively building / running checks (excludes drafts and local pre-PR). */
   activeBackgroundCount: number;
   /** Count of background draft PRs not already surfaced in Queue (mutually exclusive with waitingCount and activeBackgroundCount). */
   draftCount: number;
@@ -419,6 +424,15 @@ export function buildFactoryQueueItem(params: {
   sentForHead?: boolean;
 }): FactoryQueueItem {
   const { projectKey, projectLabel, repositorySlug, row } = params;
+  if (row.localItem) {
+    return buildFactoryLocalQueueItem({
+      projectKey,
+      projectLabel,
+      repositorySlug,
+      row,
+      localItem: row.localItem,
+    });
+  }
   const pr = row.pr;
   const selectedEvidence = params.evidence ?? row.evidence;
   const staleSelection = Boolean(pr?.revision?.headOid && selectedEvidence?.revision?.headOid
@@ -618,6 +632,86 @@ export function buildFactoryQueueItem(params: {
   };
 }
 
+function buildFactoryLocalQueueItem(params: {
+  projectKey: string;
+  projectLabel: string;
+  repositorySlug?: string;
+  row: FactoryRow;
+  localItem: FactoryLocalItem;
+}): FactoryQueueItem {
+  const { projectKey, projectLabel, repositorySlug, row, localItem } = params;
+  const disposition = localItem.disposition;
+  const isNeedsYou = disposition.lane === "needs_you";
+  const section: FactoryQueueSection = isNeedsYou ? "needs_you" : "pre_pr";
+  const reasonKind: FactoryQueueReasonKind = disposition.pillKind === "blocked" ? "blocked" : "needs_review";
+  const decision: FactoryQueueDecision = isNeedsYou
+    ? {
+      bucket: "needs_you",
+      priority: disposition.reasonRank,
+      reasonKind,
+      reasonLabel: disposition.pill,
+    }
+    : {
+      bucket: "background",
+      priority: 4,
+      reasonLabel: disposition.pill,
+    };
+
+  const blast = summarizeFactoryBlastRadius({
+    changedFiles: localItem.git.changedFiles ?? [],
+    additions: localItem.git.dirtyAdditions,
+    deletions: localItem.git.dirtyDeletions,
+  });
+  const rollback: FactoryRollback = { kind: "clean_revert", label: "Local branch", reason: "No pull request opened yet" };
+  const fileGroups = groupFactoryChangedFiles([]);
+  const rollbackRisk = assessFactoryRollbackRisk({
+    title: row.title,
+    hasPr: false,
+    rollback,
+    blast,
+    fileGroups,
+    checks: "absent",
+    changedFiles: [],
+  });
+  const hostLabel = localItem.peer
+    ? formatFactoryHostLabel({
+      instanceId: localItem.peer.instanceId,
+      instanceLabel: localItem.peer.instanceLabel,
+    })
+    : undefined;
+
+  return {
+    id: `${projectKey}::${row.key}`,
+    projectKey,
+    projectLabel,
+    repositorySlug,
+    row,
+    localItem,
+    headOid: localItem.headOid,
+    baseRef: localItem.baseBranch || "main",
+    hasOwningThread: true,
+    isBot: false,
+    decision,
+    section,
+    reasonKind: isNeedsYou ? reasonKind : undefined,
+    reasonLine: disposition.reasonLine,
+    rollback,
+    rollbackRisk,
+    blast,
+    summary: disposition.reasonLine,
+    hasCustomSummary: false,
+    fileGroups,
+    ackFiles: [],
+    requiresAck: false,
+    // Local pre-PR threads must NEVER appear in Ready to land or Merge all ready.
+    canDirectMerge: false,
+    live: localItem.agentRunning,
+    hostLabel,
+    sortTimestamp: localItem.lastActivityAt,
+    batchItem: undefined,
+  };
+}
+
 function compareReady(a: FactoryQueueItem, b: FactoryQueueItem): number {
   if (a.sortTimestamp !== b.sortTimestamp) return a.sortTimestamp - b.sortTimestamp;
   const aNum = a.row.pr?.number ?? Number.MAX_SAFE_INTEGER;
@@ -653,8 +747,20 @@ export function effectiveQueueRuntimeEntry(
   return rt;
 }
 
+function comparePrePr(a: FactoryQueueItem, b: FactoryQueueItem): number {
+  const aPlan = a.localItem?.plan ?? [];
+  const bPlan = b.localItem?.plan ?? [];
+  const aDone = aPlan.filter((entry) => entry.status === "done" || entry.status === "skipped").length;
+  const bDone = bPlan.filter((entry) => entry.status === "done" || entry.status === "skipped").length;
+  const aProgress = aPlan.length > 0 ? aDone / aPlan.length : 0;
+  const bProgress = bPlan.length > 0 ? bDone / bPlan.length : 0;
+  if (aProgress !== bProgress) return bProgress - aProgress;
+  if (a.sortTimestamp !== b.sortTimestamp) return b.sortTimestamp - a.sortTimestamp;
+  return a.id.localeCompare(b.id);
+}
+
 /**
- * Partitions queue items into Ready to land, Needs you, and Background,
+ * Partitions queue items into Ready to land, Needs you, Pre-PR · local, and Background,
  * preserving tombstones in place so rows never jump under the operator's pointer.
  */
 export function partitionFactoryQueue(
@@ -665,6 +771,7 @@ export function partitionFactoryQueue(
 ): FactoryQueuePartition {
   const ready: FactoryQueueItem[] = [];
   const needs: FactoryQueueItem[] = [];
+  const prePr: FactoryQueueItem[] = [];
   const background: FactoryQueueItem[] = [];
   const batchInputs: FactoryBatchItem[] = [];
 
@@ -672,12 +779,14 @@ export function partitionFactoryQueue(
     const rt = effectiveQueueRuntimeEntry(item, runtime[item.id], now);
     const isTomb = isTombstonePhase(rt?.phase);
     // Keep tombstones in their section so rows never collapse under the pointer.
-    if (item.section === "ready") {
+    if (item.section === "ready" && !item.localItem) {
       ready.push(item);
       if (item.batchItem && !isTomb) batchInputs.push(item.batchItem);
     } else if (item.section === "needs_you") {
       needs.push(item);
       if (item.batchItem && !isTomb) batchInputs.push(item.batchItem);
+    } else if (item.section === "pre_pr") {
+      prePr.push(item);
     } else {
       background.push(item);
       if (item.batchItem && !isTomb) batchInputs.push(item.batchItem);
@@ -686,6 +795,7 @@ export function partitionFactoryQueue(
 
   ready.sort(compareReady);
   needs.sort(compareNeeds);
+  prePr.sort(comparePrePr);
 
   // Stabilize relative ordering across background refreshes when `pinnedOrder` is provided
   // so rows above the selected item never jump around mid-triage.
@@ -711,9 +821,10 @@ export function partitionFactoryQueue(
     };
     stabilize(ready, compareReady);
     stabilize(needs, compareNeeds);
+    stabilize(prePr, comparePrePr);
   }
 
-  const railOrder = [...ready, ...needs];
+  const railOrder = [...ready, ...needs, ...prePr];
   const draftItems = background
     .filter((item) => Boolean(item.row.pr?.draft))
     .sort((a, b) => b.sortTimestamp - a.sortTimestamp || compareReady(a, b));
@@ -724,6 +835,7 @@ export function partitionFactoryQueue(
   return {
     ready,
     needs,
+    prePr,
     background,
     draftItems,
     railOrder,

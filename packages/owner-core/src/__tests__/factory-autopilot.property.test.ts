@@ -139,6 +139,65 @@ agent_approval_counts = true
     expect(evalPolicyFile.requiredSeats).toBeGreaterThanOrEqual(1);
   });
 
+  it("parses [workflow] and [[workflow.steps]] from repo factory.toml with arbitrary step order", () => {
+    const toml = `
+[workflow]
+name = "Team PR Late · Bug Hunt"
+
+[[workflow.steps]]
+id = "commit"
+kind = "commit"
+label = "Commit"
+gate = "auto"
+auto_commit_idle_min = 15
+
+[[workflow.steps]]
+id = "review"
+kind = "review"
+label = "/review"
+badge = "Reviewed"
+gate = "auto"
+resolve_findings = true
+fix_rounds = 2
+
+[[workflow.steps]]
+id = "cat"
+kind = "prompt"
+label = "Cat Audit"
+badge = "Cat"
+gate = "pause"
+text = "Use [$model-based-bug-hunt](.agents/skills/model-based-bug-hunt/SKILL.md)."
+
+[[workflow.steps]]
+id = "rebase"
+kind = "rebase"
+label = "Rebase"
+badge = "Rebased"
+gate = "auto"
+
+[[workflow.steps]]
+id = "open_pr"
+kind = "open_pr"
+label = "Open PR"
+gate = "ask"
+draft = true
+`;
+    const { policy, warnings } = parseFactoryPolicy(toml, SOURCE);
+    expect(warnings).toEqual([]);
+    expect(policy.workflow?.name).toBe("Team PR Late · Bug Hunt");
+    expect(policy.workflow?.steps.map((step) => step.id)).toEqual(["commit", "review", "cat", "rebase", "open_pr"]);
+    expect(policy.workflow?.steps[0]).toMatchObject({ kind: "commit", autoCommitIdleMin: 15 });
+    expect(policy.workflow?.steps[1]).toMatchObject({ kind: "review", badge: "Reviewed", resolveFindings: true, fixRounds: 2 });
+    expect(policy.workflow?.steps[2]).toMatchObject({
+      kind: "prompt",
+      label: "Cat Audit",
+      badge: "Cat",
+      gate: "pause",
+      text: "Use [$model-based-bug-hunt](.agents/skills/model-based-bug-hunt/SKILL.md).",
+    });
+    expect(policy.workflow?.steps[4]).toMatchObject({ kind: "open_pr", gate: "ask", draft: true });
+  });
+
   it("uses stricter seat count when Jev is missing", () => {
     const policy = defaultFactoryPolicy(SOURCE);
     const missingLow = evaluateSeats({

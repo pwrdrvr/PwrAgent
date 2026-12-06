@@ -1,0 +1,1357 @@
+import type { AppServerBackendKind, ThreadGitWorkingState } from "./contracts/normalized-app-server";
+import type { FactoryAutopilotMode } from "./factory-autopilot";
+import { classifyFactoryChangedFileGroup } from "./factory-proof";
+
+export const FACTORY_WORKFLOW_STEP_KINDS = [
+  "commit",
+  "review",
+  "prompt",
+  "rebase",
+  "open_pr",
+] as const;
+export type FactoryWorkflowStepKind = (typeof FACTORY_WORKFLOW_STEP_KINDS)[number];
+
+export const FACTORY_WORKFLOW_GATES = ["auto", "pause", "ask"] as const;
+export type FactoryWorkflowGate = (typeof FACTORY_WORKFLOW_GATES)[number];
+
+export type FactoryWorkflowPromptWhen = "always" | "logic";
+export type FactoryPrMode = "early" | "late";
+
+export const MAX_FACTORY_WORKFLOW_NAME_LENGTH = 80;
+export const MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH = 40;
+export const MAX_FACTORY_WORKFLOW_BADGE_LENGTH = 18;
+export const MAX_FACTORY_PROMPT_TEXT_LENGTH = 16_000;
+export const DEFAULT_FACTORY_REVIEW_FIX_ROUNDS = 2;
+
+export interface FactoryWorkflowStep {
+  /** Stable identifier within a workflow; workflow runs key step records on this id. */
+  id: string;
+  kind: FactoryWorkflowStepKind;
+  label: string;
+  /** Optional completion badge (<= 18 chars) rendered on rows, cards, and drawers. */
+  badge?: string;
+  /** `"ask"` applies to `open_pr` (`Ask me first`). `"pause"` pauses Semi-auto after the step passes. */
+  gate: FactoryWorkflowGate;
+  /** Defaults to true. `commit` and `open_pr` are always enabled. */
+  enabled?: boolean;
+  /** `prompt` only: run on every branch or only when Logic files changed. */
+  when?: FactoryWorkflowPromptWhen;
+  /** `prompt` only: inline prompt text containing optional `[$skill](path)` mentions. */
+  text?: string;
+  /** `prompt` only: reusable prompt snippet id (exclusive with inline `text`). */
+  snippetId?: string;
+  /**
+   * `commit` only: optional idle minutes (5..60) before Semi-auto asks the thread to commit.
+   * `null` or `undefined` disables auto-commit (explicit opt-in).
+   */
+  autoCommitIdleMin?: number | null;
+  /** `review` only: whether Semi-auto automatically dispatches finding-fix rounds. */
+  resolveFindings?: boolean;
+  /** `review` only: maximum fix rounds (1..3, default 2). */
+  fixRounds?: number;
+  /** `open_pr` only: open the pull request as a draft. */
+  draft?: boolean;
+}
+
+export interface FactoryWorkflow {
+  id: string;
+  name: string;
+  builtin: boolean;
+  revision: number;
+  steps: FactoryWorkflowStep[];
+}
+
+export type FactoryPromptSnippetScope = "profile" | `directory:${string}`;
+
+export interface FactoryPromptSnippet {
+  id: string;
+  name: string;
+  scope: FactoryPromptSnippetScope;
+  text: string;
+  revision: number;
+}
+
+export interface FactoryProjectWorkflowAssignment {
+  workflowId: string;
+  override?: {
+    basedOnRevision: number;
+    steps: FactoryWorkflowStep[];
+  };
+}
+
+export interface FactoryWorkflowLibrarySnapshot {
+  workflows: FactoryWorkflow[];
+  snippets: FactoryPromptSnippet[];
+  assignments: Record<string, FactoryProjectWorkflowAssignment>;
+}
+
+export interface FactoryWorkflowCompletedStep {
+  stepId: string;
+  headOid: string;
+  patchIds?: string[];
+  badge?: string;
+  at: number;
+}
+
+export interface FactoryWorkflowRunningStep {
+  stepId: string;
+  startedAt: number;
+  turnId?: string;
+}
+
+export interface FactoryWorkflowResumedGate {
+  stepId: string;
+  headOid: string;
+  at: number;
+}
+
+export interface FactoryWorkflowLogEntry {
+  at: number;
+  stepId: string;
+  stepLabel: string;
+  event: "started" | "passed" | "failed" | "skipped" | "gate_resumed" | "note";
+  headOid?: string;
+  badge?: string;
+  detail?: string;
+}
+
+export interface FactoryWorkflowRun {
+  threadId: string;
+  backend: AppServerBackendKind;
+  workflowId: string;
+  done: FactoryWorkflowCompletedStep[];
+  running?: FactoryWorkflowRunningStep;
+  failed?: { stepId: string; headOid?: string; reason: string; at: number };
+  resumedGates: FactoryWorkflowResumedGate[];
+  heldUntil?: number;
+  log?: FactoryWorkflowLogEntry[];
+  updatedAt: number;
+}
+
+export type FactoryWorkflowStepPhase = "pre_pr" | "post_pr";
+
+export type FactoryPlannedStepStatus =
+  | "done"
+  | "current"
+  | "running"
+  | "blocked"
+  | "skipped"
+  | "pending";
+
+export interface FactoryPlannedStep {
+  step: FactoryWorkflowStep;
+  phase: FactoryWorkflowStepPhase;
+  status: FactoryPlannedStepStatus;
+  subLabel?: string;
+  blockedReason?: string;
+  stale?: boolean;
+  badgeApplied?: { label: string; stale: boolean; headOid: string };
+}
+
+export interface FactoryLocalBadge {
+  stepId: string;
+  stepLabel: string;
+  label: string;
+  stale: boolean;
+  headOid: string;
+}
+
+export type FactoryLocalDispositionLane = "needs_you" | "pre_pr";
+export type FactoryLocalPillKind = "blocked" | "decision" | "running" | "paused";
+
+export interface FactoryLocalDisposition {
+  lane: FactoryLocalDispositionLane;
+  reasonRank: 1 | 2;
+  pill: string;
+  pillKind: FactoryLocalPillKind;
+  reasonLine: string;
+  auto: boolean;
+  nextStep?: FactoryPlannedStep;
+  pausedAfter?: FactoryPlannedStep;
+}
+
+export interface FactoryLocalReviewState {
+  status: "none" | "running" | "open" | "clean";
+  open: number;
+  rounds: number;
+  headOid?: string;
+  reviewId?: string;
+  findings?: Array<{ id: string; title: string; priority?: number }>;
+}
+
+export interface FactoryLocalGitSummary {
+  dirtyFiles: number;
+  dirtyAdditions: number;
+  dirtyDeletions: number;
+  untrackedFiles: number;
+  unpushedCommits: number;
+  baseAheadCommitCount?: number;
+  baseBehindCommitCount?: number;
+  isBehindBase?: boolean;
+  rebaseInProgress?: boolean;
+  conflictedFiles?: string[];
+  changedFiles?: string[];
+}
+
+export interface FactoryLocalItem {
+  /** Stable row key (`thread:${backend}:${threadId}` or federated variant). */
+  key: `thread:${string}`;
+  projectKey: string;
+  projectLabel: string;
+  backend: AppServerBackendKind;
+  threadId: string;
+  threadRef: string;
+  title: string;
+  model?: string;
+  harnessLabel?: string;
+  peer?: { instanceId: string; instanceLabel: string; status?: string };
+  worktreePath?: string;
+  branch?: string;
+  detached: boolean;
+  baseBranch: string;
+  headOid?: string;
+  agentRunning: boolean;
+  lastTurnSummary?: string;
+  lastActivityAt: number;
+  idleSinceAt?: number;
+  snoozedUntil?: number;
+  git: FactoryLocalGitSummary;
+  review: FactoryLocalReviewState;
+  workflowId: string;
+  workflowName: string;
+  prMode: FactoryPrMode;
+  plan: FactoryPlannedStep[];
+  disposition: FactoryLocalDisposition;
+  badges: FactoryLocalBadge[];
+  run?: FactoryWorkflowRun;
+}
+
+export type FactorySkillOriginKind = "repo" | "user" | "builtin";
+
+export interface FactoryProjectSkillCatalogEntry {
+  harness: string;
+  name: string;
+  description?: string;
+  path?: string;
+  origin: FactorySkillOriginKind;
+  enabled?: boolean;
+  mentionOnly?: boolean;
+}
+
+export interface FactoryProjectSkill {
+  name: string;
+  description?: string;
+  /** Repo-relative path for repo skills, `~/`-prefixed for user skills, undefined for pathless built-ins. */
+  path?: string;
+  /** Absolute path when known, used for tooltip inspection. */
+  absolutePath?: string;
+  origin: FactorySkillOriginKind;
+  harnesses: string[];
+  allHarnesses: string[];
+  missingHarnesses: string[];
+  /** Count of distinct SKILL.md paths merged into this entry. */
+  sources: number;
+}
+
+export interface FactoryProjectSkillsResponse {
+  projectKey: string;
+  configuredHarnesses: string[];
+  skills: FactoryProjectSkill[];
+}
+
+export type FactoryAdvanceLocalStepOverrideKind =
+  | "open_pr_now"
+  | "skip"
+  | "continue_gate"
+  | "continue_without_fixing"
+  | "abort_rebase"
+  | "hold"
+  | "release_hold"
+  | "commit_only";
+
+export interface FactoryReadLocalItemsRequest {
+  projectKeys: string[];
+}
+
+export interface FactoryAdvanceLocalStepRequestPayload {
+  projectKey: string;
+  backend: AppServerBackendKind;
+  threadId: string;
+  stepId: string;
+  override?: FactoryAdvanceLocalStepOverrideKind;
+  commitMessage?: string;
+  branchName?: string;
+  draft?: boolean;
+}
+
+export interface FactoryAdvanceLocalStepResultPayload {
+  ok: true;
+  action: string;
+  prNumber?: number;
+  prUrl?: string;
+  commit?: string;
+  warnings?: string[];
+}
+
+export interface FactoryOpenLocalPrRequestPayload {
+  projectKey: string;
+  backend: AppServerBackendKind;
+  threadId: string;
+  draft?: boolean;
+  title?: string;
+  body?: string;
+  branchName?: string;
+  ignoreBehindBase?: boolean;
+}
+
+export interface FactoryOpenLocalPrResultPayload {
+  ok: true;
+  prNumber: number;
+  prUrl: string;
+  branch: string;
+  headOid: string;
+}
+
+export interface FactoryListProjectSkillsRequestPayload {
+  projectKey: string;
+}
+
+export const BUILTIN_PR_EARLY_WORKFLOW_ID = "pr-early";
+export const BUILTIN_PR_LATE_WORKFLOW_ID = "pr-late";
+
+export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
+  {
+    id: BUILTIN_PR_EARLY_WORKFLOW_ID,
+    name: "PR Early",
+    builtin: true,
+    revision: 1,
+    steps: [
+      {
+        id: "commit",
+        kind: "commit",
+        label: "Commit",
+        gate: "auto",
+        enabled: true,
+        autoCommitIdleMin: null,
+      },
+      {
+        id: "open_pr",
+        kind: "open_pr",
+        label: "Open PR",
+        gate: "ask",
+        enabled: true,
+        draft: false,
+      },
+    ],
+  },
+  {
+    id: BUILTIN_PR_LATE_WORKFLOW_ID,
+    name: "PR Late (Standard)",
+    builtin: true,
+    revision: 1,
+    steps: [
+      {
+        id: "commit",
+        kind: "commit",
+        label: "Commit",
+        gate: "auto",
+        enabled: true,
+        autoCommitIdleMin: null,
+      },
+      {
+        id: "review",
+        kind: "review",
+        label: "/review",
+        badge: "Reviewed",
+        gate: "auto",
+        enabled: true,
+        resolveFindings: true,
+        fixRounds: DEFAULT_FACTORY_REVIEW_FIX_ROUNDS,
+      },
+      {
+        id: "rebase",
+        kind: "rebase",
+        label: "Rebase",
+        badge: "Rebased",
+        gate: "auto",
+        enabled: true,
+      },
+      {
+        id: "open_pr",
+        kind: "open_pr",
+        label: "Open PR",
+        gate: "ask",
+        enabled: true,
+        draft: false,
+      },
+    ],
+  },
+];
+
+export function cloneFactoryWorkflowStep(step: FactoryWorkflowStep): FactoryWorkflowStep {
+  return { ...step };
+}
+
+export function cloneFactoryWorkflow(workflow: FactoryWorkflow): FactoryWorkflow {
+  return {
+    ...workflow,
+    steps: workflow.steps.map(cloneFactoryWorkflowStep),
+  };
+}
+
+export function isStepEnabled(step: FactoryWorkflowStep): boolean {
+  if (step.kind === "commit" || step.kind === "open_pr") return true;
+  return step.enabled !== false;
+}
+
+/**
+ * Normalizes a workflow's step list: ensures `commit` is first and one `open_pr`
+ * step exists somewhere after `commit`. Every other step (`review`, `prompt`,
+ * `rebase`) may be placed before `open_pr` (pre-PR) OR after `open_pr` (post-PR).
+ */
+export function normalizeWorkflowSteps(steps: readonly FactoryWorkflowStep[]): FactoryWorkflowStep[] {
+  const seenIds = new Set<string>();
+  const normalized: FactoryWorkflowStep[] = [];
+  let commitStep: FactoryWorkflowStep | undefined;
+  let openPrFound = false;
+
+  for (const raw of steps) {
+    const id = raw.id.trim();
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const label = raw.label.trim().slice(0, MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH) || defaultStepLabel(raw.kind);
+    const badge = raw.badge?.trim().slice(0, MAX_FACTORY_WORKFLOW_BADGE_LENGTH) || undefined;
+    const step: FactoryWorkflowStep = {
+      ...raw,
+      id,
+      label,
+      ...(badge ? { badge } : { badge: undefined }),
+      enabled: raw.kind === "commit" || raw.kind === "open_pr" ? true : raw.enabled !== false,
+      gate: raw.kind === "open_pr"
+        ? (raw.gate === "auto" ? "auto" : "ask")
+        : (raw.gate === "pause" ? "pause" : "auto"),
+    };
+    if (step.kind === "commit") {
+      if (!commitStep) commitStep = step;
+      continue;
+    }
+    if (step.kind === "open_pr") {
+      if (openPrFound) continue;
+      openPrFound = true;
+    }
+    normalized.push(step);
+  }
+
+  const head: FactoryWorkflowStep = commitStep ?? {
+    id: "commit",
+    kind: "commit",
+    label: "Commit",
+    gate: "auto",
+    enabled: true,
+    autoCommitIdleMin: null,
+  };
+  if (!openPrFound) {
+    normalized.push({
+      id: "open_pr",
+      kind: "open_pr",
+      label: "Open PR",
+      gate: "ask",
+      enabled: true,
+      draft: false,
+    });
+  }
+  return [head, ...normalized];
+}
+
+export function defaultStepLabel(kind: FactoryWorkflowStepKind): string {
+  switch (kind) {
+    case "commit": return "Commit";
+    case "review": return "/review";
+    case "prompt": return "Custom prompt";
+    case "rebase": return "Rebase";
+    case "open_pr": return "Open PR";
+  }
+}
+
+/**
+ * Derives PR mode from step order: a workflow is `"late"` when any enabled
+ * `review`, `prompt`, or `rebase` step sits before `open_pr`; otherwise `"early"`.
+ */
+export function factoryPrModeOf(steps: readonly FactoryWorkflowStep[]): FactoryPrMode {
+  for (const step of steps) {
+    if (step.kind === "open_pr") return "early";
+    if (step.kind === "commit") continue;
+    if (isStepEnabled(step)) return "late";
+  }
+  return "early";
+}
+
+export function partitionWorkflowStepsByPhase(steps: readonly FactoryWorkflowStep[]): {
+  prePr: FactoryWorkflowStep[];
+  postPr: FactoryWorkflowStep[];
+} {
+  const prePr: FactoryWorkflowStep[] = [];
+  const postPr: FactoryWorkflowStep[] = [];
+  let seenOpenPr = false;
+  for (const step of steps) {
+    if (!seenOpenPr) {
+      prePr.push(step);
+      if (step.kind === "open_pr") seenOpenPr = true;
+    } else {
+      postPr.push(step);
+    }
+  }
+  return { prePr, postPr };
+}
+
+export function allFactoryWorkflows(customWorkflows: readonly FactoryWorkflow[] = []): FactoryWorkflow[] {
+  const byId = new Map<string, FactoryWorkflow>();
+  for (const builtin of BUILTIN_FACTORY_WORKFLOWS) {
+    byId.set(builtin.id, cloneFactoryWorkflow(builtin));
+  }
+  for (const custom of customWorkflows) {
+    if (!custom.id || byId.has(custom.id)) continue;
+    byId.set(custom.id, {
+      ...custom,
+      builtin: false,
+      steps: normalizeWorkflowSteps(custom.steps),
+    });
+  }
+  return [...byId.values()];
+}
+
+export interface ResolvedProjectWorkflow {
+  workflowId: string;
+  workflowName: string;
+  source: "builtin" | "library" | "customized" | "repo";
+  prMode: FactoryPrMode;
+  steps: FactoryWorkflowStep[];
+  libraryChangedSinceOverride: boolean;
+  baseWorkflow?: FactoryWorkflow;
+}
+
+export function resolveEffectiveProjectWorkflow(
+  projectKey: string,
+  library: FactoryWorkflowLibrarySnapshot,
+  repoWorkflow?: { name?: string; steps: FactoryWorkflowStep[] },
+): ResolvedProjectWorkflow {
+  if (repoWorkflow && repoWorkflow.steps.length > 0) {
+    const steps = normalizeWorkflowSteps(repoWorkflow.steps);
+    return {
+      workflowId: "repo",
+      workflowName: repoWorkflow.name?.trim() || "Repo workflow",
+      source: "repo",
+      prMode: factoryPrModeOf(steps),
+      steps,
+      libraryChangedSinceOverride: false,
+    };
+  }
+  const workflows = allFactoryWorkflows(library.workflows);
+  const assignment = library.assignments[projectKey];
+  const assignedId = assignment?.workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID;
+  const base = workflows.find((candidate) => candidate.id === assignedId)
+    ?? workflows.find((candidate) => candidate.id === BUILTIN_PR_EARLY_WORKFLOW_ID)!;
+
+  if (assignment?.override && assignment.override.steps.length > 0) {
+    const steps = normalizeWorkflowSteps(assignment.override.steps);
+    return {
+      workflowId: base.id,
+      workflowName: base.name,
+      source: "customized",
+      prMode: factoryPrModeOf(steps),
+      steps,
+      libraryChangedSinceOverride: base.revision > assignment.override.basedOnRevision,
+      baseWorkflow: base,
+    };
+  }
+  const steps = normalizeWorkflowSteps(base.steps);
+  return {
+    workflowId: base.id,
+    workflowName: base.name,
+    source: base.builtin ? "builtin" : "library",
+    prMode: factoryPrModeOf(steps),
+    steps,
+    libraryChangedSinceOverride: false,
+    baseWorkflow: base,
+  };
+}
+
+export function resolvePromptSnippet(
+  snippetId: string,
+  projectKey: string,
+  snippets: readonly FactoryPromptSnippet[],
+): FactoryPromptSnippet | undefined {
+  const projectMatch = snippets.find((snippet) => snippet.id === snippetId && snippet.scope === projectKey);
+  if (projectMatch) return projectMatch;
+  return snippets.find((snippet) => snippet.id === snippetId && snippet.scope === "profile");
+}
+
+export interface ResolvedStepPrompt {
+  text: string;
+  source: "inline" | "snippet_project" | "snippet_profile" | "snippet_missing";
+  snippetName?: string;
+  overridesProfile?: boolean;
+}
+
+export function resolveStepPromptText(
+  step: FactoryWorkflowStep,
+  projectKey: string,
+  snippets: readonly FactoryPromptSnippet[],
+): ResolvedStepPrompt {
+  if (step.snippetId) {
+    const projectMatch = snippets.find((snippet) => snippet.id === step.snippetId && snippet.scope === projectKey);
+    const profileMatch = snippets.find((snippet) => snippet.id === step.snippetId && snippet.scope === "profile");
+    if (projectMatch) {
+      return {
+        text: projectMatch.text,
+        source: "snippet_project",
+        snippetName: projectMatch.name,
+        overridesProfile: Boolean(profileMatch),
+      };
+    }
+    if (profileMatch) {
+      return {
+        text: profileMatch.text,
+        source: "snippet_profile",
+        snippetName: profileMatch.name,
+      };
+    }
+    return {
+      text: step.text ?? "",
+      source: "snippet_missing",
+    };
+  }
+  return {
+    text: step.text ?? "",
+    source: "inline",
+  };
+}
+
+export interface LocalThreadInclusionInput {
+  projectKey?: string;
+  archivedAt?: number;
+  settledAt?: number;
+  hasGitDirectory: boolean;
+  hasOpenPr: boolean;
+  gitWorkingState?: Pick<
+    ThreadGitWorkingState,
+    "dirtyFiles" | "untrackedFiles" | "baseAheadCommitCount" | "unpushedCommits"
+  >;
+}
+
+/**
+ * Pure rule (§1) for whether a PwrAgent thread enters Factory as a local item.
+ */
+export function isFactoryLocalThread(
+  input: LocalThreadInclusionInput,
+  trackedProjectKeys: ReadonlySet<string>,
+): boolean {
+  if (!input.projectKey || !trackedProjectKeys.has(input.projectKey)) return false;
+  if (input.archivedAt !== undefined || input.settledAt !== undefined) return false;
+  if (!input.hasGitDirectory) return false;
+  if (input.hasOpenPr) return false;
+  const git = input.gitWorkingState;
+  if (!git) return false;
+  const dirty = (git.dirtyFiles ?? 0) + (git.untrackedFiles ?? 0);
+  const ahead = git.baseAheadCommitCount ?? 0;
+  const unpushed = git.unpushedCommits ?? 0;
+  return dirty > 0 || ahead > 0 || unpushed > 0;
+}
+
+export interface LocalPlanThreadInput {
+  headOid?: string;
+  agentRunning: boolean;
+  git: FactoryLocalGitSummary;
+  review: FactoryLocalReviewState;
+  changedFiles?: readonly string[];
+}
+
+function isWorkingTreeClean(git: FactoryLocalGitSummary): boolean {
+  return (git.dirtyFiles ?? 0) + (git.untrackedFiles ?? 0) === 0;
+}
+
+function hasLogicChangedFiles(files: readonly string[] | undefined): boolean {
+  if (!files || files.length === 0) return true;
+  return files.some((file) => classifyFactoryChangedFileGroup(file) === "Logic");
+}
+
+function normalizedOid(oid: string | undefined): string | undefined {
+  const trimmed = oid?.trim().toLowerCase();
+  return trimmed || undefined;
+}
+
+function findDoneRecord(
+  run: FactoryWorkflowRun | undefined,
+  stepId: string,
+): FactoryWorkflowCompletedStep | undefined {
+  return run?.done.find((entry) => entry.stepId === stepId);
+}
+
+function hasResumedGate(
+  run: FactoryWorkflowRun | undefined,
+  stepId: string,
+  headOid: string | undefined,
+): boolean {
+  const head = normalizedOid(headOid);
+  if (!head || !run) return false;
+  return run.resumedGates.some((entry) => entry.stepId === stepId && normalizedOid(entry.headOid) === head);
+}
+
+/**
+ * Computes step plan + badges for a local thread's pre-PR workflow steps (commit through open_pr).
+ * Guarantees:
+ * - No step after a non-done, non-skipped step is ever `done`.
+ * - At most one step is the active next step (first step neither `done` nor `skipped`).
+ * - A badge is fresh iff its recorded headOid equals current HEAD and the working tree is clean.
+ */
+export function deriveLocalPrePrPlan(
+  thread: LocalPlanThreadInput,
+  allSteps: readonly FactoryWorkflowStep[],
+  run?: FactoryWorkflowRun,
+): { plan: FactoryPlannedStep[]; badges: FactoryLocalBadge[] } {
+  const { prePr } = partitionWorkflowStepsByPhase(normalizeWorkflowSteps(allSteps));
+  const enabledSteps = prePr.filter(isStepEnabled);
+  const clean = isWorkingTreeClean(thread.git);
+  const head = normalizedOid(thread.headOid);
+  const ahead = (thread.git.baseAheadCommitCount ?? 0) > 0 || (thread.git.unpushedCommits ?? 0) > 0;
+  const behind = thread.git.baseBehindCommitCount ?? (thread.git.isBehindBase ? 1 : 0);
+  const changedFiles = thread.changedFiles ?? thread.git.changedFiles;
+
+  const plan: FactoryPlannedStep[] = [];
+  const badges: FactoryLocalBadge[] = [];
+  let prevDone = true;
+
+  for (const step of enabledSteps) {
+    const doneRecord = findDoneRecord(run, step.id);
+    const doneAtCurrentHead = Boolean(
+      doneRecord && head && normalizedOid(doneRecord.headOid) === head && clean,
+    );
+    const badgeLabel = step.badge?.trim() || doneRecord?.badge?.trim();
+    if (doneRecord && badgeLabel) {
+      badges.push({
+        stepId: step.id,
+        stepLabel: step.label,
+        label: badgeLabel,
+        stale: !doneAtCurrentHead,
+        headOid: doneRecord.headOid,
+      });
+    }
+
+    if (!prevDone) {
+      const stale = Boolean(doneRecord && !doneAtCurrentHead);
+      plan.push({
+        step,
+        phase: "pre_pr",
+        status: "pending",
+        ...(stale ? { subLabel: "Re-run · new work", stale: true } : {}),
+      });
+      continue;
+    }
+
+    let status: FactoryPlannedStepStatus = "current";
+    let subLabel: string | undefined;
+    let blockedReason: string | undefined;
+
+    switch (step.kind) {
+      case "commit": {
+        if (clean && ahead) {
+          status = "done";
+          subLabel = `↑${thread.git.baseAheadCommitCount ?? thread.git.unpushedCommits}`;
+        } else if (thread.agentRunning || run?.running?.stepId === step.id) {
+          status = "running";
+          subLabel = "Agent working";
+        } else {
+          status = "current";
+          const totalDirty = (thread.git.dirtyFiles ?? 0) + (thread.git.untrackedFiles ?? 0);
+          subLabel = totalDirty > 0 ? `${totalDirty} uncommitted` : "Uncommitted";
+        }
+        break;
+      }
+      case "review": {
+        const reviewHead = normalizedOid(thread.review.headOid);
+        const reviewCleanAtHead = thread.review.status === "clean"
+          && clean
+          && Boolean(head && reviewHead && reviewHead === head);
+        const maxRounds = Math.max(1, Math.min(3, step.fixRounds ?? DEFAULT_FACTORY_REVIEW_FIX_ROUNDS));
+        if (doneAtCurrentHead || reviewCleanAtHead) {
+          status = "done";
+          subLabel = "0 open";
+        } else if (thread.review.status === "running" || run?.running?.stepId === step.id) {
+          status = "running";
+          subLabel = "Reviewing";
+        } else if (thread.review.status === "open" && thread.review.open > 0) {
+          const outOfRounds = step.resolveFindings === false || thread.review.rounds >= maxRounds;
+          if (outOfRounds) {
+            status = "blocked";
+            blockedReason = `${thread.review.open} open ${thread.review.open === 1 ? "finding" : "findings"}`;
+            subLabel = blockedReason;
+          } else {
+            status = "current";
+            subLabel = `${thread.review.open} ${thread.review.open === 1 ? "finding" : "findings"}`;
+          }
+        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+          status = "blocked";
+          blockedReason = run.failed.reason;
+          subLabel = "Review failed";
+        } else {
+          status = "current";
+          subLabel = doneRecord ? "Re-run · new work" : "Not run";
+        }
+        break;
+      }
+      case "prompt": {
+        if (step.when === "logic" && !hasLogicChangedFiles(changedFiles)) {
+          status = "skipped";
+          subLabel = "No Logic changes";
+        } else if (doneAtCurrentHead) {
+          status = "done";
+          subLabel = badgeLabel ?? "Passed";
+        } else if (run?.running?.stepId === step.id) {
+          status = "running";
+          subLabel = "Running";
+        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+          status = "blocked";
+          blockedReason = run.failed.reason;
+          subLabel = "Step failed";
+        } else {
+          status = "current";
+          subLabel = doneRecord ? "Re-run · new work" : undefined;
+        }
+        break;
+      }
+      case "rebase": {
+        if (thread.git.conflictedFiles && thread.git.conflictedFiles.length > 0) {
+          status = "blocked";
+          blockedReason = `${thread.git.conflictedFiles.length} ${thread.git.conflictedFiles.length === 1 ? "conflict" : "conflicts"}`;
+          subLabel = blockedReason;
+        } else if (thread.git.rebaseInProgress || run?.running?.stepId === step.id) {
+          status = "running";
+          subLabel = "Rebasing";
+        } else if (behind === 0) {
+          status = "skipped";
+          subLabel = "Up to date";
+        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+          status = "blocked";
+          blockedReason = run.failed.reason;
+          subLabel = "Conflicts";
+        } else {
+          status = "current";
+          subLabel = `↓${behind} behind`;
+        }
+        break;
+      }
+      case "open_pr": {
+        if (run?.running?.stepId === step.id) {
+          status = "running";
+          subLabel = "Opening PR";
+        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+          status = "blocked";
+          blockedReason = run.failed.reason;
+          subLabel = "Push failed";
+        } else {
+          status = "current";
+          subLabel = step.draft ? "Draft PR" : "Ready";
+        }
+        break;
+      }
+    }
+
+    const badgeApplied = status === "done" && badgeLabel && (doneRecord?.headOid || head)
+      ? { label: badgeLabel, stale: false, headOid: doneRecord?.headOid ?? head! }
+      : undefined;
+
+    plan.push({
+      step,
+      phase: "pre_pr",
+      status,
+      ...(subLabel ? { subLabel } : {}),
+      ...(blockedReason ? { blockedReason } : {}),
+      ...(doneRecord && !doneAtCurrentHead ? { stale: true } : {}),
+      ...(badgeApplied ? { badgeApplied } : {}),
+    });
+
+    if (status !== "done" && status !== "skipped") {
+      prevDone = false;
+    }
+  }
+
+  // Ensure badges for a review that passed via ThreadReview without a run record also appear.
+  for (const planned of plan) {
+    if (planned.badgeApplied && !badges.some((b) => b.stepId === planned.step.id)) {
+      badges.push({
+        stepId: planned.step.id,
+        stepLabel: planned.step.label,
+        label: planned.badgeApplied.label,
+        stale: false,
+        headOid: planned.badgeApplied.headOid,
+      });
+    }
+  }
+
+  return { plan, badges };
+}
+
+/**
+ * Computes post-PR workflow steps (any enabled steps configured AFTER `open_pr`).
+ * Enables PR Early workflows to run `/review` and arbitrary custom prompts (Cat -> Dog -> Frog)
+ * on PRs with an owning thread.
+ */
+export function derivePostPrWorkflowPlan(
+  input: {
+    headOid?: string;
+    agentRunning: boolean;
+    review: FactoryLocalReviewState;
+    changedFiles?: readonly string[];
+    behindBase?: number;
+    hasConflicts?: boolean;
+  },
+  allSteps: readonly FactoryWorkflowStep[],
+  run?: FactoryWorkflowRun,
+): { plan: FactoryPlannedStep[]; badges: FactoryLocalBadge[] } {
+  const { postPr } = partitionWorkflowStepsByPhase(normalizeWorkflowSteps(allSteps));
+  const enabledSteps = postPr.filter(isStepEnabled);
+  if (enabledSteps.length === 0) return { plan: [], badges: [] };
+
+  const head = normalizedOid(input.headOid);
+  const plan: FactoryPlannedStep[] = [];
+  const badges: FactoryLocalBadge[] = [];
+  let prevDone = true;
+
+  for (const step of enabledSteps) {
+    const doneRecord = findDoneRecord(run, step.id);
+    const doneAtCurrentHead = Boolean(doneRecord && head && normalizedOid(doneRecord.headOid) === head);
+    const badgeLabel = step.badge?.trim() || doneRecord?.badge?.trim();
+    if (doneRecord && badgeLabel) {
+      badges.push({
+        stepId: step.id,
+        stepLabel: step.label,
+        label: badgeLabel,
+        stale: !doneAtCurrentHead,
+        headOid: doneRecord.headOid,
+      });
+    }
+
+    if (!prevDone) {
+      plan.push({
+        step,
+        phase: "post_pr",
+        status: "pending",
+        ...(doneRecord && !doneAtCurrentHead ? { subLabel: "Re-run · new head", stale: true } : {}),
+      });
+      continue;
+    }
+
+    let status: FactoryPlannedStepStatus = "current";
+    let subLabel: string | undefined;
+    let blockedReason: string | undefined;
+
+    if (step.kind === "review") {
+      const reviewHead = normalizedOid(input.review.headOid);
+      const reviewCleanAtHead = input.review.status === "clean"
+        && Boolean(head && reviewHead && reviewHead === head);
+      const maxRounds = Math.max(1, Math.min(3, step.fixRounds ?? DEFAULT_FACTORY_REVIEW_FIX_ROUNDS));
+      if (doneAtCurrentHead || reviewCleanAtHead) {
+        status = "done";
+        subLabel = "0 open";
+      } else if (input.review.status === "running" || run?.running?.stepId === step.id) {
+        status = "running";
+        subLabel = "Reviewing";
+      } else if (input.review.status === "open" && input.review.open > 0) {
+        if (step.resolveFindings === false || input.review.rounds >= maxRounds) {
+          status = "blocked";
+          blockedReason = `${input.review.open} open ${input.review.open === 1 ? "finding" : "findings"}`;
+          subLabel = blockedReason;
+        } else {
+          status = "current";
+          subLabel = `${input.review.open} ${input.review.open === 1 ? "finding" : "findings"}`;
+        }
+      } else {
+        status = "current";
+        subLabel = "Not run";
+      }
+    } else if (step.kind === "prompt") {
+      if (step.when === "logic" && !hasLogicChangedFiles(input.changedFiles)) {
+        status = "skipped";
+        subLabel = "No Logic changes";
+      } else if (doneAtCurrentHead) {
+        status = "done";
+        subLabel = badgeLabel ?? "Passed";
+      } else if (run?.running?.stepId === step.id) {
+        status = "running";
+        subLabel = "Running";
+      } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        status = "blocked";
+        blockedReason = run.failed.reason;
+        subLabel = "Step failed";
+      } else {
+        status = "current";
+      }
+    } else if (step.kind === "rebase") {
+      if (input.hasConflicts) {
+        status = "blocked";
+        blockedReason = "Merge conflicts";
+        subLabel = "Conflicts";
+      } else if (run?.running?.stepId === step.id) {
+        status = "running";
+        subLabel = "Rebasing";
+      } else if ((input.behindBase ?? 0) === 0) {
+        status = "skipped";
+        subLabel = "Up to date";
+      } else {
+        status = "current";
+        subLabel = `↓${input.behindBase} behind`;
+      }
+    }
+
+    plan.push({
+      step,
+      phase: "post_pr",
+      status,
+      ...(subLabel ? { subLabel } : {}),
+      ...(blockedReason ? { blockedReason } : {}),
+      ...(doneRecord && !doneAtCurrentHead ? { stale: true } : {}),
+    });
+
+    if (status !== "done" && status !== "skipped") {
+      prevDone = false;
+    }
+  }
+
+  return { plan, badges };
+}
+
+function runningPillForStep(step: FactoryWorkflowStep): string {
+  switch (step.kind) {
+    case "commit": return "Agent working";
+    case "review": return "Reviewing";
+    case "prompt": return step.label;
+    case "rebase": return "Rebasing";
+    case "open_pr": return "Opening PR";
+  }
+}
+
+function decisionPillForStep(step: FactoryWorkflowStep): string {
+  switch (step.kind) {
+    case "commit": return "Uncommitted";
+    case "review": return "Run /review";
+    case "prompt": return step.label;
+    case "rebase": return "Rebase";
+    case "open_pr": return "Open PR";
+  }
+}
+
+export function disposeLocalThread(params: {
+  plan: readonly FactoryPlannedStep[];
+  autopilotMode: FactoryAutopilotMode;
+  headOid?: string;
+  agentRunning: boolean;
+  idleSinceAt?: number;
+  now?: number;
+  run?: FactoryWorkflowRun;
+}): FactoryLocalDisposition {
+  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run } = params;
+  const now = params.now ?? Date.now();
+  const nextStep = plan.find((entry) => entry.status !== "done" && entry.status !== "skipped");
+  if (!nextStep) {
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: "Open PR",
+      pillKind: "decision",
+      reasonLine: "All pre-PR steps passed",
+      auto: false,
+    };
+  }
+
+  // 1. Running step (or active agent turn) stays in Pre-PR background.
+  if (nextStep.status === "running" || agentRunning) {
+    const pill = nextStep.status === "running" ? runningPillForStep(nextStep.step) : "Agent working";
+    return {
+      lane: "pre_pr",
+      reasonRank: 2,
+      pill,
+      pillKind: "running",
+      reasonLine: nextStep.subLabel || pill,
+      auto: false,
+      nextStep,
+    };
+  }
+
+  // 2. Blocked step always needs the operator at rank 1.
+  if (nextStep.status === "blocked") {
+    const pill = nextStep.step.kind === "rebase"
+      ? "Conflicts"
+      : nextStep.step.kind === "review"
+        ? (nextStep.subLabel || "Findings")
+        : "Blocked";
+    return {
+      lane: "needs_you",
+      reasonRank: 1,
+      pill,
+      pillKind: "blocked",
+      reasonLine: nextStep.blockedReason || nextStep.subLabel || "Needs attention",
+      auto: false,
+      nextStep,
+    };
+  }
+
+  const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
+  const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
+
+  // 3. Check if the last done step before `nextStep` has a `pause` gate unresumed for this head.
+  const nextIndex = plan.indexOf(nextStep);
+  let lastDoneBefore: FactoryPlannedStep | undefined;
+  for (let i = nextIndex - 1; i >= 0; i--) {
+    if (plan[i]!.status === "done") {
+      lastDoneBefore = plan[i];
+      break;
+    }
+  }
+  if (
+    isSemiAuto
+    && !isHeld
+    && lastDoneBefore
+    && lastDoneBefore.step.gate === "pause"
+    && !hasResumedGate(run, lastDoneBefore.step.id, headOid)
+  ) {
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: "Paused",
+      pillKind: "paused",
+      reasonLine: `Paused after ${lastDoneBefore.step.label} · next: ${nextStep.step.label}`,
+      auto: false,
+      nextStep,
+      pausedAfter: lastDoneBefore,
+    };
+  }
+
+  // 4. Semi-auto auto-advance check (never when Off, Observe, held, or open_pr ask gate).
+  if (isSemiAuto && !isHeld) {
+    const step = nextStep.step;
+    let canAuto = false;
+    if (step.kind === "commit") {
+      const idleMin = step.autoCommitIdleMin;
+      if (typeof idleMin === "number" && idleMin >= 5 && idleSinceAt !== undefined) {
+        canAuto = now - idleSinceAt >= idleMin * 60_000;
+      }
+    } else if (step.kind === "open_pr") {
+      canAuto = step.gate === "auto";
+    } else {
+      canAuto = true;
+    }
+
+    if (canAuto) {
+      return {
+        lane: "pre_pr",
+        reasonRank: 2,
+        pill: step.label,
+        pillKind: "decision",
+        reasonLine: `Semi-auto queued · ${step.label}`,
+        auto: true,
+        nextStep,
+      };
+    }
+  }
+
+  // 5. Waiting on operator.
+  const pill = decisionPillForStep(nextStep.step);
+  return {
+    lane: "needs_you",
+    reasonRank: 2,
+    pill,
+    pillKind: "decision",
+    reasonLine: nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
+    auto: false,
+    nextStep,
+  };
+}
+
+/**
+ * Lists any remaining enabled pre-PR steps that would be skipped by `Open PR now`,
+ * and flags which of them carry a `pause` gate (requiring operator confirmation).
+ */
+export function inspectOpenPrNowOverride(plan: readonly FactoryPlannedStep[]): {
+  skippedSteps: FactoryPlannedStep[];
+  skippedPauseGates: FactoryPlannedStep[];
+  requiresConfirmation: boolean;
+} {
+  const skippedSteps = plan.filter(
+    (entry) => entry.phase === "pre_pr"
+      && entry.step.kind !== "commit"
+      && entry.step.kind !== "open_pr"
+      && entry.status !== "done"
+      && entry.status !== "skipped",
+  );
+  const skippedPauseGates = skippedSteps.filter((entry) => entry.step.gate === "pause");
+  return {
+    skippedSteps,
+    skippedPauseGates,
+    requiresConfirmation: skippedPauseGates.length > 0,
+  };
+}
+
+/**
+ * Carries completed step records across a rebase when every commit's `git patch-id --stable`
+ * matches 1:1 (order-preserved). Any mismatch leaves the records on their old head so they
+ * render as stale (`↻`) and re-run.
+ */
+export function carryBadgesAcrossRebase(
+  done: readonly FactoryWorkflowCompletedStep[],
+  oldHeadOid: string,
+  newHeadOid: string,
+  oldPatchIds: readonly string[],
+  newPatchIds: readonly string[],
+): FactoryWorkflowCompletedStep[] {
+  const oldHead = normalizedOid(oldHeadOid);
+  const newHead = normalizedOid(newHeadOid);
+  if (!oldHead || !newHead || oldHead === newHead) return [...done];
+  if (oldPatchIds.length === 0 || oldPatchIds.length !== newPatchIds.length) return [...done];
+  for (let i = 0; i < oldPatchIds.length; i++) {
+    if (!oldPatchIds[i] || oldPatchIds[i] !== newPatchIds[i]) return [...done];
+  }
+  return done.map((entry) =>
+    normalizedOid(entry.headOid) === oldHead
+      ? { ...entry, headOid: newHead, patchIds: [...newPatchIds] }
+      : entry,
+  );
+}
+
+/** Formats passed fresh badges as a concise markdown checklist line for PR descriptions. */
+export function formatWorkflowBadgeChecklist(
+  badges: readonly FactoryLocalBadge[],
+  headOid?: string,
+): string | undefined {
+  const fresh = badges.filter((badge) => !badge.stale);
+  if (fresh.length === 0) return undefined;
+  const names = [...new Set(fresh.map((badge) => badge.label))];
+  const shortHead = headOid ? ` at \`${headOid.slice(0, 7)}\`` : "";
+  return `- [x] ${names.join(" · ")}${shortHead}`;
+}
+
+const ORIGIN_PRIORITY: Record<FactorySkillOriginKind, number> = {
+  repo: 0,
+  user: 1,
+  builtin: 2,
+};
+
+/**
+ * De-duplicates skills across configured harnesses + direct repo scan.
+ * Keyed case-insensitively by skill name; prefers repo > user > builtin path.
+ */
+export function dedupeProjectSkills(
+  entries: readonly FactoryProjectSkillCatalogEntry[],
+  configuredHarnesses: readonly string[],
+): FactoryProjectSkill[] {
+  const allHarnesses = [...new Set(configuredHarnesses.filter(Boolean))];
+  const byKey = new Map<string, {
+    name: string;
+    description?: string;
+    path?: string;
+    absolutePath?: string;
+    origin: FactorySkillOriginKind;
+    harnesses: Set<string>;
+    distinctPaths: Set<string>;
+  }>();
+
+  for (const entry of entries) {
+    if (entry.enabled === false) continue;
+    const trimmedName = entry.name.trim();
+    if (!trimmedName) continue;
+    const key = trimmedName.toLowerCase();
+    const existing = byKey.get(key);
+    const normalizedPath = entry.path?.trim() || undefined;
+    if (!existing) {
+      const harnesses = new Set<string>();
+      if (entry.harness) harnesses.add(entry.harness);
+      const distinctPaths = new Set<string>();
+      if (normalizedPath) distinctPaths.add(normalizedPath);
+      byKey.set(key, {
+        name: trimmedName,
+        ...(entry.description?.trim() ? { description: entry.description.trim() } : {}),
+        ...(normalizedPath ? { path: normalizedPath, absolutePath: normalizedPath } : {}),
+        origin: entry.origin,
+        harnesses,
+        distinctPaths,
+      });
+      continue;
+    }
+
+    if (entry.harness) existing.harnesses.add(entry.harness);
+    if (normalizedPath) existing.distinctPaths.add(normalizedPath);
+    if (!existing.description && entry.description?.trim()) {
+      existing.description = entry.description.trim();
+    }
+    const betterOrigin = ORIGIN_PRIORITY[entry.origin] < ORIGIN_PRIORITY[existing.origin];
+    const fillMissingPath = !existing.path && Boolean(normalizedPath);
+    if (betterOrigin || fillMissingPath) {
+      existing.origin = betterOrigin ? entry.origin : existing.origin;
+      if (normalizedPath) {
+        existing.path = normalizedPath;
+        existing.absolutePath = normalizedPath;
+      }
+      if (entry.description?.trim()) existing.description = entry.description.trim();
+    }
+  }
+
+  return [...byKey.values()]
+    .map((item) => {
+      const harnesses = allHarnesses.length > 0
+        ? allHarnesses.filter((h) => item.harnesses.has(h) || item.origin === "repo")
+        : [...item.harnesses].sort();
+      const harnessSet = new Set(harnesses);
+      const missingHarnesses = allHarnesses.filter((h) => !harnessSet.has(h));
+      return {
+        name: item.name,
+        ...(item.description ? { description: item.description } : {}),
+        ...(item.path ? { path: item.path } : {}),
+        ...(item.absolutePath ? { absolutePath: item.absolutePath } : {}),
+        origin: item.origin,
+        harnesses,
+        allHarnesses,
+        missingHarnesses,
+        sources: Math.max(1, item.distinctPaths.size),
+      };
+    })
+    .sort((a, b) => {
+      const originDiff = ORIGIN_PRIORITY[a.origin] - ORIGIN_PRIORITY[b.origin];
+      if (originDiff !== 0) return originDiff;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+const SKILL_LINK_PATTERN = /\[\$([A-Za-z0-9][A-Za-z0-9:_-]*)\]\(([^)\s]+)\)/g;
+
+/**
+ * Rewrites repo-relative skill mention paths (`.agents/skills/...`, `.claude/skills/...`)
+ * to the thread's worktree absolute path at send time, and degrades missing harness skills
+ * to plain `$name` with non-fatal warning notes.
+ */
+export function resolveWorkflowPromptSkills(params: {
+  text: string;
+  harness: string;
+  worktreeRoot?: string;
+  availableSkills?: readonly FactoryProjectSkill[];
+}): { text: string; warnings: string[] } {
+  const { text, harness, worktreeRoot, availableSkills } = params;
+  const warnings: string[] = [];
+  const skillByName = new Map(
+    (availableSkills ?? []).map((skill) => [skill.name.toLowerCase(), skill]),
+  );
+  const root = worktreeRoot?.replace(/[\\/]+$/, "");
+
+  const resolved = text.replace(SKILL_LINK_PATTERN, (_full, name: string, rawPath: string) => {
+    const skill = skillByName.get(name.toLowerCase());
+    if (skill && skill.harnesses.length > 0 && !skill.harnesses.includes(harness)) {
+      warnings.push(`$${name} is not available in ${harness}`);
+      return `$${name}`;
+    }
+    const isRelative = !rawPath.startsWith("/") && !rawPath.startsWith("~") && !/^[A-Za-z]:[\\/]/.test(rawPath);
+    if (isRelative && root) {
+      return `[$${name}](${root}/${rawPath.replace(/^\.\//, "")})`;
+    }
+    return `[$${name}](${rawPath})`;
+  });
+
+  return { text: resolved, warnings };
+}

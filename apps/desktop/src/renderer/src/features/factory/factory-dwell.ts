@@ -50,6 +50,7 @@ export type FactoryTimelineGroupKey =
   | "failing"
   | "review"
   | "agent"
+  | "local"
   | "draft"
   | "shipped";
 
@@ -63,6 +64,7 @@ export const FACTORY_TIMELINE_GROUPS: readonly {
   { key: "failing", label: "Failing / Conflicts", defaultCollapsed: false },
   { key: "review", label: "In review", defaultCollapsed: false },
   { key: "agent", label: "Agent working", defaultCollapsed: false },
+  { key: "local", label: "Local · pre-PR", defaultCollapsed: false },
   { key: "draft", label: "Drafts", defaultCollapsed: true },
   { key: "shipped", label: "Shipped · 48h", defaultCollapsed: false },
 ];
@@ -203,6 +205,7 @@ export interface FactoryTimelineProjection {
   groups: FactoryTimelineGroup[];
   rowsByKey: ReadonlyMap<string, FactoryTimelineRow>;
   prCount: number;
+  localCount: number;
 }
 
 export interface FactoryTimelineCiTracker {
@@ -465,6 +468,9 @@ function isFailingOrConflicting(row: FactoryRow): boolean {
  * Deterministic assignment of a `FactoryRow` into one of the 7 Timeline groups.
  */
 export function classifyTimelineGroup(row: FactoryRow): FactoryTimelineGroupKey {
+  if (row.localItem) {
+    return "local";
+  }
   const { pr, evidence, run, branch } = row;
   if (run?.blockerKind === "reverted" || Boolean(run?.postMerge?.revertCommitOid)) {
     return "failing";
@@ -524,6 +530,13 @@ function isRowMergeQueued(row: FactoryRow): boolean {
 
 /** Maps a row's current observed state to exactly one dwell bucket. */
 export function currentRowDwellBucket(row: FactoryRow, group: FactoryTimelineGroupKey): FactoryDwellBucket {
+  if (group === "local" || row.localItem) {
+    const local = row.localItem;
+    if (local?.agentRunning) return "agent";
+    if (local?.disposition.lane === "needs_you") return "you";
+    if (local?.disposition.nextStep?.step.kind === "review") return "review";
+    return "you";
+  }
   const { pr, run } = row;
   if (group === "draft") {
     return pr?.localState?.agentRunning || run?.status === "active" ? "agent" : "blocked";
@@ -626,7 +639,9 @@ export function recordObservedDwellTransitions(
       // timestamp (when earlier than `observedAtMs`) so a freshly mounted
       // timeline reflects observed dwell duration instead of collapsing to 0m.
       const candidateStart =
-        row.run?.steps[0]?.startedAt
+        row.localItem?.run?.running?.startedAt
+        ?? row.localItem?.lastActivityAt
+        ?? row.run?.steps[0]?.startedAt
         ?? row.run?.createdAt
         ?? row.pr?.activity?.updatedAt
         ?? row.branch?.authority.observedAt;
@@ -803,7 +818,9 @@ function buildRowTransitions(
 
   if (transitions.length === 0 || earliestAtMs >= endMs) {
     const startCandidate =
-      run?.createdAt
+      row.localItem?.run?.running?.startedAt
+      ?? row.localItem?.lastActivityAt
+      ?? run?.createdAt
       ?? row.pr?.activity?.updatedAt
       ?? row.branch?.authority.observedAt
       ?? Math.max(windowStartMs, endMs - 15 * MINUTE_MS);
@@ -856,6 +873,9 @@ function buildRowCiBars(
   ciTracker: FactoryTimelineCiTracker | undefined,
   medianCache: Map<string, CiMedianStats | null>,
 ): { ciBars: FactoryTimelineCiBar[]; runningCount: number; activeEstimate?: FactoryCiJobEstimate } {
+  if (row.localItem) {
+    return { ciBars: [], runningCount: 0 };
+  }
   const lookupMedianStats = (name: string): CiMedianStats | null => {
     const cached = medianCache.get(name);
     if (cached !== undefined) return cached;
@@ -977,6 +997,22 @@ function buildRowTasks(
   threadsByRef: ReadonlyMap<string, { hostLabel: string; running: boolean }>,
 ): FactoryTimelineTaskMark[] {
   const tasks: FactoryTimelineTaskMark[] = [];
+  if (row.localItem?.agentRunning) {
+    const startMs = Math.max(
+      windowStartMs,
+      Math.min(anchorNowMs - MINUTE_MS, row.localItem.run?.running?.startedAt ?? row.localItem.lastActivityAt ?? anchorNowMs - 10 * MINUTE_MS),
+    );
+    const role: "impl" | "review" | "fix" = row.localItem.disposition.nextStep?.step.kind === "review" ? "review" : "impl";
+    tasks.push({
+      role,
+      startHours: (startMs - anchorNowMs) / HOUR_MS,
+      durationHours: Math.max(MINUTE_MS, anchorNowMs - startMs) / HOUR_MS,
+      live: true,
+      hostLabel: ownerHostLabel,
+      threadRef: row.localItem.threadRef,
+    });
+    return tasks;
+  }
   const run = row.run;
   if (run && run.steps.length > 0) {
     for (let i = 0; i < run.steps.length; i += 1) {
@@ -1120,6 +1156,24 @@ function buildRowStatusDisplay(
       tone: "warning",
     };
   }
+  if (group === "local") {
+    const local = row.localItem;
+    if (!local) return { label: `local ${dur}`, tone: "neutral" };
+    if (local.disposition.pillKind === "blocked") {
+      return { label: local.disposition.pill, tone: "danger" };
+    }
+    if (local.agentRunning) {
+      const stepLabel = local.disposition.nextStep?.step.label ?? "running";
+      return { label: `${stepLabel} · running`, tone: "info" };
+    }
+    if (local.disposition.lane === "needs_you") {
+      return { label: local.disposition.pill, tone: "warning" };
+    }
+    return {
+      label: `${local.disposition.nextStep?.step.label ?? "local"} · ${dur}`,
+      tone: "neutral",
+    };
+  }
   if (group === "agent") {
     return {
       label: `building ${dur}`,
@@ -1188,6 +1242,8 @@ function buildGroupAside(groupKey: FactoryTimelineGroupKey, rows: readonly Facto
     }
     case "agent":
       return `${rows.length} building`;
+    case "local":
+      return "no PR · no CI";
     case "draft":
       return `${rows.length} ${rows.length === 1 ? "draft" : "drafts"}`;
     case "shipped": {
@@ -1228,6 +1284,32 @@ export function collectActiveAgents(
   const byRef = new Map<string, FactoryTimelineActiveAgent>();
 
   for (const row of rows) {
+    if (row.localItem) {
+      const local = row.localItem;
+      if (!local.agentRunning) continue;
+      const peerStatus = local.peer?.status as FederationConnectionState | undefined;
+      if (local.peer && peerStatus && peerStatus !== "connected") continue;
+      if (byRef.has(local.threadRef)) continue;
+      const remote = Boolean(local.peer);
+      const instanceLabel = remote ? local.peer?.instanceLabel : localMachineLabel;
+      const activeStartMs = local.run?.running?.startedAt ?? local.lastActivityAt;
+      const harnessLabel = local.harnessLabel ?? formatFactoryBackendName(local.backend);
+      byRef.set(local.threadRef, {
+        key: local.threadRef,
+        threadRef: local.threadRef,
+        title: local.title,
+        role: local.disposition.nextStep?.step.label ?? "Local",
+        ...(local.peer?.instanceId ? { instanceId: local.peer.instanceId } : {}),
+        ...(instanceLabel ? { instanceLabel } : {}),
+        ...(peerStatus ? { peerStatus } : {}),
+        remote,
+        ...(harnessLabel ? { harnessLabel } : {}),
+        rowKey: row.key,
+        elapsedLabel: formatElapsedDuration(activeStartMs, anchorNowMs),
+        ...(activeStartMs !== undefined ? { startedAtMs: activeStartMs } : {}),
+      });
+      continue;
+    }
     const prNumber = row.pr?.number ?? row.run?.prNumber;
     const prUrl = row.pr?.url ?? row.run?.prUrl;
     const threads = precomputedThreadsByKey?.get(row.key) ?? resolveDrawerThreads(row, anchorNowMs).threads;
@@ -1493,22 +1575,27 @@ export function projectFactoryTimeline(input: ProjectFactoryTimelineInput): Fact
     for (const t of threads) {
       threadsByRef.set(t.threadRef, { hostLabel: t.hostLabel, running: t.running });
     }
-    const ownerInstanceId = ownerThread?.instanceId;
+    const ownerInstanceId = row.localItem?.peer?.instanceId ?? ownerThread?.instanceId;
     const ownerInstanceLabel = ownerInstanceId
-      ? ownerThread?.instanceLabel
+      ? (row.localItem?.peer?.instanceLabel ?? ownerThread?.instanceLabel)
       : (ownerThread?.instanceLabel ?? input.localMachineLabel);
     const ownerHostLabel = formatFactoryHostLabel({
       instanceId: ownerInstanceId,
       instanceLabel: ownerInstanceLabel,
     });
     const ownerRole: FactoryRunRole | string =
-      row.run?.activeRole
-      ?? (ownerThread?.role && ownerThread.role !== "Owner" && ownerThread.role !== "Linked"
-        ? ownerThread.role
-        : "Author");
-    const ownerHarness = ownerThread?.harnessLabel
-      && !isRawFactoryIdentifier(ownerThread.harnessLabel)
-      ? ownerThread.harnessLabel
+      row.localItem
+        ? (row.localItem.disposition.nextStep?.step.label ?? "Local")
+        : row.run?.activeRole
+          ?? (ownerThread?.role && ownerThread.role !== "Owner" && ownerThread.role !== "Linked"
+            ? ownerThread.role
+            : "Author");
+    const rawOwnerHarness = row.localItem
+      ? formatFactoryBackendName(row.localItem.backend)
+      : ownerThread?.harnessLabel;
+    const ownerHarness = rawOwnerHarness
+      && !isRawFactoryIdentifier(rawOwnerHarness)
+      ? rawOwnerHarness
       : undefined;
 
     const context = resolveFactoryDrawerContext(row);
@@ -1596,6 +1683,9 @@ export function projectFactoryTimeline(input: ProjectFactoryTimelineInput): Fact
   const peerAgentCount = agents.filter((agent) => agent.remote).length;
   const ticks = buildTimelineTicks(anchorNowMs, spanHours);
 
+  const localCount = input.rows.filter((r) => Boolean(r.localItem)).length;
+  const prCount = input.rows.length - localCount;
+
   return {
     anchorNowMs,
     spanHours,
@@ -1607,6 +1697,7 @@ export function projectFactoryTimeline(input: ProjectFactoryTimelineInput): Fact
     callouts,
     groups,
     rowsByKey,
-    prCount: input.rows.length,
+    prCount,
+    localCount,
   };
 }

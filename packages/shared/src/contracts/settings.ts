@@ -2200,6 +2200,7 @@ export type DesktopSettingsConfigPatch = {
     requireExactHeadReview?: boolean;
     projectPolicy?: { projectKey: string; patch: import("../factory-autopilot").FactoryLocalProjectPolicy };
     projectTracking?: { projectKey: string; tracked: boolean };
+    workflowLibrary?: import("../factory-workflow").FactoryWorkflowLibrarySnapshot;
   };
   ui?: {
     sidebarHidden?: boolean;

@@ -1,0 +1,587 @@
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { createRef } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  BUILTIN_FACTORY_WORKFLOWS,
+  deriveLocalPrePrPlan,
+  disposeLocalThread,
+  type FactoryLocalItem,
+  type FactoryProjectSkill,
+  type FactoryWorkflowLibrarySnapshot,
+  type FactoryWorkflowStep,
+} from "@pwragent/shared/factory-workflow";
+import { localItemToFactoryRow, type FactoryRow } from "../factory-board";
+import { FactoryDecisionDrawer } from "../FactoryDecisionDrawer";
+import { FactoryKanbanView } from "../FactoryKanbanView";
+import { FactoryLocalDrawer } from "../FactoryLocalDrawer";
+import {
+  buildFactoryQueueItem,
+  partitionFactoryQueue,
+} from "../factory-queue-model";
+import { FactoryQueueRail } from "../FactoryQueueView";
+import { FactorySkillPromptComposer } from "../FactorySkillPromptComposer";
+import { FactoryTimelineView } from "../FactoryTimelineView";
+import { FactoryWorkflowSection } from "../FactoryWorkflowEditor";
+
+const NOW = 1_790_000_000_000;
+const HEAD = "a".repeat(40);
+
+function makeLocalItem(overrides: {
+  threadId?: string;
+  title?: string;
+  branch?: string;
+  detached?: boolean;
+  steps?: FactoryWorkflowStep[];
+  dirtyFiles?: number;
+  dirtyAdditions?: number;
+  dirtyDeletions?: number;
+  ahead?: number;
+  behind?: number;
+  agentRunning?: boolean;
+  reviewStatus?: "none" | "running" | "open" | "clean";
+  reviewOpen?: number;
+  autopilotMode?: "off" | "observe" | "semi_auto" | "enforce";
+  doneSteps?: Array<{ stepId: string; headOid: string; at: number; badge?: string }>;
+} = {}): FactoryLocalItem {
+  const threadId = overrides.threadId ?? "t-local-1";
+  const steps = overrides.steps ?? BUILTIN_FACTORY_WORKFLOWS[1]!.steps;
+  const git = {
+    dirtyFiles: overrides.dirtyFiles ?? 0,
+    dirtyAdditions: overrides.dirtyAdditions ?? 281,
+    dirtyDeletions: overrides.dirtyDeletions ?? 43,
+    untrackedFiles: 0,
+    unpushedCommits: overrides.ahead ?? 1,
+    baseAheadCommitCount: overrides.ahead ?? 1,
+    baseBehindCommitCount: overrides.behind ?? 0,
+    isBehindBase: (overrides.behind ?? 0) > 0,
+  };
+  const review = {
+    status: overrides.reviewStatus ?? "none",
+    open: overrides.reviewOpen ?? 0,
+    rounds: overrides.reviewStatus && overrides.reviewStatus !== "none" ? 1 : 0,
+    headOid: overrides.reviewStatus === "clean" ? HEAD : undefined,
+  };
+  const run = overrides.doneSteps
+    ? {
+      backend: "codex" as const,
+      threadId,
+      projectKey: "directory:/Users/dev/PwrAgnt",
+      workflowId: "builtin:pr-late",
+      done: overrides.doneSteps,
+      resumedGates: [],
+      updatedAt: NOW - 60_000,
+    }
+    : undefined;
+  const agentRunning = overrides.agentRunning ?? false;
+  const { plan, badges } = deriveLocalPrePrPlan(
+    { headOid: HEAD, agentRunning, git, review },
+    steps,
+    run,
+  );
+  const disposition = disposeLocalThread({
+    plan,
+    autopilotMode: overrides.autopilotMode ?? "semi_auto",
+    headOid: HEAD,
+    agentRunning,
+    idleSinceAt: NOW - 120_000,
+    now: NOW,
+    run,
+  });
+  return {
+    key: `thread:codex:${threadId}`,
+    projectKey: "directory:/Users/dev/PwrAgnt",
+    projectLabel: "PwrAgnt",
+    backend: "codex",
+    threadId,
+    threadRef: `pwragent://thread/${threadId}?backend=codex`,
+    title: overrides.title ?? "Fix Codex thread/closed unknown notification",
+    harnessLabel: "Codex · gpt-5.5",
+    branch: overrides.detached ? undefined : (overrides.branch ?? "fix/codex-thread-closed"),
+    detached: overrides.detached ?? false,
+    baseBranch: "main",
+    headOid: HEAD,
+    agentRunning,
+    lastActivityAt: NOW - 120_000,
+    git,
+    review,
+    workflowId: "builtin:pr-late",
+    workflowName: "PR Late (Standard)",
+    prMode: "late",
+    plan,
+    disposition,
+    badges,
+    run,
+  };
+}
+
+function makeReadyPrRow(number: number): FactoryRow {
+  return {
+    key: `github:R_1:${number}`,
+    title: `Ready PR #${number}`,
+    context: `#${number} · Pull request`,
+    lane: "Waiting",
+    reason: "Checks passed · Approved on GitHub",
+    pr: {
+      number,
+      title: `Ready PR #${number}`,
+      url: `https://github.com/pwrdrvr/PwrAgnt/pull/${number}`,
+      lifecycle: "open",
+      draft: false,
+      firstParty: true,
+      revision: { headOid: HEAD, baseOid: "b".repeat(40) },
+      activity: {
+        author: "dev",
+        updatedAt: NOW - 300_000,
+        checks: "passed",
+        review: "approved",
+        changedFiles: ["packages/shared/src/foo.ts"],
+      },
+      localState: {
+        threads: [],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        managedReview: "settled",
+        mergeable: "mergeable",
+      },
+    },
+  };
+}
+
+const SAMPLE_SKILLS: FactoryProjectSkill[] = [
+  {
+    name: "model-based-bug-hunt",
+    description: "Hunt PwrAgent bugs with model-based testing (MBT).",
+    path: ".agents/skills/model-based-bug-hunt/SKILL.md",
+    origin: "repo",
+    harnesses: ["codex", "claude", "acp:antigravity"],
+    allHarnesses: ["codex", "claude", "acp:antigravity"],
+    missingHarnesses: [],
+    sources: 2,
+  },
+  {
+    name: "pwragent-scaling-audit",
+    description: "Find quadratic or multiplicative work with scaling probes.",
+    path: ".agents/skills/pwragent-scaling-audit/SKILL.md",
+    origin: "repo",
+    harnesses: ["codex", "claude"],
+    allHarnesses: ["codex", "claude", "acp:antigravity"],
+    missingHarnesses: ["acp:antigravity"],
+    sources: 1,
+  },
+];
+
+describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("places local threads in Needs you or Pre-PR · local and NEVER in Ready to land or Merge all ready", () => {
+    const stepsWithBh: FactoryWorkflowStep[] = [
+      ...BUILTIN_FACTORY_WORKFLOWS[1]!.steps.slice(0, 2),
+      {
+        id: "bh",
+        kind: "prompt",
+        label: "Bug Hunt",
+        badge: "Bug-hunted",
+        gate: "auto",
+        enabled: true,
+        when: "always",
+        text: "Hunt bugs.",
+      },
+      ...BUILTIN_FACTORY_WORKFLOWS[1]!.steps.slice(2),
+    ];
+    const needsLocal = makeLocalItem({
+      threadId: "t-needs",
+      title: "Needs review findings fix",
+      steps: stepsWithBh,
+      reviewStatus: "open",
+      reviewOpen: 2,
+      autopilotMode: "off",
+      doneSteps: [{ stepId: "bh", headOid: HEAD, at: NOW - 60_000, badge: "Bug-hunted" }],
+    });
+    const prePrLocal = makeLocalItem({
+      threadId: "t-running",
+      title: "Running local audit",
+      agentRunning: true,
+      dirtyFiles: 0,
+      ahead: 2,
+    });
+    const pr1 = makeReadyPrRow(501);
+    const pr2 = makeReadyPrRow(502);
+
+    const queueItems = [
+      buildFactoryQueueItem({ projectKey: "directory:/Users/dev/PwrAgnt", projectLabel: "PwrAgnt", row: pr1 }),
+      buildFactoryQueueItem({ projectKey: "directory:/Users/dev/PwrAgnt", projectLabel: "PwrAgnt", row: pr2 }),
+      buildFactoryQueueItem({
+        projectKey: "directory:/Users/dev/PwrAgnt",
+        projectLabel: "PwrAgnt",
+        row: localItemToFactoryRow(needsLocal),
+      }),
+      buildFactoryQueueItem({
+        projectKey: "directory:/Users/dev/PwrAgnt",
+        projectLabel: "PwrAgnt",
+        row: localItemToFactoryRow(prePrLocal),
+      }),
+    ];
+
+    const partition = partitionFactoryQueue(queueItems, {}, undefined, NOW);
+    expect(partition.ready.map((i) => i.row.pr?.number)).toEqual([501, 502]);
+    expect(partition.ready.some((i) => Boolean(i.localItem))).toBe(false);
+    expect(partition.batchPlan.eligible.map((i) => i.prNumber)).toEqual([501, 502]);
+    expect(partition.needs.some((i) => i.localItem?.threadId === "t-needs")).toBe(true);
+    expect(partition.prePr.map((i) => i.localItem?.threadId)).toEqual(["t-running"]);
+
+    render(
+      <FactoryQueueRail
+        partition={partition}
+        showRepo={false}
+        runtime={{}}
+        referenceNow={NOW}
+        onSelect={vi.fn()}
+        onMergeAll={vi.fn()}
+        onJumpBoard={vi.fn()}
+        rowRefs={{ current: {} }}
+      />,
+    );
+
+    expect(screen.getByTestId("factory-merge-all")).toHaveTextContent("Merge all ready (2)");
+    const prePrSection = screen.getByTestId("factory-prepr-section");
+    expect(within(prePrSection).getByText("Running local audit")).toBeInTheDocument();
+    expect(screen.getByText("✓ Bug-hunted")).toBeInTheDocument();
+    expect(screen.getByTestId("factory-pacing")).toHaveTextContent("1 local");
+  });
+
+  it("renders dashed local cards in Kanban's Local · pre-PR column", () => {
+    const local = makeLocalItem({
+      threadId: "t-kanban",
+      title: "Local branch in Kanban",
+      branch: "feat/local-kanban",
+      agentRunning: true,
+    });
+    const rows = [localItemToFactoryRow(local)];
+    const onSelect = vi.fn();
+
+    render(
+      <FactoryKanbanView
+        rows={rows}
+        onSelect={onSelect}
+      />,
+    );
+
+    expect(screen.getByText("Local · pre-PR")).toBeInTheDocument();
+    expect(screen.getByText("Local branch in Kanban")).toBeInTheDocument();
+    expect(screen.getByText("feat/local-kanban")).toBeInTheDocument();
+  });
+
+  it("fixes the Timeline legend overlap by moving the bucket legend out of axis-left into the footer and groups local threads under Local · pre-PR", () => {
+    const local = makeLocalItem({
+      threadId: "t-timeline",
+      title: "Local thread in Timeline",
+      branch: "fix/timeline-local",
+      dirtyFiles: 2,
+      ahead: 1,
+    });
+    const pr = makeReadyPrRow(601);
+
+    const { container } = render(
+      <FactoryTimelineView
+        rows={[pr, localItemToFactoryRow(local)]}
+        observedAt={NOW}
+        onSelect={vi.fn()}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    // Axis-left MUST hold only the single-line summary, NEVER the multi-swatch inline legend.
+    const axisLeft = screen.getByTestId("factory-timeline-axis-left");
+    expect(axisLeft).toHaveTextContent("1 PR · 1 local");
+    expect(axisLeft.querySelector(".factory-timeline__legend-inline")).toBeNull();
+    expect(axisLeft.querySelector(".factory-timeline__swatch-bar")).toBeNull();
+
+    // Bucket legend now lives in the footer toolbar alongside the task legend.
+    const footer = container.querySelector(".factory-timeline__footer");
+    expect(footer).not.toBeNull();
+    expect(within(footer as HTMLElement).getByTestId("factory-timeline-bucket-legend")).toBeInTheDocument();
+
+    // Local group renders with `no PR · no CI` aside and zero CI bars.
+    const localHeader = container.querySelector('[data-group-key="local"]');
+    expect(localHeader).not.toBeNull();
+    expect(localHeader).toHaveTextContent("Local · pre-PR");
+    expect(localHeader).toHaveTextContent("no PR · no CI");
+    expect(screen.getByText(/1 PR and 1 local thread/)).toBeInTheDocument();
+  });
+
+  it("requires confirmation before Open PR now skips a pause-gated step and supports local commit-only", () => {
+    const customSteps: FactoryWorkflowStep[] = [
+      ...BUILTIN_FACTORY_WORKFLOWS[1]!.steps.slice(0, 2),
+      {
+        id: "bh",
+        kind: "prompt",
+        label: "Bug Hunt",
+        badge: "Bug-hunted",
+        gate: "pause",
+        enabled: true,
+        when: "always",
+        text: "Hunt bugs.",
+      },
+      ...BUILTIN_FACTORY_WORKFLOWS[1]!.steps.slice(2),
+    ];
+    const local = makeLocalItem({
+      threadId: "t-drawer",
+      title: "Committed branch before pause gate",
+      steps: customSteps,
+      dirtyFiles: 0,
+      ahead: 2,
+      autopilotMode: "off",
+    });
+    const onAdvanceStep = vi.fn();
+
+    render(
+      <FactoryLocalDrawer
+        item={local}
+        showRepo={false}
+        snippets={[]}
+        skills={SAMPLE_SKILLS}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onOpenThread={vi.fn()}
+        onEditWorkflow={vi.fn()}
+        onAdvanceStep={onAdvanceStep}
+      />,
+    );
+
+    expect(screen.getByText("LOCAL · NO PR")).toBeInTheDocument();
+    // Clicking Open PR now should open confirmation because `bh` has a pause gate.
+    fireEvent.click(screen.getByRole("button", { name: "Open PR now" }));
+    expect(onAdvanceStep).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Confirm Open PR" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Open PR" }));
+    expect(onAdvanceStep).toHaveBeenCalledWith(expect.objectContaining({ override: "open_pr_now" }));
+  });
+
+  it("opens $skill autocomplete popover, inserts repo-relative skill links, and warns about missing harnesses", () => {
+    let currentValue = "";
+    const handleChange = vi.fn((next: string) => {
+      currentValue = next;
+    });
+
+    const { rerender } = render(
+      <FactorySkillPromptComposer
+        value={currentValue}
+        onChange={handleChange}
+        skills={SAMPLE_SKILLS}
+        configuredHarnesses={["codex", "claude", "acp:antigravity"]}
+      />,
+    );
+
+    const textarea = screen.getByRole("combobox");
+    fireEvent.change(textarea, { target: { value: "Use $scaling", selectionStart: 12 } });
+    rerender(
+      <FactorySkillPromptComposer
+        value="Use $scaling"
+        onChange={handleChange}
+        skills={SAMPLE_SKILLS}
+        configuredHarnesses={["codex", "claude", "acp:antigravity"]}
+      />,
+    );
+    fireEvent.select(textarea, { target: { selectionStart: 12 } });
+
+    const listbox = screen.getByRole("listbox", { name: "Project skills" });
+    expect(listbox).toHaveTextContent("$pwragent-scaling-audit");
+    expect(within(listbox).getByText("REPO")).toBeInTheDocument();
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(handleChange).toHaveBeenLastCalledWith(
+      "Use [$pwragent-scaling-audit](.agents/skills/pwragent-scaling-audit/SKILL.md) ",
+    );
+
+    // Re-render with inserted text to verify missing-harness warning (Antigravity lacks pwragent-scaling-audit).
+    rerender(
+      <FactorySkillPromptComposer
+        value="Use [$pwragent-scaling-audit](.agents/skills/pwragent-scaling-audit/SKILL.md)"
+        onChange={handleChange}
+        skills={SAMPLE_SKILLS}
+        configuredHarnesses={["codex", "claude", "acp:antigravity"]}
+      />,
+    );
+    expect(screen.getByText(/Antigravity lacks \$pwragent-scaling-audit/i)).toBeInTheDocument();
+  });
+
+  it("supports arbitrary step ordering in FactoryWorkflowSection (Cat -> Dog -> Frog after Open PR) and shared workflow scope confirmation", () => {
+    const sharedWorkflowId = "custom:cat-dog";
+    const projects = [
+      { key: "directory:/Users/dev/PwrAgnt", label: "PwrAgnt", path: "/Users/dev/PwrAgnt", tracked: true },
+      { key: "directory:/Users/dev/OtherRepo", label: "OtherRepo", path: "/Users/dev/OtherRepo", tracked: true },
+    ];
+    const library: FactoryWorkflowLibrarySnapshot = {
+      workflows: [
+        {
+          id: sharedWorkflowId,
+          name: "Cat Dog Frog",
+          builtin: false,
+          revision: 1,
+          steps: [
+            { id: "commit", kind: "commit", label: "Commit", gate: "auto", enabled: true, when: "always" },
+            { id: "open_pr", kind: "open_pr", label: "Open PR", gate: "pause", enabled: true, when: "always" },
+            { id: "cat", kind: "prompt", label: "Cat", badge: "Cat", gate: "auto", enabled: true, when: "always", text: "Run Cat" },
+            { id: "dog", kind: "prompt", label: "Dog", badge: "Dog", gate: "auto", enabled: true, when: "always", text: "Run Dog" },
+          ],
+        },
+      ],
+      snippets: [],
+      assignments: {
+        "directory:/Users/dev/PwrAgnt": { workflowId: sharedWorkflowId },
+        "directory:/Users/dev/OtherRepo": { workflowId: sharedWorkflowId },
+      },
+    };
+    const onSaveLibrary = vi.fn();
+
+    render(
+      <FactoryWorkflowSection
+        project={projects[0]!}
+        projects={projects}
+        library={library}
+        skills={SAMPLE_SKILLS}
+        configuredHarnesses={["codex", "claude"]}
+        onSaveLibrary={onSaveLibrary}
+        onOpenLibrary={vi.fn()}
+      />,
+    );
+
+    // Since open_pr is before Cat & Dog, derived mode is PR early (post-PR prompts).
+    expect(screen.getByText(/PR early/i)).toBeInTheDocument();
+
+    // Entering edit mode on a workflow shared across 2 projects prompts for scope choice.
+    fireEvent.click(screen.getByRole("button", { name: "Edit steps" }));
+    expect(screen.getByText(/shared by 2 projects/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Edit for all 2 projects/i }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Prompt step" }));
+    expect(onSaveLibrary).toHaveBeenCalledTimes(1);
+    const saved = onSaveLibrary.mock.calls[0]![0] as FactoryWorkflowLibrarySnapshot;
+    const updated = saved.workflows.find((w) => w.id === sharedWorkflowId)!;
+    expect(updated.steps).toHaveLength(5);
+  });
+
+  it("renders and dispatches post-PR workflow steps (Cat -> Dog) on FactoryDecisionDrawer when PR Early defines steps after open_pr", async () => {
+    const prRow = makeReadyPrRow(777);
+    prRow.pr!.localState!.threads = [{
+      threadRef: "pwragent://thread/t-pr-777?backend=codex",
+      running: false,
+      snoozed: false,
+      settled: false,
+      title: "PR 777 owner",
+    }];
+    const onRunStep = vi.fn().mockResolvedValue(undefined);
+    const postPrSteps: FactoryWorkflowStep[] = [
+      { id: "cat", kind: "prompt", label: "Cat", gate: "auto", enabled: true, when: "always", text: "Run Cat" },
+      { id: "dog", kind: "prompt", label: "Dog", gate: "auto", enabled: true, when: "always", text: "Run Dog" },
+    ];
+
+    render(
+      <FactoryDecisionDrawer
+        row={prRow}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={vi.fn().mockResolvedValue(undefined)}
+        postPrWorkflow={{
+          workflowName: "PR Early · Cat Dog",
+          steps: postPrSteps,
+          onRunStep,
+        }}
+      />,
+    );
+
+    const postPrSection = screen.getByTestId("factory-postpr-workflow");
+    expect(postPrSection).toHaveTextContent("PR Early · Cat Dog");
+    fireEvent.click(screen.getByTestId("factory-postpr-step-cat"));
+    expect(onRunStep).toHaveBeenCalledWith(postPrSteps[0]);
+    expect(await screen.findByText("✓ Cat")).toBeInTheDocument();
+  });
+
+  it("keeps local draft text without trimming spaces or saving on every keystroke, and preserves shared scope in Save as snippet", () => {
+    const sharedWorkflowId = "custom:shared-audit";
+    const projects = [
+      { key: "directory:/Users/dev/PwrAgnt", label: "PwrAgnt", path: "/Users/dev/PwrAgnt", tracked: true },
+      { key: "directory:/Users/dev/OtherRepo", label: "OtherRepo", path: "/Users/dev/OtherRepo", tracked: true },
+    ];
+    const library: FactoryWorkflowLibrarySnapshot = {
+      workflows: [
+        {
+          id: sharedWorkflowId,
+          name: "Shared Audit",
+          builtin: false,
+          revision: 1,
+          steps: [
+            { id: "commit", kind: "commit", label: "Commit", gate: "auto", enabled: true, when: "always" },
+            { id: "audit", kind: "prompt", label: "Bug", badge: "Bug", gate: "auto", enabled: true, when: "always", text: "Check edge cases" },
+            { id: "open_pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true, when: "always" },
+          ],
+        },
+      ],
+      snippets: [],
+      assignments: {
+        "directory:/Users/dev/PwrAgnt": { workflowId: sharedWorkflowId },
+        "directory:/Users/dev/OtherRepo": { workflowId: sharedWorkflowId },
+      },
+    };
+    const onSaveLibrary = vi.fn();
+
+    render(
+      <FactoryWorkflowSection
+        project={projects[0]!}
+        projects={projects}
+        library={library}
+        skills={SAMPLE_SKILLS}
+        configuredHarnesses={["codex", "claude"]}
+        onSaveLibrary={onSaveLibrary}
+        onOpenLibrary={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit steps" }));
+    fireEvent.click(screen.getByRole("button", { name: /Edit for all 2 projects/i }));
+    // Expand the `audit` step card to edit its label (second "Edit" button is for step index 1).
+    const editButtons = screen.getAllByRole("button", { name: "Edit" });
+    fireEvent.click(editButtons[1]!);
+
+    const labelInput = screen.getByLabelText("Label") as HTMLInputElement;
+    // Typing a trailing space must NOT strip the space or fire onSaveLibrary synchronously!
+    fireEvent.change(labelInput, { target: { value: "Bug " } });
+    expect(labelInput.value).toBe("Bug ");
+    expect(onSaveLibrary).not.toHaveBeenCalled();
+
+    // Clearing the field must NOT snap back to "Custom prompt" mid-typing!
+    fireEvent.change(labelInput, { target: { value: "" } });
+    expect(labelInput.value).toBe("");
+    expect(onSaveLibrary).not.toHaveBeenCalled();
+
+    // Typing a multi-word name and blurring commits cleanly once!
+    fireEvent.change(labelInput, { target: { value: "Bug Hunt" } });
+    expect(labelInput.value).toBe("Bug Hunt");
+    expect(onSaveLibrary).not.toHaveBeenCalled();
+    fireEvent.blur(labelInput);
+    expect(onSaveLibrary).toHaveBeenCalledTimes(1);
+    const savedAfterBlur = onSaveLibrary.mock.calls[0]![0] as FactoryWorkflowLibrarySnapshot;
+    expect(savedAfterBlur.workflows[0]!.steps[1]!.label).toBe("Bug Hunt");
+    expect(savedAfterBlur.assignments["directory:/Users/dev/PwrAgnt"]?.override).toBeUndefined();
+
+    // Clicking "Save as snippet" while editScopeChoice === "shared" must update library.workflows (NOT fork an override!).
+    fireEvent.click(screen.getByRole("button", { name: "Save as snippet" }));
+    expect(onSaveLibrary).toHaveBeenCalledTimes(2);
+    const savedSnippetLib = onSaveLibrary.mock.calls[1]![0] as FactoryWorkflowLibrarySnapshot;
+    expect(savedSnippetLib.snippets).toHaveLength(1);
+    expect(savedSnippetLib.workflows[0]!.steps[1]!.snippetId).toBe(savedSnippetLib.snippets[0]!.id);
+    expect(savedSnippetLib.assignments["directory:/Users/dev/PwrAgnt"]?.override).toBeUndefined();
+  });
+});

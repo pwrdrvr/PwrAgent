@@ -7,6 +7,12 @@ import type {
 } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
+  resolveEffectiveProjectWorkflow,
+  resolveStepPromptText,
+  type FactoryProjectSkill,
+  type FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
+import {
   FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT,
   formatFactoryReviewPolicyToml,
   resolveEffectiveReviewPolicy,
@@ -22,6 +28,7 @@ import { useUnsavedSettingsChanges } from "../settings/UnsavedSettingsChanges";
 import { useSettingsDraft } from "../settings/useSettingsDraft";
 import { rememberFactoryPolicyHandoff } from "./factory-handoffs";
 import { factoryTaskStarter } from "./factory-start-task";
+import { FactoryWorkflowLibraryView, FactoryWorkflowSection } from "./FactoryWorkflowEditor";
 import { formatFactoryError } from "./prepare-for-merge";
 
 const TIER1_PROVIDER_OPTIONS: readonly SelectOption<FactoryReviewTier1ProviderPreference>[] = [
@@ -153,7 +160,13 @@ function inferReviewPolicyPreset(snapshot: FactoryAutopilotProjectSnapshot): Rev
   return "risky";
 }
 
-export function formatFactoryProjectTomlExport(snapshot: FactoryAutopilotProjectSnapshot): string {
+export function formatFactoryProjectTomlExport(
+  snapshot: FactoryAutopilotProjectSnapshot,
+  workflowContext?: {
+    projectKey: string;
+    library?: FactoryWorkflowLibrarySnapshot;
+  },
+): string {
   const { policy } = snapshot;
   const lines = [
     "[autopilot]",
@@ -180,6 +193,45 @@ export function formatFactoryProjectTomlExport(snapshot: FactoryAutopilotProject
   if (policy.intake.linearTeam) {
     lines.push("", "[intake]", `linear_team = "${policy.intake.linearTeam}"`);
   }
+  if (workflowContext?.library) {
+    const resolved = resolveEffectiveProjectWorkflow(
+      workflowContext.projectKey,
+      workflowContext.library,
+      policy.workflow,
+    );
+    lines.push(
+      "",
+      "[workflow]",
+      `name = ${JSON.stringify(resolved.workflowName)}`,
+    );
+    for (const step of resolved.steps) {
+      lines.push(
+        "",
+        "[[workflow.steps]]",
+        `id = ${JSON.stringify(step.id)}`,
+        `kind = ${JSON.stringify(step.kind)}`,
+        `label = ${JSON.stringify(step.label)}`,
+        `gate = ${JSON.stringify(step.gate)}`,
+      );
+      if (step.badge?.trim()) lines.push(`badge = ${JSON.stringify(step.badge.trim())}`);
+      if (step.enabled === false) lines.push("enabled = false");
+      if (step.kind === "prompt") {
+        if (step.when) lines.push(`when = ${JSON.stringify(step.when)}`);
+        const text = resolveStepPromptText(step, workflowContext.projectKey, workflowContext.library.snippets).text;
+        lines.push(`text = ${JSON.stringify(text)}`);
+      }
+      if (step.kind === "commit" && typeof step.autoCommitIdleMin === "number") {
+        lines.push(`auto_commit_idle_min = ${step.autoCommitIdleMin}`);
+      }
+      if (step.kind === "review") {
+        if (step.resolveFindings !== undefined) lines.push(`resolve_findings = ${step.resolveFindings}`);
+        if (typeof step.fixRounds === "number") lines.push(`fix_rounds = ${step.fixRounds}`);
+      }
+      if (step.kind === "open_pr" && step.draft !== undefined) {
+        lines.push(`draft = ${step.draft}`);
+      }
+    }
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -195,6 +247,10 @@ export function FactoryLocalAutopilotPanel(props: {
   onSelectProject: (projectKey: string) => void;
   onUpdateLocalPolicy: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void> | void;
   onOpenBacklog: () => void;
+  workflowLibrary?: FactoryWorkflowLibrarySnapshot;
+  onSaveWorkflowLibrary?: (next: FactoryWorkflowLibrarySnapshot) => Promise<void> | void;
+  projectSkills?: readonly FactoryProjectSkill[];
+  configuredHarnesses?: readonly string[];
 }) {
   const {
     projects,
@@ -207,11 +263,16 @@ export function FactoryLocalAutopilotPanel(props: {
     onSelectProject,
     onUpdateLocalPolicy,
     onOpenBacklog,
+    workflowLibrary,
+    onSaveWorkflowLibrary,
+    projectSkills = [],
+    configuredHarnesses = [],
   } = props;
   const projectSelectId = useId();
   const reviewPolicySelectId = useId();
   const backendSelectId = useId();
   const [showLedger, setShowLedger] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
 
   const projectOptions = useMemo<SelectOption<string>[]>(
     () => projects.map((project) => ({ value: project.key, label: project.label })),
@@ -248,6 +309,20 @@ export function FactoryLocalAutopilotPanel(props: {
   const applyPatch = (patch: FactoryLocalProjectPolicy) => {
     void onUpdateLocalPolicy(selectedProject.key, patch);
   };
+
+  if (libraryOpen && workflowLibrary && onSaveWorkflowLibrary) {
+    return (
+      <FactoryWorkflowLibraryView
+        project={selectedProject}
+        projects={projects}
+        library={workflowLibrary}
+        skills={projectSkills}
+        configuredHarnesses={configuredHarnesses}
+        onSaveLibrary={onSaveWorkflowLibrary}
+        onBack={() => setLibraryOpen(false)}
+      />
+    );
+  }
 
   return (
     <div className="factory-ap-local" data-testid="factory-local-autopilot">
@@ -317,6 +392,20 @@ export function FactoryLocalAutopilotPanel(props: {
             : AUTOPILOT_MODE_HELP[effectiveMode]}
         </div>
       </div>
+
+      {workflowLibrary && onSaveWorkflowLibrary ? (
+        <FactoryWorkflowSection
+          project={selectedProject}
+          projects={projects}
+          library={workflowLibrary}
+          repoWorkflow={snapshot?.policy.workflow}
+          skills={projectSkills}
+          configuredHarnesses={configuredHarnesses}
+          disabled={Boolean(busy)}
+          onSaveLibrary={onSaveWorkflowLibrary}
+          onOpenLibrary={() => setLibraryOpen(true)}
+        />
+      ) : null}
 
       <div className="factory-ap-field">
         <label htmlFor={reviewPolicySelectId}>Review policy</label>
