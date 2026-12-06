@@ -28,6 +28,9 @@ import {
   factoryAgentRunActivity,
   factoryRunHasThread,
   factoryRunFilesAtHead,
+  factoryUpdateOverlapInput,
+  findFactoryBotUpdatesWaitingOnHumanPrs,
+  isFactoryBotAuthor,
   classifyFactoryRollback,
   summarizeFactoryBlastRadius,
   type FactoryQueueDecision,
@@ -774,6 +777,9 @@ export function createFactoryAgentToolsHandler(
     for (const run of runs) {
       if (run.prNumber !== undefined && !runByPr.has(run.prNumber)) runByPr.set(run.prNumber, run);
     }
+    const waitingOnPrs = findFactoryBotUpdatesWaitingOnHumanPrs(
+      projection.pullRequests.map((pr) => factoryUpdateOverlapInput(pr, runByPr.get(pr.number))),
+    );
 
     const lanes: Record<string, Array<Record<string, unknown>>> = {
       "Needs you": [],
@@ -880,6 +886,7 @@ export function createFactoryAgentToolsHandler(
           awaitingApproval,
           postMergeFailure,
           queueEvicted,
+          waitingOnPr: waitingOnPrs.get(pr.number),
         });
         if (filesTruncated && decision.bucket === "needs_you" && decision.reasonLabel === "files not inspected") {
           decision = { bucket: "needs_you", priority: 0, reasonKind: "cant_undo", reasonLabel: "large diff (>100 files)" };
@@ -907,7 +914,7 @@ export function createFactoryAgentToolsHandler(
         queueNeedsYou.push({
           priority: decision.priority,
           updatedAt: Math.max(pr.activity?.updatedAt ?? 0, factoryAgentRunActivity(run) ?? 0, ...threads.map((thread) => thread.updatedAt ?? 0)),
-          isBot: pr.activity?.isBot === true, hasOwningThread: Boolean(threads.length || factoryRunHasThread(run)),
+          isBot: isFactoryBotAuthor(pr.activity?.author, pr.activity?.isBot), hasOwningThread: Boolean(threads.length || factoryRunHasThread(run)),
           number: pr.number,
           title: pr.title,
           url: pr.url,

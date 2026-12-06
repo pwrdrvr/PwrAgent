@@ -72,6 +72,17 @@ export interface FactoryQueueInput {
   postMergeFailure?: boolean;
   queueEvicted?: boolean;
   ownerOffline?: boolean;
+  /** Open human PR that already rewrites this bot dependency update's files (see `findFactoryBotUpdatesWaitingOnHumanPrs`). */
+  waitingOnPr?: number;
+}
+
+export interface FactoryUpdateOverlapPr {
+  number: number;
+  lifecycle: FactoryProjectPullRequest["lifecycle"];
+  isBot: boolean;
+  hasOwningThread: boolean;
+  /** Undefined when the full changed-file list has not been observed. */
+  changedFiles?: readonly string[];
 }
 
 export interface FactoryQueueDecision {
@@ -168,8 +179,9 @@ function getReviewCoveragePolicyMatcher(patterns?: readonly string[]): (filePath
 }
 
 function changesMigration(file: string): boolean {
-  return classifyReviewCoveragePath(file) === "logic"
-    && (migration.test(file) || sensitiveKind(file) === "migration");
+  const kind = sensitiveKind(file);
+  return classifyReviewCoveragePath(file) === "logic" && kind !== "dependencies"
+    && (migration.test(file) || kind === "migration");
 }
 
 export function classifyFactoryChangedFileGroup(filePath: string): FactoryChangedFileGroupName {
@@ -320,6 +332,58 @@ export function factoryRunFilesAtHead(run: FactoryRun | undefined, head?: string
   return head && run?.headOid === head && run.prFilesHeadOid === head && !run.prFilesIncomplete ? run.changedFiles : undefined;
 }
 
+export function isFactoryBotAuthor(author?: string, explicitIsBot?: boolean): boolean {
+  if (explicitIsBot === true) return true;
+  if (!author) return false;
+  return /\[bot\]$/i.test(author) || /^(?:dependabot|renovate|github-actions)$/i.test(author.trim());
+}
+
+export function factoryUpdateOverlapInput(
+  pr: FactoryProjectPullRequest,
+  run?: FactoryRun,
+  hasLinkedThread = false,
+): FactoryUpdateOverlapPr {
+  return {
+    number: pr.number,
+    lifecycle: pr.lifecycle,
+    isBot: isFactoryBotAuthor(pr.activity?.author, pr.activity?.isBot),
+    hasOwningThread: Boolean(pr.localState?.threads.length || hasLinkedThread || factoryRunHasThread(run)),
+    changedFiles: pr.activity?.changedFilesTruncated
+      ? undefined
+      : pr.activity?.changedFiles ?? factoryRunFilesAtHead(run, pr.revision?.headOid),
+  };
+}
+
+/**
+ * Maps each unowned bot dependency update to the lowest-numbered open human PR
+ * that changes one of the same files. Landing that PR rewrites the update's
+ * manifests, and the bot then rebases or closes it, so until then the update
+ * is not the operator's next decision.
+ */
+export function findFactoryBotUpdatesWaitingOnHumanPrs(prs: readonly FactoryUpdateOverlapPr[]): Map<number, number> {
+  const lowestHumanPrByFile = new Map<string, number>();
+  for (const pr of prs) {
+    if (pr.lifecycle !== "open" || pr.isBot || !pr.changedFiles) continue;
+    for (const file of pr.changedFiles) {
+      const current = lowestHumanPrByFile.get(file);
+      if (current === undefined || pr.number < current) lowestHumanPrByFile.set(file, pr.number);
+    }
+  }
+  const waiting = new Map<number, number>();
+  if (lowestHumanPrByFile.size === 0) return waiting;
+  for (const pr of prs) {
+    if (pr.lifecycle !== "open" || !pr.isBot || pr.hasOwningThread || !pr.changedFiles?.length) continue;
+    if (!pr.changedFiles.every((file) => classifyFactoryChangedFileGroup(file) === "deps_config")) continue;
+    let target: number | undefined;
+    for (const file of pr.changedFiles) {
+      const human = lowestHumanPrByFile.get(file);
+      if (human !== undefined && (target === undefined || human < target)) target = human;
+    }
+    if (target !== undefined) waiting.set(pr.number, target);
+  }
+  return waiting;
+}
+
 export function hasRecentFactoryCompletion(threads?: readonly { updatedAt?: number }[], runUpdatedAt?: number, now = Date.now()): boolean {
   const recent = (at?: number) => at !== undefined && at <= now && now - at <= 48 * 60 * 60 * 1000;
   return recent(runUpdatedAt) || Boolean(threads?.some((thread) => recent(thread.updatedAt)));
@@ -338,8 +402,10 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
     }
     return background("draft");
   }
-  if (input.alwaysHumanMatches.length) return human("cant_undo", "touches policy");
-  if (input.rollbackKind !== "clean_revert") return human("cant_undo", input.rollbackKind === "careful_migration" ? "migration" : input.rollbackKind === "careful_deps" ? "dependency change" : "irreversible operations");
+  if (input.waitingOnPr !== undefined) return background(`waiting on #${input.waitingOnPr}`);
+  if (input.rollbackKind === "irreversible_ops" || input.rollbackKind === "careful_migration") {
+    return human("cant_undo", input.rollbackKind === "careful_migration" ? "migration" : "irreversible operations");
+  }
   if (input.awaitingApproval) return human("cant_undo", "approval needed");
   if (input.ownerOffline) return human("blocked", "owner offline");
   if (input.queueEvicted) return human("blocked", "queue eviction");
@@ -349,6 +415,9 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
   if (input.checksHeadOid !== input.headOid) return background("waiting for head checks");
   if (input.checks === "failed") return human("blocked", "CI failed");
   if (input.checks !== "passed") return background("checks pending");
+  // A protected path or a dependency change still reverts cleanly in Git: hold it for review, not as Can't undo.
+  if (input.alwaysHumanMatches.length) return human("needs_review", "touches policy");
+  if (input.rollbackKind === "careful_deps") return human("needs_review", "dependency change");
   const coverage = input.reviewCoverage;
   const exact = input.requireExactHeadReview || coverage?.mode === "exact_head";
   const reviewed = coverage?.verdict === "covered" && coverage.currentHead === input.headOid

@@ -588,7 +588,11 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
         data-testid="factory-decision-card"
       >
         <div className="factory-decision-v3__eyebrow">
-          {isCantUndo ? "Can't undo · read before merging" : "Ready to land"}
+          {!isCantUndo
+            ? "Ready to land"
+            : item.reasonKind === "cant_undo"
+              ? "Can't undo · read before merging"
+              : "Sign-off required · read before merging"}
         </div>
 
         {isCantUndo ? (

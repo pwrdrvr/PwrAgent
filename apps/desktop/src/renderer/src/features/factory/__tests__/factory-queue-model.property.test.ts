@@ -10,6 +10,7 @@ import { classifyTimelineGroup, projectFactoryTimeline } from "../factory-dwell"
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
+  factoryRowsWaitingOnHumanPrs,
   isTombstonePhase,
   nextOpenQueueItemId,
   partitionFactoryQueue,
@@ -219,6 +220,52 @@ describe("factory-queue-model invariants", () => {
     expect(partition.needs).toHaveLength(1);
     expect(partition.batchPlan.eligible).toHaveLength(0);
     expect(partition.batchPlan.held).toHaveLength(1);
+  });
+
+  // Counterexample from a real queue: Dependabot bumps filled Needs you as "Can't undo"
+  // while the operator's own PR was already rewriting the same manifests.
+  it("ranks bot dependency bumps as reviews, keeps their merge sign-off, and parks the ones a human PR overlaps", () => {
+    const human = makePr({
+      number: 7,
+      title: "chore: modernize dependencies",
+      activity: { checks: "passed", updatedAt: 1_790_000_000_000, changedFiles: ["package.json", "pnpm-lock.yaml", "src/app.ts"] },
+    });
+    const overlapping = makePr({
+      number: 15,
+      title: "chore(deps-dev): bump ts-jest from 29.1.2 to 29.4.14",
+      activity: {
+        checks: "passed", author: "app/dependabot", isBot: true, updatedAt: 1_790_000_100_000,
+        changedFiles: ["package.json", "pnpm-lock.yaml"],
+      },
+    });
+    const separate = makePr({
+      number: 21,
+      title: "chore(deps): bump aggregate-error from 3.1.0 to 5.0.0",
+      activity: {
+        checks: "passed", author: "app/dependabot", isBot: true, updatedAt: 1_790_000_200_000,
+        changedFiles: ["packages/writer/package.json"],
+      },
+    });
+    const rows = [human, overlapping, separate].map((pr) => makeRow(pr));
+    const waiting = factoryRowsWaitingOnHumanPrs(rows);
+    expect([...waiting]).toEqual([[15, 7]]);
+    const [humanItem, overlappingItem, separateItem] = rows.map((row) => buildFactoryQueueItem({
+      projectKey: "directory:/example/aster",
+      projectLabel: "Aster",
+      row,
+      waitingOnPr: waiting.get(row.pr!.number),
+    }));
+
+    expect(humanItem!).toMatchObject({ section: "needs_you", reasonKind: "needs_review", requiresAck: true });
+    expect(separateItem!).toMatchObject({
+      section: "needs_you", reasonKind: "needs_review", requiresAck: true, reasonLine: "CI green · dependency update",
+    });
+    expect(projectQueueItemToBoardRow(separateItem!).queueHold).toBeUndefined();
+    expect(overlappingItem!).toMatchObject({
+      section: "background", requiresAck: true, canDirectMerge: true, reasonLine: "Waiting on #7 · same dependency files",
+    });
+    expect(partitionFactoryQueue([humanItem!, overlappingItem!, separateItem!], {}).needs.map((item) => item.row.pr!.number))
+      .toEqual([7, 21]);
   });
 
   it("wakes up a session-snoozed PR automatically as soon as headOid advances", () => {

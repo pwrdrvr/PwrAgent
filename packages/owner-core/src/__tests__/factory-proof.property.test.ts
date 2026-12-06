@@ -26,7 +26,8 @@ const blockers: Partial<FactoryBatchItem>[] = [
   { reviewCoverage: undefined }, { reviewCoverage: { ...green.reviewCoverage!, currentHead: "old" } },
   { reviewCoverage: { ...green.reviewCoverage!, verdict: "needs_review" } },
   { mergeableState: "conflicting" }, { openFindings: 1 }, { runningTurn: true },
-  { alwaysHumanMatches: ["policy"] }, { rollbackKind: "careful_migration" }, { rollbackKind: "irreversible_ops" },
+  { alwaysHumanMatches: ["policy"] }, { rollbackKind: "careful_deps" }, { rollbackKind: "careful_migration" },
+  { rollbackKind: "irreversible_ops" }, { waitingOnPr: 7 },
   { lifecycle: "merged" }, { lifecycle: "closed" }, { headOid: undefined }, { queueEvicted: true },
   { managedReviewRunning: true }, { postMergeFailure: true }, { ownerOffline: true }, { awaitingApproval: true },
 ];
