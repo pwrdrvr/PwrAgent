@@ -58,7 +58,6 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type { NativeVoiceApi } from "../../../../shared/native-voice";
-import { Select } from "../../components/Select";
 import { LightningIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import { useDesktopApi } from "../../lib/desktop-api";
@@ -1243,7 +1242,7 @@ function FactoryWorkspace(props: {
 
   const backendCatalogs = useFactoryBackendCatalogs({
     api: api ?? undefined,
-    enabled: Boolean(api?.startReview || props.overlay === "policy"),
+    enabled: Boolean(api?.startReview || props.overlay === "policy" || props.overlay === "brief"),
     rows: scopedRows,
     localInstanceId: federationTodos.localInstanceId,
   });
@@ -2459,10 +2458,6 @@ function FactoryWorkspace(props: {
   };
 
   const briefProject = projectByKey.get(briefProjectKey ?? "") ?? primaryProject;
-  const briefProjectOptions = useMemo(
-    () => props.projects.map((p) => ({ value: p.key, label: p.label })),
-    [props.projects],
-  );
 
   return (
     <FactoryPrStatusStoreContext.Provider value={prStatusStore}>
@@ -2751,20 +2746,13 @@ function FactoryWorkspace(props: {
             onClose={props.closeOverlay}
             footer={<span>Lands in Board → Draft / Building</span>}
           >
-            <div className="factory-slideover__field">
-              <label id="factory-brief-project-label" htmlFor="factory-brief-project">Project</label>
-              <Select
-                id="factory-brief-project"
-                aria-labelledby="factory-brief-project-label"
-                value={briefProject.key}
-                options={briefProjectOptions}
-                onChange={(value) => setBriefProjectKey(value)}
-              />
-            </div>
             <FactoryProjectBrief
-              key={briefProject.key}
               project={briefProject}
+              projects={props.projects}
+              projectActivity={projectLastActivityAt}
+              onSelectProject={setBriefProjectKey}
               api={api}
+              backends={backendCatalogs.local}
               initialBrief={briefDraft?.text}
               initialBriefNonce={briefDraft?.nonce}
               onOpenDecisions={() => {
@@ -2772,16 +2760,6 @@ function FactoryWorkspace(props: {
                 handleSelectHomeView("backlog");
               }}
             />
-            <ul className="factory-gate-list">
-              <li>
-                <span>New worktree · {briefProject.label}</span>
-                <span className="factory-context">Isolated</span>
-              </li>
-              <li>
-                <span><strong>Stops at Human Review</strong> — never merges</span>
-                <span className="factory-context">Policy</span>
-              </li>
-            </ul>
           </FactorySlideover>
         ) : null}
 

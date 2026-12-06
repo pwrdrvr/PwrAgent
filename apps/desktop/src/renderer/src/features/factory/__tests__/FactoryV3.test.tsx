@@ -680,11 +680,11 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     });
     expect(screen.queryByTestId("factory-shortcuts-sheet")).toBeNull();
 
-    // Open `+ Brief` slide-over and type `m` inside its textarea: MUST NOT arm or trigger merge!
+    // Open `+ Brief` slide-over and type `m` inside its editor: MUST NOT arm or trigger merge!
     await act(async () => {
       fireEvent.click(screen.getByTestId("factory-new-brief"));
     });
-    const briefInput = await screen.findByPlaceholderText(/Describe the outcome/i);
+    const briefInput = await screen.findByRole("textbox", { name: /What should .+ deliver\?/ });
     briefInput.focus();
     await act(async () => {
       fireEvent.keyDown(briefInput, { key: "m" });
