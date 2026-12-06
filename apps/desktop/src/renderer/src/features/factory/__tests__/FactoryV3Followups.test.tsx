@@ -892,7 +892,7 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
       "streaming-sitemaps Not loaded",
       "PwrAgnt pwrdrvr/PwrAgnt 3 checkouts",
     ]);
-    expect(within(list).getByRole("button", { name: /^finicky: selected, Couldn't load\./ }))
+    expect(within(list).getByRole("button", { name: /^finicky Couldn't load, selected\./ }))
       .toHaveAttribute("data-scope-filter-state", "include");
 
     // Tracking the repository registers its primary clone, not a worktree.
@@ -933,7 +933,7 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     // A saved key for a project that is no longer tracked selects nothing.
     const stale = renderBar({ include: ["directory:/example/untracked"], exclude: [] });
     expect(screen.queryByRole("button", { name: "Clear project selection" })).toBeNull();
-    expect(screen.getByRole("button", { name: /^aster: shown, 2 PRs\./ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /^aster 2 PRs, shown\./ })).toBeVisible();
     stale.unmount();
 
     renderBar({ include: [], exclude: [tracked.key] });

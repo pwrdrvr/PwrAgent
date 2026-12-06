@@ -687,7 +687,9 @@ registerSharedAudit({
     const scopeTrigger = factory.getByTestId("factory-scope");
     const scopeMenu = factory.getByRole("dialog", { name: "Projects in Factory", exact: true });
     await scopeTrigger.press("Enter");
-    await expect(scopeMenu.getByRole("checkbox", { name: /^Aster\b/ })).toBeChecked();
+    // Tracked projects are tri-state buttons; the board opens scoped to Aster.
+    await expect(scopeMenu.getByRole("button", { name: /^Aster\b.*, selected\./ }))
+      .toHaveAttribute("data-scope-filter-state", "include");
     await scan(factory, "Factory board and project scope menu");
     await factory.keyboard.press("Escape");
     await expect(scopeMenu).toBeHidden();
