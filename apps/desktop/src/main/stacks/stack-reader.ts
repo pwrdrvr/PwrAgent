@@ -154,10 +154,14 @@ type InventoryCheckoutResult = { cwd: string; checkout: CheckoutLookup; corrobor
 type Clone = Checkout & { catalog: CatalogRead };
 type CheckoutIdentity = NonNullable<Awaited<ReturnType<ReturnType<typeof createStackCheckoutHints>["checkoutIdentity"]>>>;
 type WorktreeRoster = { seed: Checkout; roots: ReadonlySet<string>; configVersion: string; remoteCandidates: string[] };
+type WorktreeInventoryOutcome =
+  | { status: "ready"; roster: WorktreeRoster }
+  | { status: "declined"; configVersion: string }
+  | { status: "unavailable" };
 type RosterMember = { roster: WorktreeRoster; gitDir: string };
 type RegisteredWorktrees = {
   commonVersion: string;
-  pending: Promise<WorktreeRoster | undefined>;
+  pending: Promise<WorktreeInventoryOutcome>;
   ready?: WorktreeRoster;
 };
 
@@ -367,25 +371,36 @@ export class StackReadObservation {
     });
   }
 
-  async registeredCheckout(cwd: string, before: CheckoutIdentity, ready?: WorktreeRoster): Promise<Checkout | undefined> {
-    if (!before.registeredWorktree || !before.commonVersion || this.hints.requiresGitDiscovery) return undefined;
+  async registeredCheckout(
+    cwd: string,
+    before: CheckoutIdentity,
+    ready?: WorktreeRoster,
+  ): Promise<{ checkout?: Checkout; declinedConfigVersion?: string }> {
+    if (!before.registeredWorktree || !before.commonVersion || this.hints.requiresGitDiscovery) return {};
     let inventory = this.worktreeInventories.get(before.commonDir);
     if (!inventory) {
       const pending = this.readRegisteredWorktrees(cwd, before);
       const entry: RegisteredWorktrees = { commonVersion: before.commonVersion, pending };
       this.worktreeInventories.set(before.commonDir, entry);
       inventory = entry;
-      ready = entry.ready = await pending;
+      const outcome = await pending;
+      if (outcome.status === "ready") ready = entry.ready = outcome.roster;
     }
-    if (inventory.commonVersion !== before.commonVersion) return undefined;
-    const roster = await inventory.pending;
-    if (!roster?.roots.has(before.root)) return undefined;
+    if (inventory.commonVersion !== before.commonVersion) return {};
+    const outcome = await inventory.pending;
+    if (outcome.status === "declined") {
+      if (!await this.hasCurrentRegistration(cwd, before)) return {};
+      return { declinedConfigVersion: outcome.configVersion };
+    }
+    if (outcome.status !== "ready") return {};
+    const { roster } = outcome;
+    if (!roster.roots.has(before.root)) return {};
     // A witness taken before Git finished the inventory can have changed
     // while Git ran. A later witness already sees changes to that checkout.
-    if (roster !== ready && !await this.hasCurrentRegistration(cwd, before)) return undefined;
+    if (roster !== ready && !await this.hasCurrentRegistration(cwd, before)) return {};
     const checkout = { cwd, root: before.root, commonDir: before.commonDir };
     this.rosterByCheckout.set(checkout, { roster, gitDir: before.gitDir });
-    return checkout;
+    return { checkout };
   }
 
   private async hasCurrentRegistration(cwd: string, before: CheckoutIdentity): Promise<boolean> {
@@ -393,33 +408,41 @@ export class StackReadObservation {
     return current?.registeredWorktree === true && current.version === before.version;
   }
 
-  private async readRegisteredWorktrees(cwd: string, before: CheckoutIdentity): Promise<WorktreeRoster | undefined> {
+  private async readRegisteredWorktrees(cwd: string, before: CheckoutIdentity): Promise<WorktreeInventoryOutcome> {
     const demand = this.inventoryDemand;
     const seed = this.checkoutLookup(cwd, demand, checkoutPathClass(before.physicalDirectory, before.root));
     const checkout = await seed;
-    if (!checkout || checkout === "unavailable" || checkout.root !== before.root || checkout.commonDir !== before.commonDir) return undefined;
-    let roster: WorktreeRoster | undefined;
+    if (!checkout || checkout === "unavailable" || checkout.root !== before.root || checkout.commonDir !== before.commonDir) {
+      return { status: "unavailable" };
+    }
+    let outcome: WorktreeInventoryOutcome = { status: "unavailable" };
     try {
       // Follow unconditional includes in all config scopes. Git reports
       // conditional directives even when their target is disabled at the seed.
       const config = await readEffectiveConfig(checkout.root, demand, this);
-      if (!configCanVaryAcrossWorktrees(config, before.commonDir)) {
+      const configVersion = effectiveConfigVersion(config);
+      if (configCanVaryAcrossWorktrees(config, before.commonDir)) {
+        outcome = { status: "declined", configVersion };
+      } else {
         const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, { origin: this, operation: "roster-list", pathClass: "root" });
         const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
           (branch || entries.includes("detached")) && !entries.some((entry) => /^prunable(?: |$)/.test(entry)))
           .map(({ path }) => path));
         if (roots.has(checkout.root)) {
-          roster = { seed: checkout, roots, configVersion: effectiveConfigVersion(config), remoteCandidates: rosterRemoteCandidates(config) };
+          outcome = {
+            status: "ready",
+            roster: { seed: checkout, roots, configVersion, remoteCandidates: rosterRemoteCandidates(config) },
+          };
         }
       }
     } catch {
       demand.signal?.throwIfAborted();
     }
-    if (await this.hasCurrentRegistration(cwd, before)) return roster;
+    if (await this.hasCurrentRegistration(cwd, before)) return outcome;
     // The exact lookup predates a changed registration. Discard it so the
     // fallback observes the seed's current checkout even if the roster failed.
     if (this.checkouts.get(cwd) === seed) this.checkouts.delete(cwd);
-    return undefined;
+    return { status: "unavailable" };
   }
 
   async checkout(cwd: string, demand = this.demand): Promise<Checkout | undefined> {
@@ -1455,11 +1478,29 @@ export class StackReader {
       }
       return checkout;
     };
+    let cacheVersion: string | undefined = checkRegistration ? undefined : version;
+    let requireTtl = false;
+    if (checkRegistration) {
+      const registration = await observation.registeredCheckout(cwd, before, ready);
+      if (registration.checkout) {
+        inventoryDemand.signal?.throwIfAborted();
+        return recordWitness(registration.checkout, true);
+      }
+      // When effective config varies across worktrees (e.g. user includeIf),
+      // roster admission declines. Key the fallback cache by both checkout
+      // identity and the observed effective config version with a bounded TTL
+      // so repeated sidebar scans do not re-spawn rev-parse per worktree while
+      // edits to external Git config invalidate immediately.
+      if (registration.declinedConfigVersion && version) {
+        cacheVersion = JSON.stringify([version, "roster-declined", registration.declinedConfigVersion]);
+        requireTtl = true;
+      }
+    }
+
     const cached = this.inventoryCheckouts.get(key);
     if (
-      !checkRegistration
-      && version
-      && cached?.version === version
+      cacheVersion
+      && cached?.version === cacheVersion
       && (cached.checkout !== "unavailable" || allowUnavailableCache)
     ) {
       const fresh = cached.expiresAt > this.now();
@@ -1472,30 +1513,21 @@ export class StackReader {
           : recordWitness(cached.checkout && { ...cached.checkout, cwd }, true);
       }
     }
-    if (!cached || cached.version !== version) {
+    if (!cached || (cacheVersion && cached.version !== cacheVersion) || (!cacheVersion && !checkRegistration)) {
       this.inventoryCheckouts.delete(key);
     }
 
     const remember = (checkout: CheckoutLookup) => {
-      // Roster admission depends on effective config that can change between
-      // observations, including protected config outside this repository.
-      if (!version || checkRegistration) return;
+      if (!cacheVersion) return;
       if (checkout === "unavailable" && !allowUnavailableCache) return;
-      const expiresAt = checkout === "unavailable" || hints.installedGitVersion ? this.now() + 30_000 : Infinity;
+      const expiresAt = requireTtl || checkout === "unavailable" || hints.installedGitVersion ? this.now() + 30_000 : Infinity;
       this.deferredTtlRevalidations.delete(cwd);
       this.inventoryCheckouts.delete(key);
-      this.inventoryCheckouts.set(key, { version, checkout, expiresAt });
+      this.inventoryCheckouts.set(key, { version: cacheVersion, checkout, expiresAt });
       while (this.inventoryCheckouts.size > this.inventoryCheckoutCapacity) {
         this.inventoryCheckouts.delete(this.inventoryCheckouts.keys().next().value!);
       }
     };
-    if (checkRegistration) {
-      const checkout = await observation.registeredCheckout(cwd, before, ready);
-      if (checkout) {
-        inventoryDemand.signal?.throwIfAborted();
-        return recordWitness(checkout, true);
-      }
-    }
 
     const read = async (demand: PrMetadataDemand, locate: () => Promise<CheckoutLookup>, currentHints = hints) => {
       const checkout = await locate();
@@ -1519,11 +1551,11 @@ export class StackReader {
       return { cwd, checkout, corroborated };
     };
     const pathClass = before ? checkoutPathClass(before.physicalDirectory, before.root) : "unclassified";
-    if (!version || observation.hasCheckoutLookup(cwd)) {
+    if (!cacheVersion || observation.hasCheckoutLookup(cwd)) {
       const result = await read(inventoryDemand, () => observation.checkoutLookup(cwd, inventoryDemand, pathClass));
       return recordWitness(result.checkout, result.corroborated);
     }
-    const result = await this.sharedInventoryCheckout(key, version, observation,
+    const result = await this.sharedInventoryCheckout(key, cacheVersion, observation,
       (demand) => read(demand, () => locateCheckout(cwd, observation, demand, "discovery", pathClass), createStackCheckoutHints(demand)));
     const { checkout } = result;
     if (result.cwd === cwd) return recordWitness(checkout, result.corroborated);

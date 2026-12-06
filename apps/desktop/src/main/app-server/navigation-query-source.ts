@@ -145,6 +145,11 @@ export function stackIndexEventInvalidates(
 ): boolean {
   if (viewerOnlyNavigationEvent(notification.method)
     || notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD) return false;
+  if (notification.method === "navigation/invalidated") {
+    const sourceMethod = (notification.params as { sourceMethod?: unknown } | undefined)?.sourceMethod;
+    if (sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+      || sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD) return false;
+  }
   if (notification.method === "pullRequest/status/updated") {
     return pullRequestStatusEventRelevant(notification.params, prScope);
   }
@@ -563,6 +568,90 @@ export async function awaitStartupProviderCoverage(params: {
  * them, so they come from one read of the active bindings. CI watch marks
  * come from one read of the active watches the same way.
  */
+const plainSettledSnapshots = new WeakMap<NavigationQueryIndex, NavigationQueryIndex>();
+
+function stripSidebarStackFields(index: NavigationQueryIndex): NavigationQueryIndex {
+  const cached = plainSettledSnapshots.get(index);
+  if (cached) return cached;
+  const hasStackFields = index.threads.some((row) => row.stackMemberships !== undefined || row.stackLeadPrKey !== undefined);
+  const plain = hasStackFields
+    ? createNavigationQuerySnapshot({
+        ...index,
+        stacks: undefined,
+        threads: index.threads.map((row) => {
+          if (row.stackMemberships === undefined && row.stackLeadPrKey === undefined) return row;
+          const { stackMemberships: _members, stackLeadPrKey: _lead, ...rest } = row;
+          return rest;
+        }),
+      })
+    : index;
+  plainSettledSnapshots.set(index, plain);
+  return plain;
+}
+
+/**
+ * Check whether any thread in a sparse Federation subscription may reference a
+ * PR key (either via raw stored PR attachments or a bound stack). Conservatively
+ * returns `true` when owner storage is unavailable or keys are empty.
+ */
+export function subscribedThreadsMayReferencePullRequest(params: {
+  registry?: DesktopBackendRegistry;
+  threads: readonly NavigationIdentity[];
+  prKeys: readonly string[];
+}): boolean {
+  if (!params.threads.length) return false;
+  if (!params.prKeys.length) return true;
+  let overlayStore: ReturnType<typeof getDesktopOverlayStore> | undefined;
+  try {
+    overlayStore = getDesktopOverlayStore();
+  } catch {
+    return true;
+  }
+  if (!overlayStore) return true;
+  let registry: DesktopBackendRegistry | undefined = params.registry;
+  if (!registry) {
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+  }
+  const owner = registry ? liveOwners.get(registry) : undefined;
+  const live = owner?.overlay === overlayStore ? owner.scopes.get("all")?.reference.deref() : undefined;
+  const settled = live?.readSettled();
+  const fallbackRefs: NavigationIdentity[] = [];
+  const prListMatches = (prs: readonly PrSummary[] | undefined) => Boolean(prs?.some((pr) => {
+    const candidate = buildPullRequestStatusKey(pr);
+    return params.prKeys.some((key) => navigationPullRequestKeysMayMatch(candidate, key));
+  }));
+  const latestStacks = registry ? latestStackProjections.get(registry) : undefined;
+  let hasStackParticipant = false;
+  for (const ref of params.threads) {
+    if (settled && live?.hasPublishedThread(ref)) {
+      if (prListMatches(live.attachments(ref))) return true;
+      if (live.publishedRow(ref)?.stackMemberships?.length) hasStackParticipant = true;
+    } else {
+      fallbackRefs.push(ref);
+    }
+  }
+  if (fallbackRefs.length) {
+    const batches = overlayStore.readNavigationPullRequests(fallbackRefs);
+    for (const prs of batches) {
+      if (prListMatches(prs)) return true;
+    }
+  }
+  if (!hasStackParticipant && latestStacks?.stacks.length) {
+    const selectedKeys = new Set(params.threads.map((ref) => buildThreadIdentityKey(ref.backend, ref.threadId)));
+    hasStackParticipant = latestStacks.stacks.some((stack) =>
+      stack.layers.some((layer) => layer.thread && selectedKeys.has(layer.thread.key)));
+  }
+  if (hasStackParticipant) {
+    const scope = latestStacks?.overlayStore === overlayStore ? latestStacks.prScope : undefined;
+    if (params.prKeys.some((prKey) => pullRequestStatusEventRelevant({ prKey }, scope))) return true;
+  }
+  return false;
+}
+
 export function loadLocalNavigationQueryIndex(params: {
   backend?: AppServerBackendScope;
   callerReason: string;
@@ -572,6 +661,8 @@ export function loadLocalNavigationQueryIndex(params: {
   refreshProviders?: boolean;
   /** Display and coverage checks can use saved membership while discovery runs. */
   useSavedStartupInventory?: boolean;
+  /** Reuse an already-settled complete LiveNavigationIndex snapshot in O(1) when available. */
+  reuseSettledLive?: boolean;
   /** Actions that use checkout membership as authority need live Git verification. */
   requireVerifiedDirectories?: boolean;
   /** This caller renders thread stack membership. */
@@ -587,6 +678,18 @@ export function loadLocalNavigationQueryIndex(params: {
   /** Internal scope to keep a viewer's native stack lease independent of the owner's without re-scanning on remote pin churn. */
   stackLeaseScope?: object;
 }): Promise<NavigationQueryIndex> {
+  if (params.reuseSettledLive && !params.requireVerifiedDirectories && !params.refreshProviders && !params.includeStacks && !params.viewer) {
+    params.signal?.throwIfAborted();
+    const registry = params.registry ?? getDesktopBackendRegistry();
+    const overlayStore = getDesktopOverlayStore();
+    const backend = params.backend ?? "all";
+    if (registry.getStartupProviderRefreshStatus?.()?.state !== "checking") {
+      const owner = liveOwners.get(registry);
+      const live = owner?.overlay === overlayStore ? owner.scopes.get(backend)?.reference.deref() : undefined;
+      const settled = live?.readSettled(params.archiveDisplay ? params.callerReason : undefined);
+      if (settled) return Promise.resolve(stripSidebarStackFields(settled));
+    }
+  }
   return readNavigationQueryIndex(params, params.archiveDisplay ? new ArchiveDisplayDemand(params.callerReason) : undefined);
 }
 
@@ -637,6 +740,10 @@ async function readNavigationQueryIndex(
       // attachments. The page reads those statuses from the live registry.
       const viewerEvent = viewerOnlyNavigationEvent(event.notification.method);
       if (event.notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD) return;
+      if (event.notification.method === "navigation/invalidated" && event.federationLocalOnly
+        && (event.notification.params as { sourceMethod?: unknown } | undefined)?.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) {
+        return;
+      }
       if ((params.includeStacks ? stackIndexEventInvalidates(event.notification, stackPrScope)
         : !viewerEvent
           && event.notification.method !== "pullRequest/status/updated"
@@ -811,7 +918,7 @@ async function waitForSidebarRead<T>(work: Promise<T>, signal?: AbortSignal): Pr
 
 /** Sidebar membership and selection can render while the stack lease verifies Git. */
 export async function loadSidebarNavigationQueryIndex(
-  params: Parameters<typeof loadLocalNavigationQueryIndex>[0] & { viewerPins?: NavigationViewerProjection },
+  params: Parameters<typeof loadLocalNavigationQueryIndex>[0] & { viewerPins?: NavigationViewerProjection; federated?: boolean },
 ): Promise<NavigationQueryIndex> {
   params.signal?.throwIfAborted();
   if (params.requireVerifiedDirectories || params.refreshProviders) return loadLocalNavigationQueryIndex(params);
@@ -820,7 +927,10 @@ export async function loadSidebarNavigationQueryIndex(
   const overlay = getDesktopOverlayStore();
   const live = liveOwnerIndex(registry, backend, params.callerReason, overlay, !params.registry);
   const { owner, local } = await listingDiagnostics.trace("viewer-index", {}, async () => {
-    const owner = await waitForSidebarRead(live.read(params.archiveDisplay ? params.callerReason : undefined), params.signal);
+    const owner = await waitForSidebarRead(
+      live.read(params.archiveDisplay ? params.callerReason : undefined, params.federated ? { federated: true } : undefined),
+      params.signal,
+    );
     params.signal?.throwIfAborted();
     const local = params.viewerPins ? await waitForSidebarRead(live.viewer(owner, params.viewerPins, overlay.readViewerNavigationSourceVersion?.() ?? overlay.readNavigationSourceVersion?.() ?? ""), params.signal)
       : params.viewer ? createNavigationQuerySnapshot(await waitForSidebarRead(params.viewer.project(owner), params.signal), undefined, owner) : owner;
@@ -1628,6 +1738,9 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     } : undefined,
     version: () => (overlay.readOwnerNavigationSourceVersion?.() ?? overlay.readNavigationSourceVersion?.() ?? "")
       + "|" + readMessagingBindingsRevision(),
+    summaryCheckpoint: () => backend === "all" || backend === "codex"
+      ? registry.navigationDirectoryScope?.summaryCheckpoint()
+      : undefined,
     sqlite: (rows) => registry.reconcileSqliteNavigationThreads(rows, backend),
     changedKeys: (before, after) => {
       const [storage, bindings] = before.split("|");
@@ -1772,12 +1885,16 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       ? { requestKindKeys: () => registry.getNavigationPendingRequestThreadKeysByKind() }
       : {}),
     openQuestionKeys: () => getLocalOpenQuestionThreadKeys(),
-    notify: (row) => {
-      void registry.publishLocalEvent?.({ backend: row?.backend ?? (backend === "all" ? "codex" : backend), notification: {
-        method: "navigation/invalidated", params: row
-          ? { sourceMethod: NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, threadId: row.threadId }
-          : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
-      } }).catch((error: unknown) => navigationQueryLog.warn("navigation reconciliation notification failed", { error: String(error) }));
+    notify: (row, options) => {
+      void registry.publishLocalEvent?.({
+        backend: row?.backend ?? (backend === "all" ? "codex" : backend),
+        ...(options?.localOnly ? { federationLocalOnly: true as const } : {}),
+        notification: {
+          method: "navigation/invalidated", params: row
+            ? { sourceMethod: NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, threadId: row.threadId }
+            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
+        },
+      }).catch((error: unknown) => navigationQueryLog.warn("navigation reconciliation notification failed", { error: String(error) }));
     },
     retentionChanged: (bytes) => admitLiveIndex(owner, backend, live, bytes),
     failed: (error) => navigationQueryLog.warn("navigation reconciliation failed", { error: String(error) }),

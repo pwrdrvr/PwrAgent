@@ -526,6 +526,7 @@ import {
   navigationPullRequestProjection,
   isExplicitSettledPrRequest,
   navigationQueryShowsStacks,
+  subscribedThreadsMayReferencePullRequest,
 } from "../app-server/navigation-query-source";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
 import { getDesktopNavigationDetailService } from "../app-server/navigation-detail-service";
@@ -1131,8 +1132,12 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
 
 /** A local event as this owner sends it to a federated viewer. */
 export function projectLocalEventForFederation(event: AgentEvent, ownerInstanceId: FederationInstanceId): AgentEvent {
-  if (event.navigationPullRequestKeyAliases) {
-    const { navigationPullRequestKeyAliases: _localAliases, ...federatedEvent } = event;
+  if (event.navigationPullRequestKeyAliases || event.federationLocalOnly) {
+    const {
+      navigationPullRequestKeyAliases: _localAliases,
+      federationLocalOnly: _localOnly,
+      ...federatedEvent
+    } = event;
     event = federatedEvent;
   }
   return rewriteLiveTranscriptImagesForFederation(projectThreadDisplayEvent(event), ownerInstanceId);
@@ -1295,6 +1300,17 @@ function equalFederationThreadSelections(
   return federationThreadSelectionKey(left) === federationThreadSelectionKey(right);
 }
 
+function federationThreadSelectionIncludes(
+  superset: FederationThreadSelection | undefined,
+  subset: FederationThreadSelection | undefined,
+): boolean {
+  if (!superset || !subset) return false;
+  if (superset.kind === "all") return true;
+  if (subset.kind === "all") return false;
+  const available = threadSelectionKeySet(superset.threads);
+  return subset.threads.every((thread) => available.has(buildThreadIdentityKey(thread.backend, thread.threadId)));
+}
+
 const threadSelectionKeySets = new WeakMap<
   readonly { backend: AppServerBackendKind; threadId: string }[],
   ReadonlySet<string>
@@ -1319,6 +1335,7 @@ export function eventMatchesThreadSelection(
   event: AgentEvent,
   eventClass: FederationEventClass,
   selection: FederationThreadSelection,
+  matchesPullRequest?: (threads: readonly { backend: AppServerBackendKind; threadId: string }[]) => boolean,
 ): boolean {
   if (selection.kind === "all") return true;
   // A directory set, a To-do feed and agent notices belong to the owner,
@@ -1348,6 +1365,9 @@ export function eventMatchesThreadSelection(
       if (targetIds.length === 0) return true;
       const selectedKeys = threadSelectionKeySet(selection.threads);
       return targetIds.some((id) => selectedKeys.has(buildThreadIdentityKey(event.backend, id)));
+    }
+    if (sourceMethod === "pullRequest/status/updated" && matchesPullRequest) {
+      return selection.threads.length > 0 && matchesPullRequest(selection.threads);
     }
     if (navigationInvalidationMayChangeMembership(sourceMethod)) return true;
   }
@@ -7644,7 +7664,7 @@ export class DesktopFederationRuntime {
       // continuous. The viewer must also prove it received through that frame.
       const previousNavigationCursor = previous?.stream && previous.viaPeerId === sourcePeerId
         && previous.eventClasses.has("navigation") && nextSelection.eventClasses.has("navigation")
-        && equalFederationThreadSelections(selectionForEventClass(previous, "navigation"), selectionForEventClass(nextSelection, "navigation"))
+        && federationThreadSelectionIncludes(selectionForEventClass(previous, "navigation"), selectionForEventClass(nextSelection, "navigation"))
         ? { epoch: previous.stream.epoch, sequence: previous.stream.sequence } : undefined;
       this.sendEnvelopeToEventSubscriber(subscriberInstanceId, {
         id: `federation-stream:${randomUUID()}`,
@@ -7959,8 +7979,12 @@ export class DesktopFederationRuntime {
     this.localEventStream.push(event);
   }
 
-  private broadcastLocalBackendEvent(event: AgentEvent): void {
+  private broadcastLocalBackendEvent(
+    event: AgentEvent,
+    matchesPullRequest?: (threads: readonly { backend: AppServerBackendKind; threadId: string }[]) => boolean,
+  ): void {
     if (!this.router
+      || event.federationLocalOnly
       || event.notification.method === "thread/start/pending"
       || event.notification.method.startsWith("thread/goal/")
       || event.notification.method.startsWith("factory/")) return;
@@ -7972,7 +7996,22 @@ export class DesktopFederationRuntime {
       } };
     }
     const invalidation = navigationInvalidationForLocalEvent(event);
-    if (invalidation) this.broadcastLocalBackendEvent(invalidation);
+    if (invalidation) {
+      let prMatcher: ((threads: readonly { backend: AppServerBackendKind; threadId: string }[]) => boolean) | undefined;
+      if (event.notification.method === "pullRequest/status/updated") {
+        const prKey = typeof (event.notification.params as { prKey?: unknown } | undefined)?.prKey === "string"
+          ? (event.notification.params as { prKey: string }).prKey.trim()
+          : "";
+        const prKeys = [
+          ...(prKey ? [prKey] : []),
+          ...(event.navigationPullRequestKeyAliases ?? []).filter((alias): alias is string => typeof alias === "string" && alias.trim().length > 0),
+        ];
+        if (prKeys.length > 0) {
+          prMatcher = (threads) => subscribedThreadsMayReferencePullRequest({ threads, prKeys });
+        }
+      }
+      this.broadcastLocalBackendEvent(invalidation, prMatcher);
+    }
     const ownerInstanceId = this.ensureLocalInstanceId();
     const eventClass = federationEventClassForMethod(event.notification.method);
     let federatedEvent: AgentEvent | undefined;
@@ -7996,6 +8035,7 @@ export class DesktopFederationRuntime {
           event,
           eventClass,
           selectionForEventClass(subscription, eventClass),
+          matchesPullRequest,
         )
       ) {
         continue;
@@ -8487,7 +8527,9 @@ function localBackendOperations(
               await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason, deadlineAt, signal });
               const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
               return load({ backend: request.backend,
+                ...(sidebar ? { federated: true } : {}),
                 useSavedStartupInventory: request.query.kind === "group-members",
+                reuseSettledLive: request.query.kind === "group-members",
                 callerReason: "federation-navigation-query", archiveDisplay: true, includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
             },
             request, scopeKey,
