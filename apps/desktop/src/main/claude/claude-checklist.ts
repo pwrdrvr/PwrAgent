@@ -39,15 +39,20 @@ function taskStep(value: unknown, creating = false): TaskStep | undefined {
   return isStatus(status) ? { taskId: task.id, step: task.subject, status } : undefined;
 }
 
+// Live snapshots share unchanged rows. Keep the authoritative values independent of consumers.
+function checklistStep({ step, status }: AppServerThreadPlanStep): AppServerThreadPlanStep {
+  return Object.freeze({ step, status });
+}
+
 /** Only structured results from a correlated built-in call can change the plan. */
 export class ClaudeChecklist {
-  private tasks: Map<string, TaskStep>;
+  private tasks: Map<string, AppServerThreadPlanStep>;
 
   constructor(plan?: ClaudeChecklistPlan) {
     this.tasks = new Map();
     plan?.steps.forEach((step, index) => {
       const taskId = plan.claudeChecklist.taskIds[index];
-      if (typeof taskId === "string" && taskId) this.tasks.set(taskId, { ...step, taskId });
+      if (typeof taskId === "string" && taskId) this.tasks.set(taskId, checklistStep(step));
     });
   }
 
@@ -56,11 +61,12 @@ export class ClaudeChecklist {
     if (!output) return undefined;
     if (tool === "TaskList") {
       if (!Array.isArray(output.tasks)) return undefined;
-      const next = new Map<string, TaskStep>();
+      const next = new Map<string, AppServerThreadPlanStep>();
       for (const task of output.tasks) {
         const step = taskStep(task);
         if (!step || next.has(step.taskId)) return undefined;
-        next.set(step.taskId, step);
+        const saved = this.tasks.get(step.taskId);
+        next.set(step.taskId, saved?.step === step.step && saved.status === step.status ? saved : checklistStep(step));
       }
       this.tasks = next;
       return "snapshot";
@@ -68,6 +74,8 @@ export class ClaudeChecklist {
     if (tool === "TaskCreate") {
       const step = taskStep(output.task, true);
       if (!step) return undefined;
+      const existing = this.tasks.get(step.taskId);
+      if (existing?.step === step.step && existing.status === step.status) return "snapshot";
       return this.applyDelta(step);
     }
     if (output.success !== true || typeof output.taskId !== "string" || !Array.isArray(output.updatedFields)) return undefined;
@@ -77,18 +85,18 @@ export class ClaudeChecklist {
     if (output.updatedFields.includes("deleted")) return this.applyDelta({ taskId: output.taskId, deleted: true });
     // A rename acknowledgement names the field, but only a later list supplies its saved value.
     if (!output.updatedFields.includes("status") || !isStatus(status) || previous.status === status) return undefined;
-    return this.applyDelta({ ...previous, status });
+    return this.applyDelta({ taskId: output.taskId, step: previous.step, status });
   }
 
   applyDelta(change: ClaudeChecklistDelta): ClaudeChecklistDelta {
     if ("deleted" in change) this.tasks.delete(change.taskId);
-    else this.tasks.set(change.taskId, change);
+    else this.tasks.set(change.taskId, checklistStep(change));
     return change;
   }
 
   plan(listId: string): Pick<ClaudeChecklistPlan, "steps" | "claudeChecklist"> {
     return {
-      steps: Array.from(this.tasks.values(), ({ step, status }) => ({ step, status })),
+      steps: [...this.tasks.values()],
       claudeChecklist: { listId, taskIds: [...this.tasks.keys()] },
     };
   }

@@ -5291,6 +5291,13 @@ describe("Claude transcript fidelity", () => {
 
   it("bounds cumulative checklist replay bytes per create and recovers every task", async () => {
     const count = 40;
+    const stringify = JSON.stringify;
+    let serializedSteps = 0;
+    const serialization = vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+      if (value?.type === "plan" && Array.isArray(value.steps)) serializedSteps += value.steps.length;
+      return stringify(value, ...args);
+    });
+    onTestFinished(() => serialization.mockRestore());
     const f = await fixture(async function* () {
       yield init;
       for (let i = 0; i < count; i++) {
@@ -5306,6 +5313,10 @@ describe("Claude transcript fidelity", () => {
     const bytes = lines.filter((line) => JSON.parse(line).id === `plan:${turnId}`)
       .reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
     expect(bytes).toBeLessThan(300 * count);
+    expect(serializedSteps).toBeLessThanOrEqual(count);
+    const steps = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? (notification.params.plan as { steps: object[] }).steps : []);
+    expect(new Set(steps).size).toBe(count);
     const cold = new ClaudeSessionStore(f.root);
     expect((await cold.entries(threadId)).find((entry) => entry.type === "plan")?.steps)
       .toEqual(Array.from({ length: count }, (_, i) => ({ step: `Task ${i}`, status: "pending" })));

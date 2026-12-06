@@ -6571,11 +6571,14 @@ describe("DesktopBackendRegistry", () => {
     });
     try {
       const alpha = ask("alpha");
+      void alpha.catch(() => {});
+      await waitForCondition(() => requests.length === 1);
       const beta = ask("beta");
       await waitForCondition(() => requests.length === 2);
       await complete("beta");
       await expect(beta).resolves.toEqual({ action: "accept" });
       expect(resolved).toEqual(["beta"]);
+      expect(requests).toEqual(["alpha", "beta", "alpha"]);
       await complete("alpha");
       await expect(alpha).resolves.toEqual({ action: "accept" });
       expect(resolved).toEqual(["beta", "alpha"]);

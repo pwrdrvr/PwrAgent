@@ -480,10 +480,10 @@ type RunningTurn = {
   startedAt: number;
   entries: Map<string, AppServerThreadEntry>;
   /**
-   * A hash of each entry as it was last saved. The turn's end saves only the
-   * entries that changed since, then one record of the turn's status.
+   * Last persisted revision of each row. The turn's end writes changed rows
+   * and one record with the final turn status.
    */
-  savedEntries: Map<string, string>;
+  savedEntries: Map<string, string | ClaudeChecklistPlan>;
   started?: boolean;
   /** Claude began this turn itself, answering a settled task. */
   followUp?: boolean;
@@ -737,7 +737,9 @@ function claudePromptUuid(turn: RunningTurn): NonNullable<SDKUserMessage["uuid"]
 }
 
 /** An entry's saved content, apart from the status its turn's end record supplies. */
-function claudeSavedEntryHash(entry: AppServerThreadEntry): string {
+function claudeSavedEntryVersion(entry: AppServerThreadEntry): string | ClaudeChecklistPlan {
+  // Each checklist revision replaces the row. Only its turn metadata can change in place.
+  if (isClaudeChecklistPlan(entry)) return entry;
   return createHash("sha256").update(JSON.stringify({ ...entry, turn: entry.turn?.id })).digest("base64");
 }
 
@@ -2252,11 +2254,11 @@ export class ClaudeBackend {
         );
       }
     }
-    // Hash before the write: a change made while it runs is saved again at the turn's end.
-    const hashes = batch.map((entry) => [entry.id, claudeSavedEntryHash(entry)] as const);
+    // Capture versions before the write so changes during it are saved at turn end.
+    const versions = batch.map((entry) => [entry.id, claudeSavedEntryVersion(entry)] as const);
     await this.store.append(threadId, batch);
-    for (const [id, hash] of hashes) {
-      turn.savedEntries.set(id, hash);
+    for (const [id, version] of versions) {
+      turn.savedEntries.set(id, version);
       turn.unsavedStreamedIds.delete(id);
     }
   }
@@ -2274,7 +2276,7 @@ export class ClaudeBackend {
    * streaming when the turn ended, or an entry changed after its last save.
    */
   private unsavedTurnEntries(turn: RunningTurn): AppServerThreadEntry[] {
-    return [...turn.entries.values()].filter((entry) => turn.savedEntries.get(entry.id) !== claudeSavedEntryHash(entry));
+    return [...turn.entries.values()].filter((entry) => turn.savedEntries.get(entry.id) !== claudeSavedEntryVersion(entry));
   }
 
   private async emit(notification: AgentEvent["notification"]): Promise<void> {
@@ -4034,13 +4036,19 @@ export class ClaudeBackend {
     const entry: AppServerThreadPlanEntry = {
       type: "plan", id, createdAt: previous?.createdAt ?? Date.now(), ...plan, turn: { id: turn.turnId },
     };
-    // A TaskList commonly confirms the update immediately preceding it in this turn.
-    if (plan.claudeChecklist && previous?.type === "plan" && previous.steps.length === plan.steps.length
-      && turn.savedEntries.get(id) === claudeSavedEntryHash(entry)) return;
+    const { claudeChecklist } = plan;
+    const saved = turn.savedEntries.get(id);
+    const nativePlan = typeof saved === "object" && saved === previous
+      && saved.claudeChecklist.listId === claudeChecklist?.listId ? saved : undefined;
+    // Whole-list results can confirm the last update. A delta already identifies a change.
+    if (!delta && nativePlan && claudeChecklist && nativePlan.steps.length === plan.steps.length
+      && plan.steps.every((step, index) => step.step === nativePlan.steps[index].step
+        && step.status === nativePlan.steps[index].status
+        && claudeChecklist.taskIds[index] === nativePlan.claudeChecklist.taskIds[index])) return;
     turn.entries.set(id, entry);
-    if (delta && previous && isClaudeChecklistPlan(previous) && previous.claudeChecklist.listId === plan.claudeChecklist?.listId) {
+    if (delta && nativePlan) {
       await this.store.appendChecklistDelta(threadId, { type: "pwragent_checklist_delta", id, change: delta });
-      turn.savedEntries.set(id, claudeSavedEntryHash(entry));
+      turn.savedEntries.set(id, claudeSavedEntryVersion(entry));
     } else {
       await this.appendTurnEntries(threadId, turn, [entry]);
     }
