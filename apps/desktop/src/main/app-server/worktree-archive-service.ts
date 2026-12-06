@@ -187,7 +187,8 @@ export async function missingWorktreeRepository(worktreePath: string): Promise<s
     return undefined;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
+    const repository = path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
+    return repository.replaceAll("/", path.sep);
   }
 }
 

@@ -71,7 +71,9 @@ describe("checkout hibernation Git read budgets and real-Git oracles", () => {
     await expect(inspectHibernationWorkspace(checkout, options))
       .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("fatal:") });
     // A gitdir line embedded in a malformed file proves nothing about the repository.
-    await writeFile(path.join(checkout, ".git"), `invalid\ngitdir: ${path.join(root, "gone")}\n`);
+    const marker = path.join(checkout, ".git");
+    await unlink(marker); // Git for Windows marks it hidden, which prevents overwriting it.
+    await writeFile(marker, `invalid\ngitdir: ${path.join(root, "gone")}\n`);
     await expect(inspectHibernationWorkspace(checkout, options))
       .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("invalid gitfile format") });
   });
