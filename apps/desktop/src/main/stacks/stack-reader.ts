@@ -198,6 +198,7 @@ type CachedRosterDecision =
 type RosterCacheAccess = {
   get: (commonDir: string) => CachedRosterDecision | undefined;
   set: (commonDir: string, entry: CachedRosterDecision) => void;
+  touch: (commonDir: string, entry: CachedRosterDecision) => void;
   delete: (commonDir: string) => void;
   now: () => number;
   hasCorroboratedSeedCache: () => boolean;
@@ -394,6 +395,7 @@ export class StackReadObservation {
   private readonly worktreeInventories = new Map<string, RegisteredWorktrees>();
   private readonly configWitnessCache = new Map<string, Promise<string | undefined>>();
   private readonly worktreesWitnessCache = new Map<string, Promise<string | undefined>>();
+  private readonly seedValidityCache = new Map<string, Promise<boolean>>();
   // A fresh lookup can replace a checkout at the same path. Its predecessor's
   // roster and identity cannot vouch for that new Git result.
   private readonly rosterByCheckout = new WeakMap<Checkout, RosterMember>();
@@ -432,7 +434,6 @@ export class StackReadObservation {
     const wasReserved = this.reservedTtlRevalidations.delete(cwd);
     const used = this.backgroundTtlRevalidations + this.reservedTtlRevalidations.size;
     if (used + effectiveCost > limit && !(wasReserved && this.backgroundTtlRevalidations === 0)) {
-      if (wasReserved) this.reservedTtlRevalidations.add(cwd);
       return false;
     }
     this.backgroundTtlRevalidations += effectiveCost;
@@ -497,21 +498,42 @@ export class StackReadObservation {
       if (configWitness) {
         const currentEnv = this.hints.gitEnvironmentVersion();
         if (currentEnv === configWitness.envVersion) {
-          // Always sample disk fresh here (not memoized) so config edits made
-          // while this observation was in flight invalidate immediately.
-          const current = await observeConfigFilesWitness(
-            configWitness.commonDir,
-            configWitness.envVersion,
-            configWitness.rootConfigPaths,
-            configWitness.homeDir,
-            this.inventoryDemand,
-          );
-          if (current !== undefined) return current === configWitness.fullConfigWitness;
+          // Always sample disk fresh here (not memoized) so config edits or
+          // seed deletion/replacement while this observation was in flight
+          // invalidate immediately.
+          const [current, seedValid] = await Promise.all([
+            observeConfigFilesWitness(
+              configWitness.commonDir,
+              configWitness.envVersion,
+              configWitness.rootConfigPaths,
+              configWitness.homeDir,
+              this.inventoryDemand,
+            ),
+            this.isSeedStillValid(seed.root, configWitness.commonDir, false),
+          ]);
+          if (current !== undefined) return seedValid && current === configWitness.fullConfigWitness;
         }
       }
       const config = await readEffectiveConfig(seed.root, this.inventoryDemand, this, "roster-recheck").catch(() => undefined);
       return config !== undefined && effectiveConfigVersion(config) === configVersion;
     });
+  }
+
+  private async isSeedStillValid(seedRoot: string, commonDir: string, useMemo: boolean): Promise<boolean> {
+    const check = async () => {
+      const identity = await this.hints.checkoutIdentity(seedRoot);
+      return identity?.registeredWorktree === true
+        && identity.root === seedRoot
+        && identity.commonDir === commonDir;
+    };
+    if (!useMemo) return await check();
+    const key = JSON.stringify([seedRoot, commonDir]);
+    let pending = this.seedValidityCache.get(key);
+    if (!pending) {
+      pending = check();
+      this.seedValidityCache.set(key, pending);
+    }
+    return await pending;
   }
 
   observeCachedConfigWitness(
@@ -587,12 +609,15 @@ export class StackReadObservation {
       );
       if (currentFullConfig === cached.fullConfigWitness) {
         const worktreesMatch = cached.status === "declined"
-          || await this.observeCachedWorktreesWitness(before.commonDir) === cached.worktreesWitness;
+          || (
+            await this.observeCachedWorktreesWitness(before.commonDir) === cached.worktreesWitness
+            && await this.isSeedStillValid(cached.roster.seed.root, before.commonDir, true)
+          );
         if (worktreesMatch) {
           const fresh = cached.expiresAt > rosterCache!.now();
           const revalidationCost = cached.status === "ready" ? 3 : 1;
           if (fresh || (rosterCache?.claimTtlRevalidation && !rosterCache.claimTtlRevalidation(before.commonDir, revalidationCost))) {
-            rosterCache!.set(before.commonDir, cached);
+            rosterCache!.touch(before.commonDir, cached);
             return cached.status === "declined"
               ? { status: "declined", configVersion: cached.discoveryConfigVersion }
               : { status: "ready", roster: cached.roster };
@@ -2009,7 +2034,7 @@ export class StackReader {
     return false;
   }
 
-  private setCachedRoster(commonDir: string, entry: CachedRosterDecision): void {
+  private touchCachedRoster(commonDir: string, entry: CachedRosterDecision): void {
     this.cachedRosters.delete(commonDir);
     this.cachedRosters.set(commonDir, entry);
     while (this.cachedRosters.size > MAX_CACHED_ROSTERS) {
@@ -2017,17 +2042,33 @@ export class StackReader {
     }
   }
 
+  private setCachedRoster(commonDir: string, entry: CachedRosterDecision): void {
+    this.deferredTtlRevalidations.delete(`roster:${commonDir}`);
+    this.touchCachedRoster(commonDir, entry);
+  }
+
+  private deleteCachedRoster(commonDir: string): void {
+    this.cachedRosters.delete(commonDir);
+    this.deferredTtlRevalidations.delete(`roster:${commonDir}`);
+  }
+
   private async readInventoryCheckout(
     cwd: string,
     observation: StackReadObservation,
     candidates: readonly string[],
     useWorktreeInventory = false,
-    options: { allowUnavailableCache?: boolean; budgetTtlRevalidation?: boolean; hasHints?: boolean } = {},
+    options: {
+      allowUnavailableCache?: boolean;
+      budgetTtlRevalidation?: boolean;
+      hasHints?: boolean;
+      requireExternalConfigWitness?: boolean;
+    } = {},
   ): Promise<CheckoutLookup> {
     const { hints, inventoryDemand } = observation;
     const hasHints = options.hasHints !== false;
     const allowUnavailableCache = options.allowUnavailableCache === true;
     const budgetTtlRevalidation = options.budgetTtlRevalidation === true;
+    const requireExternalConfigWitness = options.requireExternalConfigWitness === true;
     const nearest = candidates[0];
     const ready = nearest && hasHints && useWorktreeInventory ? observation.readyWorktreeInventory(nearest) : undefined;
     const identity = hasHints && candidates.length ? await hints.checkoutIdentity(cwd) : undefined;
@@ -2048,14 +2089,15 @@ export class StackReader {
       }
       return checkout;
     };
-    let cacheVersion: string | undefined = checkRegistration ? undefined : version;
+    let cacheVersion: string | undefined = checkRegistration || requireExternalConfigWitness ? undefined : version;
     let declinedConfigVersion: string | undefined;
-    let requireTtl = false;
+    let requireTtl = requireExternalConfigWitness;
     if (checkRegistration) {
       const rosterCache: RosterCacheAccess = {
         get: (commonDir) => this.cachedRosters.get(commonDir),
         set: (commonDir, entry) => this.setCachedRoster(commonDir, entry),
-        delete: (commonDir) => { this.cachedRosters.delete(commonDir); },
+        touch: (commonDir, entry) => this.touchCachedRoster(commonDir, entry),
+        delete: (commonDir) => this.deleteCachedRoster(commonDir),
         now: () => this.now(),
         hasCorroboratedSeedCache: () => {
           const existing = this.inventoryCheckouts.get(key);
@@ -2090,17 +2132,26 @@ export class StackReader {
         cacheVersion = JSON.stringify([before.localVersion, "roster-declined", declinedConfigVersion]);
         requireTtl = true;
       }
-    } else if (before?.registeredWorktree && before.localVersion && !hints.requiresGitDiscovery) {
-      // Reuse the repo's cached declined-roster witness on narrower passes
-      // (e.g. single-backend or selected-detail reads) so they share the same
-      // cache key as full `backend=all` sidebar passes instead of thrashing.
+    } else if (
+      (before?.registeredWorktree || requireExternalConfigWitness)
+      && before?.localVersion
+      && !hints.requiresGitDiscovery
+    ) {
+      // Reuse the repo's fresh, disk-witnessed roster config on narrower passes
+      // (single-backend, selected-detail, or PR attachment subdirectories) so
+      // they share the same external-config-witnessed cache key without
+      // thrashing or extending expired roster witnesses.
       const cachedRoster = this.cachedRosters.get(before.commonDir);
       const envVersion = hints.gitEnvironmentVersion();
+      const rosterUsable = cachedRoster?.status === "declined"
+        || (requireExternalConfigWitness && cachedRoster?.status === "ready");
       if (
-        cachedRoster?.status === "declined"
+        rosterUsable
+        && cachedRoster
         && envVersion
         && cachedRoster.envVersion === envVersion
         && cachedRoster.commonVersion === before.commonVersion
+        && cachedRoster.expiresAt > this.now()
       ) {
         const currentFullConfig = await observation.observeCachedConfigWitness(
           before.commonDir,
@@ -2109,11 +2160,13 @@ export class StackReader {
           cachedRoster.homeDir,
         );
         if (currentFullConfig === cachedRoster.fullConfigWitness) {
-          declinedConfigVersion = cachedRoster.discoveryConfigVersion;
+          declinedConfigVersion = cachedRoster.status === "declined"
+            ? cachedRoster.discoveryConfigVersion
+            : cachedRoster.roster.configWitness?.discoveryConfigVersion ?? cachedRoster.fullConfigWitness;
           cacheVersion = JSON.stringify([before.localVersion, "roster-declined", declinedConfigVersion]);
           requireTtl = true;
         } else {
-          this.cachedRosters.delete(before.commonDir);
+          this.deleteCachedRoster(before.commonDir);
           if (this.inventoryCheckouts.get(key)?.declinedConfigVersion) this.inventoryCheckouts.delete(key);
         }
       }
@@ -2126,7 +2179,7 @@ export class StackReader {
       && (cached.checkout !== "unavailable" || allowUnavailableCache)
       && (declinedConfigVersion
         ? cached.localVersion === before?.localVersion && cached.declinedConfigVersion === declinedConfigVersion
-        : cached.version === version),
+        : !cached.declinedConfigVersion && cached.version === version),
     );
     if (cacheMatches && cached) {
       const fresh = cached.expiresAt > this.now();
@@ -2139,7 +2192,11 @@ export class StackReader {
           : recordWitness(cached.checkout && { ...cached.checkout, cwd }, true);
       }
     }
-    if (!cached || (cacheVersion && !cacheMatches) || (!cacheVersion && !checkRegistration)) {
+    if (
+      !cached
+      || (cacheVersion && !cacheMatches)
+      || (!cacheVersion && (!checkRegistration || Boolean(cached.declinedConfigVersion)))
+    ) {
       this.inventoryCheckouts.delete(key);
     }
 
@@ -2565,6 +2622,7 @@ export class StackReader {
             return await this.readInventoryCheckout(cwd, observation, candidates, false, {
               allowUnavailableCache: backgroundNavigation,
               budgetTtlRevalidation: backgroundNavigation,
+              requireExternalConfigWitness: true,
             });
           }
         : undefined,

@@ -296,9 +296,11 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     expect(afterTtl1.counts.total).toBeLessThanOrEqual(16);
   });
 
-  // Soundness oracle: nested depth-3 include corruption/restoration and repo
-  // `.git/config` corruption must invalidate immediately and match live Git.
-  it("invalidates cached declined-roster checkouts immediately on nested include and repo config corruption", async () => {
+    // Soundness oracle: nested depth-3 include corruption/restoration, narrow-pass
+    // sibling invalidation (Finding 1), PR attachment subdirectory invalidation
+    // (Finding 2), narrow-pass cachedRoster TTL expiry (Finding 6), and repo
+    // `.git/config` corruption must all invalidate immediately and match live Git.
+  it("invalidates cached declined-roster checkouts immediately on nested include, narrow-pass siblings, attachment subdirs, expired roster TTL, and repo config corruption", async () => {
     const restoreEnv = isolateProcessGitEnvironment();
     onTestFinished(() => restoreEnv());
 
@@ -320,26 +322,96 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       `[includeIf "onbranch:topic"]\n\tpath = ${level1}\n`,
     );
 
+    const wt0Subdir = path.join(fleet.repos[0]!.worktrees[0]!, "nested-dir");
+    await mkdir(wt0Subdir);
+    const attachedPr: PrSummary = {
+      number: 11,
+      provider: "github.com",
+      org: "fixture",
+      repo: "repo-0",
+      lifecycleState: "open",
+      state: "passing",
+      headRefName: "topic",
+      baseRefName: "main",
+      url: "https://github.com/fixture/repo-0/pull/11",
+      linkedDirectoryPaths: [wt0Subdir],
+    };
+    const allRows = fleet.allRows.map((entry) =>
+      entry.id === "repo-0-wt-0" ? { ...entry, prs: [attachedPr] } : entry,
+    );
+    // Narrow subset (<5 worktrees -> checkRegistration === false) ordered so a
+    // non-topic sibling runs BEFORE `wt-0` (Finding 1 regression).
+    const narrowRows = [
+      allRows.find((entry) => entry.id === "repo-0-wt-1")!,
+      allRows.find((entry) => entry.id === "repo-0-wt-0")!,
+    ];
+
     let now = 1_000;
     const reader = new StackReader(() => now, 3);
     const recorder = recordStackCheckoutLaunches();
     onTestFinished(recorder.restore);
-    const readSidebar = async () => {
+    const readSidebar = async (rows = allRows, backend: "all" | "codex" = "all") => {
       recorder.clear();
       const result = await reader.read(
-        fleet.allRows,
+        rows,
         [],
         undefined,
         undefined,
-        new StackReadObservation({}, { source: "sidebar", backend: "all" }),
+        new StackReadObservation({}, { source: "sidebar", backend }),
       );
       return { result, counts: summarizeRecords(recorder.records) };
     };
 
+    // Cold pass warms the shared StackReader caches.
+    const cold = await reader.read(
+      allRows,
+      [],
+      undefined,
+      undefined,
+      new StackReadObservation({}, { source: "owner-navigation" }),
+    );
+    expect(cold.stacks[0]?.layers[0]?.thread?.key).toBe("codex:repo-0-wt-0");
+
+    // Warm attachment subdir hit must stay at 0 launches while external config is unchanged.
+    now += 1_000;
+    expect((await readSidebar()).counts.total).toBe(0);
+
+    // Finding 1 & Finding 2: corrupt 3rd-level nested include target without touching
+    // ~/.gitconfig. First visit a narrow pass where `wt-1` invalidates `cachedRosters`
+    // before sibling `wt-0` runs: `wt-0` MUST NOT falsely match raw `before.version`,
+    // and `wt0Subdir` (attachment fallback) MUST NOT stay cached with infinite TTL!
+    now += 1_000;
+    const brokenNarrow = await readSidebar(narrowRows, "codex");
+    expect(brokenNarrow.result.stacks[0]?.layers[0]?.thread?.key).toBe("codex:repo-0-wt-0");
+    await writeFile(level3, "[broken nested target\n");
+    now += 500;
+    const afterCorruptNarrow = await readSidebar(narrowRows, "codex");
+    expect(afterCorruptNarrow.result.stacks[0]?.layers[0]?.thread).toBeUndefined();
+
+    // Wide pass while corrupted must also agree with live Git and clear stale entries
+    // even if `readEffectiveConfig` fails; subsequent narrow pass must not hit stale cache.
+    const brokenNested = await readSidebar();
+    const freshBroken = await new StackReader().read(allRows, []);
+    expect(brokenNested.result.stacks[0]?.layers[0]?.thread?.key).toBe(freshBroken.stacks[0]?.layers[0]?.thread?.key);
+    expect(brokenNested.result.stacks[0]?.layers[0]?.thread).toBeUndefined();
+    const narrowAfterWideBroken = await readSidebar(narrowRows, "codex");
+    expect(narrowAfterWideBroken.result.stacks[0]?.layers[0]?.thread).toBeUndefined();
+
+    // Restore nested include target -> binding returns immediately.
+    now += 1_000;
+    await writeFile(level3, "[user]\n\tname = Level3\n");
     expect((await readSidebar()).result.stacks[0]?.layers[0]?.thread?.key).toBe("codex:repo-0-wt-0");
 
-    // TTL rotation with budget=3 across 1 repo + 6 linked worktrees caps every pass
+    // Finding 6: past the 30s cachedRoster TTL, a narrow pass must NOT reuse the
+    // expired cachedRoster to extend declined-roster entries indefinitely.
+    now += 35_000;
+    const expiredNarrow = await readSidebar(narrowRows, "codex");
+    expect(expiredNarrow.counts.discovery).toBeGreaterThanOrEqual(2);
+
+    // Re-warm wide pass, then verify TTL rotation with budget=3 caps every pass
     // at <= 3 launches and settles to 0 once all entries have rotated.
+    now += 1_000;
+    await readSidebar();
     now += 35_000;
     for (let pass = 0; pass < 3; pass++) {
       const rotated = await readSidebar();
@@ -347,19 +419,6 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       now += 1_000;
     }
     expect((await readSidebar()).counts.total).toBe(0);
-
-    // Corrupt 3rd-level nested include target without touching ~/.gitconfig.
-    now += 1_000;
-    await writeFile(level3, "[broken nested target\n");
-    const brokenNested = await readSidebar();
-    const freshBroken = await new StackReader().read(fleet.allRows, []);
-    expect(brokenNested.result.stacks[0]?.layers[0]?.thread?.key).toBe(freshBroken.stacks[0]?.layers[0]?.thread?.key);
-    expect(brokenNested.result.stacks[0]?.layers[0]?.thread).toBeUndefined();
-
-    // Restore nested include target -> binding returns immediately.
-    now += 1_000;
-    await writeFile(level3, "[user]\n\tname = Level3\n");
-    expect((await readSidebar()).result.stacks[0]?.layers[0]?.thread?.key).toBe("codex:repo-0-wt-0");
 
     // Corrupt repo `.git/config` directly -> must invalidate immediately despite
     // harmless-edit caching.
@@ -454,6 +513,45 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     const symlinkBroken = await runSidebar();
     expect(symlinkBroken.result.stacks[0]?.layers[0]?.thread).toBeUndefined();
     expect(symlinkBroken.counts.rosterList).toBe(0);
+
+    // Finding 3: restore uniform config to re-cache an accepted `ready` roster, then
+    // replace its unpruned seed worktree (wt-00) with an unrelated repository. The
+    // next warm pass within TTL must invalidate the cached ready roster immediately.
+    vi.stubEnv("HOME", fleet.home);
+    vi.stubEnv("USERPROFILE", fleet.home);
+    await writeFile(
+      path.join(fleet.home, ".gitconfig"),
+      `[includeIf "gitdir:${ancestorPrefix}"]\n\tpath = ~/.gitconfig-shared\n`,
+    );
+    now += 1_000;
+    const reAccepted = await runSidebar();
+    expect(reAccepted.counts.rosterList).toBe(1);
+    expect(reAccepted.result.stacks[0]?.layers[0]?.thread?.key).toBe("codex:repo-0-wt-0");
+
+    const seedPath = repo.worktrees[0]!;
+    await rm(seedPath, { recursive: true, force: true });
+    await mkdir(seedPath);
+    initRepo(seedPath);
+    now += 1_000;
+    const afterSeedReplaced = await runSidebar();
+    expect(afterSeedReplaced.counts.rosterList).toBe(1);
+    expect(afterSeedReplaced.result.stacks[0]?.layers[0]?.thread).toBeUndefined();
+  });
+
+  // Finding 5: rejected multi-unit reserved TTL claims must release their
+  // reservation slot rather than permanently leaking pass budget.
+  it("releases rejected multi-unit TTL reservations so remaining pass budget stays usable", () => {
+    const obs = new StackReadObservation({}, { source: "sidebar", backend: "all" });
+    expect(obs.reserveBackgroundTtlRevalidation("roster:a", 4)).toBe(true);
+    expect(obs.claimBackgroundTtlRevalidation("cwd:1", 4, 1)).toBe(true);
+    expect(obs.claimBackgroundTtlRevalidation("cwd:2", 4, 1)).toBe(true);
+    // Remaining budget is 2; reserved 3-unit ready-roster claim cannot fit and must fail
+    // without keeping its 1-unit reservation stuck in `reservedTtlRevalidations`.
+    expect(obs.claimBackgroundTtlRevalidation("roster:a", 4, 3)).toBe(false);
+    // Both remaining slots must still be claimable by 1-unit checkouts.
+    expect(obs.claimBackgroundTtlRevalidation("cwd:3", 4, 1)).toBe(true);
+    expect(obs.claimBackgroundTtlRevalidation("cwd:4", 4, 1)).toBe(true);
+    expect(obs.claimBackgroundTtlRevalidation("cwd:5", 4, 1)).toBe(false);
   });
 
   // Scaling & MBT state-machine property: models repeated warm sidebar observations
@@ -532,12 +630,27 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
 
         let touchedReposSinceLastAll = 0;
         let globalConfigChangedSinceLastAll = false;
-        let elapsedSinceLastAll = 0;
+        let narrowAfterInvalidation = false;
+        // Track actual TTL-bearing entries so split advances (`15s -> read -> 15s`)
+        // and multi-pass TTL rotations model real cache expiration accurately.
+        const totalTtlEntries = mode === "declined"
+          ? fleet.repos.length + fleet.repos.reduce((sum, repo) => sum + repo.worktrees.length, 0)
+          : fleet.repos.length;
+        const ttlExpiries = Array.from({ length: totalTtlEntries }, () => now + 30_000);
+        const advanceOldestExpired = (count: number, nextExpiry: number) => {
+          let remaining = count;
+          for (let index = 0; index < ttlExpiries.length && remaining > 0; index++) {
+            if (ttlExpiries[index]! <= now) {
+              ttlExpiries[index] = nextExpiry;
+              remaining -= 1;
+            }
+          }
+          ttlExpiries.sort((a, b) => a - b);
+        };
 
         for (const step of steps) {
           if (step.kind === "advance") {
             now += step.ms;
-            elapsedSinceLastAll += step.ms;
             continue;
           }
           if (step.kind === "touchRepoConfig") {
@@ -557,6 +670,9 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
             continue;
           }
           if (step.kind === "sidebarSubset") {
+            if (ttlExpiries.some((expiry) => expiry <= now) || touchedReposSinceLastAll > 0 || globalConfigChangedSinceLastAll) {
+              narrowAfterInvalidation = true;
+            }
             recorder.clear();
             await reader.read(
               subsetRows,
@@ -568,6 +684,9 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
             continue;
           }
           if (step.kind === "selectedDetail") {
+            if (ttlExpiries.some((expiry) => expiry <= now) || touchedReposSinceLastAll > 0 || globalConfigChangedSinceLastAll) {
+              narrowAfterInvalidation = true;
+            }
             await reader.read(
               subsetRows,
               [],
@@ -604,23 +723,57 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
             );
           }
 
-          if (!globalConfigChangedSinceLastAll && touchedReposSinceLastAll === 0 && elapsedSinceLastAll < 30_000) {
-            expect(counts.total).toBe(0);
-          } else if (!globalConfigChangedSinceLastAll && touchedReposSinceLastAll === 0) {
-            expect(counts.total).toBeLessThanOrEqual(budget);
+          const expiredCount = ttlExpiries.filter((expiry) => expiry <= now).length;
+          if (!globalConfigChangedSinceLastAll && touchedReposSinceLastAll === 0 && !narrowAfterInvalidation) {
+            if (expiredCount === 0) {
+              expect(counts.total).toBe(0);
+            } else {
+              expect(counts.total).toBeLessThanOrEqual(budget);
+              const refreshed = mode === "accepted" ? counts.rosterList : counts.total;
+              advanceOldestExpired(refreshed, now + 30_000);
+            }
           } else if (!globalConfigChangedSinceLastAll) {
-            expect(counts.total).toBeLessThanOrEqual(touchedReposSinceLastAll * 4 + budget);
+            const maxExtra = touchedReposSinceLastAll * 4 + (narrowAfterInvalidation ? subsetRows.length : 0);
+            expect(counts.total).toBeLessThanOrEqual(maxExtra + budget);
+            const refreshed = mode === "accepted" ? counts.rosterList : counts.total;
+            advanceOldestExpired(refreshed, now + 30_000);
+          } else {
+            ttlExpiries.fill(now + 30_000);
           }
           expect(warnings).toEqual([]);
 
           touchedReposSinceLastAll = 0;
           globalConfigChangedSinceLastAll = false;
-          elapsedSinceLastAll = 0;
+          narrowAfterInvalidation = false;
         }
       } finally {
         recorder.restore();
       }
     };
+
+    // Pinned Finding 4 regressions: split advances across a warm hit and
+    // back-to-back multi-pass TTL rotation in declined mode must both model cleanly.
+    await replay([
+      "declined",
+      4,
+      [
+        { kind: "advance", ms: 15_000 },
+        { kind: "sidebarAll" },
+        { kind: "advance", ms: 15_000 },
+        { kind: "sidebarAll" },
+      ],
+    ]);
+    await replay([
+      "declined",
+      4,
+      [
+        { kind: "advance", ms: 31_000 },
+        { kind: "sidebarAll" },
+        { kind: "sidebarAll" },
+        { kind: "sidebarAll" },
+        { kind: "sidebarAll" },
+      ],
+    ]);
 
     await fc.assert(fc.asyncProperty(scenarioArb, replay), {
       numRuns: 3,
