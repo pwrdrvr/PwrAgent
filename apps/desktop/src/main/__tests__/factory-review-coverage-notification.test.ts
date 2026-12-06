@@ -214,7 +214,7 @@ describe("Factory review-coverage pending verdict notifications", () => {
       const decisionPort: ReviewCoverageDecisionPort = { label: "test-model", ask };
       vi.mocked(resolveReviewCoverageDecisionPort).mockResolvedValue(decisionPort);
 
-      const requestGithub = vi.spyOn(ForgeCiClient.prototype, "requestGithub")
+      const requestGithub = vi.spyOn(ForgeCiClient.prototype, "requestGithubForFactoryBoard")
         .mockResolvedValue(githubOpenPrResponse());
 
       // Link the PR to the thread that owns the settled review.

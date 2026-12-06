@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import type {
-  FactoryProjectsBatchRequest,
-  FactoryProjectsBatchResult,
+import {
+  FACTORY_PROJECTS_BATCH_LIMIT,
+  type FactoryProjectsBatchRequest,
+  type FactoryProjectsBatchResult,
 } from "@pwragent/shared/factory-proof";
 import type {
   FactoryBranchSelection,
@@ -56,6 +57,18 @@ function sameRepository(
   return a.host.toLowerCase() === b.host.toLowerCase()
     && a.owner.toLowerCase() === b.owner.toLowerCase()
     && a.name.toLowerCase() === b.name.toLowerCase();
+}
+
+function isOlderSameRepoObservation(
+  previous: FactoryProjectFleetEntry | undefined,
+  incoming: FactoryProjectProjection,
+): boolean {
+  return Boolean(
+    previous?.inventory?.inventory === "observed"
+    && incoming.inventory === "observed"
+    && sameRepository(previous.repository, incoming.repository)
+    && previous.inventory.authority.observedAt > incoming.authority.observedAt,
+  );
 }
 
 function sameBranchSubject(
@@ -184,8 +197,8 @@ export function useFactoryFleetReads(params: {
     let succeeded = false;
 
     try {
-      if (eligible.length === 1 || !readProjectsBatch || refresh) {
-        // Bounded concurrency of 3 when falling back to per-project reads or explicit refresh.
+      if (eligible.length === 1 || !readProjectsBatch) {
+        // Bounded concurrency of 3 when reading a single project or falling back without batch support.
         const concurrency = Math.min(3, eligible.length);
         const results = new Array<
           { project: FactoryProjectOption; ok: true; projection: FactoryProjectProjection }
@@ -220,6 +233,10 @@ export function useFactoryFleetReads(params: {
           const prev = next.get(item.project.key);
           if (item.ok) {
             if (item.projection.inventory === "observed") anyObserved = true;
+            if (isOlderSameRepoObservation(prev, item.projection)) {
+              if (prev?.error) next.set(item.project.key, { ...prev, error: undefined });
+              continue;
+            }
             const reconciled = reconcileProjectEntry(prev, item.projection);
             next.set(item.project.key, {
               projectKey: item.project.key,
@@ -248,14 +265,34 @@ export function useFactoryFleetReads(params: {
         setEntriesByProject(next);
         if (eligible.length === 1 && singleError) setError(singleError);
       } else {
-        const batchResults = await readProjectsBatch({
-          projects: eligible.map((project) => ({
-            projectKey: project.key,
-            repository: project.origin?.repository,
-          })),
-          ...(waitForReviewCoverage !== undefined ? { waitForReviewCoverage } : {}),
-        });
-        if (fleetSeqRef.current !== seq) return false;
+        const batchResults: FactoryProjectsBatchResult = [];
+        const multiChunk = eligible.length > FACTORY_PROJECTS_BATCH_LIMIT;
+        let succeededChunks = 0;
+        let lastChunkError: unknown;
+        for (let start = 0; start < eligible.length; start += FACTORY_PROJECTS_BATCH_LIMIT) {
+          const chunk = eligible.slice(start, start + FACTORY_PROJECTS_BATCH_LIMIT);
+          try {
+            const chunkResults = await readProjectsBatch({
+              projects: chunk.map((project) => ({
+                projectKey: project.key,
+                repository: project.origin?.repository,
+              })),
+              ...(refresh ? { refresh: true } : {}),
+              ...(waitForReviewCoverage !== undefined ? { waitForReviewCoverage } : {}),
+            });
+            if (fleetSeqRef.current !== seq) return false;
+            succeededChunks += 1;
+            batchResults.push(...chunkResults);
+          } catch (cause) {
+            if (fleetSeqRef.current !== seq) return false;
+            if (!multiChunk) throw cause;
+            lastChunkError = cause;
+            const message = formatReadError(cause);
+            for (const project of chunk) {
+              batchResults.push({ projectKey: project.key, ok: false, message });
+            }
+          }
+        }
         const projectByKey = new Map(eligible.map((project) => [project.key, project]));
         const next = new Map(entriesRef.current);
         let anyObserved = false;
@@ -266,6 +303,10 @@ export function useFactoryFleetReads(params: {
           const prev = next.get(result.projectKey);
           if (result.ok) {
             if (result.projection.inventory === "observed") anyObserved = true;
+            if (isOlderSameRepoObservation(prev, result.projection)) {
+              if (prev?.error) next.set(result.projectKey, { ...prev, error: undefined });
+              continue;
+            }
             const reconciled = reconcileProjectEntry(prev, result.projection);
             next.set(result.projectKey, {
               projectKey: project.key,
@@ -291,6 +332,9 @@ export function useFactoryFleetReads(params: {
         if (anyObserved) succeededSeqRef.current = seq;
         succeeded = anyObserved && !anyFailed;
         setEntriesByProject(next);
+        if (multiChunk && succeededChunks === 0 && lastChunkError !== undefined) {
+          setError(formatReadError(lastChunkError));
+        }
       }
       return succeeded;
     } catch (cause) {

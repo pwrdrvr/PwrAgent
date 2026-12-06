@@ -42,7 +42,7 @@ type Real = {
 type Model = {
   now: number;
   /** The highest clock reading so far; refill is earned only past it. */
-  forwardMs: number;
+  maxNow: number;
   admitted: number;
 };
 
@@ -50,8 +50,8 @@ class AdvanceCommand implements fc.Command<Model, Real> {
   constructor(readonly deltaMs: number) {}
   check(): boolean { return true; }
   run(model: Model): void {
-    model.forwardMs += Math.max(0, this.deltaMs);
     model.now += this.deltaMs;
+    model.maxNow = Math.max(model.maxNow, model.now);
   }
   toString(): string { return `advance(${this.deltaMs})`; }
 }
@@ -65,7 +65,8 @@ class TakeCommand implements fc.Command<Model, Real> {
       const admitted = real.bucket.tryTake(model.now);
       expect(admitted, "a read changed what the budget admits").toBe(real.shadow.tryTake(model.now));
       if (admitted) model.admitted += 1;
-      const bound = PR_STATUS_TOKEN_BUCKET_CAPACITY + Math.floor(model.forwardMs / MS_PER_TOKEN);
+      const forwardMs = model.maxNow - START;
+      const bound = PR_STATUS_TOKEN_BUCKET_CAPACITY + Math.floor(forwardMs / MS_PER_TOKEN);
       expect(model.admitted, "admitted more than capacity + earned refill").toBeLessThanOrEqual(bound);
     }
   }
@@ -96,7 +97,7 @@ function commands(clock: fc.Arbitrary<number>) {
 
 function runModel(cmds: Iterable<fc.Command<Model, Real>>): void {
   fc.modelRun(() => ({
-    model: { now: START, forwardMs: 0, admitted: 0 },
+    model: { now: START, maxNow: START, admitted: 0 },
     real: { bucket: bucketAt(START), shadow: bucketAt(START) },
   }), cmds);
 }
@@ -108,8 +109,23 @@ describe("PR status token bucket (model)", () => {
 
   it("reads never change admission and the limit holds when the clock steps back", () => {
     // A backward NTP step is real. It may not refill, and the bound counts
-    // only the forward movement of the clock the takes saw.
+    // only the forward movement past the highest clock reading seen.
     fc.assert(fc.property(commands(fc.integer({ min: -90_000, max: 10_000 })), runModel));
+  });
+
+  it("does not mint tokens when the clock steps back and returns to the prior high-water mark", () => {
+    for (const options of [undefined, { capacity: 128, refillPerMinute: 128 }]) {
+      vi.spyOn(Date, "now").mockReturnValue(START);
+      const bucket = new PrStatusTokenBucket(options);
+      vi.restoreAllMocks();
+      const capacity = options?.capacity ?? PR_STATUS_TOKEN_BUCKET_CAPACITY;
+      for (let i = 0; i < capacity; i += 1) {
+        expect(bucket.tryTake(START)).toBe(true);
+      }
+      expect(bucket.tryTake(START - 60_000)).toBe(false);
+      // Returning to START has earned 0 ms past the highest clock reading.
+      expect(bucket.tryTake(START)).toBe(false);
+    }
   });
 
   it("a refused take spends nothing on a forward clock", () => {

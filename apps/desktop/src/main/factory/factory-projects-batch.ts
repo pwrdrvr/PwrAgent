@@ -1,4 +1,8 @@
-import type { FactoryProjectsBatchRequest, FactoryProjectsBatchResult } from "@pwragent/shared/factory-proof";
+import {
+  FACTORY_PROJECTS_BATCH_LIMIT,
+  type FactoryProjectsBatchRequest,
+  type FactoryProjectsBatchResult,
+} from "@pwragent/shared/factory-proof";
 import type { FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 
 // All windows on this owner share four project reads. Transfer a released slot
@@ -23,11 +27,16 @@ async function withProjectSlot<T>(read: () => Promise<T>): Promise<T> {
 
 export async function readFactoryProjectsBatch(
   request: FactoryProjectsBatchRequest,
-  read: (project: FactoryProjectsBatchRequest["projects"][number], waitForReviewCoverage: boolean) => Promise<FactoryProjectProjection>,
+  read: (
+    project: FactoryProjectsBatchRequest["projects"][number],
+    waitForReviewCoverage: boolean,
+    refresh: boolean,
+  ) => Promise<FactoryProjectProjection>,
 ): Promise<FactoryProjectsBatchResult> {
-  if (!Array.isArray(request?.projects) || request.projects.length > 64
+  if (!Array.isArray(request?.projects) || request.projects.length > FACTORY_PROJECTS_BATCH_LIMIT
+    || (request.refresh !== undefined && typeof request.refresh !== "boolean")
     || (request.waitForReviewCoverage !== undefined && typeof request.waitForReviewCoverage !== "boolean")) {
-    throw new Error("Expected a Factory batch of up to 64 projects.");
+    throw new Error(`Expected a Factory batch of up to ${FACTORY_PROJECTS_BATCH_LIMIT} projects.`);
   }
   const results: FactoryProjectsBatchResult = [];
   let next = 0;
@@ -38,7 +47,7 @@ export async function readFactoryProjectsBatch(
       const projectKey = typeof project?.projectKey === "string" ? project.projectKey : "";
       try {
         if (!projectKey.startsWith("directory:")) throw new Error("Invalid project key.");
-        const projection = await withProjectSlot(() => read(project, request.waitForReviewCoverage !== false));
+        const projection = await withProjectSlot(() => read(project, request.waitForReviewCoverage !== false, request.refresh === true));
         results[index] = { ok: true, projectKey, projection };
       } catch (error) {
         results[index] = { ok: false, projectKey, message: error instanceof Error ? error.message : String(error) };
