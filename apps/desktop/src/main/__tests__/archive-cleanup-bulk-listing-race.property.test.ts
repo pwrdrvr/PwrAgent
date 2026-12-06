@@ -499,6 +499,172 @@ describe("bulk archive background cleanup with overlapping active listings", () 
     expect(fsModel.removed.has("/contrived/worktrees/settled-1")).toBe(false);
   });
 
+  // Pinned MBT counterexample (seed -1158164709): an archive mark that arrives while
+  // rebuildArchiveFleet is in flight, followed by an external restore before the rebuild's
+  // provider scan reads Codex, must not be blindly applied as archived=true after replaceAll
+  // already observed the row active at or below codexWatermark.
+  it("verifies a concurrent archive mark with the provider when a fleet rebuild observes the thread active", async () => {
+    const result = await replay({
+      targetCount: 3,
+      unrelatedCount: 2,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 1 },
+        { kind: "staleObserve", targetIndex: 0, enriched: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "externalRestore", targetIndex: 1 },
+        { kind: "externalRestore", targetIndex: 0 },
+        { kind: "tickPacer", steps: 1 },
+      ],
+    });
+    expect(result.externallyRestoredIds.has("settled-1")).toBe(true);
+    expect(fsModel.removed.has("/contrived/worktrees/settled-1")).toBe(false);
+    expect(fsModel.removed.has("/contrived/worktrees/settled-2")).toBe(true);
+  });
+
+  // Mid-refresh dirty-mark epoch race: a newer thread/unarchived arriving while
+  // refreshDirtyArchiveFleetRows is reading overlays at an earlier epoch must not be
+  // overwritten by the older archived=true result or left unsettled after refreshArchiveFleet.
+  it("does not overwrite a newer dirty mark or leave dirty rows unsettled after incremental fleet refresh", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const wt0 = "/contrived/worktrees/epoch-0";
+    const wt1 = "/contrived/worktrees/epoch-1";
+    const fleet: Fleet = {
+      rows: new Map([
+        ["epoch-0", { thread: raw("epoch-0", wt0, 1_000), archived: false, updatedAt: 1_000 }],
+        ["epoch-1", { thread: raw("epoch-1", wt1, 1_001), archived: false, updatedAt: 1_001 }],
+      ]),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: ["epoch-0", "epoch-1"],
+      checkouts: new Set([wt0, wt1]),
+    };
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint());
+    const coordinator = registryModules(fixture.registry).threadArchiveCoordinator;
+    const inventory = coordinator["cleanupInventory"] as unknown as {
+      archiveFleet?: { index: { markDirty: (key: string, change: string) => void; dirtyCount: number; get: (key: string) => { archived: boolean } | undefined } };
+      refreshArchiveFleet: (index: unknown) => Promise<string>;
+      readArchiveFleetOverlays: (...args: unknown[]) => Promise<unknown>;
+    };
+    const completions = new Set<string>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method === "thread/archiveCleanup/completed") {
+        completions.add((event.notification.params as { threadId: string }).threadId);
+      }
+    });
+    try {
+      await fixture.registry.archiveThread({ backend: "codex", threadId: "epoch-0", backgroundCleanup: true });
+      await fixture.registry.archiveThread({ backend: "codex", threadId: "epoch-1", backgroundCleanup: true });
+      for (let tick = 0; tick < 40 && completions.size < 1; tick += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      const index = inventory.archiveFleet!.index;
+      index.markDirty("codex:epoch-1", "archived");
+      const originalReadOverlays = inventory.readArchiveFleetOverlays.bind(inventory);
+      let unarchivedMidRefresh = false;
+      vi.spyOn(inventory, "readArchiveFleetOverlays").mockImplementation(async (...args: unknown[]) => {
+        const result = await originalReadOverlays(...args);
+        if (!unarchivedMidRefresh) {
+          unarchivedMidRefresh = true;
+          fleet.rows.get("epoch-1")!.archived = false;
+          await fixture.receiveProviderNotification({ method: "thread/unarchived", params: { threadId: "epoch-1" } });
+        }
+        return result;
+      });
+      await inventory.refreshArchiveFleet(index);
+      expect(unarchivedMidRefresh).toBe(true);
+      expect(index.dirtyCount).toBe(0);
+      expect(index.get("codex:epoch-1")?.archived).toBe(false);
+    } finally {
+      await fixture.registry.close();
+    }
+  });
+
+  // Scaling regression: verifying k observed-active Codex threads sharing one workspace cwd
+  // must query listArchiveCleanupThreadsPage({ archived: false, cwd }) once per cwd, not O(k).
+  it("deduplicates Codex active-workspace verification page reads per cwd across dirty observed-active threads", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const sharedCwd = "/contrived/projects/shared-verify";
+    const fleet: Fleet = {
+      rows: new Map(),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: [],
+      checkouts: new Set(),
+    };
+    for (let index = 0; index < 120; index += 1) {
+      const id = `bg-${index}`;
+      fleet.rows.set(id, { thread: raw(id, `/contrived/projects/bg-${index % 10}`, 100 + index), archived: false, updatedAt: 100 + index });
+    }
+    const targets = Array.from({ length: 6 }, (_, index) => `wt-${index}`);
+    for (let index = 0; index < targets.length; index += 1) {
+      const id = targets[index]!;
+      const wt = `/contrived/worktrees/${id}`;
+      fleet.targets.push(id);
+      fleet.checkouts.add(wt);
+      fleet.rows.set(id, { thread: raw(id, wt, 1_000 + index), archived: false, updatedAt: 1_000 + index });
+    }
+    const activeInShared = 15;
+    for (let index = 0; index < activeInShared; index += 1) {
+      const id = `active-shared-${index}`;
+      fleet.rows.set(id, { thread: raw(id, sharedCwd, 500 + index), archived: false, updatedAt: 500 + index });
+    }
+    const archivedInShared = Array.from({ length: 20 }, (_, index) => `arch-shared-${index}`);
+    for (let index = 0; index < archivedInShared.length; index += 1) {
+      const id = archivedInShared[index]!;
+      fleet.rows.set(id, { thread: raw(id, sharedCwd, 200 + index), archived: true, updatedAt: 200 + index });
+    }
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint());
+    let sharedCwdPages = 0;
+    let sharedCwdRows = 0;
+    const originalListPage = fixture.client.listArchiveCleanupThreadsPage.getMockImplementation()!;
+    fixture.client.listArchiveCleanupThreadsPage.mockImplementation(async (params) => {
+      const page = await originalListPage(params);
+      if (params.cwd === sharedCwd && !params.archived) {
+        sharedCwdPages += 1;
+        sharedCwdRows += page.threads.length;
+      }
+      return page;
+    });
+    const completions = new Set<string>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method === "thread/archiveCleanup/completed") {
+        completions.add((event.notification.params as { threadId: string }).threadId);
+      }
+    });
+    const coordinator = registryModules(fixture.registry).threadArchiveCoordinator;
+    try {
+      for (const id of targets) {
+        await fixture.registry.archiveThread({ backend: "codex", threadId: id, backgroundCleanup: true });
+      }
+      for (let tick = 0; tick < 80 && completions.size < 1; tick += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(completions.size).toBeGreaterThanOrEqual(1);
+      expect(completions.has("wt-5")).toBe(false);
+      for (const id of archivedInShared) {
+        coordinator.observeActiveThreadWorkspace(
+          { ...raw(id, sharedCwd, 200), linkedDirectories: [{ id: sharedCwd, kind: "local", label: "repo", path: sharedCwd }] },
+          false,
+        );
+      }
+      for (let guard = 0; guard < 300 && completions.size < targets.length; guard += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(completions.size).toBe(targets.length);
+      expect(sharedCwdPages).toBe(1);
+      expect(sharedCwdRows).toBe(activeInShared);
+    } finally {
+      await fixture.registry.close();
+    }
+  });
+
   // Re-check staleness across async directory reconciliation: archiving a thread while an earlier
   // thread's replaceWorkspaceLinkedDirectory await is in flight must not write an overlay onto it.
   it("re-checks active observation staleness across awaits during Codex directory relationship reconciliation", async () => {
