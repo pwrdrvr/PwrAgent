@@ -1,4 +1,4 @@
-import type { FactoryPrMergeableState } from "./factory-autopilot";
+import type { FactoryRiskRouting, FactoryPrMergeableState, FactoryRun } from "./factory-autopilot";
 import { sensitiveKind } from "./factory-landing-risk";
 import type { FactoryProjectProjection, FactoryProjectPullRequest } from "./factory-projection";
 import {
@@ -8,6 +8,7 @@ import {
 } from "./factory-review-coverage";
 
 export interface FactoryRollbackInput {
+  inventoryKind?: FactoryRollback["kind"];
   changedFiles: readonly string[];
   body?: string;
 }
@@ -27,7 +28,7 @@ export interface FactoryUserSummaryInput {
 }
 
 export interface FactoryRollback {
-  kind: "clean_revert" | "careful_migration" | "irreversible_ops";
+  kind: "clean_revert" | "careful_deps" | "careful_migration" | "irreversible_ops";
   label: string;
   reason: string;
 }
@@ -37,6 +38,7 @@ export interface FactoryBlastRadius {
   additions: number;
   deletions: number;
   logicFiles: number;
+  depsConfigFiles?: number;
   testFiles: number;
   docFiles: number;
   areas: string[];
@@ -59,6 +61,12 @@ export interface FactoryQueueInput {
   rollbackKind: FactoryRollback["kind"];
   /** False when the PR's changed file list has not been observed (or was truncated); prevents failing open into Ready to land. */
   filesObserved?: boolean;
+  changedFiles?: readonly string[];
+  changedLines?: number;
+  reviewDecision?: "approved" | "changes_requested" | "review_required";
+  riskRouting?: FactoryRiskRouting;
+  policyPending?: boolean;
+  hasRecentAgentCompletion?: boolean;
   awaitingApproval?: boolean;
   postMergeFailure?: boolean;
   queueEvicted?: boolean;
@@ -70,6 +78,7 @@ export interface FactoryQueueDecision {
   reasonKind?: "cant_undo" | "blocked" | "needs_review";
   reasonLabel: string;
   priority: number;
+  readyReason?: "reviewed" | "github_approved" | "low_risk";
 }
 
 export interface FactoryPullRequestAction {
@@ -122,7 +131,10 @@ export type FactoryProjectsBatchResult = Array<
   | { projectKey: string; ok: false; message: string }
 >;
 
-export type FactoryChangedFileGroupName = "Logic" | "Tests" | "Docs";
+export const FACTORY_CHANGED_FILE_GROUP_LABELS = {
+  Logic: "Logic", Tests: "Tests", Docs: "Docs", deps_config: "Deps / Config",
+} as const;
+export type FactoryChangedFileGroupName = keyof typeof FACTORY_CHANGED_FILE_GROUP_LABELS;
 
 export interface FactoryGroupedFile {
   path: string;
@@ -134,6 +146,22 @@ export interface FactoryGroupedFile {
 const migration = /(?:^|[/_.-])(?:migrations?|migrate|drizzle|prisma)(?:[/_.-]|$)|\.(?:sql|sqlite3?|prisma)$/i;
 const irreversible = /(?:^|\/)\.github\/workflows\/[^/]*(?:release|publish|deploy)|(?:^|\/)(?:scripts|ops)\/.*(?:purge|destroy|wipe|truncate|drop|delete|reset)[/_.-]/i;
 const policy = createReviewCoveragePolicyMatcher();
+const MAX_POLICY_MATCHER_CACHE = 64;
+const policyMatcherCache = new Map<string, (filePath: string) => boolean>();
+
+function getReviewCoveragePolicyMatcher(patterns?: readonly string[]): (filePath: string) => boolean {
+  if (!patterns?.length) return policy;
+  const cacheKey = patterns.join("\0");
+  const cached = policyMatcherCache.get(cacheKey);
+  if (cached) return cached;
+  const compiled = createReviewCoveragePolicyMatcher(patterns);
+  if (policyMatcherCache.size >= MAX_POLICY_MATCHER_CACHE) {
+    const oldest = policyMatcherCache.keys().next().value;
+    if (oldest !== undefined) policyMatcherCache.delete(oldest);
+  }
+  policyMatcherCache.set(cacheKey, compiled);
+  return compiled;
+}
 
 function changesMigration(file: string): boolean {
   return classifyReviewCoveragePath(file) === "logic"
@@ -141,6 +169,8 @@ function changesMigration(file: string): boolean {
 }
 
 export function classifyFactoryChangedFileGroup(filePath: string): FactoryChangedFileGroupName {
+  if (sensitiveKind(filePath) === "dependencies"
+    || /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lock[^/]*|Cargo\.(?:toml|lock)|go\.(?:mod|sum)|tsconfig[^/]*\.json|\.?eslint[^/]*|\.?oxlint[^/]*|\.prettierrc[^/]*|Dockerfile[^/]*|Makefile)$|\.(?:toml|ya?ml)$|(?:^|\/)\.github\//i.test(filePath)) return "deps_config";
   const kind = classifyReviewCoveragePath(filePath);
   if (kind === "test") return "Tests";
   if (kind === "doc") return "Docs";
@@ -151,6 +181,7 @@ export function groupFactoryChangedFiles(
   files: readonly { path: string; additions: number; deletions: number }[],
 ): Record<FactoryChangedFileGroupName, FactoryGroupedFile[]> {
   const groups: Record<FactoryChangedFileGroupName, FactoryGroupedFile[]> = {
+    deps_config: [],
     Logic: [],
     Tests: [],
     Docs: [],
@@ -163,12 +194,15 @@ export function groupFactoryChangedFiles(
 }
 
 export function classifyFactoryRollback(input: FactoryRollbackInput): FactoryRollback {
-  if (input.changedFiles.some((file) => irreversible.test(file))
+  if (input.inventoryKind === "irreversible_ops" || input.changedFiles.some((file) => irreversible.test(file))
     || /\b(?:drop\s+(?:table|database|column)|truncate\s+table)\b/i.test(input.body ?? "")) {
     return { kind: "irreversible_ops", label: "Irreversible operations", reason: "A revert may leave data or deployed releases changed." };
   }
-  if (input.changedFiles.some(changesMigration) || /\balter\s+table\b/i.test(input.body ?? "")) {
+  if (input.inventoryKind === "careful_migration" || input.changedFiles.some(changesMigration) || /\balter\s+table\b/i.test(input.body ?? "")) {
     return { kind: "careful_migration", label: "Migration", reason: "Check schema and data compatibility before reverting." };
+  }
+  if (input.inventoryKind === "careful_deps" || input.changedFiles.some((path) => sensitiveKind(path) === "dependencies")) {
+    return { kind: "careful_deps", label: "Dependency change", reason: "Changes dependencies." };
   }
   return { kind: "clean_revert", label: "Clean revert", reason: "The listed changes can be reverted in Git." };
 }
@@ -184,15 +218,13 @@ function productArea(file: string): string {
 
 export function summarizeFactoryBlastRadius(input: FactoryBlastRadiusInput): FactoryBlastRadius {
   const files = new Set(input.changedFiles);
-  const counts = { logic: 0, test: 0, doc: 0 };
+  const counts = { Logic: 0, Tests: 0, Docs: 0, deps_config: 0 };
   const areas = new Map<string, number>();
   const flags = new Set<string>();
   const matches = new Set(input.alwaysHumanMatches);
-  const matcher = input.alwaysHumanPatterns?.length
-    ? createReviewCoveragePolicyMatcher(input.alwaysHumanPatterns)
-    : policy;
+  const matcher = getReviewCoveragePolicyMatcher(input.alwaysHumanPatterns);
   for (const file of files) {
-    counts[classifyReviewCoveragePath(file)]++;
+    counts[classifyFactoryChangedFileGroup(file)]++;
     const area = productArea(file);
     areas.set(area, (areas.get(area) ?? 0) + 1);
     const domain = sensitiveKind(file);
@@ -206,7 +238,8 @@ export function summarizeFactoryBlastRadius(input: FactoryBlastRadiusInput): Fac
   }
   return {
     totalFiles: files.size, additions: input.additions ?? 0, deletions: input.deletions ?? 0,
-    logicFiles: counts.logic, testFiles: counts.test, docFiles: counts.doc,
+    logicFiles: counts.Logic, testFiles: counts.Tests, docFiles: counts.Docs,
+    ...(counts.deps_config > 0 ? { depsConfigFiles: counts.deps_config } : {}),
     areas: [...areas].sort(([a, x], [b, y]) => y - x || a.localeCompare(b)).slice(0, 3).map(([area]) => area),
     sensitiveFlags: [...flags].sort(), alwaysHumanMatches: [...matches].sort(),
   };
@@ -233,6 +266,55 @@ export function extractFactoryUserSummary(input: FactoryUserSummaryInput): strin
   return summary.length > 320 ? summary.slice(0, 319).trimEnd() + "…" : summary;
 }
 
+function isLowRiskFactoryDiff(input: FactoryQueueInput): boolean {
+  const paths = input.changedFiles;
+  if (!paths?.length || input.riskRouting?.allowLowRiskFastPath === false || input.reviewDecision === "changes_requested") return false;
+  let docsAndTestsOnly = true;
+  for (const path of paths) {
+    const group = classifyFactoryChangedFileGroup(path);
+    if (group === "deps_config" || sensitiveKind(path) || changesMigration(path) || policy(path)) return false;
+    if (group === "Logic") docsAndTestsOnly = false;
+  }
+  return docsAndTestsOnly || (input.changedLines !== undefined && input.changedLines >= 0
+    && input.changedLines <= (input.riskRouting?.lowRiskMaxLines ?? 80)
+    && paths.length <= (input.riskRouting?.lowRiskMaxFiles ?? 5));
+}
+
+export function factoryMergeability(pr?: FactoryProjectPullRequest): FactoryPrMergeableState {
+  const local = pr?.localState?.mergeable;
+  if (local === "conflicting") return local;
+  const inventory = pr?.activity?.mergeable;
+  return inventory && inventory !== "unknown" ? inventory : local ?? "unknown";
+}
+
+export function compareFactoryNeedsPriority(
+  a: { priority: number; isBot: boolean; hasOwningThread: boolean; updatedAt: number },
+  b: { priority: number; isBot: boolean; hasOwningThread: boolean; updatedAt: number },
+): number {
+  return Number(a.isBot && !a.hasOwningThread) - Number(b.isBot && !b.hasOwningThread)
+    || a.priority - b.priority
+    || b.updatedAt - a.updatedAt;
+}
+
+export function factoryRunHasThread(run?: Pick<FactoryRun, "threads" | "linkedThread">): boolean {
+  return Boolean(run && (run.linkedThread || Object.values(run.threads).some(Boolean)));
+}
+
+/** An inventory-only run has a fresh creation time even for a six-week-old draft. */
+export function factoryAgentRunActivity(run?: FactoryRun): number | undefined {
+  if (!run || (run.source.kind === "manual_pr" && !factoryRunHasThread(run))) return undefined;
+  return run.updatedAt;
+}
+
+export function factoryRunFilesAtHead(run: FactoryRun | undefined, head?: string): string[] | undefined {
+  return head && run?.headOid === head && !run.prFilesIncomplete && run.changedFiles.length ? run.changedFiles : undefined;
+}
+
+export function hasRecentFactoryCompletion(threads?: readonly { updatedAt?: number }[], runUpdatedAt?: number, now = Date.now()): boolean {
+  const recent = (at?: number) => at !== undefined && at <= now && now - at <= 48 * 60 * 60 * 1000;
+  return recent(runUpdatedAt) || Boolean(threads?.some((thread) => recent(thread.updatedAt)));
+}
+
 export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQueueDecision {
   const background = (reasonLabel: string): FactoryQueueDecision => ({ bucket: "background", priority: 4, reasonLabel });
   const human = (reasonKind: NonNullable<FactoryQueueDecision["reasonKind"]>, reasonLabel: string): FactoryQueueDecision =>
@@ -241,13 +323,13 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
   if (input.lifecycle !== "open") return background(input.lifecycle);
   if (input.runningTurn || input.managedReviewRunning) return background(input.runningTurn ? "agent running" : "review running");
   if (input.draft) {
-    if (input.headOid?.trim() && input.checksHeadOid === input.headOid && input.checks === "passed") {
+    if (input.hasRecentAgentCompletion && input.headOid?.trim() && input.checksHeadOid === input.headOid && input.checks === "passed") {
       return human("needs_review", "draft (agent finished)");
     }
     return background("draft");
   }
   if (input.alwaysHumanMatches.length) return human("cant_undo", "touches policy");
-  if (input.rollbackKind !== "clean_revert") return human("cant_undo", input.rollbackKind === "careful_migration" ? "migration" : "irreversible operations");
+  if (input.rollbackKind !== "clean_revert") return human("cant_undo", input.rollbackKind === "careful_migration" ? "migration" : input.rollbackKind === "careful_deps" ? "dependency change" : "irreversible operations");
   if (input.awaitingApproval) return human("cant_undo", "approval needed");
   if (input.ownerOffline) return human("blocked", "owner offline");
   if (input.queueEvicted) return human("blocked", "queue eviction");
@@ -258,13 +340,16 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
   if (input.checks === "failed") return human("blocked", "CI failed");
   if (input.checks !== "passed") return background("checks pending");
   const coverage = input.reviewCoverage;
-  if (coverage?.verdict !== "covered" || coverage.currentHead !== input.headOid
-    || (coverage.mode === "exact_head" && coverage.reviewedHead !== input.headOid)) {
-    return human("needs_review", "needs review");
-  }
+  const reviewed = coverage?.verdict === "covered" && coverage.currentHead === input.headOid
+    && (coverage.mode !== "exact_head" || coverage.reviewedHead === input.headOid);
+  const readyReason = reviewed ? "reviewed"
+    : input.reviewDecision === "approved" && input.riskRouting?.allowGithubApprovedReady !== false ? "github_approved"
+    : isLowRiskFactoryDiff(input) ? "low_risk" : undefined;
+  if (!readyReason) return human("needs_review", "needs review");
   if (input.mergeableState !== "clean" && input.mergeableState !== "mergeable") return human("blocked", "mergeability unconfirmed");
   if (input.filesObserved === false) return human("needs_review", "files not inspected");
-  return { bucket: "ready_to_land", reasonLabel: "ready to land", priority: 3 };
+  if (input.policyPending) return background("checking project policy");
+  return { bucket: "ready_to_land", reasonLabel: "ready to land", readyReason, priority: 3 };
 }
 
 export function buildFactoryBatchMergePlan(items: readonly FactoryBatchItem[]): FactoryBatchMergePlan {

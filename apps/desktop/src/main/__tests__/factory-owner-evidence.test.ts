@@ -9,6 +9,7 @@ import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import { runGitCommand } from "../app-server/git-executable";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
+import * as navigationIndex from "../app-server/navigation-directory-index";
 import * as gitExecutable from "../app-server/git-executable";
 import { resolveReviewProvenance } from "../app-server/review-provenance";
 import { collectFactoryProject, FactoryForgeCache, hasVisualProof } from "../factory/factory-evidence-collector";
@@ -21,6 +22,7 @@ import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from
 import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { isolateProcessGitEnvironment } from "./helpers/isolated-git";
 import { createTempStateDb, openFreshStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
@@ -96,6 +98,110 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.mocked(createThreadReviewStorage).mockReset();
   resetDesktopOverlayStoreForTests();
+});
+
+it("lists a cold GitHub sidebar directory and tracks it with one operator command", async () => {
+  const fixture = createTempStateDb("factory-sidebar-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const root = await mkdtemp(path.join(tmpdir(), "factory-github-sidebar-"));
+  try {
+    const projectKey = `directory:${root}`;
+    await runGitCommand(root, ["init", "--template=", "-b", "main"]);
+    await runGitCommand(root, ["remote", "add", "origin", "https://github.com/pwrdrvr/Sidebar.git"]);
+    const tracking: Record<string, boolean> = {};
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => ({ tracking }) } as never);
+    vi.spyOn(navigationIndex, "readLocalNavigationDirectoryIndex").mockResolvedValue([{
+      key: projectKey, kind: "directory", label: "Sidebar", path: root, launchpadPresent: false, pinnedRootCount: 0, unpinnedRootCount: 0,
+      counts: { total: 0, active: 0, unread: 0, review: 0 },
+    }]);
+    const writeConfigPatchTargeted = vi.fn(async (input: { factory: { projectTracking: { tracked: boolean } } }) => {
+      tracking[projectKey] = input.factory.projectTracking.tracked;
+    });
+    vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue({ writeConfigPatchTargeted } as never);
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { writes } = await measureSqliteWrites(async () => {
+      await appServerService.setFactoryProjectTracking(projectKey, true);
+      expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: true }]);
+      await appServerService.setFactoryProjectTracking(projectKey, true);
+      expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
+      await appServerService.setFactoryProjectTracking(projectKey, false);
+      expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false }]);
+    });
+    expectSqliteWriteBudget({ scenario: "factory-profile-tracking", writes,
+      note: "Tracking, repeating and untracking a sidebar project only changes profile preferences." });
+    expect((await store.getDirectoryLaunchpad({ directoryKey: projectKey }))?.registeredAt).toBeUndefined();
+    await store.upsertDirectoryLaunchpad({
+      directoryKey: projectKey, directoryKind: "directory", directoryLabel: "Sidebar", directoryPath: root,
+      registeredAt: 1, backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
+    });
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
+    await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true)).rejects.toThrow(/local GitHub project/);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("inspects only the targeted project when toggling tracking across many sidebar directories", async () => {
+  const fixture = createTempStateDb("factory-track-scale-db-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const root = await mkdtemp(path.join(tmpdir(), "factory-track-target-"));
+  try {
+    const targetKey = `directory:${root}`;
+    await runGitCommand(root, ["init", "--template=", "-b", "main"]);
+    await runGitCommand(root, ["remote", "add", "origin", "https://github.com/pwrdrvr/Target.git"]);
+    const tracking: Record<string, boolean> = {};
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => ({ tracking }) } as never);
+    const otherDirs = Array.from({ length: 8 }, (_, idx) => ({
+      key: `directory:/tmp/other-sidebar-dir-${idx}`,
+      kind: "directory" as const,
+      label: `Other ${idx}`,
+      path: `/tmp/other-sidebar-dir-${idx}`,
+      launchpadPresent: false,
+      pinnedRootCount: 0,
+      unpinnedRootCount: 0,
+      counts: { total: 0, active: 0, unread: 0, review: 0 },
+    }));
+    vi.spyOn(navigationIndex, "readLocalNavigationDirectoryIndex").mockResolvedValue([
+      ...otherDirs,
+      {
+        key: targetKey,
+        kind: "directory",
+        label: "Target",
+        path: root,
+        launchpadPresent: false,
+        pinnedRootCount: 0,
+        unpinnedRootCount: 0,
+        counts: { total: 0, active: 0, unread: 0, review: 0 },
+      },
+    ]);
+    const writeConfigPatchTargeted = vi.fn(async (input: { factory: { projectTracking: { tracked: boolean } } }) => {
+      tracking[targetKey] = input.factory.projectTracking.tracked;
+    });
+    vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue({ writeConfigPatchTargeted } as never);
+
+    const gitSpy = vi.spyOn(gitExecutable, "runGitCommand");
+    try {
+      await appServerService.setFactoryProjectTracking(targetKey, true);
+      expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
+      expect(gitSpy).toHaveBeenCalledTimes(1);
+      expect(gitSpy.mock.calls[0]?.[0]).toBe(root);
+    } finally {
+      gitSpy.mockRestore();
+    }
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 // A local pin survives a launchpad reset. The picker can offer that directory
@@ -244,6 +350,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
+          tracked: true,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -256,6 +363,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
+          tracked: true,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -561,23 +669,36 @@ it("reads each listed PR's author, size, review decision and the rollup of its o
   const fixture = forgeFixture();
   fixture.data.repository.pullRequests.nodes = [
     listed(1, { oid: headOid, statusCheckRollup: { state: "FAILURE" } }, {
-      author: { login: "octo" }, updatedAt: "2026-11-28T18:00:00Z", additions: 12, deletions: 3, changedFiles: 2,
+      author: { login: "octo", __typename: "Bot" }, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", updatedAt: "2026-11-28T18:00:00Z", additions: 12, deletions: 3, changedFiles: 2,
       reviewDecision: "CHANGES_REQUESTED",
+      files: { pageInfo: { hasNextPage: false }, nodes: [
+        { path: "package.json", additions: 10, deletions: 2 }, { path: "pnpm-lock.yaml", additions: 2, deletions: 1 },
+      ] },
     }),
     // GitHub reported the rollup of an older commit; it says nothing about this head.
     listed(2, { oid: older, statusCheckRollup: { state: "SUCCESS" } }),
     listed(3, { oid: headOid, statusCheckRollup: null }),
     listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
   ] as never;
-  const result = await collectFactoryProject({ projectKey, repository: remote.repo }, collector(fixture));
+  const ports = collector(fixture);
+  const result = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  expect(ports.github).toHaveBeenCalledTimes(1);
+  expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    body: expect.objectContaining({ query: expect.stringMatching(/author \{ __typename login \} mergeable mergeStateStatus/) }),
+  }));
+  expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    body: expect.objectContaining({ query: expect.stringContaining("files(first: 100) { pageInfo { hasNextPage } nodes { path additions deletions } }") }),
+  }));
   expect(result.pullRequests.map((pr) => pr.activity)).toEqual([
     {
-      author: "octo", updatedAt: Date.parse("2026-11-28T18:00:00Z"), size: { additions: 12, deletions: 3, files: 2 },
-      checks: "failed", review: "changes_requested",
+      author: "octo", isBot: true, mergeable: "clean", updatedAt: Date.parse("2026-11-28T18:00:00Z"), size: { additions: 12, deletions: 3, files: 2 },
+      checks: "failed", review: "changes_requested", rollbackKind: "careful_deps",
+      changedFiles: ["package.json", "pnpm-lock.yaml"],
+      files: [{ path: "package.json", additions: 10, deletions: 2 }, { path: "pnpm-lock.yaml", additions: 2, deletions: 1 }],
     },
-    {},
-    { checks: "absent" },
-    { checks: "pending" },
+    { isBot: false, mergeable: "unknown" },
+    { checks: "absent", isBot: false, mergeable: "unknown" },
+    { checks: "pending", isBot: false, mergeable: "unknown" },
   ]);
   expect(result.selected).toBeUndefined();
 });

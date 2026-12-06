@@ -1,15 +1,19 @@
 import { useState } from "react";
-import type { FactoryChangedFileGroupName } from "@pwragent/shared/factory-proof";
+import {
+  FACTORY_CHANGED_FILE_GROUP_LABELS,
+  type FactoryChangedFileGroupName,
+} from "@pwragent/shared/factory-proof";
 import {
   CheckIcon,
   ChevronRightIcon,
+  CloseIcon,
   GaugeIcon,
   HistoryIcon,
   ReviewIcon,
 } from "../../icons";
 import type { FactoryQueueItem } from "./factory-queue-model";
 
-const FILE_GROUP_ORDER: readonly FactoryChangedFileGroupName[] = ["Logic", "Tests", "Docs"];
+const FILE_GROUP_ORDER: readonly FactoryChangedFileGroupName[] = ["Logic", "Tests", "Docs", "deps_config"];
 
 function formatCiProof(item: FactoryQueueItem): { tone: "ok" | "bad" | "warn" | "info"; value: string; detail?: string } {
   const { evidence, row } = item;
@@ -96,6 +100,26 @@ function formatReviewProof(item: FactoryQueueItem): { tone: "ok" | "bad" | "warn
       detail: coverage.reason,
     };
   }
+  if (item.section === "ready" && item.decision.readyReason === "low_risk") {
+    const isDocsOnly = item.blast.docFiles > 0
+      && item.blast.logicFiles === 0
+      && item.blast.testFiles === 0
+      && (item.blast.depsConfigFiles ?? 0) === 0;
+    return {
+      tone: "ok",
+      value: "Low-risk fast path",
+      detail: isDocsOnly
+        ? "Docs only · review not required"
+        : "Low-risk diff · review not required",
+    };
+  }
+  if (item.section === "ready" && item.decision.readyReason === "github_approved") {
+    return {
+      tone: "ok",
+      value: "Approved on GitHub",
+      detail: short ? `Approved at ${short}` : "Approved at current head",
+    };
+  }
   if (row.pr.draft) {
     return { tone: "info", value: "Not reviewed yet", detail: "Review runs once marked ready" };
   }
@@ -127,8 +151,8 @@ export function FactoryProofStrip(props: {
 }) {
   const { item, loading } = props;
   const [openGroup, setOpenGroup] = useState<FactoryChangedFileGroupName | null>(null);
-  const { blast, fileGroups, rollback, summary } = item;
-  const totalListedFiles = fileGroups.Logic.length + fileGroups.Tests.length + fileGroups.Docs.length;
+  const { blast, fileGroups, rollbackRisk, summary } = item;
+  const totalListedFiles = fileGroups.Logic.length + fileGroups.Tests.length + fileGroups.Docs.length + fileGroups.deps_config.length;
   const fileCount = blast.totalFiles || item.row.pr?.activity?.size?.files || 0;
   const additions = blast.additions || item.row.pr?.activity?.size?.additions || 0;
   const deletions = blast.deletions || item.row.pr?.activity?.size?.deletions || 0;
@@ -136,12 +160,21 @@ export function FactoryProofStrip(props: {
   const ci = formatCiProof(item);
   const review = formatReviewProof(item);
   const blastFlags = blast.sensitiveFlags;
+  const hasDepsConfig = fileGroups.deps_config.length > 0 || (blast.depsConfigFiles ?? 0) > 0;
+  const depsOnly = hasDepsConfig && blast.logicFiles === 0 && blast.testFiles === 0 && blast.docFiles === 0;
   const blastTone: "ok" | "warn" | "bad" = blastFlags.some((flag) => formatFlagTone(flag) === "bad")
     ? "bad"
-    : blastFlags.length > 0 || blast.alwaysHumanMatches.length > 0
+    : blastFlags.length > 0 || blast.alwaysHumanMatches.length > 0 || (hasDepsConfig && rollbackRisk.tone === "warn")
       ? "warn"
       : "ok";
-  const rollbackCareful = rollback.kind !== "clean_revert" || !item.row.pr;
+  const blastAreaLine = depsOnly
+    ? `Deps / Config · ${rollbackRisk.isDevOnlyDep ? "dev only" : "runtime dep"}`
+    : hasDepsConfig
+      ? [...new Set(["Deps / Config", ...blast.areas])].slice(0, 3).join(", ")
+      : blast.areas.length > 0
+        ? blast.areas.join(", ")
+        : "Repository";
+  const effectiveCiTone = loading ? "info" : ci.tone;
 
   return (
     <section className="factory-proof" aria-label="Proof" data-testid="factory-proof-strip">
@@ -162,7 +195,7 @@ export function FactoryProofStrip(props: {
                 onClick={() => setOpenGroup(isOpen ? null : groupName)}
               >
                 <ChevronRightIcon size={11} className="factory-proof__chev" />
-                <span>{groupName}</span>
+                <span>{FACTORY_CHANGED_FILE_GROUP_LABELS[groupName]}</span>
                 <span className="factory-num">{list.length}</span>
               </button>
             );
@@ -185,9 +218,15 @@ export function FactoryProofStrip(props: {
       ) : null}
 
       <div className="factory-proof__grid">
-        <div className="factory-proof-chip" data-tone={loading ? "info" : ci.tone}>
+        <div className="factory-proof-chip" data-tone={effectiveCiTone} data-testid="factory-ci-tile">
           <span className="factory-proof-chip__label">
-            <CheckIcon size={12} />
+            {effectiveCiTone === "ok" ? (
+              <CheckIcon size={12} />
+            ) : effectiveCiTone === "bad" ? (
+              <CloseIcon size={12} />
+            ) : (
+              <span className="factory-proof-chip__glyph" aria-hidden="true">◌</span>
+            )}
             CI
           </span>
           <span className="factory-proof-chip__value factory-num">
@@ -223,7 +262,7 @@ export function FactoryProofStrip(props: {
               </>
             ) : item.row.pr ? "Diff pending" : "Spec"}
             {!loading ? (
-              <small>{blast.areas.length > 0 ? blast.areas.join(", ") : "Repository"}</small>
+              <small>{blastAreaLine}</small>
             ) : null}
             {!loading && blastFlags.length > 0 ? (
               <span className="factory-proof-chip__flags">
@@ -237,20 +276,14 @@ export function FactoryProofStrip(props: {
           </span>
         </div>
 
-        <div className="factory-proof-chip" data-tone={loading ? "info" : rollbackCareful ? "bad" : "ok"}>
+        <div className="factory-proof-chip" data-tone={loading ? "info" : rollbackRisk.tone} data-testid="factory-risk-tile">
           <span className="factory-proof-chip__label">
             <HistoryIcon size={12} />
-            Rollback
+            Rollback &amp; risk
           </span>
           <span className="factory-proof-chip__value">
-            {loading
-              ? "—"
-              : !item.row.pr
-                ? "Design decision"
-                : rollback.kind === "careful_migration"
-                  ? "Schema migration — careful"
-                  : rollback.label}
-            {!loading ? <small>{!item.row.pr ? "Approving starts implementation" : rollback.reason}</small> : null}
+            {loading ? "—" : rollbackRisk.value}
+            {!loading ? <small>{rollbackRisk.sub}</small> : null}
           </span>
         </div>
       </div>

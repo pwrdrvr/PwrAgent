@@ -88,7 +88,14 @@ async function click(button: HTMLElement) {
 
 async function selectScopeProject(pattern: RegExp) {
   await click(await screen.findByTestId("factory-scope"));
-  await click(await screen.findByRole("menuitemradio", { name: pattern }));
+  const filter = await screen.findByTestId("factory-scope-filter");
+  const query = pattern.source.replace(/^\^/, "").replace(/\\b$/, "").replace(/\\$/g, "");
+  await act(async () => {
+    fireEvent.change(filter, { target: { value: query } });
+  });
+  await act(async () => {
+    fireEvent.keyDown(filter, { key: "Enter" });
+  });
 }
 
 afterEach(() => {
@@ -644,12 +651,12 @@ it("re-lists registered projects when the window regains focus without reading G
   expect(await screen.findByRole("heading", { name: "Watch every change on its way to main" })).toBeVisible();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   await click(await screen.findByTestId("factory-scope"));
-  expect(await screen.findByRole("menuitemradio", { name: /^Aster\b/ })).toBeVisible();
-  expect(screen.queryByRole("menuitemradio", { name: /^Cedar\b/ })).toBeNull();
+  expect(await screen.findByRole("checkbox", { name: /^Aster\b/ })).toBeVisible();
+  expect(screen.queryByRole("checkbox", { name: /^Cedar\b/ })).toBeNull();
   expect(projects).toHaveBeenCalledTimes(2);
 
   await act(async () => { window.dispatchEvent(new Event("focus")); });
-  expect(await screen.findByRole("menuitemradio", { name: /^Cedar\b/ })).toBeVisible();
+  expect(await screen.findByRole("checkbox", { name: /^Cedar\b/ })).toBeVisible();
   expect(projects).toHaveBeenCalledTimes(3);
 });
 
@@ -810,13 +817,18 @@ it("scores landing risk from the selected PR's changed files and checks", async 
   await click(prRow(1));
 
   const risk = within(screen.getByRole("region", { name: "Landing risk" }));
-  // Impact large and rollback high from the migration, verification good: 14.5 to 18.5 of 7.5.
-  expect(risk.getByText("Medium to high")).toBeVisible();
-  expect(risk.getByText("Score 1.93 to 2.47 of 3")).toBeVisible();
-  expect(risk.getByText("packages/sqlite-storage/src/migrations/0193.ts · migration")).toBeVisible();
-  expect(risk.getAllByText("not assessed")).toHaveLength(2);
+  // Unified v3.1 Landing risk shows one concise verdict word and plain-language reasons without "not assessed" rows.
+  expect(risk.getByText("High")).toBeVisible();
+  expect(risk.getByText("Careful · Migration")).toBeVisible();
+  expect(risk.getByText(/packages\/sqlite-storage\/src\/migrations\/0193\.ts/)).toBeVisible();
+  expect(risk.queryByText("not assessed")).toBeNull();
+  // Raw model landing score is tucked into Evidence & CI instead of Overview.
+  const drawer = within(screen.getByRole("complementary"));
+  await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
+  expect(drawer.getByTestId("factory-raw-landing-score")).toHaveTextContent("Model landing score 1.93–2.47 of 3");
+  await click(drawer.getByRole("tab", { name: "Overview" }));
   // Nothing moved, so the object IDs stay folded.
-  expect(within(screen.getByRole("complementary")).getByText("PR head")).not.toBeVisible();
+  expect(drawer.getByText("PR head")).not.toBeVisible();
 });
 
 it("waits for the network before reading the project it reopens on", async () => {
@@ -974,16 +986,15 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   await click(drawer.getByRole("button", { name: "Pause" }));
   expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({ action: "pause", runId: "run-412" }));
 
-  // Toggle Autopilot Policy & Observe Ledger slide-over via mode pill.
+  // Toggle local-first Autopilot slide-over via mode pill.
   await click(modePill);
-  expect(screen.getByRole("heading", { name: "Autopilot & delivery" })).toBeVisible();
-  expect(screen.getByRole("heading", { name: ".pwragent/factory.toml" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Autopilot" })).toBeVisible();
+  expect(screen.getByTestId("factory-policy-source")).toHaveTextContent("Repo .pwragent/factory.toml");
+  expect(screen.getByRole("radio", { name: "Observe" })).toHaveAttribute("aria-checked", "true");
+  await click(screen.getByRole("button", { name: /Observe ledger/ }));
   expect(screen.getByText("Managed review")).toBeVisible();
   expect(screen.getByText("100%")).toBeVisible();
-  const browser = vi.spyOn(window, "open").mockReturnValue(null);
-  await click(screen.getByRole("button", { name: "Edit policy on GitHub" }));
-  expect(browser).toHaveBeenCalledWith("https://github.com/northwind-labs/Aster/edit/main/.pwragent/factory.toml", "_blank", "noopener,noreferrer");
-  expect(screen.getByRole("heading", { name: "Set up semi-auto" })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Export \.pwragent\/factory\.toml/ })).toBeVisible();
   await click(screen.getByRole("button", { name: "Close" }));
 });
 
@@ -2277,19 +2288,7 @@ it("clears walkthrough queue and open PR drawer when opening Project to-dos from
     })),
   };
 
-  // Without listThreadTodos, View Project to-dos must not appear after starting a policy PR.
-  vi.stubGlobal("pwragent", baseBridge);
-  const firstRender = render(<FactoryWindow />);
-  await load();
-  await click(await screen.findByRole("button", { name: /Autopilot · Off/ }));
-  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
-  expect(await screen.findByRole("status")).toHaveTextContent("Started semi-auto policy PR thread in a worktree.");
-  expect(screen.queryByRole("button", { name: "View Project to-dos" })).toBeNull();
-  firstRender.unmount();
-  loadedInCurrentTest = false;
-  window.localStorage.clear();
-
-  // With listThreadTodos, clicking View Project to-dos from Policy exits an open PR drawer and switches to Backlog.
+  // Local-first Autopilot drawer saves mode changes directly to profile and links to Backlog.
   vi.stubGlobal("pwragent", {
     ...baseBridge,
     listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
@@ -2299,8 +2298,14 @@ it("clears walkthrough queue and open PR drawer when opening Project to-dos from
   await click(await screen.findByRole("button", { name: /^Improve cache 1\s+#1\b/ }));
   expect(await screen.findByRole("complementary")).toBeVisible();
   await click(screen.getByTestId("factory-autopilot-pill"));
-  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
-  await click(await screen.findByRole("button", { name: "View Project to-dos" }));
+  await click(screen.getByRole("radio", { name: "Semi-auto" }));
+  expect(baseBridge.factoryAutopilot).toHaveBeenCalledWith(expect.objectContaining({
+    action: "update_local_policy",
+    projectKey,
+    patch: expect.objectContaining({ autopilotMode: "semi_auto" }),
+  }));
+  expect(await screen.findByText(/Saved to profile/)).toBeVisible();
+  await click(screen.getByRole("button", { name: "Backlog" }));
   expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
   expect(screen.queryByRole("complementary")).toBeNull();
 });
@@ -3083,32 +3088,25 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
   });
 
   render(<FactoryWindow />);
-  // Pick Aster from the scope menu, then open Autopilot slide-over -> Delivery loop tab.
+  // Pick Aster from the scope menu, then open Backlog where Delivery loop lives in v3.1.
   await selectScopeProject(/^Aster\b/);
-  await click(await screen.findByTestId("factory-autopilot-pill"));
-  await click(await screen.findByRole("tab", { name: "Delivery loop" }));
-  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team AST/ })).toBeVisible();
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
+  const loopRegion = await screen.findByTestId("factory-delivery-loop");
+  expect(within(loopRegion).getByText("Delivery loop")).toBeVisible();
+  expect(within(loopRegion).getByDisplayValue("AST")).toBeVisible();
 
-  // Start editing caps on Aster.
-  fireEvent.click(screen.getByRole("button", { name: "Edit caps" }));
-  fireEvent.click(screen.getByRole("button", { name: "Raise CI fixes (failed checks, conflicts) cap" }));
-  expect(screen.getByRole("button", { name: "Save caps" })).toBeEnabled();
-
-  // Close slide-over, switch to Cedar, reopen Delivery loop: dirty Edit caps resets by projectKey.
-  await click(screen.getByRole("button", { name: "Close" }));
+  // Switch to Cedar: Delivery loop reflects Cedar's team key CDR.
   await selectScopeProject(/^Cedar\b/);
-  await click(screen.getByTestId("factory-autopilot-pill"));
-  await click(await screen.findByRole("tab", { name: "Delivery loop" }));
-  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team CDR/ })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Save caps" })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Edit caps" })).toBeVisible();
+  await waitFor(() => {
+    expect(within(screen.getByTestId("factory-delivery-loop")).getByDisplayValue("CDR")).toBeVisible();
+  });
 
   // Switch to non-Linear project (Birch): Delivery loop shows not-connected state cleanly.
-  await click(screen.getByRole("button", { name: "Close" }));
   await selectScopeProject(/^Birch\b/);
-  await click(screen.getByTestId("factory-autopilot-pill"));
-  await click(await screen.findByRole("tab", { name: "Delivery loop" }));
-  expect(screen.queryByRole("heading", { name: /Delivery loop · Linear team CDR/ })).not.toBeInTheDocument();
+  await waitFor(() => {
+    expect(within(screen.getByTestId("factory-delivery-loop")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
+  });
+  expect(within(screen.getByTestId("factory-delivery-loop")).getByText(/Linear isn't connected/)).toBeVisible();
 });
 
 it("updates a pending review-coverage row to covered when the verdict notification arrives, without a manual refresh", async () => {

@@ -16,12 +16,14 @@ import type {
   FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
 import type { LandingRiskJevOverrides } from "@pwragent/shared/factory-landing-risk";
+import { normalizeGithubMergeableState } from "@pwragent/shared/factory-projection";
 import { isLastNonTerminalPrOnThread, normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { GithubRequest } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 
 const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    id
     pullRequest(number: $number) {
       state
       isDraft
@@ -78,6 +80,7 @@ export type GithubRequestFn = (
 ) => Promise<unknown>;
 
 export interface GithubPrLiveSnapshot {
+  repositoryId?: string;
   lifecycle: "open" | "closed" | "merged";
   draft: boolean;
   headOid?: string;
@@ -98,21 +101,6 @@ export function parseGithubRepositorySlug(repository: string, host = "github.com
   return { provider: "github", host, owner: parts[0]!, repo: parts[1]! };
 }
 
-export function normalizeGithubMergeableState(
-  mergeable?: string | null,
-  mergeStateStatus?: string | null,
-): FactoryPrMergeableState {
-  const m = (mergeable ?? "").toUpperCase();
-  const s = (mergeStateStatus ?? "").toUpperCase();
-  if (m === "CONFLICTING" || s === "DIRTY") return "conflicting";
-  if (s === "CLEAN") return "clean";
-  if (s === "BLOCKED") return "blocked";
-  if (m === "MERGEABLE" && (s === "HAS_HOOKS" || s === "UNSTABLE" || s === "BEHIND" || !s)) {
-    return "mergeable";
-  }
-  return "unknown";
-}
-
 export async function fetchGithubPrLiveSnapshot(params: {
   requestGithub: GithubRequestFn;
   repository: string;
@@ -129,7 +117,7 @@ export async function fetchGithubPrLiveSnapshot(params: {
       variables: { owner: repo.owner, name: repo.repo, number: params.prNumber },
     },
   });
-  const data = (raw as { data?: { repository?: { pullRequest?: Record<string, unknown> | null } | null } } | undefined)?.data;
+  const data = (raw as { data?: { repository?: { id?: unknown; pullRequest?: Record<string, unknown> | null } | null } } | undefined)?.data;
   const pr = data?.repository?.pullRequest;
   if (!pr || typeof pr !== "object") return undefined;
 
@@ -161,7 +149,8 @@ export async function fetchGithubPrLiveSnapshot(params: {
   const changedFiles = filesNodes
     .map((node) => (typeof node?.path === "string" ? node.path : ""))
     .filter(Boolean);
-  const changedFilesTruncated = filesPage?.pageInfo?.hasNextPage === true;
+  const changedFilesTruncated = !Array.isArray(filesPage?.nodes) || filesPage.pageInfo?.hasNextPage !== false
+    || changedFiles.length !== filesNodes.length;
   const body = typeof pr.body === "string" ? pr.body.slice(0, 65_536) : undefined;
 
   const reviewNodes = ((pr.latestReviews as {
@@ -234,6 +223,7 @@ export async function fetchGithubPrLiveSnapshot(params: {
   }
 
   return {
+    ...(typeof data?.repository?.id === "string" ? { repositoryId: data.repository.id } : {}),
     lifecycle,
     draft,
     headOid,
@@ -373,6 +363,7 @@ export function resolveLinkedThreadsForPrUrls(params: {
   attachments: readonly LocalThreadAttachmentRow[];
   isThreadRunning: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
   readThreadTitle?: (thread: { backend: AppServerBackendKind; threadId: string }) => string | undefined;
+  readThreadUpdatedAt?: (thread: { backend: AppServerBackendKind; threadId: string }) => number | undefined;
   readPrLifecycle?: (prUrl: string) => "open" | "closed" | "merged" | undefined;
 }): ResolvedThreadPrLinks {
   const byPrUrl: Record<string, FactoryLinkedThreadInfo> = {};
@@ -397,6 +388,7 @@ export function resolveLinkedThreadsForPrUrls(params: {
 
     const running = params.isThreadRunning({ backend: row.backend, threadId: row.threadId });
     const title = row.title ?? params.readThreadTitle?.({ backend: row.backend, threadId: row.threadId });
+    const updatedAt = params.readThreadUpdatedAt?.({ backend: row.backend, threadId: row.threadId });
     const threadRef = buildThreadUrl({ threadId: row.threadId, backend: row.backend });
 
     for (const pr of row.prs) {
@@ -410,6 +402,7 @@ export function resolveLinkedThreadsForPrUrls(params: {
         threadRef,
         ...(title ? { title } : {}),
         running,
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
         ...(row.snoozedUntil !== undefined ? { snoozedUntil: row.snoozedUntil } : {}),
         ...(row.settledAt !== undefined ? { settledAt: row.settledAt } : {}),
         openPrCount: openPrUrls.length,

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
+import * as postMergeCore from "@pwragent/owner-core/factory-autopilot-post-merge";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
@@ -21,7 +22,7 @@ afterEach(async () => {
   }
 });
 
-async function setupHarness(mode: "enforce" | "observe") {
+async function setupHarness(mode: "enforce" | "observe" | "semi_auto") {
   const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-post-merge-"));
   const db = StateDb.open(path.join(dir, "state.db"));
   const changelogPath = path.join(dir, "CHANGELOG.md");
@@ -160,19 +161,20 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
     expect(repeat).toHaveLength(0);
   });
 
-  it("never notifies, edits CHANGELOG.md, or writes eval cases in observe mode", async () => {
-    const { engine, policy, changelogPath, nextTick } = await setupHarness("observe");
+  it.each(["observe", "semi_auto"] as const)("routes %s merge and revert notifications without editing the repository", async (mode) => {
+    const { engine, policy, changelogPath, nextTick } = await setupHarness(mode);
     const projectKey = "directory:/example/aster";
     const headA = "1".repeat(40);
     const mergeOid = "5".repeat(40);
     const revertOid = "6".repeat(40);
 
     const notifyRequester = vi.fn(async () => true);
+    const notifyRevert = vi.fn(async () => {});
     const appendChangelog = vi.fn(async () => true);
     const recordRevertEvalCase = vi.fn(async () => ({ evalCaseId: "should-not-run" }));
 
     const postMerge = createFactoryAutopilotPostMerge(engine, {
-      notifyRequester,
+      notifyRequester, notifyRevert,
       appendChangelog,
       recordRevertEvalCase,
       now: nextTick,
@@ -205,13 +207,140 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
       commits: [{ oid: revertOid, subject: 'Revert "Observe post-merge only" (#612)', body: `This reverts commit ${mergeOid}.` }],
     });
 
-    expect(notifyRequester).not.toHaveBeenCalled();
+    expect(notifyRequester).toHaveBeenCalledTimes(mode === "observe" ? 0 : 1);
+    expect(notifyRevert).toHaveBeenCalledTimes(mode === "observe" ? 0 : 1);
     expect(appendChangelog).not.toHaveBeenCalled();
     expect(recordRevertEvalCase).not.toHaveBeenCalled();
     const changelogContent = await readFile(changelogPath, "utf8");
     expect(changelogContent).not.toContain("#612");
 
     const snapshot = engine.readProjectSnapshot({ projectKey, policy, policyWarnings: [] });
-    expect(snapshot.observeEntries.filter((entry) => entry.step === "post_merge")).toHaveLength(2);
+    expect(snapshot.observeEntries.filter((entry) => entry.step === "post_merge")).toHaveLength(mode === "observe" ? 2 : 0);
+  });
+
+  it("detects reverts for legacy slug-only manual_pr runs when repositoryId is a GitHub node ID", async () => {
+    const { engine, policy } = await setupHarness("semi_auto");
+    const projectKey = "directory:/example/aster";
+    let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const headOid = "a".repeat(40);
+    const mergeCommitOid = "b".repeat(40);
+    const revertOid = "c".repeat(40);
+    const notifyRevert = vi.fn(async () => undefined);
+
+    const attached = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind/aster",
+      repositoryId: "northwind/aster",
+      prNumber: 701,
+      url: "https://github.com/northwind/aster/pull/701",
+      title: "Legacy slug-only run",
+      headOid,
+      baseOid: "9".repeat(40),
+      policy,
+    });
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "pr_observed",
+      prNumber: 701,
+      prUrl: "https://github.com/northwind/aster/pull/701",
+      headOid,
+      baseOid: "9".repeat(40),
+      lifecycle: "merged",
+      mergeCommitOid,
+      at: ++clock,
+    });
+
+    const postMerge = createFactoryAutopilotPostMerge(engine, {
+      notifyRequester: vi.fn(async () => true),
+      notifyRevert,
+      appendChangelog: vi.fn(async () => true),
+      recordRevertEvalCase: vi.fn(async () => undefined),
+    });
+
+    const transitions = await postMerge.observeMainCommits({
+      projectKey,
+      repository: { slug: "northwind/aster", id: "R_kgDOAsterNodeId" },
+      commits: [{
+        oid: revertOid,
+        subject: 'Revert "Legacy slug-only run (#701)"',
+        body: `This reverts commit ${mergeCommitOid}.`,
+      }],
+      effectiveMode: "semi_auto",
+    });
+
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0]!.run.postMerge?.revertCommitOid).toBe(revertOid);
+    expect(notifyRevert).toHaveBeenCalledOnce();
+  });
+
+  it("indexes main commits once in O(C + R) instead of scanning every commit body per merged run", async () => {
+    const { engine, policy } = await setupHarness("semi_auto");
+    const projectKey = "directory:/example/aster";
+    let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+    for (let i = 1; i <= 50; i++) {
+      const headOid = i.toString(16).padStart(40, "a");
+      const mergeCommitOid = (1000 + i).toString(16).padStart(40, "b");
+      const attached = engine.attachOrUpdateManualPr({
+        projectKey,
+        repository: "northwind/aster",
+        repositoryId: "R_kgDOAsterNodeId",
+        prNumber: i,
+        url: `https://github.com/northwind/aster/pull/${i}`,
+        title: `Merged PR #${i}`,
+        headOid,
+        baseOid: "9".repeat(40),
+        policy,
+      });
+      engine.applyEvent(projectKey, attached.run.id, {
+        kind: "pr_observed",
+        prNumber: i,
+        prUrl: `https://github.com/northwind/aster/pull/${i}`,
+        headOid,
+        baseOid: "9".repeat(40),
+        lifecycle: "merged",
+        mergeCommitOid,
+        at: ++clock,
+      });
+    }
+
+    const targetMergeOid = (1000 + 37).toString(16).padStart(40, "b");
+    const revertOid = "f".repeat(40);
+    const commits = Array.from({ length: 32 }, (_, idx) => (
+      idx === 15
+        ? {
+            oid: revertOid,
+            subject: 'Revert "Merged PR #37 (#37)"',
+            body: `This reverts commit ${targetMergeOid}.`,
+          }
+        : {
+            oid: (2000 + idx).toString(16).padStart(40, "c"),
+            subject: `feat: regular commit ${idx}`,
+            body: "No revert marker here.",
+          }
+    ));
+
+    const detectSpy = vi.spyOn(postMergeCore, "detectRevertCommitOnMain");
+    const indexSpy = vi.spyOn(postMergeCore, "createMainBranchRevertIndex");
+    try {
+      const postMerge = createFactoryAutopilotPostMerge(engine, {
+        notifyRequester: vi.fn(async () => true),
+        notifyRevert: vi.fn(async () => undefined),
+        appendChangelog: vi.fn(async () => true),
+        recordRevertEvalCase: vi.fn(async () => undefined),
+      });
+      const transitions = await postMerge.observeMainCommits({
+        projectKey,
+        repository: { slug: "northwind/aster", id: "R_kgDOAsterNodeId" },
+        commits,
+        effectiveMode: "semi_auto",
+      });
+      expect(transitions).toHaveLength(1);
+      expect(transitions[0]!.run.prNumber).toBe(37);
+      expect(transitions[0]!.run.postMerge?.revertCommitOid).toBe(revertOid);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(detectSpy).not.toHaveBeenCalled();
+    } finally {
+      detectSpy.mockRestore();
+      indexSpy.mockRestore();
+    }
   });
 });

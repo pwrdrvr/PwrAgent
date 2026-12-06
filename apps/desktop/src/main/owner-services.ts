@@ -1,6 +1,11 @@
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
+import { syncFactoryHeadlessInventory } from "./factory/factory-headless-inventory";
+import { raiseFactoryRunNotice } from "./factory/factory-run-notice";
+import { startFactoryInventoryScheduler } from "./factory/factory-inventory-scheduler";
+import { factoryDispatchThread, resolveFactoryDispatchBackend } from "./factory/factory-dispatch-backend";
+import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
 import {
   createFactoryDeliveryLoopRuntime,
@@ -19,6 +24,7 @@ import {
   createFactoryAutopilotLanding,
   enqueueAutopilotPullRequest,
   evaluateProjectAutopilotGuards,
+  evaluateProjectAutopilotGuardsBatch,
 } from "./factory/factory-autopilot-landing";
 import {
   appendProjectChangelogFile,
@@ -47,7 +53,7 @@ import { setSettledThreadsReleaser } from "./app-server/settled-thread-release";
 import { setLocalThreadSnooze } from "./app-server/thread-snooze-service";
 import { desktopThreadPullRequestMergeDeps } from "./pr-status/desktop-thread-pull-request-merge";
 import { mergeThreadPullRequest } from "./pr-status/thread-pull-request-merge";
-import { localFactoryOwner } from "./factory/factory-local-authority";
+import { localFactoryOwner, trackedFactoryPath } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import { assertDesktopProviderAutomationAllowed } from "./settings/provider-automation-policy-service";
@@ -60,7 +66,7 @@ import { ProfileThreadOwnerAdmission } from "@pwragent/owner-core/thread-owner-a
 import { createResearchOwnerIdentity } from "./research/research-owner-identity";
 import { initializeResearchRuntime, closeResearchRuntime } from "./research/research-runtime";
 import { bindResearchRegistry, createResearchRegistryPorts } from "./research/research-registry";
-import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, disposeDesktopAutomationService } from "./automations/desktop-automation-service";
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
@@ -715,6 +721,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       attachments,
       isThreadRunning: (thread) => Boolean(registry.threadSettleBusy(thread)),
       readThreadTitle: (thread) => registry.getCachedThreadSummary(thread)?.title,
+      readThreadUpdatedAt: (thread) => registry.getCachedThreadSummary(thread)?.updatedAt,
       readPrLifecycle: (prUrl) => {
         const normalized = prUrl.trim().split("#", 1)[0]?.split("?", 1)[0]?.replace(/\/+$/, "").toLowerCase();
         return normalized ? terminalPrLifecycles.get(normalized) : undefined;
@@ -796,7 +803,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   };
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
+    readLocalPolicy: (key) => getDesktopConfigStore().read("factory").projectPolicies?.[key],
+    updateLocalPolicy: async (projectKey, patch) => {
+      await settings.writeConfigPatchTargeted({ factory: { projectPolicy: { projectKey, patch } } });
+      service.invalidateFactoryReviewPolicy(projectKey);
+    },
+    setProjectTracking: (projectKey, tracked) => service.setFactoryProjectTracking(projectKey, tracked),
     readGuards: async (lookup) => evaluateProjectAutopilotGuards(lookup),
+    readGuardsBatch: async (lookups) => evaluateProjectAutopilotGuardsBatch(lookups),
     resolveLinkedThreads: () => resolveAutopilotLinkedThreads().byPrUrl,
     readRunSpendUsd: (run) => {
       const threadRefs = [
@@ -922,7 +936,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         const created = factoryAutopilot!.engine.attachOrUpdateManualPr({
           projectKey,
           repository,
-          repositoryId: repository,
+          repositoryId: snapshot.repositoryId ?? repository,
           prNumber,
           title: `Pull request #${prNumber}`,
           url: prUrl,
@@ -932,6 +946,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           lifecycle: snapshot.lifecycle,
           mergeableState: snapshot.mergeableState,
           changedFiles: snapshot.changedFiles,
+          filesIncomplete: snapshot.changedFilesTruncated,
           reviewDecision: snapshot.reviewDecision,
           policy,
         });
@@ -948,6 +963,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           lifecycle: snapshot.lifecycle,
           mergeableState: snapshot.mergeableState,
           changedFiles: snapshot.changedFiles,
+          filesIncomplete: snapshot.changedFilesTruncated,
           reviewDecision: snapshot.reviewDecision,
           at: Date.now(),
         });
@@ -982,10 +998,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             const provider = ready.includes("jev") ? "jev" : ready.includes("openai") ? "openai" : undefined;
             if (provider) {
               const model = provider === "jev" ? "jev-latest" : "gpt-4o-mini";
-              const hostThreadId = parseThreadUrl(targetRun.threads.builder ?? targetRun.threads.steward ?? targetRun.threads.reviewer ?? "")?.threadId
-                ?? `factory-autopilot:${targetRun.id}`;
+              const hostThread = factoryDispatchThread([targetRun.threads.builder, targetRun.threads.steward, targetRun.threads.reviewer]);
               const response = await decisionHandler.invokeFactoryAssessment(
-                { backend: "codex", threadId: hostThreadId },
+                { backend: hostThread?.backend ?? "codex", threadId: hostThread?.threadId ?? `factory-autopilot:${targetRun.id}` },
                 { provider, model, prepareDispatch: async () => () => {} },
                 {
                   pullRequest: targetRun.prUrl,
@@ -1029,7 +1044,48 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     onTransition: dispatchAutopilotTransition,
     onError: (message, details) => mainLog.warn(message, details),
   }) : undefined;
+  async function dispatchBackend(projectKey: string, isolatedBuilder = false): Promise<AppServerBackendKind> {
+    const preferred = (await factoryAutopilot?.readPolicy(projectKey))?.policy.preferredBackend;
+    return resolveFactoryDispatchBackend({
+      preferred, isolatedBuilder,
+      readDefault: async () => (await getDesktopOverlayStore().getLaunchpadDefaults())?.backend,
+      listAvailable: async () => new Set((await registry.listBackends({ includeUnavailable: true })).backends
+        .filter((entry) => entry.available).map((entry) => entry.kind)),
+    });
+  }
+  function notifyFactoryRun(run: FactoryRun, key: string, title: string, detail: string) {
+    const linked = run.prUrl && resolveAutopilotLinkedThreads().byPrUrl[run.prUrl.trim().replace(/\/+$/, "").toLowerCase()];
+    return raiseFactoryRunNotice(getThreadTodoService(), run, { key, title, detail }, linked ? linked.threadRef : undefined, (owner) => {
+      const summary = registry.getCachedThreadSummary(owner);
+      if (!summary || summary.archivedAt !== undefined) return false;
+      const key = buildThreadIdentityKey(owner.backend, owner.threadId);
+      return !getDesktopOverlayStore().readManagedSubAgentThreadKeysForOwners([key]).has(key);
+    });
+  }
   if (factoryAutopilot) {
+    const scheduler = startFactoryInventoryScheduler({
+      leaseHeld: () => federationLease.snapshot().leaseHeld && settings.isForgeEnabled("github"),
+      list: async () => {
+        const tracking = getDesktopConfigStore().read("factory").tracking;
+        const launchpads = await getDesktopOverlayStore().listDirectoryLaunchpads();
+        const rows = new Map(launchpads.map((row) => [row.directoryKey, row]));
+        const keys = new Set([...rows.keys(), ...Object.keys(tracking ?? {})]);
+        return Array.from(keys).flatMap((key) => {
+          const row = rows.get(key);
+          const directory = trackedFactoryPath(key, tracking?.[key], row);
+          return directory && !row?.hiddenFromDirectoryList
+            ? [{ key, label: row?.directoryLabel ?? directory, path: directory, tracked: true }] : [];
+        });
+      },
+      mode: async (key) => (await factoryAutopilot.readPolicy(key)).policy.autopilot.mode,
+      sync: async (project, active) => {
+        await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key), active, factoryAutopilot,
+          (...args) => service.getForgeCiClient().requestGithub(...args),
+          async (input) => { await factoryAutopilotPostMergeRef?.observeMainCommits(input); });
+      },
+      failed: (error) => mainLog.warn("Factory inventory sync failed", { error: String(error) }),
+    });
+    ownerSubscriptions.add(scheduler.stop);
     factoryClientAutoMergeRef = createClientAutoMergeCoordinator(factoryAutopilot.engine, {
       readGuards: (run) => evaluateProjectAutopilotGuards({
         projectKey: run.projectKey,
@@ -1056,7 +1112,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           prNumber: run.prNumber,
           message,
         });
-        return true;
+        return notifyFactoryRun(run, `factory-merged-${run.id}`, `Merged ${run.repository}#${run.prNumber}`, message);
       },
       appendChangelog: async ({ run, entry, prNumber }) => {
         const projectDir = run.projectKey.startsWith("directory:")
@@ -1075,6 +1131,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         return { evalCaseId: result.evalCaseId, cohortPath: result.cohortPath };
       },
       notifyRevert: async ({ run, revert, evalCaseId }) => {
+        notifyFactoryRun(run, `factory-revert-${run.id}-${revert.oid}`, `Reverted ${run.repository}#${run.prNumber}`, revert.subject);
         mainLog.warn("Factory Autopilot detected revert on main", {
           runId: run.id,
           prNumber: run.prNumber,
@@ -1091,43 +1148,45 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
+        const backend = await dispatchBackend(run.projectKey);
         assertDesktopProviderAutomationAllowed({
-          provider: "codex",
+          provider: backend,
           callerOrigin: "factory",
         });
         const started = await registry.startThread({
-          backend: "codex",
+          backend,
           cwd: projectDir,
           directoryKey: run.projectKey,
           workMode: "local",
         });
         await registry.submitTurnIfIdle({
-          backend: "codex",
+          backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
-        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }) };
+        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend }) };
       },
       admitWorktreeBuilder: async ({ run, brief }) => {
         const projectDir = run.projectKey.startsWith("directory:")
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
+        const backend = await dispatchBackend(run.projectKey, Boolean(factoryAdmission && run.source.kind === "issue"));
         assertDesktopProviderAutomationAllowed({
-          provider: "codex",
+          provider: backend,
           callerOrigin: "factory",
         });
         const started = await registry.startThread({
-          backend: "codex",
+          backend,
           cwd: projectDir,
           directoryKey: run.projectKey,
           workMode: "worktree",
           requiredWorkMode: "worktree",
         });
         const state = await federationRuntime.localBackend().resolveThreadAdmissionState?.({
-          backend: "codex",
+          backend,
           threadId: started.threadId,
         });
         const worktreePath = state?.thread?.linkedDirectories.find((entry) => entry.kind === "worktree")?.worktreePath
@@ -1151,7 +1210,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           await factoryAdmission.command({ action: "dispatch", ...subject, brief });
         } else {
           await registry.submitTurnIfIdle({
-            backend: "codex",
+            backend,
             threadId: started.threadId,
             input: [{ type: "text", text: brief }],
             origin: "automation",
@@ -1160,7 +1219,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         }
         return {
           threadId: started.threadId,
-          threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }),
+          threadRef: buildThreadUrl({ threadId: started.threadId, backend }),
           worktreePath,
           approvalId,
         };
@@ -1170,25 +1229,26 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
+        const backend = await dispatchBackend(run.projectKey);
         assertDesktopProviderAutomationAllowed({
-          provider: "codex",
+          provider: backend,
           callerOrigin: "factory",
         });
         const started = await registry.startThread({
-          backend: "codex",
+          backend,
           cwd: projectDir,
           directoryKey: run.projectKey,
           workMode: "worktree",
           requiredWorkMode: "worktree",
         });
         await registry.submitTurnIfIdle({
-          backend: "codex",
+          backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
-        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }) };
+        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend }) };
       },
       onTransition: dispatchAutopilotTransition,
       onError: (message, details) => mainLog.warn(message, details),
@@ -1253,8 +1313,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
-        let hostThreadRef = run.threads.builder ?? run.threads.steward ?? run.threads.reviewer;
-        let threadId = hostThreadRef ? parseThreadUrl(hostThreadRef)?.threadId : undefined;
+        const host = factoryDispatchThread([run.threads.builder, run.threads.steward, run.threads.reviewer], "codex");
+        let hostThreadRef = host?.ref;
+        let threadId = host?.threadId;
         if (!threadId) {
           const started = await registry.startThread({
             backend: "codex",
@@ -1344,36 +1405,38 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         return { reviewId: response.turnId || reviewId, threadRef: hostThreadRef };
       },
       dispatchStewardFix: async ({ run, prompt }) => {
+        const target = factoryDispatchThread([run.threads.steward, run.threads.builder]);
+        const backend = target?.backend ?? await dispatchBackend(run.projectKey);
         assertDesktopProviderAutomationAllowed({
-          provider: "codex",
+          provider: backend,
           callerOrigin: "factory",
         });
         const projectDir = run.projectKey.startsWith("directory:")
           ? run.projectKey.slice("directory:".length)
           : "";
-        let targetRef = run.threads.steward ?? run.threads.builder;
-        let threadId = targetRef ? parseThreadUrl(targetRef)?.threadId : undefined;
+        let targetRef = target?.ref;
+        let threadId = target?.threadId;
         if (!threadId) {
           if (!projectDir) return undefined;
           const started = await registry.startThread({
-            backend: "codex",
+            backend,
             cwd: projectDir,
             directoryKey: run.projectKey,
             workMode: "worktree",
             requiredWorkMode: "worktree",
           });
           threadId = started.threadId;
-          targetRef = buildThreadUrl({ threadId: started.threadId, backend: "codex" });
+          targetRef = buildThreadUrl({ threadId: started.threadId, backend });
         }
         const submitted = await registry.submitTurnIfIdle({
-          backend: "codex",
+          backend,
           threadId,
           input: [{ type: "text", text: prompt }],
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
         if (submitted.status === "started" && run.prNumber && run.headOid) {
-          setBoundedMap(activeStewardTurns, `codex:${threadId}:${submitted.turnId}`, {
+          setBoundedMap(activeStewardTurns, `${backend}:${threadId}:${submitted.turnId}`, {
             projectKey: run.projectKey,
             runId: run.id,
             repository: run.repository,
@@ -1956,19 +2019,20 @@ wireOwnerRendererEvents();
       linearClient,
       githubClient,
       dispatchThread: async ({ projectKey, projectDir, workMode, prompt }) => {
+        const backend = await dispatchBackend(projectKey);
         assertDesktopProviderAutomationAllowed({
-          provider: "codex",
+          provider: backend,
           callerOrigin: "factory",
         });
         const started = await registry.startThread({
-          backend: "codex",
+          backend,
           cwd: projectDir,
           directoryKey: projectKey,
           workMode,
           ...(workMode === "worktree" ? { requiredWorkMode: "worktree" as const } : {}),
         });
         await registry.submitTurnIfIdle({
-          backend: "codex",
+          backend,
           threadId: started.threadId,
           input: [{ type: "text", text: prompt }],
           origin: "automation",
@@ -1978,19 +2042,22 @@ wireOwnerRendererEvents();
         const hostLabel = (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
           || owner?.machineId;
         return {
-          threadId: started.threadId,
+          threadId: backend === "codex" ? started.threadId : buildThreadUrl({ backend, threadId: started.threadId }),
           ...(hostLabel ? { hostLabel } : {}),
         };
       },
       readTaskStatus: async (taskId) => {
+        const ref = parseThreadUrl(taskId);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskId;
         // O(1) in-memory active-turn check avoids replaying full thread transcripts
         // on every tick while a builder, fixer, reviewer, or pre-flight turn is running.
-        if (registry.context.turnState.activeTurnIdForThread({ backend: "codex", threadId: taskId })) {
+        if (registry.context.turnState.activeTurnIdForThread({ backend, threadId })) {
           return { taskId, status: "running" };
         }
         const response = await registry.readThread({
-          backend: "codex",
-          threadId: taskId,
+          backend,
+          threadId,
           countsAsActivity: false,
           preserveAutomaticArchive: true,
         });

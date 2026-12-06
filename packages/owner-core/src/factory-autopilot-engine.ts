@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  factoryRunMatchesRepository,
   type FactoryApprovalRecord,
   type FactoryAutopilotProjectSnapshot,
   type FactoryConditionalMergeGate,
@@ -117,6 +118,8 @@ export type FactoryRunEvent =
     title?: string;
     headOid?: string;
     baseOid?: string;
+    effectiveMode?: FactoryPolicy["autopilot"]["mode"];
+    filesIncomplete?: boolean;
     mergeCommitOid?: string;
     draft?: boolean;
     firstParty?: boolean;
@@ -227,6 +230,7 @@ export type FactoryRunEvent =
   }
   | {
     kind: "main_revert_detected";
+    effectiveMode?: FactoryPolicy["autopilot"]["mode"];
     revertCommitOid: string;
     revertSubject: string;
     revertBody?: string;
@@ -710,6 +714,9 @@ export function reduceFactoryRun(
   const next: FactoryRun = structuredClone(current);
   const effects: FactoryAutopilotSideEffect[] = [];
   const observeEntries: FactoryObserveEntry[] = [];
+  if ((event.kind === "pr_observed" || event.kind === "main_revert_detected") && event.effectiveMode !== undefined) {
+    next.policy.autopilot.mode = event.effectiveMode;
+  }
   const mode = next.policy.autopilot.mode;
 
   const isStopped = () => next.status === "paused" || next.status === "taken_over"
@@ -1140,7 +1147,10 @@ export function reduceFactoryRun(
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
       if (event.baseOid !== undefined) next.baseOid = event.baseOid;
+      if (event.filesIncomplete === true || (headChanged && event.changedFiles === undefined)) next.prFilesIncomplete = true;
+      else if (event.changedFiles !== undefined) delete next.prFilesIncomplete;
       if (event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
+      else if (headChanged) next.changedFiles = [];
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
 
       if (event.headOid) {
@@ -1242,7 +1252,7 @@ export function reduceFactoryRun(
         });
         const postMergeDone = Boolean(next.postMerge.requesterNotifiedAt || next.postMerge.changelogAppendedAt);
         if (!postMergeDone && !alreadyReverted && !operatorStopped) {
-          if (mode === "enforce") {
+          if (mode === "enforce" || mode === "semi_auto") {
             effects.push({
               kind: "run_post_merge",
               runId: next.id,
@@ -1857,7 +1867,7 @@ export function reduceFactoryRun(
         completedAt: event.at,
       });
       if (!sameRevert) {
-        if (mode === "enforce") {
+        if (mode === "enforce" || mode === "semi_auto") {
           effects.push({
             kind: "record_revert_eval",
             runId: next.id,
@@ -2116,6 +2126,9 @@ export function evaluateClientAutoMergeReadiness(
   if (guards.forgeAutomationPaused) {
     return { ready: false, cancel: false, reason: "Forge Automation is paused for this project." };
   }
+  if (run.prFilesIncomplete) {
+    return { ready: false, cancel: false, reason: "Waiting for the complete changed-file list." };
+  }
   if (prState.checksState !== "passed") {
     return {
       ready: false,
@@ -2229,7 +2242,10 @@ function evaluateReadyTransitions(
       return;
     }
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
-    if (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0) {
+    if (
+      run.review.maxRounds === 0
+      || (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0)
+    ) {
       run.stage = "land";
     } else if (
       run.review.lastReviewedHeadOid === head
@@ -2299,6 +2315,7 @@ function evaluateReadyTransitions(
   }
 
   if (run.stage === "land") {
+    if (run.prFilesIncomplete) return;
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     if (!checksPassed || !verifierDone) {
       run.stage = "verify";
@@ -2308,7 +2325,10 @@ function evaluateReadyTransitions(
       run.blockerReason = undefined;
       return;
     }
-    if (!run.review.settled || run.review.lastReviewedHeadOid !== head || run.review.openBlockers > 0 || pendingCommentCount > 0) {
+    const reviewSatisfied = (run.review.maxRounds === 0 || (run.review.settled && run.review.lastReviewedHeadOid === head))
+      && run.review.openBlockers === 0
+      && pendingCommentCount === 0;
+    if (!reviewSatisfied) {
       run.stage = "review";
       run.status = "waiting";
       run.activeRole = undefined;
@@ -2568,6 +2588,8 @@ export class FactoryAutopilotEngine {
       repository: input.repository,
       policy: input.policy,
       policyWarnings: input.policyWarnings,
+      policySource: input.policy.policySource ?? (input.policy.source.found ? "repo" : "default"),
+      repoTomlFound: input.policy.source.found,
       todaySpendUsd,
       dailySpendCapUsd: input.policy.autopilot.dailySpendUsd,
       activeRunCount,
@@ -2595,6 +2617,7 @@ export class FactoryAutopilotEngine {
     lifecycle?: "open" | "closed" | "merged";
     mergeableState?: FactoryPrMergeableState;
     changedFiles?: string[];
+    filesIncomplete?: boolean;
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
     queuedInMergeQueue?: boolean;
@@ -2603,7 +2626,8 @@ export class FactoryAutopilotEngine {
     const now = this.now();
     const sourceKey = `pr:${input.repositoryId}:${input.prNumber}`;
     const existing = this.store.readRunBySource(input.projectKey, sourceKey)
-      ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber);
+      ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber
+        && factoryRunMatchesRepository(run, input.repository, input.repositoryId));
     const guards = this.computeGuards(input.projectKey, input.guards);
 
     if (!existing) {
@@ -2628,6 +2652,7 @@ export class FactoryAutopilotEngine {
       });
       const reduced = reduceFactoryRun(created, {
         kind: "pr_observed",
+        filesIncomplete: input.filesIncomplete,
         prNumber: input.prNumber,
         prUrl: input.url,
         title: input.title,
@@ -2651,6 +2676,8 @@ export class FactoryAutopilotEngine {
 
     return this.applyEventWithGuards(existing, {
       kind: "pr_observed",
+      effectiveMode: input.policy.autopilot.mode,
+      filesIncomplete: input.filesIncomplete,
       prNumber: input.prNumber,
       prUrl: input.url,
       title: input.title,
@@ -2691,6 +2718,7 @@ export class FactoryAutopilotEngine {
       lifecycle?: "open" | "closed" | "merged";
       mergeableState?: FactoryPrMergeableState;
       changedFiles?: string[];
+      filesIncomplete?: boolean;
       checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
       reviewDecision?: "approved" | "changes_requested" | "review_required";
       queuedInMergeQueue?: boolean;
@@ -2702,6 +2730,7 @@ export class FactoryAutopilotEngine {
     const bySourceKey = new Map<string, FactoryRun>();
     const byPrNumber = new Map<number, FactoryRun>();
     for (const run of existingRuns) {
+      if (!factoryRunMatchesRepository(run, input.repository, input.repositoryId)) continue;
       bySourceKey.set(run.sourceKey, run);
       if (run.prNumber !== undefined && !byPrNumber.has(run.prNumber)) {
         byPrNumber.set(run.prNumber, run);
@@ -2745,6 +2774,7 @@ export class FactoryAutopilotEngine {
         });
         const reduced = reduceFactoryRun(created, {
           kind: "pr_observed",
+          filesIncomplete: pr.filesIncomplete,
           prNumber: pr.prNumber,
           prUrl: pr.url,
           title: pr.title,
@@ -2775,6 +2805,8 @@ export class FactoryAutopilotEngine {
       const prevSpendToday = computeSpendSince([existing], startOfDay);
       const reduced = this.applyEventWithGuards(existing, {
         kind: "pr_observed",
+        filesIncomplete: pr.filesIncomplete,
+        effectiveMode: input.policy.autopilot.mode,
         prNumber: pr.prNumber,
         prUrl: pr.url,
         title: pr.title,

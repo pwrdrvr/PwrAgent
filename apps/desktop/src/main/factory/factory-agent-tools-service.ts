@@ -21,11 +21,16 @@ import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwrage
 import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
+  compareFactoryNeedsPriority,
+  factoryMergeability,
+  hasRecentFactoryCompletion,
+  factoryAgentRunActivity,
+  factoryRunHasThread,
+  factoryRunFilesAtHead,
   classifyFactoryRollback,
   summarizeFactoryBlastRadius,
   type FactoryQueueDecision,
   type FactoryQueueInput,
-  type FactoryRollback,
 } from "@pwragent/shared/factory-proof";
 import type {
   FactoryLinkedThreadSummary,
@@ -195,10 +200,11 @@ function laneForPr(pr: FactoryProjectPullRequest): "Needs you" | "Agents working
 }
 
 function resolveProjectFromQuery(
-  projects: readonly FactoryProjectOption[],
+  options: readonly FactoryProjectOption[],
   query: { projectKey?: string; repository?: string },
   focus: OperatorFocusSnapshot | undefined,
 ): FactoryProjectOption | undefined {
+  const projects = options.filter((project) => project.tracked ?? !project.requiresRegistration);
   if (query.projectKey) {
     return projects.find((p) => p.key === query.projectKey);
   }
@@ -725,7 +731,7 @@ export function createFactoryAgentToolsHandler(
     };
   }
 
-  async function handleReadState(args: ReadFactoryStateToolArgs): Promise<PwrAgentFactoryResponse> {
+  async function handleReadState(args: ReadFactoryStateToolArgs, now = Date.now()): Promise<PwrAgentFactoryResponse> {
     const projects = await deps.listProjects();
     const focusEntry = deps.readFocus();
     const focus = focusEntry?.focus;
@@ -736,6 +742,7 @@ export function createFactoryAgentToolsHandler(
       label: project.label,
       repository: projectRepoSlug(project),
       path: project.path,
+      tracked: project.tracked ?? !project.requiresRegistration,
     }));
 
     if (!active || !active.origin) {
@@ -774,7 +781,10 @@ export function createFactoryAgentToolsHandler(
       "Intake": [],
     };
     const queueReadyToLand: Array<Record<string, unknown>> = [];
-    const queueNeedsYou: Array<Record<string, unknown>> = [];
+    const queueNeedsYou: Array<{
+      number: number; title: string; url: string; draft: boolean; headSha?: string; tag: string; reason: string;
+      priority: number; updatedAt: number; isBot: boolean; hasOwningThread: boolean;
+    }> = [];
     let queueBackgroundCount = 0;
     let queueCantUndoCount = 0;
     let queueBlockedCount = 0;
@@ -804,14 +814,10 @@ export function createFactoryAgentToolsHandler(
 
       const headOid = pr.revision?.headOid ?? run?.headOid;
       const checks: FactoryQueueInput["checks"] = pr.activity?.checks ?? "absent";
-      const mergeableState: FactoryPrMergeableState = pr.localState?.mergeable === "conflicting"
-        ? "conflicting"
-        : pr.localState?.mergeable === "mergeable"
-          ? "clean"
-          : "unknown";
+      const mergeableState = factoryMergeability(pr);
       const threads = pr.localState?.threads ?? [];
       const ownerOffline = threads.length > 0 && threads.every((t) => t.instanceId && t.peerStatus && t.peerStatus !== "connected");
-      const observedFiles = pr.activity?.changedFiles ?? run?.changedFiles;
+      const observedFiles = pr.activity?.changedFiles ?? factoryRunFilesAtHead(run, pr.revision?.headOid);
       const filesTruncated = Boolean(pr.activity?.changedFilesTruncated);
       const filesObserved = observedFiles !== undefined && !filesTruncated;
       const changedFiles = observedFiles ?? [];
@@ -823,24 +829,15 @@ export function createFactoryAgentToolsHandler(
         alwaysHumanMatches: matchAlwaysHumanPaths(changedFiles, policy),
         alwaysHumanPatterns,
       });
-      const computedRollback = classifyFactoryRollback({ changedFiles, body: pr.title });
-      const activityRollbackKind = pr.activity?.rollbackKind;
-      const rollbackRank: Record<FactoryRollback["kind"], number> = {
-        clean_revert: 0,
-        careful_migration: 1,
-        irreversible_ops: 2,
-      };
-      const effectiveRollbackKind: FactoryRollback["kind"] = activityRollbackKind
-        && rollbackRank[activityRollbackKind] > rollbackRank[computedRollback.kind]
-        ? activityRollbackKind
-        : computedRollback.kind;
-      const openFindings = pr.localState?.managedReview === "open_findings"
-        ? Math.max(1, pr.localState.openReviewFindings ?? 1)
-        : (run?.review.openBlockers ?? 0);
+      const rollback = classifyFactoryRollback({ changedFiles, inventoryKind: pr.activity?.rollbackKind });
+      const openFindings = Math.max(
+        pr.localState?.managedReview === "open_findings" ? 1 : 0,
+        pr.localState?.openReviewFindings ?? 0, run?.review.openBlockers ?? 0,
+      );
       const runningTurn = Boolean(
         threads.some((t) => t.running)
         || (pr.localState?.agentRunning && pr.localState.managedReview !== "running")
-        || run?.status === "active",
+        || run?.linkedThread?.running || run?.status === "active",
       );
       const managedReviewRunning = pr.localState?.managedReview === "running";
       const awaitingSpec = Boolean(run?.spec.required && !run.spec.approved && run.stage === "spec");
@@ -852,18 +849,6 @@ export function createFactoryAgentToolsHandler(
         || pr.localState?.mergeQueueState === "merging"
         || Boolean(run?.queuedInMergeQueue);
       const postMergeFailure = Boolean(run?.postMerge?.revertCommitOid);
-      const reviewCoverage = pr.localState?.reviewCoverage
-        ?? (pr.localState?.managedReview === "settled" && headOid
-          ? {
-            mode: "substantial" as const,
-            verdict: "covered" as const,
-            reasonCode: "exact_head" as const,
-            reason: "Managed review covers current head.",
-            reviewedHead: headOid,
-            currentHead: headOid,
-            judgedBy: "exact" as const,
-          }
-          : undefined);
       let decision: FactoryQueueDecision;
       if (inMergeQueue) {
         decision = { bucket: "background", priority: 4, reasonLabel: "in merge queue" };
@@ -877,14 +862,19 @@ export function createFactoryAgentToolsHandler(
           checksHeadOid: headOid && checks !== "absent" ? headOid : undefined,
           checks,
           mergeableState,
-          reviewCoverage,
+          reviewCoverage: pr.localState?.reviewCoverage,
           openFindings,
           runningTurn,
           managedReviewRunning,
           ownerOffline,
           alwaysHumanMatches: blast.alwaysHumanMatches,
-          rollbackKind: effectiveRollbackKind,
+          rollbackKind: rollback.kind,
           filesObserved,
+          changedFiles,
+          changedLines: pr.activity?.size && pr.activity.size.additions + pr.activity.size.deletions,
+          reviewDecision: pr.activity?.review,
+          riskRouting: policy.riskRouting,
+          hasRecentAgentCompletion: hasRecentFactoryCompletion(threads, factoryAgentRunActivity(run), now),
           awaitingApproval,
           postMergeFailure,
           queueEvicted,
@@ -901,6 +891,7 @@ export function createFactoryAgentToolsHandler(
           url: pr.url,
           headSha: headOid,
           tag: "ready",
+          readyReason: decision.readyReason,
           reason: decision.reasonLabel,
         });
       } else if (decision.bucket === "needs_you") {
@@ -912,6 +903,9 @@ export function createFactoryAgentToolsHandler(
         else if (tag === "draft_ready") queueDraftReadyCount += 1;
         else queueNeedsReviewCount += 1;
         queueNeedsYou.push({
+          priority: decision.priority,
+          updatedAt: Math.max(pr.activity?.updatedAt ?? 0, factoryAgentRunActivity(run) ?? 0, ...threads.map((thread) => thread.updatedAt ?? 0)),
+          isBot: pr.activity?.isBot === true, hasOwningThread: Boolean(threads.length || factoryRunHasThread(run)),
           number: pr.number,
           title: pr.title,
           url: pr.url,
@@ -927,7 +921,7 @@ export function createFactoryAgentToolsHandler(
 
     const queue = {
       readyToLand: queueReadyToLand,
-      needsYou: queueNeedsYou,
+      needsYou: queueNeedsYou.sort(compareFactoryNeedsPriority),
       backgroundCount: queueBackgroundCount,
       summary: {
         readyCount: queueReadyToLand.length,
@@ -1554,7 +1548,7 @@ export function createFactoryAgentToolsHandler(
     try {
       switch (request.operation) {
         case "read_factory_state":
-          return await handleReadState(request.args);
+          return await handleReadState(request.args, request.context.now);
         case "read_factory_pr_evidence":
           return await handleReadPrEvidence(request.args);
         case "focus_factory_item":

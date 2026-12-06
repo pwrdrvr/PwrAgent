@@ -4,6 +4,7 @@ import {
   type FactoryApprovalRecord,
   type FactoryAutopilotMode,
   type FactoryPolicy,
+  type FactoryLocalProjectPolicy,
   type FactoryPolicySource,
   type FactoryRiskBand,
   type FactorySeatCount,
@@ -34,6 +35,8 @@ export interface ParsedFactoryPolicy {
 
 export function defaultFactoryPolicy(source: Omit<FactoryPolicySource, "path">): FactoryPolicy {
   return {
+    policySource: source.found ? "repo" : "default",
+    riskRouting: { allowGithubApprovedReady: true, allowLowRiskFastPath: true, lowRiskMaxLines: 80, lowRiskMaxFiles: 5 },
     source: { ...source, path: ".pwragent/factory.toml" },
     autopilot: {
       mode: source.found ? "observe" : "off",
@@ -78,16 +81,31 @@ export function defaultFactoryPolicy(source: Omit<FactoryPolicySource, "path">):
 export function parseFactoryPolicy(
   rawToml: string | undefined,
   source: { ref: string; commitOid: string; found: boolean },
+  local?: FactoryLocalProjectPolicy,
 ): ParsedFactoryPolicy {
   const warnings: string[] = [];
   const base = defaultFactoryPolicy({
     ...source,
-    rawToml: rawToml && rawToml.length <= MAX_POLICY_TOML_BYTES ? rawToml : undefined,
+    rawToml: rawToml !== undefined && rawToml.length <= MAX_POLICY_TOML_BYTES ? rawToml : undefined,
   });
+  base.policySource = source.found ? "repo" : local ? "local" : "default";
+  base.riskRouting = { ...base.riskRouting, ...local?.riskRouting };
+  base.preferredBackend = local?.preferredBackend;
+  if (local?.autopilotMode) base.autopilot.mode = local.autopilotMode;
+  if (local?.linearTeam) base.intake.linearTeam = local.linearTeam;
+  if (local?.reviewPolicy) {
+    const { requiredReviewers, ...review } = local.reviewPolicy;
+    Object.assign(base.review, review);
+    for (const band of ["low", "medium", "high"] as const) {
+      const required = typeof requiredReviewers === "number" ? requiredReviewers : requiredReviewers?.[band];
+      if (required !== undefined) base.seats.byBand[band] = required;
+    }
+  }
   if (!source.found || rawToml === undefined) {
     return { policy: base, warnings };
   }
   if (rawToml.length > MAX_POLICY_TOML_BYTES) {
+    base.autopilot.mode = "observe";
     warnings.push(".pwragent/factory.toml exceeds 128 KiB; falling back to observe defaults.");
     return { policy: base, warnings };
   }
@@ -96,15 +114,26 @@ export function parseFactoryPolicy(
   try {
     root = parseToml(rawToml);
   } catch (error) {
+    base.autopilot.mode = "observe";
     const detail = error instanceof Error ? error.message : "malformed TOML";
     warnings.push(`Could not parse .pwragent/factory.toml (${detail}); falling back to observe defaults.`);
     return { policy: base, warnings };
   }
 
   const autopilot = asTable(root.autopilot);
+  if (typeof autopilot?.preferred_backend === "string") base.preferredBackend = autopilot.preferred_backend;
+  const routing = asTable(root.risk_routing);
+  if (routing) {
+    if (typeof routing.allow_github_approved_ready === "boolean") base.riskRouting.allowGithubApprovedReady = routing.allow_github_approved_ready;
+    if (typeof routing.allow_low_risk_fast_path === "boolean") base.riskRouting.allowLowRiskFastPath = routing.allow_low_risk_fast_path;
+    for (const [key, field] of [["low_risk_max_lines", "lowRiskMaxLines"], ["low_risk_max_files", "lowRiskMaxFiles"]] as const) {
+      const value = routing[key];
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) base.riskRouting[field] = value;
+    }
+  }
   if (autopilot) {
     const mode = parseMode(autopilot.mode, warnings);
-    if (mode) base.autopilot.mode = mode;
+    if (autopilot.mode !== undefined) base.autopilot.mode = mode ?? "observe";
     if (typeof autopilot.daily_spend_usd === "number" && Number.isFinite(autopilot.daily_spend_usd) && autopilot.daily_spend_usd >= 0) {
       base.autopilot.dailySpendUsd = Math.round(autopilot.daily_spend_usd * 100) / 100;
     } else if (autopilot.daily_spend_usd !== undefined) {
@@ -154,13 +183,13 @@ export function parseFactoryPolicy(
 
   const review = asTable(root.review);
   if (review) {
-    if (typeof review.max_rounds === "number" && Number.isInteger(review.max_rounds) && review.max_rounds >= 1) {
+    if (typeof review.max_rounds === "number" && Number.isInteger(review.max_rounds) && review.max_rounds >= 0) {
       if (review.max_rounds > DEFAULT_REVIEW_MAX_ROUNDS) {
         warnings.push(`review.max_rounds is capped at ${DEFAULT_REVIEW_MAX_ROUNDS}.`);
       }
       base.review.maxRounds = Math.min(DEFAULT_REVIEW_MAX_ROUNDS, review.max_rounds);
     } else if (review.max_rounds !== undefined) {
-      warnings.push("review.max_rounds must be a positive integer; using default 3.");
+      warnings.push("review.max_rounds must be a non-negative integer; using default 3.");
     }
     if (review.later_rounds === "new_diff" || review.later_rounds === "full_diff") {
       base.review.laterRounds = review.later_rounds;

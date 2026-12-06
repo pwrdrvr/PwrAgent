@@ -351,7 +351,7 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     expect(openBtn).not.toHaveAttribute("title");
   });
 
-  it("uses portal tooltip (no native title) on empty-state Open thread button", () => {
+  it("hides Open thread completely when there is no owning thread (never disabled)", () => {
     const row: FactoryRow = {
       key: "github:R_aster:99",
       title: "Unlinked PR",
@@ -381,11 +381,7 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
         openThread={vi.fn(async () => {})}
       />,
     );
-    const openBtn = within(screen.getByRole("complementary")).getByRole("button", { name: "Open thread" });
-    expect(openBtn).toBeDisabled();
-    expect(openBtn).toHaveClass("tooltip-target");
-    expect(openBtn).toHaveAttribute("data-tooltip", "No linked thread yet");
-    expect(openBtn).not.toHaveAttribute("title");
+    expect(within(screen.getByRole("complementary")).queryByRole("button", { name: /Open thread/ })).toBeNull();
   });
 
   it("surfaces thread navigation error alert even when Timeline & Threads tab is active", async () => {

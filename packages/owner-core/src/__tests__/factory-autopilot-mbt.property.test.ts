@@ -227,7 +227,10 @@ function assertInvariants(
 
   // 1. Observe & Off modes NEVER emit side effects.
   if (policy.autopilot.mode !== "enforce") {
-    expect({ stepLabel, effects: lastEffects }).toEqual({ stepLabel, effects: [] });
+    const disallowed = policy.autopilot.mode === "semi_auto"
+      ? lastEffects.filter(({ kind }) => kind !== "run_post_merge" && kind !== "record_revert_eval")
+      : lastEffects;
+    expect({ stepLabel, effects: disallowed }).toEqual({ stepLabel, effects: [] });
   }
 
   // 2. No duplicate runs for the same PR number in a project.
@@ -849,6 +852,41 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
     }
   });
 
+  it("keeps identical PR numbers from different repository identities in separate runs", () => {
+    const engine = new FactoryAutopilotEngine(new InMemoryFactoryAutopilotStore());
+    const scope = { projectKey: PROJECT_KEY, repository: REPOSITORY, policy: makePolicy("observe", false) };
+    const items = [{ prNumber: 5, title: "PR", url: "https://github.com/org/repo/pull/5", headOid: HEADS[0] }];
+    const [first] = engine.syncManualPrBatch({ ...scope, repositoryId: REPO_ID, items });
+    const [next] = engine.syncManualPrBatch({ ...scope, repositoryId: "replacement-repository", items });
+    expect(next!.run.id).not.toBe(first!.run.id);
+  });
+
+  it("reuses a legacy slug-only run and discards its old files on a head-only update", () => {
+    const engine = new FactoryAutopilotEngine(new InMemoryFactoryAutopilotStore());
+    const scope = { projectKey: PROJECT_KEY, repository: REPOSITORY, policy: makePolicy("observe", false) };
+    const pr = { prNumber: 3, title: "PR", url: "https://github.com/org/repo/pull/3" };
+    const first = engine.attachOrUpdateManualPr({ ...scope, ...pr, repositoryId: REPOSITORY, headOid: HEADS[0], changedFiles: ["readme.md"] });
+    const [next] = engine.syncManualPrBatch({ ...scope, repositoryId: REPO_ID, items: [{ ...pr, headOid: HEADS[1] }] });
+    expect(next!.run).toMatchObject({ id: first.run.id, changedFiles: [], prFilesIncomplete: true });
+  });
+
+  it("uses the current project mode for an already-tracked PR and holds incomplete file observations", () => {
+    const engine = new FactoryAutopilotEngine(new InMemoryFactoryAutopilotStore());
+    const pr = { prNumber: 5, title: "Large change", url: "https://github.com/org/repo/pull/5", headOid: HEADS[0] };
+    const scope = { projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID };
+    const [created] = engine.syncManualPrBatch({
+      ...scope, policy: makePolicy("semi_auto", false), items: [{ ...pr, filesIncomplete: true, checksState: "passed" }],
+    });
+    expect(created!.run.prFilesIncomplete).toBe(true);
+    expect(created!.effects).toEqual([]);
+    const [merged] = engine.syncManualPrBatch({
+      ...scope, policy: makePolicy("observe", false), items: [{ ...pr, lifecycle: "merged", changedFiles: ["README.md"] }],
+    });
+    expect(merged!.run).toMatchObject({ id: created!.run.id, prLifecycle: "merged", policy: { autopilot: { mode: "observe" } } });
+    expect(merged!.run.prFilesIncomplete).toBeUndefined();
+    expect(merged!.effects).toEqual([]);
+  });
+
   it("semi_auto never emits autonomous agent dispatches and client auto-merge cancels on any head change or non-clean state", () => {
     fc.assert(
       fc.property(
@@ -921,7 +959,7 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
             mergeableState,
             at: ++clock,
           });
-          expect(afterObserve.effects).toEqual([]);
+          expect(afterObserve.effects.map(({ kind }) => kind)).toEqual(lifecycle === "merged" ? ["run_post_merge"] : []);
           if (lifecycle === "merged") {
             expect(afterObserve.run.clientMergeQueue?.status).toBe("merged");
           } else if (lifecycle === "closed" || observedHead !== HEADS[0]) {

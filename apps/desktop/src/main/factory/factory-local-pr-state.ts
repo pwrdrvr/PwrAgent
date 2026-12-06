@@ -49,6 +49,7 @@ export interface FactoryLocalPrStatePorts {
   cachedThreadMeta?: (identity: { backend: AppServerBackendKind; threadId: string }) => {
     title?: string;
     model?: string;
+    updatedAt?: number;
   } | undefined;
   /** True when the thread is archived and should be omitted from active Factory links. */
   isArchived: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
@@ -186,6 +187,7 @@ function summarizeFederatedPrThread(
   const title = cleanCachedThreadTitle(thread.title, thread.titleSource, thread.id);
   const harnessLabel = formatFactoryHarnessLabel(thread.source, cleanCachedModel(thread.model));
   return {
+    updatedAt: thread.updatedAt,
     threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, instanceId }),
     running,
     snoozed,
@@ -409,7 +411,7 @@ export async function collectFactoryLocalPrStates(
   }));
 
   // Cache in-memory navigation metadata per unique thread so stacked PRs sharing a thread look it up once.
-  const metaByThreadKey = new Map<string, { title?: string; model?: string } | undefined>();
+  const metaByThreadKey = new Map<string, { title?: string; model?: string; updatedAt?: number } | undefined>();
   const getCachedThreadMeta = (identity: { key: string; backend: AppServerBackendKind; threadId: string }) => {
     if (!ports.cachedThreadMeta) return undefined;
     if (metaByThreadKey.has(identity.key)) return metaByThreadKey.get(identity.key);
@@ -485,6 +487,7 @@ export async function collectFactoryLocalPrStates(
         : (cachedTitle ?? overlayTitle);
       const model = cleanCachedModel(meta?.model) ?? cleanCachedModel(entry.overlay?.model);
       const harnessLabel = model || meta ? formatFactoryHarnessLabel(entry.identity.backend, model) : undefined;
+      if (meta?.updatedAt) entry.summary.updatedAt = meta.updatedAt;
       if (title) entry.summary.title = title;
       if (harnessLabel) entry.summary.harnessLabel = harnessLabel;
     }

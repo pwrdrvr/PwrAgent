@@ -684,11 +684,10 @@ registerSharedAudit({
     const row = factory.getByRole("region", { name: "Outcomes", exact: true })
       .getByRole("button", { name: /^fix\/keyboard-focus\b/ });
     await expect(row).toBeVisible();
-    const scopeTrigger = factory.getByRole("navigation", { name: "Factory", exact: true })
-      .getByRole("button", { name: "Aster", exact: true });
-    const scopeMenu = factory.getByRole("menu", { name: "Project scope", exact: true });
+    const scopeTrigger = factory.getByTestId("factory-scope");
+    const scopeMenu = factory.getByRole("dialog", { name: "Projects in Factory", exact: true });
     await scopeTrigger.press("Enter");
-    await expect(scopeMenu.getByRole("menuitemradio", { name: /^Aster\b/, checked: true })).toBeVisible();
+    await expect(scopeMenu.getByRole("checkbox", { name: /^Aster\b/ })).toBeChecked();
     await scan(factory, "Factory board and project scope menu");
     await factory.keyboard.press("Escape");
     await expect(scopeMenu).toBeHidden();
