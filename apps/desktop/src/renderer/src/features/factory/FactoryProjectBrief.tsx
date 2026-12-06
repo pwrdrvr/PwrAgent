@@ -81,6 +81,9 @@ export function FactoryProjectBrief({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Paste and drop problems, kept apart from send failures so one never
+  // clears the other.
+  const [attachmentError, setAttachmentError] = useState<string>();
   const [thread, setThread] = useState<MaterializeDirectoryLaunchpadResponse>();
   const [sent, setSent] = useState(false);
   const [loaded, setLoaded] = useState<{ projectKey: string; value: FactoryTaskSettings }>();
@@ -106,17 +109,22 @@ export function FactoryProjectBrief({
   }
 
   // Switching project keeps what the operator typed and pasted, but its
-  // start settings are that project's own.
-  if (prevProjectKey !== project.key) {
+  // start settings are that project's own. A new promoted brief replaces
+  // the draft, including when it arrives with a project change.
+  const projectChanged = prevProjectKey !== project.key;
+  const nonceChanged = initialBriefNonce !== undefined && initialBriefNonce !== prevInitialNonce;
+  if (projectChanged || nonceChanged) {
     setPrevProjectKey(project.key);
     setPrevInitialNonce(initialBriefNonce);
-    setSettings(undefined);
-    setWorkMode(undefined);
-    resetDelivery();
-  } else if (initialBriefNonce !== undefined && initialBriefNonce !== prevInitialNonce) {
-    setPrevInitialNonce(initialBriefNonce);
-    setComposerKey((key) => key + 1);
-    setDraftRestore(initialBrief ? emptyRestore(initialBriefNonce, initialBrief) : undefined);
+    if (projectChanged) {
+      setSettings(undefined);
+      setWorkMode(undefined);
+    }
+    if (nonceChanged) {
+      setComposerKey((key) => key + 1);
+      setDraftRestore(initialBrief ? emptyRestore(initialBriefNonce, initialBrief) : undefined);
+      setAttachmentError(undefined);
+    }
     resetDelivery();
   }
 
@@ -138,7 +146,10 @@ export function FactoryProjectBrief({
 
   const projectDefaults = loaded?.projectKey === project.key ? loaded.value : undefined;
   const effectiveSettings = settings ?? projectDefaults?.settings;
-  const effectiveWorkMode: LaunchpadWorkMode = workMode ?? projectDefaults?.settings.workMode ?? "local";
+  // Nothing is shown as chosen until the project's own work mode is known,
+  // so the toggle never claims a mode the start will not use.
+  const effectiveWorkMode: LaunchpadWorkMode | undefined = workMode
+    ?? (projectDefaults ? projectDefaults.settings.workMode ?? "local" : undefined);
   // Once a thread exists, a retry delivers to it; its settings are fixed.
   const locked = busy || sent || Boolean(thread);
   // No catalog API at all: the pill still shows the project's own settings.
@@ -159,6 +170,9 @@ export function FactoryProjectBrief({
   const imagesSupported = effectiveSettings && catalog
     ? factoryBriefImagesSupported(effectiveSettings, catalog)
     : undefined;
+  useEffect(() => {
+    if (imagesSupported !== false) setAttachmentError(undefined);
+  }, [imagesSupported]);
   const imagesUnsupportedLabel = effectiveSettings && catalog
     ? factoryBriefModelOption(effectiveSettings, catalog)?.label ?? effectiveSettings.model
     : undefined;
@@ -217,6 +231,10 @@ export function FactoryProjectBrief({
         // A send that beats the settings read waits for it rather than failing.
         const defaults = projectDefaults ?? await readFactoryTaskSettings(api, project);
         if (!isCurrent()) return false;
+        if (!projectDefaults) {
+          setLoaded({ projectKey: requestedProjectKey, value: defaults });
+          setLoadError(undefined);
+        }
         const start = createFactoryTaskStart(api, project, {
           ...defaults,
           settings: {
@@ -235,7 +253,10 @@ export function FactoryProjectBrief({
         }
       }
       void rememberFactoryBriefHandoff(project.key, trimmed, buildThreadUrl(activeThread), "started");
-      if (isCurrent()) setSent(true);
+      if (isCurrent()) {
+        setSent(true);
+        setAttachmentError(undefined);
+      }
       return true;
     } catch (cause) {
       if (isCurrent()) {
@@ -282,7 +303,7 @@ export function FactoryProjectBrief({
                 aria-pressed={effectiveWorkMode === "local"}
                 className={`composer__checkout-option${effectiveWorkMode === "local" ? " is-active" : ""}`}
                 data-work-mode="local"
-                disabled={locked}
+                disabled={locked || !effectiveWorkMode}
                 onClick={() => setWorkMode("local")}
               >
                 <FolderIcon size={12} aria-hidden="true" />
@@ -293,7 +314,7 @@ export function FactoryProjectBrief({
                 aria-pressed={effectiveWorkMode === "worktree"}
                 className={`composer__checkout-option${effectiveWorkMode === "worktree" ? " is-active" : ""}`}
                 data-work-mode="worktree"
-                disabled={locked}
+                disabled={locked || !effectiveWorkMode}
                 onClick={() => setWorkMode("worktree")}
               >
                 <WorktreeIcon size={12} aria-hidden="true" />
@@ -318,7 +339,7 @@ export function FactoryProjectBrief({
             fetchLinearPastedImages={api.fetchLinearPastedImages}
             getPathForFile={api.getPathForFile}
             normalizeImageForUpload={api.normalizeImageForUpload}
-            onAttachmentError={(message) => setError(message ?? "")}
+            onAttachmentError={setAttachmentError}
             onSend={submit}
           />
         </div>
@@ -357,6 +378,7 @@ export function FactoryProjectBrief({
           </button>
         ) : null}
       </div>
+      {attachmentError ? <p role="alert" className="factory-warning">{attachmentError}</p> : null}
       {error || loadError ? <p role="alert" className="factory-warning">{error || loadError}</p> : null}
     </section>
   );

@@ -142,6 +142,13 @@ export function factoryBriefModelSettings(params: {
         const next = findModelOption(models, model);
         const efforts = effortsFor(summary, next);
         const keep = settings.reasoningEffort && efforts.includes(settings.reasoningEffort);
+        // As the new-thread composer does: a model that cannot go fast
+        // drops Fast mode, and keeps a service tier only when it offers it.
+        const supportsFast = settings.backend === "codex"
+          && (next?.supportsFast ?? summary?.launchpadOptions?.supportsFastMode ?? false);
+        const tier = settings.serviceTier ?? "";
+        const keepTier = Boolean(next?.serviceTiers?.includes(tier))
+          || (supportsFast && ["fast", "priority"].includes(tier));
         onPatch({
           model,
           reasoningEffort: keep
@@ -149,6 +156,8 @@ export function factoryBriefModelSettings(params: {
             : next?.defaultReasoningEffort && efforts.includes(next.defaultReasoningEffort)
               ? next.defaultReasoningEffort
               : undefined,
+          ...(supportsFast ? {} : { fastMode: undefined }),
+          serviceTier: keepTier ? settings.serviceTier : undefined,
         });
       },
     },

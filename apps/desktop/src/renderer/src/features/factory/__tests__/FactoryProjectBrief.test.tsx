@@ -23,8 +23,9 @@ const backends = [
     capabilities: { createThread: true },
     launchpadOptions: {
       models: [
-        { id: "gpt-5.5", label: "GPT-5.5", current: true, supportsReasoning: true, reasoningEfforts: ["low", "medium", "high"] },
-        { id: "gpt-5.5-mini", label: "GPT-5.5 mini", supportsReasoning: true, reasoningEfforts: ["low", "medium"] },
+        { id: "gpt-5.5", label: "GPT-5.5", current: true, supportsFast: true, supportsReasoning: true, reasoningEfforts: ["low", "medium", "high"] },
+        { id: "gpt-5.5-mini", label: "GPT-5.5 mini", supportsFast: false, supportsReasoning: true, reasoningEfforts: ["low", "medium"] },
+        { id: "gpt-text", label: "GPT Text", supportsFast: false, supportsImage: false, supportsReasoning: true, reasoningEfforts: ["low"] },
       ],
       reasoningEfforts: ["low", "medium", "high"],
     },
@@ -53,10 +54,16 @@ function pasteImage(input: HTMLElement, file: File): void {
   });
 }
 
+type StartRequest = {
+  launchpad: NavigationLaunchpadDefaults;
+  requiredWorkMode?: string;
+  input: AppServerTurnInputItem[];
+};
+
 function briefApi(defaults: NavigationLaunchpadDefaults) {
   const materializeDirectoryLaunchpad = vi.fn(async (_request: unknown) => ({ backend: defaults.backend, threadId: "planned" }));
   const api = {
-    getNavigationLaunchpadConfig: vi.fn(async () => ({ defaults })),
+    getNavigationLaunchpadConfig: vi.fn(async (_request?: unknown): Promise<{ defaults: NavigationLaunchpadDefaults }> => ({ defaults })),
     materializeDirectoryLaunchpad,
     submitThreadReply: vi.fn(async () => ({ queueStatus: "started" })),
     openFactoryThread: vi.fn(async () => {}),
@@ -146,5 +153,94 @@ describe("FactoryProjectBrief", () => {
     expect(request.launchpad.workMode).toBe("local");
     // Codex-only settings never ride along to another provider.
     expect(request.launchpad.model).not.toBe("gpt-5.5");
+  });
+
+  async function sendBrief(text: string) {
+    fireEvent.change(screen.getByRole("textbox", { name: "What should Aster deliver?" }), { target: { value: text } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Draft specification" }));
+    });
+  }
+
+  // Rule: the start never asks a model for a speed it cannot run.
+  it("drops Fast mode and the priority tier when the picked model cannot go fast", async () => {
+    const { api, materializeDirectoryLaunchpad } = briefApi({
+      backend: "codex", executionMode: "default", workMode: "local", model: "gpt-5.5", fastMode: true, serviceTier: "priority",
+    });
+    render(<FactoryProjectBrief project={aster} api={api as never} backends={backends} />);
+    await waitFor(() => expect(modelSettingsPill(PILL)).toBeVisible());
+    chooseModelSettingsOption("Model", /GPT-5\.5 mini/, PILL);
+    await sendBrief("Plan it");
+    const request = materializeDirectoryLaunchpad.mock.calls[0]![0] as StartRequest;
+    expect(request.launchpad.model).toBe("gpt-5.5-mini");
+    expect(request.launchpad.fastMode).toBeUndefined();
+    expect(request.launchpad.serviceTier).toBeUndefined();
+  });
+
+  // Rule: a failed defaults read is not reported once a send has read them.
+  it("clears a failed defaults read once a send reads them, and shows the model pill", async () => {
+    const { api } = briefApi({ backend: "codex", executionMode: "default", workMode: "local", model: "gpt-5.5" });
+    api.getNavigationLaunchpadConfig.mockRejectedValueOnce(new Error("Owner busy"));
+    render(<FactoryProjectBrief project={aster} api={api as never} backends={backends} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Owner busy");
+    await sendBrief("Plan it");
+    expect(await screen.findByText("Brief delivered to the planning thread.")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  // Rule: the workspace toggle never shows a mode the start will not use.
+  it("shows no work mode as chosen until the project's own is read", async () => {
+    let resolve!: (value: { defaults: NavigationLaunchpadDefaults }) => void;
+    const { api } = briefApi({ backend: "codex", executionMode: "default", workMode: "worktree" });
+    api.getNavigationLaunchpadConfig.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    render(<FactoryProjectBrief project={aster} api={api as never} backends={backends} />);
+    for (const name of ["Local", "New worktree"]) {
+      expect(screen.getByRole("button", { name })).toHaveAttribute("aria-pressed", "false");
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    await act(async () => {
+      resolve({ defaults: { backend: "codex", executionMode: "default", workMode: "worktree" } });
+    });
+    expect(screen.getByRole("button", { name: "New worktree" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Local" })).toBeEnabled();
+  });
+
+  // Rule: an image error ends when the model can take images, and a paste
+  // never clears a send failure.
+  it("keeps attachment errors apart from send errors", async () => {
+    const { api, materializeDirectoryLaunchpad } = briefApi({
+      backend: "codex", executionMode: "default", workMode: "local", model: "gpt-text",
+    });
+    materializeDirectoryLaunchpad.mockRejectedValueOnce(new Error("Provider busy"));
+    render(<FactoryProjectBrief project={aster} api={api as never} backends={backends} />);
+    await waitFor(() => expect(modelSettingsPill(PILL)).toBeVisible());
+    await sendBrief("Plan it");
+    expect(screen.getByRole("alert")).toHaveTextContent("Provider busy");
+
+    const input = screen.getByRole("textbox", { name: "What should Aster deliver?" });
+    await act(async () => {
+      pasteImage(input, new File(["a"], "shot.png", { type: "image/png" }));
+    });
+    const alerts = () => screen.getAllByRole("alert").map((alert) => alert.textContent);
+    expect(alerts()).toEqual(expect.arrayContaining([
+      expect.stringContaining("doesn't support image attachments"),
+      "Provider busy",
+    ]));
+    chooseModelSettingsOption("Model", /GPT-5\.5 mini/, PILL);
+    await waitFor(() => expect(alerts()).toEqual(["Provider busy"]));
+  });
+
+  // Rule: a promoted brief reaches the editor even when it arrives with a
+  // project change.
+  it("loads a promoted brief that arrives together with a project change", async () => {
+    const other = { key: "directory:/example/borealis", label: "Borealis", path: "/example/borealis" };
+    const { api } = briefApi({ backend: "codex", executionMode: "default", workMode: "local" });
+    const view = render(<FactoryProjectBrief project={aster} api={api as never} backends={backends} />);
+    view.rerender(
+      <FactoryProjectBrief project={other} api={api as never} backends={backends} initialBrief="Revert #42" initialBriefNonce={7} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("textbox", { name: "What should Borealis deliver?" })).toHaveTextContent("Revert #42");
+    });
   });
 });
