@@ -7,6 +7,7 @@ import type { FactoryBranchProjection, FactoryBranchSelection, FactoryReceiptPro
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import { getProcessRuntimeIdentity, resolveActiveProfileName } from "../profile";
 import { resolveGitHubFetchUrl } from "../pr-status/git-remote";
 
@@ -23,10 +24,16 @@ export function isFactoryIntegrationRef(ref: string): boolean {
 async function git(cwd: string, args: string[], maxBuffer = 32_768, trim = true): Promise<string | undefined> {
   // Owner observations address the selected checkout, not a caller's Git index or object store.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
-  const result = await runGitCommand(cwd, args, {
-    env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" }, timeout: 3_000, maxBuffer,
-  }).catch(() => undefined);
-  return trim ? result?.stdout.trim() : result?.stdout;
+  try {
+    const result = await runGitCommand(cwd, args, {
+      env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" }, timeout: 3_000, maxBuffer,
+    });
+    return trim ? result.stdout.trim() : result.stdout;
+  } catch (error) {
+    // Propagate circuit-breaker throttling so callers never mistake it for a missing origin or ref.
+    if (isGitLaunchCircuitOpenError(error)) throw error;
+    return undefined;
+  }
 }
 
 const FACTORY_REMOTE_CONFIG_PATTERN =

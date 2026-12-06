@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import {
+  compareFactoryProjectPriority,
+  type FactoryProjectOption,
+} from "@pwragent/shared/factory-projection";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -53,6 +56,7 @@ export function sortAndFilterFactoryScopeProjects(params: {
       return tokens.every((token) => haystack.includes(token));
     });
 
+  const now = Date.now();
   filtered.sort((a, b) => {
     if (trimmed) {
       const aPrefix = a.label.toLowerCase().startsWith(trimmed) ? 0 : 1;
@@ -75,7 +79,7 @@ export function sortAndFilterFactoryScopeProjects(params: {
     const bRecent = recentRank.get(b.key) ?? Number.POSITIVE_INFINITY;
     if (aRecent !== bRecent) return aRecent - bRecent;
 
-    return a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+    return compareFactoryProjectPriority(a, b, now);
   });
 
   return filtered;

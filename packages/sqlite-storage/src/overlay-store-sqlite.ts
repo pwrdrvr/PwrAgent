@@ -12429,7 +12429,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   async listDirectoryLaunchpads(): Promise<DirectoryLaunchpadOverlayState[]> {
     const rows = this.stateDb.raw
-      .prepare("SELECT payload FROM directory_launchpads")
+      .prepare("SELECT payload FROM directory_launchpads ORDER BY updated_at DESC, directory_path ASC")
       .all() as { payload: string }[];
     return rows.map((r) =>
       projectNavigationLaunchpadProviderSettings(

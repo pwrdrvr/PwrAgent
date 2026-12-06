@@ -161,3 +161,28 @@ for (const theme of ["dark", "light"] as const) {
     }
   });
 }
+
+// Rule: rendering an error banner inside .factory-v3-shell must keep the banner
+// compact at its intrinsic height while .factory-v3-body fills the remaining viewport.
+test("error banner stays compact and leaves the Factory body filling the viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/factory-v3-1.html?theme=dark&errorBanner=1");
+  const banner = page.locator(".factory-banner[role='alert']").first();
+  await expect(banner).toBeVisible();
+
+  const metrics = await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(".factory-v3-shell")!.getBoundingClientRect();
+    const viewbar = document.querySelector<HTMLElement>(".factory-viewbar")!.getBoundingClientRect();
+    const alert = document.querySelector<HTMLElement>(".factory-banner[role='alert']")!.getBoundingClientRect();
+    const body = document.querySelector<HTMLElement>(".factory-v3-body")!.getBoundingClientRect();
+    return { shellHeight: shell.height, viewbarHeight: viewbar.height, bannerHeight: alert.height, bodyHeight: body.height };
+  });
+
+  if (process.env.FACTORY_V31_SCREENSHOTS === "1") {
+    await mkdir(SCREENSHOT_DIR, { recursive: true });
+    await page.screenshot({ path: resolve(SCREENSHOT_DIR, "error-banner-dark.png") });
+  }
+
+  expect(metrics.bannerHeight).toBeLessThan(80);
+  expect(metrics.bodyHeight).toBeGreaterThan(metrics.shellHeight * 0.7);
+});
