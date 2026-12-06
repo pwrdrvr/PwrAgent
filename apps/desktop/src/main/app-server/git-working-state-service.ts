@@ -15,11 +15,13 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import { readStatusWithoutNestedWorktrees } from "@pwragent/shared/nested-worktree-pathspec";
 import { GitReadCache, type GitReadRequest } from "../git-info/read-cache";
+import { getForgeHostRegistry } from "../pr-status/forge-host-registry";
 import { forgeRepositoryName, repositoryKey } from "../pr-status/forge-repository-names";
 import {
   parseForgeRemote,
   parseGitFetchRemotes,
   readGitHubFetchRemotes,
+  readSshHost,
   type GitHubRepoRef,
   type GitRemote,
 } from "../pr-status/git-remote";
@@ -300,14 +302,21 @@ function buildRemoteMatcher(remotesOutput: string): RemoteMatcher {
       repoByRemoteName.set(name, repo);
     }
   }
+  const forgeHostRegistry = getForgeHostRegistry();
   for (const { name, url } of remotes) {
     if (repoByRemoteName.has(name) || !url) {
       continue;
     }
     const parsed = normalizeParsedRepo(parseForgeRemote(url));
-    if (parsed) {
-      repoByRemoteName.set(name, parsed);
+    if (!parsed) {
+      continue;
     }
+    // Never emit an unexpanded SSH config alias (e.g. `github-work` on a cold
+    // SSH cache or a non-GitHub SSH alias) as a canonical forge repository.
+    if (readSshHost(url) && !forgeHostRegistry.resolveHostKind(parsed.host)) {
+      continue;
+    }
+    repoByRemoteName.set(name, parsed);
   }
   return { remotes, remoteNamesByDescLength, hasSlashRemote, repoByRemoteName };
 }

@@ -430,6 +430,49 @@ describe("multi-remote base branch resolution", () => {
     });
   });
 
+  it("omits baseRepository for unexpanded SSH host aliases while preserving canonical forge hosts", async () => {
+    const githubAlias = await probeFakeCheckout({
+      currentBranch: "feat/ssh-alias",
+      originHead: "refs/remotes/origin/main",
+      remotes: [{ name: "origin", url: "git@github-work-unexpanded:org/repo.git" }],
+      refs: [
+        { ref: "refs/remotes/origin/main", tip: makeSha(90), behind: 0, ahead: 2 },
+      ],
+    });
+    expect(githubAlias.state).toMatchObject({
+      baseBranch: "main",
+      baseBehindCommitCount: 0,
+      baseAheadCommitCount: 2,
+    });
+    expect(githubAlias.state).not.toHaveProperty("baseRepository");
+
+    const gitlabCanonical = await probeFakeCheckout({
+      currentBranch: "feat/gitlab-ssh",
+      originHead: "refs/remotes/origin/main",
+      remotes: [{ name: "origin", url: "git@gitlab.com:group/sub/repo.git" }],
+      refs: [
+        { ref: "refs/remotes/origin/main", tip: makeSha(91), behind: 1, ahead: 2 },
+      ],
+    });
+    expect(gitlabCanonical.state).toMatchObject({
+      baseBranch: "main",
+      baseRepository: "gitlab.com/group/sub/repo",
+    });
+
+    const ssh443 = await probeFakeCheckout({
+      currentBranch: "feat/github-443",
+      originHead: "refs/remotes/origin/main",
+      remotes: [{ name: "origin", url: "ssh://git@ssh.github.com:443/Org/Repo.git" }],
+      refs: [
+        { ref: "refs/remotes/origin/main", tip: makeSha(92), behind: 0, ahead: 1 },
+      ],
+    });
+    expect(ssh443.state).toMatchObject({
+      baseBranch: "main",
+      baseRepository: "github.com/org/repo",
+    });
+  });
+
   it("extracts open PR base hints only from open attached PRs in deterministic order", () => {
     const basePr = (overrides: Partial<PrSummary>): PrSummary => ({
       provider: "github.com",
@@ -444,11 +487,26 @@ describe("multi-remote base branch resolution", () => {
       ...overrides,
     });
     const hints = openPrBaseHints([
-      basePr({ number: 2, org: "Tobi", repo: "DiskTree", baseRefName: "main" }),
-      basePr({ number: 3, org: "tobi", repo: "disktree", baseRefName: "main" }),
-      basePr({ number: 4, lifecycleState: "merged", baseRefName: "merged-base" }),
-      basePr({ number: 5, lifecycleState: "closed", baseRefName: "closed-base" }),
-      basePr({ number: 6, provider: "ssh.github.com", org: "pwrdrvr", repo: "PwrDisk", baseRefName: "release/1.0" }),
+      basePr({ number: 2, org: "Tobi", repo: "DiskTree", baseRefName: "main", url: "https://github.com/Tobi/DiskTree/pull/2" }),
+      basePr({ number: 3, org: "tobi", repo: "disktree", baseRefName: "main", url: "https://github.com/tobi/disktree/pull/3" }),
+      // Legacy GitHub row whose org/repo still hold the source fork while url names destination.
+      basePr({
+        number: 144,
+        org: "huntharo",
+        repo: "disktree",
+        baseRefName: "stacked-base",
+        url: "https://github.com/tobi/disktree/pull/144",
+      }),
+      basePr({ number: 4, lifecycleState: "merged", baseRefName: "merged-base", url: "https://github.com/tobi/disktree/pull/4" }),
+      basePr({ number: 5, lifecycleState: "closed", baseRefName: "closed-base", url: "https://github.com/tobi/disktree/pull/5" }),
+      basePr({
+        number: 6,
+        provider: "ssh.github.com",
+        org: "pwrdrvr",
+        repo: "PwrDisk",
+        baseRefName: "release/1.0",
+        url: "https://github.com/pwrdrvr/PwrDisk/pull/6",
+      }),
     ]);
     expect(hints).toEqual([
       {
@@ -459,6 +517,11 @@ describe("multi-remote base branch resolution", () => {
       {
         headRefName: "ci/memory-budget-gate",
         baseRefName: "main",
+        repositoryKey: "github.com/tobi/disktree",
+      },
+      {
+        headRefName: "ci/memory-budget-gate",
+        baseRefName: "stacked-base",
         repositoryKey: "github.com/tobi/disktree",
       },
     ]);

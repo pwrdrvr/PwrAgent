@@ -1,5 +1,6 @@
 import {
   normalizePullRequestProvider,
+  resolvePullRequestIdentity,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
 
@@ -35,9 +36,10 @@ export function openPrBaseHints(prs: PrSummary[]): OpenPrBaseHint[] {
     }
     const headRefName = pr.headRefName?.trim();
     const baseRefName = pr.baseRefName?.trim();
-    const provider = normalizePullRequestProvider(pr.provider).trim().toLowerCase();
-    const org = pr.org?.trim().toLowerCase();
-    const repo = pr.repo?.trim().toLowerCase();
+    const identity = resolvePullRequestIdentity(pr);
+    const provider = normalizePullRequestProvider(identity.provider).trim().toLowerCase();
+    const org = identity.org?.trim().toLowerCase();
+    const repo = identity.repo?.trim().toLowerCase();
     if (!headRefName || !baseRefName || !provider || !org || !repo) {
       continue;
     }

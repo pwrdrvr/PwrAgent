@@ -1585,7 +1585,7 @@ class DesktopAppServerService {
   // indexed by worktree so per-worktree lookups stay O(threads-in-worktree).
   private readonly publishedPrCommitsByThread = new Map<
     string,
-    { worktreePath: string; attachedCount: number; prs: PrSummary[] }
+    { worktreePath: string; attachedPrs: PrSummary[]; detachedPrs: PrSummary[] }
   >();
   private readonly publishedPrThreadKeysByWorktree = new Map<string, Set<string>>();
   private threadSearchService: ThreadSearchService | null = null;
@@ -3608,8 +3608,7 @@ class DesktopAppServerService {
     }
     const attachedPrs = this.canonicalizePrs(params.prs);
     const detachedPrs = this.canonicalizePrs(params.detachedPrs ?? []);
-    const prs = [...attachedPrs, ...detachedPrs];
-    if (prs.length === 0) {
+    if (attachedPrs.length === 0 && detachedPrs.length === 0) {
       this.removePublishedPrCommitsForThread(threadKey);
       return worktreePath;
     }
@@ -3625,8 +3624,8 @@ class DesktopAppServerService {
     }
     this.publishedPrCommitsByThread.set(threadKey, {
       worktreePath,
-      attachedCount: attachedPrs.length,
-      prs,
+      attachedPrs,
+      detachedPrs,
     });
     let keys = this.publishedPrThreadKeysByWorktree.get(worktreePath);
     if (!keys) {
@@ -3653,12 +3652,20 @@ class DesktopAppServerService {
       if (!entry || entry.worktreePath !== normalizedWorktreePath) {
         continue;
       }
-      const canonicalPrs = this.canonicalizePrs(entry.prs);
-      for (const sha of publishedPrCommitShas(canonicalPrs)) {
+      const canonicalAttached = entry.attachedPrs.length > 0
+        ? this.canonicalizePrs(entry.attachedPrs)
+        : [];
+      const canonicalDetached = entry.detachedPrs.length > 0
+        ? this.canonicalizePrs(entry.detachedPrs)
+        : [];
+      for (const sha of publishedPrCommitShas([
+        ...canonicalAttached,
+        ...canonicalDetached,
+      ])) {
         accepted.add(sha);
       }
-      if (entry.attachedCount > 0) {
-        attachedPrs.push(...canonicalPrs.slice(0, entry.attachedCount));
+      if (canonicalAttached.length > 0) {
+        attachedPrs.push(...canonicalAttached);
       }
     }
     return {
@@ -11099,6 +11106,8 @@ class DesktopAppServerService {
     this.lastDirectoriesByKey.clear();
     this.worktreePathByThreadKey.clear();
     this.prRefreshContextByThreadKey.clear();
+    this.publishedPrCommitsByThread.clear();
+    this.publishedPrThreadKeysByWorktree.clear();
     await disposeDesktopBackendRegistry();
     await this.threadMigrationService?.dispose();
     this.threadMigrationService = null;

@@ -4,11 +4,7 @@ import {
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { findBranchDriftPr, type PrBranchDrift } from "./pr-branch-drift";
-import {
-  isThreadRepositoryPr,
-  primaryRepositoryKey,
-  repositoryIdentityKey,
-} from "./thread-pr-repository";
+import { isThreadRepositoryPr, primaryRepositoryKey } from "./thread-pr-repository";
 
 export function useThreadPrBranchDrift(thread: NavigationThreadSummary | undefined): PrBranchDrift | undefined {
   const working = thread?.gitWorkingState;
@@ -23,20 +19,10 @@ export function useThreadPrBranchDrift(thread: NavigationThreadSummary | undefin
     prs: thread.prs ?? [],
     branch: thread.observedGitBranch?.trim() || thread.gitBranch,
     baseBranch,
-    isThreadRepository: (candidate) => {
-      if (baseRepository) {
-        if (repositoryIdentityKey(candidate) === baseRepository) {
-          return true;
-        }
-        // When Git measured a non-origin remote (e.g. `upstream/main` on
-        // `tobi/disktree` while `origin` is a separate fork/product repo),
-        // keep those counts off PRs targeting `origin`.
-        if (repository && baseRepository !== repository) {
-          return false;
-        }
-      }
-      return isThreadRepositoryPr(repository, candidate);
-    },
+    // When Git identified the measured base remote's canonical repository,
+    // match against it directly (even if primaryRepositoryKey is absent) so
+    // non-origin base drift never leaks onto unrelated or origin-only PRs.
+    isThreadRepository: (candidate) => isThreadRepositoryPr(baseRepository ?? repository, candidate),
   });
   const prKey = pr ? buildPullRequestStatusKey(pr) : undefined;
 

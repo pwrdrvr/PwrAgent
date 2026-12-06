@@ -8996,11 +8996,15 @@ export class DesktopBackendRegistry {
       const visiblePrs = (thread as Thread & { prs?: PrSummary[] }).prs ?? [];
       const attachedPrs = [...visiblePrs, ...(overlay?.prs ?? [])];
       const detachedPrs = overlay?.detachedPrs ?? [];
-      const prs = [...attachedPrs, ...detachedPrs];
-      let canonicalPrs = prs;
-      if (this.forgeToolBridge.pullRequestCanonicalizer && prs.length > 0) {
+      let canonicalAttachedPrs = attachedPrs;
+      let canonicalDetachedPrs = detachedPrs;
+      if (this.forgeToolBridge.pullRequestCanonicalizer) {
+        const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;
         try {
-          canonicalPrs = await this.forgeToolBridge.pullRequestCanonicalizer(prs);
+          [canonicalAttachedPrs, canonicalDetachedPrs] = await Promise.all([
+            attachedPrs.length > 0 ? canonicalize(attachedPrs) : Promise.resolve([]),
+            detachedPrs.length > 0 ? canonicalize(detachedPrs) : Promise.resolve([]),
+          ]);
         } catch (error) {
           backendRegistryLog.warn("working-state PR canonicalization failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -9008,17 +9012,16 @@ export class DesktopBackendRegistry {
           });
         }
       }
-      for (const commitSha of publishedPrCommitShas(canonicalPrs)) {
+      for (const commitSha of publishedPrCommitShas([
+        ...canonicalAttachedPrs,
+        ...canonicalDetachedPrs,
+      ])) {
         accepted.add(commitSha);
       }
       // Detached PRs still supply published-commit ancestry, but must never
       // steer the branch's base-branch inference.
-      if (attachedPrs.length > 0) {
-        attachedBucket.push(
-          ...(canonicalPrs.length === prs.length
-            ? canonicalPrs.slice(0, attachedPrs.length)
-            : attachedPrs),
-        );
+      if (canonicalAttachedPrs.length > 0) {
+        attachedBucket.push(...canonicalAttachedPrs);
       }
     }));
     return {
