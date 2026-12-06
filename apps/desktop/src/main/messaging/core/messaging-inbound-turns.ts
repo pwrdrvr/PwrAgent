@@ -1483,10 +1483,7 @@ export class MessagingInboundTurns {
         executionResolution,
       );
       const turnSettingsResolutionCompletedAt = this.context.now();
-      if (
-        turnSettings.executionMode === "full-access" &&
-        targetThread?.executionMode === "full-access"
-      ) {
+      if (turnSettings.executionMode === "full-access") {
         const fullAccessControlsLoadStartedAt = this.context.now();
         const controlsResolution = this.context.host().resolveFullAccessControls();
         const fullAccessControlsLoadAwaitCount = isPromiseLike(controlsResolution)
@@ -1511,7 +1508,7 @@ export class MessagingInboundTurns {
           allowed,
           controlsSource,
           policyRevision: this.context.config.fullAccessPolicyRevision?.(),
-          targetThreadFound: true,
+          targetThreadFound: targetThread !== undefined,
           targetThreadLookupMs:
             targetThreadLookupCompletedAt - targetThreadLookupStartedAt,
           executionModeResolutionMs:
@@ -1598,6 +1595,15 @@ export class MessagingInboundTurns {
         ...inboundTiming,
         ...stageTiming,
       });
+      // Re-resolve the sender after asynchronous preparation/policy work.
+      // Inheriting an existing Full Access session still requires that grant;
+      // a lower per-turn override is not a safe substitute on every backend.
+      const dispatchEvent = params.event ?? startingOrigin?.event;
+      if (turnSettings.executionMode === "full-access") {
+        if (!dispatchEvent) return "failed";
+        const permitted = this.context.host().requireFullAccessReply(dispatchEvent, federationTargetForBinding(params.binding) !== undefined);
+        if (isPromiseLike(permitted) ? !await permitted : !permitted) return "failed";
+      }
       const started = await this.context.backend.startTurn({
         backend: params.binding.backend,
         federationTarget: federationTargetForBinding(params.binding),

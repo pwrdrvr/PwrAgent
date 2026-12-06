@@ -1,3 +1,4 @@
+import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
 import { describe, expect, it, vi } from "vitest";
 import { findPreferredReviewWorkspaceCwd } from "@pwragent/shared/review-branches";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -9,6 +10,9 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CreateScheduledThreadActionRequest } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { NavigationSnapshot, ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
+import { MessagingController } from "../messaging/core/messaging-controller";
+import { SqliteMessagingStore } from "../state/messaging-store-sqlite";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { bundledSkillRootAliases } from "../agent-tools/bundled-skill-root";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { FederationBackendOperations } from "../federation/federation-backend-bridge";
@@ -189,6 +193,98 @@ describe("DesktopMessagingBackendBridge", () => {
     expect(progress).toHaveLength(3);
     expect(progress.at(-1)?.federationRefresh).toEqual({ pendingPeers: 0, failedPeers: 0 });
   });
+
+  it.each(["acp:antigravity", "claude"] as const)("dispatches an ordinary Telegram reply using the authoritative %s access", async (backend) => {
+    const db = openInMemoryStateDb();
+    const store = new SqliteMessagingStore(db);
+    const thread = { id: "fixture-session", source: backend,
+      title: "Fixture", linkedDirectories: [], executionMode: "full-access" as const };
+    const submitTurn = vi.fn(async () => ({ status: "started", entry: { id: "fixture-entry", backend: thread.source, threadId: thread.id }, turnId: "fixture-turn" }));
+    const registry = {
+      getCachedThreadSummary: () => thread,
+      getActiveTurnForThread: () => undefined,
+      getPendingRequestForThread: () => undefined,
+      isThreadTurnOccupied: () => false,
+      getQueuedExecutionModeForThread: () => undefined,
+      getQueuedTurnsForThread: () => [],
+      submitTurn,
+    } as unknown as DesktopBackendRegistry;
+    const bridge = new DesktopMessagingBackendBridge(registry);
+    const channel = { channel: "telegram" as const, conversation: { id: "-1001", kind: "topic" as const, parentId: "-1000" } };
+    const controller = new MessagingController({
+      adapter: { capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE, deliver: async () => ({ channel: "telegram", deliveredAt: 1000, outcome: "presented" }) },
+      backend: bridge, store, authorizedActorIds: ["42"], inputDebounceMs: 0,
+      fullAccessControls: { allowThreadResume: true, allowEscalation: false, warningPolicy: "dismissable" },
+    });
+    try {
+      // attach-existing preserves the session and creates a binding with no mode preference.
+      await store.upsertBinding({ id: "fixture-binding", backend: thread.source, threadId: thread.id,
+        channel, authorizedActorIds: ["42"], createdAt: 1000, updatedAt: 1000 });
+      getThreadOverlayState.mockResolvedValue({ backend: thread.source, threadId: thread.id, executionMode: "default", extraLinkedDirectories: [] });
+      await controller.handleInboundEvent({ id: "fixture-message", kind: "text", channel,
+        actor: { platformUserId: "42" }, receivedAt: 1000, text: "Fixture reply" });
+      expect(submitTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        backend: thread.source, threadId: thread.id, executionMode: backend === "claude" ? "default" : "full-access",
+      }));
+      expect((await store.getBinding("fixture-binding"))?.preferences?.executionMode).toBeUndefined();
+    } finally {
+      controller.dispose();
+      db.close();
+      getThreadOverlayState.mockResolvedValue(undefined);
+    }
+  });
+
+  // The applied owner mode, not stale overlay metadata, controls process-backed
+  // providers. This must agree with registry resolveThread/selected detail.
+  it.each(["acp:antigravity", "acp:grok"] as const)(
+    "preserves %s applied access across stale overlays and mode changes", async (backend) => {
+      let executionMode: "default" | "full-access" = "full-access";
+      const registry = {
+        getCachedThreadSummary: () => ({
+          id: "thread-1", source: backend, title: "Fixture", linkedDirectories: [], executionMode,
+        }),
+        getActiveTurnForThread: () => undefined,
+        getPendingRequestForThread: () => undefined,
+        isThreadTurnOccupied: () => false,
+        getQueuedExecutionModeForThread: () => undefined,
+        getQueuedTurnsForThread: () => [],
+      } as unknown as DesktopBackendRegistry;
+      const bridge = new DesktopMessagingBackendBridge(registry);
+      for (const mode of ["full-access", "default", "full-access"] as const) {
+        executionMode = mode;
+        getThreadOverlayState.mockResolvedValueOnce({
+          backend, threadId: "thread-1", executionMode: mode === "default" ? "full-access" : "default", extraLinkedDirectories: [],
+        });
+        const state = await bridge.getThreadAdmissionState({ backend, threadId: "thread-1" });
+        expect(state.thread?.executionMode).toBe(mode);
+      }
+    },
+  );
+
+  it.each(["default", "full-access"] as const)(
+    "reads the applied %s mode after an asynchronous overlay read settles", async (nextMode) => {
+      let executionMode = nextMode === "default" ? "full-access" as const : "default" as const;
+      const registry = {
+        getCachedThreadSummary: () => ({
+          id: "thread-race", source: "acp:antigravity", title: "Fixture", linkedDirectories: [], executionMode,
+        }),
+        getActiveTurnForThread: () => undefined,
+        getPendingRequestForThread: () => undefined,
+        isThreadTurnOccupied: () => false,
+        getQueuedExecutionModeForThread: () => undefined,
+        getQueuedTurnsForThread: () => [],
+      } as unknown as DesktopBackendRegistry;
+      getThreadOverlayState.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        executionMode = nextMode;
+        return { backend: "acp:antigravity", threadId: "thread-race", extraLinkedDirectories: [] };
+      });
+      const state = await new DesktopMessagingBackendBridge(registry).getThreadAdmissionState({
+        backend: "acp:antigravity", threadId: "thread-race",
+      });
+      expect(state.thread?.executionMode).toBe(nextMode);
+    },
+  );
 
   it("resolves admission state from one thread cache and overlay only", async () => {
     getThreadOverlayState.mockResolvedValueOnce({

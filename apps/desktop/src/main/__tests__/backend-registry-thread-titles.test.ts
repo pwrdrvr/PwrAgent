@@ -43,6 +43,23 @@ import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-per
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 
 describe("DesktopBackendRegistry", () => {
+  it.each(["acp:antigravity", "acp:grok"] as const)("reads a cold %s session's applied access without listing or launching", async (backend) => {
+    const { registry, acpClient } = createKimiAcpRegistry({
+      acpBackendId: backend,
+      sessions: [{ backendId: backend, sessionId: "cold-session", cwd: "/tmp/cold-fixture", title: "Fixture",
+        executionMode: "full-access", antigravityFullAccessConfirmed: true, status: "idle", createdAt: 1000, updatedAt: 1000 }],
+    });
+    const list = vi.spyOn(registry, "listThreads");
+    try {
+      expect(registry.getCachedThreadSummary({ backend, threadId: "cold-session" }))
+        .toMatchObject({ id: "cold-session", source: backend, executionMode: "full-access" });
+      expect(list).not.toHaveBeenCalled();
+      expect(acpClient.ensureSession).not.toHaveBeenCalled();
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each(["acp:claude", "acp:antigravity"] as const)("leaves %s naming to the provider without launching a redundant title helper", async (backend) => {
     const threadId = "native-title-session";
     const prompt = "Investigate checkoutSession refresh for PROJ-123";

@@ -941,6 +941,7 @@ export class MessagingController {
       cycleToolUpdateMode: (...args) => this.threadSettings.cycleToolUpdateMode(...args),
       cycleStreamingResponseMode: (...args) => this.threadSettings.cycleStreamingResponseMode(...args),
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
+      requireFullAccessReply: (...args) => this.accessControl.requireFullAccessReply(...args),
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       get bindingService() { return readController().bindingService; },
       defaultAgentRouteBinding: (...args) => this.defaultAgentRouteBinding(...args),
