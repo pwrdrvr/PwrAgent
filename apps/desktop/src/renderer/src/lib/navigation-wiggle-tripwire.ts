@@ -148,12 +148,28 @@ function isDevConsoleLoggingEnabled(): boolean {
   }
 }
 
+export function formatNavigationWiggleEvent(event: NavigationWiggleEvent): string {
+  const parts = [
+    `kind=${event.kind}`,
+    `pattern=${event.pattern}`,
+    `subjectTag=${event.subjectTag}`,
+    ...(event.backend ? [`backend=${event.backend}`] : []),
+    ...(event.scope ? [`scope=${event.scope}`] : []),
+    `values=${event.previousValue}->${event.droppedValue}->${event.restoredValue}`,
+    `elapsedMs=${event.elapsedMs}`,
+    ...(event.dropTrigger ? [`dropTrigger=${event.dropTrigger}`] : []),
+    ...(event.restoreTrigger ? [`restoreTrigger=${event.restoreTrigger}`] : []),
+  ];
+  return `[pwragent:navigation-wiggle] ${parts.join(" ")}`;
+}
+
 export type NavigationWiggleTripwireOptions = {
   now?: () => number;
   windowMs?: number;
   capacity?: number;
   maxPending?: number;
   onWiggle?: (event: NavigationWiggleEvent) => void;
+  devConsoleLogging?: boolean;
 };
 
 /**
@@ -172,6 +188,7 @@ export class NavigationWiggleTripwire {
   private readonly capacity: number;
   private readonly maxPending: number;
   private readonly onWiggle?: (event: NavigationWiggleEvent) => void;
+  private readonly devConsoleLogging?: boolean;
   private readonly ring: Array<NavigationWiggleEvent | undefined>;
   private readonly pending = new Map<string, PendingTransition>();
   private readonly subjectTags = new Map<string, number>();
@@ -192,6 +209,7 @@ export class NavigationWiggleTripwire {
     this.capacity = options.capacity ?? NAVIGATION_WIGGLE_RING_CAPACITY;
     this.maxPending = options.maxPending ?? NAVIGATION_WIGGLE_MAX_PENDING;
     this.onWiggle = options.onWiggle;
+    this.devConsoleLogging = options.devConsoleLogging;
     this.ring = new Array<NavigationWiggleEvent | undefined>(this.capacity);
   }
 
@@ -531,7 +549,7 @@ export class NavigationWiggleTripwire {
   }
 
   warnIfDev(event: NavigationWiggleEvent): void {
-    if (!isDevConsoleLoggingEnabled()) return;
+    if (!(this.devConsoleLogging ?? isDevConsoleLoggingEnabled())) return;
     const key = `${event.kind}:${event.subjectTag}`;
     const previous = this.lastWarnAt.get(key);
     if (previous !== undefined && event.atMs - previous < DEV_WARN_THROTTLE_MS) return;
@@ -540,7 +558,9 @@ export class NavigationWiggleTripwire {
       if (oldest !== undefined) this.lastWarnAt.delete(oldest);
     }
     this.lastWarnAt.set(key, event.atMs);
-    console.warn("[pwragent:navigation-wiggle]", event);
+    // Pass a single formatted string so Electron's console-message forwarder
+    // does not stringify a trailing object argument into "[object Object]".
+    console.warn(formatNavigationWiggleEvent(event));
   }
 }
 
