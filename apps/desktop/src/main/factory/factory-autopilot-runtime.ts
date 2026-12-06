@@ -94,6 +94,10 @@ export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: Fact
   if (parsed.policy.repoWorkflows && parsed.policy.repoWorkflows.length > 0) {
     reparsed.policy.repoWorkflows = parsed.policy.repoWorkflows;
   }
+  if (parsed.workflowWarnings && parsed.workflowWarnings.length > 0) {
+    reparsed.warnings.push(...parsed.workflowWarnings);
+    reparsed.workflowWarnings = [...parsed.workflowWarnings];
+  }
   return reparsed;
 }
 
@@ -127,22 +131,27 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
     if (cached && cached.oid === resolved.oid && cached.ref === resolved.ref) {
       return cached.result;
     }
-    const listed = await git(projectDir, [
-      "ls-tree",
-      "-r",
-      "--name-only",
-      resolved.oid,
-      "--",
-      POLICY_PATH,
-      FACTORY_WORKFLOWS_DIR,
-    ]);
+    const listed = await git(
+      projectDir,
+      [
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        resolved.oid,
+        "--",
+        POLICY_PATH,
+        FACTORY_WORKFLOWS_DIR,
+      ],
+      65_536,
+      false,
+    );
     if (listed === undefined) {
       throw new Error("Cannot verify the default branch Factory policy.");
     }
     const treePaths = listed
-      .split(/\r?\n/)
-      .map((entry) => entry.trim())
-      .filter(Boolean);
+      .split("\0")
+      .filter((entry) => entry.length > 0);
     const hasPolicyFile = treePaths.includes(POLICY_PATH);
     const workflowPaths = treePaths
       .filter((entry) => entry.startsWith(`${FACTORY_WORKFLOWS_DIR}/`) && entry.toLowerCase().endsWith(".md"))
@@ -173,20 +182,25 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
 
     if (workflowPaths.length > 0) {
       const repoWorkflows: FactoryRepoWorkflowDocument[] = [];
+      const workflowWarnings: string[] = [];
       for (const workflowPath of workflowPaths) {
         const rawWorkflow = await git(projectDir, ["show", `${resolved.oid}:${workflowPath}`], 131_072, false);
         if (rawWorkflow === undefined) {
-          result.warnings.push(`Could not read ${workflowPath} from default branch.`);
+          workflowWarnings.push(`Could not read ${workflowPath} from default branch.`);
           continue;
         }
         const parsedWorkflow = parseFactoryWorkflowMarkdown(workflowPath, rawWorkflow);
-        result.warnings.push(...parsedWorkflow.warnings);
+        workflowWarnings.push(...parsedWorkflow.warnings);
         if (parsedWorkflow.workflow) {
           repoWorkflows.push(parsedWorkflow.workflow);
         }
       }
       if (repoWorkflows.length > 0) {
         result.policy.repoWorkflows = repoWorkflows;
+      }
+      if (workflowWarnings.length > 0) {
+        result.workflowWarnings = workflowWarnings;
+        result.warnings.push(...workflowWarnings);
       }
     }
 

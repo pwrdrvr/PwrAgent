@@ -48,6 +48,7 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export interface ParsedFactoryPolicy {
   policy: FactoryPolicy;
   warnings: string[];
+  workflowWarnings?: string[];
 }
 
 export interface ParsedFactoryWorkflowDocument {
@@ -559,11 +560,12 @@ interface YamlLine {
   lineNumber: number;
   raw: string;
   indent: number;
+  hasLeadingTab: boolean;
   content: string;
 }
 
 const NUMBER_RE = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/;
-const BLOCK_SCALAR_RE = /^([|>])([+-])?([1-9])?(?:[ \t]+#.*)?$/;
+const BLOCK_SCALAR_RE = /^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:[ \t]+#.*)?$/;
 
 function newMapping(): YamlMapping {
   return Object.create(null) as YamlMapping;
@@ -608,17 +610,11 @@ class FactoryYamlParser {
     this.lines = rawLines.map((raw, idx) => {
       const lineNumber = idx + 2; // Line 1 is the opening `---`.
       let indent = 0;
-      while (indent < raw.length) {
-        const ch = raw[indent]!;
-        if (ch === " ") {
-          indent += 1;
-        } else if (ch === "\t") {
-          throw new Error(`Tabs are not allowed for YAML indentation on line ${lineNumber}`);
-        } else {
-          break;
-        }
+      while (indent < raw.length && raw[indent] === " ") {
+        indent += 1;
       }
-      return { lineNumber, raw, indent, content: raw.slice(indent) };
+      const hasLeadingTab = indent < raw.length && raw[indent] === "\t";
+      return { lineNumber, raw, indent, hasLeadingTab, content: raw.slice(indent) };
     });
   }
 
@@ -626,6 +622,7 @@ class FactoryYamlParser {
     this.skipEmpty();
     const first = this.peek();
     if (!first) return newMapping();
+    this.assertNoTabIndent(first);
     if (first.content.startsWith("{")) {
       const text = this.collectFlowText(first.lineNumber);
       const parsed = parseFlowValue(text, first.lineNumber, 0);
@@ -637,15 +634,22 @@ class FactoryYamlParser {
       if (!mapping) throw new Error(`YAML frontmatter root must be a mapping on line ${first.lineNumber}`);
       return mapping;
     }
-    if (isSequenceContent(first.content)) {
+    if (first.content.startsWith("[") || isSequenceContent(first.content)) {
       throw new Error(`YAML frontmatter root must be a mapping on line ${first.lineNumber}`);
     }
     const result = this.parseBlockMapping(first.indent, 0);
     this.skipEmpty();
     if (this.peek()) {
+      this.assertNoTabIndent(this.peek()!);
       throw new Error(`Unexpected indentation on line ${this.peek()!.lineNumber}`);
     }
     return result;
+  }
+
+  private assertNoTabIndent(line: YamlLine): void {
+    if (line.hasLeadingTab) {
+      throw new Error(`Tabs are not allowed for YAML indentation on line ${line.lineNumber}`);
+    }
   }
 
   private parseBlockNode(baseIndent: number, depth: number): YamlValue {
@@ -654,6 +658,11 @@ class FactoryYamlParser {
     }
     const line = this.peek();
     if (!line) return null;
+    this.assertNoTabIndent(line);
+    if (line.content.startsWith("{") || line.content.startsWith("[")) {
+      const text = this.collectFlowText(line.lineNumber);
+      return parseFlowValue(text, line.lineNumber, depth + 1);
+    }
     if (isSequenceContent(line.content)) {
       return this.parseBlockSequence(baseIndent, depth + 1);
     }
@@ -668,7 +677,9 @@ class FactoryYamlParser {
     for (;;) {
       this.skipEmpty();
       const line = this.peek();
-      if (!line || line.indent < baseIndent) break;
+      if (!line) break;
+      if (line.indent < baseIndent) break;
+      this.assertNoTabIndent(line);
       if (line.indent > baseIndent) {
         throw new Error(`Unexpected indentation on line ${line.lineNumber}`);
       }
@@ -695,16 +706,17 @@ class FactoryYamlParser {
       const next = this.peek();
       if (!next) return null;
       if (next.indent > ownerIndent) {
+        this.assertNoTabIndent(next);
         return this.parseBlockNode(next.indent, depth + 1);
       }
-      if (next.indent === ownerIndent && isSequenceContent(next.content)) {
+      if (next.indent === ownerIndent && !next.hasLeadingTab && isSequenceContent(next.content)) {
         return this.parseBlockSequence(ownerIndent, depth + 1);
       }
       return null;
     }
     const blockMatch = BLOCK_SCALAR_RE.exec(rawValue.trim());
     if (blockMatch) {
-      return this.parseBlockScalar(ownerIndent, blockMatch[1] as "|" | ">", blockMatch[2], blockMatch[3]);
+      return this.parseBlockScalar(ownerIndent, blockMatch[1] as "|" | ">", blockMatch[2] ?? blockMatch[5], blockMatch[3] ?? blockMatch[4]);
     }
     if ((trimmed.startsWith("[") && !isBalancedFlow(trimmed)) || (trimmed.startsWith("{") && !isBalancedFlow(trimmed))) {
       const combined = this.collectContinuationFlow(trimmed, lineNumber);
@@ -721,7 +733,9 @@ class FactoryYamlParser {
     for (;;) {
       this.skipEmpty();
       const line = this.peek();
-      if (!line || line.indent < baseIndent) break;
+      if (!line) break;
+      if (line.indent < baseIndent) break;
+      this.assertNoTabIndent(line);
       if (line.indent > baseIndent) {
         throw new Error(`Unexpected indentation on line ${line.lineNumber}`);
       }
@@ -738,6 +752,7 @@ class FactoryYamlParser {
         this.skipEmpty();
         const next = this.peek();
         if (next && next.indent > baseIndent) {
+          this.assertNoTabIndent(next);
           items.push(this.parseBlockNode(next.indent, depth + 1));
         } else {
           items.push(null);
@@ -747,7 +762,15 @@ class FactoryYamlParser {
 
       const blockMatch = BLOCK_SCALAR_RE.exec(afterDash.trim());
       if (blockMatch) {
-        items.push(this.parseBlockScalar(baseIndent, blockMatch[1] as "|" | ">", blockMatch[2], blockMatch[3]));
+        items.push(this.parseBlockScalar(baseIndent, blockMatch[1] as "|" | ">", blockMatch[2] ?? blockMatch[5], blockMatch[3] ?? blockMatch[4]));
+        continue;
+      }
+
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        const flowText = isBalancedFlow(trimmed)
+          ? trimmed
+          : this.collectContinuationFlow(trimmed, line.lineNumber);
+        items.push(parseFlowValue(flowText, line.lineNumber, depth + 1));
         continue;
       }
 
@@ -755,7 +778,7 @@ class FactoryYamlParser {
         // Inline nested sequence item like `- - a`
         const nested = [parseInlineScalarOrFlow(stripInlineComment(afterDash.slice(1)).trim(), line.lineNumber, depth + 1)];
         this.skipEmpty();
-        while (this.peek() && this.peek()!.indent === itemIndent && isSequenceContent(this.peek()!.content)) {
+        while (this.peek() && !this.peek()!.hasLeadingTab && this.peek()!.indent === itemIndent && isSequenceContent(this.peek()!.content)) {
           nested.push(...this.parseBlockSequence(itemIndent, depth + 1));
         }
         items.push(nested);
@@ -770,6 +793,7 @@ class FactoryYamlParser {
           this.skipEmpty();
           const next = this.peek();
           if (!next || next.indent < itemIndent) break;
+          this.assertNoTabIndent(next);
           if (next.indent > itemIndent) {
             throw new Error(`Unexpected indentation on line ${next.lineNumber}`);
           }
@@ -785,12 +809,7 @@ class FactoryYamlParser {
         continue;
       }
 
-      if ((trimmed.startsWith("[") && !isBalancedFlow(trimmed)) || (trimmed.startsWith("{") && !isBalancedFlow(trimmed))) {
-        const combined = this.collectContinuationFlow(trimmed, line.lineNumber);
-        items.push(parseFlowValue(combined, line.lineNumber, depth + 1));
-      } else {
-        items.push(parseInlineScalarOrFlow(trimmed, line.lineNumber, depth + 1));
-      }
+      items.push(parseInlineScalarOrFlow(trimmed, line.lineNumber, depth + 1));
     }
     return items;
   }
@@ -864,8 +883,8 @@ class FactoryYamlParser {
 
   private skipEmpty(): void {
     while (this.cursor < this.lines.length) {
-      const content = this.lines[this.cursor]!.content;
-      if (content === "" || content.startsWith("#")) {
+      const line = this.lines[this.cursor]!;
+      if (line.raw.trim() === "" || (!line.hasLeadingTab && line.content.startsWith("#"))) {
         this.cursor += 1;
       } else {
         break;
@@ -904,6 +923,9 @@ function isSequenceContent(content: string): boolean {
 }
 
 function splitMappingLine(content: string, lineNumber: number): { key: string; valueText: string } | undefined {
+  if (content.startsWith("{") || content.startsWith("[")) {
+    return undefined;
+  }
   if (content.startsWith('"') || content.startsWith("'")) {
     const quote: '"' | "'" = content[0] === '"' ? '"' : "'";
     const end = findClosingQuote(content, 0, quote, lineNumber);
@@ -918,8 +940,35 @@ function splitMappingLine(content: string, lineNumber: number): { key: string; v
     return { key: assertSafeKey(key, lineNumber), valueText: content.slice(idx + 1) };
   }
 
+  let quote: '"' | "'" | undefined;
+  let flowDepth = 0;
   for (let idx = 0; idx < content.length; idx += 1) {
     const ch = content[idx]!;
+    if (quote === '"') {
+      if (ch === "\\") idx += 1;
+      else if (ch === '"') quote = undefined;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (content[idx + 1] === "'") idx += 1;
+        else quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[" || ch === "{") {
+      flowDepth += 1;
+      continue;
+    }
+    if (ch === "]" || ch === "}") {
+      flowDepth = Math.max(0, flowDepth - 1);
+      continue;
+    }
+    if (flowDepth > 0) continue;
     if (ch === "#" && idx > 0 && (content[idx - 1] === " " || content[idx - 1] === "\t")) {
       return undefined;
     }
@@ -1010,7 +1059,7 @@ function parseInlineScalarOrFlow(text: string, lineNumber: number, depth: number
     }
     return parseSingleQuoted(text.slice(0, end + 1), lineNumber);
   }
-  return parsePlainScalar(text);
+  return parsePlainScalar(text, lineNumber);
 }
 
 function parseFlowValue(text: string, lineNumber: number, depth: number): YamlValue {
@@ -1060,7 +1109,7 @@ class FlowYamlParser {
     if (token.startsWith("&") || token.startsWith("*")) {
       throw new Error(`YAML anchors and aliases are not supported on line ${this.lineNumber}`);
     }
-    return parsePlainScalar(token);
+    return parsePlainScalar(token, this.lineNumber);
   }
 
   private parseSequence(depth: number): YamlValue[] {
@@ -1190,10 +1239,13 @@ function parseSingleQuoted(quoted: string, _lineNumber: number): string {
   return quoted.slice(1, -1).replaceAll("''", "'");
 }
 
-function parsePlainScalar(token: string): YamlValue {
-  if (token === "true") return true;
-  if (token === "false") return false;
-  if (token === "null" || token === "~") return null;
+function parsePlainScalar(token: string, lineNumber: number): YamlValue {
+  if (/:(?:[ \t]|$)/.test(token)) {
+    throw new Error(`Unquoted scalar containing ": " must be quoted on line ${lineNumber}`);
+  }
+  if (token === "true" || token === "True" || token === "TRUE") return true;
+  if (token === "false" || token === "False" || token === "FALSE") return false;
+  if (token === "null" || token === "Null" || token === "NULL" || token === "~") return null;
   if (NUMBER_RE.test(token)) {
     const parsed = Number(token);
     if (Number.isFinite(parsed)) return parsed;

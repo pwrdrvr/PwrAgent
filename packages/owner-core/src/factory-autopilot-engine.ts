@@ -290,6 +290,13 @@ export function factoryRunSourceKey(source: FactoryRunSource): string {
   }
 }
 
+function clonePolicyForRun(policy: FactoryPolicy): FactoryPolicy {
+  const cloned = structuredClone(policy);
+  delete cloned.source.rawMarkdown;
+  delete cloned.repoWorkflows;
+  return cloned;
+}
+
 export function createManualPrRun(input: {
   id?: string;
   projectKey: string;
@@ -325,7 +332,7 @@ export function createManualPrRun(input: {
     source,
     title: input.title || `Pull request #${input.prNumber}`,
     referenceLabel: `#${input.prNumber}`,
-    policy: structuredClone(input.policy),
+    policy: clonePolicyForRun(input.policy),
     stage: input.headOid && !input.draft ? "verify" : "build",
     status: "waiting",
     prNumber: input.prNumber,
@@ -398,7 +405,7 @@ export function createIssueRun(input: {
     source: input.source,
     title: input.title,
     referenceLabel,
-    policy: structuredClone(input.policy),
+    policy: clonePolicyForRun(input.policy),
     stage: "triage",
     status: "waiting",
     changedFiles: [],

@@ -271,6 +271,94 @@ Always write a failing property test first.
     expect(parsed.workflow?.steps?.map((s) => s.id)).toEqual(["commit", "open_pr"]);
   });
 
+  it("parses flow collections in sequences and under mapping keys, block scalars with leading tabs, YAML 1.2 Core Schema literals, and fails closed on unquoted ': ' scalars", () => {
+    const valid = `---
+autopilot:
+  { mode: semi_auto, daily_spend_usd: 42, preferred_backend: Null }
+intake:
+  linear_team: NULL
+  red_main: True
+risk_routing:
+  allow_low_risk_fast_path: False
+verify:
+  commands:
+    ["pnpm typecheck", 'echo "ok: done"']
+workflow:
+  name: Flow & Block Scalar
+  steps:
+    - { id: commit, kind: commit, label: Commit, gate: auto, auto_commit_idle_min: 10 }
+    - id: audit
+      kind: prompt
+      label: Tabbed Prompt
+      gate: pause
+      text: |
+        Check tabs:
+        \treturn true;
+\t
+    - { id: open_pr, kind: open_pr, label: Open PR, gate: ask, draft: TRUE }
+---
+`;
+    const parsed = parseFactoryPolicy(valid, SOURCE);
+    expect(parsed.warnings).toEqual([]);
+    expect(parsed.policy.autopilot.mode).toBe("semi_auto");
+    expect(parsed.policy.autopilot.dailySpendUsd).toBe(42);
+    expect(parsed.policy.preferredBackend).toBeUndefined();
+    expect(parsed.policy.intake.linearTeam).toBeUndefined();
+    expect(parsed.policy.intake.redMain).toBe(true);
+    expect(parsed.policy.riskRouting?.allowLowRiskFastPath).toBe(false);
+    expect(parsed.policy.verify.commands).toEqual(["pnpm typecheck", 'echo "ok: done"']);
+    expect(parsed.policy.workflow?.steps.map((s) => s.id)).toEqual(["commit", "audit", "open_pr"]);
+    expect(parsed.policy.workflow?.steps[1]?.text).toBe("Check tabs:\n\treturn true;\n");
+    expect(parsed.policy.workflow?.steps[2]?.draft).toBe(true);
+
+    // Unquoted `: ` inside a sequence scalar must fail closed instead of silently dropping the command.
+    const invalidScalar = `---\nautopilot:\n  mode: enforce\nverify:\n  commands:\n    - echo "ok: done"\n---\n`;
+    const failed = parseFactoryPolicy(invalidScalar, SOURCE);
+    expect(failed.policy.autopilot.mode).toBe("observe");
+    expect(failed.warnings.length).toBeGreaterThan(0);
+  });
+
+  it("strips rawMarkdown and repoWorkflows when cloning policy onto persisted FactoryRun rows", () => {
+    const parsed = parseFactoryPolicy(
+      "---\nautopilot:\n  mode: observe\n---\n\nKeep PRs focused.\n",
+      SOURCE,
+    );
+    parsed.policy.repoWorkflows = [
+      { path: ".pwragent/workflows/bugfix.md", name: "Bugfix", instructionsMarkdown: "Reproduce first." },
+    ];
+    expect(parsed.policy.source.rawMarkdown).toBeTruthy();
+
+    const prRun = createManualPrRun({
+      id: "run-strip-1",
+      projectKey: "directory:/repo",
+      repository: "org/repo",
+      repositoryId: "R_1",
+      prNumber: 9,
+      title: "Trim policy",
+      url: "https://github.com/org/repo/pull/9",
+      policy: parsed.policy,
+      headOid: HEAD_A,
+      baseOid: BASE_OID,
+      now: 1000,
+    });
+    expect(prRun.policy.source.rawMarkdown).toBeUndefined();
+    expect(prRun.policy.repoWorkflows).toBeUndefined();
+    expect(prRun.policy.instructionsMarkdown).toBe("Keep PRs focused.");
+
+    const issueRun = createIssueRun({
+      id: "run-strip-2",
+      projectKey: "directory:/repo",
+      repository: "org/repo",
+      source: { kind: "red_main", repository: "org/repo", workflowName: "CI" },
+      title: "Fix red main",
+      policy: parsed.policy,
+      now: 1000,
+    });
+    expect(issueRun.policy.source.rawMarkdown).toBeUndefined();
+    expect(issueRun.policy.repoWorkflows).toBeUndefined();
+    expect(issueRun.policy.instructionsMarkdown).toBe("Keep PRs focused.");
+  });
+
   it("uses stricter seat count when Jev is missing", () => {
     const policy = defaultFactoryPolicy(SOURCE);
     const missingLow = evaluateSeats({

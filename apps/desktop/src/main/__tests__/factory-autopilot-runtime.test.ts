@@ -7,7 +7,7 @@ import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { runGitCommand } from "../app-server/git-executable";
-import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
+import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot, effectiveFactoryPolicy } from "../factory/factory-autopilot-runtime";
 import { createFactoryLinkedThreadReader } from "../factory/factory-linked-threads";
 import { StateDb } from "../state/state-db";
 
@@ -60,7 +60,17 @@ describe("createGitDefaultBranchPolicyReader", () => {
       `---\nname: Bugfix\ndescription: Standard bugfix loop\n---\n\nReproduce first.\n`,
       "utf8",
     );
-    await git(repoDir, ["add", ".pwragent/FACTORY.md", ".pwragent/workflows/bugfix.md"]);
+    await writeFile(
+      path.join(repoDir, ".pwragent/workflows/café.md"),
+      `---\nname: Café Audit\n---\n\nHandle non-ASCII workflow paths via ls-tree -z.\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(repoDir, ".pwragent/workflows/broken.md"),
+      `---\nname: Unterminated\n`,
+      "utf8",
+    );
+    await git(repoDir, ["add", ".pwragent/FACTORY.md", ".pwragent/workflows/bugfix.md", ".pwragent/workflows/café.md", ".pwragent/workflows/broken.md"]);
     await git(repoDir, ["commit", "-m", "Add factory policy on main"]);
 
     // Checkout a PR branch and try to weaken the policy both committed and uncommitted.
@@ -84,7 +94,8 @@ describe("createGitDefaultBranchPolicyReader", () => {
     );
 
     const reader = createGitDefaultBranchPolicyReader();
-    const { policy } = await reader.readDefaultBranchPolicy(repoDir);
+    const parsed = await reader.readDefaultBranchPolicy(repoDir);
+    const { policy } = parsed;
     expect(policy.source.found).toBe(true);
     expect(policy.source.path).toBe(".pwragent/FACTORY.md");
     expect(policy.source.ref).toBe("refs/heads/main");
@@ -100,7 +111,19 @@ describe("createGitDefaultBranchPolicyReader", () => {
         description: "Standard bugfix loop",
         instructionsMarkdown: "Reproduce first.",
       },
+      {
+        path: ".pwragent/workflows/café.md",
+        name: "Café Audit",
+        instructionsMarkdown: "Handle non-ASCII workflow paths via ls-tree -z.",
+      },
     ]);
+    expect(parsed.warnings.some((w) => w.includes(".pwragent/workflows/broken.md"))).toBe(true);
+
+    // effectiveFactoryPolicy must preserve both repoWorkflows and workflow parse warnings when local overrides exist.
+    const merged = effectiveFactoryPolicy(parsed, { preferredBackend: "claude" });
+    expect(merged.policy.preferredBackend).toBe("claude");
+    expect(merged.policy.repoWorkflows).toEqual(policy.repoWorkflows);
+    expect(merged.warnings.some((w) => w.includes(".pwragent/workflows/broken.md"))).toBe(true);
   });
 });
 
