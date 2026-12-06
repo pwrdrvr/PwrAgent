@@ -10,7 +10,7 @@ import { PrCardActions, type PrCardMerge } from "../pr-status/PrCardActions";
 import { PrStatusCard } from "../pr-status/PrStatusCard";
 import type { PrBranchDrift } from "../pr-status/pr-branch-drift";
 import { usePopoverRowCard, type PopoverRowCardControls } from "../pr-status/usePopoverRowCard";
-import { StackBody, StackGlyph, StackHeading, StackNavigationContext, StackNode, StackTrunk, stackLayerPrs } from "./StackBody";
+import { StackBody, StackGlyph, StackHeading, StackNode, StackTrunk, useStackLayerRows } from "./StackBody";
 import { prefetchSelectedStacks, readCachedStack, stackOwnerInstanceId } from "./stack-detail-cache";
 import { StackRailContext } from "./stack-presentation";
 import { describeStackLayerHealth, stackMembershipForPr } from "./stack-pr-data";
@@ -43,7 +43,6 @@ function StackPopover({
   cardSurface: MutableRefObject<(() => HTMLElement | null) | undefined>;
 }) {
   const openRail = useContext(StackRailContext);
-  const navigation = useContext(StackNavigationContext);
   const legacy = thread.stacks?.find(({ stack }) => stack.key === member.key)?.stack;
   // Any member of this stack that loaded it at the same revision supplies it.
   // An older copy draws at once while it is read again.
@@ -52,9 +51,10 @@ function StackPopover({
   // A settled read is the truth, including one that no longer has this stack.
   const stack = legacy ?? (details.stacks ? details.stacks.find(({ key }) => key === member.key) : cached?.value);
   const loading = !stack && !details.error && !details.stacks && Boolean(getDesktopApi()?.getNavigationSelectedDetail);
-  // Built once per read: the open card is drawn again when its PR changes.
-  const layerPrs = useMemo(() => stack ? stackLayerPrs(stack, thread, navigation).filter((layer) => layer !== undefined) : [],
-    [stack, thread, navigation]);
+  // Read once per stack, thread and navigation snapshot: the open card is
+  // drawn again when its PR changes, and hovering a layer reads nothing.
+  const layerRows = useStackLayerRows(stack, thread);
+  const layerPrs = useMemo(() => layerRows.flatMap(({ pr }) => pr ? [pr] : []), [layerRows]);
   const renderCard = useCallback((layerPr: PrSummary, card: PopoverRowCardControls) => {
     const attached = thread.prs?.some((candidate) => candidate.url === layerPr.url);
     const own = layerPr.url === pr.url;
@@ -139,7 +139,7 @@ function StackPopover({
         }
       }}
       onMouseLeave={rowCard.leaveList}>
-      {stack ? <StackBody stack={stack} thread={thread} currentPr={pr} rowCard={rows}
+      {stack ? <StackBody stack={stack} thread={thread} currentPr={pr} rowCard={rows} layerRows={layerRows}
         watchingCi={watch?.ci ? (layerPr) => layerPr.url === pr.url : undefined} onThreadOpen={close} onOpen={(url) => {
         close();
         onOpen(url);

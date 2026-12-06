@@ -4,7 +4,8 @@ import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contra
 import { stackUnsettledReason } from "@pwragent/shared/stacks/stack-automation";
 import { compactStackMembership, type StackLayerHealth, type StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { resolveLifecycleState } from "../../pr-status/pr-chip-state";
-import { describeStackLayerHealth, groupStackRollup, stackLayerReadiness, stackRepository } from "../stack-pr-data";
+import { federationTargetsEqual } from "../../../lib/federated-thread-events";
+import { createStackThreadFinder, describeStackLayerHealth, groupStackRollup, stackLayerReadiness, stackRepository, stackThreadKey } from "../stack-pr-data";
 
 const open: PrSummary = {
   provider: "github.com", org: "example", repo: "ledger", number: 10,
@@ -71,6 +72,40 @@ it("takes merge evidence from the attachment or its matching stack detail", () =
       }))).toEqual([{
         url: pr.url, lifecycle: attachmentMerged || (detailMerged && detailIdentity === "matching") ? "merged" : "open",
       }]);
+    },
+  ));
+});
+
+// Every layer of every stack drawn asks for its thread. The finder answers
+// as a scan of the navigation's threads would (the first with the key on
+// the owner's instance) and keys each thread once per snapshot, however
+// many layers ask. A scan per layer cost layers x threads.
+it("finds a stack layer's thread as a scan would, keying each thread once", () => {
+  const instance = fc.constantFrom<"local" | "a" | "b">("local", "a", "b");
+  const target = (where: "local" | "a" | "b") => where === "local"
+    ? { scope: "local" as const } : { scope: "remote" as const, instanceId: where };
+  const threadArb = fc.record({ id: fc.constantFrom("t1", "t2", "t3", "t4"), source: fc.constantFrom("codex", "claude"), where: instance });
+  fc.assert(fc.property(
+    fc.array(threadArb, { maxLength: 30 }),
+    fc.array(fc.record({ id: fc.constantFrom("t1", "t2", "t3", "t5"), source: fc.constantFrom("codex", "claude"), where: instance }), { minLength: 1, maxLength: 20 }),
+    (shapes, lookups) => {
+      const threads = shapes.map(({ id, source, where }, index) => ({
+        id, source, title: `Thread ${index}`, titleSource: "explicit", inbox: { inInbox: false }, linkedDirectories: [],
+        ...(where === "local" ? {} : { federation: { ref: { target: target(where) } } }),
+      }) as unknown as NavigationThreadSummary);
+      let keyed = 0;
+      const find = createStackThreadFinder(threads, (thread) => {
+        keyed++;
+        return stackThreadKey(thread);
+      });
+      for (const { id, source, where } of lookups) {
+        const owner = { federation: where === "local" ? undefined : { ref: { target: target(where) } } } as unknown as NavigationThreadSummary;
+        const key = stackThreadKey({ id, source } as NavigationThreadSummary);
+        const scanned = threads.find((thread) => stackThreadKey(thread) === key
+          && federationTargetsEqual(thread.federation?.ref.target, owner.federation?.ref.target));
+        expect(find(owner, key)).toBe(scanned);
+      }
+      expect(keyed).toBe(threads.length);
     },
   ));
 });

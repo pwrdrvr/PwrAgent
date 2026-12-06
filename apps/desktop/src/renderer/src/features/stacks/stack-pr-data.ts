@@ -1,6 +1,7 @@
 import { buildThreadIdentityKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { describeStackAutomationBlock } from "@pwragent/shared/stacks/stack-automation";
 import { compactStackMembership, readCompactStackMemberships, type CompactStackMembership, type StackLayer, type StackLayerHealth, type StackSummary } from "@pwragent/shared/stacks/stack-status";
+import { federationTargetsEqual } from "../../lib/federated-thread-events";
 import { prPhaseLabel, resolveLifecycleState } from "../pr-status/pr-chip-state";
 
 export const stackRepository = (pr: PrSummary) => `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase();
@@ -37,6 +38,33 @@ export function showsStackTag(member: CompactStackMembership, pr: PrSummary, thr
 export function stackThreadKey(thread: NavigationThreadSummary) {
   // Stack detail is produced by one owner. Its layer keys are local to it.
   return buildThreadIdentityKey(thread.source, thread.id);
+}
+
+/**
+ * Finds a stack layer's thread among one navigation snapshot's threads: the
+ * first with the layer's key on the owner's instance, as a scan of the list
+ * would. Every stack drawn shows each of its layers' threads, so the threads
+ * are indexed by key on first use, and a snapshot costs one pass over them
+ * however many layers ask.
+ */
+export function createStackThreadFinder(
+  threads: readonly NavigationThreadSummary[],
+  keyOf: (thread: NavigationThreadSummary) => string = stackThreadKey,
+) {
+  let byKey: Map<string, NavigationThreadSummary[]> | undefined;
+  return (owner: NavigationThreadSummary, key: string) => {
+    if (!byKey) {
+      byKey = new Map();
+      for (const thread of threads) {
+        const threadKey = keyOf(thread);
+        const sameKey = byKey.get(threadKey);
+        if (sameKey) sameKey.push(thread);
+        else byKey.set(threadKey, [thread]);
+      }
+    }
+    return byKey.get(key)?.find((thread) =>
+      federationTargetsEqual(thread.federation?.ref.target, owner.federation?.ref.target));
+  };
 }
 
 const healthLabels: Partial<Record<StackLayerHealth, string>> = {

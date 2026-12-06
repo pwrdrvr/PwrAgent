@@ -1,4 +1,4 @@
-import { createContext, useContext, type ComponentProps, type ContextType } from "react";
+import { createContext, useContext, useMemo, type ComponentProps, type ContextType } from "react";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { ThreadIcon } from "../../icons";
@@ -132,14 +132,20 @@ function stackLayerRows(stack: StackSummary, thread: NavigationThreadSummary, na
   });
 }
 
-/** Every layer's PR, as its row shows it. */
-export function stackLayerPrs(stack: StackSummary, thread: NavigationThreadSummary, navigation?: StackNavigation) {
-  return stackLayerRows(stack, thread, navigation).map(({ pr }) => pr);
+export type StackLayerRow = ReturnType<typeof stackLayerRows>[number];
+
+/**
+ * The layers' rows, read once per stack, thread and navigation snapshot.
+ * Hovering a layer redraws the popover; it must not look its threads up again.
+ */
+export function useStackLayerRows(stack: StackSummary | undefined, thread: NavigationThreadSummary) {
+  const navigation = useContext(StackNavigationContext);
+  return useMemo(() => stack ? stackLayerRows(stack, thread, navigation) : [], [stack, thread, navigation]);
 }
 
 type StackNavigation = NonNullable<ContextType<typeof StackNavigationContext>>;
 
-export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowCard, watchingCi }: {
+export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowCard, watchingCi, layerRows }: {
   stack: StackSummary;
   thread: NavigationThreadSummary;
   /** Set for one PR's popover, absent when the rail marks every attached layer. */
@@ -154,10 +160,13 @@ export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowC
   rowCard?: PopoverRowCard;
   /** Whether a layer's PR has a CI watch, which its chip shows. */
   watchingCi?: (pr: PrSummary) => boolean;
+  /** `useStackLayerRows` for this stack, when the caller has read them already. */
+  layerRows?: readonly StackLayerRow[];
 }) {
   const navigation = useContext(StackNavigationContext);
   const thisThreadKey = stackThreadKey(thread);
-  const layerRows = stackLayerRows(stack, thread, navigation);
+  const ownRows = useStackLayerRows(layerRows ? undefined : stack, thread);
+  const rows = layerRows ?? ownRows;
   return (
     <>
       <StackHeading count={stack.layers.length} trunk={stack.trunk} inferred={stack.inferred} />
@@ -168,7 +177,7 @@ export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowC
       } : undefined}>
         {stack.layers.toReversed().map((layer, index) => {
           const layerPosition = stack.layers.length - index;
-          const { other, owner, pr } = layerRows[layerPosition - 1]!;
+          const { other, owner, pr } = rows[layerPosition - 1]!;
           const current = !currentPr
             ? layer.thread?.key === thisThreadKey || thread.prs?.some((pr) =>
               pr.number === layer.pullRequest?.number && stackRepository(pr) === stack.repository)

@@ -253,7 +253,7 @@ import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
 import { StackNavigationContext } from "./features/stacks/StackBody";
-import { stackThreadKey } from "./features/stacks/stack-pr-data";
+import { createStackThreadFinder } from "./features/stacks/stack-pr-data";
 import { readReviewTranscriptEntryId } from "./features/thread-todos/review-tracking";
 import {
   ThreadTodoRevealContext,
@@ -2685,8 +2685,7 @@ function DesktopAppShell(props: {
   }, [selectThreadNavigation, setActiveContextTabPersisted, setContextRailPinnedPersisted, setMainView]);
   const showStackThread = navigation.showThread;
   const stackNavigation = useMemo(() => ({
-    findThread: (owner: NavigationThreadSummary, key: string) => navigation.threads.find((thread) =>
-      stackThreadKey(thread) === key && federationTargetsEqual(thread.federation?.ref.target, owner.federation?.ref.target)),
+    findThread: createStackThreadFinder(navigation.threads),
     openThread: (owner: NavigationThreadSummary, key: string) => {
       const target = parseThreadIdentityKey(key);
       if (!target) return;
