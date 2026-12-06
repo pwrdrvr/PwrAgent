@@ -107,11 +107,13 @@ describe("managed runtime restart admission", () => {
           const host = {
             nativeVoiceLeases: busy.includes("voice") ? 1 : 0,
             tokenMiserServerCapabilities: new WeakMap([[client, Promise.resolve(undefined)]]),
+            trustedTokenMiserPluginHookClients: new WeakSet<object>([client]),
             tokenMiserReducerCapabilityState: "supported",
             tokenMiserCodeModeGroupingVersion: 1,
             tokenMiserPostToolUseExactOutputVersion: 1,
             tokenMiserRuntimePreparationFailure: "old runtime",
             resolveTokenMiserEnabledFn: () => true,
+            resolveTokenMiserBoundedCommands: () => false,
             prepareTokenMiserRuntime: prepare,
           };
           const service = supervisor({ host, turnState, codex: client, lifecycle: { closed: admission === "closed" }, dependencies: {
@@ -132,6 +134,7 @@ describe("managed runtime restart admission", () => {
           expect(service.runtimeRestartPromise).toBeUndefined();
           if (allowed) {
             expect(host.tokenMiserServerCapabilities.has(client)).toBe(false);
+            expect(host.trustedTokenMiserPluginHookClients.has(client)).toBe(false);
             expect(host.tokenMiserReducerCapabilityState).toBeUndefined();
             expect(host.tokenMiserCodeModeGroupingVersion).toBeUndefined();
             expect(host.tokenMiserPostToolUseExactOutputVersion).toBeUndefined();
@@ -146,8 +149,11 @@ describe("managed runtime restart admission", () => {
     const close = vi.fn().mockRejectedValueOnce(new Error("close failed")).mockResolvedValue(undefined);
     const complete = vi.fn();
     const service = supervisor({ codex: { close }, host: {
-      nativeVoiceLeases: 0, tokenMiserServerCapabilities: new WeakMap(),
+      nativeVoiceLeases: 0,
+      tokenMiserServerCapabilities: new WeakMap(),
+      trustedTokenMiserPluginHookClients: new WeakSet(),
       resolveTokenMiserEnabledFn: () => false,
+      resolveTokenMiserBoundedCommands: () => false,
     }, dependencies: { markManagedCodexRuntimeSwitchCompleteFn: complete } });
     service.setRuntimeRestartPending(true);
     service.setManagedRuntimeSwitchPending(true);
@@ -197,7 +203,9 @@ describe("Codex selection changes with app server generations", () => {
           host: {
             nativeVoiceLeases: 0,
             tokenMiserServerCapabilities: new WeakMap(),
+            trustedTokenMiserPluginHookClients: new WeakSet(),
             resolveTokenMiserEnabledFn: () => true,
+            resolveTokenMiserBoundedCommands: () => false,
             prepareTokenMiserRuntime: prepare,
             threadHasActiveTurn: (threadId: string) => turnState.hasActiveTurn(threadId),
             liveSubAgentMonitorIds: () => [],
@@ -293,7 +301,9 @@ describe("Codex selection changes with app server generations", () => {
         host: {
           nativeVoiceLeases: 0,
           tokenMiserServerCapabilities: new WeakMap(),
+          trustedTokenMiserPluginHookClients: new WeakSet(),
           resolveTokenMiserEnabledFn: () => false,
+          resolveTokenMiserBoundedCommands: () => false,
           threadHasActiveTurn: (threadId: string) => turnState.hasActiveTurn(threadId),
           liveSubAgentMonitorIds: () => [],
           threadStarts: { hasPending: () => false },
@@ -353,7 +363,9 @@ describe("Codex selection changes with app server generations", () => {
         host: {
           nativeVoiceLeases: 0,
           tokenMiserServerCapabilities: new WeakMap(),
+          trustedTokenMiserPluginHookClients: new WeakSet(),
           resolveTokenMiserEnabledFn: () => true,
+          resolveTokenMiserBoundedCommands: () => false,
           prepareTokenMiserRuntime: prepare,
         },
         dependencies: {
@@ -380,7 +392,13 @@ describe("Codex selection changes with app server generations", () => {
       .mockResolvedValue({ kind: "promoted", generation: 3 });
     const service = supervisor({
       codex: { close: vi.fn(), resetAppServerRestarts: vi.fn(), rolloverAppServer },
-      host: { nativeVoiceLeases: 0, tokenMiserServerCapabilities: new WeakMap(), resolveTokenMiserEnabledFn: () => false },
+      host: {
+        nativeVoiceLeases: 0,
+        tokenMiserServerCapabilities: new WeakMap(),
+        trustedTokenMiserPluginHookClients: new WeakSet(),
+        resolveTokenMiserEnabledFn: () => false,
+        resolveTokenMiserBoundedCommands: () => false,
+      },
     });
     service.setRuntimeRestartPending(true);
     await service.requestCodexRuntimeSwitch();
@@ -400,7 +418,13 @@ describe("Codex selection changes with app server generations", () => {
     const complete = vi.fn();
     const service = supervisor({
       codex: { close: vi.fn(), resetAppServerRestarts: vi.fn(), rolloverAppServer },
-      host: { nativeVoiceLeases: 0, tokenMiserServerCapabilities: new WeakMap(), resolveTokenMiserEnabledFn: () => false },
+      host: {
+        nativeVoiceLeases: 0,
+        tokenMiserServerCapabilities: new WeakMap(),
+        trustedTokenMiserPluginHookClients: new WeakSet(),
+        resolveTokenMiserEnabledFn: () => false,
+        resolveTokenMiserBoundedCommands: () => false,
+      },
       dependencies: { markManagedCodexRuntimeSwitchCompleteFn: complete },
     });
     // A managed update starts rolling over.
@@ -440,8 +464,10 @@ describe("Codex selection changes with app server generations", () => {
     const host = {
       nativeVoiceLeases: 0,
       tokenMiserServerCapabilities: new WeakMap([[client, Promise.resolve(undefined)]]),
+      trustedTokenMiserPluginHookClients: new WeakSet<object>([client]),
       tokenMiserReducerCapabilityState: "supported",
       resolveTokenMiserEnabledFn: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
       prepareTokenMiserRuntime: prepare,
     };
     const service = supervisor({ host, turnState, codex: client, dependencies: {
@@ -466,6 +492,7 @@ describe("Codex selection changes with app server generations", () => {
     expect(prepare).toHaveBeenCalledOnce();
     expect(complete).toHaveBeenCalledOnce();
     expect(host.tokenMiserServerCapabilities.has(client)).toBe(false);
+    expect(host.trustedTokenMiserPluginHookClients.has(client)).toBe(false);
     expect(host.tokenMiserReducerCapabilityState).toBeUndefined();
     expect(service.runtimeRestartPending).toBe(false);
     expect(service.managedRuntimeSwitchPending).toBe(false);

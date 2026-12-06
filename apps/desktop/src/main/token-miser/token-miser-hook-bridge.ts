@@ -96,6 +96,92 @@ export type AntigravityPreToolUseHookOutput = {
   };
 };
 
+export type CodexPreToolUseHookOutput = {
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse";
+    permissionDecision: "allow";
+    updatedInput: {
+      command: string;
+      [key: string]: unknown;
+    };
+  };
+};
+
+export function parseCodexPreToolUsePayload(payload: unknown): {
+  threadId: string;
+  turnId: string;
+  toolUseId: string;
+  command: string;
+  tty: boolean;
+  toolInput: Record<string, unknown>;
+} | undefined {
+  if (!payload || typeof payload !== "object") {
+    return undefined;
+  }
+  const record = payload as Record<string, unknown>;
+  if (record.hook_event_name !== "PreToolUse" || record.tool_name !== "Bash") {
+    return undefined;
+  }
+  const threadId = typeof record.session_id === "string" ? record.session_id.trim() : "";
+  const toolUseId = typeof record.tool_use_id === "string" ? record.tool_use_id.trim() : "";
+  const turnId = typeof record.turn_id === "string" ? record.turn_id.trim() : "";
+  const toolInput = record.tool_input && typeof record.tool_input === "object" && !Array.isArray(record.tool_input)
+    ? record.tool_input as Record<string, unknown>
+    : undefined;
+  const command = typeof toolInput?.command === "string" ? toolInput.command : "";
+  if (!threadId || !toolUseId || !command || !toolInput) {
+    return undefined;
+  }
+  return {
+    threadId,
+    turnId,
+    toolUseId,
+    command,
+    tty: toolInput.tty === true,
+    toolInput,
+  };
+}
+
+export function buildCodexPreToolUseRewriteOutput(
+  toolInput: Record<string, unknown>,
+  wrappedCommand: string,
+): CodexPreToolUseHookOutput {
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "allow",
+      updatedInput: {
+        ...toolInput,
+        command: wrappedCommand,
+      },
+    },
+  };
+}
+
+export function parseCodexPostToolUsePayload(payload: unknown): {
+  threadId: string;
+  toolUseId: string;
+  toolResponse: unknown;
+} | undefined {
+  if (!payload || typeof payload !== "object") {
+    return undefined;
+  }
+  const record = payload as Record<string, unknown>;
+  if (record.hook_event_name !== "PostToolUse" || record.tool_name !== "Bash") {
+    return undefined;
+  }
+  const threadId = typeof record.session_id === "string" ? record.session_id.trim() : "";
+  const toolUseId = typeof record.tool_use_id === "string" ? record.tool_use_id.trim() : "";
+  if (!threadId || !toolUseId) {
+    return undefined;
+  }
+  return {
+    threadId,
+    toolUseId,
+    toolResponse: record.tool_response,
+  };
+}
+
 export class TokenMiserHookBridge {
   private server?: ReturnType<typeof createServer>;
   private descriptor?: TokenMiserBridgeDescriptor;
@@ -117,6 +203,12 @@ export class TokenMiserHookBridge {
       handleAntigravityPreToolUse?: (
         payload: unknown,
       ) => Promise<AntigravityPreToolUseHookOutput>;
+      handleCodexPreToolUse?: (
+        payload: unknown,
+      ) => Promise<CodexPreToolUseHookOutput | undefined>;
+      handleCodexPostToolUse?: (
+        payload: unknown,
+      ) => Promise<void>;
       codeModeAcceptanceTimeoutMs?: number;
       instanceId?: string;
       activationNonce?: string;
@@ -273,6 +365,14 @@ export class TokenMiserHookBridge {
       await this.handleAntigravityPreToolUseRequest(request, response);
       return;
     }
+    if (request.url === "/v1/codex/pre-tool-use") {
+      await this.handleCodexPreToolUseRequest(request, response);
+      return;
+    }
+    if (request.url === "/v1/codex/post-tool-use") {
+      await this.handleCodexPostToolUseRequest(request, response);
+      return;
+    }
     if (request.url !== "/v1/post-tool-use") {
       sendJson(response, 404, { error: "not_found" });
       return;
@@ -425,6 +525,42 @@ export class TokenMiserHookBridge {
     } catch (error) {
       const status = error instanceof RequestTooLargeError ? 413 : 200;
       sendJson(response, status, { hookOutput: { decision: "ask" } });
+    }
+  }
+
+  private async handleCodexPreToolUseRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    try {
+      const body = await readBody(request);
+      const payload: unknown = JSON.parse(body);
+      const hookOutput = this.options.handleCodexPreToolUse
+        ? await this.options.handleCodexPreToolUse(payload)
+            .catch((): undefined => undefined)
+        : undefined;
+      sendJson(response, 200, { hookOutput: hookOutput ?? null });
+    } catch (error) {
+      const status = error instanceof RequestTooLargeError ? 413 : 200;
+      sendJson(response, status, { hookOutput: null });
+    }
+  }
+
+  private async handleCodexPostToolUseRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    try {
+      const body = await readBody(request);
+      const payload: unknown = JSON.parse(body);
+      if (this.options.handleCodexPostToolUse) {
+        await this.options.handleCodexPostToolUse(payload)
+          .catch(() => undefined);
+      }
+      sendJson(response, 200, { hookOutput: null });
+    } catch (error) {
+      const status = error instanceof RequestTooLargeError ? 413 : 200;
+      sendJson(response, status, { hookOutput: null });
     }
   }
 
@@ -684,7 +820,11 @@ function sendJson(
   status: number,
   body: {
     accepted?: boolean;
-    hookOutput?: TokenMiserHookOutput | AntigravityPreToolUseHookOutput | null;
+    hookOutput?:
+      | TokenMiserHookOutput
+      | AntigravityPreToolUseHookOutput
+      | CodexPreToolUseHookOutput
+      | null;
     replacement?: TokenMiserCodeModeReductionOutput["replacement"];
     response_id?: string;
     error?: string;

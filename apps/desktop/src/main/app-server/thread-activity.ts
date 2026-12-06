@@ -1,5 +1,8 @@
 import path from "node:path";
-import { formatWebSearchLabel } from "@pwragent/shared/command-action-labels";
+import {
+  formatWebSearchLabel,
+  unwrapAutomaticTokenMiserCommand,
+} from "@pwragent/shared/command-action-labels";
 import type {
   AppServerThreadCommandDetail,
   AppServerSource,
@@ -76,11 +79,14 @@ export function summarizeToolActivityItems(
     if (itemType === "commandExecution") {
       commands += 1;
       const elapsedMs = readElapsedMs(item);
+      const effectiveCommand = command
+        ? (unwrapAutomaticTokenMiserCommand(command) ?? command)
+        : command;
       details.push({
         id: itemId,
         kind: "command",
-        label: appendElapsedLabel(formatCommandLabel(command), elapsedMs),
-        command: buildCommandDetail(item, command, elapsedMs),
+        label: appendElapsedLabel(formatCommandLabel(effectiveCommand), elapsedMs),
+        command: buildCommandDetail(item, effectiveCommand, elapsedMs),
         status: itemStatus,
       });
       continue;

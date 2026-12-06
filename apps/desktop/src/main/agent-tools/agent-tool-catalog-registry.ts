@@ -93,6 +93,7 @@ export function resolveAgentToolCatalogs(params: {
   forgeToolPolicy?: ForgeAgentToolPolicy;
   threadOrchestrationHandler?: PwrAgentThreadOrchestrationHandler;
   tokenMiserStore?: TokenMiserStore;
+  tokenMiserDirectDelivery?: boolean;
   boundedCommandCapture?: import("../token-miser/bounded-command").BoundedCommandCapture;
   tokenMiserFocused?: TokenMiserFocusedSummaries;
   starMapHandler?: PwrAgentStarMapHandler;
@@ -168,7 +169,12 @@ export function resolveAgentToolCatalogs(params: {
   ]);
   const mcpConnectionDynamicTools = mcpConnectionRouter.buildDynamicToolSpecs();
   const tokenMiserRouter = new AgentToolRouter(
-    buildTokenMiserToolDefinitions(params.tokenMiserStore, params.tokenMiserFocused, params.boundedCommandCapture),
+    buildTokenMiserToolDefinitions(
+      params.tokenMiserStore,
+      params.tokenMiserFocused,
+      params.boundedCommandCapture,
+      params.tokenMiserDirectDelivery ? { directDelivery: true } : undefined,
+    ),
   );
   const tokenMiserDynamicTools = tokenMiserRouter.buildDynamicToolSpecs();
   const starMapRouter = buildPwrAgentStarMapToolRouter(params.starMapHandler);

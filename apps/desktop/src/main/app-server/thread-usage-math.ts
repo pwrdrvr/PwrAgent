@@ -1400,7 +1400,15 @@ export function buildTokenMiserSubAgentAccounting(params: {
     params.entry.disposition === "passed_through"
     && !params.entry.helperUsage;
   const deterministicDecision = policyPassThrough
-    || (!params.entry.helperUsage && (params.entry.backend === "claude" || params.entry.backend === "acp:antigravity"));
+    || (
+      !params.entry.helperUsage
+      && !params.gateUsageLine
+      && (
+        params.entry.backend === "codex"
+        || params.entry.backend === "claude"
+        || params.entry.backend === "acp:antigravity"
+      )
+    );
   const gateModel = params.gateUsageLine?.model
     ?? (policyPassThrough ? "policy" : deterministicDecision ? "deterministic" : undefined);
   if (

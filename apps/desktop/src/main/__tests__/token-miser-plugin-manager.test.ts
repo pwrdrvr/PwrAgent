@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildHookCommand,
+  TOKEN_MISER_PLUGIN_VERSION,
   TokenMiserPluginManager,
 } from "../token-miser/token-miser-plugin-manager";
 
@@ -84,10 +85,24 @@ describe("TokenMiserPluginManager", () => {
 
     expect(manifest).toMatchObject({
       name: "pwragent-token-miser",
-      version: "0.1.0",
+      version: TOKEN_MISER_PLUGIN_VERSION,
       license: "MIT",
     });
     expect(manifest).not.toHaveProperty("hooks");
+    expect(manager.pluginId).toBe("pwragent-token-miser@pwragent-local-default");
+    expect(hooks.hooks.PreToolUse[0]).toMatchObject({
+      matcher: "Bash",
+    });
+    expect(hooks.hooks.PreToolUse[0].hooks[0]).toMatchObject({
+      type: "command",
+      timeout: 10,
+    });
+    expect(hooks.hooks.PreToolUse[0].hooks[0].command).toContain(
+      "'--codex-pre-tool-use'",
+    );
+    expect(hooks.hooks.PreToolUse[0].hooks[0].command).toContain(
+      '"$PWRAGENT_TOKEN_MISER_BRIDGE_DESCRIPTOR_PATH"',
+    );
     expect(hooks.hooks.PostToolUse[0].hooks[0]).toMatchObject({
       type: "command",
       timeout: 60,
@@ -117,6 +132,17 @@ describe("TokenMiserPluginManager", () => {
     );
     expect(
       buildHookCommand({
+        executablePath: "/Applications/Pwr Agent",
+        hookEntryPath: "/tmp/hook.js",
+        platform: "darwin",
+        args: ["--codex-pre-tool-use"],
+      }),
+    ).toBe(
+      "ELECTRON_RUN_AS_NODE=1 '/Applications/Pwr Agent' '/tmp/hook.js' '--codex-pre-tool-use' "
+      + '"$PWRAGENT_TOKEN_MISER_BRIDGE_DESCRIPTOR_PATH"',
+    );
+    expect(
+      buildHookCommand({
         executablePath: "C:\\Pwr Agent\\PwrAgent.exe",
         hookEntryPath: "C:\\Pwr Agent\\hook.js",
         platform: "win32",
@@ -126,6 +152,27 @@ describe("TokenMiserPluginManager", () => {
       + ' "C:\\Pwr Agent\\hook.js"'
       + ' "%PWRAGENT_TOKEN_MISER_BRIDGE_DESCRIPTOR_PATH%"',
     );
+  });
+
+  it("omits PreToolUse from hooks.json on Windows where automatic shell wrapping fails open", async () => {
+    const stateDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "pwragent-token-miser-win32-"),
+    );
+    temporaryDirectories.push(stateDir);
+    const manager = new TokenMiserPluginManager({
+      stateDir,
+      profileName: "default",
+      executablePath: "C:\\PwrAgent\\PwrAgent.exe",
+      hookEntryPath: "C:\\PwrAgent\\token-miser-hook.js",
+      platform: "win32",
+    });
+
+    const result = await manager.ensurePluginSource();
+    const hooks = JSON.parse(
+      await fs.readFile(path.join(result.pluginPath, "hooks", "hooks.json"), "utf8"),
+    );
+    expect(hooks.hooks.PreToolUse).toBeUndefined();
+    expect(hooks.hooks.PostToolUse).toHaveLength(1);
   });
 
   it("registers and installs the plugin in the active Codex profile once", async () => {

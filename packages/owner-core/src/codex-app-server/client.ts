@@ -87,6 +87,7 @@ import {
   formatExplorationSummary,
   formatSearchCommandActionLabel,
   formatWebSearchLabel,
+  unwrapAutomaticTokenMiserCommand,
 } from "@pwragent/shared/command-action-labels";
 import {
   buildProviderResponseBlockEntry,
@@ -4195,7 +4196,8 @@ function formatCommandLabel(command: string | undefined): string {
     return "Ran command";
   }
 
-  const stripped = command
+  const effective = unwrapAutomaticTokenMiserCommand(command) ?? command;
+  const stripped = effective
     .replace(/^\/bin\/[a-z]+ -lc /, "")
     .replace(/^['"]|['"]$/g, "");
   const collapsed = stripped.replace(/\s+/g, " ").trim();
@@ -4211,7 +4213,8 @@ function stripShellWrapper(command: string | undefined): string | undefined {
     return undefined;
   }
 
-  const stripped = command
+  const effective = unwrapAutomaticTokenMiserCommand(command) ?? command;
+  const stripped = effective
     .replace(/^\/bin\/[a-z]+ -lc /, "")
     .replace(/^['"]|['"]$/g, "");
   const collapsed = stripped.replace(/\s+/g, " ").trim();
@@ -5450,12 +5453,18 @@ function summarizeActivityItems(
     const normalizedItemType = normalizeItemType(itemType);
     const elapsedMs = readActivityElapsedMs(item);
     if (normalizedItemType === "commandexecution") {
-      const command = pickString(item, ["command"]);
-      const actions = Array.isArray(item.commandActions)
-        ? item.commandActions
-            .map((entry) => asRecord(entry))
-            .filter((entry): entry is Record<string, unknown> => entry !== null)
-        : [];
+      const rawCommand = pickString(item, ["command"]);
+      const unwrappedTokenMiserCommand = rawCommand
+        ? unwrapAutomaticTokenMiserCommand(rawCommand)
+        : undefined;
+      const command = unwrappedTokenMiserCommand ?? rawCommand;
+      const actions = unwrappedTokenMiserCommand !== undefined
+        ? []
+        : Array.isArray(item.commandActions)
+          ? item.commandActions
+              .map((entry) => asRecord(entry))
+              .filter((entry): entry is Record<string, unknown> => entry !== null)
+          : [];
 
       if (actions.length === 0) {
         commandsRun += 1;
