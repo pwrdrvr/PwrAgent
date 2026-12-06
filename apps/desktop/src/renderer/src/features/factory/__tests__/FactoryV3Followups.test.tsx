@@ -896,7 +896,7 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
       .toHaveAttribute("data-scope-filter-state", "include");
 
     // Tracking the repository registers its primary clone, not a worktree.
-    fireEvent.click(within(list).getByRole("checkbox", { name: /PwrAgnt/ }));
+    fireEvent.click(within(list).getByRole("button", { name: "PwrAgnt pwrdrvr/PwrAgnt 3 checkouts, not tracked. Click to track it." }));
     expect(onTrackProject).toHaveBeenCalledWith(expect.objectContaining({ path: "/Users/dev/pwrdrvr/PwrAgnt" }));
 
     // Clear drops the selection and shows every tracked project.
@@ -979,5 +979,73 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
       const visibleText = (shown.textContent ?? "").replace(/\s+/g, " ").trim();
       expect(row.getAttribute("aria-label")?.startsWith(`${visibleText},`)).toBe(true);
     }
+  });
+
+  it("offers untracked repositories as themed buttons, with no native checkbox, and ignores clicks while tracking", () => {
+    const untracked = (name: string): FactoryProjectOption => ({
+      key: `directory:/example/${name}`,
+      label: name,
+      path: `/example/${name}`,
+      tracked: false,
+      requiresRegistration: true,
+      origin: { owner: "example-org", repository: name },
+    });
+    const larch = untracked("larch");
+    const spruce = untracked("spruce");
+    const projects: FactoryProjectOption[] = [
+      { key: "directory:/example/aster", label: "aster", path: "/example/aster", tracked: true },
+      larch,
+      spruce,
+      { key: "directory:/example/scratch", label: "scratch-notes", path: "/example/scratch", tracked: false, requiresRegistration: true },
+    ];
+    const onTrackProject = vi.fn();
+    const renderBar = (trackingProjectKey?: string) => render(
+      <FactoryViewBar
+        scope="all"
+        projects={projects}
+        projectItemCounts={new Map()}
+        totalItemCount={0}
+        scopeOpen
+        onToggleScopeMenu={vi.fn()}
+        onSelectScope={vi.fn()}
+        onTrackProject={onTrackProject}
+        trackingProjectKey={trackingProjectKey}
+        homeView="queue"
+        onSelectHomeView={vi.fn()}
+        queueCount={0}
+        backlogCount={0}
+        boardViewMode="kanban"
+        onSelectBoardViewMode={vi.fn()}
+        busy={false}
+        online
+        onRefresh={vi.fn()}
+        onOpenShortcuts={vi.fn()}
+      />,
+    );
+
+    const view = renderBar(larch.key);
+    const menu = screen.getByTestId("factory-scope-menu");
+    // "Do not use browser-default controls in shipped UI" (apps/desktop/CLAUDE.md).
+    expect(menu.querySelectorAll("input[type='checkbox']")).toHaveLength(0);
+    expect(within(menu).getByText("Can't track · 1")).toBeVisible();
+
+    // Each row's name opens with its visible text (WCAG 2.5.3).
+    for (const row of menu.querySelectorAll<HTMLElement>(".factory-scope-row--track")) {
+      const shown = row.cloneNode(true) as HTMLElement;
+      for (const hidden of shown.querySelectorAll("[aria-hidden='true']")) hidden.remove();
+      const visibleText = (shown.textContent ?? "").replace(/\s+/g, " ").trim();
+      expect(row.getAttribute("aria-label")?.startsWith(`${visibleText},`)).toBe(true);
+    }
+
+    // The row being tracked stays focusable but ignores clicks.
+    const busyRow = within(menu).getByRole("button", { name: "larch example-org/larch Tracking…, not tracked yet." });
+    expect(busyRow).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(busyRow);
+    expect(onTrackProject).not.toHaveBeenCalled();
+
+    // Another row still tracks its repository in one click.
+    fireEvent.click(within(menu).getByRole("button", { name: "spruce example-org/spruce, not tracked. Click to track it." }));
+    expect(onTrackProject).toHaveBeenCalledWith(spruce);
+    view.unmount();
   });
 });

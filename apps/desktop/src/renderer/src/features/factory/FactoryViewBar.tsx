@@ -483,35 +483,45 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                 <>
                   <div className="factory-scope-menu__grp">
                     <span>In sidebar · not tracked · {sortedFilteredUntracked.length}</span>
-                    <span>check to track</span>
+                    <span>click to track</span>
                   </div>
                   {sortedFilteredUntracked.map(({ project, checkoutCount }) => {
                     const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "";
                     const isTracking = trackingProjectKey === project.key;
+                    const metaText = isTracking ? "Tracking…" : checkoutCount > 1 ? `${checkoutCount} checkouts` : "";
+                    // The name opens with the row's visible text, word for word
+                    // (WCAG 2.5.3), then says what a click does.
+                    const visibleText = [project.label, slug, metaText].filter(Boolean).join(" ");
                     return (
-                      <label
+                      // aria-disabled rather than disabled while tracking, so
+                      // focus stays on the row that was just clicked.
+                      <button
                         key={project.key}
-                        className="factory-scope-row tooltip-target"
+                        type="button"
+                        className="factory-scope-row factory-scope-row--filter factory-scope-row--track tooltip-target"
                         data-tooltip={project.path}
                         data-busy={isTracking ? "true" : undefined}
+                        aria-disabled={isTracking ? "true" : undefined}
+                        aria-label={isTracking
+                          ? `${visibleText}, not tracked yet.`
+                          : `${visibleText}, not tracked. Click to track it.`}
+                        onClick={() => {
+                          if (isTracking) return;
+                          if (onTrackProject) onTrackProject(project);
+                          else onSelectScope(project.key);
+                        }}
                       >
-                        <input
-                          type="checkbox"
-                          checked={false}
-                          disabled={isTracking}
-                          onChange={() => {
-                            if (onTrackProject) onTrackProject(project);
-                            else onSelectScope(project.key);
-                          }}
-                        />
+                        <span className="factory-scope-row__box factory-scope-row__box--track" aria-hidden="true">
+                          <PlusIcon size={10} />
+                        </span>
                         <span className="factory-scope-row__name">{project.label}</span>{" "}
                         {slug ? <><span className="factory-scope-row__slug factory-mono">{slug}</span>{" "}</> : null}
-                        {isTracking ? (
-                          <span className="factory-scope-row__meta">Tracking…</span>
-                        ) : checkoutCount > 1 ? (
-                          <span className="factory-scope-row__meta factory-num">{checkoutCount} checkouts</span>
+                        {metaText ? (
+                          <span className={isTracking ? "factory-scope-row__meta" : "factory-scope-row__meta factory-num"}>
+                            {metaText}
+                          </span>
                         ) : null}
-                      </label>
+                      </button>
                     );
                   })}
                 </>
@@ -524,7 +534,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   </div>
                   {sortedFilteredUntrackable.map((project) => (
                     <div key={project.key} className="factory-scope-row" data-disabled="true">
-                      <input type="checkbox" disabled />
+                      <span className="factory-scope-row__box factory-scope-row__box--unavailable" aria-hidden="true" />
                       <span className="factory-scope-row__name">{project.label}</span>
                       <span className="factory-scope-row__meta">No GitHub remote</span>
                     </div>

@@ -314,8 +314,8 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     const scopeDialog = await screen.findByTestId("factory-scope-menu");
     expect(within(scopeDialog).getByText("In sidebar · not tracked · 1")).toBeVisible();
     expect(within(scopeDialog).getByText("Can't track · 1")).toBeVisible();
-    const untrackedCheckbox = within(scopeDialog).getByRole("checkbox", { name: /pwragent-site/i });
-    await act(async () => { fireEvent.click(untrackedCheckbox); });
+    const untrackedRow = within(scopeDialog).getByRole("button", { name: /^pwragent-site\b.*Click to track it\./ });
+    await act(async () => { fireEvent.click(untrackedRow); });
     await waitFor(() => {
       expect(autopilot).toHaveBeenCalledWith({
         action: "set_project_tracking",
