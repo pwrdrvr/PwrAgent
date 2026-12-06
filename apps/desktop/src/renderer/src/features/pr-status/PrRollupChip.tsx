@@ -30,7 +30,7 @@ import { useSelectedStackDetails } from "../stacks/useSelectedStackDetails";
 import { StackHeading, StackLayerMeta, StackNode, StackTrunk } from "../stacks/StackBody";
 import { describeStackLayerHealth, groupStackRollup, knownPrStatus, stackLayerReadiness, stackMembershipForPr } from "../stacks/stack-pr-data";
 import { PrChip } from "./PrChip";
-import { PrChipDraftBar, PrChipFace, prChipRepoPrefix } from "./PrChipFace";
+import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrCardActions } from "./PrCardActions";
 import { PrStatusCard } from "./PrStatusCard";
 import { placeRollupPopover } from "./pr-rollup-popover-placement";
@@ -598,6 +598,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             queueBadge={isHeld ? undefined : resolvePrChipQueueBadge(pr)}
             watchingCi={rowWaitingForCi}
             hideDot={Boolean(member)}
+            draft={rowPresentation?.isDraft === true}
           />
           {props.onDetach ? (
             <span
@@ -611,7 +612,6 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
               <CloseIcon size={11} aria-hidden="true" />
             </span>
           ) : null}
-          {rowPresentation?.isDraft ? <PrChipDraftBar /> : null}
         </span>
       </li>
     );

@@ -29,7 +29,7 @@ import {
   resolvePrChipPresentation,
   resolvePrChipQueueBadge,
 } from "./pr-chip-state";
-import { PrChipDraftBar, PrChipFace, prChipRepoPrefix } from "./PrChipFace";
+import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrStatusCard } from "./PrStatusCard";
 import { prNumberLabel } from "./pr-rollup";
 import { showsStackTag, stackMembershipForPr } from "../stacks/stack-pr-data";
@@ -350,7 +350,6 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
       <CloseIcon size={11} aria-hidden="true" />
     </span>
   ) : null;
-  const draftBar = presentation.isDraft ? <PrChipDraftBar /> : null;
 
   const number = (
     <span
@@ -457,9 +456,9 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
         pulse={!props.statusOverride && presentation.hasFailingChecksStillRunning}
         queueBadge={queueBadge}
         watchingCi={Boolean(props.watch?.ci)}
+        draft={presentation.isDraft}
       />
       {separated ? null : detach}
-      {separated ? null : draftBar}
     </span>
   );
 
@@ -473,7 +472,6 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
           <StackTag thread={stackThread} pr={pr} member={stack} onOpen={props.onOpen} watch={props.watch}
             branchDrift={props.branchDrift} merge={merge} onDetach={props.onDetach} />
           {detach}
-          {draftBar}
         </span>
       ) : number}
       {tooltipController.tooltipNode}

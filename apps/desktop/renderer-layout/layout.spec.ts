@@ -28,11 +28,25 @@ test("sidebar lanes fit and every painted PR number stays readable", async ({ pa
       if (scenario.threads.some((thread) => thread.workerTitle)) {
         expect(result.activityLines, "rendered expanded workers and their activity").toBeGreaterThan(0);
       }
-      if (scenario.density !== "minimal" && scenario.threads.some((thread) => thread.stacked)) {
+      const repoOf = (pr?: { org: string; repo: string }) => pr && `${pr.org}/${pr.repo}`;
+      if (scenario.density !== "minimal" && scenario.threads.some((thread) => thread.stacked
+        && repoOf(thread.prs[1]) !== repoOf(thread.prs[0]))) {
         expect(result.prefixedStackChips, "rendered a repository-prefixed sidebar stack chip").toBeGreaterThan(0);
       }
+      // The transcript and review picker draw every PR of the selected thread.
+      if (scenario.threads[0].prs.some((pr) => pr.reviewState === "draft")) {
+        expect(result.draftBars.measured, "measured a draft PR's bar against its dot and number").toBeGreaterThan(0);
+      }
+      if (scenario.density !== "minimal"
+        && scenario.threads.some((thread) => thread.stacked && thread.prs[1]?.reviewState === "draft")) {
+        expect(result.draftBars.stacked, "measured a stacked draft PR's bar against its stack tag").toBeGreaterThan(0);
+      }
       expect(result.hasAutoFix, "the Details PR row renders a visible Auto-fix button").toBe(true);
-      expect(result.numbers.details, "measured the primary workspace's PR in Details").toBe(1);
+      // Details lists the PRs in the workspace's own repository, which holds
+      // each scenario's lead PR.
+      const workspace = repoOf(scenario.threads[0].prs[0]);
+      const workspacePrs = scenario.threads[0].prs.filter((pr) => repoOf(pr) === workspace);
+      expect(result.numbers.details, "measured the primary workspace's PRs in Details").toBe(workspacePrs.length);
       for (const surface of ["prs-panel", "review-picker", "transcript"]) {
         expect(result.numbers[surface] ?? 0, `measured PR numbers in ${surface}`).toBe(scenario.threads[0].prs.length);
       }

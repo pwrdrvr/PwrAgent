@@ -10108,9 +10108,18 @@ button.stack-display__thread,
 
 .pr-chip > .pr-chip__trigger,
 .pr-chip > .pr-chip__label,
-.pr-chip__trigger > .pr-chip__label {
+.pr-chip__trigger > .pr-chip__label,
+.pr-chip > .pr-chip__lead,
+.pr-chip__trigger > .pr-chip__lead,
+.pr-chip__lead > .pr-chip__label {
   min-width: 0;
   flex-shrink: 1;
+}
+
+/* The `+N PRs` chip's lead label is plain text with no `org/repo` prefix to
+   ellipsize first, so shrinking it would clip the number. It stays whole. */
+.pr-chip--rollup > .pr-chip__lead {
+  flex-shrink: 0;
 }
 
 .pr-chip__label {
@@ -10199,14 +10208,16 @@ button.stack-display__thread,
   line-height: normal;
 }
 
-/* The rollup chip's one open PR (`#12 +3`). The lead holds the dot, number
-   and draft bar, so the bar centers under the PR it marks. It is centered in
-   the pill, so the bar's centerline anchor below is unchanged. */
+/* A chip's PR: its dot, number and draft bar. Draft is the PR's state, so the
+   bar centers under the dot and number, not under the queue badge, CI eye,
+   ✕, stack tag or the rollup's `+3` beside them. The lead is centered in the
+   pill, so the bar's centerline anchor below is the pill's. It keeps its
+   parent's spacing: 6px in a pill, 5px in a stacked chip's trigger. */
 .pr-chip__lead {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: inherit;
 }
 
 /* The finished PRs behind the lead: muted, so the number stays the
@@ -10232,7 +10243,9 @@ button.stack-display__thread,
 /* Draft affordance: a short, round-ended gray bar centered beneath the dot +
    number. Orthogonal to the dot color (which still shows check/merge status),
    it reads as an extra marker, not an underline — there's a deliberate gap
-   between it and the text. */
+   between it and the text. Its containing block is the chip's
+   `.pr-chip__lead`, whose centerline is the pill's only because the pill
+   centers it: "the pill's centerline" below assumes that. */
 .pr-chip__draft-bar {
   position: absolute;
   left: 50%;
