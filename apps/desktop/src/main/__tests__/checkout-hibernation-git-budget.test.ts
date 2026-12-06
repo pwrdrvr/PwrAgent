@@ -94,13 +94,17 @@ describe("checkout hibernation Git read budgets and real-Git oracles", () => {
     const checkout = path.join(root, "checkout");
     await rawGit(repo, ["worktree", "add", "--detach", checkout]);
     const admin = await rawGit(checkout, ["rev-parse", "--absolute-git-dir"]);
-    const alias = path.join(root, "registration");
-    await symlink(admin, alias, "junction");
-    await replaceGitfile(checkout, `gitdir: ${alias}\n`);
+    // The registration's commondir is "../..". Keep it valid even when
+    // Windows resolves the parent components before following the junction.
+    const alias = path.join(repo, ".git", "registrations");
+    await symlink(path.dirname(admin), alias, "junction");
+    const target = path.relative(checkout, path.join(alias, path.basename(admin))).split(path.sep).join("/");
+    await replaceGitfile(checkout, `gitdir: ${target}\n`);
     const head = await rawGit(repo, ["rev-parse", "HEAD"]);
     expect(await rawGit(checkout, ["rev-parse", "HEAD"])).toBe(head);
     await rename(alias, path.join(root, "moved-alias"));
     expect(await rawGit(repo, ["rev-parse", "HEAD"])).toBe(head);
+    await expect(rawGit(checkout, ["rev-parse", "HEAD"])).rejects.toMatchObject({ code: 128 });
     expect(await missingWorktreeRepository(checkout)).toBeUndefined();
     await rename(path.join(root, "moved-alias"), alias);
     expect(await rawGit(checkout, ["rev-parse", "HEAD"])).toBe(head);
