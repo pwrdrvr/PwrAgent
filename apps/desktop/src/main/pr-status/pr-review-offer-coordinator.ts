@@ -412,6 +412,7 @@ export class PrReviewOfferCoordinator {
     }
     const latest = this.ports.getPr(prKey);
     if (this.closed || !latest || latest.headSha !== pr.headSha || latest.baseRefName !== pr.baseRefName
+      || (latest.viewerCanMerge === false) !== (pr.viewerCanMerge === false)
       || prGateReadiness(latest) !== prGateReadiness(pr)) return undefined;
     if (!assessment.retryOnObservation || assessment.stackHold) {
       this.evaluated.delete(prKey);
@@ -459,7 +460,7 @@ export class PrReviewOfferCoordinator {
       if (earlier?.status !== "dismissed" || earlier.result !== PR_OFFER_RETIRE_RESULTS.review_running
         || earlier.backend !== thread.backend || earlier.threadId !== thread.threadId) return undefined;
     }
-    const plan = withdrawMerge && open
+    const plan = readiness !== "closed" && withdrawMerge && open
       ? { retire: { cardId: open.cardId, reason: neverMerge ? "never_merge" as const : "no_permission" as const }, raise: desired }
       : assessment.stackHold && open
       ? { retire: { cardId: open.cardId, reason: "stale" as const }, raise: undefined } : planPrOffer({

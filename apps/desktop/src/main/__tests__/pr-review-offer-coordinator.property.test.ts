@@ -1594,6 +1594,44 @@ describe("PR offers in a never-merge project", () => {
       harness.world.viewerCanMerge = true;
       await transition(harness, { viewerCanMerge: { from: false, to: true } });
       expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+
+      // Closing/merging in the same observation that flips viewerCanMerge to false
+      // (as GitLab returns can_merge=false on a merged MR) retires as closed, not no_permission.
+      harness.world.lifecycle = "merged";
+      harness.world.viewerCanMerge = false;
+      await transition(harness, {
+        lifecycleState: { from: "open", to: "merged" },
+        viewerCanMerge: { from: true, to: false },
+      });
+      expect(openOfferCards(harness.todos)).toEqual([]);
+      const closedCard = harness.todos.list({ ...THREAD, status: "all" })
+        .filter((todo) => todo.action?.type === "merge_pull_request")
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      expect(closedCard?.result).toBe("The pull request closed");
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("does not raise a merge card if viewerCanMerge turns false while assessPr is in flight", async () => {
+    const harness = createHarness(openInMemoryStateDb(), async () => THREAD);
+    try {
+      harness.world.ci = "passing";
+      harness.world.viewerCanMerge = true;
+      const change = harness.world.newChange();
+      harness.world.head = harness.world.commit(change);
+      recordReview(harness.world, 0);
+      // Rebase onto a new commit with the same change so assessPr reads change identity asynchronously.
+      harness.world.head = harness.world.commit(change);
+      let flipped = false;
+      harness.world.beforeChangeIdentity = () => {
+        flipped = true;
+        harness.world.viewerCanMerge = false;
+      };
+      const evaluation = await harness.coordinator.evaluate(THREAD, PR_KEY);
+      expect(flipped).toBe(true);
+      expect(evaluation).toBeUndefined();
+      expect(openOfferCards(harness.todos)).toEqual([]);
     } finally {
       harness.close();
     }

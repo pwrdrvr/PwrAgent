@@ -121,6 +121,40 @@ export function parseGitLabMrUrl(value: string): GitLabRef | undefined {
   }
 }
 
+/**
+ * Parse a GitLab MR URL for an explicit merge action, allowing web tab
+ * subpaths (e.g. `/diffs`, `/commits`) while keeping `parseGitLabMrUrl`'s
+ * HTTPS, no-credentials, and non-github.com checks.
+ */
+function parseGitLabMrMergeUrl(value: string): GitLabRef | undefined {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.hostname === "github.com") return undefined;
+    const match = url.pathname.match(/^\/(.+?)\/(?:-\/)?merge_requests\/(\d+)(?:\/.*)?$/);
+    if (!match) return undefined;
+    const parts = match[1]!.split("/");
+    const repo = parts.pop();
+    const number = Number(match[2]);
+    if (!repo || !parts.length || parts.some((part) => !part) || !Number.isSafeInteger(number) || number < 1) return undefined;
+    return { host: url.host.toLowerCase(), owner: parts.join("/"), repo, number };
+  } catch {
+    return undefined;
+  }
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error: unknown) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 export type GitLabMrPayload = {
   iid: number;
   web_url: string;
@@ -725,8 +759,10 @@ export class GitLabPrFetcher {
     host: string,
     project: string,
     poll?: GitLabPollRoute,
+    signal?: AbortSignal,
   ): Promise<GitLabProjectMergeSettings | undefined> {
-    const command = poll?.command ?? (await this.discover()).selectedCommand;
+    signal?.throwIfAborted();
+    const command = poll?.command ?? (await awaitWithSignal(this.discover(), signal)).selectedCommand;
     if (!command) return undefined;
     const key = JSON.stringify([command, host, project]);
     const retryAt = this.projectMergeSettingsRetryAt.get(key);
@@ -754,16 +790,21 @@ export class GitLabPrFetcher {
       this.projectMergeSettings.set(key, read);
     }
     try {
-      return await read;
+      return await awaitWithSignal(read, signal);
     } catch (error) {
-      if (poll) throw error;
+      if (poll || signal?.aborted) throw error;
       return undefined;
     }
   }
 
   /** Whether the project merges through merge trains (GitLab Premium). */
-  async mergeTrainsEnabled(host: string, project: string, poll?: GitLabPollRoute): Promise<boolean | undefined> {
-    return (await this.readProjectMergeSettings(host, project, poll))?.mergeTrainsEnabled;
+  async mergeTrainsEnabled(
+    host: string,
+    project: string,
+    poll?: GitLabPollRoute,
+    signal?: AbortSignal,
+  ): Promise<boolean | undefined> {
+    return (await this.readProjectMergeSettings(host, project, poll, signal))?.mergeTrainsEnabled;
   }
 
   /**
@@ -789,21 +830,34 @@ export class GitLabPrFetcher {
       }
     };
     assertWithinDeadline();
-    const ref = parseGitLabMrUrl(params.pullRequest);
+    const ref = parseGitLabMrMergeUrl(params.pullRequest);
     if (!ref) throw new Error("Could not identify the GitLab merge request before merging.");
     const canonicalUrl = `https://${ref.host}/${ref.owner}/${ref.repo}/-/merge_requests/${ref.number}`;
     params.assertCanMerge?.(canonicalUrl);
     const run = async (): Promise<ThreadPullRequestMergeResult> => {
       assertWithinDeadline();
-      const project = `${ref.owner}/${ref.repo}`;
-      const prefix = `projects/${encodeURIComponent(project)}`;
+      const requestedProject = `${ref.owner}/${ref.repo}`;
+      const requestedPrefix = `projects/${encodeURIComponent(requestedProject)}`;
       const label = `!${ref.number}`;
       const mr = await this.readApi<GitLabMrPayload & {
         target_project_id?: number;
         source_project_id?: number;
-      }>(ref.host, `${prefix}/merge_requests/${ref.number}`, signal);
+      }>(ref.host, `${requestedPrefix}/merge_requests/${ref.number}`, signal);
       assertWithinDeadline();
-      const mrUrl = typeof mr.web_url === "string" && parseGitLabMrUrl(mr.web_url) ? mr.web_url : canonicalUrl;
+      // A renamed or transferred project redirects the GET; use its canonical
+      // path for subsequent reads and POST/PUT writes, matching `observeMr`.
+      let canonicalRef = ref;
+      let mrUrl = canonicalUrl;
+      if (typeof mr.web_url === "string" && mr.web_url.trim()) {
+        const parsedMrUrl = parseGitLabMrUrl(mr.web_url);
+        if (!parsedMrUrl || parsedMrUrl.host !== ref.host || parsedMrUrl.number !== ref.number) {
+          throw new Error("GitLab returned a different merge request identity.");
+        }
+        canonicalRef = parsedMrUrl;
+        mrUrl = mr.web_url;
+      }
+      const project = `${canonicalRef.owner}/${canonicalRef.repo}`;
+      const prefix = `projects/${encodeURIComponent(project)}`;
       if (mr.state === "merged") {
         return { summary: `Merge request ${label} was already merged`, mergedUrl: mrUrl, alreadyMerged: true };
       }
@@ -817,16 +871,16 @@ export class GitLabPrFetcher {
         const base = mr.target_branch?.trim();
         if (!base) throw new ForgeReadError("unavailable", `Could not confirm the base of merge request ${label}.`);
         await assertStackMergeAllowed({
-          repository: { provider: "gitlab", host: ref.host, owner: ref.owner, repo: ref.repo },
+          repository: { provider: "gitlab", host: canonicalRef.host, owner: canonicalRef.owner, repo: canonicalRef.repo },
           catalogs: [],
-          candidate: { number: ref.number, base },
+          candidate: { number: canonicalRef.number, base },
           readMerged: async () => false,
           findParent: async (branch) => {
             const query = new URLSearchParams({
               source_branch: branch, state: "all", order_by: "updated_at", sort: "desc", per_page: "100",
             });
             const rows = await this.readApi<Array<GitLabMrPayload & { source_project_id?: number }>>(
-              ref.host, `${prefix}/merge_requests?${query}`, signal,
+              canonicalRef.host, `${prefix}/merge_requests?${query}`, signal,
             );
             const childCreated = Date.parse(mr.created_at ?? "");
             const parent = Array.isArray(rows)
@@ -843,8 +897,10 @@ export class GitLabPrFetcher {
       }
       params.assertCanMerge?.(mrUrl);
       const sha = mr.sha?.trim() || undefined;
-      if (await this.mergeTrainsEnabled(ref.host, project) === true) {
-        const car = await this.readMergeTrainCar(ref.host, project, ref.number);
+      if (await this.mergeTrainsEnabled(canonicalRef.host, project, undefined, signal) === true) {
+        assertWithinDeadline();
+        const car = await this.readMergeTrainCar(canonicalRef.host, project, canonicalRef.number, undefined, signal);
+        assertWithinDeadline();
         const current = gitlabMergeTrainStatus({
           lifecycle: "open",
           enabled: true,
@@ -857,7 +913,7 @@ export class GitLabPrFetcher {
           };
         }
         const waitForPipeline = mr.head_pipeline?.status !== "success";
-        await this.writeApi(ref.host, `${prefix}/merge_trains/merge_requests/${ref.number}`, "POST", {
+        await this.writeApi(canonicalRef.host, `${prefix}/merge_trains/merge_requests/${canonicalRef.number}`, "POST", {
           ...(sha ? { sha } : {}),
           ...(waitForPipeline ? { auto_merge: true } : {}),
         }, signal);
@@ -868,18 +924,21 @@ export class GitLabPrFetcher {
             : `Added ${label} to the merge train`,
         };
       }
+      assertWithinDeadline();
       if (params.method === "rebase") {
         throw new Error("GitLab merges with the project's merge method. Use merge or squash.");
       }
       const result = await this.writeApi<{ state?: string; web_url?: string }>(
-        ref.host,
-        `${prefix}/merge_requests/${ref.number}/merge`,
+        canonicalRef.host,
+        `${prefix}/merge_requests/${canonicalRef.number}/merge`,
         "PUT",
         { ...(sha ? { sha } : {}), squash: params.method === "squash" },
         signal,
       );
-      const mergedUrl = typeof result?.web_url === "string" && parseGitLabMrUrl(result.web_url)
-        ? result.web_url : mrUrl;
+      const parsedResultUrl = typeof result?.web_url === "string" ? parseGitLabMrUrl(result.web_url) : undefined;
+      const mergedUrl = parsedResultUrl && parsedResultUrl.host === canonicalRef.host
+        && parsedResultUrl.number === canonicalRef.number
+        ? result.web_url! : mrUrl;
       if (result?.state === "merged") {
         return {
           mergedUrl,
@@ -904,11 +963,21 @@ export class GitLabPrFetcher {
    * the poller keeps what it last saw rather than flipping a queued MR to
    * unqueued for a round.
    */
-  async readMergeTrainCar(host: string, project: string, iid: number, poll?: GitLabPollRoute): Promise<{
+  async readMergeTrainCar(
+    host: string,
+    project: string,
+    iid: number,
+    poll?: GitLabPollRoute,
+    signal?: AbortSignal,
+  ): Promise<{
     status?: string; created_at?: string; updated_at?: string; pipeline?: { status?: string } | null;
   } | undefined> {
     try {
-      return await this.api(host, `projects/${encodeURIComponent(project)}/merge_trains/merge_requests/${iid}`, { reportFailure: true, includeHeaders: true, poll });
+      return await this.api(
+        host,
+        `projects/${encodeURIComponent(project)}/merge_trains/merge_requests/${iid}`,
+        { reportFailure: true, includeHeaders: true, poll, signal },
+      );
     } catch (error) {
       if (error instanceof GitLabReadError && error.status === 404) return undefined;
       throw error;

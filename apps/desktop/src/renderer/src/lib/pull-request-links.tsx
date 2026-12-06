@@ -77,6 +77,10 @@ function samePullRequestChip(
     && left.lifecycleState === right.lifecycleState
     && left.reviewState === right.reviewState
     && left.mergeState === right.mergeState
+    && left.viewerCanMerge === right.viewerCanMerge
+    && left.mergeQueue?.kind === right.mergeQueue?.kind
+    && left.mergeQueue?.state === right.mergeQueue?.state
+    && (left.allowedMergeMethods?.join(",") ?? "") === (right.allowedMergeMethods?.join(",") ?? "")
     && left.url === right.url,
   );
 }

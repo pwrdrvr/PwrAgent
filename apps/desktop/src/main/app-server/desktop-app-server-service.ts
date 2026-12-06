@@ -6544,7 +6544,7 @@ class DesktopAppServerService {
     const readinessGuidance = reviewReadiness
       .filter((entry) => entry.readiness !== "closed")
       .map((entry) => {
-        const matchedPr = primaryPrs.find((pr) => pr.number === entry.prNumber);
+        const matchedPr = primaryPrs.find((pr) => pr.url === entry.prUrl);
         // A PR into a branch the project still merges into reads as in any project.
         const blocked = neverMerge && !projectMergesPullRequest(
           forgeProject?.automation,
@@ -11255,11 +11255,21 @@ class DesktopAppServerService {
     pullRequest: string,
   ): Promise<string | undefined> {
     const pr = this.findPrimaryAttachedPr(thread, pullRequest);
-    // Before the owner and coordinator gates: a never-merge project refuses
-    // every merge card, whoever owns the PR's offers.
-    const live = pr && (this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr);
+    // Before the owner and coordinator gates: a never-merge project or
+    // read-only repository refuses every merge card, whoever owns the PR's
+    // offers. Fall back to URL lookup in the status registry when the PR is
+    // not in the thread's primary repository.
+    const ref = !pr ? parsePullRequestReferenceUrl(pullRequest) : undefined;
+    const live = pr
+      ? (this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr)
+      : ref
+        ? this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))?.pr
+        : undefined;
     const neverMerge = this.projectNeverMergeRefusal(thread, live);
     if (neverMerge) return `${neverMerge} This card was not raised.`;
+    if (live?.viewerCanMerge === false) {
+      return `You do not have permission to merge #${live.number}. This card was not raised.`;
+    }
     const coordinator = this.prReviewOfferCoordinator;
     if (!coordinator || !pr) return undefined;
     const hold = await this.prStackHold(pr);
