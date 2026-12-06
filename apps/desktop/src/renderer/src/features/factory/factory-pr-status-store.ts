@@ -1,0 +1,163 @@
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { factoryPrKey, mergeFactoryPrSummary, sameFactoryPrSummary } from "./factory-pr-summary";
+
+const LIVE_CACHE_LIMIT = 512;
+
+type LiveEntry = { pr: PrSummary; observedAt: number };
+type BoardEntry = { summary: PrSummary; observedAt: number };
+
+function isTerminal(pr: PrSummary): boolean {
+  return pr.lifecycleState === "merged" || pr.lifecycleState === "closed";
+}
+
+function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > capacity) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+/**
+ * Per-PR external status store for the Factory window.
+ *
+ * Keeps board summaries (derived from `FactoryProjectProjection`) and live
+ * `pullRequest/status/updated` pushes from the owner's `prStatusRegistry` in
+ * one referentially-stable store keyed by normalized PR URL.
+ *
+ * - Updating one PR (via `readPrDetail` or `pullRequest/status/updated`) notifies
+ *   only chips subscribed to that PR key (`O(1)` renders, not `O(N)`).
+ * - Unchanged PRs retain their exact previous `PrSummary` object identity so
+ *   `PrChip`'s `React.memo` bails out even when a board refresh clones every row.
+ * - Live status pushes for unrelated PRs are stored in a bounded LRU map with
+ *   zero listener notifications and zero React re-renders.
+ */
+export class FactoryPrStatusStore {
+  private readonly board = new Map<string, BoardEntry>();
+  private readonly live = new Map<string, LiveEntry>();
+  private readonly snapshots = new Map<string, PrSummary>();
+  private readonly listeners = new Map<string, Set<() => void>>();
+
+  subscribe(key: string, listener: () => void): () => void {
+    let set = this.listeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(key, set);
+    }
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.listeners.delete(key);
+    };
+  }
+
+  getSnapshot(key: string): PrSummary | undefined {
+    return this.snapshots.get(key);
+  }
+
+  getLiveEntry(key: string): LiveEntry | undefined {
+    return this.live.get(key);
+  }
+
+  getBoardObservedAt(key: string): number {
+    return this.board.get(key)?.observedAt ?? 0;
+  }
+
+  /**
+   * Reconcile a surface-owned `PrSummary` (board row, drawer evidence, delivery
+   * loop) with any fresher live `pullRequest/status/updated` observation for
+   * the same PR, without letting an older board entry override the surface.
+   */
+  resolveSurfaceSummary(key: string, surfaceSummary: PrSummary): PrSummary {
+    const liveEntry = this.live.get(key);
+    if (!liveEntry) return surfaceSummary;
+    const baseObservedAt = this.board.get(key)?.observedAt ?? 0;
+    return mergeFactoryPrSummary(surfaceSummary, liveEntry.pr, {
+      baseObservedAt,
+      liveObservedAt: liveEntry.observedAt,
+    });
+  }
+
+  /**
+   * Apply the latest board PR summaries. Only keys whose effective snapshot
+   * changed by value are notified.
+   */
+  updateBoard(
+    entries: ReadonlyMap<string, PrSummary>,
+    observedAt: number,
+    observedAtByKey?: ReadonlyMap<string, number>,
+  ): void {
+    const touched = new Set<string>();
+    for (const key of this.board.keys()) {
+      if (!entries.has(key)) {
+        this.board.delete(key);
+        touched.add(key);
+      }
+    }
+    for (const [key, summary] of entries) {
+      const rowObservedAt = observedAtByKey?.get(key) ?? observedAt;
+      const previous = this.board.get(key);
+      if (previous && previous.observedAt === rowObservedAt && sameFactoryPrSummary(previous.summary, summary)) {
+        continue;
+      }
+      this.board.set(key, { summary, observedAt: rowObservedAt });
+      touched.add(key);
+    }
+    for (const key of touched) {
+      this.recompute(key);
+    }
+  }
+
+  /**
+   * Ingest live `pullRequest/status/updated` notifications pushed by the owner's
+   * `prStatusRegistry`. Unmounted/unrelated PRs update the bounded cache with
+   * zero listener notifications.
+   */
+  observeLiveStatuses(prs: readonly PrSummary[], observedAt: number): void {
+    for (const pr of prs) {
+      const key = factoryPrKey(pr.url);
+      if (!key) continue;
+      const existing = this.live.get(key);
+      if (existing) {
+        if (isTerminal(existing.pr) && !isTerminal(pr)) continue;
+        if (existing.observedAt > observedAt && !isTerminal(pr)) continue;
+        if (sameFactoryPrSummary(existing.pr, pr)) {
+          if (observedAt > existing.observedAt) {
+            putBounded(this.live, key, { pr: existing.pr, observedAt }, LIVE_CACHE_LIMIT);
+            if (this.board.has(key)) this.recompute(key);
+          }
+          continue;
+        }
+      }
+      putBounded(this.live, key, { pr, observedAt }, LIVE_CACHE_LIMIT);
+      this.recompute(key);
+    }
+  }
+
+  private recompute(key: string): void {
+    const boardEntry = this.board.get(key);
+    const liveEntry = this.live.get(key);
+    const next = boardEntry && liveEntry
+      ? mergeFactoryPrSummary(boardEntry.summary, liveEntry.pr, {
+        baseObservedAt: boardEntry.observedAt,
+        liveObservedAt: liveEntry.observedAt,
+      })
+      : boardEntry?.summary ?? liveEntry?.pr;
+
+    const prev = this.snapshots.get(key);
+    if (sameFactoryPrSummary(prev, next)) {
+      return;
+    }
+    if (next) {
+      this.snapshots.set(key, next);
+    } else {
+      this.snapshots.delete(key);
+    }
+    const set = this.listeners.get(key);
+    if (!set) return;
+    for (const listener of set) {
+      listener();
+    }
+  }
+}

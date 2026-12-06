@@ -1,11 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { DesktopApi } from "../../../lib/desktop-api";
 import type { FactoryRow } from "../factory-board";
+import { FactoryPrStatusStore } from "../factory-pr-status-store";
 import { factoryPrSummaries, factoryPrSummary } from "../factory-pr-summary";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { FactoryPreparation, boardPreparationItems } from "../FactoryPreparation";
-import { FactoryPrChip, FactoryPrSummariesContext } from "../FactoryPrChip";
+import { FactoryPrChip, FactoryPrStatusStoreContext, FactoryPrSummariesContext } from "../FactoryPrChip";
 import { FactoryTimelineView } from "../FactoryTimelineView";
 
 afterEach(() => {
@@ -69,6 +72,153 @@ describe("FactoryPrChip", () => {
       </FactoryPrSummariesContext.Provider>,
     );
     expect(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 / })).toHaveClass("pr-chip--failing");
+  });
+
+  it("renders branch, merge conflict, commit count, and timeline in the hover card and updates live via FactoryPrStatusStore", () => {
+    const head = "694b67e".padEnd(40, "0");
+    const base = "1".repeat(40);
+    const pr = {
+      number: 4480,
+      title: "feat(desktop): retain operator alert history",
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/4480",
+      lifecycle: "open" as const,
+      draft: true,
+      firstParty: true,
+      revision: { headOid: head, baseOid: base },
+      headRefName: "feat/operator-alert-history",
+      baseRefName: "main",
+      createdAt: ANCHOR_MS - 10 * 24 * 60 * 60 * 1000,
+      commitCount: 5,
+      activity: {
+        checks: "passed" as const,
+        mergeable: "conflicting" as const,
+        size: { additions: 990, deletions: 40, files: 28 },
+      },
+    };
+    const evidence = {
+      pullRequest: pr,
+      revision: { headOid: head, baseOid: base },
+      revisionState: "current" as const,
+      ci: "inconclusive" as const,
+      review: "absent" as const,
+      reviewCoverage: "complete" as const,
+      candidate: { kind: "none" as const },
+      receipts: [{ kind: "test" as const, name: "Test", source: "github" as const, status: "current" as const, required: false, headOid: head }],
+      digest: "d",
+    };
+    const summary = factoryPrSummary(pr, evidence)!;
+    const store = new FactoryPrStatusStore();
+    store.updateBoard(new Map([[pr.url.toLowerCase(), summary]]), 1_000);
+
+    render(
+      <FactoryPrStatusStoreContext.Provider value={store}>
+        <FactoryPrChip url={pr.url} number={4480} summary={summary} />
+      </FactoryPrStatusStoreContext.Provider>,
+    );
+
+    const chip = screen.getByRole("button", {
+      name: "Open pwrdrvr/PwrAgent#4480 (draft · merge conflict · checks passing) in browser",
+    });
+    expect(chip).toHaveClass("pr-chip--passing", "pr-chip--draft", "pr-chip--conflicting");
+
+    act(() => { chip.focus(); });
+    const card = document.body.querySelector<HTMLElement>(":scope > .pr-status-card")!;
+    expect(card).toHaveTextContent("feat/operator-alert-history");
+    expect(card).toHaveTextContent("draft · merge conflict · checks passing");
+    expect(card).toHaveTextContent("28 files");
+    expect(card).toHaveTextContent("5 commits");
+    expect(card).toHaveTextContent("Opened");
+
+    // Live pullRequest/status/updated push from owner prStatusRegistry updates the chip in place.
+    const mergedLive: PrSummary = {
+      ...summary,
+      lifecycleState: "merged",
+      mergedAt: ANCHOR_MS,
+    };
+    act(() => { store.observeLiveStatuses([mergedLive], 2_000); });
+    expect(screen.getByRole("button", { name: "Open pwrdrvr/PwrAgent#4480 (merged) in browser" }))
+      .toHaveClass("pr-chip--merged");
+  });
+
+  it("hydrates off-board PR chips via the shared transcript PR status store once visible", async () => {
+    vi.useFakeTimers();
+    const observers: Array<{
+      cb: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void;
+      targets: Set<Element>;
+    }> = [];
+    const OriginalObserver = globalThis.IntersectionObserver;
+    class MockIntersectionObserver {
+      private readonly record: {
+        cb: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void;
+        targets: Set<Element>;
+      };
+      constructor(cb: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void) {
+        this.record = { cb, targets: new Set() };
+        observers.push(this.record);
+      }
+      observe(target: Element) { this.record.targets.add(target); }
+      unobserve(target: Element) { this.record.targets.delete(target); }
+      disconnect() { this.record.targets.clear(); }
+    }
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+    try {
+      const offboardUrl = "https://github.com/pwrdrvr/PwrAgent/pull/9999";
+      const hydrated: PrSummary = {
+        provider: "github.com",
+        org: "pwrdrvr",
+        repo: "PwrAgent",
+        number: 9999,
+        url: offboardUrl,
+        title: "Hydrated from prStatusRegistry",
+        state: "passing",
+        checkState: "passing",
+        lifecycleState: "open",
+        reviewState: "ready_for_review",
+        mergeState: "mergeable",
+        headRefName: "feat/hydrated",
+      };
+      const setTranscriptPullRequests = vi.fn(async () => ({
+        statuses: [{ pr: hydrated, fetchedAt: 5_000 }],
+      }));
+      const onTranscriptPullRequestStatuses = vi.fn(() => () => {});
+      const api = {
+        setTranscriptPullRequests,
+        onTranscriptPullRequestStatuses,
+      } as unknown as DesktopApi;
+      const win = window as Window & { pwragent?: DesktopApi };
+      const previousApi = win.pwragent;
+      win.pwragent = api;
+      try {
+        render(
+          <FactoryPrStatusStoreContext.Provider value={new FactoryPrStatusStore()}>
+            <FactoryPrChip url={offboardUrl} number={9999} />
+          </FactoryPrStatusStoreContext.Provider>,
+        );
+
+        expect(screen.getByRole("button", { name: "Open pwrdrvr/PwrAgent#9999 (status unknown) in browser" }))
+          .toHaveClass("pr-chip--unknown");
+        act(() => {
+          for (const rec of observers) {
+            rec.cb([...rec.targets].map((target) => ({ target, isIntersecting: true })));
+          }
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(100);
+          await Promise.resolve();
+        });
+        expect(setTranscriptPullRequests).toHaveBeenCalledWith({
+          updates: [{ url: offboardUrl, visible: true }],
+          removedUrls: [],
+        });
+        expect(screen.getByRole("button", { name: "Open pwrdrvr/PwrAgent#9999 (ready for review · checks passing) in browser" }))
+          .toHaveClass("pr-chip--passing");
+      } finally {
+        win.pwragent = previousApi;
+      }
+    } finally {
+      vi.stubGlobal("IntersectionObserver", OriginalObserver);
+      vi.useRealTimers();
+    }
   });
 });
 
