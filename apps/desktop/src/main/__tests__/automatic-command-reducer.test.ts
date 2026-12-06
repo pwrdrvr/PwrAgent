@@ -8,6 +8,7 @@ import {
   AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES,
   AutomaticCommandTokenMiser,
   buildAutomaticCommandWrapper,
+  buildAutomaticHelperInput,
   buildDeterministicCommandDigest,
   classifyAutomaticCommandEligibility,
   isInspectionCommand,
@@ -1541,5 +1542,166 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(reducer.activeSlotCount).toBe(0);
     // Only the 2 auto-mode PostToolUse reductions exist in the store; wrapped call was not double-reduced.
     expect(await store.listMetadata("t-auto")).toHaveLength(2);
+
+    // 5. Structured Bash outputs are skipped, and redelivered PostToolUse events
+    //    (both auto-mode and previously wrapped slots) are strict no-ops.
+    const structuredRes = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node structured.mjs" },
+        tool_response: {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          structuredContent: [{ type: "text", text: "structured payload" }],
+        },
+        tool_use_id: "tu-auto-structured",
+      },
+      "tu-auto-structured",
+      { signal: new AbortController().signal },
+    );
+    expect(structuredRes).toEqual({});
+
+    const dupAutoPost = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node --test noisy.test.mjs" },
+        tool_response: { stdout: noisyStdout, stderr: "", interrupted: false },
+        tool_use_id: "tu-auto-1",
+      },
+      "tu-auto-1",
+      { signal: new AbortController().signal },
+    );
+    expect(dupAutoPost).toEqual({});
+
+    const dupWrappedPost = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node --test noisy.test.mjs" },
+        tool_response: { stdout: noisyStdout, stderr: "", interrupted: false },
+        tool_use_id: "tu-full-1",
+      },
+      "tu-full-1",
+      { signal: new AbortController().signal },
+    );
+    expect(dupWrappedPost).toEqual({});
+    expect(await store.listMetadata("t-auto")).toHaveLength(2);
+  });
+
+  it("aborts in-flight PostToolUse reduction on endTurn/close without committing stale metadata and preserves >1MiB head+tail UTF-8", async () => {
+    const dir = await makeTempDir("tm-post-mbt-reg-");
+    const store = new TestTokenMiserStore(dir);
+    let aborted = false;
+    let standaloneCalls = 0;
+    let releaseHelper!: () => void;
+    let markHelperStarted!: () => void;
+    const helperStarted = new Promise<void>((resolve) => { markHelperStarted = resolve; });
+
+    const raceReducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "slow-fixture",
+        label: "slow fixture helper",
+        enrich: async () => undefined,
+        evaluateAutomatic: async (_evidence, signal) => {
+          signal.addEventListener("abort", () => { aborted = true; });
+          markHelperStarted();
+          await new Promise<void>((resolve) => { releaseHelper = resolve; });
+          return {
+            action: "summarize",
+            summary: "Summary: arrived after endTurn",
+            scores: { miss: 0, summary: 0.9, noise: 0.9 },
+            helperUsage: {
+              model: "gpt-6-luna",
+              tokenUsage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+            },
+            recordStandaloneUsage: async () => { standaloneCalls += 1; },
+          };
+        },
+      }),
+    });
+    cleanups.push(() => raceReducer.close());
+
+    store.startTurn("t-post-race", "turn-1", "claude");
+    const noisy = "ok line padding 0123456789abcdef\n".repeat(300);
+    const inFlight = raceReducer.reducePostToolUseOutput({
+      backend: "claude",
+      threadId: "t-post-race",
+      turnId: "turn-1",
+      toolUseId: "tu-post-race",
+      toolName: "Bash",
+      commandLabel: "pnpm test",
+      output: noisy,
+    });
+    await helperStarted;
+    await raceReducer.endTurn("claude", "t-post-race", "turn-1");
+    releaseHelper();
+
+    expect(await inFlight).toBeUndefined();
+    expect(aborted).toBe(true);
+    expect(await store.listMetadata("t-post-race")).toEqual([]);
+    expect(standaloneCalls).toBe(1);
+
+    // Oversized (>1MiB) CJK/Arabic/emoji PostToolUse output preserves both head and tail
+    // in TokenMiserStore without U+FFFD and formats helper summaries in bounded space.
+    const bigReducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "fast-fixture",
+        label: "fast fixture helper",
+        enrich: async () => undefined,
+        evaluateAutomatic: async (evidence) => ({
+          action: "summarize",
+          summary: `Summary: helper saw tail=${evidence.helperInput?.includes("TAIL_SENTINEL_1300KB") === true}`,
+          scores: { miss: 0, summary: 0.9, noise: 0.9 },
+        }),
+      }),
+    });
+    cleanups.push(() => bigReducer.close());
+
+    store.startTurn("t-post-big", "turn-1", "claude");
+    const cjkLine = "日本語العربية👨‍👩‍👧‍👦𠮷 noisy warning padding 0123456789\n";
+    const repeats = Math.ceil(1_300_000 / Buffer.byteLength(cjkLine, "utf8"));
+    const hugeOutput = `HEAD_SENTINEL_1300KB\n${cjkLine.repeat(repeats)}AssertionError: TAIL_SENTINEL_1300KB\n`;
+    const reduced = await bigReducer.reducePostToolUseOutput({
+      backend: "claude",
+      threadId: "t-post-big",
+      turnId: "turn-1",
+      toolUseId: "tu-post-big",
+      toolName: "Bash",
+      commandLabel: "node big-cjk.mjs",
+      output: hugeOutput,
+    });
+    expect(reduced).toBeDefined();
+    expect(reduced).toContain("helper saw tail=true");
+    expect(reduced).toContain("TAIL_SENTINEL_1300KB");
+    const handle = reduced!.match(/Output reference: (o\d+) \(/)![1]!;
+    const stored = await store.readAll({ objectId: handle, threadId: "t-post-big", backend: "claude" });
+    expect(stored).toBeDefined();
+    expect(stored!.text.includes("\uFFFD")).toBe(false);
+    expect(stored!.text).toContain("HEAD_SENTINEL_1300KB");
+    expect(stored!.text).toContain("TAIL_SENTINEL_1300KB");
+
+    // buildAutomaticHelperInput keeps ANSI-heavy inputs under maxBytes whole without duplicating content.
+    const ansiDense = "\u001b[33m\u001b[1mA\u001b[0m".repeat(120);
+    const cleanedDense = buildAutomaticHelperInput({ output: ansiDense, maxBytes: 1_000 });
+    expect(cleanedDense).toBe("A".repeat(120));
   });
 });

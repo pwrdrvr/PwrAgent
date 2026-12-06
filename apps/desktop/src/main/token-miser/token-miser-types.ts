@@ -331,7 +331,9 @@ export function takeUtf8Prefix(text: string, maxBytes: number): string {
   if (maxBytes <= 0 || text.length === 0) {
     return "";
   }
-  if (utf8ByteLength(text) <= maxBytes) {
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so text.length > maxBytes
+  // guarantees utf8ByteLength(text) > maxBytes without scanning the whole string.
+  if (text.length <= maxBytes && utf8ByteLength(text) <= maxBytes) {
     return text;
   }
   let bytes = 0;
@@ -364,6 +366,44 @@ export function takeUtf8Prefix(text: string, maxBytes: number): string {
     i += step;
   }
   return text.slice(0, i);
+}
+
+export function takeUtf8Suffix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) {
+    return "";
+  }
+  if (text.length <= maxBytes && utf8ByteLength(text) <= maxBytes) {
+    return text;
+  }
+  let bytes = 0;
+  let i = text.length;
+  while (i > 0) {
+    const code = text.charCodeAt(i - 1);
+    let charBytes: number;
+    let step = 1;
+    if (code <= 0x7f) {
+      charBytes = 1;
+    } else if (code <= 0x7ff) {
+      charBytes = 2;
+    } else if (code >= 0xdc00 && code <= 0xdfff && i - 2 >= 0) {
+      const prev = text.charCodeAt(i - 2);
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        charBytes = 4;
+        step = 2;
+      } else {
+        // Lone low surrogate encodes as U+FFFD (3 UTF-8 bytes).
+        charBytes = 3;
+      }
+    } else {
+      charBytes = 3;
+    }
+    if (bytes + charBytes > maxBytes) {
+      break;
+    }
+    bytes += charBytes;
+    i -= step;
+  }
+  return text.slice(i);
 }
 
 export function serializeToolResponse(value: unknown): string {

@@ -63,11 +63,15 @@ function isNonReducibleBashResponse(response: unknown, extractedOutput: string):
     persistedOutputPath?: unknown;
     persistedOutputSize?: unknown;
     rawOutputPath?: unknown;
+    structuredContent?: unknown;
   };
   if (record.isImage === true) {
     return true;
   }
   if (typeof record.backgroundTaskId === "string" && record.backgroundTaskId.length > 0) {
+    return true;
+  }
+  if (Array.isArray(record.structuredContent) && record.structuredContent.length > 0) {
     return true;
   }
   // If Claude Code already persisted the full output to disk or inline output
@@ -170,6 +174,7 @@ export function claudeTokenMiserHooks(
   }
   const wrappedBashToolUseIds = new Set<string>();
   const autoSkippedBashToolUseIds = new Set<string>();
+  const settledPostToolUseIds = new Set<string>();
   return {
     PreToolUse: [{
       matcher: "Bash",
@@ -182,6 +187,7 @@ export function claudeTokenMiserHooks(
         if (!command.trim() || !input.tool_use_id) {
           return {};
         }
+        settledPostToolUseIds.delete(input.tool_use_id);
         if (isClaudeAutoPermissionMode(handler, input)) {
           rememberBoundedId(autoSkippedBashToolUseIds, input.tool_use_id);
           return {};
@@ -212,6 +218,13 @@ export function claudeTokenMiserHooks(
         if (input.hook_event_name !== "PostToolUse" || !input.tool_use_id) {
           return {};
         }
+        if (input.tool_name !== "Bash" && !CLAUDE_POST_TOOL_REDUCIBLE_TOOLS.has(input.tool_name)) {
+          return {};
+        }
+        if (settledPostToolUseIds.has(input.tool_use_id)) {
+          return {};
+        }
+        rememberBoundedId(settledPostToolUseIds, input.tool_use_id);
         if (input.tool_name === "Bash") {
           const output = extractBashResponseText(input.tool_response);
           const wasWrapped = wrappedBashToolUseIds.delete(input.tool_use_id)
@@ -320,6 +333,7 @@ export function claudeTokenMiserHooks(
         }
         wrappedBashToolUseIds.delete(input.tool_use_id);
         autoSkippedBashToolUseIds.delete(input.tool_use_id);
+        rememberBoundedId(settledPostToolUseIds, input.tool_use_id);
         await handler.confirmBashCompletion({
           toolUseId: input.tool_use_id,
           output: typeof input.error === "string" ? input.error : "",

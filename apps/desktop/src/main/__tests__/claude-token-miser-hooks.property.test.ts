@@ -16,9 +16,10 @@ type Step = {
     | "bashObjectPersisted"
     | "bashObjectRawPath"
     | "bashObjectTruncatedSize"
+    | "bashStructuredContent"
     | "bashImage"
     | "bashBackground";
-  outcome: "post" | "failure";
+  outcome: "post" | "postDuplicate" | "failure";
   oversizedOutput: boolean;
 };
 
@@ -36,10 +37,11 @@ const stepArb: fc.Arbitrary<Step> = fc.record({
     "bashObjectPersisted",
     "bashObjectRawPath",
     "bashObjectTruncatedSize",
+    "bashStructuredContent",
     "bashImage",
     "bashBackground",
   ),
-  outcome: fc.constantFrom("post", "failure"),
+  outcome: fc.constantFrom("post", "postDuplicate", "failure"),
   oversizedOutput: fc.boolean(),
 });
 
@@ -192,6 +194,13 @@ describe("claudeTokenMiserHooks permission-mode invariants", () => {
                     interrupted: false,
                     persistedOutputSize: Buffer.byteLength(rawText, "utf8") + 10_000,
                   };
+                case "bashStructuredContent":
+                  return {
+                    stdout: rawText,
+                    stderr: "",
+                    interrupted: false,
+                    structuredContent: [{ type: "text", text: "structured" }],
+                  };
                 case "bashImage":
                   return { stdout: rawText, stderr: "", interrupted: false, isImage: true };
                 case "bashBackground":
@@ -222,6 +231,35 @@ describe("claudeTokenMiserHooks permission-mode invariants", () => {
             }).hookSpecificOutput;
 
             expect(activeSlots.has(toolUseId)).toBe(false);
+
+            // Redelivered PostToolUse for the same toolUseId must always be a no-op,
+            // even if permissionMode switches to auto before the duplicate arrives.
+            if (step.outcome === "postDuplicate") {
+              const reduceAfterFirst = reduceCalls;
+              const confirmAfterFirst = confirmCalls;
+              liveMode = "auto";
+              const dupResult = await postHook(
+                {
+                  hook_event_name: "PostToolUse",
+                  session_id: "s-prop",
+                  transcript_path: "/tmp/t",
+                  cwd: "/tmp",
+                  permission_mode: "auto",
+                  tool_name: "Bash",
+                  tool_input: {
+                    command,
+                    ...(step.runInBackground ? { run_in_background: true } : {}),
+                  },
+                  tool_response: toolResponse,
+                  tool_use_id: toolUseId,
+                },
+                toolUseId,
+                { signal: new AbortController().signal },
+              );
+              expect(dupResult).toEqual({});
+              expect(reduceCalls).toBe(reduceAfterFirst);
+              expect(confirmCalls).toBe(confirmAfterFirst);
+            }
 
             if (expectedWrapped) {
               // Wrapped commands must confirm their PreToolUse slot and NEVER double-reduce.
