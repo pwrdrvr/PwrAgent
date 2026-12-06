@@ -7792,6 +7792,12 @@
   cursor: progress;
 }
 
+/* Outranks the list's `> button:hover` highlight: a row that ignores clicks
+   should not light up like one that takes them. */
+.factory-scope-menu__list > .factory-scope-row--track[aria-disabled="true"]:hover {
+  background: none;
+}
+
 .factory-scope-row--track[aria-disabled="true"] .factory-scope-row__box--track {
   opacity: 0.55;
 }
