@@ -1129,4 +1129,89 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(stored).toHaveLength(1);
     expect(stored[0]?.disposition).toBe("summarized");
   });
+
+  it("reduces Claude Glob and default Grep (files_with_matches) filenames[] responses in PostToolUse", async () => {
+    const dir = await makeTempDir("tm-claude-glob-grep-");
+    const store = new TestTokenMiserStore(dir);
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+    });
+    cleanups.push(() => reducer.close());
+
+    const hooks = claudeTokenMiserHooks({
+      prepareBashCommand: async () => undefined,
+      confirmBashCompletion: async () => undefined,
+      reducePostToolUseOutput: async (params) => reducer.reducePostToolUseOutput({
+        backend: "claude",
+        threadId: "t-claude-glob",
+        turnId: "turn-1",
+        ...params,
+      }),
+    });
+    const postHook = hooks.PostToolUse?.[0]?.hooks[0];
+    expect(postHook).toBeDefined();
+
+    const filenames = Array.from(
+      { length: 220 },
+      (_, idx) => `apps/desktop/src/renderer/src/features/example-feature-${idx}/Component_${idx}.tsx`,
+    );
+    expect(Buffer.byteLength(filenames.join("\n"), "utf8")).toBeGreaterThan(5_000);
+
+    // 1. Glob returns GlobOutput ({ filenames, numFiles, durationMs, truncated }) without `content`.
+    const globResult = await postHook!(
+      {
+        hook_event_name: "PostToolUse",
+        tool_name: "Glob",
+        tool_use_id: "toolu_glob_1",
+        tool_input: { pattern: "**/*.tsx", path: "apps/desktop" },
+        tool_response: {
+          durationMs: 12,
+          numFiles: filenames.length,
+          filenames,
+          truncated: false,
+        },
+        session_id: "sess-1",
+        transcript_path: "/tmp/t.jsonl",
+        cwd: dir,
+      } as never,
+      "toolu_glob_1",
+      { signal: new AbortController().signal },
+    );
+    const globUpdated = (globResult as {
+      hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[]; numFiles?: number } };
+    }).hookSpecificOutput?.updatedToolOutput;
+    expect(globUpdated?.filenames).toHaveLength(1);
+    expect(globUpdated?.filenames?.[0]).toContain("Output reference:");
+    expect(globUpdated?.numFiles).toBe(filenames.length);
+
+    // 2. Grep in default files_with_matches mode returns GrepOutput without `content`.
+    const grepResult = await postHook!(
+      {
+        hook_event_name: "PostToolUse",
+        tool_name: "Grep",
+        tool_use_id: "toolu_grep_1",
+        tool_input: { pattern: "useEffect", path: "apps/desktop" },
+        tool_response: {
+          mode: "files_with_matches",
+          numFiles: filenames.length,
+          filenames,
+        },
+        session_id: "sess-1",
+        transcript_path: "/tmp/t.jsonl",
+        cwd: dir,
+      } as never,
+      "toolu_grep_1",
+      { signal: new AbortController().signal },
+    );
+    const grepUpdated = (grepResult as {
+      hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[]; mode?: string } };
+    }).hookSpecificOutput?.updatedToolOutput;
+    expect(grepUpdated?.filenames).toHaveLength(1);
+    expect(grepUpdated?.filenames?.[0]).toContain("Output reference:");
+    expect(grepUpdated?.mode).toBe("files_with_matches");
+
+    const stored = await store.listMetadata("t-claude-glob");
+    expect(stored.map((entry) => entry.toolName).sort()).toEqual(["Glob", "Grep"]);
+  });
 });

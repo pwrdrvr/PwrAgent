@@ -151,6 +151,27 @@ export function claudeTokenMiserHooks(
                 }
               : {};
           }
+          if (Array.isArray(record.filenames)) {
+            const filenames = record.filenames.filter(
+              (entry): entry is string => typeof entry === "string",
+            );
+            if (filenames.length > 0) {
+              const reduced = await handler.reducePostToolUseOutput({
+                toolUseId: input.tool_use_id,
+                toolName: input.tool_name,
+                commandLabel: buildPostToolCommandLabel(input.tool_name, input.tool_input),
+                output: filenames.join("\n"),
+              }).catch(() => undefined);
+              return reduced
+                ? {
+                    hookSpecificOutput: {
+                      hookEventName: "PostToolUse",
+                      updatedToolOutput: { ...record, filenames: [reduced] },
+                    },
+                  }
+                : {};
+            }
+          }
         }
         return {};
       }],
