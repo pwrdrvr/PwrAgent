@@ -265,7 +265,7 @@ it("excludes subthread and peer launchpad keys from listFactoryProjects", async 
   const store = new SqliteOverlayStore(db);
   setDesktopOverlayStoreForTests(store);
   resetAppServerServiceForTests();
-  const folder = path.join(tmpdir(), "factory-real-dir");
+  const folder = await mkdtemp(path.join(tmpdir(), "factory-non-dir-repo-"));
   const realKey = `directory:${folder}`;
   const baseLaunchpad = {
     directoryKind: "directory" as const, directoryLabel: "PwrAgnt", directoryPath: folder,
@@ -273,14 +273,20 @@ it("excludes subthread and peer launchpad keys from listFactoryProjects", async 
     prompt: "", createdAt: 1, updatedAt: 1,
   };
   try {
+    await runGitCommand(folder, ["init", "--template=", "-b", "main"]);
+    await runGitCommand(folder, ["remote", "add", "origin", "https://github.com/pwrdrvr/PwrAgent.git"]);
     await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: realKey, registeredAt: 1 });
     await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: "subthread:codex:t1:same-worktree" });
-    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: `peer:pwr_peer:${realKey}` });
+    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: `peer:pwr_peer:${realKey}`, registeredAt: 1 });
     const options = await appServerService.listFactoryProjects(true);
-    expect(options.map((row) => row.key)).toEqual([realKey]);
+    expect(options.map((row) => ({ key: row.key, origin: row.origin }))).toEqual([
+      { key: realKey, origin: { owner: "pwrdrvr", repository: "PwrAgent" } },
+    ]);
+    expect((await appServerService.listFactoryProjects()).map((row) => row.key)).toEqual([realKey]);
   } finally {
     db.close();
     removeTempStateDbDir(fixture.tempDir);
+    await rm(folder, { recursive: true, force: true });
   }
 });
 
