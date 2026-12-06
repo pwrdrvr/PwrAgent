@@ -61,22 +61,29 @@ type LaunchRecord = {
 
 function recordStackCheckoutLaunches() {
   const records: LaunchRecord[] = [];
+  const allRecords: LaunchRecord[] = [];
   const original = gitExecutable.runGitCommand;
   const spy = vi.spyOn(gitExecutable, "runGitCommand");
   spy.mockImplementation(async (cwd, args, options, schedule) => {
-    if (options?.purpose === "stack-checkout" && options?.stackCheckoutSource === "sidebar") {
-      records.push({
+    if (options?.purpose === "stack-checkout") {
+      const record: LaunchRecord = {
         cwd,
         verb: args[0] ?? "",
         operation: options.stackCheckoutOperation ?? "discovery",
         pathClass: options.checkoutPathClass ?? "unclassified",
-      });
+      };
+      allRecords.push(record);
+      if (options.stackCheckoutSource === "sidebar") records.push(record);
     }
     return await original(cwd, args, options, schedule);
   });
   return {
     records,
-    clear: () => { records.length = 0; },
+    allRecords,
+    clear: () => {
+      records.length = 0;
+      allRecords.length = 0;
+    },
     restore: () => { spy.mockRestore(); },
   };
 }
@@ -555,6 +562,261 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     expect(obs.claimBackgroundTtlRevalidation("cwd:5", 4, 1)).toBe(false);
   });
 
+  type ModelStep =
+    | { kind: "sidebarAll" }
+    | { kind: "sidebarSubset" }
+    | { kind: "selectedDetail" }
+    | { kind: "advance"; ms: number }
+    | { kind: "touchRepoConfig"; repoIndex: number }
+    | { kind: "toggleTargetBroken" };
+
+  type FleetFixture = Awaited<ReturnType<typeof createMultiRepoFleet>>;
+
+  async function replaySidebarModel(
+    fleet: FleetFixture,
+    mode: "declined" | "accepted",
+    budget: number,
+    steps: readonly ModelStep[],
+  ): Promise<void> {
+    const targetCfg = path.join(fleet.home, ".gitconfig-topic");
+    const globalCfg = path.join(fleet.home, ".gitconfig");
+    const subsetRows = fleet.repos.flatMap((repo) => repo.rows.slice(0, 3));
+
+    let targetBroken = false;
+    await writeFile(targetCfg, "[user]\n\temail = topic@example.invalid\n");
+    await writeFile(
+      globalCfg,
+      mode === "declined"
+        ? `[includeIf "onbranch:topic"]\n\tpath = ${gitConfigPath(targetCfg)}\n`
+        : '[includeIf "gitdir:~/unrelated/"]\n\tpath = ~/.gitconfig-topic\n',
+    );
+
+    let now = 1_000;
+    let configEditCounter = 0;
+    const warnings: Record<string, unknown>[] = [];
+    const launchBudget = new SidebarCheckoutLaunchBudget(32, 2_000, () => now, (details) => {
+      warnings.push(details);
+    });
+    const reader = new StackReader(() => now, budget);
+    const recorder = recordStackCheckoutLaunches();
+
+    type CacheEntryState = { expiresAt: number; invalidated: boolean; kind: "roster" | "primary" | "wt" };
+    const entries = new Map<string, CacheEntryState>();
+    const repoIndexForCwd = (cwd: string) =>
+      fleet.repos.findIndex((repo) => repo.primary === cwd || repo.worktrees.includes(cwd));
+
+    const applyObservedLaunches = (launched: readonly LaunchRecord[], isWidePass: boolean) => {
+      const refreshed = new Set<string>();
+      for (const record of launched) {
+        const repoIdx = repoIndexForCwd(record.cwd);
+        if (repoIdx < 0) continue;
+        const repo = fleet.repos[repoIdx]!;
+        if ((mode === "declined" && record.operation === "roster-config")
+          || (mode === "accepted" && record.operation === "roster-list")) {
+          if (isWidePass && !targetBroken) refreshed.add(`roster:${repoIdx}`);
+        } else if (record.operation === "discovery") {
+          if (record.cwd === repo.primary) {
+            refreshed.add(`primary:${repoIdx}`);
+          } else if (mode === "declined") {
+            const wtKey = `wt:${record.cwd}`;
+            const rosterEntry = entries.get(`roster:${repoIdx}`)!;
+            if (isWidePass && !targetBroken) {
+              refreshed.add(wtKey);
+            } else if (!isWidePass) {
+              // Narrow passes cannot reuse an invalidated or TTL-expired roster witness;
+              // any worktree they rewrite will mismatch the next wide pass.
+              if (targetBroken || rosterEntry.invalidated || rosterEntry.expiresAt <= now) {
+                entries.get(wtKey)!.invalidated = true;
+              } else {
+                refreshed.add(wtKey);
+              }
+            }
+          }
+        }
+      }
+      for (const key of refreshed) {
+        const entry = entries.get(key)!;
+        entry.expiresAt = now + 30_000;
+        entry.invalidated = false;
+      }
+      if (isWidePass && !targetBroken) {
+        for (const [key, entry] of entries) {
+          if (!refreshed.has(key)) entry.invalidated = false;
+        }
+      }
+    };
+
+    try {
+      await reader.read(
+        fleet.allRows,
+        [],
+        undefined,
+        undefined,
+        new StackReadObservation({}, { source: "owner-navigation" }),
+      );
+
+      for (let r = 0; r < fleet.repos.length; r++) {
+        entries.set(`roster:${r}`, { expiresAt: now + 30_000, invalidated: false, kind: "roster" });
+        entries.set(`primary:${r}`, { expiresAt: now + 30_000, invalidated: false, kind: "primary" });
+        if (mode === "declined") {
+          for (const wt of fleet.repos[r]!.worktrees) {
+            entries.set(`wt:${wt}`, { expiresAt: now + 30_000, invalidated: false, kind: "wt" });
+          }
+        }
+      }
+
+      for (const step of steps) {
+        if (step.kind === "advance") {
+          now += step.ms;
+          continue;
+        }
+        if (step.kind === "touchRepoConfig") {
+          configEditCounter += 1;
+          const repoIdx = step.repoIndex % fleet.repos.length;
+          const repo = fleet.repos[repoIdx]!;
+          git(repo.primary, "config", "branch.wt-1.description", `desc-${configEditCounter}`);
+          entries.get(`roster:${repoIdx}`)!.invalidated = true;
+          entries.get(`primary:${repoIdx}`)!.invalidated = true;
+          continue;
+        }
+        if (step.kind === "toggleTargetBroken") {
+          targetBroken = !targetBroken;
+          await writeFile(
+            targetCfg,
+            targetBroken ? "[broken config\n" : "[user]\n\temail = topic@example.invalid\n",
+          );
+          for (const entry of entries.values()) {
+            if (entry.kind === "roster" || entry.kind === "wt") entry.invalidated = true;
+          }
+          continue;
+        }
+        if (step.kind === "sidebarSubset") {
+          recorder.clear();
+          await reader.read(
+            subsetRows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation({}, { source: "sidebar", backend: "codex" }),
+          );
+          applyObservedLaunches(recorder.allRecords, false);
+          continue;
+        }
+        if (step.kind === "selectedDetail") {
+          recorder.clear();
+          await reader.read(
+            subsetRows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation(
+              { priority: () => PR_METADATA_PRIORITY.selected },
+              { source: "selected-detail" },
+            ),
+          );
+          applyObservedLaunches(recorder.allRecords, false);
+          continue;
+        }
+
+        recorder.clear();
+        const result = await reader.read(
+          fleet.allRows,
+          [],
+          undefined,
+          undefined,
+          new StackReadObservation({}, { source: "sidebar", backend: "all" }),
+        );
+        const counts = summarizeRecords(recorder.records);
+        const expectedBound = mode === "declined" && targetBroken ? undefined : "codex:repo-0-wt-0";
+        expect(result.stacks[0]?.layers[0]?.thread?.key).toBe(expectedBound);
+
+        for (const record of recorder.records) {
+          await launchBudget.run(
+            record.operation,
+            undefined,
+            async (started) => { started(); },
+            { id: 1, backend: "all" },
+            undefined,
+            { cwd: record.cwd, pathClass: record.pathClass },
+          );
+        }
+
+        if (targetBroken) {
+          // Syntactically broken included config intentionally fails closed (cannot witness
+          // or cache config state), while still remaining bounded under the launch circuit.
+          const maxBroken = mode === "declined"
+            ? fleet.allRows.length + fleet.repos.length
+            : fleet.repos.length * 4 + fleet.repos.length;
+          expect(counts.total).toBeLessThanOrEqual(maxBroken);
+          applyObservedLaunches(recorder.allRecords, true);
+        } else {
+          let invalidatedMax = 0;
+          let ttlExpiredCount = 0;
+          for (const entry of entries.values()) {
+            if (entry.invalidated) {
+              invalidatedMax += entry.kind === "roster" && mode === "accepted" ? 3 : 1;
+            } else if (entry.expiresAt <= now) {
+              ttlExpiredCount += 1;
+            }
+          }
+          if (invalidatedMax === 0 && ttlExpiredCount === 0) {
+            expect(counts.total).toBe(0);
+          } else if (invalidatedMax === 0) {
+            expect(counts.total).toBeLessThanOrEqual(budget);
+          } else {
+            expect(counts.total).toBeLessThanOrEqual(invalidatedMax + (ttlExpiredCount > 0 ? budget : 0));
+          }
+          applyObservedLaunches(recorder.allRecords, true);
+        }
+        expect(warnings).toEqual([]);
+      }
+    } finally {
+      recorder.restore();
+    }
+  }
+
+  // Pinned model regressions: split TTL advances across a warm hit, multi-pass TTL
+  // rotation, and repeated observations across syntactically broken included config
+  // followed by recovery (in both declined and accepted modes).
+  it("models split TTL advances, multi-pass rotation, and broken-config fail-closed recovery accurately", async () => {
+    const restoreEnv = isolateProcessGitEnvironment();
+    onTestFinished(() => restoreEnv());
+
+    const fleet = await createMultiRepoFleet(1, 5);
+    onTestFinished(fleet.cleanup);
+
+    vi.stubEnv("HOME", fleet.home);
+    vi.stubEnv("USERPROFILE", fleet.home);
+    vi.stubEnv("XDG_CONFIG_HOME", fleet.xdg);
+
+    await replaySidebarModel(fleet, "declined", 4, [
+      { kind: "advance", ms: 15_000 },
+      { kind: "sidebarAll" },
+      { kind: "advance", ms: 15_000 },
+      { kind: "sidebarAll" },
+    ]);
+    await replaySidebarModel(fleet, "declined", 4, [
+      { kind: "advance", ms: 31_000 },
+      { kind: "sidebarAll" },
+      { kind: "sidebarAll" },
+      { kind: "sidebarAll" },
+      { kind: "sidebarAll" },
+    ]);
+    // Exact CI counterexample: repeated sidebarAll while included config is syntactically
+    // broken fails closed, then returns to 0 warm launches once config is restored.
+    for (const mode of ["declined", "accepted"] as const) {
+      await replaySidebarModel(fleet, mode, 4, [
+        { kind: "toggleTargetBroken" },
+        { kind: "sidebarAll" },
+        { kind: "sidebarAll" },
+        { kind: "toggleTargetBroken" },
+        { kind: "sidebarSubset" },
+        { kind: "sidebarAll" },
+        { kind: "sidebarAll" },
+      ]);
+    }
+  });
+
   // Scaling & MBT state-machine property: models repeated warm sidebar observations
   // across multi-repo fleets (accepted & declined rosters, TTL waves, subset flips,
   // harmless .git/config updates, and live config edits) while asserting
@@ -570,19 +832,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     vi.stubEnv("USERPROFILE", fleet.home);
     vi.stubEnv("XDG_CONFIG_HOME", fleet.xdg);
 
-    const targetCfg = path.join(fleet.home, ".gitconfig-topic");
-    const globalCfg = path.join(fleet.home, ".gitconfig");
-    const subsetRows = fleet.repos.flatMap((repo) => repo.rows.slice(0, 3));
-
-    type Step =
-      | { kind: "sidebarAll" }
-      | { kind: "sidebarSubset" }
-      | { kind: "selectedDetail" }
-      | { kind: "advance"; ms: number }
-      | { kind: "touchRepoConfig"; repoIndex: number }
-      | { kind: "toggleTargetBroken" };
-
-    const stepArb: fc.Arbitrary<Step> = fc.oneof(
+    const stepArb: fc.Arbitrary<ModelStep> = fc.oneof(
       fc.constant({ kind: "sidebarAll" as const }),
       fc.constant({ kind: "sidebarSubset" as const }),
       fc.constant({ kind: "selectedDetail" as const }),
@@ -597,187 +847,11 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       fc.array(stepArb, { minLength: 5, maxLength: 8, size: "max" }),
     );
 
-    const replay = async ([mode, budget, steps]: [
-      "declined" | "accepted",
-      number,
-      Step[],
-    ]) => {
-      let targetBroken = false;
-      await writeFile(targetCfg, "[user]\n\temail = topic@example.invalid\n");
-      await writeFile(
-        globalCfg,
-        mode === "declined"
-          ? `[includeIf "onbranch:topic"]\n\tpath = ${gitConfigPath(targetCfg)}\n`
-          : '[includeIf "gitdir:~/unrelated/"]\n\tpath = ~/.gitconfig-topic\n',
-      );
-
-      let now = 1_000;
-      let configEditCounter = 0;
-      const warnings: Record<string, unknown>[] = [];
-      const launchBudget = new SidebarCheckoutLaunchBudget(32, 2_000, () => now, (details) => {
-        warnings.push(details);
-      });
-      const reader = new StackReader(() => now, budget);
-      const recorder = recordStackCheckoutLaunches();
-
-      try {
-        await reader.read(
-          fleet.allRows,
-          [],
-          undefined,
-          undefined,
-          new StackReadObservation({}, { source: "owner-navigation" }),
-        );
-
-        let touchedReposSinceLastAll = 0;
-        let globalConfigChangedSinceLastAll = false;
-        let narrowAfterInvalidation = false;
-        // Track actual TTL-bearing entries so split advances (`15s -> read -> 15s`)
-        // and multi-pass TTL rotations model real cache expiration accurately.
-        const totalTtlEntries = mode === "declined"
-          ? fleet.repos.length + fleet.repos.reduce((sum, repo) => sum + repo.worktrees.length, 0)
-          : fleet.repos.length;
-        const ttlExpiries = Array.from({ length: totalTtlEntries }, () => now + 30_000);
-        const advanceOldestExpired = (count: number, nextExpiry: number) => {
-          let remaining = count;
-          for (let index = 0; index < ttlExpiries.length && remaining > 0; index++) {
-            if (ttlExpiries[index]! <= now) {
-              ttlExpiries[index] = nextExpiry;
-              remaining -= 1;
-            }
-          }
-          ttlExpiries.sort((a, b) => a - b);
-        };
-
-        for (const step of steps) {
-          if (step.kind === "advance") {
-            now += step.ms;
-            continue;
-          }
-          if (step.kind === "touchRepoConfig") {
-            configEditCounter += 1;
-            const repo = fleet.repos[step.repoIndex]!;
-            git(repo.primary, "config", "branch.wt-1.description", `desc-${configEditCounter}`);
-            touchedReposSinceLastAll = Math.min(fleet.repos.length, touchedReposSinceLastAll + 1);
-            continue;
-          }
-          if (step.kind === "toggleTargetBroken") {
-            targetBroken = !targetBroken;
-            await writeFile(
-              targetCfg,
-              targetBroken ? "[broken config\n" : "[user]\n\temail = topic@example.invalid\n",
-            );
-            globalConfigChangedSinceLastAll = true;
-            continue;
-          }
-          if (step.kind === "sidebarSubset") {
-            if (ttlExpiries.some((expiry) => expiry <= now) || touchedReposSinceLastAll > 0 || globalConfigChangedSinceLastAll) {
-              narrowAfterInvalidation = true;
-            }
-            recorder.clear();
-            await reader.read(
-              subsetRows,
-              [],
-              undefined,
-              undefined,
-              new StackReadObservation({}, { source: "sidebar", backend: "codex" }),
-            );
-            continue;
-          }
-          if (step.kind === "selectedDetail") {
-            if (ttlExpiries.some((expiry) => expiry <= now) || touchedReposSinceLastAll > 0 || globalConfigChangedSinceLastAll) {
-              narrowAfterInvalidation = true;
-            }
-            await reader.read(
-              subsetRows,
-              [],
-              undefined,
-              undefined,
-              new StackReadObservation(
-                { priority: () => PR_METADATA_PRIORITY.selected },
-                { source: "selected-detail" },
-              ),
-            );
-            continue;
-          }
-
-          recorder.clear();
-          const result = await reader.read(
-            fleet.allRows,
-            [],
-            undefined,
-            undefined,
-            new StackReadObservation({}, { source: "sidebar", backend: "all" }),
-          );
-          const counts = summarizeRecords(recorder.records);
-          const expectedBound = mode === "declined" && targetBroken ? undefined : "codex:repo-0-wt-0";
-          expect(result.stacks[0]?.layers[0]?.thread?.key).toBe(expectedBound);
-
-          for (const record of recorder.records) {
-            await launchBudget.run(
-              record.operation,
-              undefined,
-              async (started) => { started(); },
-              { id: 1, backend: "all" },
-              undefined,
-              { cwd: record.cwd, pathClass: record.pathClass },
-            );
-          }
-
-          const expiredCount = ttlExpiries.filter((expiry) => expiry <= now).length;
-          if (!globalConfigChangedSinceLastAll && touchedReposSinceLastAll === 0 && !narrowAfterInvalidation) {
-            if (expiredCount === 0) {
-              expect(counts.total).toBe(0);
-            } else {
-              expect(counts.total).toBeLessThanOrEqual(budget);
-              const refreshed = mode === "accepted" ? counts.rosterList : counts.total;
-              advanceOldestExpired(refreshed, now + 30_000);
-            }
-          } else if (!globalConfigChangedSinceLastAll) {
-            const maxExtra = touchedReposSinceLastAll * 4 + (narrowAfterInvalidation ? subsetRows.length : 0);
-            expect(counts.total).toBeLessThanOrEqual(maxExtra + budget);
-            const refreshed = mode === "accepted" ? counts.rosterList : counts.total;
-            advanceOldestExpired(refreshed, now + 30_000);
-          } else {
-            ttlExpiries.fill(now + 30_000);
-          }
-          expect(warnings).toEqual([]);
-
-          touchedReposSinceLastAll = 0;
-          globalConfigChangedSinceLastAll = false;
-          narrowAfterInvalidation = false;
-        }
-      } finally {
-        recorder.restore();
-      }
-    };
-
-    // Pinned Finding 4 regressions: split advances across a warm hit and
-    // back-to-back multi-pass TTL rotation in declined mode must both model cleanly.
-    await replay([
-      "declined",
-      4,
-      [
-        { kind: "advance", ms: 15_000 },
-        { kind: "sidebarAll" },
-        { kind: "advance", ms: 15_000 },
-        { kind: "sidebarAll" },
-      ],
-    ]);
-    await replay([
-      "declined",
-      4,
-      [
-        { kind: "advance", ms: 31_000 },
-        { kind: "sidebarAll" },
-        { kind: "sidebarAll" },
-        { kind: "sidebarAll" },
-        { kind: "sidebarAll" },
-      ],
-    ]);
-
-    await fc.assert(fc.asyncProperty(scenarioArb, replay), {
-      numRuns: 3,
-    });
+    await fc.assert(
+      fc.asyncProperty(scenarioArb, async ([mode, budget, steps]) => {
+        await replaySidebarModel(fleet, mode, budget, steps);
+      }),
+      { numRuns: 3 },
+    );
   });
 });
