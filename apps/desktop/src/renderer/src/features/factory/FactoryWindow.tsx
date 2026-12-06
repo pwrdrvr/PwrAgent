@@ -956,7 +956,7 @@ function FactoryWorkspace(props: {
   // Sync observed inventory into Autopilot runs (zero extra GitHub queries).
   useEffect(() => {
     const autopilot = props.autopilot;
-    if (!autopilot) return;
+    if (!autopilot) return undefined;
     const pendingSyncs: Array<{
       project: FactoryProjectOption;
       inventory: NonNullable<FactoryProjectFleetEntry["inventory"]>;
@@ -970,16 +970,24 @@ function FactoryWorkspace(props: {
       if (syncedInventoryRef.current[project.key] === syncKey) continue;
       syncedInventoryRef.current[project.key] = syncKey;
       const existingSnapshot = autopilotSnapshotsRef.current[project.key];
-      if (inventory.pullRequests.length === 0 && existingSnapshot && existingSnapshot.runs.length === 0) {
+      const expectedRepo = `${inventory.repository.owner}/${inventory.repository.name}`.toLowerCase();
+      if (
+        inventory.pullRequests.length === 0
+        && existingSnapshot
+        && existingSnapshot.runs.length === 0
+        && existingSnapshot.repository?.toLowerCase() === expectedRepo
+      ) {
         continue;
       }
       pendingSyncs.push({ project, inventory, syncKey });
     }
-    if (pendingSyncs.length === 0) return;
+    if (pendingSyncs.length === 0) return undefined;
+    let active = true;
     let cursor = 0;
+    const completedKeys = new Set<string>();
     const concurrency = Math.min(AUTOPILOT_IPC_CONCURRENCY, pendingSyncs.length);
     const worker = async () => {
-      while (cursor < pendingSyncs.length) {
+      while (active && cursor < pendingSyncs.length) {
         const { project, inventory, syncKey } = pendingSyncs[cursor++]!;
         try {
           const result = await autopilot({
@@ -989,6 +997,8 @@ function FactoryWorkspace(props: {
             repositoryId: inventory.repository.id!,
             pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
           });
+          if (!active) return;
+          completedKeys.add(project.key);
           fetchedSnapshotNonceRef.current.set(project.key, autopilotRefreshNonce);
           setAutopilotSnapshots((prev) => ({
             ...prev,
@@ -1002,6 +1012,14 @@ function FactoryWorkspace(props: {
       }
     };
     void Promise.all(Array.from({ length: concurrency }, worker));
+    return () => {
+      active = false;
+      for (const { project, syncKey } of pendingSyncs) {
+        if (!completedKeys.has(project.key) && syncedInventoryRef.current[project.key] === syncKey) {
+          delete syncedInventoryRef.current[project.key];
+        }
+      }
+    };
   }, [props.autopilot, fleet.entriesByProject, scopedProjects, autopilotRefreshNonce]);
 
   const deliveryLoopState = useFactoryDeliveryLoop({

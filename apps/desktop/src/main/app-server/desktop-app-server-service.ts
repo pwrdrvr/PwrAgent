@@ -55,7 +55,7 @@ import type {
 import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
 import { mergeFactoryGithubHead, performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
-import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
+import { collectFactoryProject, FactoryForgeCache, rethrowFactoryGitThrottleError } from "../factory/factory-evidence-collector";
 import {
   collectFactoryLocalPrStates,
   createFactoryActivitySnapshot,
@@ -4741,10 +4741,15 @@ class DesktopAppServerService {
     const resolveSsh = createScopedSshResolver();
     const refreshedRepos = new Set<string>();
     return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
-      const project = await this.resolveFactoryProject(item.projectKey, resolveSsh, {
-        useCachedOrigin: !refresh,
-        fallbackToCachedOriginOnThrottle: true,
-      });
+      let project: Awaited<ReturnType<DesktopAppServerService["resolveFactoryProject"]>>;
+      try {
+        project = await this.resolveFactoryProject(item.projectKey, resolveSsh, {
+          useCachedOrigin: !refresh,
+          fallbackToCachedOriginOnThrottle: true,
+        });
+      } catch (error) {
+        rethrowFactoryGitThrottleError(error);
+      }
       if (!project?.origin) throw new Error("Registered project origin unavailable.");
       const repository = item.repository ?? project.origin.repo;
       const repoKey = `${project.origin.host}/${project.origin.owner}/${project.origin.repo}`.toLowerCase();

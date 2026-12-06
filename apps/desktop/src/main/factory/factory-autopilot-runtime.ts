@@ -53,7 +53,14 @@ const MISSING_COMMIT_PATH_PATTERN = /^fatal: path '[^']+' (?:does not exist in|e
 
 function gitEnv(): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
-  return { ...env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" };
+  return {
+    ...env,
+    LC_ALL: "C",
+    LANGUAGE: "C",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_REPLACE_OBJECTS: "1",
+  };
 }
 
 async function git(cwd: string, args: string[], maxBuffer = 65_536, trim = true): Promise<string | undefined> {

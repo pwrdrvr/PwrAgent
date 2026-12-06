@@ -726,6 +726,15 @@ function registryStatus(
   return currentStatus(scopedStatus(inventory, row, status), sampledAt);
 }
 
+export const FACTORY_GIT_BUSY_MESSAGE = "Local Git is temporarily busy while loading Factory projects. Retry in a moment.";
+
+export function rethrowFactoryGitThrottleError(error: unknown): never {
+  if (isGitLaunchCircuitOpenError(error)) {
+    throw new Error(FACTORY_GIT_BUSY_MESSAGE);
+  }
+  throw error;
+}
+
 export async function collectFactoryProject(value: unknown, ports: FactoryEvidencePorts): Promise<FactoryProjectProjection> {
   const {
     projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh,
@@ -735,16 +744,20 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   try {
     project = await ports.resolveProject(projectKey);
   } catch (error) {
-    if (isGitLaunchCircuitOpenError(error)) {
-      throw new Error("Local Git is temporarily busy while loading Factory projects. Retry in a moment.");
-    }
-    throw error;
+    rethrowFactoryGitThrottleError(error);
   }
   const remote = project?.origin;
   if (!project || !remote || remote.host !== HOST || remote.owner.includes("/") || remote.repo.toLowerCase() !== name.toLowerCase()) requestError();
   const owner = remote.owner;
   const now = ports.now ?? Date.now;
-  const branch = requestedBranch ? await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now) : undefined;
+  let branch: Awaited<ReturnType<typeof readFactoryBranch>> | undefined;
+  if (requestedBranch) {
+    try {
+      branch = await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now);
+    } catch (error) {
+      rethrowFactoryGitThrottleError(error);
+    }
+  }
   const candidate = branch?.candidate;
   if (candidate && !selection) return {
     projectKey,

@@ -8,6 +8,7 @@ import * as gitExecutable from "../app-server/git-executable";
 import * as navigationIndex from "../app-server/navigation-directory-index";
 import { createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
+import { FACTORY_GIT_BUSY_MESSAGE } from "../factory/factory-evidence-collector";
 import { GitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
@@ -229,6 +230,9 @@ describe("Factory project priority, Git storm avoidance, and circuit-breaker han
       expect(parsed.policy.source.found).toBe(false);
       const lsTreeCalls = spy.mock.calls.filter(([, args]) => args[0] === "ls-tree");
       expect(lsTreeCalls).toHaveLength(0);
+      const showCall = spy.mock.calls.find(([, args]) => args[0] === "show");
+      expect(showCall?.[2]?.env?.LC_ALL).toBe("C");
+      expect(showCall?.[2]?.env?.LANGUAGE).toBe("C");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -263,7 +267,16 @@ describe("Factory project priority, Git storm avoidance, and circuit-breaker han
 
       await expect(readFactoryOrigin(dir)).rejects.toThrow(/circuit breaker/i);
       await expect(appServerService.readFactoryProject({ projectKey, repository: "PwrAgent" }))
-        .rejects.toThrow(/temporarily busy|circuit breaker/i);
+        .rejects.toThrow(FACTORY_GIT_BUSY_MESSAGE);
+
+      const batch = await appServerService.readFactoryProjectsBatch({
+        projects: [{ projectKey, repository: "PwrAgent" }],
+      });
+      expect(batch).toEqual([{
+        ok: false,
+        projectKey,
+        message: FACTORY_GIT_BUSY_MESSAGE,
+      }]);
     } finally {
       db.close();
       removeTempStateDbDir(fixture.tempDir);
@@ -335,6 +348,18 @@ describe("Factory project priority, Git storm avoidance, and circuit-breaker han
       const projection = await appServerService.readFactoryProject({ projectKey, repository: "PwrAgent" });
       expect(projection.inventory).toBe("observed");
       expect(projection.repository.name).toBe("PwrAgent");
+
+      // If readFactoryBranch itself hits the circuit breaker while a cached origin is used,
+      // collectFactoryProject must still surface the translated busy error rather than raw circuit error.
+      await expect(appServerService.readFactoryProject({
+        projectKey,
+        repository: "PwrAgent",
+        candidate: {
+          issueId: "10000000-0000-4000-a000-000000000001",
+          branch: "factory/test-branch",
+          baseRef: "refs/heads/main",
+        },
+      })).rejects.toThrow(FACTORY_GIT_BUSY_MESSAGE);
     } finally {
       db.close();
       removeTempStateDbDir(fixture.tempDir);
