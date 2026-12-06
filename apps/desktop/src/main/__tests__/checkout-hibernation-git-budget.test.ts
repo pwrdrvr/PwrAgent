@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as gitExecutable from "../app-server/git-executable";
 import { HIBERNATION_WORKSPACE_KEEP_REASONS, inspectHibernationWorkspace } from "../app-server/checkout-hibernation-workspace";
-import { SnapshotTreeMismatchError, WorktreeArchiveService } from "../app-server/worktree-archive-service";
+import { missingWorktreeRepository, SnapshotTreeMismatchError, WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { inspectRegisterableWorktree } from "../app-server/worktree-maintenance-registration";
 import { inspectMaintenanceWorkspace } from "../app-server/thread-maintenance-workspace";
 
@@ -79,12 +79,31 @@ describe("checkout hibernation Git read budgets and real-Git oracles", () => {
     expect(await rawGit(checkout, ["rev-parse", "HEAD"])).toBe(await rawGit(repo, ["rev-parse", "HEAD"]));
     await rename(admin, path.join(root, "moved-registration"));
     const options = { signal: new AbortController().signal, limitBytes: 1024, removeRebuildableOutput: true };
+    const spy = vi.spyOn(gitExecutable, "runGitCommand");
     await expect(inspectHibernationWorkspace(checkout, options))
       .rejects.toMatchObject({ code: 128, cmd: expect.stringContaining("rev-parse") });
+    expect(spy).toHaveBeenCalledTimes(1);
     // A gitdir line embedded in a malformed file proves nothing about the repository.
     await replaceGitfile(checkout, `invalid\ngitdir: ${path.join(root, "gone")}\n`);
     await expect(inspectHibernationWorkspace(checkout, options))
       .rejects.toMatchObject({ code: 128, cmd: expect.stringContaining("rev-parse") });
+  });
+
+  it("keeps a checkout off the orphan list when only an alias to its registration disappears", async () => {
+    const { root, repo } = await createRepo();
+    const checkout = path.join(root, "checkout");
+    await rawGit(repo, ["worktree", "add", "--detach", checkout]);
+    const admin = await rawGit(checkout, ["rev-parse", "--absolute-git-dir"]);
+    const alias = path.join(root, "registration");
+    await symlink(admin, alias, "junction");
+    await replaceGitfile(checkout, `gitdir: ${alias}\n`);
+    const head = await rawGit(repo, ["rev-parse", "HEAD"]);
+    expect(await rawGit(checkout, ["rev-parse", "HEAD"])).toBe(head);
+    await rename(alias, path.join(root, "moved-alias"));
+    expect(await rawGit(repo, ["rev-parse", "HEAD"])).toBe(head);
+    expect(await missingWorktreeRepository(checkout)).toBeUndefined();
+    await rename(path.join(root, "moved-alias"), alias);
+    expect(await rawGit(checkout, ["rev-parse", "HEAD"])).toBe(head);
   });
 
   it("inspectRegisterableWorktree uses one rev-parse and zero worktree-list calls as sibling worktrees grow", async () => {

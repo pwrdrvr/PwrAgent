@@ -156,7 +156,7 @@ export class SnapshotLimitExceededError extends Error {
 
 /** The repository a linked worktree's `.git` file points at, when that
  * repository is gone. A main checkout (a `.git` directory) is never orphaned. */
-export async function missingWorktreeRepository(worktreePath: string): Promise<string | undefined> {
+export async function missingWorktreeRepository(worktreePath: string): Promise<{ repositoryPath: string; gitDirectory: string } | undefined> {
   const file = await open(path.join(worktreePath, ".git"), constants.O_RDONLY | constants.O_NONBLOCK).catch(() => undefined);
   if (!file) return undefined;
   let target: string | undefined;
@@ -182,16 +182,18 @@ export async function missingWorktreeRepository(worktreePath: string): Promise<s
   const gitDirectory = root + components.filter((component) => component !== ".").join(path.sep);
   // A linked worktree's gitdir is <common git dir>/worktrees/<name>. A pruned
   // entry under a live repository is not this case and still fails loudly.
-  const commonDirectory = path.basename(path.dirname(gitDirectory)) === "worktrees"
-    ? path.dirname(path.dirname(gitDirectory))
-    : gitDirectory;
+  const registrations = path.dirname(gitDirectory);
+  // A missing nonstandard target may be an alias to a live registration.
+  // Only the linked-worktree layout identifies a separate common directory.
+  if (path.basename(registrations) !== "worktrees" || path.basename(gitDirectory) === "..") return undefined;
+  const commonDirectory = path.dirname(registrations);
   try {
     await stat(commonDirectory);
     return undefined;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     const repository = path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
-    return repository.replaceAll("/", path.sep);
+    return { repositoryPath: repository.replaceAll("/", path.sep), gitDirectory };
   }
 }
 
@@ -481,7 +483,7 @@ export class WorktreeArchiveService {
     // A checkout whose repository is gone cannot be snapshotted or removed
     // through Git. Report it as kept, never as a failure.
     const missingRepository = await missingWorktreeRepository(worktreePath);
-    if (missingRepository) throw new MissingArchiveRepositoryError(params.worktreePath, missingRepository);
+    if (missingRepository) throw new MissingArchiveRepositoryError(params.worktreePath, missingRepository.repositoryPath);
     let repositoryAnchor = worktreePath;
     if (params.repositoryPath) {
       try {
