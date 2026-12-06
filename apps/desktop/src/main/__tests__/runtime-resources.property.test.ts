@@ -1,13 +1,46 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";
 import { readNodeRuntimeMetadata, resolveMainEntryPath, runtimeResourcesPath } from "../runtime-resources";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "node-runtime-resources-"));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+it("resolves both staged relays from the emitted desktop and Outpost layouts", async () => {
+  const desktop = fs.realpathSync(root);
+  const platform = process.platform + "-" + process.arch;
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const bundle = await build({
+    entryPoints: [path.resolve(import.meta.dirname, "../native-relay-path.ts")],
+    bundle: true, platform: "node", format: "esm", write: false,
+  });
+  const installed = path.join(desktop, "Resources");
+  const runtime = path.join(desktop, "outpost/dist");
+  fs.mkdirSync(runtime, { recursive: true });
+  fs.writeFileSync(path.join(runtime, "runtime.json"), JSON.stringify({
+    version: 1, appVersion: "1.0.0", appRoot: "..", resources: "../resources",
+  }));
+  for (const [caller, resourceRoot, target] of [
+    ["out/main/index.mjs", path.join(desktop, "build"), platform],
+    ["out/main/chunks/backend-registry-test.mjs", path.join(desktop, "build"), platform],
+    ["out/headless/index.mjs", path.join(desktop, "build"), platform],
+    ["Resources/app.asar/out/main/chunks/backend-registry-test.mjs", installed, ""],
+    ["outpost/dist/chunk-test.mjs", path.join(desktop, "outpost/resources"), ""],
+  ] as const) {
+    const file = path.join(desktop, caller);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bundle.outputFiles[0]!.contents);
+    const relay = createRequire(import.meta.url)(file) as typeof import("../native-relay-path");
+    expect(relay.nativeStdioRelayPath(), caller).toBe(path.join(resourceRoot, "mcp-stdio-relay", target, "pwragent-mcp-stdio-relay" + suffix));
+    expect(relay.nativeRelayPath(), caller).toBe(path.join(resourceRoot, "mcp-ipc-relay", target, "mcp-ipc-relay" + suffix));
+  }
+});
+
 it("resolves versions, resources and packaged state from the same layout for each Node entry", () => {
   let id = 0;
   fc.assert(fc.property(fc.boolean(), fc.constantFrom("index", "claude-session-reader-worker", "storage-maintenance-worker", "mcp-connection-bridge", "token-miser-hook"), (packaged, name) => {

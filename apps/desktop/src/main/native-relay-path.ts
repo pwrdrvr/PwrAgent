@@ -14,7 +14,9 @@ export function nativeStdioRelayPath(): string {
 function nativeRelayResource(directory: string, name: string): string {
   const filename = name + (process.platform === "win32" ? ".exe" : "");
   const resources = runtimeResourcesPath();
-  return !isDevelopmentRuntime() && resources
-    ? path.join(resources, directory, filename)
-    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../build", directory, process.platform + "-" + process.arch, filename);
+  if (!isDevelopmentRuntime() && resources) return path.join(resources, directory, filename);
+  // Electron Vite can place this module one level below the main entry.
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const entryDir = path.basename(moduleDir) === "chunks" ? path.dirname(moduleDir) : moduleDir;
+  return path.resolve(entryDir, "../../build", directory, process.platform + "-" + process.arch, filename);
 }
