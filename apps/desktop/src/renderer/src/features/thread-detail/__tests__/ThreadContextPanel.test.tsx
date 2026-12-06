@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -5397,5 +5398,88 @@ describe("ThreadContextPanel Details navigation", () => {
       />,
     );
     expect(screen.getByText("$1.37+")).toBeInTheDocument();
+  });
+});
+
+describe("unpinned rail holds (model)", () => {
+  // The rail hides once the pointer leaves it, except while something it
+  // opened sits outside it: a folder or branch menu, or a PR chip's card.
+  // Menus and the card hold on separate channels, so neither's closing
+  // releases the other.
+  type RailCommand = "reveal" | "openMenu" | "closeMenu" | "openCard" | "closeCard" | "leave" | "enter";
+  const railCommand = fc.constantFrom<RailCommand>("reveal", "openMenu", "closeMenu", "openCard", "closeCard", "leave", "enter");
+  const RAIL_PR = {
+    provider: "github.com", org: "acme", repo: "orbit", number: 12,
+    url: "https://github.com/acme/orbit/pull/12",
+    state: "passing", checkState: "passing", lifecycleState: "open", reviewState: "ready_for_review",
+  } as const;
+
+  async function replayRail(commands: RailCommand[]): Promise<void> {
+    vi.useFakeTimers();
+    try {
+      renderPanel({
+        thread: {
+          ...baseThread,
+          linkedDirectories: [{ id: "/fixture/orbit", kind: "local", label: "orbit", path: "/fixture/orbit" }],
+          prs: [RAIL_PR],
+        },
+      });
+      const rail = screen.getByLabelText("Thread context");
+      mockRailRect(rail);
+      const revealed = () => screen.queryByText(REVEALED_SIGNAL) !== null;
+      const menu = () => document.querySelector("[role='menu']");
+      const card = () => document.querySelector(".pr-status-card");
+      const chip = () => document.querySelector<HTMLElement>(`[data-pr-url="${RAIL_PR.url}"]`);
+      for (const [step, command] of commands.entries()) {
+        if (command === "reveal") {
+          if (revealed()) continue;
+          fireEvent.mouseEnter(rail, { clientX: 980, clientY: 120 });
+          fireEvent.mouseMove(document, { clientX: 980, clientY: 120 });
+          await advanceHoverRevealDelay();
+        } else if (command === "openMenu") {
+          if (!revealed() || menu()) continue;
+          fireEvent.click(screen.getByRole("button", { name: "Folder actions for orbit" }));
+        } else if (command === "closeMenu") {
+          const open = menu();
+          if (!open) continue;
+          fireEvent.keyDown(open, { key: "Escape" });
+        } else if (command === "openCard") {
+          const target = chip();
+          if (!revealed() || !target || card()) continue;
+          fireEvent.focus(target);
+        } else if (command === "closeCard") {
+          const target = chip();
+          if (!target || !card()) continue;
+          fireEvent.blur(target);
+        } else if (command === "enter") {
+          fireEvent.mouseMove(document, { clientX: 900, clientY: 200 });
+        } else {
+          const held = { menu: menu() !== null, card: card() !== null };
+          fireEvent.mouseMove(document, { clientX: 500, clientY: 380 });
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(301);
+          });
+          const wasHeld = held.menu || held.card;
+          expect({ step, command, held, revealed: revealed(), menu: menu() !== null, card: card() !== null })
+            .toEqual({ step, command, held, revealed: wasHeld, menu: held.menu, card: held.card });
+        }
+      }
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  }
+
+  // Shrunk from the model against the shared single hold: the card closing
+  // under an open folder menu released the rail, and the menu went with it.
+  it("keeps holding for a menu opened over an open PR card after the card closes", async () => {
+    await replayRail(["reveal", "openCard", "openMenu", "closeCard", "leave"]);
+  });
+
+  it("holds the rail exactly while a menu or a PR card is open", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(railCommand, { minLength: 1, maxLength: 16, size: "max" }), replayRail),
+      { numRuns: 5 },
+    );
   });
 });

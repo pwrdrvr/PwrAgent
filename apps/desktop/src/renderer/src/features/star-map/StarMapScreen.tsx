@@ -5,17 +5,7 @@ import { appNoticeReducer, INITIAL_APP_NOTICE_STATE } from "../notifications/app
 import { detachedRestoreNotices } from "../workspace-recovery/detached-restore-notice";
 import { useThreadActionUndo } from "../../lib/useThreadActionUndo";
 import { useStarMapForeground } from "./useStarMapForeground";
-import { PullRequestMergeProvider } from "../pr-status/pull-request-merge-context";
-import {
-  ThreadPrWatchIndicatorsContext,
-  useThreadPrWatchIndicators,
-} from "../pr-watches/useThreadPrWatchIndicators";
-import { useThreadPrWatchActions } from "../pr-watches/useThreadPrWatchActions";
-import {
-  ThreadDependencyIndicatorsContext,
-  useThreadDependencyIndicators,
-  useThreadDependencyIndicatorsValue,
-} from "../thread-dependencies/useThreadDependencyIndicators";
+import { StarMapPrWatchProviders } from "./StarMapPrWatchProviders";
 import {
   memo,
   useCallback,
@@ -3364,25 +3354,6 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const showUndoNotice = useCallback((notice: AppNoticeToastNotice) => dispatchUndoNotice({ type: "show", notice }), []);
   const dismissUndoNotice = useCallback((id: string) => dispatchUndoNotice({ type: "dismiss", id }), []);
   const pushThreadUndo = useThreadActionUndo(desktopApi, showUndoNotice, dismissUndoNotice);
-  // The cards' PR chips draw the sidebar's eye and card: this window lists
-  // the watches and merge build waits that wake its threads, stops and arms
-  // them, and merges a thread's attached PR, reporting failures in its own
-  // notice stack. It has no composer, so it cannot ask an agent to watch CI,
-  // and no Continue After dialog to open.
-  const threadPrWatchIndicators = useThreadPrWatchIndicators(desktopApi);
-  const prWatchActions = useThreadPrWatchActions(desktopApi, showUndoNotice);
-  const prAutoFixAvailable = props.prAutoFixAvailable;
-  const threadPrWatchContext = useMemo(
-    () => ({
-      byThreadKey: threadPrWatchIndicators,
-      ...(prAutoFixAvailable !== undefined ? { autoFixAvailable: prAutoFixAvailable } : {}),
-      ...prWatchActions,
-    }),
-    [threadPrWatchIndicators, prAutoFixAvailable, prWatchActions],
-  );
-  const threadDependencyContext = useThreadDependencyIndicatorsValue(
-    useThreadDependencyIndicators(desktopApi), undefined,
-  );
   const [cardError, setCardError] = useState<string | undefined>(undefined);
 
   /**
@@ -6323,9 +6294,11 @@ export function StarMapScreen(props: StarMapScreenProps) {
   };
 
   return (
-    <ThreadDependencyIndicatorsContext.Provider value={threadDependencyContext}>
-    <ThreadPrWatchIndicatorsContext.Provider value={threadPrWatchContext}>
-    <PullRequestMergeProvider desktopApi={desktopApi} showNotice={showUndoNotice}>
+    <StarMapPrWatchProviders
+      desktopApi={desktopApi}
+      showNotice={showUndoNotice}
+      prAutoFixAvailable={props.prAutoFixAvailable}
+    >
     <ThreadProvidersContext.Provider value={threadProviders}>
     <ThreadProviderCatalogsContext.Provider value={parentProviderCatalogs ?? starMapProviderCatalogs}>
     <div
@@ -7244,8 +7217,6 @@ export function StarMapScreen(props: StarMapScreenProps) {
     </div>
     </ThreadProviderCatalogsContext.Provider>
     </ThreadProvidersContext.Provider>
-    </PullRequestMergeProvider>
-    </ThreadPrWatchIndicatorsContext.Provider>
-    </ThreadDependencyIndicatorsContext.Provider>
+    </StarMapPrWatchProviders>
   );
 }

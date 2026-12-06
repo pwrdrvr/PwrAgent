@@ -903,4 +903,28 @@ describe("star map selection in the projects lens", () => {
     expect(await autoFixRow(true)).toBe(true);
     expect(await autoFixRow(false)).toBe(false);
   });
+
+  // Shrunk from a local model of presses and Escape around a card's PR chip:
+  // closing the chip's own menu returns focus to the chip, which opens its
+  // card, so the next Escape lands on the chip with its card open.
+  it("keeps the selection when Escape closes a card the chip menu's focus return opened", async () => {
+    renderMap(4, { prs: [ATTACHED_PR] });
+    await ready();
+    await sweepEverything();
+    await waitFor(() => expect(selectedShells().length).toBeGreaterThan(1));
+    const before = selectedShells().length;
+    const chip = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+      if (!element) throw new Error("no PR chip");
+      return element;
+    });
+
+    fireEvent.contextMenu(chip, { clientX: 20, clientY: 20 });
+    const menu = await screen.findByRole("menu");
+    fireEvent.keyDown(within(menu).getAllByRole("menuitem")[0]!, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).not.toBeNull());
+    fireEvent.keyDown(chip, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).toBeNull());
+    expect(selectedShells()).toHaveLength(before);
+  });
 });
