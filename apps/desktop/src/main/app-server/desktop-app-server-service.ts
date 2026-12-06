@@ -42,6 +42,7 @@ import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import { trackedFactoryPath } from "../factory/factory-local-authority";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import type {
@@ -151,7 +152,10 @@ import {
 } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { findRemoteHomeDirectoryIndex } from "@pwragent/shared/federation-project-match";
 import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
-import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import {
+  compareFactoryProjectPriority,
+  type FactoryProjectOption,
+} from "@pwragent/shared/factory-projection";
 import {
   buildThreadPendingWakes,
   stopSettledThreadWakes,
@@ -4344,11 +4348,27 @@ class DesktopAppServerService {
   private async resolveFactoryProject(
     directoryKey: string,
     resolveSsh?: (host: string) => Promise<string | undefined>,
+    options?: { useCachedOrigin?: boolean; fallbackToCachedOriginOnThrottle?: boolean },
   ) {
     const tracked = getExistingDesktopConfigStore()?.read("factory").tracking?.[directoryKey];
     const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
     const directory = trackedFactoryPath(directoryKey, tracked, project);
-    return directory ? { path: directory, origin: await readFactoryOrigin(directory, resolveSsh) } : undefined;
+    if (!directory) return undefined;
+    if (options?.useCachedOrigin) {
+      return { path: directory, origin: await this.readCachedFactoryOrigin(directory, resolveSsh) };
+    }
+    try {
+      return { path: directory, origin: await readFactoryOrigin(directory, resolveSsh) };
+    } catch (error) {
+      if (isGitLaunchCircuitOpenError(error) && options?.fallbackToCachedOriginOnThrottle) {
+        const cached = this.factoryOrigins.get(directory);
+        if (cached && Date.now() - cached.at < FACTORY_ORIGIN_TTL_MS) {
+          const origin = await cached.origin.catch(() => undefined);
+          if (origin) return { path: directory, origin };
+        }
+      }
+      throw error;
+    }
   }
 
   private factoryActionPorts() {
@@ -4721,7 +4741,10 @@ class DesktopAppServerService {
     const resolveSsh = createScopedSshResolver();
     const refreshedRepos = new Set<string>();
     return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
-      const project = await this.resolveFactoryProject(item.projectKey, resolveSsh);
+      const project = await this.resolveFactoryProject(item.projectKey, resolveSsh, {
+        useCachedOrigin: !refresh,
+        fallbackToCachedOriginOnThrottle: true,
+      });
       if (!project?.origin) throw new Error("Registered project origin unavailable.");
       const repository = item.repository ?? project.origin.repo;
       const repoKey = `${project.origin.host}/${project.origin.owner}/${project.origin.repo}`.toLowerCase();
@@ -4783,7 +4806,9 @@ class DesktopAppServerService {
     let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
     return collectFactoryProject(request, {
       forgeCache: this.factoryForgeCache,
-      resolveProject: async (key) => fleetProject ?? await this.resolveFactoryProject(key),
+      resolveProject: async (key) => fleetProject ?? await this.resolveFactoryProject(key, undefined, {
+        fallbackToCachedOriginOnThrottle: true,
+      }),
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readLocalPrStates: (repository, pullRequests, now, project) => {
         // One wait budget for Decision Model answers across the whole page;
@@ -5057,14 +5082,31 @@ class DesktopAppServerService {
     return threads;
   }
 
-  private readCachedFactoryOrigin(folder: string, now = Date.now()): Promise<FactoryOrigin | undefined> {
+  private readCachedFactoryOrigin(
+    folder: string,
+    resolveSsh?: (host: string) => Promise<string | undefined>,
+    now = Date.now(),
+  ): Promise<FactoryOrigin | undefined> {
     for (const [cachedPath, cached] of this.factoryOrigins) {
       if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(cachedPath);
     }
     let cached = this.factoryOrigins.get(folder);
     if (!cached) {
-      cached = { at: now, origin: readFactoryOrigin(folder).catch(() => undefined) };
-      this.factoryOrigins.set(folder, cached);
+      const entry: {
+        at: number;
+        origin: Promise<FactoryOrigin | undefined>;
+        linkedWorktree?: Promise<boolean>;
+      } = {
+        at: now,
+        origin: readFactoryOrigin(folder, resolveSsh).catch((error) => {
+          // Never poison the 30s origin cache when Git is temporarily throttled.
+          if (this.factoryOrigins.get(folder) === entry) this.factoryOrigins.delete(folder);
+          if (isGitLaunchCircuitOpenError(error)) throw error;
+          return undefined;
+        }),
+      };
+      this.factoryOrigins.set(folder, entry);
+      cached = entry;
     }
     return cached.origin;
   }
@@ -5158,46 +5200,112 @@ class DesktopAppServerService {
   async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
-    const projects = launchpads.flatMap((project) =>
+    const config = getExistingDesktopConfigStore();
+    const tracking = config?.read("factory").tracking;
+    const sidebarRows = [
+      ...(config ? await readLocalNavigationDirectoryIndex() : this.lastDirectoriesByKey.values()),
+    ];
+    const sidebarByKey = new Map(sidebarRows.map((row) => [row.key, row]));
+    const linkedPrCountsByRepo = new Map<string, number>();
+    for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
+      const hash = prKey.lastIndexOf("#");
+      if (hash <= 0) continue;
+      const repoKey = prKey.slice(0, hash).toLowerCase();
+      linkedPrCountsByRepo.set(repoKey, (linkedPrCountsByRepo.get(repoKey) ?? 0) + 1);
+    }
+
+    type ProjectCandidate = {
+      key: string;
+      label: string;
+      path: string;
+      registered: boolean;
+      lastActivityAt?: number;
+      recentThreadCount?: number;
+      activeThreadCount?: number;
+      pinned?: true;
+    };
+    const activityFor = (key: string, launchpadUpdatedAt?: number): Pick<
+      ProjectCandidate,
+      "lastActivityAt" | "recentThreadCount" | "activeThreadCount" | "pinned"
+    > => {
+      const sidebar = sidebarByKey.get(key);
+      const sidebarUpdatedAt = typeof sidebar?.latestUpdatedAt === "number" && Number.isFinite(sidebar.latestUpdatedAt)
+        ? sidebar.latestUpdatedAt
+        : 0;
+      const launchpadAt = typeof launchpadUpdatedAt === "number" && Number.isFinite(launchpadUpdatedAt)
+        ? launchpadUpdatedAt
+        : 0;
+      const lastActivityAt = Math.max(sidebarUpdatedAt, launchpadAt) || undefined;
+      const recentThreadCount = sidebar
+        ? (("counts" in sidebar ? sidebar.counts.total : sidebar.threadKeys.length) || undefined)
+        : undefined;
+      const activeThreadCount = sidebar && "counts" in sidebar && sidebar.counts.active > 0
+        ? sidebar.counts.active
+        : undefined;
+      const pinned = sidebar?.pinnedRank ? true as const : undefined;
+      return {
+        ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+        ...(recentThreadCount !== undefined ? { recentThreadCount } : {}),
+        ...(activeThreadCount !== undefined ? { activeThreadCount } : {}),
+        ...(pinned ? { pinned } : {}),
+      };
+    };
+
+    const projects: ProjectCandidate[] = launchpads.flatMap((project) =>
       project.directoryKey.startsWith("directory:")
         && project.directoryKind === "directory" && !project.hiddenFromDirectoryList
         && project.directoryPath && project.federationTarget?.scope !== "remote"
-        ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath, registered: project.registeredAt !== undefined }]
+        ? [{
+          key: project.directoryKey,
+          label: project.directoryLabel,
+          path: project.directoryPath,
+          registered: project.registeredAt !== undefined,
+          ...activityFor(project.directoryKey, project.updatedAt),
+        }]
         : [],
     );
-    const config = getExistingDesktopConfigStore();
-    const tracking = config?.read("factory").tracking;
     const seen = new Set(launchpads.map((project) => project.directoryKey));
-    const sidebar = config
-      ? await readLocalNavigationDirectoryIndex() : this.lastDirectoriesByKey.values();
-    for (const row of sidebar) {
+    for (const row of sidebarRows) {
       if (row.kind !== "directory" || !row.path || ("localAvailability" in row && row.localAvailability === "unconfigured") || seen.has(row.key) || !row.key.startsWith("directory:")) continue;
       seen.add(row.key);
-      projects.push({ key: row.key, label: row.label, path: row.path, registered: false });
+      projects.push({
+        key: row.key,
+        label: row.label,
+        path: row.path,
+        registered: false,
+        ...activityFor(row.key),
+      });
     }
     for (const [key, enabled] of Object.entries(tracking ?? {})) {
       const folder = enabled && !seen.has(key) ? trackedFactoryPath(key, true) : undefined;
-      if (folder) projects.push({ key, label: path.basename(folder), path: folder, registered: false });
+      if (folder) {
+        projects.push({
+          key,
+          label: path.basename(folder),
+          path: folder,
+          registered: false,
+          ...activityFor(key),
+        });
+      }
     }
     // The operator picks a project, not a repository name: origin names it.
-    // One `git remote get-url` per registered project, reused briefly, because
-    // the list is read again whenever the Factory window regains focus. A read
-    // still checks origin itself.
+    // Sort by real activity before inspecting origins so active projects always
+    // claim Git and GitHub budgets ahead of dormant repositories.
     const now = Date.now();
+    projects.sort((a, b) => compareFactoryProjectPriority(a, b, now));
     const resolveSsh = createScopedSshResolver();
-    for (const [path, cached] of this.factoryOrigins) {
-      if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(path);
+    for (const [cachedPath, cached] of this.factoryOrigins) {
+      if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(cachedPath);
     }
-    const inspect = async (project: typeof projects[number]) => {
-      let cached = this.factoryOrigins.get(project.path);
-      if (!cached) {
-        cached = { at: now, origin: readFactoryOrigin(project.path, resolveSsh).catch(() => undefined) };
-        this.factoryOrigins.set(project.path, cached);
-      }
+    const inspect = async (project: ProjectCandidate): Promise<FactoryProjectOption> => {
+      const originPromise = this.readCachedFactoryOrigin(project.path, resolveSsh, now).catch(() => undefined);
+      const cached = this.factoryOrigins.get(project.path);
       // A linked worktree's `.git` is a file naming the clone's Git directory.
-      cached.linkedWorktree ??= fs.promises.lstat(path.join(project.path, ".git"))
-        .then((entry) => entry.isFile(), () => false);
-      const [origin, linkedWorktree] = await Promise.all([cached.origin, cached.linkedWorktree]);
+      const linkedWorktreePromise = cached
+        ? (cached.linkedWorktree ??= fs.promises.lstat(path.join(project.path, ".git"))
+          .then((entry) => entry.isFile(), () => false))
+        : fs.promises.lstat(path.join(project.path, ".git")).then((entry) => entry.isFile(), () => false);
+      const [origin, linkedWorktree] = await Promise.all([originPromise, linkedWorktreePromise]);
       const githubOrigin = origin?.host === "github.com" && !origin.owner.includes("/")
         ? { owner: origin.owner, repository: origin.repo }
         : undefined;
@@ -5210,6 +5318,7 @@ class DesktopAppServerService {
         ...(repositoryKey ? [repositoryKey] : []),
         ...(cachedRepo?.repositoryKeys ?? []),
       ])];
+      const linkedPrCount = repositoryKey ? linkedPrCountsByRepo.get(repositoryKey) : undefined;
       const tracked = tracking?.[project.key] ?? project.registered;
       return {
         key: project.key, label: project.label, path: project.path, tracked,
@@ -5218,6 +5327,11 @@ class DesktopAppServerService {
         ...(repositoryKey ? { repositoryKey } : {}),
         ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),
         ...(linkedWorktree ? { linkedWorktree: true as const } : {}),
+        ...(project.lastActivityAt !== undefined ? { lastActivityAt: project.lastActivityAt } : {}),
+        ...(project.recentThreadCount !== undefined ? { recentThreadCount: project.recentThreadCount } : {}),
+        ...(project.activeThreadCount !== undefined ? { activeThreadCount: project.activeThreadCount } : {}),
+        ...(linkedPrCount !== undefined && linkedPrCount > 0 ? { linkedPrCount } : {}),
+        ...(project.pinned ? { pinned: true as const } : {}),
       };
     };
     // Limit simultaneous Git subprocesses when a large sidebar opens cold.
@@ -5226,12 +5340,13 @@ class DesktopAppServerService {
       const batch = await Promise.all(projects.slice(start, start + 4).map(inspect));
       available.push(...batch.filter((row) => !row.requiresRegistration || row.origin));
     }
+    available.sort((a, b) => compareFactoryProjectPriority(a, b, now));
     if (!includePinned) return available;
 
     const byKey = new Map(launchpads.map((row) => [row.directoryKey, row]));
     const options: FactoryProjectOption[] = [...available];
     const listed = new Set(available.map((row) => row.key));
-    const pinnedCandidates: Array<{ key: string; label: string; path: string; registered: boolean }> = [];
+    const pinnedCandidates: ProjectCandidate[] = [];
     for (const pin of Object.values(await store.readAllDirectoryOverlays())) {
       if (listed.has(pin.directoryKey) || !pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
       const row = byKey.get(pin.directoryKey);
@@ -5244,6 +5359,8 @@ class DesktopAppServerService {
         label: row?.directoryLabel ?? path.basename(folder),
         path: folder,
         registered: false,
+        ...activityFor(pin.directoryKey, row?.updatedAt),
+        pinned: true,
       });
     }
     for (let start = 0; start < pinnedCandidates.length; start += 4) {
@@ -5252,6 +5369,7 @@ class DesktopAppServerService {
         options.push({ ...inspected, tracked: false, requiresRegistration: true });
       }
     }
+    options.sort((a, b) => compareFactoryProjectPriority(a, b, now));
     return options;
   }
 

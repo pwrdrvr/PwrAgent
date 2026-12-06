@@ -38,6 +38,97 @@ export interface FactoryProjectOption {
    * repository's own clone. The picker tracks a clone over its worktrees.
    */
   linkedWorktree?: true;
+  /** Most recent thread or project activity timestamp (epoch ms) known to the owner. */
+  lastActivityAt?: number;
+  /** Distinct non-archived thread count known to the owner for activity ranking. */
+  recentThreadCount?: number;
+  /** Actively running thread count known to the owner. */
+  activeThreadCount?: number;
+  /** Distinct pull requests currently linked to local threads in this project. */
+  linkedPrCount?: number;
+  /** True when the project is pinned in the sidebar. */
+  pinned?: true;
+}
+
+const DAY_MS = 86_400_000;
+export const FACTORY_PROJECT_RECENCY_BUCKETS_MS = {
+  day: DAY_MS,
+  week: 7 * DAY_MS,
+  month: 30 * DAY_MS,
+} as const;
+
+type FactoryProjectPriorityCandidate = Pick<
+  FactoryProjectOption,
+  "key" | "label" | "lastActivityAt" | "recentThreadCount" | "activeThreadCount" | "linkedPrCount" | "pinned"
+>;
+
+function finiteNonNegative(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Coarse recency bucket so active projects always claim Git and GitHub read
+ * budgets ahead of dormant repositories, while keeping projects within the
+ * same activity window ranked by depth of engagement.
+ */
+export function factoryProjectRecencyBucket(
+  project: FactoryProjectPriorityCandidate,
+  now = Date.now(),
+): number {
+  const activeThreads = finiteNonNegative(project.activeThreadCount);
+  const lastActivityAt = finiteNonNegative(project.lastActivityAt);
+  const recentThreads = finiteNonNegative(project.recentThreadCount);
+  const linkedPrs = finiteNonNegative(project.linkedPrCount);
+  if (activeThreads > 0 || (lastActivityAt > 0 && lastActivityAt >= now - FACTORY_PROJECT_RECENCY_BUCKETS_MS.day)) {
+    return 4;
+  }
+  if (lastActivityAt > 0 && lastActivityAt >= now - FACTORY_PROJECT_RECENCY_BUCKETS_MS.week) {
+    return 3;
+  }
+  if (project.pinned === true || (lastActivityAt > 0 && lastActivityAt >= now - FACTORY_PROJECT_RECENCY_BUCKETS_MS.month)) {
+    return 2;
+  }
+  if (lastActivityAt > 0 || recentThreads > 0 || linkedPrs > 0) {
+    return 1;
+  }
+  return 0;
+}
+
+export function factoryProjectActivityScore(project: FactoryProjectPriorityCandidate): number {
+  return finiteNonNegative(project.recentThreadCount)
+    + finiteNonNegative(project.linkedPrCount) * 2
+    + (project.pinned ? 2 : 0);
+}
+
+/** Strict, order-independent comparator for ranking Factory projects by real activity. */
+export function compareFactoryProjectPriority(
+  a: FactoryProjectPriorityCandidate,
+  b: FactoryProjectPriorityCandidate,
+  now = Date.now(),
+): number {
+  const bucketDiff = factoryProjectRecencyBucket(b, now) - factoryProjectRecencyBucket(a, now);
+  if (bucketDiff !== 0) return bucketDiff;
+
+  const activeDiff = finiteNonNegative(b.activeThreadCount) - finiteNonNegative(a.activeThreadCount);
+  if (activeDiff !== 0) return activeDiff;
+
+  const scoreDiff = factoryProjectActivityScore(b) - factoryProjectActivityScore(a);
+  if (scoreDiff !== 0) return scoreDiff;
+
+  const lastDiff = finiteNonNegative(b.lastActivityAt) - finiteNonNegative(a.lastActivityAt);
+  if (lastDiff !== 0) return lastDiff;
+
+  const labelDiff = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+  if (labelDiff !== 0) return labelDiff;
+
+  return a.key.localeCompare(b.key);
+}
+
+export function rankFactoryProjects<T extends FactoryProjectPriorityCandidate>(
+  projects: readonly T[],
+  now = Date.now(),
+): T[] {
+  return [...projects].sort((a, b) => compareFactoryProjectPriority(a, b, now));
 }
 
 export interface FactoryProjectReadRequest {

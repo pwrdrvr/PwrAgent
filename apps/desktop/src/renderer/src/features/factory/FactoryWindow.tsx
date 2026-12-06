@@ -148,7 +148,7 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
 
 type FactoryOverlay = "policy" | "brief" | "mergeAll" | "keys" | "prepare" | null;
 
-const AUTOPILOT_IPC_CONCURRENCY = 4;
+const AUTOPILOT_IPC_CONCURRENCY = 2;
 
 function sameStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
   if (a === b) return true;
@@ -174,6 +174,11 @@ function sameFactoryProjectList(a: readonly FactoryProjectOption[], b: readonly 
       || left.repositoryKey !== right.repositoryKey
       || left.origin?.owner !== right.origin?.owner
       || left.origin?.repository !== right.origin?.repository
+      || left.lastActivityAt !== right.lastActivityAt
+      || left.recentThreadCount !== right.recentThreadCount
+      || left.activeThreadCount !== right.activeThreadCount
+      || left.linkedPrCount !== right.linkedPrCount
+      || left.pinned !== right.pinned
       || !sameStringArray(left.repositoryKeys, right.repositoryKeys)
     ) {
       return false;
@@ -584,6 +589,8 @@ function FactoryWorkspace(props: {
   const [briefDraft, setBriefDraft] = useState<{ text: string; nonce: number }>();
 
   const [autopilotSnapshots, setAutopilotSnapshots] = useState<Record<string, FactoryAutopilotProjectSnapshot | undefined>>({});
+  const autopilotSnapshotsRef = useRef(autopilotSnapshots);
+  autopilotSnapshotsRef.current = autopilotSnapshots;
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
@@ -962,6 +969,10 @@ function FactoryWorkspace(props: {
       const syncKey = `${inventory.projectKey}:${inventory.repository.id}:${inventory.authority.observedAt}:${inventory.pullRequests.length}:${autopilotRefreshNonce}`;
       if (syncedInventoryRef.current[project.key] === syncKey) continue;
       syncedInventoryRef.current[project.key] = syncKey;
+      const existingSnapshot = autopilotSnapshotsRef.current[project.key];
+      if (inventory.pullRequests.length === 0 && existingSnapshot && existingSnapshot.runs.length === 0) {
+        continue;
+      }
       pendingSyncs.push({ project, inventory, syncKey });
     }
     if (pendingSyncs.length === 0) return;
@@ -978,6 +989,7 @@ function FactoryWorkspace(props: {
             repositoryId: inventory.repository.id!,
             pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
           });
+          fetchedSnapshotNonceRef.current.set(project.key, autopilotRefreshNonce);
           setAutopilotSnapshots((prev) => ({
             ...prev,
             [project.key]: result as FactoryAutopilotProjectSnapshot,

@@ -457,6 +457,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
           repositoryKeys: ["github.com/pwrdrvr/synthetic"],
+          lastActivityAt: expect.any(Number),
         },
       ]);
       // A clone's `.git` is a directory, so it is not reported as a linked worktree.
@@ -473,6 +474,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
           repositoryKeys: ["github.com/pwrdrvr/synthetic"],
+          lastActivityAt: expect.any(Number),
         },
       ]);
       expect(relist).not.toHaveBeenCalled();

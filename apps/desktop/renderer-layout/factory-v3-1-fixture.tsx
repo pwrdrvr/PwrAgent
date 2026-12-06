@@ -21,6 +21,7 @@ const HEAD_OID = (n: number) => `${n}`.padStart(40, "c");
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
+const errorBanner = params.get("errorBanner") === "1";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 window.localStorage.clear();
@@ -393,12 +394,22 @@ const makeProjection = (projectKey: string): FactoryProjectProjection => {
 
 const api: Partial<DesktopApi> = {
   listFactoryProjects: async () => projectsList,
-  readFactoryProjectsBatch: async (req) => req.projects.map((p) => ({
-    projectKey: p.projectKey,
-    ok: true as const,
-    projection: makeProjection(p.projectKey),
-  })),
-  readFactoryProject: async (req) => makeProjection(req.projectKey),
+  readFactoryProjectsBatch: async (req) => {
+    if (errorBanner) {
+      throw new Error("Local Git is temporarily busy while loading Factory projects. Retry in a moment.");
+    }
+    return req.projects.map((p) => ({
+      projectKey: p.projectKey,
+      ok: true as const,
+      projection: makeProjection(p.projectKey),
+    }));
+  },
+  readFactoryProject: async (req) => {
+    if (errorBanner) {
+      throw new Error("Local Git is temporarily busy while loading Factory projects. Retry in a moment.");
+    }
+    return makeProjection(req.projectKey);
+  },
   openFactoryThread: async () => undefined,
   factoryAutopilot: (async (req) => {
     if (req.action === "set_project_tracking") {
