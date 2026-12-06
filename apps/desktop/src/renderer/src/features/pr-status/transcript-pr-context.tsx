@@ -20,6 +20,8 @@ const TranscriptPrContext = createContext<{
   watches?: ThreadPrWatches;
   autoFixRepository?: string;
   attachmentsByKey?: ReadonlyMap<string, PrSummary>;
+  /** The attached PRs' status keys, which take the thread's merge. */
+  mergeableKeys?: ReadonlySet<string>;
   merge?: PrCardMerge;
 } | undefined>(undefined);
 
@@ -32,13 +34,22 @@ export function TranscriptPrContextProvider(props: {
   const watches = useThreadPrWatches(props.thread);
   const autoFixRepository = useThreadAutoFixRepository(props.thread);
   const merge = useThreadPullRequestMerge(props.thread);
-  // The thread's attached PRs: only those take its Auto-fix repository and
-  // its merge, which main refuses for a PR the thread does not have.
-  const attachmentsByKey = useMemo(() => prs?.length
+  const attachmentsByKey = useMemo(() => autoFixRepository && prs
     ? new Map(prs.map((pr) => [buildPullRequestStatusKey(pr), pr]))
-    : undefined, [prs]);
-  const value = useMemo(() => ({ branchDrift, watches, autoFixRepository, attachmentsByKey, merge }),
-    [branchDrift, watches, autoFixRepository, attachmentsByKey, merge]);
+    : undefined, [autoFixRepository, prs]);
+  // Only the thread's attached PRs take its merge: main refuses any other.
+  // Keyed on the keys' text, not the `prs` array, which every navigation
+  // snapshot rebuilds: an unchanged attachment list keeps every chip in a
+  // long transcript from re-rendering.
+  const attachedKeys = merge && prs?.length
+    ? prs.map((pr) => buildPullRequestStatusKey(pr)).join("\n")
+    : "";
+  const mergeableKeys = useMemo(
+    () => attachedKeys ? new Set(attachedKeys.split("\n")) : undefined,
+    [attachedKeys],
+  );
+  const value = useMemo(() => ({ branchDrift, watches, autoFixRepository, attachmentsByKey, mergeableKeys, merge }),
+    [branchDrift, watches, autoFixRepository, attachmentsByKey, mergeableKeys, merge]);
 
   return <TranscriptPrContext.Provider value={value}>{props.children}</TranscriptPrContext.Provider>;
 }
@@ -50,6 +61,6 @@ export function useTranscriptPrContext(pr: PrSummary, prKey: string) {
     branchDrift: context?.branchDrift?.prKey === prKey ? context.branchDrift : undefined,
     watch: resolvePrChipWatch(context?.watches, pr,
       attachment ? context?.autoFixRepository : undefined, attachment),
-    merge: attachment ? context?.merge : undefined,
+    merge: context?.mergeableKeys?.has(prKey) ? context.merge : undefined,
   };
 }
