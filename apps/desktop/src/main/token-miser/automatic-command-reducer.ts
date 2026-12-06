@@ -771,7 +771,9 @@ export class AutomaticCommandTokenMiser {
     };
 
     slot.ttlTimer = setTimeout(() => {
-      void this.disposeSlot(key, slot, true);
+      if (!slot.confirming) {
+        void this.disposeSlot(key, slot, true);
+      }
     }, this.slotTtlMs);
     slot.ttlTimer.unref?.();
 
@@ -1073,6 +1075,7 @@ export class AutomaticCommandTokenMiser {
     toolUseId: string;
     output?: string;
     rejected?: boolean;
+    deferIfOutputMissing?: boolean;
   }): Promise<boolean> {
     const key = this.slotKey(params.backend, params.threadId, params.toolUseId);
     const slot = this.slots.get(key);
@@ -1085,6 +1088,20 @@ export class AutomaticCommandTokenMiser {
     }
     const staged = slot.staged;
     const handle = slot.handle;
+    // On Codex, item/completed can arrive before PostToolUse without
+    // aggregatedOutput. Leave an active staged slot intact for PostToolUse
+    // rather than prematurely discarding it; endTurn still cleans up orphans.
+    if (
+      params.deferIfOutputMissing
+      && !params.rejected
+      && params.output === undefined
+      && staged
+      && slot.passThrough !== true
+      && !slot.closed
+    ) {
+      slot.confirming = false;
+      return false;
+    }
     const confirmed = Boolean(
       !params.rejected
       && staged

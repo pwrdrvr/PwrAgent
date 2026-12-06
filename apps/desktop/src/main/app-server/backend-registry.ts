@@ -20592,6 +20592,8 @@ export class DesktopBackendRegistry {
   }
 
   private readonly trustedTokenMiserPluginHookClients = new WeakSet<BackendClient>();
+  private readonly tokenMiserPluginHookTrustPromises = new WeakMap<BackendClient, Promise<void>>();
+  private readonly tokenMiserPluginHookEmptyProbes = new WeakMap<BackendClient, number>();
 
   private async ensureTokenMiserPluginHooksTrusted(
     client: BackendClient,
@@ -20605,46 +20607,73 @@ export class DesktopBackendRegistry {
     ) {
       return;
     }
-    try {
-      const listed = await client.listHooks();
-      if (!listed.supported) {
-        this.trustedTokenMiserPluginHookClients.add(client);
-        return;
-      }
-      const editsByKey = new Map<string, string>();
-      let sawPluginHook = false;
-      for (const entry of listed.data) {
-        for (const hook of entry.hooks) {
-          if (hook.source === "plugin" && hook.pluginId === pluginId) {
-            sawPluginHook = true;
-            if (
-              hook.trustStatus !== "trusted"
-              && hook.trustStatus !== "managed"
-              && typeof hook.currentHash === "string"
-              && hook.currentHash.length > 0
-            ) {
-              editsByKey.set(hook.key, hook.currentHash);
+    const inFlight = this.tokenMiserPluginHookTrustPromises.get(client);
+    if (inFlight) {
+      await inFlight;
+      return;
+    }
+    const run = (async () => {
+      try {
+        const listed = await client.listHooks!();
+        if (!listed.supported) {
+          this.trustedTokenMiserPluginHookClients.add(client);
+          this.tokenMiserPluginHookEmptyProbes.delete(client);
+          return;
+        }
+        const editsByKey = new Map<string, string>();
+        let sawPluginHook = false;
+        for (const entry of listed.data) {
+          for (const hook of entry.hooks) {
+            if (hook.source === "plugin" && hook.pluginId === pluginId) {
+              sawPluginHook = true;
+              if (
+                hook.trustStatus !== "trusted"
+                && hook.trustStatus !== "managed"
+                && typeof hook.currentHash === "string"
+                && hook.currentHash.length > 0
+              ) {
+                editsByKey.set(hook.key, hook.currentHash);
+              }
             }
           }
         }
-      }
-      if (editsByKey.size > 0) {
-        await client.batchWriteConfig({
-          edits: [...editsByKey.entries()].map(([key, hash]) => ({
-            keyPath: `hooks.state.${JSON.stringify(key)}.trusted_hash`,
-            value: hash,
-            mergeStrategy: "replace",
-          })),
+        if (editsByKey.size > 0) {
+          await client.batchWriteConfig!({
+            edits: [...editsByKey.entries()].map(([key, hash]) => ({
+              keyPath: `hooks.state.${JSON.stringify(key)}.trusted_hash`,
+              value: hash,
+              mergeStrategy: "replace",
+            })),
+          });
+        }
+        if (sawPluginHook) {
+          this.trustedTokenMiserPluginHookClients.add(client);
+          this.tokenMiserPluginHookEmptyProbes.delete(client);
+        } else {
+          // Allow one retry in case plugin discovery lagged behind install,
+          // then stop probing on every turn until the client is restarted.
+          const emptyCount = (this.tokenMiserPluginHookEmptyProbes.get(client) ?? 0) + 1;
+          if (emptyCount >= 2) {
+            this.trustedTokenMiserPluginHookClients.add(client);
+            this.tokenMiserPluginHookEmptyProbes.delete(client);
+          } else {
+            this.tokenMiserPluginHookEmptyProbes.set(client, emptyCount);
+          }
+        }
+      } catch (error) {
+        backendRegistryLog.warn("Could not trust Token Miser plugin hooks in Codex", {
+          error: error instanceof Error ? error.message : String(error),
+          pluginId,
         });
       }
-      if (sawPluginHook) {
-        this.trustedTokenMiserPluginHookClients.add(client);
+    })();
+    this.tokenMiserPluginHookTrustPromises.set(client, run);
+    try {
+      await run;
+    } finally {
+      if (this.tokenMiserPluginHookTrustPromises.get(client) === run) {
+        this.tokenMiserPluginHookTrustPromises.delete(client);
       }
-    } catch (error) {
-      backendRegistryLog.warn("Could not trust Token Miser plugin hooks in Codex", {
-        error: error instanceof Error ? error.message : String(error),
-        pluginId,
-      });
     }
   }
 
@@ -26955,6 +26984,7 @@ export class DesktopBackendRegistry {
           toolUseId: item.id,
           output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
           rejected: item.status === "declined" || item.status === "cancelled",
+          deferIfOutputMissing: automaticBackend === "codex",
         }).then(() => undefined).catch((error) => {
           backendRegistryLog.warn("Could not confirm automatic Token Miser command", {
             backend: automaticBackend,

@@ -207,7 +207,6 @@ export class TokenMiserPluginManager {
     codexCommand: string;
     codexEnv: NodeJS.ProcessEnv;
   }): Promise<void> {
-    const source = await this.ensurePluginSource();
     const codexHome = params.codexEnv.CODEX_HOME?.trim()
       || path.join(os.homedir(), ".codex");
     const runtimeKey = `${path.resolve(codexHome)}\0${params.codexCommand}`;
@@ -219,10 +218,13 @@ export class TokenMiserPluginManager {
       await pending;
       return;
     }
-    const installation = this.installForRuntime({
-      ...params,
-      marketplaceRoot: source.marketplaceRoot,
-    });
+    const installation = (async () => {
+      const source = await this.ensurePluginSource();
+      await this.installForRuntime({
+        ...params,
+        marketplaceRoot: source.marketplaceRoot,
+      });
+    })();
     this.installationPromises.set(runtimeKey, installation);
     try {
       await installation;
