@@ -145,6 +145,7 @@ type RuntimeHarness = {
     notifyPeerDisconnected: (peerId: FederationInstanceId) => void;
   };
   onPeerStatusChanged: DesktopFederationRuntime["onPeerStatusChanged"];
+  onPeerLabelsChanged: DesktopFederationRuntime["onPeerLabelsChanged"];
   recordClientConnection: (params: {
     gatewayInstanceId: FederationInstanceId;
     gatewayUrl: string;
@@ -5606,7 +5607,9 @@ describe("federation short names", () => {
         sendEnvelope: (envelope) => toClient.push(envelope),
       });
       const published: AgentEvent[] = [];
+      let labelChanges = 0;
       runtime.setAgentEventPublisher((event) => published.push(event));
+      runtime.onPeerLabelsChanged(() => { labelChanges += 1; });
       const snapshot: FederationProtocolEnvelope = {
         id: "short-names-1",
         kind: "notification",
@@ -5638,6 +5641,7 @@ describe("federation short names", () => {
         .toHaveLength(1);
       expect(published.filter((event) => event.notification.method === "federation/shortNames/changed"))
         .toHaveLength(1);
+      expect(labelChanges).toBe(1);
     } finally {
       db.mockRestore();
       initialized.mockRestore();
