@@ -1,4 +1,4 @@
-import { recordTranscriptAppend } from "./transcript-append";
+import { recordTranscriptPrefix } from "./transcript-append";
 import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
 import {
@@ -74,6 +74,7 @@ import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/t
 import type { DesktopApi } from "./desktop-api";
 import { readRendererFederationTarget } from "./federation-window";
 import { isPendingEntryId } from "./pending-entry-id";
+import { mergeDetailOutputFiles } from "../features/thread-detail/thread-output-files";
 import { isPendingCodexBrowserCompletion } from "../features/thread-detail/codex-browser-completion";
 import {
   agentEventThreadIdentityKey,
@@ -125,6 +126,7 @@ import {
   createTranscriptHistoryIndex,
   createTranscriptReviewPresentation,
   prependTranscriptHistoryPage,
+  reviseArchivedOutputFiles,
   type LoadedTranscriptHistory,
   type TranscriptHistoryIndex,
 } from "./segmented-transcript";
@@ -612,7 +614,7 @@ function mergeTranscriptEntries(
       );
     }
   );
-  let unchangedPrefix = merged.length === responseEntries.length;
+  let retainedPrefix = merged.length === responseEntries.length ? responseEntries.length : 0;
   const mergedEntryIds = new Set<string>();
   let mergedEntryIndexById = new Map<string, number>();
   const retainedReviews: AppServerThreadReviewEntry[] = [];
@@ -699,7 +701,7 @@ function mergeTranscriptEntries(
   };
   const insertIndexedEntry = (index: number, entry: AppServerThreadEntry): void => {
     timedScanResume = undefined;
-    if (index < responseEntries.length) unchangedPrefix = false;
+    retainedPrefix = Math.min(retainedPrefix, index);
     merged.splice(index, 0, entry);
     recordEntryMetadata(entry, entry.id, index === merged.length - 1);
     indexMapsDirty = true;
@@ -747,7 +749,7 @@ function mergeTranscriptEntries(
           merged[existingIndex]!,
           optimisticEntry,
         );
-        if (existingIndex < responseEntries.length) unchangedPrefix = false;
+        retainedPrefix = Math.min(retainedPrefix, existingIndex);
         merged[existingIndex] = replaced;
         timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, existingIndex === merged.length - 1);
@@ -770,7 +772,7 @@ function mergeTranscriptEntries(
           merged[matchingReviewIndex]!,
           optimisticEntry,
         );
-        if (matchingReviewIndex < responseEntries.length) unchangedPrefix = false;
+        retainedPrefix = Math.min(retainedPrefix, matchingReviewIndex);
         merged[matchingReviewIndex] = replaced;
         timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, matchingReviewIndex === merged.length - 1);
@@ -1095,8 +1097,8 @@ function mergeTranscriptEntries(
   // end of its own turn, so every merged list ends there.
   if (retainedReviews.length === 0) {
     const anchored = anchorTurnUsageEntries(merged);
-    return unchangedPrefix && anchored === merged && merged.length > responseEntries.length
-      ? recordTranscriptAppend(responseEntries, merged)
+    return retainedPrefix > 0 && anchored === merged
+      ? recordTranscriptPrefix(responseEntries, merged, retainedPrefix)
       : anchored;
   }
   return reconcileRetainedTranscriptTail(merged, retainedReviews, new Map());
@@ -2305,7 +2307,21 @@ function pruneOptimisticEntries(
       && !isEntryNewerThanHydratedTranscript(entry, latestResponseCreatedAt)
     );
   };
-  return optimisticEntries.map((entry) => {
+  // A completed call can receive files after the snapshot that acknowledged
+  // its status. Carry just those files onto the current hydrated row.
+  const fileRevisions = new Map<string, AppServerThreadActivityEntry>();
+  for (const entry of optimisticEntries) {
+    if (entry.type !== "activity") continue;
+    for (const detail of entry.details) {
+      if (!detail.outputFiles?.length || detail.status !== "completed") continue;
+      const match = replayIndex.byDetailId.get(detail.id)?.find((row) => row.turn?.id === entry.turn?.id);
+      if (!match) continue;
+      const row = fileRevisions.get(match.id) ?? match;
+      const revised = mergeDetailOutputFiles(row, detail);
+      if (revised !== row) fileRevisions.set(row.id, revised);
+    }
+  }
+  const retained = optimisticEntries.map((entry) => {
     if (entry.type !== "activity" || !entry.id.startsWith("live-tools-")) {
       return entry;
     }
@@ -2430,6 +2446,7 @@ function pruneOptimisticEntries(
     }
     return true;
   });
+  return fileRevisions.size ? [...retained, ...fileRevisions.values()] : retained;
 }
 
 const completedReplayToolDetailCache = new WeakMap<AppServerThreadEntry[], Map<string, Set<string>>>();
@@ -10056,6 +10073,15 @@ export function useThreadSessionState(params: {
               fallbackStartedAt: current.activeTurnStartedAt,
               fallbackStatus: "completed",
             });
+            const detail = details[0];
+            const historyIndex = loadedHistoryIndexesRef.current[targetThreadKey];
+            if (details.length === 1 && detail?.outputFiles?.length && turn?.id && current.loadedHistory && historyIndex) {
+              const warmRows = current.response && getReplayActivityIndex(current.response.replay.entries).byDetailId.get(detail.id);
+              if (!warmRows?.some((row) => row.turn?.id === turn.id)) {
+                const revised = reviseArchivedOutputFiles(current.loadedHistory, historyIndex, turn.id, detail);
+                if (revised) return { ...current, loadedHistory: revised, lastTouchedAt: nextLastTouchedAt };
+              }
+            }
             return upsertLiveActivityEntry(current, {
               details,
               now: nextLastTouchedAt,
@@ -11783,7 +11809,9 @@ export function useThreadSessionState(params: {
       return tailDisplayEntries;
     }
     let patched: AppServerThreadEntry[] | undefined;
-    const ensurePatched = () => {
+    let firstChanged = tailDisplayEntries.length;
+    const ensurePatched = (index: number) => {
+      firstChanged = Math.min(firstChanged, index);
       if (!patched) {
         patched = tailDisplayEntries.slice();
       }
@@ -11810,7 +11838,7 @@ export function useThreadSessionState(params: {
         }
         const updated = appendCommandOutputDeltas(existing, itemDeltas);
         if (updated !== existing) {
-          ensurePatched()[entryIndex] = updated;
+          ensurePatched(entryIndex)[entryIndex] = updated;
         }
       }
     }
@@ -11820,7 +11848,7 @@ export function useThreadSessionState(params: {
         if (entryIndex === undefined) {
           continue;
         }
-        ensurePatched()[entryIndex] = pendingEntry;
+        ensurePatched(entryIndex)[entryIndex] = pendingEntry;
       }
     }
     if (pendingReasoningEntries && pendingReasoningEntries.size > 0) {
@@ -11829,10 +11857,10 @@ export function useThreadSessionState(params: {
         if (entryIndex === undefined) {
           continue;
         }
-        ensurePatched()[entryIndex] = pendingEntry;
+        ensurePatched(entryIndex)[entryIndex] = pendingEntry;
       }
     }
-    return patched ?? tailDisplayEntries;
+    return patched ? recordTranscriptPrefix(tailDisplayEntries, patched, firstChanged) : tailDisplayEntries;
   }, [
     liveOverlayIndex,
     selectedSession?.pendingCommandOutputs,

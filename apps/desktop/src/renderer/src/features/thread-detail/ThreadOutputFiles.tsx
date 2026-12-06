@@ -17,7 +17,7 @@ export function ThreadOutputFiles({ files }: { files: readonly AppServerThreadOu
         {files.map((file) => {
           const resource = file.kind === "resource" ? file : undefined;
           const url = httpsArtifactUrl(resource?.uri);
-          const owner = resource?.connectionId ?? resource?.server ?? "Claude Projects";
+          const owner = resource?.server ?? "Claude Projects";
           return (
             <li key={outputFileKey(file)} className="details-artifacts__item">
               <span className="details-artifacts__glyph" aria-hidden="true"><ArtifactPageIcon size={13} /></span>

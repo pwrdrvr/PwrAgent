@@ -1253,7 +1253,13 @@ export type AppServerThreadArtifactRef = AppServerThreadArtifactDetail & {
   touchedAt?: number;
 };
 
-export type AppServerResourceOwner = { server: string; connectionId?: string };
+export type AppServerResourceOwner = {
+  server: string;
+  /** Distinguishes server-local resources when the upstream owner cannot be verified. */
+  sourceKey?: string;
+  /** Older transcripts used the requested gateway connection as a deduplication key. */
+  connectionId?: string;
+};
 
 export type AppServerThreadOutputFile =
   | (AppServerResourceOwner & { kind: "resource"; uri: string; name: string; mimeType?: string; title?: string })

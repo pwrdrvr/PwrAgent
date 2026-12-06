@@ -1,12 +1,14 @@
 import { isRecordedTranscriptAppend, transcriptArrayView } from "./transcript-append";
 import type {
   AppServerReadThreadResponse,
+  AppServerThreadActivityDetail,
   AppServerThreadEntry,
   AppServerThreadMessage,
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import { applyCorrespondenceRevision, isCorrespondenceEntry } from "./transcript-correspondence";
+import { mergeDetailOutputFiles } from "../features/thread-detail/thread-output-files";
 import { isTurnAnswer, lateWorkBelongsAboveAnswer } from "../features/thread-detail/turn-answer-placement";
 import {
   addTranscriptReviewSegmentToIndex,
@@ -101,6 +103,30 @@ function transcriptRevisionAt<T>(revisions: ReadonlyMap<string, TranscriptRevisi
   let revision = revisions.get(id);
   while (revision && revision.version > version) revision = revision.previous;
   return revision?.value;
+}
+
+/** Apply a late completion in its archived slot, using the same versioned overrides as warm page revisions. */
+export function reviseArchivedOutputFiles(
+  history: LoadedTranscriptHistory,
+  index: TranscriptHistoryIndex,
+  turnId: string,
+  detail: AppServerThreadActivityDetail,
+): LoadedTranscriptHistory | undefined {
+  for (const { page, entryIndexes } of index.turnPages.get(turnId) ?? []) {
+    for (const position of entryIndexes) {
+      const original = page.entries[position]!;
+      if (original.type !== "activity") continue;
+      const previous = index.warmEntryOverrides.get(original.id);
+      const row = previous?.value ?? original;
+      if (row.type !== "activity" || !row.details.some((item) => item.id === detail.id && item.status === "completed")) continue;
+      const revised = mergeDetailOutputFiles(row, detail);
+      if (revised !== row) {
+        index.warmEntryOverrides.set(row.id, { value: revised, previous, version: ++index.warmRevisionVersion });
+        index.activityRevision++;
+      }
+      return { ...history };
+    }
+  }
 }
 
 function messagesForEntries(

@@ -1,7 +1,8 @@
-import { collectThreadOutputFiles, hasOutputFiles } from "./thread-output-files";
+import { forEachEntryOutputFile, hasOutputFiles } from "./thread-output-files";
 import type {
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
+  AppServerThreadOutputFile,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   artifactRefsFromEntry,
@@ -11,9 +12,10 @@ import {
 import {
   appendedTranscriptPages,
   segmentedTranscriptDisplay,
-  isTranscriptAppend,
   type SegmentedTranscriptDisplay,
 } from "../../lib/segmented-transcript";
+
+import { commonTranscriptPrefixLength } from "../../lib/transcript-append";
 
 const REFOLDED_TAIL_ENTRIES = 32;
 
@@ -52,23 +54,57 @@ function sameEntries(
 }
 
 export function createThreadArtifactsCollector(): ThreadArtifactsCollector {
-  return createEntryCollector((entry) => artifactRefsFromEntry(entry).length > 0, collectThreadArtifacts);
+  const settled: AppServerThreadEntry[] = [];
+  return createEntryCollector({
+    includes: (entry) => artifactRefsFromEntry(entry).length > 0,
+    reset: () => { settled.length = 0; },
+    fold: (entry) => { settled.push(entry); },
+    collectTail: (tail) => collectThreadArtifacts(tail.length ? [...settled, ...tail] : settled),
+  });
 }
 
 export function createThreadOutputFilesCollector() {
-  return createEntryCollector(hasOutputFiles, collectThreadOutputFiles);
+  const positions = new Map<string, number>();
+  const settled: AppServerThreadOutputFile[] = [];
+  return createEntryCollector({
+    includes: hasOutputFiles,
+    reset: () => {
+      positions.clear();
+      settled.length = 0;
+    },
+    fold: (entry) => forEachEntryOutputFile(entry, (key, file) => {
+      const position = positions.get(key);
+      if (position === undefined) {
+        positions.set(key, settled.length);
+        settled.push(file);
+      } else {
+        settled[position] = file;
+      }
+    }),
+    collectTail: (tail) => {
+      const files = settled.slice();
+      const tailFiles = new Map<string, AppServerThreadOutputFile>();
+      for (const entry of tail) forEachEntryOutputFile(entry, (key, file) => tailFiles.set(key, file));
+      for (const [key, file] of tailFiles) {
+        const position = positions.get(key);
+        if (position === undefined) files.push(file);
+        else files[position] = file;
+      }
+      return files;
+    },
+  });
 }
 
-function createEntryCollector<T>(
-  includes: (entry: AppServerThreadEntry) => boolean,
-  collectRecords: (entries: readonly AppServerThreadEntry[]) => T[],
-) {
+function createEntryCollector<T>(index: {
+  includes(entry: AppServerThreadEntry): boolean;
+  reset(): void;
+  fold(entry: AppServerThreadEntry): void;
+  collectTail(tail: AppServerThreadEntry[]): T[];
+}) {
   let foldedHistory: SegmentedTranscriptDisplay | undefined;
   let foldedCount = 0;
   let previousPlain: readonly AppServerThreadEntry[] | undefined;
-  let foldedMatches: AppServerThreadEntry[] = [];
-  let lastFolded: AppServerThreadEntry[] | undefined;
-  let lastFoldedLength = 0;
+  let settledChanged = true;
   let lastTail: AppServerThreadEntry[] = [];
   let lastRecords: T[] = [];
 
@@ -76,22 +112,24 @@ function createEntryCollector<T>(
     foldedHistory = undefined;
     foldedCount = 0;
     previousPlain = undefined;
-    foldedMatches = [];
+    index.reset();
+    settledChanged = true;
   };
 
   const prefixUnchanged = (entries: readonly AppServerThreadEntry[]): boolean => {
     if (!previousPlain || entries.length < foldedCount) return false;
-    if (previousPlain === entries || isTranscriptAppend(previousPlain, entries)) return true;
+    const shared = commonTranscriptPrefixLength(previousPlain, entries);
     // A late notification can replace any historical call, including a row between sampled anchors.
-    for (let index = 0; index < foldedCount; index++) {
+    for (let index = shared; index < foldedCount; index++) {
       if (previousPlain[index] !== entries[index]) return false;
     }
     return true;
   };
 
   const foldEntry = (entry: AppServerThreadEntry): void => {
-    if (includes(entry)) {
-      foldedMatches.push(entry);
+    if (index.includes(entry)) {
+      index.fold(entry);
+      settledChanged = true;
     }
   };
 
@@ -152,26 +190,25 @@ function createEntryCollector<T>(
 
       const tailMatches: AppServerThreadEntry[] = [];
       const tailStart = segments ? 0 : foldedCount;
-      for (let index = tailStart; index < entries.length; index += 1) {
-        const entry = entries[index]!;
-        if (includes(entry)) {
+      for (let offset = tailStart; offset < entries.length; offset += 1) {
+        const entry = entries[offset]!;
+        if (index.includes(entry)) {
           tailMatches.push(entry);
         }
       }
       if (
         input.livePendingEntry
-        && includes(input.livePendingEntry)
+        && index.includes(input.livePendingEntry)
       ) {
         tailMatches.push(input.livePendingEntry);
       }
 
-      if (lastFolded === foldedMatches && lastFoldedLength === foldedMatches.length && sameEntries(lastTail, tailMatches)) {
+      if (!settledChanged && sameEntries(lastTail, tailMatches)) {
         return lastRecords;
       }
-      lastFolded = foldedMatches;
-      lastFoldedLength = foldedMatches.length;
+      settledChanged = false;
       lastTail = tailMatches;
-      lastRecords = collectRecords(tailMatches.length ? [...foldedMatches, ...tailMatches] : foldedMatches);
+      lastRecords = index.collectTail(tailMatches);
       return lastRecords;
     },
   };

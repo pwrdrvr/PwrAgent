@@ -1,4 +1,9 @@
-import type { AppServerThreadEntry, AppServerThreadOutputFile } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  AppServerThreadActivityDetail,
+  AppServerThreadActivityEntry,
+  AppServerThreadEntry,
+  AppServerThreadOutputFile,
+} from "@pwragent/shared/contracts/normalized-app-server";
 
 export function isThreadOutputFile(value: unknown): value is AppServerThreadOutputFile {
   if (!value || typeof value !== "object") return false;
@@ -8,45 +13,59 @@ export function isThreadOutputFile(value: unknown): value is AppServerThreadOutp
     ? typeof file.documentId === "string" && Boolean(file.documentId)
     : file.kind === "resource" && typeof file.uri === "string" && typeof file.server === "string"
       && (file.connectionId === undefined || typeof file.connectionId === "string")
+      && (file.sourceKey === undefined || typeof file.sourceKey === "string")
       && (file.title === undefined || typeof file.title === "string");
 }
 
 export function outputFileKey(file: AppServerThreadOutputFile): string {
   return file.kind === "resource"
-    ? JSON.stringify([file.kind, file.server, file.connectionId, file.uri])
+    ? JSON.stringify([file.kind, file.server, file.sourceKey ?? file.connectionId, file.uri])
     : JSON.stringify([file.kind, file.documentId]);
 }
 
-export function hasOutputFiles(entry: AppServerThreadEntry): boolean {
-  return entry.type === "activity" && entry.details.some((detail) => Boolean(detail.outputFiles?.length));
+/** Preserve the hydrated row and its sibling calls when only the returned files arrive late. */
+export function mergeDetailOutputFiles(row: AppServerThreadActivityEntry, detail: AppServerThreadActivityDetail) {
+  if (!detail.outputFiles?.length || detail.status !== "completed") return row;
+  const index = row.details.findIndex((item) => item.id === detail.id && item.status === "completed");
+  if (index < 0) return row;
+  const previous = row.details[index]!;
+  const files = new Map(previous.outputFiles?.map((file) => [outputFileKey(file), file]));
+  const initialSize = files.size;
+  for (const file of detail.outputFiles) {
+    const key = outputFileKey(file);
+    if (!files.has(key)) files.set(key, file);
+  }
+  if (files.size === initialSize) return row;
+  const details = row.details.slice();
+  details[index] = { ...previous, outputFiles: [...files.values()] };
+  return { ...row, details };
 }
 
-function indexOutputFiles(entries: readonly AppServerThreadEntry[], byTurn: boolean) {
-  const groups = new Map<string, Map<string, AppServerThreadOutputFile>>();
-  for (const entry of entries) {
-    if (entry.type !== "activity") continue;
-    const groupId = byTurn ? entry.turn?.id : "";
-    if (groupId === undefined) continue;
-    for (const detail of entry.details) {
-      const outputs = detail.outputFiles;
-      if (!outputs?.length || detail.status !== "completed") continue;
-      let files = groups.get(groupId);
-      if (!files) {
-        files = new Map();
-        groups.set(groupId, files);
-      }
-      for (const file of outputs) {
-        files.set(outputFileKey(file), file);
-      }
+export function hasOutputFiles(entry: AppServerThreadEntry): boolean {
+  return entry.type === "activity" && entry.details.some((detail) => detail.status === "completed" && Boolean(detail.outputFiles?.length));
+}
+
+export function forEachEntryOutputFile(
+  entry: AppServerThreadEntry,
+  visit: (key: string, file: AppServerThreadOutputFile) => void,
+): void {
+  if (entry.type !== "activity") return;
+  for (const detail of entry.details) {
+    if (detail.status !== "completed") continue;
+    for (const file of detail.outputFiles ?? []) {
+      visit(outputFileKey(file), file);
     }
   }
-  return groups;
-}
-
-export function collectThreadOutputFiles(entries: readonly AppServerThreadEntry[]): AppServerThreadOutputFile[] {
-  return Array.from(indexOutputFiles(entries, false).get("")?.values() ?? []);
 }
 
 export function collectTurnOutputFiles(entries: readonly AppServerThreadEntry[]) {
-  return indexOutputFiles(entries, true);
+  const groups = new Map<string, Map<string, AppServerThreadOutputFile>>();
+  for (const entry of entries) {
+    const id = entry.turn?.id;
+    if (id === undefined || !hasOutputFiles(entry)) continue;
+    const files = groups.get(id) ?? new Map<string, AppServerThreadOutputFile>();
+    forEachEntryOutputFile(entry, (key, file) => files.set(key, file));
+    if (files.size) groups.set(id, files);
+  }
+  return groups;
 }

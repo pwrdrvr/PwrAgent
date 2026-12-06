@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AppServerThreadEntry, AppServerThreadOutputFile } from "@pwragent/shared/contracts/normalized-app-server";
+import { recordTranscriptPrefix } from "../../../lib/transcript-append";
 import { ThreadOutputFiles } from "../ThreadOutputFiles";
 import { createThreadOutputFilesCollector } from "../thread-artifacts-collector";
 import { buildLiveToolDetails } from "../live-transcript-activity";
@@ -13,7 +14,7 @@ afterEach(() => {
 
 it("keeps equal server-owned URIs distinct, deduplicates replay and opens only web files", () => {
   const files: AppServerThreadOutputFile[] = [
-    { kind: "resource", server: "alpha", uri: "file:///reports/report.csv", name: "Report A" },
+    { kind: "resource", server: "alpha", connectionId: "unverified-owner", uri: "file:///reports/report.csv", name: "Report A" },
     { kind: "resource", server: "beta", uri: "file:///reports/report.csv", name: "Report B" },
     { kind: "resource", server: "alpha", uri: "reports://documents/1", name: "Invoice" },
     { kind: "resource", server: "alpha", uri: "https://user:secret@example.org/a", name: "Private" },
@@ -33,6 +34,7 @@ it("keeps equal server-owned URIs distinct, deduplicates replay and opens only w
   expect(inDetails).toEqual(files);
   const open = vi.spyOn(window, "open").mockImplementation(() => null);
   render(<ThreadOutputFiles files={inDetails} />);
+  expect(screen.queryByText("unverified-owner")).toBeNull();
   expect(screen.getAllByRole("listitem")).toHaveLength(files.length);
   expect(screen.getAllByRole("button", { name: /^Open / })).toHaveLength(1);
   expect(screen.getAllByRole("button", { name: /^Copy URI/ })).toHaveLength(files.length);
@@ -51,5 +53,9 @@ it("picks up a late file on an earlier call between unchanged history rows", () 
   replaced[1] = { type: "activity", id: "1", summary: "Call", turn: { id: "turn" },
     details: [{ id: "1", kind: "command", label: "Call", status: "completed", outputFiles: [file] }],
   };
+  expect(collector.collect({ entries: replaced })).toEqual([file]);
+  const removed = recordTranscriptPrefix(entries, entries.slice(), entries.length);
+  recordTranscriptPrefix(entries, replaced, 1);
+  expect(collector.collect({ entries: removed })).toEqual([]);
   expect(collector.collect({ entries: replaced })).toEqual([file]);
 });

@@ -19,12 +19,21 @@ export function claudeMcpToolNames(message: object): Map<string, string> | undef
 export function claudeOutputSource(tool: string, input: Record<string, unknown>, mcpTool?: string): ClaudeOutputSource {
   if (tool === "Projects" && input.method === "project_write") return "project_write";
   if (!tool.startsWith("mcp__")) return undefined;
-  const server = mcpTool && tool.endsWith(`__${mcpTool}`)
-    ? tool.slice(5, -mcpTool.length - 2)
-    : /^mcp__(.+?)__.+$/u.exec(tool)?.[1];
-  if (!server) return undefined;
-  const connectionId = tool === CLAUDE_MCP_GATEWAY_TOOL && nonempty(input.connectionId);
-  return { server, ...(connectionId ? { connectionId } : {}) };
+  const qualified = tool.slice(5);
+  const separator = qualified.indexOf("__");
+  if (separator < 1 || separator + 2 === qualified.length) return undefined;
+  let server: string;
+  if (mcpTool && qualified.endsWith(`__${mcpTool}`)) {
+    server = qualified.slice(0, -mcpTool.length - 2);
+  } else if (qualified.indexOf("__", separator + 1) < 0) {
+    server = qualified.slice(0, separator);
+  } else {
+    return { server: tool, sourceKey: tool };
+  }
+  // Assistant frames lack the SDK server provenance supplied to canUseTool.
+  // Keep gateway routes distinct for deduplication without labelling the claimed connection as owner.
+  const route = tool === CLAUDE_MCP_GATEWAY_TOOL && nonempty(input.connectionId);
+  return route ? { server, sourceKey: route } : { server };
 }
 
 function nonempty(value: unknown): string | undefined {

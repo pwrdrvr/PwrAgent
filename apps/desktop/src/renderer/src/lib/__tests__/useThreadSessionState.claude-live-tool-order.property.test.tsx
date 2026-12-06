@@ -613,3 +613,34 @@ it("keeps a running Claude turn's tools in emission order around its commentary"
   // locally to search: 1,000 runs were clean.
   await fc.assert(fc.asyncProperty(scenario, replay), { numRuns: 5 });
 });
+
+it.each([false, true])("revises the hydrated call when its output files arrive after completion (paged %s)", async (paged) => {
+  const sim = new ClaudeThreadSimulation(paged);
+  sim.seedCompletedTurn("old");
+  const older = sim.read();
+  sim.seedCompletedTurn("new");
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => { sim.emit = listener; return () => undefined; },
+    readThread: async (request) => request.before ? older : sim.read(),
+  };
+  const thread = buildThread(sim.now);
+  const { result, unmount } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+  try {
+    await waitFor(() => expect(result.current.entries.some((entry) => entry.id === "new-tool")).toBe(true));
+    if (paged) await act(() => result.current.loadOlder());
+    await waitFor(() => expect(result.current.entries.some((entry) => entry.id === "old-tool")).toBe(true));
+    const files = [{ kind: "resource", server: "reports", uri: "reports:1", name: "Forecast" }];
+    const event = { backend: "claude", notification: { method: "item/completed", params: {
+      threadId: thread.id, turnId: "old", item: { id: "old-tool", type: "dynamicToolCall",
+        status: "completed", toolName: "reports/generate", outputFiles: files },
+    } } } as AgentEvent;
+    for (let delivery = 0; delivery < 2; delivery++) {
+      await act(async () => sim.emit(event));
+      const rows = result.current.entries.filter((entry) =>
+        entry.type === "activity" && entry.details.some((detail) => detail.id === "old-tool"));
+      expect(rows).toMatchObject([{ id: "old-tool", turn: { id: "old" }, details: [{ outputFiles: files }] }]);
+    }
+  } finally {
+    unmount();
+  }
+});
