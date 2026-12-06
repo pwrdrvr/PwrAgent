@@ -26,9 +26,9 @@ export function pullRequestUrlForge(url: string): "github" | "gitlab" | undefine
   if (!path) return undefined;
   const segments = path.split("/").filter(Boolean);
   const numberAt = (index: number): boolean => /^[1-9]\d*$/.test(segments[index] ?? "");
-  const gitlab = segments.findIndex((segment, index) =>
-    segment === "-" && segments[index + 1] === "merge_requests");
-  if (gitlab > 0 && numberAt(gitlab + 2)) return "gitlab";
+  const gitlab = segments.indexOf("merge_requests");
+  const gitlabRepoIndex = gitlab >= 1 && segments[gitlab - 1] === "-" ? gitlab - 2 : gitlab - 1;
+  if (gitlabRepoIndex >= 1 && numberAt(gitlab + 1)) return "gitlab";
   const github = segments.indexOf(FORGE_PRODUCTS.github.changeRequestPath);
   return github >= 2 && numberAt(github + 1) ? "github" : undefined;
 }

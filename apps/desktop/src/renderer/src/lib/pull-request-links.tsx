@@ -50,6 +50,33 @@ export type ThreadPullRequestNumberRequest = {
   federationTarget?: FederationRemoteTarget;
 };
 
+function sameMergeQueue(
+  left: PrSummary["mergeQueue"],
+  right: PrSummary["mergeQueue"],
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.kind === right.kind
+    && left.state === right.state
+    && left.position === right.position
+    && left.enqueuedAt === right.enqueuedAt
+    && left.removedAt === right.removedAt
+    && left.removedReason === right.removedReason
+    && left.removedReasonText === right.removedReasonText;
+}
+
+function sameAllowedMergeMethods(
+  left: PrSummary["allowedMergeMethods"],
+  right: PrSummary["allowedMergeMethods"],
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 function samePullRequestChip(
   left: PrSummary | undefined,
   right: PrSummary,
@@ -77,10 +104,10 @@ function samePullRequestChip(
     && left.lifecycleState === right.lifecycleState
     && left.reviewState === right.reviewState
     && left.mergeState === right.mergeState
+    && left.baseRefName === right.baseRefName
     && left.viewerCanMerge === right.viewerCanMerge
-    && left.mergeQueue?.kind === right.mergeQueue?.kind
-    && left.mergeQueue?.state === right.mergeQueue?.state
-    && (left.allowedMergeMethods?.join(",") ?? "") === (right.allowedMergeMethods?.join(",") ?? "")
+    && sameMergeQueue(left.mergeQueue, right.mergeQueue)
+    && sameAllowedMergeMethods(left.allowedMergeMethods, right.allowedMergeMethods)
     && left.url === right.url,
   );
 }

@@ -124,6 +124,8 @@ describe("pullRequestUrlForge", () => {
     expect(pullRequestUrlForge(URLS.github)).toBe("github");
     expect(pullRequestUrlForge(URLS.enterprise)).toBe("github");
     expect(pullRequestUrlForge(URLS.gitlab)).toBe("gitlab");
+    expect(pullRequestUrlForge("https://gitlab.com/team/app/merge_requests/7")).toBe("gitlab");
+    expect(pullRequestUrlForge("https://gitlab.com/only-one/merge_requests/7")).toBeUndefined();
     expect(pullRequestUrlForge("https://github.com/pwrdrvr/PwrAgent/issues/12")).toBeUndefined();
     expect(pullRequestUrlForge("not a url")).toBeUndefined();
   });

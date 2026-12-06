@@ -171,7 +171,9 @@ export class PrReviewOfferCoordinator {
     if (this.closed) return;
     if (!READINESS_FIELDS.some((field) => transition.changed[field] !== undefined)) return;
     const keys = new Set([transition.prKey]);
-    if (READINESS_FIELDS.some((field) => field !== "reviewState" && transition.changed[field] !== undefined)) {
+    if (READINESS_FIELDS.some((field) =>
+      field !== "reviewState" && field !== "viewerCanMerge" && transition.changed[field] !== undefined
+    )) {
       this.lowerChanges.delete(transition.prKey);
       this.lowerChanges.set(transition.prKey, ++this.lowerChangeSequence);
       if (this.lowerChanges.size > MAX_TRACKED_CHILDREN) {

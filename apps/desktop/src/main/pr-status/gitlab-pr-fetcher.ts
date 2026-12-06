@@ -764,7 +764,7 @@ export class GitLabPrFetcher {
     signal?.throwIfAborted();
     const command = poll?.command ?? (await awaitWithSignal(this.discover(), signal)).selectedCommand;
     if (!command) return undefined;
-    const key = JSON.stringify([command, host, project]);
+    const key = JSON.stringify([command, host.toLowerCase(), project.toLowerCase()]);
     const retryAt = this.projectMergeSettingsRetryAt.get(key);
     if (retryAt !== undefined && Date.now() < retryAt) return undefined;
     let read = this.projectMergeSettings.get(key);
@@ -787,6 +787,8 @@ export class GitLabPrFetcher {
         if (deferred) throw error;
         return undefined;
       });
+      // Prevent unhandledRejection if the initiating caller aborts before a deferred error settles.
+      void read.catch(() => {});
       this.projectMergeSettings.set(key, read);
     }
     try {
