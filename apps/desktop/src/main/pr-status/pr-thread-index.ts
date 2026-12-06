@@ -30,6 +30,10 @@ export class PrThreadIndex {
     return this.threadsByPr.get(prKey);
   }
 
+  prKeys(): IterableIterator<string> {
+    return this.threadsByPr.keys();
+  }
+
   clear(): void {
     this.threadsByPr.clear();
     this.prsByThread.clear();

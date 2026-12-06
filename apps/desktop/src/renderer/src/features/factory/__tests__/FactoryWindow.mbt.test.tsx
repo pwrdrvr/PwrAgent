@@ -278,17 +278,19 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
 
     let snapshotCalls = 0;
     let syncCalls = 0;
-    const pendingSnapshots = new Map<string, ReturnType<typeof deferred<FactoryAutopilotProjectSnapshot>>>();
+    const pendingAutopilot = new Map<string, ReturnType<typeof deferred<FactoryAutopilotProjectSnapshot>>>();
     const factoryAutopilot = vi.fn(async (cmd: FactoryAutopilotCommand) => {
       if (cmd.action === "snapshot") {
         snapshotCalls += 1;
         const gate = deferred<FactoryAutopilotProjectSnapshot>();
-        pendingSnapshots.set(cmd.projectKey, gate);
+        pendingAutopilot.set(`snapshot:${cmd.projectKey}`, gate);
         return gate.promise;
       }
       if (cmd.action === "sync_inventory") {
         syncCalls += 1;
-        return makeSnapshot(cmd.projectKey, "observe", 0, []);
+        const gate = deferred<FactoryAutopilotProjectSnapshot>();
+        pendingAutopilot.set(`sync:${cmd.projectKey}`, gate);
+        return gate.promise;
       }
       return makeSnapshot(cmd.projectKey, "observe", 0, []);
     });
@@ -302,29 +304,32 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
     });
 
     render(<FactoryWindow />);
-    await waitFor(() => expect(syncCalls).toBe(P));
 
-    // Resolve each project's snapshot in its own React commit to expose O(P^2 * M) rebuilds.
-    for (let resolved = 0; resolved < P; resolved++) {
-      await waitFor(() => expect(pendingSnapshots.size).toBeGreaterThan(0));
-      const [key, gate] = pendingSnapshots.entries().next().value!;
-      pendingSnapshots.delete(key);
+    // Resolve each project's Autopilot response in its own React commit to expose O(P^2 * M) rebuilds.
+    while (syncCalls < P || pendingAutopilot.size > 0) {
+      await waitFor(() => expect(pendingAutopilot.size).toBeGreaterThan(0));
+      const [entryKey, gate] = pendingAutopilot.entries().next().value!;
+      pendingAutopilot.delete(entryKey);
+      const projectKey = entryKey.slice(entryKey.indexOf(":") + 1);
       await act(async () => {
-        gate.resolve(makeSnapshot(key, "observe", 0, []));
+        gate.resolve(makeSnapshot(projectKey, "observe", 0, []));
         await Promise.resolve();
       });
     }
-    await waitFor(() => expect(snapshotCalls).toBe(P));
+    await waitFor(() => expect(syncCalls).toBe(P));
+    // Queued snapshots claimed by sync_inventory are skipped rather than duplicated.
+    expect(snapshotCalls).toBeLessThanOrEqual(P);
 
     // Per-project memoization keeps total builds strictly O(P * M):
-    // inventory (P*M) + sync (P*M) + snapshots (P*M) + 1 auto-detail (M) <= 3.5 * P * M.
+    // inventory (P*M) + sync (P*M) + early snapshots + 1 auto-detail (M) <= 3.5 * P * M.
     // Without per-project memoization, P staggered snapshot commits alone exceed P^2 * M (640+).
     expect(buildSpy.mock.calls.length).toBeLessThanOrEqual(4 * P * M);
 
-    // Unchanged window focus must trigger 0 extra autopilot snapshots and 0 item rebuilds.
+    // Unchanged window focus must trigger 0 extra autopilot snapshots/syncs and 0 item rebuilds.
     buildSpy.mockClear();
     const listBeforeFocus = listFactoryProjects.mock.calls.length;
     const snapshotsBeforeFocus = snapshotCalls;
+    const syncsBeforeFocus = syncCalls;
     await act(async () => {
       window.dispatchEvent(new Event("focus"));
     });
@@ -333,6 +338,7 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
       await Promise.resolve();
     });
     expect(snapshotCalls).toBe(snapshotsBeforeFocus);
+    expect(syncCalls).toBe(syncsBeforeFocus);
     expect(buildSpy.mock.calls.length).toBe(0);
   });
 });

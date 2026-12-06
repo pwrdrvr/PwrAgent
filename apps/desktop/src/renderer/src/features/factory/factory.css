@@ -232,6 +232,7 @@
 }
 
 .factory-banner {
+  flex-shrink: 0;
   margin: 0;
   padding: 8px 24px;
   border-bottom: 1px solid var(--border-subtle);
@@ -5560,8 +5561,8 @@
 }
 
 .factory-v3-shell {
-  display: grid;
-  grid-template-rows: var(--factory-viewbar-h) minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
   position: relative;
@@ -5571,6 +5572,7 @@
 .factory-v3-body {
   display: grid;
   grid-template-rows: minmax(0, 1fr);
+  flex: 1;
   min-height: 0;
   position: relative;
 }
@@ -5633,6 +5635,7 @@
 /* ---------- Row 2: Single Workspace Bar (zero-CLS symmetric grid) ---------- */
 
 .factory-viewbar {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;

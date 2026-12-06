@@ -12,6 +12,7 @@ import {
 import { classifyFactoryRollback } from "@pwragent/shared/factory-proof";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
 import { repositoryKey } from "../pr-status/forge-tool-contract";
@@ -725,17 +726,38 @@ function registryStatus(
   return currentStatus(scopedStatus(inventory, row, status), sampledAt);
 }
 
+export const FACTORY_GIT_BUSY_MESSAGE = "Local Git is temporarily busy while loading Factory projects. Retry in a moment.";
+
+export function rethrowFactoryGitThrottleError(error: unknown): never {
+  if (isGitLaunchCircuitOpenError(error)) {
+    throw new Error(FACTORY_GIT_BUSY_MESSAGE);
+  }
+  throw error;
+}
+
 export async function collectFactoryProject(value: unknown, ports: FactoryEvidencePorts): Promise<FactoryProjectProjection> {
   const {
     projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh,
     waitForReviewCoverage = true, selection, candidate: requestedBranch,
   } = readRequest(value);
-  const project = await ports.resolveProject(projectKey);
+  let project: Awaited<ReturnType<ProjectResolver>>;
+  try {
+    project = await ports.resolveProject(projectKey);
+  } catch (error) {
+    rethrowFactoryGitThrottleError(error);
+  }
   const remote = project?.origin;
   if (!project || !remote || remote.host !== HOST || remote.owner.includes("/") || remote.repo.toLowerCase() !== name.toLowerCase()) requestError();
   const owner = remote.owner;
   const now = ports.now ?? Date.now;
-  const branch = requestedBranch ? await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now) : undefined;
+  let branch: Awaited<ReturnType<typeof readFactoryBranch>> | undefined;
+  if (requestedBranch) {
+    try {
+      branch = await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now);
+    } catch (error) {
+      rethrowFactoryGitThrottleError(error);
+    }
+  }
   const candidate = branch?.candidate;
   if (candidate && !selection) return {
     projectKey,

@@ -33,6 +33,7 @@ import {
 } from "@pwragent/shared/factory-review-triage";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
 import type { FactoryLinkedThreadRef } from "./factory-linked-threads";
@@ -48,15 +49,60 @@ const DEFAULT_BRANCH_CANDIDATES = [
 ] as const;
 
 const POLICY_PATH = ".pwragent/factory.toml" as const;
+const MISSING_COMMIT_PATH_PATTERN = /^fatal: path '[^']+' (?:does not exist in|exists on disk, but not in) /im;
+
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  return {
+    ...env,
+    LC_ALL: "C",
+    LANGUAGE: "C",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_REPLACE_OBJECTS: "1",
+  };
+}
 
 async function git(cwd: string, args: string[], maxBuffer = 65_536, trim = true): Promise<string | undefined> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
-  const result = await runGitCommand(cwd, args, {
-    env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" },
-    timeout: 3_000,
-    maxBuffer,
-  }).catch(() => undefined);
-  return trim ? result?.stdout.trim() : result?.stdout;
+  try {
+    const result = await runGitCommand(cwd, args, {
+      env: gitEnv(),
+      timeout: 3_000,
+      maxBuffer,
+    });
+    return trim ? result.stdout.trim() : result.stdout;
+  } catch (error) {
+    if (isGitLaunchCircuitOpenError(error)) throw error;
+    return undefined;
+  }
+}
+
+async function readCommitBlob(
+  cwd: string,
+  oid: string,
+  filePath: string,
+  maxBuffer = 131_072,
+): Promise<{ status: "found"; content: string } | { status: "missing" } | { status: "error" }> {
+  try {
+    const result = await runGitCommand(cwd, ["show", `${oid}:${filePath}`], {
+      env: gitEnv(),
+      timeout: 3_000,
+      maxBuffer,
+    });
+    return { status: "found", content: result.stdout };
+  } catch (error) {
+    if (isGitLaunchCircuitOpenError(error)) throw error;
+    const record = error && typeof error === "object" ? error as { code?: unknown; stderr?: unknown } : undefined;
+    const stderr = typeof record?.stderr === "string"
+      ? record.stderr
+      : Buffer.isBuffer(record?.stderr)
+        ? record.stderr.toString("utf8")
+        : "";
+    if (record?.code === 128 && MISSING_COMMIT_PATH_PATTERN.test(stderr)) {
+      return { status: "missing" };
+    }
+    return { status: "error" };
+  }
 }
 
 export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: FactoryLocalProjectPolicy): ParsedFactoryPolicy {
@@ -94,10 +140,11 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
     if (cached && cached.oid === resolved.oid && cached.ref === resolved.ref) {
       return cached.result;
     }
-    const rawToml = await git(projectDir, ["show", `${resolved.oid}:${POLICY_PATH}`], 131_072, false);
-    if (rawToml === undefined && await git(projectDir, ["ls-tree", "--name-only", resolved.oid, "--", POLICY_PATH]) !== "") {
+    const blob = await readCommitBlob(projectDir, resolved.oid, POLICY_PATH, 131_072);
+    if (blob.status === "error" && await git(projectDir, ["ls-tree", "--name-only", resolved.oid, "--", POLICY_PATH]) !== "") {
       throw new Error("Cannot verify the default branch Factory policy.");
     }
+    const rawToml = blob.status === "found" ? blob.content : undefined;
     const result: ParsedFactoryPolicy = rawToml === undefined
       ? {
         policy: defaultFactoryPolicy({
