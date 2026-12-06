@@ -1382,8 +1382,10 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
   registerIntegratedTerminalIpcHandlers();
   registerMcpConnectionIpcHandlers();
   registerSettingsIpcHandlers(undefined, {
+    isOwnerRunning: ownerServices.isRunning,
     onConfigPatchWritten: async (patch, previousProviderDefaults) => {
       await ownerServices.onConfigPatchWritten(patch, previousProviderDefaults);
+      if (!ownerServices.isRunning()) return;
       if (
         patch.general?.developerMode !== undefined ||
         patch.general?.hotCpuProfilingEnabled !== undefined ||

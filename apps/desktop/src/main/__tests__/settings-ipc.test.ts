@@ -1711,7 +1711,13 @@ describe("settings ipc", () => {
     })).rejects.toThrow("Review and acknowledge the messaging safety principles in Settings → Messaging");
     expect(runtimeMock.applyConfig).not.toHaveBeenCalled();
 
-    await handlers.get(SETTINGS_WRITE_CONFIG_CHANNEL)?.(
+    // The competing lease can clear while the write applies its messaging config.
+    leaseCoordinatorMock.snapshot.mockReturnValueOnce({
+      ...leaseCoordinatorMock.snapshot(),
+      disabledReasonKind: "lease_held",
+      leaseHolder: { instanceId: "former-owner" },
+    });
+    const reply = await handlers.get(SETTINGS_WRITE_CONFIG_CHANNEL)?.(
       {},
       {
         patch: {
@@ -1727,6 +1733,8 @@ describe("settings ipc", () => {
       },
     );
 
+    expect(reply).toHaveProperty("snapshot.runtime.messaging");
+    expect(reply).not.toHaveProperty("snapshot.runtime.messaging.leaseHolder");
     expect(runtimeMock.applyConfig).toHaveBeenCalledWith(
       expect.objectContaining({
         enabled: true,

@@ -426,6 +426,9 @@ export function startOwnerServices(host: OwnerHostServices, options: OwnerStartO
 
 async function constructOwnerServices(host: OwnerHostServices, options: OwnerStartOptions) {
   if (ownerShutdownStarted) throw new Error("Owner startup was cancelled by shutdown.");
+  // Bootstrap graduation starts another owner in this process after clearing the quit flag.
+  const startup = ownerStartup;
+  const isRunning = (): boolean => !ownerShutdownStarted && ownerStartup === startup;
   installOwnerHostServices(host);
   ownerSubscriptions.add(subscribeManagedRuntimeProgress((event) => host.renderer.managedRuntimeProgress(event)));
   shutdownOwner = createShutdownBarrier({
@@ -2109,7 +2112,7 @@ wireOwnerRendererEvents();
     return runtime;
   })() : undefined;
   return {
-    registry, service, config, settings, federationRuntime, messagingRuntime,
+    isRunning, registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,
@@ -2119,6 +2122,7 @@ wireOwnerRendererEvents();
     factoryDeliveryLoop,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
+      if (!isRunning()) return;
       if (previousProviderDefaults) {
         getDesktopOverlayStore().applyProviderModelDefaults(
           previousProviderDefaults,
@@ -2129,12 +2133,14 @@ wireOwnerRendererEvents();
       // external file replacements. Await the same deduplicated invalidation
       // here so a direct Settings write cannot return ahead of its runtime
       // ownership boundary.
-      await getDesktopBackendRegistry().synchronizeProviderRuntimeSelections();
+      await registry.synchronizeProviderRuntimeSelections();
+      if (!isRunning()) return;
       if (patch.federation !== undefined) {
         // Store subscriptions also cover external config-file edits. Keep
         // direct settings writes awaiting the runtime change, while the
         // Cloudflare ingress switch leaves other peer sessions intact.
-        await applyFederationConfigPatch(getDesktopFederationRuntime(), patch.federation);
+        await applyFederationConfigPatch(federationRuntime, patch.federation);
+        if (!isRunning()) return;
       }
       if (patch.general?.turnRecovery !== undefined) {
         turnRecovery.observeSettingsChanged(patch.general.turnRecovery);

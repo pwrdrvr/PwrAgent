@@ -1474,14 +1474,13 @@ function readMessagingRuntimeState() {
 function resolveRuntimeMessagingState(
   messaging: DesktopSettingsSnapshot["messaging"],
   runtime: DesktopSettingsSnapshot["runtime"]["messaging"],
-  atRead?: ReturnType<typeof readMessagingRuntimeState>,
+  { lease: leaseSnapshot, enabled }: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopSettingsSnapshot["runtime"]["messaging"] {
-  const leaseSnapshot = atRead?.lease ?? getRuntimeMessagingLeaseCoordinator().snapshot();
   const leaseOverrideActive = leaseSnapshot.disabledReasonKind === "lease_held";
   const overrideActive =
     runtime.overrideActive === true || leaseOverrideActive;
   const runtimeEnabled = overrideActive
-    ? (atRead?.enabled ?? getDesktopMessagingRuntime().isEnabled())
+    ? enabled
     : messaging.enabled.value;
   const disabledReason =
     leaseSnapshot.disabledReason ?? runtime.disabledReason;
@@ -1534,7 +1533,7 @@ function selectedCodexSelectionFromSnapshot(
 
 function applyRuntimeMessagingSnapshot(
   snapshot: DesktopSettingsSnapshot,
-  runtimeState?: ReturnType<typeof readMessagingRuntimeState>,
+  runtimeState: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopSettingsSnapshot {
   return {
     ...snapshot,
@@ -1891,12 +1890,14 @@ function createProviderCatalogRefresh(
 export function registerSettingsIpcHandlers(
   service?: DesktopSettingsService,
   options?: {
+    isOwnerRunning?: () => boolean;
     onConfigPatchWritten?: (
       patch: DesktopSettingsConfigPatch,
       previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>,
     ) => void | Promise<void>;
   },
 ): void {
+  const isOwnerRunning = options?.isOwnerRunning ?? (() => true);
   registerReceivingFolderIpc();
   registerWorktreeFolderIpc(() => getService(service).resolveWorktreeFolder());
   disposeAntigravitySetup?.();
@@ -2183,32 +2184,36 @@ export function registerSettingsIpcHandlers(
       )
         ? issueProviderDiscoveryPermit("settings-user-action")
         : undefined;
+      const runtimeState = readMessagingRuntimeState();
       const update = await activeService.writeConfigPatchTargeted(
         request.patch,
         discoveryPermit,
       );
-      if (previousProviderDefaults) {
+      if (isOwnerRunning()) {
         await options?.onConfigPatchWritten?.(request.patch, previousProviderDefaults);
-      } else {
-        await options?.onConfigPatchWritten?.(request.patch);
       }
-      invalidateAcpRefreshCacheAfterWrite(request.patch);
-      if (
-        request.patch.applications?.gh?.hostSelection !== undefined
-        || request.patch.applications?.gh?.allowedHosts !== undefined
-        || request.patch.applications?.glab?.hostSelection !== undefined
-        || request.patch.applications?.glab?.allowedHosts !== undefined
-      ) {
-        clearGitHubRemoteCache();
+      const messagingChanged = messagingPatchTouchesRuntime(request.patch);
+      if (isOwnerRunning()) {
+        invalidateAcpRefreshCacheAfterWrite(request.patch);
+        if (
+          request.patch.applications?.gh?.hostSelection !== undefined
+          || request.patch.applications?.gh?.allowedHosts !== undefined
+          || request.patch.applications?.glab?.hostSelection !== undefined
+          || request.patch.applications?.glab?.allowedHosts !== undefined
+        ) {
+          clearGitHubRemoteCache();
+        }
+        if (service && messagingChanged) await applyLatestMessagingRuntimeConfig(activeService);
       }
-      if (service && messagingPatchTouchesRuntime(request.patch)) {
-        await applyLatestMessagingRuntimeConfig(activeService);
-      }
+      const snapshot = await activeService.readSettingsProjection();
+      // A messaging write can change its own effective state. Only sample the
+      // result from the owner that accepted the write, while it is still live.
+      const responseState = messagingChanged && isOwnerRunning()
+        ? readMessagingRuntimeState()
+        : runtimeState;
       return {
         update,
-        snapshot: applyRuntimeMessagingSnapshot(
-          await activeService.readSettingsProjection(),
-        ),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, responseState),
       };
     },
   );
@@ -2393,11 +2398,13 @@ export function registerSettingsIpcHandlers(
       }
       const activeService = getService(service);
       const before = activeService.readSelectedCodexSelection?.();
+      const runtimeState = readMessagingRuntimeState();
       const snapshot = applyRuntimeMessagingSnapshot(
         await activeService.refreshCodexDiscovery(
           issueProviderDiscoveryPermit(request.discoveryIntent),
           { installOpenAiCodex: request.installOpenAiCodex === true },
         ),
+        runtimeState,
       );
       const after = selectedCodexSelectionFromSnapshot(snapshot);
       const discoveryErroredWithoutSelection =
@@ -2407,7 +2414,7 @@ export function registerSettingsIpcHandlers(
         !discoveryErroredWithoutSelection
         && (before?.command !== after.command
           || before?.version !== after.version);
-      if (selectionChanged) {
+      if (selectionChanged && isOwnerRunning()) {
         await getDesktopBackendRegistry().invalidateProviderRuntimeSelections({
           acp: false,
           codex: true,
@@ -2703,20 +2710,21 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL);
   ipcMain.handle(
     SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
-    async (): Promise<ReadDesktopSettingsResponse> => ({
-      snapshot: applyRuntimeMessagingSnapshot(
-        await getService(service).refreshGitDiscovery(),
-      ),
-    }),
+    async (): Promise<ReadDesktopSettingsResponse> => {
+      const runtimeState = readMessagingRuntimeState();
+      const snapshot = await getService(service).refreshGitDiscovery();
+      return { snapshot: applyRuntimeMessagingSnapshot(snapshot, runtimeState) };
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_MANAGED_GIT_ACTION_CHANNEL);
   ipcMain.handle(
     SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
     async (_event, request: ManagedGitActionRequest): Promise<ManagedGitActionResponse> => {
+      const runtimeState = readMessagingRuntimeState();
       const { snapshot, error } = await getService(service).managedGitAction(request);
       return {
-        snapshot: applyRuntimeMessagingSnapshot(snapshot),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, runtimeState),
         ...(error ? { error } : {}),
       };
     },
@@ -2973,6 +2981,7 @@ export function registerSettingsIpcHandlers(
       request?: CompleteOnboardingCodexBootstrapRequest,
     ): Promise<CompleteOnboardingCodexBootstrapResponse> => {
       const activeService = getService(service);
+      const runtimeState = readMessagingRuntimeState();
       // Persist the wizard signal idempotently. The patch writer
       // skips the file write entirely when both values already match
       // what's on disk.
@@ -2983,13 +2992,11 @@ export function registerSettingsIpcHandlers(
         },
       });
       const snapshot = await activeService.readSettingsProjection();
-      await options?.onConfigPatchWritten?.(
-        {
-          onboarding: { completed: true, completedSource: "wizard" },
-        },
-      );
+      if (isOwnerRunning()) {
+        await options?.onConfigPatchWritten?.({ onboarding: { completed: true, completedSource: "wizard" } });
+      }
 
-      const shouldConnect = request?.connect !== false;
+      const shouldConnect = request?.connect !== false && isOwnerRunning();
       if (shouldConnect) {
         // Same one-time discovery the startup path would have done. This is
         // an explicit setup action, so it may initialize Codex after the
@@ -2999,6 +3006,7 @@ export function registerSettingsIpcHandlers(
         void registry
           .listThreads({ callerReason: "onboarding-bootstrap" })
           .then(async () => {
+            if (!isOwnerRunning()) return;
             await registry.listBackends(
               { includeUnavailable: true, refreshModels: true },
               permit,
@@ -3015,7 +3023,7 @@ export function registerSettingsIpcHandlers(
       }
 
       return {
-        snapshot: applyRuntimeMessagingSnapshot(snapshot),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, runtimeState),
         connectInitiated: shouldConnect,
       };
     },

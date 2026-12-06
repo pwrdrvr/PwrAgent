@@ -3942,8 +3942,13 @@ describe("bootstrapApp", async () => {
       | undefined;
     expect(activate).toBeTypeOf("function");
 
+    const settingsLifetime = (index: number) =>
+      (registerSettingsIpcHandlersMock.mock.calls[index][1] as { isOwnerRunning: () => boolean }).isOwnerRunning;
+    const bootstrapRunning = settingsLifetime(0);
+    expect(bootstrapRunning()).toBe(true);
     const first = activate!({ profile: "default" });
     await vi.waitFor(() => expect(currentMode).toBeNull());
+    expect(bootstrapRunning()).toBe(false);
     // Second concurrent call arrives while bootstrap teardown is still in flight
     // and isBootstrapProfile() returns false.
     const second = activate!({ profile: "default" });
@@ -3952,6 +3957,8 @@ describe("bootstrapApp", async () => {
     const [firstResult, secondResult] = await Promise.all([first, second]);
     expect(firstResult).toEqual({ profile: "default", status: "activated" });
     expect(secondResult).toEqual({ profile: "default", status: "activated" });
+    expect(bootstrapRunning()).toBe(false);
+    expect(settingsLifetime(1)()).toBe(true);
     expect(rebindAutoUpdaterConfigStoreSubscriptionMock).toHaveBeenCalledTimes(1);
   });
 
