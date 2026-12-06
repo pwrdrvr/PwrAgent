@@ -1,3 +1,4 @@
+import { createFactoryLinkedThreadReader } from "../factory/factory-linked-threads";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -26,7 +27,6 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import {
   createClientAutoMergeCoordinator,
-  resolveLinkedThreadsForPrUrls,
 } from "../factory/factory-autopilot-live-pr";
 import * as gitExecutable from "../app-server/git-executable";
 import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
@@ -496,10 +496,10 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
     }
   });
 
-  it("deduplicates duplicate PR URLs in resolveLinkedThreadsForPrUrls and always prefers unsettled threads over settled ones", () => {
+  it("deduplicates duplicate PR URLs and always prefers unsettled threads over settled ones", () => {
     const prUrl = `https://github.com/${REPO}/pull/801`;
-    const resolved = resolveLinkedThreadsForPrUrls({
-      attachments: [
+    const linked = createFactoryLinkedThreadReader({
+      readAttachments: () => [
         {
           backend: "codex",
           threadId: "thr-unsettled",
@@ -520,7 +520,7 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
       isThreadRunning: (t) => t.threadId === "thr-settled-busy",
     });
 
-    const info: FactoryLinkedThreadInfo | undefined = resolved.byPrUrl[normalizeFactoryPrUrl(prUrl)!];
+    const info: FactoryLinkedThreadInfo | undefined = linked.readSnapshot(REPO, [])[normalizeFactoryPrUrl(prUrl)!];
     expect(info?.threadId).toBe("thr-unsettled");
     expect(info?.openPrCount).toBe(1);
     expect(info?.canCloseAndSettle).toBe(true);
@@ -565,39 +565,39 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
         const terminalMap = new Map<string, "closed" | "merged">();
         const observedEffects: string[] = [];
 
-        const resolveLinked = () =>
-          resolveLinkedThreadsForPrUrls({
-            attachments: [
-              {
-                backend: "codex",
-                threadId: "thr-shared",
-                title: "Shared thread",
-                snoozedUntil: threadSnoozedUntil,
-                settledAt: threadSettledAt,
-                prs: prUrls.map((url, idx) => ({
-                  url,
-                  number: prNumbers[idx],
-                  title: `PR ${prNumbers[idx]}`,
-                  state: "open",
-                  lifecycleState: "open",
-                }) as never),
-              },
-            ],
-            isThreadRunning: () => false,
-            readPrLifecycle: (url) => terminalMap.get(normalizeFactoryPrUrl(url)!),
-          });
+        const linked = createFactoryLinkedThreadReader({
+          readAttachments: () => [
+            {
+              backend: "codex",
+              threadId: "thr-shared",
+              title: "Shared thread",
+              snoozedUntil: threadSnoozedUntil,
+              settledAt: threadSettledAt,
+              prs: prUrls.map((url, idx) => ({
+                url,
+                number: prNumbers[idx],
+                title: `PR ${prNumbers[idx]}`,
+                state: "open",
+                lifecycleState: "open",
+              }) as never),
+            },
+          ],
+          isThreadRunning: () => false,
+          readPrLifecycle: (url) => terminalMap.get(normalizeFactoryPrUrl(url)!),
+        });
 
         const runtime = createOwnerFactoryAutopilot({
           store,
           leaseHeld: () => true,
           resolveProjectDir: async () => "/example/aster",
           policyReader: { readDefaultBranchPolicy: async () => ({ policy, warnings: [] }) },
-          resolveLinkedThreads: () => resolveLinked().byPrUrl,
+          resolveLinkedThreads: linked.readSnapshot,
+          resolveLinkedThreadRefs: linked.readRefs,
           snoozeThread: async ({ snoozedUntil }) => {
             threadSnoozedUntil = snoozedUntil ?? undefined;
           },
           closePrAndSettle: async ({ prUrl, settleThread }) => {
-            const openUrls = resolveLinked().threadOpenPrUrlsByThreadKey.get("codex:thr-shared") ?? [];
+            const openUrls = linked.readOpenPrUrls({ backend: "codex", threadId: "thr-shared" });
             const wasLastOpen = openUrls.length === 1 && normalizeFactoryPrUrl(openUrls[0]) === normalizeFactoryPrUrl(prUrl);
             terminalMap.set(normalizeFactoryPrUrl(prUrl)!, "closed");
             if (settleThread && wasLastOpen && threadSettledAt === undefined) {

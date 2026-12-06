@@ -2,11 +2,13 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { runGitCommand } from "../app-server/git-executable";
 import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
+import { createFactoryLinkedThreadReader } from "../factory/factory-linked-threads";
 import { StateDb } from "../state/state-db";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -291,6 +293,63 @@ describe("createOwnerFactoryAutopilot", () => {
     });
   });
 
+  it("keeps inventory-only links scoped to each response when project origins overlap", async () => {
+    const { store } = await createTempDb();
+    const oldRepo = "northwind/old";
+    const newRepo = "northwind/new";
+    const projectKey = "directory:/example/aster";
+    const urls = [oldRepo, newRepo].map((repo) => `https://github.com/${repo}/pull/4`);
+    const linked = createFactoryLinkedThreadReader({
+      readAttachments: () => ["old", "new"].map((repo, index) => ({
+        backend: "codex", threadId: repo,
+        prs: [{ url: urls[index]!, number: 4, provider: "github.com", org: "northwind", repo, state: "passing" }],
+      })),
+      isThreadRunning: () => false,
+    });
+    const syncReachedTransition = Promise.withResolvers<void>();
+    const finishSync = Promise.withResolvers<void>();
+    const runtime = createOwnerFactoryAutopilot({
+      store,
+      leaseHeld: () => true,
+      resolveProjectDir: async () => "/example/aster",
+      policyReader: {
+        readDefaultBranchPolicy: async () => ({
+          policy: defaultFactoryPolicy({ ref: "refs/heads/main", commitOid: "a".repeat(40), found: true }),
+          warnings: [],
+        }),
+      },
+      resolveLinkedThreads: linked.readSnapshot,
+      onTransition: async () => {
+        syncReachedTransition.resolve();
+        await finishSync.promise;
+      },
+    });
+
+    const sync = runtime.command({
+      action: "sync_inventory", projectKey, repository: oldRepo, repositoryId: "old-repo",
+      pullRequests: [{ prNumber: 5, title: "Creates a run", url: `https://github.com/${oldRepo}/pull/5` }],
+    }) as Promise<FactoryAutopilotProjectSnapshot>;
+    try {
+      await Promise.race([syncReachedTransition.promise, sync]);
+      const next = await runtime.command({
+        action: "snapshot", projectKey, repository: newRepo,
+      }) as FactoryAutopilotProjectSnapshot;
+      expect(next.repository).toBe(newRepo);
+      expect(Object.keys(next.linkedThreadsByPrUrl ?? {})).toEqual([urls[1]]);
+    } finally {
+      finishSync.resolve();
+      await sync;
+    }
+
+    const old = await sync;
+    expect(old.repository).toBe(oldRepo);
+    expect(Object.keys(old.linkedThreadsByPrUrl ?? {})).toEqual([urls[0]]);
+
+    const current = await runtime.command({ action: "snapshot", projectKey }) as FactoryAutopilotProjectSnapshot;
+    expect(current.repository).toBe(newRepo);
+    expect(Object.keys(current.linkedThreadsByPrUrl ?? {})).toEqual([urls[1]]);
+  });
+
   it("handles semi-auto walkthrough commands: sibling thread snooze, close & settle, message/review dispatch, client auto-merge, and live spend hydration", async () => {
     const { store } = await createTempDb();
     let clock = 1_790_000_000_000;
@@ -346,6 +405,9 @@ describe("createOwnerFactoryAutopilot", () => {
           canCloseAndSettle: false,
         },
       }),
+      resolveLinkedThreadRefs: () => new Map([pr10Url, pr11Url].map((url) => [
+        url.toLowerCase(), { backend: "codex", threadId: "thr-shared", threadRef: sharedThreadRef },
+      ])),
       readRunSpendUsd,
       snoozeThread,
       closePrAndSettle,

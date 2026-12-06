@@ -525,7 +525,7 @@ export interface FactoryAutopilotProjectSnapshot {
   activeRunCount: number;
   maxConcurrentRuns: number;
   runs: FactoryRun[];
-  /** Live linked-thread metadata keyed by normalized PR URL (lower-cased host/owner/repo/pull/number). */
+  /** Live linked threads for the project repository and its runs, keyed by normalized PR URL. */
   linkedThreadsByPrUrl?: Record<string, FactoryLinkedThreadInfo>;
   observeSummary: FactoryObserveSummary;
   observeEntries: FactoryObserveEntry[];
