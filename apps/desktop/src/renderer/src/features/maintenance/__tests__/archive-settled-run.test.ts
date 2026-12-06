@@ -1,6 +1,18 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { allOutcomes, ArchiveSettledLedger, archiveSettledRunText, groupOutcomes, OUTCOME_GROUPS } from "../archive-settled-run";
+import type {
+  ArchiveThreadCleanupResult,
+  RemoveLockedThreadWorktreeResponse,
+} from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  allOutcomes,
+  ArchiveSettledLedger,
+  archiveSettledRunText,
+  groupOutcomes,
+  OUTCOME_GROUPS,
+  outcomeAsMaintenanceItem,
+} from "../archive-settled-run";
+import { itemAfterUnlockAndRemove, offersUnlockAndRemove } from "../thread-maintenance-run-items";
 
 const KEPT = { removedWorktree: false, deletedBranch: false, worktreePath: "/contrived/kept", skippedReason: "Uncommitted changes over the snapshot limit." };
 
@@ -65,6 +77,93 @@ describe("ArchiveSettledLedger", () => {
     ledger.archived(thread, { key: "codex:a", cleanup: [], cleanupPending: false });
     ledger.failed("codex:a", thread, "Removing the viewer pin failed.");
     expect(ledger.view()).toMatchObject({ archived: 1, failed: 0, kept: 0, groups: [] });
+  });
+
+  it("keeps locked flag, lock reason, and federation target only for locked kept worktrees", () => {
+    const cleanupArb: fc.Arbitrary<ArchiveThreadCleanupResult> = fc.oneof(
+      fc.string().map((lockReason): ArchiveThreadCleanupResult => ({
+        removedWorktree: false,
+        deletedBranch: false,
+        worktreePath: "/contrived/locked",
+        skippedReason: "Locked worktree",
+        kept: { reason: "worktree-locked", worktreePath: "/contrived/locked", lockReason },
+      })),
+      fc.constant<ArchiveThreadCleanupResult>({
+        removedWorktree: false,
+        deletedBranch: false,
+        worktreePath: "/contrived/older-owner",
+        skippedReason: "Git has it locked.",
+      }),
+      fc.constant<ArchiveThreadCleanupResult>(KEPT),
+      fc.constant<ArchiveThreadCleanupResult>({
+        removedWorktree: false,
+        deletedBranch: false,
+        worktreePath: "/contrived/err",
+        error: "Permission denied",
+      }),
+    );
+    fc.assert(fc.property(cleanupArb, fc.boolean(), (cleanup, remote) => {
+      const target = remote ? { scope: "remote" as const, instanceId: "peer-1" } : undefined;
+      const ledger = new ArchiveSettledLedger(1);
+      ledger.archived(
+        { id: "t1", source: "codex", title: "Thread 1", ...(target ? { federationTarget: target } : {}) },
+        { key: "codex:t1", cleanup: [cleanup], cleanupPending: false },
+      );
+      ledger.finishArchiving();
+      const [outcome] = allOutcomes(ledger.view());
+      expect(outcome).toBeDefined();
+      const expectLocked = Boolean(cleanup.kept && !cleanup.removedWorktree);
+      expect(outcome!.locked).toBe(expectLocked ? true : undefined);
+      expect(outcome!.lockReason).toBe(expectLocked ? cleanup.kept!.lockReason : undefined);
+      expect(outcome!.federationTarget).toEqual(target);
+      expect(offersUnlockAndRemove(outcomeAsMaintenanceItem(outcome!))).toBe(expectLocked);
+    }));
+  });
+
+  it("updates kept count and copy text after Unlock and Remove without breaking group bounds", () => {
+    const responseArb = fc.oneof(
+      fc.constant<RemoveLockedThreadWorktreeResponse>({ status: "removed", worktreePath: "/contrived/locked" }),
+      fc.string().map((message): RemoveLockedThreadWorktreeResponse => ({ status: "failed", worktreePath: "/contrived/locked", message })),
+      fc.option(fc.string(), { nil: undefined }).map((lockReason): RemoveLockedThreadWorktreeResponse => ({
+        status: "kept",
+        worktreePath: "/contrived/locked",
+        reason: "Locked worktree",
+        ...(lockReason !== undefined ? { kept: { reason: "worktree-locked" as const, worktreePath: "/contrived/locked", lockReason } } : {}),
+      })),
+    );
+    fc.assert(fc.property(fc.array(responseArb, { minLength: 1, maxLength: 5 }), (responses) => {
+      const ledger = new ArchiveSettledLedger(2);
+      ledger.archived({ id: "a", source: "codex", title: "Locked" }, {
+        key: "codex:a", cleanupPending: false,
+        cleanup: [{
+          removedWorktree: false, deletedBranch: false, worktreePath: "/contrived/locked",
+          skippedReason: "Locked worktree",
+          kept: { reason: "worktree-locked", worktreePath: "/contrived/locked", lockReason: "release prep" },
+        }],
+      });
+      ledger.archived({ id: "b", source: "codex", title: "Other" }, {
+        key: "codex:b", cleanupPending: false, cleanup: [KEPT],
+      });
+      ledger.finishArchiving();
+      const [lockedOutcome, otherOutcome] = allOutcomes(ledger.view());
+      // Non-locked rows are ignored by recordUnlock.
+      ledger.recordUnlock(otherOutcome!.order, itemAfterUnlockAndRemove(outcomeAsMaintenanceItem(otherOutcome!), {
+        status: "removed", worktreePath: "/contrived/kept",
+      }, 1, 100));
+      expect(ledger.view().kept).toBe(2);
+
+      let current = outcomeAsMaintenanceItem(lockedOutcome!);
+      for (const [step, response] of responses.entries()) {
+        current = itemAfterUnlockAndRemove(current, response, step + 1, 200 + step);
+        ledger.recordUnlock(lockedOutcome!.order, current);
+      }
+      const view = ledger.view();
+      const expectedKept = current.status === "done" ? 1 : 2;
+      expect(view.kept).toBe(expectedKept);
+      const text = archiveSettledRunText(view, "harbor");
+      if (current.status === "done") expect(text).toContain("Locked (/contrived/locked) — Removed");
+      else if (current.status === "failed") expect(text).toContain("Removal failed");
+    }));
   });
 });
 
