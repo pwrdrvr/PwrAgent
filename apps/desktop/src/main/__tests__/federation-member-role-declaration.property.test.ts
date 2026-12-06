@@ -41,16 +41,14 @@ async function receiver(initialRole: FederationPeerRole) {
   const store = new FederationStore(db);
   store.upsertPeer({ peer: { id: "member", label: "Fixture member", role: "client", status: "connected",
     capabilities: [...FEDERATION_CAPABILITIES], pinnedPublicKeyPem: "fixture" }, assignedRole: initialRole, updatedAt: 1 });
-  const stop = new Error("Router constructed; no listener needed");
   vi.mocked(getDesktopSettingsService).mockReturnValue({ readFederationConfig: () => ({}),
-    getOrCreateFederationNoiseStaticKeyPair: async () => { throw stop; },
   } as unknown as ReturnType<typeof getDesktopSettingsService>);
   const instance = Object.assign(new DesktopFederationRuntime(), { localInstanceId: "receiver", store: () => store,
     durableTurnRequestService: () => ({}), subscribeLocalBackendEvents: () => {},
     broadcastPeerDirectory: () => {}, sendEnvelopeToTarget: () => {}, publishPeerStatus: () => {} }) as unknown as DesktopFederationRuntime;
   const runtime = instance as unknown as { router?: FederationRouter; filePushReceiver?: { dispose(): Promise<void> };
     startAfterLeaseAcquired(mode: string, config: object): Promise<void> };
-  await expect(runtime.startAfterLeaseAcquired("disabled", {})).rejects.toBe(stop);
+  await runtime.startAfterLeaseAcquired("disabled", {});
   const router = runtime.router!;
   router.registerConnection({ peerId: "member", capabilities: [...FEDERATION_CAPABILITIES], sendEnvelope: () => {} });
   router.registerConnection({ peerId: "relay", capabilities: [...FEDERATION_CAPABILITIES], sendEnvelope: () => {} });

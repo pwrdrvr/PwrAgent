@@ -8,6 +8,11 @@ security boundary remains authoritative.
 Federation is disabled by default. An operator explicitly enables a gateway,
 enrolls each client with a short-lived invite, and can revoke an enrolled peer.
 
+The [hosted Federation Worker](../packages/federation/relay/README.md) keeps
+Noise between client and native gateway when forwarding native traffic. Its
+read-only relay uses WSS with TLS terminating at Cloudflare, along with signed
+Federation device proofs and key pinning.
+
 ## The Three Independent Questions
 
 Every federation setup needs clear answers to three different questions:

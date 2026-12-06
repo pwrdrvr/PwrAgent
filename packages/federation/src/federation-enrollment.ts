@@ -30,12 +30,16 @@ export type FederationEnrollmentInvite = FederationEnrollmentEntry & {
   token: string;
 };
 
+export const HOSTED_FEDERATION_PIN_PREFIX = "hosted-wss:";
+
 export type FederationInvitePayload = {
   version: typeof FEDERATION_INVITE_VERSION;
   token: string;
   gatewayInstanceId: FederationInstanceId;
   gatewayPublicKeyPem: string;
   gatewayNoisePublicKey: string;
+  /** Explicit opt-in for the TLS-only hosted relay. Legacy invites use Noise. */
+  transport?: "hosted-wss";
   gatewayUrl: string;
   /**
    * Ordered candidate endpoints for the same pinned gateway identity.
@@ -134,10 +138,31 @@ export function decodeFederationInvite(
       "Federation invite endpoints must all be ws://, wss://, or ssh:// URLs with valid hostnames.",
     );
   }
+  if (parsed.transport !== undefined && (parsed.transport !== "hosted-wss"
+    || parsed.gatewayNoisePublicKey !== ""
+    || !isHostedFederationEndpoint(parsed.gatewayUrl)
+    || parsed.gatewayEndpoints !== undefined)) {
+    throw new Error("Hosted federation requires one pinned WSS endpoint.");
+  }
+  if (parsed.gatewayNoisePublicKey.startsWith(HOSTED_FEDERATION_PIN_PREFIX)) {
+    throw new Error("Invalid federation Noise public key.");
+  }
   if (parsed.expiresAt <= now) {
     throw new Error("Federation invite has expired.");
   }
   return parsed as FederationInvitePayload;
+}
+
+/** Hosted pairings cannot fall back to plaintext, Noise, SSH, or another host. */
+export function isHostedFederationEndpoint(endpoint: string): boolean {
+  if (!isFederationGatewayEndpointUrl(endpoint)) return false;
+  try {
+    const url = new URL(endpoint);
+    return url.protocol === "wss:" && url.href === endpoint && !url.username && !url.password
+      && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
 }
 
 export function completeFederationEnrollment(params: {

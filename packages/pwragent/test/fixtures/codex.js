@@ -154,8 +154,19 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         }
       }
       threads[threadId] ||= { id: threadId, cwd: params.cwd, turns: [] };
+      if (process.env.PWRAGENT_TEST_RELAY_PAGINATION === "1" && method === "thread/start") {
+        Object.assign(threads[threadId], {
+          createdAt: Math.floor(Date.now() / 1000), updatedAt: Math.floor(Date.now() / 1000),
+          preview: "Federation fixture", name: "Federation fixture", status: { type: "idle" },
+          turns: ["older", "newer"].map(page => ({ id: `turn-${page}`, status: "completed",
+            items: [{ type: "agentMessage", id: `item-${page}`, text: `Fixture result ${page}` }] })),
+        });
+      }
       persist();
       reply({ thread: threads[threadId] });
+      if (process.env.PWRAGENT_TEST_RELAY_PAGINATION === "1" && method === "thread/start") {
+        send({ method: "thread/started", params: { thread: threads[threadId] } });
+      }
     } else if (method === "turn/start") {
       assertApprovalPolicy(params.approvalPolicy);
       if (assertSandbox(params, "sandboxPolicy", ["read-only", "workspace-write"])) assert.equal(params.sandboxPolicy.networkAccess, false);
@@ -240,7 +251,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         ? { data: [], nextCursor: "fixture-repeated-cursor" }
         : { data: Object.values(threads).filter(thread => Boolean(thread.archived) === (params.archived === true)), nextCursor: null });
     } else if (method === "thread/turns/list") {
-      reply({ data: threads[params.threadId].turns.slice().reverse().map((turn) => ({ ...turn, itemsView: "full" })), nextCursor: null });
+      const turns = threads[params.threadId].turns.slice().reverse().map((turn) => ({ ...turn, itemsView: "full" }));
+      if (process.env.PWRAGENT_TEST_RELAY_PAGINATION === "1") {
+        const start = params.cursor ? Number(params.cursor.slice("fixture-page:".length)) : 0;
+        const end = start + (params.limit ?? turns.length);
+        reply({ data: turns.slice(start, end), nextCursor: end < turns.length ? `fixture-page:${end}` : null });
+      } else {
+        reply({ data: turns, nextCursor: null });
+      }
     } else if (method === "thread/name/set") {
       threads[params.threadId].name = params.name;
       persist();

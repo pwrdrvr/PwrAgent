@@ -15,6 +15,11 @@ Tunnel presence is independent of peer identity and running work. Federation
 does not replicate its owner-local transcript onto the gateway for recovery
 after loss of the outpost disk.
 
+The [hosted Federation Worker](../packages/federation/relay/README.md) can
+forward native WebSocket traffic to an existing gateway. For the read-only
+relay it admits connections to a tenant-scoped Durable Object, which switches
+Federation envelopes and keeps transcript authority on the originating owner.
+
 ## Trust Model
 
 - Cloudflare Tunnel is a reachability and edge-filtering layer. It can restrict
