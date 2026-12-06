@@ -496,30 +496,24 @@ export class ArchiveCleanupInventory {
   }
 
   private async refreshArchiveFleet(index: ArchiveFleetIndex, context?: ArchiveCleanupContext): Promise<"rebuilt" | "current"> {
-    let rebuilt = false;
-    const maxPasses = 4;
-    for (let pass = 0; pass < maxPasses; pass += 1) {
+    const maxIncrementalPasses = 4;
+    for (let pass = 0; pass < maxIncrementalPasses; pass += 1) {
       // Past a quarter of the fleet, one complete read costs less than reading
       // each changed identity on its own.
-      if (!index.needsRebuild && index.dirtyCount > Math.max(ARCHIVE_CLEANUP_SLICE_SIZE, index.size / 4)) {
+      if (index.dirtyCount > Math.max(ARCHIVE_CLEANUP_SLICE_SIZE, index.size / 4)) {
         index.requestRebuild("many identities changed");
       }
-      if (index.needsRebuild) {
-        await this.rebuildArchiveFleet(index, context);
-        rebuilt = true;
-        if (!index.needsRebuild && index.dirtyCount === 0) return "rebuilt";
-        continue;
-      }
-      if (index.dirtyCount === 0) return rebuilt ? "rebuilt" : "current";
+      if (index.needsRebuild) break;
+      if (index.dirtyCount === 0) return "current";
       await this.refreshDirtyArchiveFleetRows(index, context);
-      if (!index.needsRebuild && index.dirtyCount === 0) return rebuilt ? "rebuilt" : "current";
+      if (index.needsRebuild) break;
+      if (index.dirtyCount === 0) return "current";
     }
-    if (index.needsRebuild || index.dirtyCount > 0) {
-      index.requestRebuild("dirty rows kept changing during fleet refresh");
-      await this.rebuildArchiveFleet(index, context);
-      return "rebuilt";
+    if (!index.needsRebuild && index.dirtyCount > 0) {
+      index.requestRebuild("dirty rows kept changing during incremental refresh");
     }
-    return rebuilt ? "rebuilt" : "current";
+    await this.rebuildArchiveFleet(index, context);
+    return "rebuilt";
   }
 
   /** Read again only the identities a writer or notification changed. */
