@@ -1368,17 +1368,20 @@ function isStalePrStatus(current: PrStatusRegistryEntry, pr: PrSummary, fetchedA
 const STALE_PR_OBSERVATION_LOG_SAMPLE = 5;
 
 type FactoryOrigin = Awaited<ReturnType<typeof readFactoryOrigin>>;
+type FactoryOriginCacheEntry = {
+  at: number;
+  origin: Promise<FactoryOrigin | undefined>;
+  /** Whether the folder is a linked worktree; read the first time the project list needs it. */
+  linkedWorktree?: Promise<boolean>;
+};
 /** How long a project's origin is reused when Factory re-lists projects on focus. */
 const FACTORY_ORIGIN_TTL_MS = 30_000;
+/** Upper bound on cached Factory project origin entries (LRU evicted). */
+const FACTORY_ORIGIN_CACHE_LIMIT = 512;
 
 class DesktopAppServerService {
   /** Origins by project path. Factory re-lists projects on every focus of its window. */
-  private readonly factoryOrigins = new Map<string, {
-    at: number;
-    origin: Promise<FactoryOrigin | undefined>;
-    /** Whether the folder is a linked worktree; read the first time the project list needs it. */
-    linkedWorktree?: Promise<boolean>;
-  }>();
+  private readonly factoryOrigins = new Map<string, FactoryOriginCacheEntry>();
   private readonly factoryForgeCache = new FactoryForgeCache();
   private readonly factoryPolicyReader = createGitDefaultBranchPolicyReader();
   private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
@@ -4358,11 +4361,18 @@ class DesktopAppServerService {
       return { path: directory, origin: await this.readCachedFactoryOrigin(directory, resolveSsh) };
     }
     try {
-      return { path: directory, origin: await readFactoryOrigin(directory, resolveSsh) };
+      const origin = await readFactoryOrigin(directory, resolveSsh);
+      const previous = this.factoryOrigins.get(directory);
+      this.setCachedFactoryOrigin(directory, {
+        at: Date.now(),
+        origin: Promise.resolve(origin),
+        ...(previous?.linkedWorktree ? { linkedWorktree: previous.linkedWorktree } : {}),
+      });
+      return { path: directory, origin };
     } catch (error) {
       if (isGitLaunchCircuitOpenError(error) && options?.fallbackToCachedOriginOnThrottle) {
-        const cached = this.factoryOrigins.get(directory);
-        if (cached && Date.now() - cached.at < FACTORY_ORIGIN_TTL_MS) {
+        const cached = this.getFreshFactoryOriginEntry(directory);
+        if (cached) {
           const origin = await cached.origin.catch(() => undefined);
           if (origin) return { path: directory, origin };
         }
@@ -5087,21 +5097,36 @@ class DesktopAppServerService {
     return threads;
   }
 
+  private setCachedFactoryOrigin(folder: string, entry: FactoryOriginCacheEntry): void {
+    this.factoryOrigins.delete(folder);
+    this.factoryOrigins.set(folder, entry);
+    while (this.factoryOrigins.size > FACTORY_ORIGIN_CACHE_LIMIT) {
+      const oldest = this.factoryOrigins.keys().next().value;
+      if (oldest === undefined) break;
+      this.factoryOrigins.delete(oldest);
+    }
+  }
+
+  private getFreshFactoryOriginEntry(folder: string, now = Date.now()): FactoryOriginCacheEntry | undefined {
+    const cached = this.factoryOrigins.get(folder);
+    if (!cached) return undefined;
+    if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) {
+      this.factoryOrigins.delete(folder);
+      return undefined;
+    }
+    this.factoryOrigins.delete(folder);
+    this.factoryOrigins.set(folder, cached);
+    return cached;
+  }
+
   private readCachedFactoryOrigin(
     folder: string,
     resolveSsh?: (host: string) => Promise<string | undefined>,
     now = Date.now(),
   ): Promise<FactoryOrigin | undefined> {
-    for (const [cachedPath, cached] of this.factoryOrigins) {
-      if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(cachedPath);
-    }
-    let cached = this.factoryOrigins.get(folder);
+    let cached = this.getFreshFactoryOriginEntry(folder, now);
     if (!cached) {
-      const entry: {
-        at: number;
-        origin: Promise<FactoryOrigin | undefined>;
-        linkedWorktree?: Promise<boolean>;
-      } = {
+      const entry: FactoryOriginCacheEntry = {
         at: now,
         origin: readFactoryOrigin(folder, resolveSsh).catch((error) => {
           // Never poison the 30s origin cache when Git is temporarily throttled.
@@ -5110,7 +5135,7 @@ class DesktopAppServerService {
           return undefined;
         }),
       };
-      this.factoryOrigins.set(folder, entry);
+      this.setCachedFactoryOrigin(folder, entry);
       cached = entry;
     }
     return cached.origin;
@@ -5302,9 +5327,19 @@ class DesktopAppServerService {
     for (const [cachedPath, cached] of this.factoryOrigins) {
       if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(cachedPath);
     }
+    let gitThrottled = false;
     const inspect = async (project: ProjectCandidate): Promise<FactoryProjectOption> => {
-      const originPromise = this.readCachedFactoryOrigin(project.path, resolveSsh, now).catch(() => undefined);
-      const cached = this.factoryOrigins.get(project.path);
+      const existingCached = this.getFreshFactoryOriginEntry(project.path, now);
+      const originPromise = (existingCached
+        ? existingCached.origin
+        : gitThrottled
+          ? Promise.resolve(undefined)
+          : this.readCachedFactoryOrigin(project.path, resolveSsh, now)
+      ).catch((error) => {
+        if (isGitLaunchCircuitOpenError(error)) gitThrottled = true;
+        return undefined;
+      });
+      const cached = existingCached ?? this.factoryOrigins.get(project.path);
       // A linked worktree's `.git` is a file naming the clone's Git directory.
       const linkedWorktreePromise = cached
         ? (cached.linkedWorktree ??= fs.promises.lstat(path.join(project.path, ".git"))

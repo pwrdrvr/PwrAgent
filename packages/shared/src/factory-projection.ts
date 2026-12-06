@@ -121,7 +121,7 @@ export function compareFactoryProjectPriority(
   const labelDiff = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
   if (labelDiff !== 0) return labelDiff;
 
-  return a.key.localeCompare(b.key);
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
 export function rankFactoryProjects<T extends FactoryProjectPriorityCandidate>(

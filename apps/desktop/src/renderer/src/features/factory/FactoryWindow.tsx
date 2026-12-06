@@ -612,6 +612,12 @@ function FactoryWorkspace(props: {
   const initialReadStartedRef = useRef(false);
   const syncedInventoryRef = useRef<Record<string, string>>({});
   const fetchedSnapshotNonceRef = useRef<Map<string, number>>(new Map());
+  const syncClaimedNonceRef = useRef<Map<string, number>>(new Map());
+  const inFlightSnapshotRef = useRef<Map<string, {
+    nonce: number;
+    promise: Promise<FactoryAutopilotProjectSnapshot | undefined>;
+  }>>(new Map());
+  const autopilotSessionRef = useRef(0);
   const projectQueueCacheRef = useRef<Map<string, {
     project: FactoryProjectOption;
     entry: FactoryProjectFleetEntry | undefined;
@@ -902,40 +908,77 @@ function FactoryWorkspace(props: {
 
   useEffect(() => {
     fetchedSnapshotNonceRef.current.clear();
+    syncClaimedNonceRef.current.clear();
+    inFlightSnapshotRef.current.clear();
+    syncedInventoryRef.current = {};
   }, [props.autopilot]);
+
+  useEffect(() => {
+    const session = ++autopilotSessionRef.current;
+    return () => {
+      if (autopilotSessionRef.current === session) {
+        autopilotSessionRef.current += 1;
+      }
+    };
+  }, [props.autopilot, autopilotRefreshNonce]);
 
   useEffect(() => {
     const autopilot = props.autopilot;
     if (!autopilot || props.projects.length === 0) return undefined;
     const pendingProjects = props.projects.filter(
-      (project) => fetchedSnapshotNonceRef.current.get(project.key) !== autopilotRefreshNonce,
+      (project) =>
+        fetchedSnapshotNonceRef.current.get(project.key) !== autopilotRefreshNonce
+        && syncClaimedNonceRef.current.get(project.key) !== autopilotRefreshNonce,
     );
     if (pendingProjects.length === 0) return undefined;
     for (const project of pendingProjects) {
       fetchedSnapshotNonceRef.current.set(project.key, autopilotRefreshNonce);
     }
+    const session = autopilotSessionRef.current;
     let active = true;
     let cursor = 0;
-    const completedKeys = new Set<string>();
+    const dispatchedKeys = new Set<string>();
     const concurrency = Math.min(AUTOPILOT_IPC_CONCURRENCY, pendingProjects.length);
     const worker = async () => {
       while (active && cursor < pendingProjects.length) {
         const project = pendingProjects[cursor++]!;
+        if (syncClaimedNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+          dispatchedKeys.add(project.key);
+          continue;
+        }
+        dispatchedKeys.add(project.key);
         const repo = project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
+        const snapshotPromise = autopilot({
+          action: "snapshot",
+          projectKey: project.key,
+          repository: repo,
+        }).then(
+          (result) => result as FactoryAutopilotProjectSnapshot,
+          () => undefined,
+        );
+        const inFlightEntry = { nonce: autopilotRefreshNonce, promise: snapshotPromise };
+        inFlightSnapshotRef.current.set(project.key, inFlightEntry);
         try {
-          const result = await autopilot({
-            action: "snapshot",
-            projectKey: project.key,
-            repository: repo,
-          });
-          if (!active) return;
-          completedKeys.add(project.key);
+          const snapshot = await snapshotPromise;
+          if (inFlightSnapshotRef.current.get(project.key) === inFlightEntry) {
+            inFlightSnapshotRef.current.delete(project.key);
+          }
+          if (autopilotSessionRef.current !== session) return;
+          if (!snapshot) {
+            if (fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+              fetchedSnapshotNonceRef.current.delete(project.key);
+            }
+            continue;
+          }
           setAutopilotSnapshots((prev) => ({
             ...prev,
-            [project.key]: result as FactoryAutopilotProjectSnapshot,
+            [project.key]: snapshot,
           }));
           setAutopilotError(undefined);
         } catch {
+          if (inFlightSnapshotRef.current.get(project.key) === inFlightEntry) {
+            inFlightSnapshotRef.current.delete(project.key);
+          }
           if (fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce) {
             fetchedSnapshotNonceRef.current.delete(project.key);
           }
@@ -946,7 +989,11 @@ function FactoryWorkspace(props: {
     return () => {
       active = false;
       for (const project of pendingProjects) {
-        if (!completedKeys.has(project.key) && fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+        if (
+          !dispatchedKeys.has(project.key)
+          && syncClaimedNonceRef.current.get(project.key) !== autopilotRefreshNonce
+          && fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce
+        ) {
           fetchedSnapshotNonceRef.current.delete(project.key);
         }
       }
@@ -961,6 +1008,8 @@ function FactoryWorkspace(props: {
       project: FactoryProjectOption;
       inventory: NonNullable<FactoryProjectFleetEntry["inventory"]>;
       syncKey: string;
+      claimed: boolean;
+      inFlightSnapshot?: Promise<FactoryAutopilotProjectSnapshot | undefined>;
     }> = [];
     for (const project of scopedProjects) {
       const entry = fleet.entriesByProject.get(project.key);
@@ -979,17 +1028,41 @@ function FactoryWorkspace(props: {
       ) {
         continue;
       }
-      pendingSyncs.push({ project, inventory, syncKey });
+      const inFlight = inFlightSnapshotRef.current.get(project.key);
+      const matchingInFlight = inFlight && inFlight.nonce === autopilotRefreshNonce ? inFlight.promise : undefined;
+      if (inventory.pullRequests.length === 0 && !existingSnapshot && matchingInFlight) {
+        pendingSyncs.push({ project, inventory, syncKey, claimed: false, inFlightSnapshot: matchingInFlight });
+      } else {
+        syncClaimedNonceRef.current.set(project.key, autopilotRefreshNonce);
+        pendingSyncs.push({ project, inventory, syncKey, claimed: true });
+      }
     }
     if (pendingSyncs.length === 0) return undefined;
+    const session = autopilotSessionRef.current;
     let active = true;
     let cursor = 0;
-    const completedKeys = new Set<string>();
+    const dispatchedKeys = new Set<string>();
     const concurrency = Math.min(AUTOPILOT_IPC_CONCURRENCY, pendingSyncs.length);
     const worker = async () => {
       while (active && cursor < pendingSyncs.length) {
-        const { project, inventory, syncKey } = pendingSyncs[cursor++]!;
+        const { project, inventory, syncKey, claimed, inFlightSnapshot } = pendingSyncs[cursor++]!;
         try {
+          if (inFlightSnapshot) {
+            const snapshot = await inFlightSnapshot;
+            if (!active || autopilotSessionRef.current !== session || syncedInventoryRef.current[project.key] !== syncKey) {
+              return;
+            }
+            const expectedRepo = `${inventory.repository.owner}/${inventory.repository.name}`.toLowerCase();
+            if (
+              snapshot
+              && snapshot.runs.length === 0
+              && snapshot.repository?.toLowerCase() === expectedRepo
+            ) {
+              dispatchedKeys.add(project.key);
+              continue;
+            }
+          }
+          dispatchedKeys.add(project.key);
           const result = await autopilot({
             action: "sync_inventory",
             projectKey: project.key,
@@ -997,8 +1070,9 @@ function FactoryWorkspace(props: {
             repositoryId: inventory.repository.id!,
             pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
           });
-          if (!active) return;
-          completedKeys.add(project.key);
+          if (autopilotSessionRef.current !== session || syncedInventoryRef.current[project.key] !== syncKey) {
+            return;
+          }
           fetchedSnapshotNonceRef.current.set(project.key, autopilotRefreshNonce);
           setAutopilotSnapshots((prev) => ({
             ...prev,
@@ -1008,15 +1082,29 @@ function FactoryWorkspace(props: {
           if (syncedInventoryRef.current[project.key] === syncKey) {
             delete syncedInventoryRef.current[project.key];
           }
+          if (claimed && syncClaimedNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+            syncClaimedNonceRef.current.delete(project.key);
+            if (!autopilotSnapshotsRef.current[project.key] && fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+              fetchedSnapshotNonceRef.current.delete(project.key);
+            }
+          }
         }
       }
     };
     void Promise.all(Array.from({ length: concurrency }, worker));
     return () => {
       active = false;
-      for (const { project, syncKey } of pendingSyncs) {
-        if (!completedKeys.has(project.key) && syncedInventoryRef.current[project.key] === syncKey) {
-          delete syncedInventoryRef.current[project.key];
+      for (const { project, syncKey, claimed } of pendingSyncs) {
+        if (!dispatchedKeys.has(project.key)) {
+          if (syncedInventoryRef.current[project.key] === syncKey) {
+            delete syncedInventoryRef.current[project.key];
+          }
+          if (claimed && syncClaimedNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+            syncClaimedNonceRef.current.delete(project.key);
+            if (!autopilotSnapshotsRef.current[project.key] && fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+              fetchedSnapshotNonceRef.current.delete(project.key);
+            }
+          }
         }
       }
     };
