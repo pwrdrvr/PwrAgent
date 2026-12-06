@@ -89,6 +89,12 @@ type PrChipProps = {
    * the window merges. Keep its identity stable for unchanged data.
    */
   merge?: PrCardMerge;
+  /**
+   * Told when the enterable card opens and closes. A surface that hides
+   * itself once the pointer leaves it (the unpinned context rail) holds
+   * still while the pointer is on the card, which portals outside it.
+   */
+  onCardOpenChange?: (open: boolean) => void;
   stackThread?: NavigationThreadSummary;
   showStackTag?: boolean;
   onVisibilityChange?: (visible: boolean) => void;
@@ -291,6 +297,12 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     const bridgeCard = bridgeCardRef.current;
     return () => sidebarPrCardBridge.hidden(bridgeCard);
   }, []);
+  const onCardOpenChange = props.onCardOpenChange;
+  useEffect(() => {
+    if (!cardActions || !tooltipVisible || !onCardOpenChange) return;
+    onCardOpenChange(true);
+    return () => onCardOpenChange(false);
+  }, [cardActions, tooltipVisible, onCardOpenChange]);
 
   // `resolvePrChipPresentation` owns the draft / conflict / checks-running
   // rules, including the "defer to the sibling status pills" case, so the
