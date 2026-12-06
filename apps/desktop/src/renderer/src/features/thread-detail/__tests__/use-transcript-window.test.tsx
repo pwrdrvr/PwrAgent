@@ -4,6 +4,8 @@ import {
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
   THREAD_HISTORY_PAGE_LIMIT,
 } from "../../../lib/thread-history-limits";
+import { recordTranscriptAppend } from "../../../lib/transcript-append";
+import { isTranscriptAppend } from "../../../lib/segmented-transcript";
 import { useTranscriptWindow } from "../useTranscriptWindow";
 
 function entries(count: number): string[] {
@@ -272,6 +274,98 @@ describe("useTranscriptWindow", () => {
 
     expect(result.current.visibleEntries).toHaveLength(
       DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT + THREAD_HISTORY_PAGE_LIMIT,
+    );
+  });
+
+  it("anchors the window start across live appends instead of evicting top entries", () => {
+    const initial = [
+      { id: "prompt-0", role: "user" as const, text: "First prompt", type: "message" as const },
+      ...assistantEntries(100),
+    ];
+    let current = initial;
+    const { result, rerender } = renderHook(
+      (props: { entries: MessageEntry[] }) =>
+        useTranscriptWindow({
+          entries: props.entries,
+          onLoadOlder: vi.fn(),
+          threadKey: "t-append",
+        }),
+      { initialProps: { entries: current } },
+    );
+
+    const firstVisible = result.current.visibleEntries;
+    const initialStart = result.current.contiguousStartEntry;
+    expect(firstVisible[0]?.id).toBe("prompt-0");
+    expect(initialStart?.id).toBe("assistant-60");
+
+    // Append 10 entries including a new user steer prompt.
+    for (let i = 0; i < 10; i++) {
+      const next: MessageEntry = {
+        id: `live-${i}`,
+        role: i === 5 ? "user" : "assistant",
+        text: `Live ${i}`,
+        type: "message",
+      };
+      current = recordTranscriptAppend(current, [...current, next]);
+      const prevVisible = result.current.visibleEntries;
+      rerender({ entries: current });
+      expect(result.current.visibleEntries[0]?.id).toBe("prompt-0");
+      expect(result.current.contiguousStartEntry).toBe(initialStart);
+      expect(isTranscriptAppend(prevVisible, result.current.visibleEntries)).toBe(true);
+    }
+    expect(result.current.visibleEntries).toHaveLength(
+      DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT + 1 + 10,
+    );
+  });
+
+  it("still caps initial cold hydration from empty to a long thread", () => {
+    const { result, rerender } = renderHook(
+      (props: { entries: string[] }) =>
+        useTranscriptWindow({
+          entries: props.entries,
+          onLoadOlder: vi.fn(),
+          threadKey: "t-cold",
+        }),
+      { initialProps: { entries: [] as string[] } },
+    );
+
+    expect(result.current.visibleEntries).toHaveLength(0);
+    rerender({ entries: entries(200) });
+    expect(result.current.visibleEntries).toHaveLength(
+      DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
+    );
+    expect(result.current.visibleEntries[0]).toBe(
+      `e${200 - DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT}`,
+    );
+  });
+
+  it("reveals a full older page on loadOlder even after many live appends", async () => {
+    let current = entries(200);
+    const { result, rerender } = renderHook(
+      (props: { entries: string[] }) =>
+        useTranscriptWindow({
+          entries: props.entries,
+          onLoadOlder: vi.fn(),
+          threadKey: "t-older-after-appends",
+        }),
+      { initialProps: { entries: current } },
+    );
+
+    // Append 60 entries (more than THREAD_HISTORY_PAGE_LIMIT).
+    for (let i = 0; i < 60; i++) {
+      current = recordTranscriptAppend(current, [...current, `live-${i}`]);
+      rerender({ entries: current });
+    }
+    const beforeCount = result.current.visibleEntries.length;
+    expect(beforeCount).toBe(DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT + 60);
+
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    rerender({ entries: current });
+
+    expect(result.current.visibleEntries.length).toBe(
+      beforeCount + THREAD_HISTORY_PAGE_LIMIT,
     );
   });
 });

@@ -75,7 +75,18 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
 
   // The live reading offset is needed on prepend/remeasure, even when a
   // scroll stays inside the current mounted window and requires no commit.
-  const anchor = useRef<{ id?: string; within: number; height: number }>({ within: 0, height: 600 });
+  const anchor = useRef<{ id?: string; within: number; offset: number; height: number }>({
+    within: 0,
+    offset: 0,
+    height: 600,
+  });
+  // When a live thread crosses TRANSCRIPT_WINDOW_THRESHOLD from a mounted
+  // non-windowed list, keep all rows mounted for one layout commit so their
+  // real heights and the current scrollTop are measured before any rows above
+  // the viewport are replaced by spacers. Cold mounts above the threshold
+  // virtualize immediately.
+  const windowReady = useRef(enabled);
+  const deferWindow = enabled && committed.current !== undefined && !windowReady.current;
   const pinnedIds = useRef<string[]>([]);
   const pins = pinnedIds.current;
   const selectionSpan = useRef<{ start?: string; end?: string }>({});
@@ -97,10 +108,13 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
   }, []);
   const viewport = anchor.current;
   const position = viewport.id ? model.positionOf(viewport.id) : undefined;
-  const top = position === undefined || glued.current
-    ? Math.max(0, model.index.offset(rows.length) - viewport.height)
-    : model.index.offset(position) + viewport.within;
-  const [first, last] = enabled ? model.index.window(top, viewport.height, rows.length) : [0, rows.length - 1];
+  const maxTop = Math.max(0, model.index.offset(rows.length) - viewport.height);
+  const top = glued.current
+    ? maxTop
+    : position !== undefined
+      ? model.index.offset(position) + viewport.within
+      : Math.min(viewport.offset, maxTop);
+  const [first, last] = enabled && !deferWindow ? model.index.window(top, viewport.height, rows.length) : [0, rows.length - 1];
   // Find observes live DOM mutations. Keep the single streaming row in its
   // index while reading elsewhere, so each delta updates just that row.
   const searchPin = search && pendingRowIndex;
@@ -143,7 +157,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     const height = scroller.clientHeight || 600;
     const offset = scroller.scrollTop;
     const index = model.index.rowAt(offset, rows.length);
-    anchor.current = { id: rows[index]?.id, within: offset - model.index.offset(index), height };
+    anchor.current = { id: rows[index]?.id, within: offset - model.index.offset(index), offset, height };
     const windowTop = glued.current ? Math.max(0, model.index.offset(rows.length) - height) : offset;
     const [start, end] = model.index.window(windowTop, height, rows.length);
     const doc = scroller.ownerDocument;
@@ -267,16 +281,53 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
 
   useLayoutEffect(() => {
     mountedIds.current = mounted;
-    if (enabled) onWindowCommit();
+    if (!enabled) {
+      windowReady.current = false;
+      return;
+    }
+    const content = contentRef.current;
+    const scroller = content?.parentElement;
+    // Measure any newly mounted row before it can ever be unmounted into an
+    // estimated spacer (e.g., on the 24 -> 25 threshold crossing or when a
+    // live append lands before ResizeObserver delivers). Skip zero-height
+    // boxes so layout-less test environments keep ESTIMATED_STRIDE.
+    if (content) {
+      for (const id of mounted) {
+        if (heights.current.has(id)) continue;
+        const row = content.ownerDocument.getElementById(id);
+        if (!row) continue;
+        const height = row.getBoundingClientRect().height;
+        if (height > 0) measureRow(id, height);
+      }
+    }
+    if (!windowReady.current) {
+      windowReady.current = true;
+      if (deferWindow && content && scroller) {
+        sync();
+      }
+    }
+    onWindowCommit();
     const request = pending.current;
     if (request && mounted.includes(request.id)) {
-      const row = contentRef.current?.ownerDocument.getElementById(request.id);
+      const row = content?.ownerDocument.getElementById(request.id);
       if (row) {
         pending.current = undefined;
         request.landed(row);
       }
+    } else if (scroller && !glued.current) {
+      // Keep the virtual anchor aligned with any scrollTop restoration made by
+      // onWindowCommit before an async native scroll event arrives.
+      const offset = scroller.scrollTop;
+      const height = scroller.clientHeight || anchor.current.height;
+      const index = model.index.rowAt(offset, rows.length);
+      anchor.current = {
+        id: rows[index]?.id,
+        within: offset - model.index.offset(index),
+        offset,
+        height,
+      };
     }
-  }, [contentRef, enabled, mounted, mountedIds, onWindowCommit]);
+  }, [contentRef, deferWindow, enabled, glued, measureRow, model, mounted, mountedIds, onWindowCommit, rows, sync]);
 
   useLayoutEffect(() => {
     const content = contentRef.current;

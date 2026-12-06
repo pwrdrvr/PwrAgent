@@ -1253,3 +1253,294 @@ test("keeps Find counts and native highlights equal to rendered text through str
   await input.fill("kk");
   await check("kk");
 });
+
+test("keeps scroll position completely still while scrolled up in a windowed active thread as entries append", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const completedTurn = { id: "turn-1", status: "completed" as const, startedAt: 1_000, completedAt: 931_000, durationMs: 930_000 };
+    const activeTurn = { id: "turn-2", status: "in_progress" as const, startedAt: Date.now() - 60_000 };
+    const entries: AppServerThreadEntry[] = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        type: "message" as const,
+        id: `earlier-${i}`,
+        role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        text: `Earlier turn message ${i}\n\n${"Paragraph context for earlier turn. ".repeat(6)}`,
+        turn: { id: `turn-earlier-${Math.floor(i / 2)}`, status: "completed" as const },
+      })),
+      {
+        type: "message" as const,
+        id: "prompt-main",
+        role: "user" as const,
+        text: "Fix Codex thread/closed unknown notification warning.\n\nThis task's steps are a to-do card on this thread with the key \"plan\".",
+        turn: completedTurn,
+      },
+      ...Array.from({ length: 119 }, (_, i) => ({
+        type: "activity" as const,
+        id: `tool-${i}`,
+        summary: `Inspected file ${i}`,
+        status: "completed" as const,
+        details: [{ id: `detail-${i}`, kind: "read" as const, label: `Read file ${i}` }],
+        turn: completedTurn,
+      })),
+      {
+        type: "message" as const,
+        id: "audit-answer",
+        role: "assistant" as const,
+        phase: "final" as const,
+        text: Array.from({ length: 14 }, (_, i) => `### Section ${i + 1}\n\nDetailed audit finding ${i + 1} with code references and analysis.`).join("\n\n"),
+        turn: completedTurn,
+      },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        type: "message" as const,
+        id: `active-msg-${i}`,
+        role: "assistant" as const,
+        text: `Follow-up note ${i}\n\n${"Additional streamed context. ".repeat(4)}`,
+        turn: activeTurn,
+      })),
+    ];
+    window.transcriptLayout.renderEntries(entries, {
+      height: 460,
+      activeTurnId: activeTurn.id,
+      activeTurnStartedAt: activeTurn.startedAt,
+      pendingStatusText: "Working",
+      useWindow: true,
+    });
+  });
+
+  const list = page.locator(".transcript-list__items");
+  await expect(list.locator('[data-entry-id="active-msg-29"]')).toBeInViewport();
+
+  // Scroll up to read the audit-answer message (past the default window boundary).
+  await list.evaluate(async (scroller) => {
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+
+  // Scroll until audit-answer is visible in the viewport.
+  await expect.poll(async () => {
+    return list.evaluate((scroller) => {
+      const target = scroller.querySelector<HTMLElement>('[data-entry-id="audit-answer"]');
+      if (target) return true;
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+      return false;
+    });
+  }).toBe(true);
+
+  const baseline = await list.evaluate(async (scroller) => {
+    const target = scroller.querySelector<HTMLElement>('[data-entry-id="audit-answer"]')!;
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 }));
+    scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 40;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const rect = target.getBoundingClientRect();
+    return {
+      top: rect.top - scroller.getBoundingClientRect().top,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+
+  // Append 25 new messages and tool updates at the bottom while scrolled up.
+  for (let i = 0; i < 25; i++) {
+    const after = await page.evaluate(async (idx) => {
+      window.transcriptLayout.appendEntry({
+        type: "message",
+        id: `live-append-${idx}`,
+        role: "assistant",
+        text: `Live appended message ${idx}\n\n${"Active work output line. ".repeat(8)}`,
+        turn: { id: "turn-2", status: "in_progress" },
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+      const target = scroller.querySelector<HTMLElement>('[data-entry-id="audit-answer"]');
+      return {
+        mounted: Boolean(target),
+        top: target ? target.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null,
+        scrollTop: scroller.scrollTop,
+      };
+    }, i);
+    expect(after.mounted, `append ${i}: audit-answer must remain mounted`).toBe(true);
+    expect(Math.abs((after.top ?? 9999) - baseline.top), `append ${i}: visual position shifted`).toBeLessThan(1);
+    expect(Math.abs(after.scrollTop - baseline.scrollTop), `append ${i}: scrollTop moved`).toBeLessThan(1);
+  }
+});
+
+test("keeps scroll position still when crossing the virtualization threshold (24 -> 25 rows) while scrolled up", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const entries: AppServerThreadEntry[] = Array.from({ length: 24 }, (_, i) => ({
+      type: "message",
+      id: `row-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `Row ${i}\n\n${"Tall variable content to diverge from estimated stride. ".repeat((i % 5) * 8 + 2)}`,
+    }));
+    window.transcriptLayout.renderEntries(entries, { height: 420, pendingStatusText: "Working" });
+  });
+
+  const list = page.locator(".transcript-list__items");
+  const baseline = await list.evaluate(async (scroller) => {
+    const target = scroller.querySelector<HTMLElement>('[data-entry-id="row-3"]')!;
+    const box = target.firstElementChild ?? target;
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -100 }));
+    scroller.scrollTop += box.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 36;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      top: box.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+  expect(baseline.top).toBeGreaterThanOrEqual(0);
+  expect(baseline.top).toBeLessThan(200);
+
+  // Cross 24 -> 25 (enables virtualization) and keep appending through 32.
+  for (let i = 24; i < 32; i++) {
+    const after = await page.evaluate(async (idx) => {
+      window.transcriptLayout.appendEntry({
+        type: "message",
+        id: `row-${idx}`,
+        role: "assistant",
+        text: `Appended row ${idx}\n\n${"More streamed text. ".repeat(12)}`,
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+      const target = scroller.querySelector<HTMLElement>('[data-entry-id="row-3"]');
+      const box = target ? (target.firstElementChild ?? target) : null;
+      return {
+        mounted: Boolean(target),
+        top: box ? box.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null,
+        scrollTop: scroller.scrollTop,
+      };
+    }, i);
+    expect(after.mounted, `append ${i}: row-3 must stay mounted`).toBe(true);
+    expect(Math.abs((after.top ?? 9999) - baseline.top), `append ${i}: row-3 shifted on screen`).toBeLessThan(1);
+    expect(Math.abs(after.scrollTop - baseline.scrollTop), `append ${i}: scrollTop shifted`).toBeLessThan(1);
+  }
+});
+
+test("keeps scroll position still in a virtualized transcript during bottom appends and streaming edits", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const entries: AppServerThreadEntry[] = Array.from({ length: 80 }, (_, i) => ({
+      type: "message",
+      id: `vrow-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `Message ${i}\n\n${"Variable height markdown paragraph content. ".repeat((i % 7) * 6 + 1)}`,
+    }));
+    window.transcriptLayout.renderEntries(entries, { height: 420, pendingStatusText: "Working" });
+  });
+
+  const list = page.locator(".transcript-list__items");
+  await expect(list.locator('[data-entry-id="vrow-79"]')).toBeInViewport();
+
+  // Scroll up to the middle (unmeasured rows above).
+  await list.evaluate(async (scroller) => {
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
+    scroller.scrollTop = scroller.scrollHeight * 0.4;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+
+  const baseline = await list.evaluate((scroller) => {
+    const scrollerTop = scroller.getBoundingClientRect().top;
+    const rows = [...scroller.querySelectorAll<HTMLElement>("[data-entry-id]")];
+    const visible = rows.find((r) => {
+      const box = r.getBoundingClientRect();
+      return box.bottom > scrollerTop + 20 && box.top < scrollerTop + scroller.clientHeight - 20;
+    })!;
+    return {
+      entryId: visible.dataset.entryId!,
+      top: visible.getBoundingClientRect().top - scrollerTop,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+
+  for (let i = 0; i < 15; i++) {
+    const after = await page.evaluate(async ({ idx, entryId }) => {
+      window.transcriptLayout.editReply(`\n\nChunk ${idx} with several lines of markdown output.\n- bullet ${idx}`);
+      if (idx % 3 === 2) {
+        window.transcriptLayout.appendEntry({
+          type: "message",
+          id: `vrow-live-${idx}`,
+          role: "assistant",
+          text: `Live reply ${idx}\n\n${"More text ".repeat(20)}`,
+        });
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+      const target = scroller.querySelector<HTMLElement>(`[data-entry-id="${entryId}"]`);
+      return {
+        mounted: Boolean(target),
+        top: target ? target.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null,
+        scrollTop: scroller.scrollTop,
+      };
+    }, { idx: i, entryId: baseline.entryId });
+    expect(after.mounted, `step ${i}: ${baseline.entryId} must remain mounted`).toBe(true);
+    expect(Math.abs((after.top ?? 9999) - baseline.top), `step ${i}: visual top moved`).toBeLessThan(1);
+    expect(Math.abs(after.scrollTop - baseline.scrollTop), `step ${i}: scrollTop moved`).toBeLessThan(1);
+  }
+});
+
+test("stays scrolled up on overlay-scrollbar drag or focused-child PageUp during concurrent appends", async ({ page }) => {
+  await open(page);
+  for (const method of ["overlayScrollbar", "focusedChildPageUp"] as const) {
+    await page.evaluate(() => {
+      const entries: AppServerThreadEntry[] = Array.from({ length: 40 }, (_, i) =>
+        i === 38
+          ? {
+              type: "activity",
+              id: "focusable-activity",
+              summary: "Ran check",
+              status: "completed",
+              details: [{ id: "d-1", kind: "read", label: "Read file" }],
+            }
+          : {
+              type: "message",
+              id: `drag-${i}`,
+              role: i % 2 === 0 ? "user" : "assistant",
+              text: `Message ${i}\n\n${"Content line ".repeat(10)}`,
+            },
+      );
+      window.transcriptLayout.renderEntries(entries, { height: 400, pendingStatusText: "Working" });
+    });
+
+    const list = page.locator(".transcript-list__items");
+    await expect(list.locator('[data-entry-id="drag-39"]')).toBeInViewport();
+
+    const settled = await list.evaluate(async (scroller, mode) => {
+      const rect = scroller.getBoundingClientRect();
+      if (mode === "overlayScrollbar") {
+        scroller.dispatchEvent(new PointerEvent("pointerdown", {
+          bubbles: true,
+          clientX: rect.right - 6,
+          clientY: rect.top + 80,
+        }));
+      } else {
+        const button = scroller.querySelector<HTMLElement>('[data-entry-id="focusable-activity"] button')!;
+        button.focus();
+        button.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "PageUp" }));
+      }
+      // Concurrent append grows scrollHeight right as the scroll lands.
+      window.transcriptLayout.appendEntry({
+        type: "message",
+        id: `concurrent-${mode}`,
+        role: "assistant",
+        text: "Concurrent streamed reply\n\n".repeat(12),
+      });
+      const targetTop = Math.floor((scroller.scrollHeight - scroller.clientHeight) * 0.35);
+      scroller.scrollTop = targetTop;
+      scroller.dispatchEvent(new Event("scroll"));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return {
+        scrollTop: scroller.scrollTop,
+        maxScroll: scroller.scrollHeight - scroller.clientHeight,
+      };
+    }, method);
+
+    expect(settled.scrollTop, `${method} must stay scrolled up`).toBeLessThan(settled.maxScroll - 100);
+  }
+});
