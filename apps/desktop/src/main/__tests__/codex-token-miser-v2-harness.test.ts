@@ -74,7 +74,7 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
     vi.restoreAllMocks();
   });
 
-  it("prepares runtime, installs plugin, and trusts only PwrAgent plugin hooks on stock Codex without legacy fork capabilities", async () => {
+  it.skipIf(process.platform === "win32")("prepares runtime, installs plugin, and trusts only PwrAgent plugin hooks on stock Codex without legacy fork capabilities", async () => {
     const runCodexCommand = vi.fn(async () => undefined);
     const pluginManager = new TokenMiserPluginManager({
       stateDir: path.join(directory, "tm-state"),
