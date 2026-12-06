@@ -5922,16 +5922,27 @@
   font-variant-numeric: tabular-nums;
 }
 
-.factory-rail-merge-all {
+/* `.button` sets min-height: 34px, taller than the 32px section header; the
+   rail scroller then clips the button's top border. 24px is the WCAG 2.2
+   minimum target and leaves 3.5px above and below inside the header's
+   31px content box (32px less its 1px bottom border). */
+.button.factory-rail-merge-all {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   margin-left: auto;
-  height: 22px;
+  min-height: 24px;
+  height: 24px;
   padding: 0 9px;
   font-size: 11px;
   letter-spacing: 0;
   text-transform: none;
+}
+
+/* The header centres the button 3.5px below the scroller's clip; the
+   default 2px ring at 2px offset would lose its top half-pixel. */
+.button.factory-rail-merge-all:focus-visible {
+  outline-offset: 1px;
 }
 
 .factory-rail-list {
@@ -5942,6 +5953,9 @@
 
 .factory-rail-row {
   position: relative;
+  /* Keeps the z-index on the row's lines inside the row so they stay beneath
+     the stuck section header instead of painting over it. */
+  isolation: isolate;
   display: grid;
   grid-template-rows: 36px 20px;
   align-content: start;
