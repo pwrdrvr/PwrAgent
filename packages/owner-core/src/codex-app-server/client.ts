@@ -168,6 +168,7 @@ import type {
   InitializeResponse as CodexInitializeResponse,
   ReasoningEffort as CodexReasoningEffort,
   ReasoningSummary as CodexReasoningSummary,
+  ServerNotification as CodexServerNotification,
   ServerRequest as CodexServerRequest,
 } from "@pwrdrvr/codex-app-server-protocol";
 import type {
@@ -701,52 +702,136 @@ type CodexThreadNameRecord = {
 };
 
 type CodexClientRequestMethod = CodexClientRequest["method"];
+type CodexServerNotificationMethod = CodexServerNotification["method"];
 type CodexServerRequestMethod = CodexServerRequest["method"];
 
-const GENERATED_CODEX_NOTIFICATION_METHODS = new Set<string>([
-  "error",
-  "warning",
-  "configWarning",
-  "thread/started",
-  "turn/started",
-  "turn/completed",
-  "item/agentMessage/delta",
-  "item/started",
-  "item/completed",
-  "item/plan/delta",
-  "turn/plan/updated",
-  "turn/diff/updated",
-  "serverRequest/resolved",
-  "thread/compacted",
-  "thread/reverted",
-  "thread/archived",
-  "thread/deleted",
-  "thread/unarchived",
-  "skills/changed",
-  "thread/name/updated",
-  "thread/goal/updated",
-  "thread/goal/cleared",
-  "thread/status/changed",
-  "thread/tokenUsage/updated",
-  "account/updated",
-  "account/rateLimits/updated",
-  "item/commandExecution/outputDelta",
-  "item/commandExecution/terminalInteraction",
-  "item/fileChange/outputDelta",
-  "item/fileChange/patchUpdated",
-  "item/autoApprovalReview/started",
-  "item/autoApprovalReview/completed",
-  "autoApprovalReview/strictReviewRequired",
-  "guardianWarning",
-  "hook/started",
-  "hook/completed",
-  "mcpServer/oauthLogin/completed",
-  "mcpServer/startupStatus/updated",
-  "model/safetyBuffering/updated",
-  "model/rerouted",
-  "model/verification",
-  "windows/worldWritableWarning",
-]);
+type LiteralNotificationMethod<T> = T extends { method: infer Method }
+  ? string extends Method
+    ? never
+    : Method
+  : never;
+
+type DirectCodexNotificationMethod = Extract<
+  CodexServerNotificationMethod,
+  LiteralNotificationMethod<AppServerNotification>
+>;
+type DefaultCodexOptOutNotificationMethod =
+  (typeof DEFAULT_CODEX_OPT_OUT_NOTIFICATION_METHODS)[number];
+type CodexNotificationDisposition =
+  | "known"
+  | "handled-early"
+  | "opt-out"
+  | "unmodeled";
+
+/**
+ * Exhaustive classification of every `@pwrdrvr/codex-app-server-protocol`
+ * `ServerNotification` method:
+ * - `known`: modeled directly or translated/handled by this client (no unknown warning).
+ * - `handled-early`: consumed before `isKnownCodexNotificationMethod` (`deprecationNotice`, `thread/realtime/*`).
+ * - `opt-out`: suppressed via `DEFAULT_CODEX_OPT_OUT_NOTIFICATION_METHODS`; still warns once if an older Codex sends it.
+ * - `unmodeled`: not yet modeled by PwrAgent; warns once per connection so newly emitted payloads stay visible.
+ *
+ * TypeScript enforces that every protocol notification method is classified here,
+ * every Codex method present in `AppServerNotification` is marked `known`, and
+ * every default opt-out method is marked `opt-out`.
+ */
+const CODEX_SERVER_NOTIFICATION_DISPOSITIONS = {
+  error: "known",
+  warning: "known",
+  configWarning: "known",
+  "thread/started": "known",
+  "turn/started": "known",
+  "turn/completed": "known",
+  "item/agentMessage/delta": "known",
+  "item/started": "known",
+  "item/completed": "known",
+  "item/plan/delta": "known",
+  "item/mcpToolCall/progress": "known",
+  "item/reasoning/summaryTextDelta": "known",
+  "item/reasoning/summaryPartAdded": "known",
+  "item/reasoning/textDelta": "known",
+  "turn/plan/updated": "known",
+  "turn/diff/updated": "known",
+  "serverRequest/resolved": "known",
+  "thread/closed": "known",
+  "thread/compacted": "known",
+  "thread/reverted": "known",
+  "thread/settings/updated": "known",
+  "thread/archived": "known",
+  "thread/deleted": "known",
+  "thread/unarchived": "known",
+  "skills/changed": "known",
+  "thread/name/updated": "known",
+  "thread/goal/updated": "known",
+  "thread/goal/cleared": "known",
+  "thread/status/changed": "known",
+  "thread/tokenUsage/updated": "known",
+  "account/updated": "known",
+  "account/rateLimits/updated": "known",
+  "item/commandExecution/outputDelta": "known",
+  "item/commandExecution/terminalInteraction": "known",
+  "item/fileChange/outputDelta": "known",
+  "item/fileChange/patchUpdated": "known",
+  "item/autoApprovalReview/started": "known",
+  "item/autoApprovalReview/completed": "known",
+  "autoApprovalReview/strictReviewRequired": "known",
+  guardianWarning: "known",
+  "hook/started": "known",
+  "hook/completed": "known",
+  "mcpServer/oauthLogin/completed": "known",
+  "mcpServer/startupStatus/updated": "known",
+  "model/safetyBuffering/updated": "known",
+  "model/rerouted": "known",
+  "model/verification": "known",
+  "windows/worldWritableWarning": "known",
+  deprecationNotice: "handled-early",
+  "thread/realtime/started": "handled-early",
+  "thread/realtime/itemAdded": "handled-early",
+  "thread/realtime/item/started": "handled-early",
+  "thread/realtime/item/transcript/delta": "handled-early",
+  "thread/realtime/item/completed": "handled-early",
+  "thread/realtime/transcript/delta": "handled-early",
+  "thread/realtime/transcript/done": "handled-early",
+  "thread/realtime/outputAudio/delta": "handled-early",
+  "thread/realtime/sdp": "handled-early",
+  "thread/realtime/error": "handled-early",
+  "thread/realtime/closed": "handled-early",
+  "remoteControl/status/changed": "opt-out",
+  "thread/readState/changed": "opt-out",
+  "thread/queue/changed": "opt-out",
+  "project/changed": "opt-out",
+  "thread/project/updated": "opt-out",
+  "thread/prediction/updated": "opt-out",
+  "app/list/updated": "opt-out",
+  "fs/changed": "opt-out",
+  "thread/attachment/updated": "unmodeled",
+  "thread/environment/connected": "unmodeled",
+  "thread/environment/disconnected": "unmodeled",
+  "rawResponseItem/completed": "unmodeled",
+  "rawResponse/completed": "unmodeled",
+  "command/exec/outputDelta": "unmodeled",
+  "process/outputDelta": "unmodeled",
+  "process/exited": "unmodeled",
+  "mcpServer/event/stream/notification": "unmodeled",
+  "account/gatewayOAuth/changed": "unmodeled",
+  "externalAgentConfig/import/progress": "unmodeled",
+  "externalAgentConfig/import/completed": "unmodeled",
+  "modelProvider/authRecoveryStarted": "unmodeled",
+  "modelProvider/authRecoveryCompleted": "unmodeled",
+  "turn/moderationMetadata": "unmodeled",
+  "fuzzyFileSearch/sessionUpdated": "unmodeled",
+  "fuzzyFileSearch/sessionCompleted": "unmodeled",
+  "windowsSandbox/setupCompleted": "unmodeled",
+  "account/login/completed": "unmodeled",
+} as const satisfies Record<CodexServerNotificationMethod, CodexNotificationDisposition>
+  & Record<DirectCodexNotificationMethod, "known">
+  & Record<DefaultCodexOptOutNotificationMethod, "opt-out">;
+
+const GENERATED_CODEX_NOTIFICATION_METHODS = new Set<string>(
+  Object.entries(CODEX_SERVER_NOTIFICATION_DISPOSITIONS)
+    .filter(([, disposition]) => disposition === "known")
+    .map(([method]) => method),
+);
 const GENERATED_CODEX_SERVER_REQUEST_METHODS = new Set<CodexServerRequestMethod>([
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
@@ -783,14 +868,17 @@ function isHandledServerRequestMethod(method: string): boolean {
 
 /** How long after a thread/name/set its echo is still recognized. */
 const THREAD_NAME_ECHO_WINDOW_MS = 60_000;
+/**
+ * Bounded history of unsubscribed ephemeral helper threads on this connection
+ * so asynchronous `thread/closed` and trailing turn notifications stay isolated
+ * from downstream listeners without blocking idle recycling.
+ */
+const RETIRED_HELPER_THREAD_MAX_SIZE = 256;
 
 function isKnownCodexNotificationMethod(
   method: string
 ): boolean {
-  return (
-    GENERATED_CODEX_NOTIFICATION_METHODS.has(method) ||
-    method === "thread/settings/updated"
-  );
+  return GENERATED_CODEX_NOTIFICATION_METHODS.has(method);
 }
 
 function isKnownCodexServerRequestMethod(
@@ -8952,6 +9040,7 @@ export class CodexAppServerClient {
   private readonly pendingFirstTurnThreadResults = new Map<string, unknown>();
   private readonly pendingFirstTurnShellEnvironments = new Map<string, string | undefined>();
   private readonly helperThreadIds = new Set<string>();
+  private readonly retiredHelperThreadIds = new Map<string, true>();
   private readonly pendingHelperThreadStarts = new Set<Promise<string | undefined>>();
   private warnedHelperGlobalInstructionSource = false;
   private readonly helperTurnWaiters = new Map<
@@ -9125,8 +9214,12 @@ export class CodexAppServerClient {
         const status = readStringFromRecord(params, "status");
         const error = readStringFromRecord(params, "error");
         const threadId = extractRequestMetadata(params).threadId;
+        const isHelperThread = Boolean(
+          threadId && (this.helperThreadIds.has(threadId) || this.retiredHelperThreadIds.has(threadId)),
+        );
         if (
-          name
+          !isHelperThread
+          && name
           && (status === "starting"
             || status === "ready"
             || status === "failed"
@@ -9181,13 +9274,48 @@ export class CodexAppServerClient {
         this.liveMessagePhases,
         this.takeGuardianDenialLimitMessage(method, params),
       );
+      const helperThreadId = extractThreadIdFromNotification(normalized, params);
+      const isThreadUnloadedNotice = method === "thread/closed"
+        || (method === "thread/status/changed" && readThreadStatus(params) === "notLoaded");
+      if (helperThreadId && this.helperThreadIds.has(helperThreadId)) {
+        if (isThreadUnloadedNotice) {
+          this.subscribedThreads.delete(helperThreadId);
+          this.keptSubAgentThreads.delete(helperThreadId);
+          this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
+        }
+        this.handleHelperThreadNotification(normalized.method, normalized);
+        if (isLiveTurnActivityMethod(method, normalized.method)) {
+          this.noteLiveTurnActivity();
+        }
+        return;
+      }
+      if (helperThreadId && this.retiredHelperThreadIds.has(helperThreadId)) {
+        if (isThreadUnloadedNotice) {
+          this.subscribedThreads.delete(helperThreadId);
+          this.keptSubAgentThreads.delete(helperThreadId);
+          this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
+        }
+        if (isLiveTurnActivityMethod(method, normalized.method)) {
+          this.noteLiveTurnActivity();
+        }
+        return;
+      }
+      // Codex can send startup warnings before thread/start returns its ID.
+      // Wait only for startup notices, then suppress those belonging to the
+      // helper. Interactive turn traffic continues while the RPC is pending.
+      if (helperThreadId
+        && (normalized.method === "warning" || method === "thread/started")
+        && this.pendingHelperThreadStarts.size > 0) {
+        const startedHelperIds = await Promise.all([...this.pendingHelperThreadStarts]);
+        if (startedHelperIds.includes(helperThreadId)) return;
+      }
       if (navigationQueryEventRequiresRefresh(method)) this.invalidateThreadListings(normalized);
       if (method === "thread/name/updated" && this.consumeThreadNameEcho(params)) return;
-      const helperThreadId = extractThreadIdFromNotification(normalized, params);
       if (helperThreadId && method === "thread/closed") {
         // Codex unloaded it; the next operation must resume it first.
         this.subscribedThreads.delete(helperThreadId);
         this.keptSubAgentThreads.delete(helperThreadId);
+        this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         this.noteThreadUnloaded(helperThreadId);
         this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
           kind: "turn-ended",
@@ -9197,16 +9325,6 @@ export class CodexAppServerClient {
       } else if (helperThreadId && this.subscribedThreads.has(helperThreadId)) {
         this.subscribedThreads.set(helperThreadId, this.now());
       }
-      // Codex can send startup warnings before thread/start returns its ID.
-      // Wait only for startup notices, then suppress those belonging to the
-      // helper. Interactive turn traffic continues while the RPC is pending.
-      if (helperThreadId
-        && !this.helperThreadIds.has(helperThreadId)
-        && (normalized.method === "warning" || method === "thread/started")
-        && this.pendingHelperThreadStarts.size > 0) {
-        const startedHelperIds = await Promise.all([...this.pendingHelperThreadStarts]);
-        if (startedHelperIds.includes(helperThreadId)) return;
-      }
       if (helperThreadId && (normalized.method === "turn/started" || method === "thread/closed")) {
         this.threadsAwaitingFirstTurn.delete(helperThreadId);
         this.freshNativeVoiceThreads.delete(helperThreadId);
@@ -9215,13 +9333,6 @@ export class CodexAppServerClient {
         if (method === "thread/closed" || !this.ownedRealtimeThreads.has(helperThreadId)) {
           this.admittedNativeVoiceThreads.delete(helperThreadId);
         }
-      }
-      if (helperThreadId && this.helperThreadIds.has(helperThreadId)) {
-        this.handleHelperThreadNotification(normalized.method, normalized);
-        if (isLiveTurnActivityMethod(method, normalized.method)) {
-          this.noteLiveTurnActivity();
-        }
-        return;
       }
 
       // Retain totals in the owning connection before listener work. Read-only
@@ -10088,6 +10199,7 @@ export class CodexAppServerClient {
     this.keptSubAgentThreads.clear();
     this.threadUnloadGenerations.clear();
     this.helperThreadIds.clear();
+    this.retiredHelperThreadIds.clear();
     this.helperThreadToolHandlers.clear();
     this.helperToolTurnThreadIds.clear();
     this.completedHelperTurnResults.clear();
@@ -13718,7 +13830,16 @@ export class CodexAppServerClient {
           this.helperTurnTitleObjects.delete(helperTurnKey);
           this.helperTurnTokenUsage.delete(helperTurnKey);
         }
+        rememberBoundedMap(
+          this.retiredHelperThreadIds,
+          helperThreadId,
+          true,
+          RETIRED_HELPER_THREAD_MAX_SIZE,
+        );
         this.helperThreadIds.delete(helperThreadId);
+        this.subscribedThreads.delete(helperThreadId);
+        this.keptSubAgentThreads.delete(helperThreadId);
+        this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         this.helperThreadPredicates.delete(helperThreadId);
         this.helperThreadToolHandlers.delete(helperThreadId);
         this.helperToolTurnThreadIds.delete(helperThreadId);
@@ -13739,7 +13860,10 @@ export class CodexAppServerClient {
       threadId = extractThreadIdFromValue(result);
       // Own notifications before instruction validation and MCP attestation
       // await further RPCs. Tool handlers still require successful attestation.
-      if (threadId) this.helperThreadIds.add(threadId);
+      if (threadId) {
+        this.retiredHelperThreadIds.delete(threadId);
+        this.helperThreadIds.add(threadId);
+      }
       return result;
     } finally {
       resolveStarted(threadId);
