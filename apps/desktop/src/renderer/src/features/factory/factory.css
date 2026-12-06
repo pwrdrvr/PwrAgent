@@ -5924,7 +5924,8 @@
 
 /* `.button` sets min-height: 34px, taller than the 32px section header; the
    rail scroller then clips the button's top border. 24px is the WCAG 2.2
-   minimum target and leaves 4px above and below inside the header. */
+   minimum target and leaves 3.5px above and below inside the header's
+   31px content box (32px less its 1px bottom border). */
 .button.factory-rail-merge-all {
   display: inline-flex;
   align-items: center;

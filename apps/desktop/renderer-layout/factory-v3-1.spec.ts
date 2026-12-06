@@ -11,7 +11,7 @@ const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-
 // isolates them they compete with the header and, coming later in the DOM,
 // paint over its label, count, and Merge all button.
 test("queue rail section headers hold their controls and cover scrolled rows", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 520 });
+  await page.setViewportSize({ width: 1440, height: 400 });
   await page.goto("/factory-v3-1.html?theme=dark");
   await expect(page.getByTestId("factory-merge-all")).toBeVisible();
   // Row text is pointer-events: none so clicks reach the row's select button,
@@ -21,26 +21,33 @@ test("queue rail section headers hold their controls and cover scrolled rows", a
 
   const result = await page.evaluate(() => {
     const scroller = document.querySelector<HTMLElement>(".factory-rail__scroll")!;
-    const head = document.querySelector<HTMLElement>(
-      "section[aria-label='Ready to land'] .factory-rail-section__head",
-    )!;
+    const heads = [...document.querySelectorAll<HTMLElement>(".factory-rail-section__head")];
     const rowHeight = document.querySelector<HTMLElement>(".factory-rail-row")!.offsetHeight;
     const failures: string[] = [];
     const clip = scroller.getBoundingClientRect();
-    for (const sectionHead of document.querySelectorAll<HTMLElement>(".factory-rail-section__head")) {
+    const describe = (el: Element | null) => (el ? el.getAttribute("class") || el.textContent || el.tagName : "nothing");
+    scroller.scrollTop = 0;
+    for (const sectionHead of heads) {
       const band = sectionHead.getBoundingClientRect();
       const ceiling = Math.max(band.top, clip.top);
       for (const child of sectionHead.children) {
         const rect = child.getBoundingClientRect();
         if (rect.top < ceiling || rect.bottom > band.bottom) {
           failures.push(
-            `${child.className || child.textContent} spans ${rect.top}-${rect.bottom}`
+            `${describe(child)} spans ${rect.top}-${rect.bottom}`
             + ` outside header ${ceiling}-${band.bottom}`,
           );
         }
       }
       for (const control of sectionHead.querySelectorAll<HTMLElement>("button, input, a[href]")) {
-        control.focus({ focusVisible: true } as FocusOptions);
+        // preventScroll keeps `band` valid: focusing a control near the
+        // rail's bottom edge would otherwise scroll it into view.
+        control.focus({ focusVisible: true, preventScroll: true } as FocusOptions);
+        if (!control.matches(":focus-visible")) {
+          failures.push(`${describe(control)} did not take :focus-visible, so its ring was not measured`);
+          control.blur();
+          continue;
+        }
         const style = getComputedStyle(control);
         const ring = style.outlineStyle === "none"
           ? 0
@@ -48,32 +55,43 @@ test("queue rail section headers hold their controls and cover scrolled rows", a
         const rect = control.getBoundingClientRect();
         if (rect.top - ring < ceiling || rect.bottom + ring > band.bottom) {
           failures.push(
-            `${control.className} focus ring spans ${rect.top - ring}-${rect.bottom + ring}`
+            `${describe(control)} focus ring spans ${rect.top - ring}-${rect.bottom + ring}`
             + ` outside header ${ceiling}-${band.bottom}`,
           );
         }
         control.blur();
       }
     }
-    let rowsUnderHead = 0;
-    for (let top = 0; top <= rowHeight * 2; top += 4) {
-      scroller.scrollTop = top;
-      const band = head.getBoundingClientRect();
-      const underneath = [...document.querySelectorAll<HTMLElement>(".factory-rail-row")].some((row) => {
-        const rect = row.getBoundingClientRect();
-        return rect.top < band.bottom - 1 && rect.bottom > band.top + 1;
-      });
-      if (underneath) rowsUnderHead += 1;
-      const probes = [...head.children].map((child) => {
-        const rect = child.getBoundingClientRect();
-        return { name: child.className || child.textContent || child.tagName, x: rect.left + rect.width / 2 };
-      });
-      for (let x = band.left + 4; x < band.right - 4; x += 24) probes.push({ name: "band", x });
-      const y = band.top + band.height / 2;
-      for (const probe of probes) {
-        const hit = document.elementFromPoint(probe.x, y);
-        if (!hit || !head.contains(hit)) {
-          failures.push(`scrollTop=${top} ${probe.name} @${Math.round(probe.x)}: ${hit?.className ?? "nothing"}`);
+    // Scroll each section's rows under its own stuck header and hit-test the
+    // header: its children and a sweep across the band must all hit it.
+    const rowsUnderHead: Record<string, number> = {};
+    for (const head of heads) {
+      const label = head.closest("section")?.getAttribute("aria-label") ?? "section";
+      scroller.scrollTop = 0;
+      const start = head.getBoundingClientRect().top - clip.top;
+      rowsUnderHead[label] = 0;
+      for (let top = start; top <= start + rowHeight * 2; top += 4) {
+        scroller.scrollTop = top;
+        const band = head.getBoundingClientRect();
+        if (band.top - clip.top > 0.5) continue;
+        const underneath = [...document.querySelectorAll<HTMLElement>(".factory-rail-row")].some((row) => {
+          const rect = row.getBoundingClientRect();
+          return rect.top < band.bottom - 1 && rect.bottom > band.top + 1;
+        });
+        if (underneath) rowsUnderHead[label] += 1;
+        const probes = [...head.children].map((child) => {
+          const rect = child.getBoundingClientRect();
+          return { name: describe(child), x: rect.left + rect.width / 2 };
+        });
+        for (let x = band.left + 4; x < band.right - 4; x += 24) probes.push({ name: "band", x });
+        const y = band.top + band.height / 2;
+        for (const probe of probes) {
+          const hit = document.elementFromPoint(probe.x, y);
+          if (!hit || !head.contains(hit)) {
+            failures.push(
+              `${label} scrollTop=${scroller.scrollTop} ${probe.name} @${Math.round(probe.x)}: ${describe(hit)}`,
+            );
+          }
         }
       }
     }
@@ -86,8 +104,11 @@ test("queue rail section headers hold their controls and cover scrolled rows", a
   });
 
   expect(result.scrolls).toBe(true);
-  expect(result.rowsUnderHead).toBeGreaterThan(0);
-  expect(result.failures).toEqual([]);
+  expect(result.rowsUnderHead).toEqual({ "Ready to land": expect.any(Number), "Needs you": expect.any(Number) });
+  for (const [label, count] of Object.entries(result.rowsUnderHead)) {
+    expect(count, `rows that passed under the stuck ${label} header`).toBeGreaterThan(0);
+  }
+  expect(result.failures, `${result.failureCount} failures; first ${result.failures.length} shown`).toEqual([]);
 });
 
 for (const theme of ["dark", "light"] as const) {
