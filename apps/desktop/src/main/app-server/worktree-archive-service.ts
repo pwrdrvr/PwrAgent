@@ -167,16 +167,19 @@ export async function missingWorktreeRepository(worktreePath: string): Promise<s
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
     if (bytesRead !== info.size) return undefined;
     if (!isUtf8(buffer.subarray(0, bytesRead))) return undefined;
-    target = /^gitdir: ([^\r\n\0]+)\r?\n?$/.exec(buffer.toString("utf8", 0, bytesRead))?.[1];
+    target = /^gitdir: ([^\r\n\0]+)[\r\n]*$/.exec(buffer.toString("utf8", 0, bytesRead))?.[1];
   } catch {
     return undefined;
   } finally {
     await file.close();
   }
   if (!target) return undefined;
-  // Git resolves relative pointers from the checkout. Let stat traverse
-  // symlinks before "..", which path.resolve would collapse lexically.
-  const gitDirectory = path.isAbsolute(target) ? target : worktreePath + path.sep + target;
+  const pointerPath = path.isAbsolute(target) ? target : worktreePath + path.sep + target;
+  // Ignore "." when finding the worktrees parent. Preserve the root and
+  // let stat traverse symlinks before "..", as Git does.
+  const root = path.parse(pointerPath).root;
+  const components = pointerPath.slice(root.length).replaceAll("/", path.sep).split(path.sep);
+  const gitDirectory = root + components.filter((component) => component !== ".").join(path.sep);
   // A linked worktree's gitdir is <common git dir>/worktrees/<name>. A pruned
   // entry under a live repository is not this case and still fails loudly.
   const commonDirectory = path.basename(path.dirname(gitDirectory)) === "worktrees"

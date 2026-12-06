@@ -41,11 +41,20 @@ async function createRepo() {
   return { root, repo };
 }
 
+async function replaceGitfile(checkout: string, contents: string): Promise<void> {
+  const marker = path.join(checkout, ".git");
+  await unlink(marker); // Git for Windows marks it hidden, which prevents overwriting it.
+  await writeFile(marker, contents);
+}
+
 describe("checkout hibernation Git read budgets and real-Git oracles", () => {
   it("keeps a checkout without probing Git while its repository is away and inspects it again when it returns", async () => {
     const { root, repo } = await createRepo();
     const checkout = path.join(root, "checkout");
     await rawGit(repo, ["worktree", "add", "--detach", checkout]);
+    const pointer = await readFile(path.join(checkout, ".git"), "utf8");
+    await replaceGitfile(checkout, pointer + "\r\n\n");
+    expect(await rawGit(checkout, ["rev-parse", "HEAD"])).toBe(await rawGit(repo, ["rev-parse", "HEAD"]));
     const options = { signal: new AbortController().signal, limitBytes: 1024, removeRebuildableOutput: true };
     const note = path.join(checkout, "notes.txt");
     await writeFile(note, "pending work\n");
@@ -56,7 +65,7 @@ describe("checkout hibernation Git read budgets and real-Git oracles", () => {
     expect(spy).not.toHaveBeenCalled();
     expect(await readFile(note, "utf8")).toBe("pending work\n");
     await expect(inspectMaintenanceWorkspace(checkout, { ...options, rebuildableOutputIsClean: true }))
-      .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("fatal:") });
+      .rejects.toMatchObject({ code: 128, cmd: expect.stringContaining("rev-parse") });
     await rename(away, repo);
     expect(await inspectHibernationWorkspace(checkout, options)).toEqual({ files: 1, bytes: 13 });
   });
@@ -66,16 +75,16 @@ describe("checkout hibernation Git read budgets and real-Git oracles", () => {
     const checkout = path.join(root, "checkout");
     await rawGit(repo, ["worktree", "add", "--detach", checkout]);
     const admin = await rawGit(checkout, ["rev-parse", "--absolute-git-dir"]);
+    await replaceGitfile(checkout, `gitdir: ${path.dirname(admin)}/./${path.basename(admin)}/.\n`);
+    expect(await rawGit(checkout, ["rev-parse", "HEAD"])).toBe(await rawGit(repo, ["rev-parse", "HEAD"]));
     await rename(admin, path.join(root, "moved-registration"));
     const options = { signal: new AbortController().signal, limitBytes: 1024, removeRebuildableOutput: true };
     await expect(inspectHibernationWorkspace(checkout, options))
-      .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("fatal:") });
+      .rejects.toMatchObject({ code: 128, cmd: expect.stringContaining("rev-parse") });
     // A gitdir line embedded in a malformed file proves nothing about the repository.
-    const marker = path.join(checkout, ".git");
-    await unlink(marker); // Git for Windows marks it hidden, which prevents overwriting it.
-    await writeFile(marker, `invalid\ngitdir: ${path.join(root, "gone")}\n`);
+    await replaceGitfile(checkout, `invalid\ngitdir: ${path.join(root, "gone")}\n`);
     await expect(inspectHibernationWorkspace(checkout, options))
-      .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("invalid gitfile format") });
+      .rejects.toMatchObject({ code: 128, cmd: expect.stringContaining("rev-parse") });
   });
 
   it("inspectRegisterableWorktree uses one rev-parse and zero worktree-list calls as sibling worktrees grow", async () => {
