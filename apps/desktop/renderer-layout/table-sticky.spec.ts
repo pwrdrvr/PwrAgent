@@ -140,9 +140,16 @@ test("drives sticky markdown table headers on the compositor thread without JS s
   expect(ltrBottom.phantomVerticalScroll).toBeLessThanOrEqual(1);
 
   // Scroll into the RTL table inside the expanded work-phase group and verify
-  // the 28px sticky top inset and RTL right-edge pinned column 0.
+  // its header pins flush under the pinned work-phase header, plus the RTL
+  // right-edge pinned column 0. The work-phase header sticks at the scroller's
+  // content edge, below its top padding, so the table's inset is that padding
+  // plus one 28px pin step. Measured against the scroller's edge alone, the
+  // table header sat inside the work-phase header's band.
   const rtlMid = await page.evaluate(async () => {
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    const groupHeader = document.querySelector<HTMLElement>(
+      '[data-section="rtl-group"] > .transcript-work-phase-group__header',
+    )!;
     const wrap = document.querySelector<HTMLElement>('[data-section="rtl-table"] .thread-markdown__table-wrap')!;
     const tableScroll = wrap.querySelector<HTMLElement>(".thread-markdown__table-scroll")!;
     const table = tableScroll.querySelector<HTMLTableElement>("table")!;
@@ -157,14 +164,19 @@ test("drives sticky markdown table headers on the compositor thread without JS s
     const scrollBoxRect = tableScroll.getBoundingClientRect();
     const th0Rect = table.querySelector<HTMLElement>("thead th:first-child")!.getBoundingClientRect();
     const th1Rect = table.querySelector<HTMLElement>("thead th:nth-child(2)")!.getBoundingClientRect();
+    const scrollerTop = scroller.getBoundingClientRect().top + scroller.clientTop;
+    const groupHeaderRect = groupHeader.getBoundingClientRect();
+    const scrollerPaddingTop = Number.parseFloat(getComputedStyle(scroller).paddingTop);
     return {
       dir: wrap.getAttribute("dir"),
       stickyTimeline: wrap.getAttribute("data-sticky-timeline"),
       stickyHeader: wrap.getAttribute("data-sticky-header"),
       topInsetVar: wrap.style.getPropertyValue("--table-sticky-top-inset"),
+      expectedTopInsetVar: `${scrollerPaddingTop + 28}px`,
       stickyYVar: wrap.style.getPropertyValue("--table-sticky-y"),
-      th0TopDelta: Math.abs(th0Rect.top - (sRect.top + 28)),
-      th1TopDelta: Math.abs(th1Rect.top - (sRect.top + 28)),
+      groupHeaderPinnedDelta: Math.abs(groupHeaderRect.top - (scrollerTop + scrollerPaddingTop)),
+      th0TopDelta: Math.abs(th0Rect.top - groupHeaderRect.bottom),
+      th1TopDelta: Math.abs(th1Rect.top - groupHeaderRect.bottom),
       th0RightDelta: Math.abs(
         th0Rect.right - (scrollBoxRect.right - (tableScroll.offsetWidth - tableScroll.clientWidth - tableScroll.clientLeft)),
       ),
@@ -174,8 +186,9 @@ test("drives sticky markdown table headers on the compositor thread without JS s
   expect(rtlMid.dir).toBe("rtl");
   expect(rtlMid.stickyTimeline).toBe("true");
   expect(rtlMid.stickyHeader).toBe("true");
-  expect(rtlMid.topInsetVar).toBe("28px");
+  expect(rtlMid.topInsetVar).toBe(rtlMid.expectedTopInsetVar);
   expect(rtlMid.stickyYVar).toBe("");
+  expect(rtlMid.groupHeaderPinnedDelta).toBeLessThan(1.5);
   expect(rtlMid.th0TopDelta).toBeLessThan(1.5);
   expect(rtlMid.th1TopDelta).toBeLessThan(1.5);
   expect(rtlMid.th0RightDelta).toBeLessThan(1.5);
