@@ -14625,6 +14625,15 @@ describe("useThreadSessionState", () => {
       backend: "acp:kimi",
       notification: {
         method: "mcpServer/elicitation/complete",
+        params: { threadId: "thread-acp-1", serverName: "another", elicitationId: "elicit-oauth-1" },
+      },
+    }));
+    expect(result.current.pendingMcpInteraction?.requestId).toBe("req-99");
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/complete",
         params: {
           threadId: "thread-acp-1",
           elicitationId: "elicit-oauth-1",

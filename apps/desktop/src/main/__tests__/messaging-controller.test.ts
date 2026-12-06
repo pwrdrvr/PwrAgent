@@ -23332,6 +23332,16 @@ describe("MessagingController", () => {
     ).toHaveLength(1);
 
     await harness.controller.handleBackendEvent({
+      backend: "acp:kimi", notification: {
+        method: "mcpServer/elicitation/complete",
+        params: { threadId: "acp-thread-1", serverName: "another", elicitationId: "acp-elicit-1" },
+      },
+    });
+    expect(await harness.store.findActivePendingIntentsForRequest({
+      backend: "acp:kimi", threadId: "acp-thread-1", requestId: "acp-login-1", now: 1000,
+    })).toHaveLength(1);
+
+    await harness.controller.handleBackendEvent({
       backend: "acp:kimi",
       notification: {
         method: "mcpServer/elicitation/complete",

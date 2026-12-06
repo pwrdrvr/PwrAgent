@@ -29,8 +29,8 @@ it never gives the SDK a `.cmd`, `.bat`, or `.ps1` launcher.
 
 The SDK's pinned platform package provides an unmodified native Claude Code
 binary as a fallback. Discovery probes both candidates with `--version` and
-compares the CLI versions, not the npm SDK version. SDK `0.3.330` bundles
-Claude Code `2.1.330`. A system binary at least as new as the bundle
+compares the CLI versions, not the npm SDK version. SDK `0.3.331` bundles
+Claude Code `2.1.331`. A system binary at least as new as the bundle
 wins, including on equal versions. A missing, older, or unprobeable system
 binary falls back to the bundled binary after its version probe succeeds.
 If the bundle is unavailable, the system installation remains usable.
@@ -82,9 +82,12 @@ subsequent turns use `resume`, including after an application restart.
 
 SDK text deltas, assistant messages, tool calls, and tool results become normal
 timeline notifications. Permission requests use the existing approval UI;
-`AskUserQuestion` uses its questionnaire UI. Cancellation denies the pending
-request and removes it from the registry. Only explicit approval authorizes
-the tool; the bridge does not synthesize durable CLI permission rules.
+`AskUserQuestion` uses its questionnaire UI. Hovering or focusing an option shows
+up to 4,096 characters of its plain-text preview. Cancellation denies the pending
+request and removes it from the registry. A URL elicitation completion resolves
+the request with the matching MCP server name and elicitation ID. Only explicit
+approval authorizes the tool. The bridge does not synthesize durable CLI permission
+rules.
 
 Claude Code's own tools get the rows other providers get. Read, Glob, Grep,
 WebSearch, and WebFetch rows name the file, pattern, query, or URL. A
@@ -94,7 +97,13 @@ its content. Each edit also extends the turn's `turn/diff/updated`, which
 feeds the live Edited Files row and work rail. Diffs over 256 KB keep their
 line counts only. A TodoWrite call is the turn's plan: it emits
 `turn/plan/updated` and replaces one plan entry per turn instead of adding a
-tool row. Other tools keep a generic row with their input.
+tool row. In sessions that expose TaskCreate, TaskUpdate and TaskList, their
+structured results also feed the checklist. A create supplies the saved ID and
+subject, an update confirms a status change or deletion, and a list replaces
+the snapshot, including its order. A rename acknowledgement omits the saved
+subject, so the next list supplies it. PwrAgent keeps task IDs in its transcript
+to match later updates when a thread resumes. Background tasks use their own
+CLI lifecycle notifications. Other tools keep a generic row with their input.
 
 Compaction is its own row with Claude's token counts and emits
 `thread/compacted`, the boundary Token Miser replay accounting uses.

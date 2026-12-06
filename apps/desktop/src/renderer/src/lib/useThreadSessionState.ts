@@ -64,7 +64,7 @@ import {
   hasReasoningEntryText,
   type CodexReasoningDeltaNotification,
 } from "@pwragent/shared/codex-protocol-items";
-import { normalizeMcpElicitationMode } from "@pwragent/shared/mcp-elicitation-purpose";
+import { matchesMcpElicitationCompletion, normalizeMcpElicitationMode } from "@pwragent/shared/mcp-elicitation-purpose";
 import type { MessagingChannelKind, MessagingConversationKind } from "@pwragent/shared/contracts/messaging";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
@@ -9705,14 +9705,10 @@ export function useThreadSessionState(params: {
         }
 
         if (event.notification.method === "mcpServer/elicitation/complete") {
-          const { elicitationId, requestId } = event.notification.params;
-          const pendingMcpResolved = Boolean(
-            current.pendingMcpInteraction
-            && (
-              current.pendingMcpInteraction.url?.elicitationId === elicitationId
-              || (requestId !== undefined && current.pendingMcpInteraction.requestId === requestId)
-            ),
-          );
+          const pending = current.pendingMcpInteraction;
+          const pendingMcpResolved = pending?.mode === "url" && matchesMcpElicitationCompletion({
+            serverName: pending.serverName, requestId: pending.requestId, elicitationId: pending.url?.elicitationId,
+          }, event.notification.params);
           if (!pendingMcpResolved) {
             return current;
           }

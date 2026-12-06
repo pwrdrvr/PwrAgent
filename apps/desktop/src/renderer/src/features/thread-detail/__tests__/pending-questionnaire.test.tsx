@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PendingQuestionnaireState } from "../questionnaire";
+import { createQuestionnaireState, type PendingQuestionnaireState } from "../questionnaire";
 import { PendingQuestionnaire } from "../PendingQuestionnaire";
 
 afterEach(() => {
@@ -89,6 +89,34 @@ function buildFreeformState(): PendingQuestionnaireState {
 }
 
 describe("PendingQuestionnaire", () => {
+  it("previews only the considered option without answering it", () => {
+    const onChange = vi.fn();
+    const onSubmit = vi.fn();
+    const state = createQuestionnaireState({ method: "item/tool/requestUserInput", params: {
+      threadId: "thread", requestId: "ask", questions: [{
+        id: "q", question: "Choose", header: "", isOther: true, isSecret: false,
+        options: [
+          { label: "First", description: "", preview: "  <b>sample</b>\nline" },
+          { label: "Second", description: "", preview: "long ".repeat(5000) },
+        ],
+      }],
+    } })!;
+    render(<PendingQuestionnaire state={state} onChange={onChange} onSubmit={onSubmit} />);
+    const first = screen.getByRole("button", { name: /First/ });
+    const second = screen.getByRole("button", { name: /Second/ });
+    fireEvent.focus(first);
+    expect(screen.getByText(/<b>sample/).textContent).toBe("  <b>sample</b>\nline");
+    fireEvent.mouseEnter(second);
+    expect(screen.queryByText(/<b>sample/)).toBeNull();
+    expect(screen.getByText(/^long long/).textContent!.length).toBeLessThanOrEqual(4096);
+    fireEvent.mouseLeave(second);
+    expect(screen.getByText(/<b>sample/)).toBeVisible();
+    fireEvent.blur(first);
+    expect(screen.queryByText(/<b>sample/)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   it("lets a multi-select question take several options and Other before moving on", () => {
     const onSubmit = vi.fn();
     let state: PendingQuestionnaireState = {

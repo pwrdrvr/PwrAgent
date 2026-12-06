@@ -244,7 +244,7 @@ export function createMcpElicitationState(
 
     return baseState(request, mode, {
       form: null,
-      url: readElicitationUrl(url, trimString(request.params.elicitationId)),
+      url: readElicitationUrl(url, request.params.elicitationId ?? ""),
     });
   }
 

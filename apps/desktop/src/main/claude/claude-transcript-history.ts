@@ -6,6 +6,7 @@ import type {
   AppServerThreadReviewEntry,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { isClaudeChecklistPlan, type ClaudeChecklistPlan } from "./claude-checklist";
 import { continuesClaudeActivityGroup } from "./claude-activity";
 
 export type ClaudeTruncationRecord = {
@@ -46,6 +47,9 @@ export class ClaudeTranscriptHistory {
   private readonly reviews = new Map<string, AppServerThreadReviewEntry>();
   private readonly pendingReviewIds = new Set<string>();
   private readonly unfinishedReviewsByTurn = new Map<string, Set<string>>();
+  // A TodoWrite can replace the visible plan while native tasks still exist.
+  private readonly checklistByPlan = new Map<string, ClaudeChecklistPlan>();
+  private readonly checklistByList = new Map<string, ClaudeChecklistPlan>();
   private latestReview: AppServerThreadReviewEntry | undefined;
 
   apply(lines: readonly ClaudeHistoryLine[]): void {
@@ -74,14 +78,20 @@ export class ClaudeTranscriptHistory {
         if (undone.has(line.id)) continue;
         const start = this.positionById.get(line.beforeEntryId);
         if (start === undefined) continue;
+        let removedChecklist = false;
         while (this.rows.length > start) {
           const entry = this.rows.pop()!;
           this.positionById.delete(entry.id);
+          if (this.checklistByPlan.delete(entry.id)) removedChecklist = true;
           this.removeReview(entry.id);
           const turnId = entry.turn?.id;
           if (turnId && this.firstByTurn.get(turnId) === this.rows.length) {
             this.firstByTurn.delete(turnId);
           }
+        }
+        if (removedChecklist) {
+          this.checklistByList.clear();
+          for (const plan of this.checklistByPlan.values()) this.checklistByList.set(plan.claudeChecklist.listId, plan);
         }
         if (this.firstUnbound >= start) this.firstUnbound = Infinity;
         continue;
@@ -94,6 +104,10 @@ export class ClaudeTranscriptHistory {
       } else {
         reindexTurns ||= this.rows[index]?.turn?.id !== line.turn?.id;
         this.rows[index] = line;
+      }
+      if (isClaudeChecklistPlan(line)) {
+        this.checklistByPlan.set(line.id, line);
+        this.checklistByList.set(line.claudeChecklist.listId, line);
       }
       this.removeReview(line.id);
       if (line.type === "review") {
@@ -155,6 +169,10 @@ export class ClaudeTranscriptHistory {
     if (index === undefined) return undefined;
     const row = this.rows[index];
     return row ? this.settle(row) : undefined;
+  }
+
+  checklist(taskListId: string): ClaudeChecklistPlan | undefined {
+    return this.checklistByList.get(taskListId);
   }
 
   lastReview(excludeId: string): AppServerThreadReviewEntry | undefined {

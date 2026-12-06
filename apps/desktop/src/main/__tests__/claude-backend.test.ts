@@ -4923,12 +4923,14 @@ describe("Claude permission bridge", () => {
     });
     await expect(handler("AskUserQuestion", { questions: [{
       question: "Colors?", header: "Colors", multiSelect: true,
-      options: [{ label: "Blue", description: "" }, { label: "Green", description: "" }],
+      options: [{ label: "Blue", description: "", preview: "x".repeat(5000) }, { label: "Green", description: "" }],
     }] }, { signal: new AbortController().signal, toolUseID: "question", requestId: "sdk-request" }))
       .resolves.toMatchObject({ behavior: "allow", updatedInput: { answers: { "Colors?": "Blue, Green" } } });
     expect(request.mock.lastCall![0]).toMatchObject({
       method: "item/tool/requestUserInput",
-      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true }] },
+      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true, options: [
+        { label: "Blue", preview: "x".repeat(4095) + "…" }, { label: "Green" },
+      ] }] },
     });
   });
 });
@@ -5236,6 +5238,99 @@ describe("Claude transcript fidelity", () => {
       "diff --git a/a.ts b/a.ts", "--- a/a.ts", "+++ b/a.ts",
       "@@ -1,1 +1,1 @@", "-x", "+y", "@@ -1,1 +1,1 @@", "-y", "+z",
     ].join("\n"));
+  });
+
+  it("publishes the CLI's successful task results in order, live and on replay", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield call("create", "TaskCreate", { subject: "Proposed name" });
+      yield answer("create", "Acknowledged", { task: { id: "7", subject: "Saved name" } });
+      yield call("failed", "TaskUpdate", { taskId: "7", status: "completed" });
+      yield answer("failed", "Task not found", { success: false, taskId: "7", updatedFields: [] });
+      yield call("update", "TaskUpdate", { taskId: "other", status: "completed" });
+      yield answer("update", "Acknowledged", {
+        success: true, taskId: "7", updatedFields: ["status"], statusChange: { from: "pending", to: "in_progress" },
+      });
+      yield call("missing", "TaskList", {});
+      yield answer("missing", "#9 [completed] Never parse display text");
+      yield call("wrong-shape", "TaskList", {});
+      yield answer("wrong-shape", "Listed", { tasks: [{ id: "3", subject: "Invalid", status: "failed" }] });
+      yield call("rejected", "TaskList", {});
+      yield { type: "user", parent_tool_use_id: null, tool_use_result: { tasks: [] },
+        message: { content: [{ type: "tool_result", tool_use_id: "rejected", is_error: true, content: "Rejected" }] } } as SDKMessage;
+      yield call("list", "TaskList", {});
+      yield answer("list", "Listed", { tasks: [{ id: "3", subject: "Actual list", status: "completed", blockedBy: [] }] });
+      yield call("delete", "TaskUpdate", {});
+      yield answer("delete", "Updated", {
+        success: true, taskId: "3", updatedFields: ["deleted"], statusChange: { from: "completed", to: "deleted" },
+      });
+      yield call("new", "TaskCreate", {});
+      yield answer("new", "Created", { task: { id: "9", subject: "Temporary" } });
+      yield call("clear", "TaskList", {});
+      yield answer("clear", "No tasks", { tasks: [] });
+      yield call("confirm", "TaskList", {});
+      yield answer("confirm", "Still empty", { tasks: [] });
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const plans = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? [notification.params.plan] : []);
+    expect(plans).toEqual([
+      { steps: [{ step: "Saved name", status: "pending" }] },
+      { steps: [{ step: "Saved name", status: "in_progress" }] },
+      { steps: [{ step: "Actual list", status: "completed" }] },
+      { steps: [] },
+      { steps: [{ step: "Temporary", status: "pending" }] },
+      { steps: [] },
+    ]);
+    expect((await f.backend.readThread(threadId)).entries.filter((entry) => entry.type === "plan"))
+      .toMatchObject([{ steps: [] }]);
+  });
+
+  it("resumes checklist IDs from saved history when the next CLI only acknowledges a status", async () => {
+    const f = await fixture(async function* (options) {
+      yield init;
+      if (!options.resume) {
+        yield call("first", "TaskCreate", {});
+        yield answer("first", "Created", { task: { id: "1", subject: "Cross-turn sample" } });
+      } else {
+        yield call("later", "TaskUpdate", {});
+        yield answer("later", "Updated", {
+          success: true, taskId: "1", updatedFields: ["status"], statusChange: { from: "pending", to: "completed" },
+        });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const input = [{ type: "text" as const, text: "Track tasks" }];
+    await f.backend.startTurn({ threadId, input });
+    await f.waitForTurn();
+    await f.backend.close();
+    const reopened = f.openBackend({ ...f.backendOptions, store: new ClaudeSessionStore(f.root) });
+    await reopened.startTurn({ threadId, input });
+    await f.waitForTurn();
+    const plans = (await reopened.readThread(threadId)).entries.filter((entry) => entry.type === "plan");
+    expect(plans.map(({ steps }) => steps)).toEqual([
+      [{ step: "Cross-turn sample", status: "pending" }],
+      [{ step: "Cross-turn sample", status: "completed" }],
+    ]);
+  });
+
+  it("forwards a CLI URL completion with its server-scoped identity", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield { type: "system", subtype: "elicitation_complete", mcp_server_name: "deploy",
+        elicitation_id: "same-id", session_id: init.session_id, uuid: "90f40395-fd0a-4acb-9204-8006b15b73ae" } as SDKMessage;
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Finish sign-in" }] });
+    await f.waitForTurn();
+    expect(f.events.map(({ notification }) => notification)).toContainEqual({
+      method: "mcpServer/elicitation/complete", params: { threadId, serverName: "deploy", elicitationId: "same-id" },
+    });
   });
 
   it("keeps an emptied TodoWrite list as a tool row rather than an empty plan", async () => {

@@ -1,3 +1,4 @@
+import { matchesMcpElicitationCompletion } from "@pwragent/shared/mcp-elicitation-purpose";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { ArchiveDisplayDemand } from "./archive-display-demand";
 import { matchesFactoryOrigin } from "../factory/factory-repository";
@@ -27972,7 +27973,7 @@ export class DesktopBackendRegistry {
   private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
     if (event.notification.method === "mcpServer/elicitation/complete") {
-      const { threadId, elicitationId, requestId } = event.notification.params;
+      const { threadId } = event.notification.params;
       const resolvedPending: Array<{ requestId: string; turnId?: string }> = [];
       for (const [key, pending] of this.pendingServerRequests) {
         if (
@@ -27980,13 +27981,8 @@ export class DesktopBackendRegistry {
           || pending.notification.method !== "mcpServer/elicitation/request"
           || pending.notification.params.threadId !== threadId
           || pending.notification.params.mode !== "url"
+          || !matchesMcpElicitationCompletion(pending.notification.params, event.notification.params)
         ) {
-          continue;
-        }
-        const matchesElicitation =
-          pending.notification.params.elicitationId === elicitationId
-          || (requestId !== undefined && pending.notification.params.requestId === requestId);
-        if (!matchesElicitation) {
           continue;
         }
         this.pendingServerRequests.delete(key);

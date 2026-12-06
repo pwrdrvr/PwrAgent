@@ -44357,6 +44357,15 @@ div.composer-error-row__toggle {
   line-height: 1.4;
 }
 
+.transcript-questionnaire__preview {
+  margin: 0;
+  max-height: 12em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+}
+
 .transcript-questionnaire__freeform {
   display: grid;
   gap: 6px;

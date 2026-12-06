@@ -34,6 +34,7 @@ import {
   removeQuestionnaireImage,
   toggleQuestionnaireOption,
   type PendingQuestionnaireImage,
+  type PendingQuestionnaireOption,
   type PendingQuestionnaireState,
 } from "./questionnaire";
 
@@ -127,7 +128,6 @@ export function resizeFreeformTextarea(element: HTMLTextAreaElement | null): voi
 }
 
 export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
-  const screenshotChoiceHintId = useId();
   const question = props.state.questions[props.state.currentIndex];
   const answer = props.state.answers[props.state.currentIndex];
   const freeformRef = useRef<HTMLTextAreaElement | null>(null);
@@ -287,63 +287,29 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
       </div>
 
       {question.options.length > 0 ? (
-        <div className="transcript-questionnaire__options">
-          {optionsBlockedByScreenshots ? (
-            <p className="transcript-questionnaire__hint" id={screenshotChoiceHintId}>
-              Remove the screenshots to choose an option.
-            </p>
-          ) : null}
-          {question.options.map((option) => {
-            const selected = answer?.kind === "multi"
-              ? answer.optionKeys.includes(option.key)
-              : answer?.kind === "option" && answer.optionKey === option.key;
-            return (
-              <button
-                key={option.key}
-                className={`transcript-questionnaire__option${
-                  selected ? " is-selected" : ""
-                }`}
-                type="button"
-                aria-pressed={selected}
-                aria-describedby={optionsBlockedByScreenshots ? screenshotChoiceHintId : undefined}
-                disabled={props.busy || optionsBlockedByScreenshots
-                  || (question.otherAnswerExclusive && preparingHere) || (sendsOnChoice && preparingImages)}
-                onClick={() => {
-                  // A multi-select answer is done only when the operator
-                  // says so, so a choice never moves on by itself.
-                  if (question.multiSelect) {
-                    change((current) => toggleQuestionnaireOption(current, option.key));
-                    return;
-                  }
-                  if (isLastQuestion) {
-                    const answered = answerQuestionnaireOption(props.state, option.key);
-                    if (answered !== props.state) void props.onSubmit(answered);
-                    return;
-                  }
+        <QuestionnaireOptions
+          key={JSON.stringify([props.state.requestId, question.id])}
+          options={question.options}
+          answer={answer}
+          blockedByScreenshots={optionsBlockedByScreenshots}
+          disabled={Boolean(props.busy || optionsBlockedByScreenshots
+            || (question.otherAnswerExclusive && preparingHere) || (sendsOnChoice && preparingImages))}
+          onChoose={(optionKey) => {
+            // A multi-select answer is done only when the operator
+            // says so, so a choice never moves on by itself.
+            if (question.multiSelect) {
+              change((current) => toggleQuestionnaireOption(current, optionKey));
+              return;
+            }
+            if (isLastQuestion) {
+              const answered = answerQuestionnaireOption(props.state, optionKey);
+              if (answered !== props.state) void props.onSubmit(answered);
+              return;
+            }
 
-                  change((current) => answerQuestionnaireOptionAndAdvance(current, option.key));
-                }}
-              >
-                <span className="transcript-questionnaire__option-label">
-                  <span className="transcript-questionnaire__option-key">
-                    {option.key}
-                  </span>
-                  <span>{option.recommended ? withoutRecommendedMarker(option.label) : option.label}</span>
-                  {option.recommended ? (
-                    <span className="transcript-questionnaire__recommended">
-                      Recommended
-                    </span>
-                  ) : null}
-                </span>
-                {option.description ? (
-                  <span className="transcript-questionnaire__option-description">
-                    {option.description}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
+            change((current) => answerQuestionnaireOptionAndAdvance(current, optionKey));
+          }}
+        />
       ) : null}
 
       {question.allowFreeform ? (
@@ -463,4 +429,76 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
  */
 function withoutRecommendedMarker(label: string): string {
   return label.replace(/\s*\(recommended\)\s*/gi, " ").trim() || label;
+}
+
+function QuestionnaireOptions({
+  options, answer, blockedByScreenshots, disabled, onChoose,
+}: {
+  options: PendingQuestionnaireOption[];
+  answer: PendingQuestionnaireState["answers"][number] | undefined;
+  blockedByScreenshots: boolean;
+  disabled: boolean;
+  onChoose: (key: string) => void;
+}) {
+  const screenshotChoiceHintId = useId();
+  const previewId = useId();
+  const [hoveredKey, setHoveredKey] = useState<string>();
+  const [focusedKey, setFocusedKey] = useState<string>();
+  const consideredKey = hoveredKey ?? focusedKey;
+  const hasPreviews = options.some((option) => option.preview);
+  const preview = options.find((option) => option.key === consideredKey)?.preview;
+  return (
+    <div className="transcript-questionnaire__options" onMouseLeave={hasPreviews ? () => setHoveredKey(undefined) : undefined}>
+      {blockedByScreenshots ? (
+        <p className="transcript-questionnaire__hint" id={screenshotChoiceHintId}>
+          Remove the screenshots to choose an option.
+        </p>
+      ) : null}
+      {options.map((option) => {
+        const selected = answer?.kind === "multi"
+          ? answer.optionKeys.includes(option.key)
+          : answer?.kind === "option" && answer.optionKey === option.key;
+        return (
+          <button
+            key={option.key}
+            className={`transcript-questionnaire__option${
+              selected ? " is-selected" : ""
+            }`}
+            type="button"
+            aria-pressed={selected}
+            aria-describedby={blockedByScreenshots ? screenshotChoiceHintId
+              : preview && consideredKey === option.key ? previewId : undefined}
+            onMouseEnter={hasPreviews ? () => setHoveredKey(option.key) : undefined}
+            onFocus={hasPreviews ? () => {
+              setFocusedKey(option.key);
+              setHoveredKey(undefined);
+            } : undefined}
+            onBlur={hasPreviews ? () => setFocusedKey(undefined) : undefined}
+            disabled={disabled}
+            onClick={() => onChoose(option.key)}
+          >
+            <span className="transcript-questionnaire__option-label">
+              <span className="transcript-questionnaire__option-key">
+                {option.key}
+              </span>
+              <span>{option.recommended ? withoutRecommendedMarker(option.label) : option.label}</span>
+              {option.recommended ? (
+                <span className="transcript-questionnaire__recommended">
+                  Recommended
+                </span>
+              ) : null}
+            </span>
+            {option.description ? (
+              <span className="transcript-questionnaire__option-description">
+                {option.description}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+      {preview ? (
+        <pre id={previewId} className="transcript-questionnaire__preview">{preview}</pre>
+      ) : null}
+    </div>
+  );
 }

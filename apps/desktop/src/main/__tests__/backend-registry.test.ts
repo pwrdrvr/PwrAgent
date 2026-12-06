@@ -6506,6 +6506,46 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it("resolves only the URL request owned by the completing Claude MCP server", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+    });
+    const owner = registry as unknown as {
+      handleServerRequest(backend: "claude", request: AppServerPendingRequestNotification): Promise<unknown>;
+      emit(event: AgentEvent): Promise<void>;
+    };
+    const requests: string[] = [];
+    const resolved: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "mcpServer/elicitation/request") requests.push(notification.params.requestId);
+      if (notification.method === "serverRequest/resolved") resolved.push(notification.params.requestId);
+    });
+    const ask = (serverName: string) => owner.handleServerRequest("claude", {
+      method: "mcpServer/elicitation/request", params: {
+        threadId: "thread", requestId: serverName, mode: "url", message: "Sign in",
+        serverName, elicitationId: "shared", url: "https://example.test/",
+      },
+    });
+    const complete = (serverName: string) => owner.emit({
+      backend: "claude", notification: {
+        method: "mcpServer/elicitation/complete", params: { threadId: "thread", serverName, elicitationId: "shared" },
+      },
+    });
+    try {
+      const alpha = ask("alpha");
+      const beta = ask("beta");
+      await waitForCondition(() => requests.length === 2);
+      await complete("beta");
+      await expect(beta).resolves.toEqual({ action: "accept" });
+      expect(resolved).toEqual(["beta"]);
+      await complete("alpha");
+      await expect(alpha).resolves.toEqual({ action: "accept" });
+      expect(resolved).toEqual(["beta", "alpha"]);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("does not auto-approve ACP permission requests when runtime mode is Default", async () => {
     const acpBackendId = "acp:qwen" as AcpBackendId;
     const registry = createDesktopBackendRegistry({
