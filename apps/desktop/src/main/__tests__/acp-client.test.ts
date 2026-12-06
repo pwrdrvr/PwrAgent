@@ -15,6 +15,8 @@ import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createAcpPromptSettlement } from "./fixtures/acp-prompt-settlement";
 import {
   openInMemoryStateDb,
@@ -3976,6 +3978,97 @@ describe("AcpAgentClient", () => {
         },
       },
     ]);
+  });
+
+  it("keeps the last pre-reply Grok advertisement for each concurrent session/new", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    const replies = [Promise.withResolvers<unknown>(), Promise.withResolvers<unknown>()];
+    const bothStarted = Promise.withResolvers<void>();
+    try {
+      await client.initialize();
+      let count = 0;
+      vi.spyOn(transport, "request").mockImplementation(async (method) => {
+        if (method !== "session/new") throw new Error(method);
+        const reply = replies[count++];
+        if (count === 2) bothStarted.resolve();
+        return await reply.promise;
+      });
+      const create = (sessionId: string) => client.startSession({ cwd: "/repo", executionMode: "default", sessionId });
+      const first = create("app-one");
+      const second = create("app-two");
+      await bothStarted.promise;
+      for (const [id, name] of [["wire-one", "stale"], ["wire-two", "two"], ["wire-one", "one"]]) {
+        transport.emitSessionUpdate(id, { sessionUpdate: "available_commands_update", availableCommands: [{
+          name, _meta: { path: `/skills/${name}/SKILL.md`, bareName: name, scope: "user" },
+        }] });
+      }
+      replies[1].resolve({ sessionId: "wire-two" });
+      await second;
+      replies[0].resolve({ sessionId: "wire-one" });
+      await first;
+      for (const name of ["one", "two"]) {
+        const session = store.getSession("acp:grok", `app-${name}`);
+        expect(session?.availableSkills?.map((skill) => skill.name)).toEqual([name]);
+        expect(session?.availableCommands?.map((command) => command.name)).toEqual([name]);
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("preserves a newer Grok advertisement when another window loads the thread", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const load = client.loadSession(session);
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "available_commands_update", availableCommands: [],
+      });
+      await load;
+      expect(store.getSession("acp:grok", session.sessionId)?.availableSkills).toEqual([]);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("persists a changed Grok rescan once across reversed scan replies and repeated refreshes", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const db = StateDb.open(path.join(tempDir, "grok-skill-scans.db"));
+    const sessions = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store: sessions, transport });
+    const cwd = "/repo";
+    const skill = { name: "release", path: "/repo/release/SKILL.md" };
+    const budgetFile = "grok-skill-scan-write-budgets.json";
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd, executionMode: "default" });
+      transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{
+        name: skill.name, _meta: { path: skill.path, bareName: skill.name },
+      }] });
+      const late = Promise.withResolvers<unknown>();
+      vi.spyOn(transport, "request").mockResolvedValue({ result: { skills: [] } }).mockReturnValueOnce(late.promise);
+      const older = client.refreshGrokSkills(cwd, sessionId);
+      const changed = await measureSqliteWrites(() => client.refreshGrokSkills(cwd, sessionId));
+      expect(sessions.getSession("acp:grok", sessionId)?.availableSkills).toEqual([]);
+      expectSqliteWriteBudget({ budgetFile, scenario: "changed-grok-skill-rescan", writes: changed.writes,
+        note: "One changed explicit refresh replaces the session catalog in one commit." });
+      const unchanged = await measureSqliteWrites(async () => {
+        late.resolve({ result: { skills: [skill] } });
+        await older;
+        await client.refreshGrokSkills(cwd, sessionId);
+      });
+      expect(sessions.getSession("acp:grok", sessionId)?.availableSkills).toEqual([]);
+      expectSqliteWriteBudget({ budgetFile, scenario: "obsolete-and-unchanged-grok-rescan", writes: unchanged.writes,
+        note: "An older reply followed by an unchanged refresh costs zero commits." });
+    } finally {
+      await client.dispose();
+      db.close();
+      vi.unstubAllEnvs();
+    }
   });
 
   it("replaces the Grok skill catalog with just the invocable files in each advertisement", async () => {

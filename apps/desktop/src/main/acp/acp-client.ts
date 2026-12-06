@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { normalizeAcpMcpServerConfigs, type AcpMcpServerConfig } from "@pwrdrvr/agent-acp/mcp-server-config";
 import {
   ACP_PERMISSION_MODE_OPTION_ID,
@@ -642,6 +643,10 @@ export class AcpAgentClient {
   private readonly grokBackgroundSessions = new Set<string>();
   private readonly antigravityBackgroundCommands = new Map<string, Set<string>>();
   private readonly activeTurns = new Map<string, AcpActiveTurn>();
+  // Grok advertises commands before session/new tells us their protocol session ID.
+  private grokSessionStarts = 0;
+  private readonly grokStartupAdvertisements = new Map<string, Record<string, unknown>>();
+  private readonly grokSkillScans = new Map<string, { issued: number; applied: number; pending: number }>();
   private readonly loadedSessionCwds = new Map<string, string | undefined>();
   private readonly antigravityPrimaryCwds = new Map<string, string>();
   // The option menus each session's own latest reply reported, by protocol
@@ -1226,18 +1231,35 @@ export class AcpAgentClient {
     });
   }
 
-  async listGrokSkills(cwd: string, sessionId: string): Promise<AppServerSkillSummary[] | undefined> {
+  async refreshGrokSkills(cwd: string, sessionId: string): Promise<boolean> {
+    const protocolSessionId = this.protocolSessionIdFor(sessionId);
+    const scans = this.grokSkillScans.get(sessionId) ?? { issued: 0, applied: 0, pending: 0 };
+    this.grokSkillScans.set(sessionId, scans);
+    const sequence = ++scans.issued;
+    scans.pending++;
     try {
       const result = await this.options.transport.request("_x.ai/skills/list", {
         cwd,
-        sessionId: this.protocolSessionIdFor(sessionId),
+        sessionId: protocolSessionId,
         refresh: true,
       }, GROK_SKILLS_LIST_TIMEOUT_MS);
-      return grokListedSkills(result);
+      const skills = grokListedSkills(result);
+      const session = this.options.store.getSession(this.options.backendId, sessionId);
+      if (!session || protocolSessionIdForMetadata(session) !== protocolSessionId || session.cwd !== cwd) return false;
+      // A newer successful scan or any command advertisement supersedes this reply.
+      if (this.grokSkillScans.get(sessionId) !== scans || sequence < scans.applied) return false;
+      scans.applied = sequence;
+      if (isDeepStrictEqual(session.availableSkills, skills)) return false;
+      this.options.store.upsertSession({ ...session, availableSkills: skills });
+      return true;
     } catch (error) {
       // Older builds may advertise commands without implementing the list extension.
-      if (error instanceof Error && error.message.startsWith("json-rpc error (-32601)")) return undefined;
+      if (error instanceof Error && error.message.startsWith("json-rpc error (-32601)")) return false;
       throw error;
+    } finally {
+      if (--scans.pending === 0 && this.grokSkillScans.get(sessionId) === scans) {
+        this.grokSkillScans.delete(sessionId);
+      }
     }
   }
 
@@ -1698,6 +1720,8 @@ export class AcpAgentClient {
     this.unsubscribeRequest = undefined;
     this.unsubscribeDisconnect?.();
     this.unsubscribeDisconnect = undefined;
+    this.grokStartupAdvertisements.clear();
+    this.grokSkillScans.clear();
     this.agentSessionIdsByAppSessionId.clear();
     this.appSessionIdsByAgentSessionId.clear();
     this.retainableSessionIds.clear();
@@ -2156,9 +2180,15 @@ export class AcpAgentClient {
       promptPlaceholderTitle?: true;
     };
   }): Promise<AcpSessionMetadata> {
-    return await this.withOperation(
-      async () => await this.startSessionOperation(params),
-    );
+    return await this.withOperation(async () => {
+      if (this.options.backendId !== "acp:grok") return await this.startSessionOperation(params);
+      this.grokSessionStarts++;
+      try {
+        return await this.startSessionOperation(params);
+      } finally {
+        if (--this.grokSessionStarts === 0) this.grokStartupAdvertisements.clear();
+      }
+    });
   }
 
   private async startSessionOperation(
@@ -2271,7 +2301,10 @@ export class AcpAgentClient {
       params.acpRuntime || runtimeState
         ? mergeAcpRuntimeState(params.acpRuntime, runtimeState ?? {})
         : undefined;
+    const advertisement = this.grokStartupAdvertisements.get(sessionId);
+    this.grokStartupAdvertisements.delete(sessionId);
     const metadata: AcpSessionMetadata = {
+      ...(advertisement ? normalizeAvailableCommandsUpdate(advertisement, this.options.backendId) : {}),
       backendId: this.options.backendId,
       sessionId: appSessionId,
       ...(sessionId === appSessionId ? {} : { agentSessionId: sessionId }),
@@ -2298,6 +2331,9 @@ export class AcpAgentClient {
     };
     this.options.store.upsertSession(metadata);
     this.rememberSessionIds(metadata);
+    if (advertisement) {
+      void this.notifySessionUpdate({ sessionId: appSessionId, update: advertisement, replay: this.readReplay(appSessionId) });
+    }
     if (params.additionalDirectories?.length) {
       this.sessionAdditionalDirectories.set(appSessionId, [...params.additionalDirectories]);
     }
@@ -2412,19 +2448,20 @@ export class AcpAgentClient {
     metadata: AcpSessionMetadata,
     options?: Pick<AcpSessionLoadOptions, "antigravityModeSelection" | "antigravityModeExplicit">,
   ): Promise<AppServerThreadReplay> {
-    const storedMetadata =
-      this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
-      metadata;
-    this.rememberSessionIds(storedMetadata);
     // A forced reload keeps the session marked loaded while its replay fills
     // a fresh normalizer, so the fast path below must not read it mid-load.
     const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
     await this.waitForSessionLoad(metadata.sessionId);
+    // A concurrent refresh or advertisement may have replaced the catalog while we waited.
+    const storedMetadata =
+      this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
+      metadata;
     // Closed or deleted while this waited: show what is held, without
     // loading the session again.
     if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
       return this.replayForSessionMetadata(storedMetadata);
     }
+    this.rememberSessionIds(storedMetadata);
     // Showing an idle-closed session needs no reload; the next request
     // reloads it.
     if (
@@ -2579,6 +2616,9 @@ export class AcpAgentClient {
         : {}),
       ...(metadata.additionalDirectories === undefined && stored?.additionalDirectories?.length
         ? { additionalDirectories: [...stored.additionalDirectories] }
+        : {}),
+      ...(stored?.availableSkills && protocolSessionIdForMetadata(stored) === protocolSessionIdForMetadata(metadata)
+        ? { availableSkills: stored.availableSkills, availableCommands: stored.availableCommands }
         : {}),
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
@@ -3603,6 +3643,12 @@ export class AcpAgentClient {
       return;
     }
     const sessionId = this.appSessionIdFor(protocolSessionId);
+    if (optionUpdateKind === "available_commands_update" && this.grokSessionStarts > 0
+      && !this.appSessionIdsByAgentSessionId.has(protocolSessionId)
+      && !this.options.store.getSession(this.options.backendId, sessionId)) {
+      this.grokStartupAdvertisements.set(protocolSessionId, update);
+      return;
+    }
     const receivedAt = this.now();
     if (this.sessionLastActivityAt.has(sessionId)) this.touchSession(sessionId);
     const activityAt = readAcpUpdateTimestamp(update) ?? receivedAt;
@@ -4979,6 +5025,7 @@ export class AcpAgentClient {
     receivedAt: number,
     options: AcpSessionMetadataUpdateOptions = {},
   ): void {
+    this.grokSkillScans.delete(sessionId);
     const metadata = this.options.store.getSession(this.options.backendId, sessionId);
     if (!metadata) {
       return;

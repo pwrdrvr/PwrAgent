@@ -18,6 +18,8 @@ import {
   createMessagingArchiveCleanupStoreMock,
   createMessagingArchiveCleanerMock,
   createAcpAgentStoreMock,
+  createAcpAvailableCommandsStoreMock,
+  toTestRepositoryPath,
   createAcpSessionStoreMock,
   createKimiAgentRecord,
   type AcpRewindSession,
@@ -3400,12 +3402,78 @@ describe("DesktopBackendRegistry", () => {
         { cwd, sessionId: threadId, refresh: true },
         { cwd, sessionId: threadId, refresh: true },
       ]);
+      expect((await registry.listSkills(request)).data[0]?.skills).toEqual([{ ...skill, enabled: true }]);
       vi.spyOn(transport, "request").mockRejectedValueOnce(new Error("Grok catalog unavailable"));
       expect((await registry.listSkills({ ...request, catalog: undefined, refresh: true })).data[0]).toMatchObject({
-        skills: [{ ...advertised, enabled: true }],
+        skills: [{ ...skill, enabled: true }],
         commands: [{ name: "user-release" }, { name: "compact" }],
         errors: ["Grok catalog unavailable"],
       });
+      const started = Promise.withResolvers<void>();
+      const late = Promise.withResolvers<unknown>();
+      vi.spyOn(transport, "request").mockImplementationOnce(async () => {
+        started.resolve();
+        return await late.promise;
+      });
+      const slow = registry.listSkills({ ...request, refresh: true });
+      await started.promise;
+      transport.emitSessionUpdate(threadId, { sessionUpdate: "available_commands_update", availableCommands: [] });
+      late.resolve({ result: { skills: [skill] } });
+      expect((await slow).data[0]?.skills).toEqual([]);
+      expect((await registry.listSkills(request)).data[0]?.skills).toEqual([]);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("serves Grok's pre-reply advertisement on the first picker read without a rescan", async () => {
+    const backend = "acp:grok" as const;
+    const transport = new FakeAcpAgentTransport();
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params) => {
+      if (method === "session/new") {
+        for (const name of ["old", "release"]) {
+          transport.emitSessionUpdate("session-1", { sessionUpdate: "available_commands_update", availableCommands: [{
+            name, _meta: { bareName: name, path: `/skills/${name}/SKILL.md`, scope: "user" },
+          }] });
+        }
+      }
+      return await request(method, params);
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]), createAcpTransport: () => transport, threadTitleGenerationService: null,
+    });
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: path.resolve("/repo") });
+      expect((await registry.listSkills({ backend, threadId })).data[0]).toMatchObject({
+        skills: [{ name: "release", path: "/skills/release/SKILL.md" }], commands: [{ name: "release" }],
+      });
+      expect(transport.requests.filter(({ method }) => method === "_x.ai/skills/list")).toEqual([]);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("uses cached slash commands alongside Grok's empty session skill replacement", async () => {
+    const backend = "acp:grok" as const;
+    const cwd = toTestRepositoryPath("/repo");
+    const session: AcpSessionMetadata = {
+      backendId: backend, cwd, sessionId: "one", title: "Grok", executionMode: "default",
+      status: "idle", createdAt: 1, updatedAt: 1, availableCommands: [], availableSkills: [],
+    };
+    const commands = [{ name: "compact" }];
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpSessionStore: createAcpSessionStoreMock([session]),
+      acpAvailableCommandsStore: createAcpAvailableCommandsStoreMock([{ backendId: backend, repositoryPath: cwd, commands, observedAt: 1 }]),
+    });
+    try {
+      const request = { backend, threadId: session.sessionId };
+      expect((await registry.listSkills({ ...request, catalog: "commands" })).data[0]?.commands).toEqual(commands);
+      expect((await registry.listSkills(request)).data[0]).toMatchObject({ commands, skills: [] });
     } finally {
       await registry.close();
     }

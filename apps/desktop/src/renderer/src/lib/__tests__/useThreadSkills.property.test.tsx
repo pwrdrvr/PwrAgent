@@ -314,6 +314,41 @@ it.each([
   }
 });
 
+it("reopens a background Grok thread with its latest owner catalog", async () => {
+  const first: NavigationThreadSummary = {
+    id: "one", source: "acp:grok", title: "First", titleSource: "explicit", inbox: { inInbox: false }, linkedDirectories: [],
+  };
+  const skill = { name: "release", path: "/old/SKILL.md" };
+  let available = [skill];
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = {
+    listSkills: async (request) => ({ backend: first.source, fetchedAt: 1, data: [{
+      skills: request?.federationTarget ? [{ name: "remote", path: "/peer/SKILL.md" }] : available,
+    }] }),
+    onAgentEvent: (listener) => { emit = listener; return () => {}; },
+  };
+  const { result, rerender, unmount } = renderHook((thread) => useThreadSkills({ thread, desktopApi }), { initialProps: first });
+  try {
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills.map(({ path }) => path)).toEqual([skill.path]);
+    // The peer has the same provider session ID and its own catalog.
+    rerender({ ...first, federation: { instanceLabel: "Peer", ref: {
+      backend: "acp:grok", threadId: first.id, target: { scope: "remote", instanceId: "peer" },
+    } } });
+    await act(async () => { await result.current.ensureLoaded(); });
+    available = [];
+    act(() => emit({ backend: first.source, notification: {
+      method: "thread/availableCommands/updated", params: { threadId: first.id, skills: [], commands: [] },
+    } }));
+    expect(result.current.skills.map(({ name }) => name)).toEqual(["remote"]);
+    rerender(first);
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills).toEqual([]);
+  } finally {
+    unmount();
+  }
+});
+
 it("keeps the latest Grok advertisement when an older refresh resolves, including an empty replacement", async () => {
   const thread: NavigationThreadSummary = {
     id: "grok-session", source: "acp:grok", title: "Release", titleSource: "explicit",

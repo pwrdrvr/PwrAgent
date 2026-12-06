@@ -7320,21 +7320,39 @@ export class DesktopBackendRegistry {
       if (backend === "acp:grok" && session && params.catalog !== "commands") {
         // Paths are specific to Grok's session. The repository command cache
         // can contain commands observed in a sibling worktree.
-        let skills = session.availableSkills;
+        let changed = false;
         let error: string | undefined;
-        if (session.cwd && (skills === undefined || params.refresh)) {
+        if (session.cwd && (session.availableSkills === undefined || params.refresh)) {
           try {
             using lease = await this.acpBackend.acquireClientForSession(backend, session.sessionId);
-            skills = await lease.client.listGrokSkills?.(session.cwd, session.sessionId) ?? skills;
+            changed = await lease.client.refreshGrokSkills?.(session.cwd, session.sessionId) ?? false;
           } catch (cause) {
             error = cause instanceof Error ? cause.message : String(cause);
           }
+          commandSession = this.acpBackend.getSession(backend, session.sessionId);
         }
         const commands = params.catalog === "skills" ? undefined
-          : session.availableCommands ?? (await readCommands()).commands;
+          : (await readCommands()).commands;
+        if (changed) {
+          // A command-cache lookup may have yielded to another advertisement.
+          commandSession = this.acpBackend.getSession(backend, session.sessionId);
+          if (commandSession?.availableSkills) {
+            await this.emit({
+              backend,
+              notification: {
+                method: "thread/availableCommands/updated",
+                params: {
+                  threadId: session.sessionId,
+                  commands: commandSession.availableCommands?.length ? commandSession.availableCommands : commands ?? [],
+                  skills: commandSession.availableSkills,
+                },
+              },
+            });
+          }
+        }
         return { data: [{
           cwd: session.cwd,
-          skills: skills ?? [],
+          skills: commandSession?.availableSkills ?? [],
           ...(commands ? { commands } : {}),
           ...(error ? { errors: [error] } : {}),
         }] };

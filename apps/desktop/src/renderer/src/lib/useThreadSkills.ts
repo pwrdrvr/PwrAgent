@@ -155,8 +155,22 @@ export function useThreadSkills(params: {
     [],
   );
 
+  // Only the selected thread observes catalog updates. Drop a Grok thread's
+  // snapshot on departure so its next visit reads the owner's latest catalog.
+  const autoLoadedKeysRef = useRef<Set<string>>(new Set());
+  const grokThreadKey = skillTarget?.backend === "acp:grok" && skillTarget.threadId ? skillTarget.key : undefined;
+  useEffect(() => () => {
+    if (!grokThreadKey || !stateByThreadKeyRef.current[grokThreadKey]) return;
+    autoLoadedKeysRef.current.delete(grokThreadKey);
+    requestVersionsRef.current[grokThreadKey] = (requestVersionsRef.current[grokThreadKey] ?? 0) + 1;
+    commitState((current) => {
+      const { [grokThreadKey]: _previousVisit, ...retained } = current;
+      return retained;
+    });
+  }, [commitState, grokThreadKey]);
+
   const loadTarget = useCallback(
-    async (options: { force?: boolean; replacePending?: boolean; commandsOnly?: boolean } = {}): Promise<void> => {
+    async (options: { force?: boolean; replacePending?: boolean; commandsOnly?: boolean; includeCommands?: boolean } = {}): Promise<void> => {
       if (!skillTarget) {
         return;
       }
@@ -177,7 +191,8 @@ export function useThreadSkills(params: {
       const currentState = stateByThreadKeyRef.current[key];
       // An empty slash response can be a timed-out or cooling-down owner
       // probe. Reopening the picker should ask again after the owner recovers.
-      const hasCachedResult = currentState?.response && (!options.commandsOnly
+      const needsCommands = options.commandsOnly || (skillTarget.backend === "acp:grok" && options.includeCommands);
+      const hasCachedResult = currentState?.response && (!needsCommands
         || currentState.response.data.some(({ commands }) => commands?.length));
       if ((currentState?.loading && !options.replacePending) || (!options.force && hasCachedResult)) {
         return;
@@ -340,7 +355,7 @@ export function useThreadSkills(params: {
     const stale = (skillTarget?.backend === "codex" || separateCommands)
       && (age === undefined || age >= SKILL_CATALOG_FRESH_MS || age < 0);
     await Promise.all([
-      loadTarget({ force: options?.force || stale }),
+      loadTarget({ force: options?.force || stale, includeCommands: options?.includeCommands }),
       separateCommands && options?.includeCommands
         ? loadTarget({ force: options.force, commandsOnly: true })
         : undefined,
@@ -377,7 +392,6 @@ export function useThreadSkills(params: {
   // identity changes with the thread summary, which is replaced on every
   // streamed item. Without this ref a thread whose first `listSkills` failed
   // would re-request on every delta of the turn.
-  const autoLoadedKeysRef = useRef<Set<string>>(new Set());
   const needsRemoteProfiles = skillTarget?.federationTarget?.scope === "remote"
     && skillTarget.backend === "codex" && (!thread || Boolean(thread.codexSkillProfile));
   const remoteLaunchpadKey = !thread && needsRemoteProfiles ? skillTarget?.key : undefined;
