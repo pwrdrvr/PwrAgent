@@ -1829,6 +1829,8 @@ export class DesktopFederationRuntime {
     {
       status: FederationConnectionState;
       unavailableReason?: string;
+      label?: string;
+      profileName?: string;
     }
   >();
   private publishAgentEvent?: RendererEventSink["agentEvent"];
@@ -1851,7 +1853,7 @@ export class DesktopFederationRuntime {
     (event: AgentEvent) => void | Promise<void>
   >();
   private readonly peerStatusListeners = new Set<(instanceId: FederationInstanceId, status: FederationConnectionState) => void>();
-  private readonly shortNameListeners = new Set<() => void>();
+  private readonly peerLabelListeners = new Set<() => void>();
   private readonly desiredEventSubscriptions = new Map<
     string,
     Map<FederationInstanceId, DesiredEventSubscription>
@@ -2163,13 +2165,15 @@ export class DesktopFederationRuntime {
   }
 
   /**
-   * Fires whenever the short-name map changes, so the application menu and
-   * remote window titles can redraw with the new names.
+   * Fires whenever any peer's displayed label changes without a connectivity
+   * transition — a short-name update, or a peer directory replacement or
+   * reconnect that renames an already-connected peer (including replacing the
+   * initial "Gateway" fallback with the gateway's advertised label).
    */
-  onShortNamesChanged(listener: () => void): () => void {
-    this.shortNameListeners.add(listener);
+  onPeerLabelsChanged(listener: () => void): () => void {
+    this.peerLabelListeners.add(listener);
     return () => {
-      this.shortNameListeners.delete(listener);
+      this.peerLabelListeners.delete(listener);
     };
   }
 
@@ -5509,8 +5513,15 @@ export class DesktopFederationRuntime {
         });
         this.scheduleReconnect();
       },
-      onEnvelope: (envelope) =>
-        void this.receiveEnvelope(envelope, gatewayInstanceId),
+      onEnvelope: (envelope) => {
+        if (
+          this.stopping
+          || connectionGeneration !== this.connectionGeneration
+        ) {
+          return;
+        }
+        void this.receiveEnvelope(envelope, gatewayInstanceId);
+      },
     }).catch(async (error: unknown) => {
       // Access refused a token that looked fresh here — revoked, or cut short
       // by a policy change. Drop it so the next attempt refreshes, and let the
@@ -6499,8 +6510,11 @@ export class DesktopFederationRuntime {
     // directory. If the remaining peers retain their previous statuses, the
     // deduplicating publisher will not fire again and that partial view can
     // remain visible indefinitely.
+    let labelsChanged = false;
     for (const peer of this.remotePeerDirectory.values()) {
-      this.publishPeerStatus(peer.id, peer.status, peer.unavailableReason);
+      if (this.publishPeerStatus(peer.id, peer.status, peer.unavailableReason, { deferLabelNotification: true })) {
+        labelsChanged = true;
+      }
     }
     for (const peerId of previousPeers.keys()) {
       if (previousPeers.get(peerId)?.status === "connected") {
@@ -6511,6 +6525,9 @@ export class DesktopFederationRuntime {
         "disconnected",
         "Federation peer is no longer advertised by the gateway.",
       );
+    }
+    if (labelsChanged) {
+      this.publishPeerLabelsChanged();
     }
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
@@ -7213,6 +7230,23 @@ export class DesktopFederationRuntime {
     return true;
   }
 
+  private notifyPeerLabelListeners(): void {
+    for (const listener of this.peerLabelListeners) {
+      try {
+        listener();
+      } catch (error) {
+        log.warn("federation peer label listener failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
+  private publishPeerLabelsChanged(): void {
+    this.publishHealthChanged();
+    this.notifyPeerLabelListeners();
+  }
+
   private publishShortNamesChanged(): void {
     this.publishAgentEvent?.({
       backend: "codex",
@@ -7221,15 +7255,7 @@ export class DesktopFederationRuntime {
         params: {},
       },
     });
-    for (const listener of this.shortNameListeners) {
-      try {
-        listener();
-      } catch (error) {
-        log.warn("federation short name listener failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
+    this.notifyPeerLabelListeners();
   }
 
   /**
@@ -7825,11 +7851,25 @@ export class DesktopFederationRuntime {
     }
   }
 
+  private peerDisplayIdentity(
+    instanceId: FederationInstanceId,
+  ): { label?: string; profileName?: string } | undefined {
+    try {
+      const peer = this.navigationPeer(instanceId);
+      if (peer) return { label: peer.label, profileName: peer.profileName };
+    } catch {
+      // Unit harnesses without initialized state may publish synthetic statuses.
+    }
+    const advertised = this.remotePeerDirectory.get(instanceId);
+    return advertised ? { label: advertised.label, profileName: advertised.profileName } : undefined;
+  }
+
   private publishPeerStatus(
     instanceId: FederationInstanceId,
     status: FederationConnectionState,
     unavailableReason?: string,
-  ): void {
+    options?: { deferLabelNotification?: boolean },
+  ): boolean {
     // A reconnect or directory replacement can rename an already connected peer.
     if (this.connectedDefaultLabels) this.updateConnectedDefaultLabel(instanceId, this.navigationPeer(instanceId));
     if (status !== "connected") {
@@ -7839,14 +7879,24 @@ export class DesktopFederationRuntime {
       this.rpcByPeer.delete(instanceId);
       void this.filePushReceiver?.disconnect(instanceId).catch((error) => log.warn("Unable to suspend incoming blobs", { error }));
     }
+    const identity = this.peerDisplayIdentity(instanceId);
+    const label = identity?.label;
+    const profileName = identity?.profileName;
     const previous = this.publishedPeerStatuses.get(instanceId);
     if (
       previous?.status === status
       && previous.unavailableReason === unavailableReason
     ) {
-      return;
+      if (previous.label === label && previous.profileName === profileName) {
+        return false;
+      }
+      this.publishedPeerStatuses.set(instanceId, { status, unavailableReason, label, profileName });
+      if (!options?.deferLabelNotification) {
+        this.publishPeerLabelsChanged();
+      }
+      return true;
     }
-    this.publishedPeerStatuses.set(instanceId, { status, unavailableReason });
+    this.publishedPeerStatuses.set(instanceId, { status, unavailableReason, label, profileName });
     this.unacknowledgeDirectorySetWatch(instanceId);
     // Only a lost connection voids the To-do feed proof. A gateway replays
     // relayed subscriptions before it announces the owner as connected, so
@@ -7893,6 +7943,7 @@ export class DesktopFederationRuntime {
         },
       },
     });
+    return false;
   }
 
   private subscribeLocalBackendEvents(): void {

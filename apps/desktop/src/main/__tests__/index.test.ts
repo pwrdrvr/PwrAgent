@@ -143,7 +143,7 @@ const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
   >;
 }>);
 const federationPeerStatusChangedMock = vi.fn(() => () => {});
-const federationShortNamesChangedMock = vi.fn(() => () => {});
+const federationPeerLabelsChangedMock = vi.fn(() => () => {});
 const rendererEventSubscriptions = new Map<number, Array<{
   sourceInstanceId: string;
   eventClasses: string[];
@@ -689,7 +689,7 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     restart: federationRuntimeRestartMock,
     connectedPeerTargets: connectedPeerTargetsMock,
     onPeerStatusChanged: federationPeerStatusChangedMock,
-    onShortNamesChanged: federationShortNamesChangedMock,
+    onPeerLabelsChanged: federationPeerLabelsChangedMock,
     setRemoteWindowEventSubscription: setRemoteWindowEventSubscriptionMock,
     clearRendererEventSubscriptions: clearRendererEventSubscriptionsMock,
     rendererWantsRemoteEvent: rendererWantsRemoteEventMock,
@@ -1001,7 +1001,10 @@ describe("bootstrapApp", async () => {
       ...recordCall("threads.prewarm", listThreadsMock),
       ...recordCall("providers.refresh", refreshProvidersAtStartupMock),
     ];
-    const uiOnlySubscribers = new Set(legacyOwnerBoot.uiOnlySubscribers.map((name) => name.replace(/getDesktopFederationRuntime\(\)/g, "federation")));
+    const uiOnlySubscribers = new Set([
+      ...legacyOwnerBoot.uiOnlySubscribers.map((name) => name.replace(/getDesktopFederationRuntime\(\)/g, "federation")),
+      "federation.onPeerLabelsChanged",
+    ]);
     const events = records.sort((a, b) => a.order - b.order).map((record) => record.name).filter((name) => !uiOnlySubscribers.has(name));
     const legacy = legacyOwnerBoot.events.map((name) => name.replace(/getDesktopBackendRegistry\(\)/g, "registry")
       .replace(/getDesktopFederationRuntime\(\)/g, "federation"));
@@ -1252,7 +1255,7 @@ describe("bootstrapApp", async () => {
     connectedPeerTargetsMock.mockReset();
     connectedPeerTargetsMock.mockReturnValue([]);
     federationPeerStatusChangedMock.mockClear();
-    federationShortNamesChangedMock.mockClear();
+    federationPeerLabelsChangedMock.mockClear();
     rendererEventSubscriptions.clear();
     setRemoteWindowEventSubscriptionMock.mockClear();
     clearRendererEventSubscriptionsMock.mockClear();

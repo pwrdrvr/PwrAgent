@@ -351,7 +351,7 @@ let bootstrapGraduationPromise: Promise<ActivateGraduatedBootstrapProfileRespons
 let startupWindowCreated = false;
 let profileFocusRequestWatcher: ProfileFocusRequestWatcher | null = null;
 let unsubscribeFederationPeerStatus: (() => void) | undefined;
-let unsubscribeFederationShortNames: (() => void) | undefined;
+let unsubscribeFederationPeerLabels: (() => void) | undefined;
 let startupCpuProfilerForNewWindows: StartupCpuProfiler | undefined;
 
 // --- Boot failure surfacing -------------------------------------------------
@@ -517,8 +517,8 @@ function disposeMainProcessResourcesSync(options?: {
   profileFocusRequestWatcher = null;
   unsubscribeFederationPeerStatus?.();
   unsubscribeFederationPeerStatus = undefined;
-  unsubscribeFederationShortNames?.();
-  unsubscribeFederationShortNames = undefined;
+  unsubscribeFederationPeerLabels?.();
+  unsubscribeFederationPeerLabels = undefined;
   startupCpuProfilerForNewWindows = undefined;
   disposeAgentIpcHandlers();
   disposeScheduledActionIpcHandlers();
@@ -1150,10 +1150,11 @@ function installApplicationMenu(): void {
 
 function installFederationMenuRefreshHandlers(): void {
   unsubscribeFederationPeerStatus?.();
-  unsubscribeFederationShortNames?.();
+  unsubscribeFederationPeerLabels?.();
   // Profiles → Remote Instances and remote window titles both draw peer
   // labels, which change with connectivity (a reconnect, or a sibling
-  // profile that adds a "/ <profile>" suffix) and with short names.
+  // profile that adds a "/ <profile>" suffix), advertised directory labels,
+  // and short names.
   const refreshPeerLabels = (): void => {
     refreshFederationWindowTitles(
       getDesktopFederationRuntime().connectedPeerTargets(),
@@ -1162,8 +1163,8 @@ function installFederationMenuRefreshHandlers(): void {
   };
   unsubscribeFederationPeerStatus =
     getDesktopFederationRuntime().onPeerStatusChanged(refreshPeerLabels);
-  unsubscribeFederationShortNames =
-    getDesktopFederationRuntime().onShortNamesChanged(refreshPeerLabels);
+  unsubscribeFederationPeerLabels =
+    getDesktopFederationRuntime().onPeerLabelsChanged(refreshPeerLabels);
 }
 
 function installWindowMenuRefreshHandlers(): void {
@@ -1465,8 +1466,8 @@ async function activateGraduatedBootstrapProfile(
     try {
       unsubscribeFederationPeerStatus?.();
       unsubscribeFederationPeerStatus = undefined;
-      unsubscribeFederationShortNames?.();
-      unsubscribeFederationShortNames = undefined;
+      unsubscribeFederationPeerLabels?.();
+      unsubscribeFederationPeerLabels = undefined;
       await disposeOwnerServicesForBootstrapGraduation();
       integratedTerminalShutdownPromise = undefined;
       if (quitInProgress || mainProcessShutdownPromise) {
