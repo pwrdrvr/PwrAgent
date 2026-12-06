@@ -15427,6 +15427,16 @@ export class DesktopBackendRegistry {
     if (output.length === 0) {
       return;
     }
+    const activeTurn = this.getActiveTurnForThread({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    if (
+      (activeTurn && activeTurn.turnId !== params.turnId)
+      || (params.backend === "codex" && this.context.turnState.hasStartReservation(params.threadId))
+    ) {
+      return;
+    }
 
     await this.emit({
       backend: params.backend,

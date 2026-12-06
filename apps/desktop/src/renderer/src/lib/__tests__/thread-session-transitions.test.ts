@@ -30,10 +30,10 @@ describe("thread hydration ownership", () => {
   it("preserves a live turn's start time while hydrating an interaction on that turn", () => {
     expect(transitionHydratedActiveTurn({ activeTurnId: "live", activeTurnStartedAt: 42 }, {
       clear: false, pendingTurnId: "live", hasInteraction: true,
-    })).toEqual({ activeTurnId: "live", activeTurnStartedAt: 42, backendReportedActive: true });
-    expect(transitionHydratedActiveTurn({ activeTurnId: "old", activeTurnStartedAt: 42 }, {
+    })).toEqual({ activeTurnId: "live", activeTurnStartedAt: 42, backendReportedActive: true, confirmedActiveTurnId: "live" });
+    expect(transitionHydratedActiveTurn({ activeTurnId: "old", activeTurnStartedAt: 42, confirmedActiveTurnId: "old" }, {
       clear: true, hasInteraction: false, backendReportedActive: false,
-    })).toEqual({ activeTurnId: undefined, activeTurnStartedAt: undefined, backendReportedActive: false });
+    })).toEqual({ activeTurnId: undefined, activeTurnStartedAt: undefined, backendReportedActive: false, confirmedActiveTurnId: undefined });
   });
 
   it("clears interactions independently while retaining active thinking", () => {

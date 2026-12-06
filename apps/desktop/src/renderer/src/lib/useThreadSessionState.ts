@@ -7210,6 +7210,7 @@ export function useThreadSessionState(params: {
   backgroundTerminalsError?: string;
   stoppingBackgroundTerminal?: string;
   stopBackgroundTerminal: (terminal: BackgroundTerminalView) => Promise<void>;
+  activeTurnConfirmed: boolean;
   activeTurnId?: string;
   activeTurnStartedAt?: number;
   addOptimisticUserMessage: (
@@ -8218,7 +8219,7 @@ export function useThreadSessionState(params: {
           const shouldRecheckStaleThinking =
             !backendReportedActive
             && !current.pendingReviewSubmissions
-            && hasThinkingState(current);
+            && hasThinkingState({ ...current, backendReportedActive: false });
           if (
             current.backendReportedActive === backendReportedActive
             && !shouldRecheckStaleThinking
@@ -8549,6 +8550,7 @@ export function useThreadSessionState(params: {
                 activeTurnId: undefined,
                 activeTurnStartedAt: undefined,
                 backendReportedActive: false,
+                confirmedActiveTurnId: undefined,
                 completionHydrationRetries: 0,
                 expectOwnUpdate: false,
                 hydratedUpdatedAt: undefined,
@@ -9007,6 +9009,7 @@ export function useThreadSessionState(params: {
           return {
             ...current,
             activeTurnId: notificationTurnId ?? current.activeTurnId,
+            confirmedActiveTurnId: notificationTurnId ?? current.confirmedActiveTurnId,
             interacted: retainTranscript || current.interacted,
             lastTouchedAt: nextLastTouchedAt,
             pendingRequest: event.notification,
@@ -9024,6 +9027,7 @@ export function useThreadSessionState(params: {
           return {
             ...current,
             activeTurnId: notificationTurnId ?? current.activeTurnId,
+            confirmedActiveTurnId: notificationTurnId ?? current.confirmedActiveTurnId,
             interacted: retainTranscript || current.interacted,
             lastTouchedAt: nextLastTouchedAt,
             pendingStatusText: "Waiting for input",
@@ -9041,6 +9045,7 @@ export function useThreadSessionState(params: {
           return {
             ...current,
             activeTurnId: notificationTurnId ?? current.activeTurnId,
+            confirmedActiveTurnId: notificationTurnId ?? current.confirmedActiveTurnId,
             interacted: retainTranscript || current.interacted,
             lastTouchedAt: nextLastTouchedAt,
             pendingMcpInteraction,
@@ -9376,6 +9381,8 @@ export function useThreadSessionState(params: {
             ...current,
             activeTurnId:
               event.notification.params.turnId ?? current.activeTurnId,
+            confirmedActiveTurnId:
+              event.notification.params.turnId ?? current.confirmedActiveTurnId,
             expectOwnUpdate: true,
             interacted: true,
             lastTouchedAt: nextLastTouchedAt,
@@ -9669,6 +9676,7 @@ export function useThreadSessionState(params: {
                   : { turnId, sequence: withRootTurn.nextLiveEntrySequence }
                 : withRootTurn.activeTurnStartedSequence,
             backendReportedActive: true,
+            confirmedActiveTurnId: turnId,
             expectOwnUpdate: true,
             interacted: retainTranscript || withRootTurn.interacted,
             lastTouchedAt: nextLastTouchedAt,
@@ -9892,6 +9900,8 @@ export function useThreadSessionState(params: {
               return {
                 ...current,
                 activeTurnId: current.activeTurnId ?? event.notification.params.turnId,
+                confirmedActiveTurnId:
+                  current.confirmedActiveTurnId ?? event.notification.params.turnId,
                 expectOwnUpdate: true,
                 interacted: true,
                 lastTouchedAt: nextLastTouchedAt,
@@ -9929,6 +9939,8 @@ export function useThreadSessionState(params: {
               return {
                 ...flushed,
                 activeTurnId: flushed.activeTurnId ?? event.notification.params.turnId,
+                confirmedActiveTurnId:
+                  flushed.confirmedActiveTurnId ?? event.notification.params.turnId,
                 expectOwnUpdate: true,
                 interacted: true,
                 lastTouchedAt: nextLastTouchedAt,
@@ -9945,6 +9957,8 @@ export function useThreadSessionState(params: {
             return {
               ...current,
               activeTurnId: current.activeTurnId ?? event.notification.params.turnId,
+              confirmedActiveTurnId:
+                current.confirmedActiveTurnId ?? event.notification.params.turnId,
               expectOwnUpdate: true,
               interacted: true,
               lastTouchedAt: nextLastTouchedAt,
@@ -9990,6 +10004,10 @@ export function useThreadSessionState(params: {
                 sequencedReviewEntry.turn?.status === "in_progress" && sequencedReviewEntry.turn.id
                   ? current.activeTurnStartedAt ?? Date.now()
                   : current.activeTurnStartedAt,
+              confirmedActiveTurnId:
+                sequencedReviewEntry.turn?.status === "in_progress" && sequencedReviewEntry.turn.id
+                  ? sequencedReviewEntry.turn.id
+                  : current.confirmedActiveTurnId,
               expectOwnUpdate: true,
               interacted: true,
               lastTouchedAt: nextLastTouchedAt,
@@ -10098,6 +10116,7 @@ export function useThreadSessionState(params: {
             activeTurnId: undefined,
             activeTurnStartedAt: undefined,
             backendReportedActive: false,
+            confirmedActiveTurnId: undefined,
             staleThinkingRecheckAt: undefined,
             completionHydrationRetries: 0,
             pendingAssistantMessage: undefined,
@@ -10470,6 +10489,7 @@ export function useThreadSessionState(params: {
             activeTurnId: undefined,
             activeTurnStartedAt: undefined,
             backendReportedActive: false,
+            confirmedActiveTurnId: undefined,
             completionHydrationRetries: 0,
             error: undefined,
             expectOwnUpdate: false,
@@ -10512,7 +10532,8 @@ export function useThreadSessionState(params: {
               };
             }
             const shouldRecheckStaleThinking =
-              hasThinkingState(current) && !hasPendingInteraction(current);
+              hasThinkingState({ ...current, backendReportedActive: false })
+              && !hasPendingInteraction(current);
             if (shouldRecheckStaleThinking) {
               return {
                 ...current,
@@ -10528,6 +10549,7 @@ export function useThreadSessionState(params: {
               activeTurnId: undefined,
               activeTurnStartedAt: undefined,
               backendReportedActive: false,
+              confirmedActiveTurnId: undefined,
               lastTouchedAt: nextLastTouchedAt,
               pendingAssistantMessage: undefined,
               browserCompletionDrafts: undefined,
@@ -10542,6 +10564,7 @@ export function useThreadSessionState(params: {
             ...current,
             activeTurnId: undefined,
             activeTurnStartedAt: undefined,
+            confirmedActiveTurnId: undefined,
             contextWindow: event.backend === "claude" ? current.contextWindow : undefined,
             failedHydrationVersion: undefined,
             // Live rows can rebuild `response` before the next read, and the
@@ -11320,6 +11343,10 @@ export function useThreadSessionState(params: {
           ...current,
           activeTurnId: turnId,
           activeTurnStartedAt: turnId ? Date.now() : undefined,
+          confirmedActiveTurnId:
+            turnId && current.confirmedActiveTurnId === turnId
+              ? current.confirmedActiveTurnId
+              : undefined,
           activeTurnStartedSequence: turnId
             ? current.activeTurnStartedSequence?.turnId === turnId
               ? current.activeTurnStartedSequence
@@ -11967,6 +11994,10 @@ export function useThreadSessionState(params: {
   );
 
   return {
+    activeTurnConfirmed: Boolean(
+      selectedSession?.activeTurnId
+      && selectedSession.confirmedActiveTurnId === selectedSession.activeTurnId
+    ),
     activeTurnId: selectedSession?.activeTurnId,
     activeTurnStartedAt: selectedSession?.activeTurnStartedAt,
     addOptimisticUserMessage,

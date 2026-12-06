@@ -69,6 +69,7 @@ export type ThreadActiveTurnState = {
   activeTurnId?: string;
   activeTurnStartedAt?: number;
   backendReportedActive?: boolean;
+  confirmedActiveTurnId?: string;
 };
 
 export function transitionHydratedActiveTurn(
@@ -90,10 +91,18 @@ export function transitionHydratedActiveTurn(
         ? event.adoptTurn.startedAt
           ?? (current.activeTurnId === event.adoptTurn.id ? current.activeTurnStartedAt : undefined)
         : current.activeTurnStartedAt;
+  const confirmedActiveTurnId = event.pendingTurnId
+    ?? (event.clear
+      ? undefined
+      : event.adoptTurn?.id
+        ?? (activeTurnId && current.confirmedActiveTurnId === activeTurnId
+          ? current.confirmedActiveTurnId
+          : undefined));
   return {
     activeTurnId,
     activeTurnStartedAt,
     backendReportedActive: event.hasInteraction || event.backendReportedActive,
+    confirmedActiveTurnId,
   };
 }
 

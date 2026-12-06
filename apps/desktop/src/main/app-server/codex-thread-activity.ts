@@ -236,16 +236,29 @@ export function transition(
       return classify({ ...state, operations: state.operations.flatMap(operation => operation.owner !== event.owner ? [operation]
         : operation.lifetime === "settled-retained" ? [] : [{ ...operation, lifetime: "active" as const }]) });
     case "observe": {
-      const lifecycleStatusWatermark = event.source === "read"
+      const isRead = event.source === "read";
+      const lifecycleStatusWatermark = isRead
         ? state.lifecycleStatusWatermark
         : Math.max(state.lifecycleStatusWatermark, event.observation.sequence);
-      if (event.observation.sequence < state.statusWatermark) {
+      // A read-only thread snapshot can lag behind a lifecycle terminal or idle
+      // event (e.g. thread/read returning active right after turn/completed
+      // before Codex transitions thread status to idle). Once lifecycle events
+      // have been observed for this thread, reads may still clear stale active
+      // state to idle, but never assert active or advance the watermark past an
+      // in-flight lifecycle terminal.
+      if (isRead && event.observation.status === "active" && state.lifecycleStatusWatermark > 0) {
+        return state;
+      }
+      const floor = !isRead && event.observation.status !== "active"
+        ? state.lifecycleStatusWatermark
+        : state.statusWatermark;
+      if (event.observation.sequence < floor) {
         return lifecycleStatusWatermark === state.lifecycleStatusWatermark
           ? state
           : classify({ ...state, lifecycleStatusWatermark });
       }
       return classify({ ...state,
-        statusWatermark: event.observation.sequence,
+        statusWatermark: Math.max(state.statusWatermark, event.observation.sequence),
         lifecycleStatusWatermark,
         observation: event.observation,
         providerStatus: event.observation.status,
