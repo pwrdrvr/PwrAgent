@@ -232,7 +232,9 @@ describe("PrChip", () => {
     // Dot color still reflects checks; draft is a separate affordance.
     expect(chip).toHaveClass("pr-chip--passing");
     expect(chip).toHaveClass("pr-chip--draft");
-    expect(chip.querySelector(".pr-chip__draft-bar")).not.toBeNull();
+    // Draft is the PR's state: the bar centers under the dot and number in
+    // the chip's lead, not across the badges and ✕ beside them.
+    expect(chip.querySelector(".pr-chip__draft-bar")?.parentElement).toHaveClass("pr-chip__lead");
     expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · checks passing"));
   });
 
@@ -300,8 +302,9 @@ describe("PrChip", () => {
     expect(eye).toHaveAttribute("aria-hidden", "true");
     expect(eye).not.toHaveAttribute("tabindex");
     expect(eye.querySelector("[tabindex], button, [role='button']")).toBeNull();
-    // The eye sits between the number and the detach control.
-    expect(eye.previousElementSibling).toHaveClass("pr-chip__label");
+    // The eye sits between the number (in the chip's lead) and the detach control.
+    expect(eye.previousElementSibling).toHaveClass("pr-chip__lead");
+    expect(eye.previousElementSibling?.querySelector(".pr-chip__label")).not.toBeNull();
 
     // A merge watch and Auto-fix are listed on the card, not drawn on the row.
     rerender(

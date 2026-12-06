@@ -306,4 +306,16 @@ describe("PR chip draft bar contract", () => {
     ]);
     expect([...sized.mention].sort()).toEqual([COMPACT_MENTION, MENTION]);
   });
+
+  // Every chip draws the bar inside its lead (dot + number), so the bar
+  // centers under the PR and not across the badges, ✕ or stack tag beside
+  // it. The lead is the bar's containing block only while it is positioned,
+  // and it keeps the pill's centerline only while the pill centers it.
+  it("anchors the bar to the chip's lead at the pill's centerline", () => {
+    const lead = ruleBody(".pr-chip__lead");
+    expect(declaration(lead, "position")).toBe("relative");
+    expect(declaration(lead, "align-self")).toBeUndefined();
+    expect(declaration(ruleBody(BASE_CHIP), "align-items")).toBe("center");
+    expect(declaration(ruleBody(".pr-chip__trigger,\n.pr-chip__stack"), "align-items")).toBe("center");
+  });
 });

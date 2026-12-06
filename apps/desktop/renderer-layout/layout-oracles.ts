@@ -136,6 +136,38 @@ function measureSurfaceEscapes(findings: string[]): void {
   }
 }
 
+// Draft is the PR's state, so its bar centers under the PR's dot and number:
+// not under the queue badge, CI eye, ✕ or rollup count beside them, and never
+// across a stacked chip's stack tag, whose left edge is the divider.
+function measureDraftBars(findings: string[]) {
+  let measured = 0;
+  let stacked = 0;
+  for (const bar of document.querySelectorAll(".pr-chip__draft-bar")) {
+    const chip = bar.closest(".pr-chip");
+    const label = chip?.querySelector(".pr-chip__label");
+    // A count-only rollup (`3 PRs`) names no single PR to sit under.
+    if (!chip || !label || !isVisible(bar) || !/#\d/.test(label.textContent ?? "")) continue;
+    measured++;
+    const surface = bar.closest<HTMLElement>("[data-surface]")?.dataset.surface ?? "sidebar";
+    const barBox = bar.getBoundingClientRect();
+    const dot = chip.querySelector(".pr-chip__dot");
+    const left = (dot && isVisible(dot) ? dot : label).getBoundingClientRect().left;
+    const center = (left + label.getBoundingClientRect().right) / 2;
+    const offset = barBox.left + barBox.width / 2 - center;
+    if (Math.abs(offset) > tolerance) {
+      findings.push(`Draft bar off its PR in ${surface}: ${label.textContent} bar center ${offset.toFixed(1)}px from the dot and number's center`);
+    }
+    const stack = chip.querySelector(".pr-chip__stack");
+    if (!stack || !isVisible(stack)) continue;
+    stacked++;
+    const stackBox = stack.getBoundingClientRect();
+    if (barBox.right > stackBox.left + tolerance) {
+      findings.push(`Draft bar crosses the stack tag in ${surface}: bar ends at ${barBox.right.toFixed(1)}px, divider at ${stackBox.left.toFixed(1)}px`);
+    }
+  }
+  return { measured, stacked };
+}
+
 function measureSidebarRows(sidebar: Element) {
   return [...sidebar.querySelectorAll<HTMLElement>(".thread-row-shell[data-thread-key] > .thread-row")].map((row) => ({
     key: row.parentElement?.getAttribute("data-thread-key"),
@@ -151,11 +183,12 @@ export function measureLayout() {
   const sidebar = document.querySelector("aside.sidebar");
   const lanes = sidebar ? measureLanes(sidebar, findings) : 0;
   const numbers = measureChips(findings);
+  const draftBars = measureDraftBars(findings);
   measureSurfaceEscapes(findings);
   const autoFix = document.querySelector("[data-surface=details] [data-testid=details-pr-auto-fix]");
   const hasAutoFix = Boolean(autoFix && isVisible(autoFix) && autoFix.getBoundingClientRect().width > 0);
   const sidebarRows = sidebar ? measureSidebarRows(sidebar) : [];
   const activityLines = sidebar?.querySelectorAll(".sub-agent-activity").length ?? 0;
   const prefixedStackChips = sidebar?.querySelectorAll(".pr-chip--stacked .pr-chip__repo").length ?? 0;
-  return { findings, lanes, numbers, hasAutoFix, sidebarRows, activityLines, prefixedStackChips };
+  return { findings, lanes, numbers, draftBars, hasAutoFix, sidebarRows, activityLines, prefixedStackChips };
 }

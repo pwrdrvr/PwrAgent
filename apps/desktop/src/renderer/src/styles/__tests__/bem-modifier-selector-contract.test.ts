@@ -44,7 +44,6 @@ const UNSTYLED_MODIFIER_HOOKS: ReadonlyMap<string, string> = new Map([
   ["app-update-banner--progress", "update-check e2e spec and banner unit test locate the progress state"],
   ["composer__queued--env-action-exited", "an exited run stays quiet on purpose; every run carries one status modifier"],
   ["pr-chip--checks-running", "lib/status-pulse.ts pulses the dot from JS; status-pulse.test forbids a CSS animation"],
-  ["pr-chip--rollup", "renderer-layout oracles tell the rollup chip from numbered PR chips"],
   ["pr-chip--unknown", "PR link and composer tests tell a fallback chip from a resolved one"],
   ["queued-preview__code--block", "block code renders inline in the one-line preview; the queued-preview test reads it"],
   ["rail-chip__dot--blink", "lib/status-pulse.ts pulses the dot from JS; status-pulse.test forbids a CSS animation"],

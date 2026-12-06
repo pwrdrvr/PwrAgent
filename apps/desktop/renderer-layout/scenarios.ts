@@ -49,6 +49,7 @@ const prFields = fc.record({
   number: fc.constantFrom(7, 634, 4618, 123456789),
   title: text,
   state: fc.constantFrom("passing", "pending", "failing", "unknown"),
+  reviewState: fc.constantFrom("ready_for_review", "draft"),
   mergeQueue: fc.option(fc.record({
     kind: fc.constant("merge_queue"),
     state: fc.constantFrom("queued", "group_checks_running", "merging"),
@@ -165,6 +166,42 @@ export const regressionLayouts: Array<{ name: string; scenario: LayoutScenario }
         pinned: false,
         stacked: true,
         workerTitle: "Run cd /projects/worktrees/docs-refresh-and-navigation-layer-refactor/documentation-site && grep -n 'coming-soon' providers/*.md",
+      }],
+    },
+  },
+  {
+    name: "a stacked draft PR's bar ends before the stack tag",
+    scenario: {
+      ...narrowLayout,
+      sidebarWidth: 340,
+      threads: [{
+        title: "Update the docs",
+        prs: [
+          makePr({ number: 634, title: "Update the docs" }),
+          // Same repository, so the label is a short `#128`: a long
+          // `org/repo#` label widened the trigger past the pill's center.
+          makePr({ number: 128, title: "Refresh links", reviewState: "draft", explicitlyAttached: true }),
+        ],
+        pinned: false,
+        stacked: true,
+      }],
+    },
+  },
+  {
+    name: "a queued draft PR's bar centers under its number, not its queue badge",
+    scenario: {
+      ...narrowLayout,
+      sidebarWidth: 340,
+      threads: [{
+        title: "Update the docs",
+        prs: [makePr({
+          number: 7,
+          title: "Update the docs",
+          reviewState: "draft",
+          mergeQueue: { kind: "merge_queue", state: "queued", position: 345 },
+        })],
+        pinned: false,
+        stacked: false,
       }],
     },
   },

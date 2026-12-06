@@ -383,3 +383,17 @@ it("gives a layer the thread does not hold its stack position on its card", () =
   expect(card.textContent).toContain("example/ledger#10");
   expect(card.textContent).toMatch(/Position\s*1 of 3/);
 });
+
+// Draft is the PR's state, not the stack's: the bar sits in the PR's lead so
+// it centers under the dot and number, not across the stack tag's divider.
+it("draws a stacked draft PR's bar under the PR, not across the stack tag", () => {
+  const { prs, thread } = fixture(3, false, undefined, true);
+  const view = render(
+    <PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} onDetach={vi.fn()}
+      showRepoPrefix={false} showStackTag />,
+  );
+  const pill = view.container.querySelector(".pr-chip--stacked")!;
+  const bars = pill.querySelectorAll(".pr-chip__draft-bar");
+  expect(bars).toHaveLength(1);
+  expect(bars[0]!.parentElement).toBe(pill.querySelector(".pr-chip__trigger > .pr-chip__lead"));
+});

@@ -2,7 +2,7 @@ import { createContext, useContext, useMemo, type ComponentProps, type ContextTy
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { ThreadIcon } from "../../icons";
-import { PrChipDraftBar, PrChipFace } from "../pr-status/PrChipFace";
+import { PrChipFace } from "../pr-status/PrChipFace";
 import { prNumberLabel, prStackTimeLabel } from "../pr-status/pr-rollup";
 import {
   isPrStatusUnknown,
@@ -110,8 +110,8 @@ function LayerChip({ pr, held, watchingCi }: { pr: PrSummary; held: boolean; wat
       ...(presentation ? prChipModifierClasses(presentation) : []),
     ].join(" ")}>
       <PrChipFace label={prNumberLabel(pr, false)} repoPrefix="" pulse={presentation?.hasFailingChecksStillRunning === true}
-        queueBadge={held ? undefined : resolvePrChipQueueBadge(pr)} watchingCi={!held && watchingCi} hideDot />
-      {presentation?.isDraft ? <PrChipDraftBar /> : null}
+        queueBadge={held ? undefined : resolvePrChipQueueBadge(pr)} watchingCi={!held && watchingCi} hideDot
+        draft={presentation?.isDraft === true} />
     </span>
   );
 }
