@@ -3140,7 +3140,7 @@ export class ClaudeBackend {
    */
   private async recordSubAgents(live: LiveSession): Promise<void> {
     if (!this.options.recordSubAgents) return;
-    const changed = live.tasks.subAgentCards().flatMap((card) => {
+    const changed = live.tasks.takeChangedSubAgentCards().flatMap((card) => {
       const key = JSON.stringify(card);
       return live.recordedSubAgentKeys.get(card.monitorId) === key ? [] : [{ card, key }];
     });
@@ -3151,6 +3151,7 @@ export class ClaudeBackend {
       });
       for (const { card, key } of changed) live.recordedSubAgentKeys.set(card.monitorId, key);
     } catch (error) {
+      live.tasks.retrySubAgentCards(changed.map(({ card }) => card));
       // A card is a view of the task; the task itself goes on.
       claudeBackendLog.warn("Could not record Claude sub-agents", { threadId: live.session.thread.id, error });
     }
@@ -3867,7 +3868,9 @@ export class ClaudeBackend {
       const row = live.toolRows.get(block.tool_use_id);
       const detached = live.detachedToolUseIds.has(block.tool_use_id);
       const webCall = row?.toolName === "WebFetch" || row?.toolName === "WebSearch";
-      if ((!turn && !detached) || (webCall && row.entry.status !== "in_progress")) continue;
+      // A task notification can finish a call before its launch receipt arrives.
+      // Its terminal output and item/completed event already belong to this row.
+      if ((!turn && !detached) || (row && row.entry.status !== "in_progress")) continue;
       if (!block.is_error && webCall
         && (message.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall === true) {
         // The invocation already shows as running. The placeholder has no output.

@@ -1,10 +1,11 @@
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX } from "@pwragent/shared/subagent-kind";
 import {
   CLAUDE_SUB_AGENT_ACTIVITY_MAX_LENGTH,
   ClaudeTaskTracker,
+  type ClaudeSubAgentCard,
   claudeSubAgentActivityText,
   claudeTaskRow,
 } from "../claude/claude-tasks";
@@ -218,6 +219,7 @@ describe("Claude sub-agent projection", () => {
       let liveSet: Set<number> | undefined;
       const terminalCards = new Set<string>();
       const latestActivity = new Map<number, string>();
+      const savedCards = new Map<string, ClaudeSubAgentCard>();
 
       for (const step of steps) {
         tracker.apply(message(step, plans));
@@ -247,6 +249,8 @@ describe("Claude sub-agent projection", () => {
         // Cards: one per sub-agent, in start order, matching the model.
         const agents = started.filter((task) => plans[task].kind === "agent");
         const cards = tracker.subAgentCards();
+        for (const card of tracker.takeChangedSubAgentCards()) savedCards.set(card.taskId, card);
+        expect([...savedCards.values()]).toEqual(cards);
         expect(cards.map((card) => card.monitorId))
           .toEqual(agents.map((task) => `${CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX}${taskId(task)}`));
         cards.forEach((card, index) => {
@@ -268,6 +272,12 @@ describe("Claude sub-agent projection", () => {
           return card.status === "running" && activity ? [{ monitorId: card.monitorId, activity }] : [];
         }).sort(byCard));
       }
+      // Closing the process ends only cards the stream still showed as running.
+      const beforeExit = [...savedCards.values()];
+      tracker.endRunningSubAgents("failed");
+      for (const card of tracker.takeChangedSubAgentCards()) savedCards.set(card.taskId, card);
+      expect([...savedCards.values()].map((card) => card.status))
+        .toEqual(beforeExit.map((card) => card.status === "running" ? "failure" : card.status));
     }));
   });
 });
@@ -282,6 +292,22 @@ class CountingMap<K, V> extends Map<K, V> {
 }
 
 describe("Claude sub-agent activity work", () => {
+  it("skips agents dropped by Claude's live set when listing current work", () => {
+    const tracker = new ClaudeTaskTracker();
+    const snapshot = (ids: string[]) => tracker.apply({ type: "system", subtype: "background_tasks_changed",
+      tasks: ids.map((task_id) => ({ task_id, task_type: "local_agent", description: task_id })) } as SDKMessage);
+    const ids = ["old", "current"];
+    snapshot(ids);
+    const [old] = tracker.active();
+    snapshot(["current"]);
+    // A dropped agent retains its task record for a later terminal receipt.
+    // Listing current work must no longer inspect that record.
+    const inspected = vi.fn(() => false);
+    Object.defineProperty(old, "ambient", { get: inspected });
+    expect(tracker.active().map((task) => task.taskId)).toEqual(["current"]);
+    expect(inspected).not.toHaveBeenCalled();
+  });
+
   it("reads only the sub-agents holding a line, not the session's settled tasks", () => {
     const tracker = new ClaudeTaskTracker(() => 1_000);
     const start = (id: string) => tracker.apply({ type: "system", subtype: "task_started", task_id: id, tool_use_id: `tool-${id}`,

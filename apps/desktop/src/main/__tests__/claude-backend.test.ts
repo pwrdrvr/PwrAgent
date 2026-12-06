@@ -321,6 +321,67 @@ describe("Claude SDK backend", () => {
       }
     });
 
+    it.each(["completed", "failed", "stopped"] as const)("keeps the %s task outcome when its launch receipt arrives late", async (status) => {
+      const f = await fixture(async function* () {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "call", name: "Bash", input: { command: "pwd" } },
+        ] } } as SDKMessage;
+        yield { type: "system", subtype: "task_started", task_id: "task", tool_use_id: "call",
+          description: "command", is_backgrounded: true } as SDKMessage;
+        yield { type: "system", subtype: "task_notification", task_id: "task", tool_use_id: "call",
+          status, summary: "Terminal report" } as SDKMessage;
+        yield { type: "user", message: { content: [
+          { type: "tool_result", tool_use_id: "call", content: "Background launch" },
+        ] }, ...(status === "stopped" ? {} : { tool_use_result: { backgroundTaskId: "task" } }) } as SDKMessage;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }] });
+      await f.waitForTurn();
+      const row = (await f.store.entries(threadId)).find((entry) => entry.id === "call");
+      expect(row).toMatchObject({ status: status === "stopped" ? "cancelled" : status });
+      expect(JSON.stringify(row)).toContain("Terminal report");
+      expect(f.events.filter(({ notification }) => notification.method === "item/completed"
+        && getNotificationItem(notification.params)?.id === "call")).toHaveLength(1);
+    });
+
+    it("publishes task progress without walking settled session history", async () => {
+      let visits = 0;
+      const history = 16;
+      const burst = 8;
+      const f = await fixture(async function* () {
+        for (let i = 0; i <= history; i++) {
+          yield { type: "system", subtype: "task_started", task_id: String(i), description: "Agent",
+            task_type: "local_agent", is_backgrounded: false } as SDKMessage;
+          if (i < history) yield { type: "system", subtype: "task_notification", task_id: String(i),
+            status: "completed", summary: "Done" } as SDKMessage;
+        }
+        // Count work inside the real publisher, after warming both the task
+        // history and its saved cards. Only one agent's activity changes.
+        const sessions = (f.backend as unknown as { sessions: Map<string, { tasks: { tasks: Map<string, unknown> } }> }).sessions;
+        const tracker = [...sessions.values()][0].tasks;
+        const tasks = tracker.tasks;
+        const values = tasks.values.bind(tasks);
+        tasks.values = function* (): MapIterator<unknown> {
+          for (const task of values()) {
+            visits += 1;
+            yield task;
+          }
+        };
+        for (let n = 0; n < burst; n++) {
+          yield { type: "system", subtype: "task_progress", task_id: String(history),
+            description: `Reading file ${n}`, usage: { tool_uses: n, total_tokens: 1, duration_ms: 1 } } as SDKMessage;
+        }
+        tasks.values = values;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run agents" }] });
+      await f.waitForTurn();
+      expect(f.events.filter(({ notification }) => notification.method === "thread/subAgentActivity/updated")).toHaveLength(burst + 1);
+      expect(visits).toBe(0);
+    });
+
     it("marks an unfinished detached call failed when its process exits", async () => {
       const exit = Promise.withResolvers<void>();
       const f = await fixture(async function* () {
@@ -4462,6 +4523,22 @@ describe("Claude SDK backend", () => {
     await vi.waitFor(() => expect(backend.liveSessionThreadIds()).toEqual([]));
     // The running card failed once, was written on the next event, then ended.
     expect(saved).toEqual(["running", "success"]);
+  });
+
+  it("preserves a sub-agent's settled card when its process closes after a live-set removal", async () => {
+    const f = await fixture(async function* () {
+      const snapshot = { type: "system", subtype: "background_tasks_changed", session_id: "session" } as const;
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000001", tasks: [
+        { task_id: "agent", description: "Check", task_type: "local_agent" },
+      ] };
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000002", tasks: [] };
+      yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check" }] });
+    await f.waitForTurn();
+    expect(f.subAgentRecords.flatMap(({ subAgents }) => subAgents.map((card) => card.status)))
+      .toEqual(["running", "success"]);
   });
 
   it("ends a running sub-agent's card when Claude's process ends without settling it", async () => {
