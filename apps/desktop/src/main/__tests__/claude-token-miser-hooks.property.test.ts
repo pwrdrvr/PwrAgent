@@ -10,7 +10,14 @@ type Step = {
   useHookInputPermissionMode: boolean;
   eligibleForPreWrap: boolean;
   runInBackground: boolean;
-  responseShape: "string" | "bashObject" | "bashObjectPersisted" | "bashImage" | "bashBackground";
+  responseShape:
+    | "string"
+    | "bashObject"
+    | "bashObjectPersisted"
+    | "bashObjectRawPath"
+    | "bashObjectTruncatedSize"
+    | "bashImage"
+    | "bashBackground";
   outcome: "post" | "failure";
   oversizedOutput: boolean;
 };
@@ -27,6 +34,8 @@ const stepArb: fc.Arbitrary<Step> = fc.record({
     "string",
     "bashObject",
     "bashObjectPersisted",
+    "bashObjectRawPath",
+    "bashObjectTruncatedSize",
     "bashImage",
     "bashBackground",
   ),
@@ -168,7 +177,20 @@ describe("claudeTokenMiserHooks permission-mode invariants", () => {
                     interrupted: false,
                     persistedOutputPath: "/tmp/persisted.txt",
                     persistedOutputSize: 50_000,
+                  };
+                case "bashObjectRawPath":
+                  return {
+                    stdout: rawText,
+                    stderr: "",
+                    interrupted: false,
                     rawOutputPath: "/tmp/raw.txt",
+                  };
+                case "bashObjectTruncatedSize":
+                  return {
+                    stdout: rawText,
+                    stderr: "",
+                    interrupted: false,
+                    persistedOutputSize: Buffer.byteLength(rawText, "utf8") + 10_000,
                   };
                 case "bashImage":
                   return { stdout: rawText, stderr: "", interrupted: false, isImage: true };
@@ -211,8 +233,7 @@ describe("claudeTokenMiserHooks permission-mode invariants", () => {
 
             const autoApplicable = wasAutoAtPre || step.postMode === "auto";
             const reducibleResponse = !step.runInBackground
-              && step.responseShape !== "bashImage"
-              && step.responseShape !== "bashBackground";
+              && (step.responseShape === "string" || step.responseShape === "bashObject");
 
             if (autoApplicable && reducibleResponse) {
               expect(reduceCalls).toBe(reduceBefore + 1);
@@ -227,9 +248,6 @@ describe("claudeTokenMiserHooks permission-mode invariants", () => {
                     stderr: "",
                     interrupted: false,
                   });
-                  expect("persistedOutputPath" in updated).toBe(false);
-                  expect("persistedOutputSize" in updated).toBe(false);
-                  expect("rawOutputPath" in updated).toBe(false);
                 }
               } else {
                 expect(postSpecific?.updatedToolOutput).toBeUndefined();

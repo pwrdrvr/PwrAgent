@@ -995,11 +995,9 @@ export class AutomaticCommandTokenMiser {
         return undefined;
       }
     }
-    const exitCode = params.toolName === "Bash" ? 0 : undefined;
     const handle = this.options.store.issueOutputHandle();
     const baseDigest = buildDeterministicCommandDigest({
       command: params.commandLabel,
-      ...(exitCode !== undefined ? { exitCode } : {}),
       output: params.output,
       originalBytes,
       handle,
@@ -1090,7 +1088,6 @@ export class AutomaticCommandTokenMiser {
       if (prefixNote) {
         const enrichedDigest = buildDeterministicCommandDigest({
           command: params.commandLabel,
-          ...(exitCode !== undefined ? { exitCode } : {}),
           output: params.output,
           originalBytes,
           handle,

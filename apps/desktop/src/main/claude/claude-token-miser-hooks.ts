@@ -53,15 +53,41 @@ function isClaudeAutoPermissionMode(
   return handler.isAutoPermissionMode?.() === true || input.permission_mode === "auto";
 }
 
-function isNonReducibleBashResponse(response: unknown): boolean {
+function isNonReducibleBashResponse(response: unknown, extractedOutput: string): boolean {
   if (!response || typeof response !== "object" || Array.isArray(response)) {
     return false;
   }
-  const record = response as { isImage?: unknown; backgroundTaskId?: unknown };
+  const record = response as {
+    isImage?: unknown;
+    backgroundTaskId?: unknown;
+    persistedOutputPath?: unknown;
+    persistedOutputSize?: unknown;
+    rawOutputPath?: unknown;
+  };
   if (record.isImage === true) {
     return true;
   }
-  return typeof record.backgroundTaskId === "string" && record.backgroundTaskId.length > 0;
+  if (typeof record.backgroundTaskId === "string" && record.backgroundTaskId.length > 0) {
+    return true;
+  }
+  // If Claude Code already persisted the full output to disk or inline output
+  // is truncated below persistedOutputSize, skip PostToolUse reduction so we
+  // neither drop the persisted file pointer nor store a truncated preview as
+  // exact retrievable lines.
+  if (typeof record.persistedOutputPath === "string" && record.persistedOutputPath.length > 0) {
+    return true;
+  }
+  if (typeof record.rawOutputPath === "string" && record.rawOutputPath.length > 0) {
+    return true;
+  }
+  if (
+    typeof record.persistedOutputSize === "number"
+    && Number.isFinite(record.persistedOutputSize)
+    && record.persistedOutputSize > Buffer.byteLength(extractedOutput, "utf8")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function buildUpdatedBashToolOutput(response: unknown, reduced: string): unknown {
@@ -71,15 +97,11 @@ function buildUpdatedBashToolOutput(response: unknown, reduced: string): unknown
   if (response && typeof response === "object" && !Array.isArray(response)) {
     const record = response as Record<string, unknown>;
     if (typeof record.stdout === "string" || typeof record.stderr === "string") {
-      const updated: Record<string, unknown> = {
+      return {
         ...record,
         stdout: reduced,
         stderr: "",
       };
-      delete updated.persistedOutputPath;
-      delete updated.persistedOutputSize;
-      delete updated.rawOutputPath;
-      return updated;
     }
   }
   return undefined;
@@ -211,7 +233,7 @@ export function claudeTokenMiserHooks(
             return {};
           }
           const toolInput = input.tool_input as Record<string, unknown> | undefined;
-          if (toolInput?.run_in_background === true || isNonReducibleBashResponse(input.tool_response)) {
+          if (toolInput?.run_in_background === true || isNonReducibleBashResponse(input.tool_response, output)) {
             return {};
           }
           const command = typeof toolInput?.command === "string" ? toolInput.command.trim() : "";

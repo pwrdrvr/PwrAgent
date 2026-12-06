@@ -1309,8 +1309,9 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(autoPre).toEqual({});
     expect(reducer.activeSlotCount).toBe(0);
 
-    // 2. PostToolUse reduces oversized BashOutput object via updatedToolOutput,
-    //    preserving BashOutput fields while clearing stderr and persisted pointers.
+    // 2. PostToolUse reduces oversized inline BashOutput object via updatedToolOutput,
+    //    preserving BashOutput fields (including returnCodeInterpretation) without
+    //    fabricating "exited 0" when PostToolUse has no exit code.
     const noisyStdout = Array.from(
       { length: 450 },
       (_, idx) => `ok ${idx + 1} - noisy passing test output line padding-0123456789abcdef\n`,
@@ -1328,8 +1329,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
           stdout: noisyStdout,
           stderr: "deprecation warning\n",
           interrupted: false,
-          persistedOutputPath: "/tmp/claude/tool-results/tu-auto-1.txt",
-          persistedOutputSize: Buffer.byteLength(noisyStdout, "utf8"),
+          returnCodeInterpretation: "Files differ",
         },
         tool_use_id: "tu-auto-1",
       },
@@ -1342,13 +1342,13 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(updatedBashObj?.hookEventName).toBe("PostToolUse");
     expect(typeof updatedBashObj?.updatedToolOutput?.stdout).toBe("string");
     const reducedStdout = updatedBashObj!.updatedToolOutput!.stdout as string;
-    expect(reducedStdout).toContain("[Token Miser] node --test noisy.test.mjs exited 0");
+    expect(reducedStdout).toContain("[Token Miser] node --test noisy.test.mjs — ");
+    expect(reducedStdout).not.toContain("exited 0");
     expect(reducedStdout).toContain("Output reference: o1");
     expect(Buffer.byteLength(reducedStdout, "utf8")).toBeLessThan(Buffer.byteLength(noisyStdout, "utf8"));
     expect(updatedBashObj!.updatedToolOutput!.stderr).toBe("");
     expect(updatedBashObj!.updatedToolOutput!.interrupted).toBe(false);
-    expect("persistedOutputPath" in updatedBashObj!.updatedToolOutput!).toBe(false);
-    expect("persistedOutputSize" in updatedBashObj!.updatedToolOutput!).toBe(false);
+    expect(updatedBashObj!.updatedToolOutput!.returnCodeInterpretation).toBe("Files differ");
 
     // Stored original is committed and retrievable via Token Miser MCP tools.
     const storedAfterAuto = await store.listMetadata("t-auto");
@@ -1406,6 +1406,57 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       { signal: new AbortController().signal },
     );
     expect(imageRes).toEqual({});
+
+    // Persisted/truncated Bash outputs must NOT be reduced so Claude keeps its
+    // pointer to the full persisted file and TokenMiserStore never stores a
+    // truncated preview as exact retrievable lines.
+    for (const [id, response] of [
+      [
+        "tu-auto-persisted",
+        {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          persistedOutputPath: "/tmp/claude/tool-results/tu-auto-persisted.txt",
+          persistedOutputSize: Buffer.byteLength(noisyStdout, "utf8") + 50_000,
+        },
+      ],
+      [
+        "tu-auto-raw-path",
+        {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          rawOutputPath: "/tmp/claude/tool-results/tu-auto-raw.txt",
+        },
+      ],
+      [
+        "tu-auto-truncated-size",
+        {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          persistedOutputSize: Buffer.byteLength(noisyStdout, "utf8") + 1,
+        },
+      ],
+    ] as const) {
+      const persistedRes = await postHook(
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "s-auto",
+          transcript_path: "/tmp/t",
+          cwd: dir,
+          permission_mode: "auto",
+          tool_name: "Bash",
+          tool_input: { command: "node --test noisy.test.mjs" },
+          tool_response: response,
+          tool_use_id: id,
+        },
+        id,
+        { signal: new AbortController().signal },
+      );
+      expect(persistedRes).toEqual({});
+    }
 
     // Over-10KB `git diff` in auto mode IS reduced via updatedToolOutput (string response shape).
     const bigDiff = "+line of huge diff code 0123456789abcdef\n".repeat(400);
