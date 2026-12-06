@@ -864,6 +864,12 @@ test("command card disclosure controls keep their position when lazy fonts finis
           command: { displayCommand: "pnpm build", cwd: "/repo/apps/desktop", exitCode: 0, output: "line\n".repeat(35) } }],
       },
     ], { height: 720 }));
+    // Settle the base sans face before opening command cards so only the gated
+    // command-card fonts can swap between `before` and `after`.
+    await page.evaluate(async () => {
+      await document.fonts.load('400 11px "Geist Sans"');
+      await document.fonts.ready;
+    });
 
     const list = page.locator(".transcript-list__items");
     for (const name of ["Ran verification", "Ran build"]) {
