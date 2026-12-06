@@ -15431,11 +15431,18 @@ export class DesktopBackendRegistry {
       backend: params.backend,
       threadId: params.threadId,
     });
-    if (
-      (activeTurn && activeTurn.turnId !== params.turnId)
-      || (params.backend === "codex" && this.context.turnState.hasStartReservation(params.threadId))
-    ) {
+    if (activeTurn && activeTurn.turnId !== params.turnId) {
       return;
+    }
+    if (params.backend === "codex" && !activeTurn) {
+      const pendingTurnId = this.context.turnState.pendingStartedTurnId(params.threadId);
+      if (
+        this.threadHasActiveTurn(params.threadId, "codex")
+        || this.context.turnState.hasOtherRegisteredCodexTurn(params.threadId, params.turnId)
+        || (pendingTurnId !== undefined && pendingTurnId !== params.turnId)
+      ) {
+        return;
+      }
     }
 
     await this.emit({

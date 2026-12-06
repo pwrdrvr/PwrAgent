@@ -148,12 +148,18 @@ test("retains thinking and Stop when opening a thread mid-turn before premature 
     ).toBeVisible();
     await expect(app.window.getByText("Reproduce stale thinking state.")).toBeVisible();
     await expect(app.window.getByTestId("composer-stop-turn")).toBeVisible();
+    const transcript = app.window.getByRole("region", { name: "Transcript" });
+    await expect(transcript.getByText(/pnpm test -- useThreadSessionState/)).toHaveCount(0);
 
     await app.advance({ stepId: "status-idle-before-completion" });
+    await app.advance({ stepId: "item-completed-1" });
+    // Wait for item-completed-1 (ordered after status-idle-before-completion on
+    // the same IPC stream) to commit in the transcript so these assertions run
+    // against post-idle renderer state rather than racing pre-idle DOM.
+    await expect(transcript.getByText(/pnpm test -- useThreadSessionState/)).toBeVisible();
     await expect(thinkingIndicator).toBeVisible();
     await expect(app.window.getByTestId("composer-stop-turn")).toBeVisible();
 
-    await app.advance({ stepId: "item-completed-1" });
     await app.advance({ stepId: "turn-completed-captured" });
     await expect(thinkingIndicator).toHaveCount(0);
     await expect(app.window.getByTestId("composer-stop-turn")).toHaveCount(0);
