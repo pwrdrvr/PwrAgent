@@ -216,7 +216,7 @@ type EffectiveConfig = {
   settings: string[];
   localSettings: string[];
   origins: Set<string>;
-  firstSystemOrigin?: string;
+  systemOrigins: Set<string>;
   allFileOrigins: boolean;
 };
 
@@ -226,7 +226,7 @@ function parseEffectiveConfig(cwd: string, stdout: string): EffectiveConfig | un
   const settings: string[] = [];
   const localSettings: string[] = [];
   const origins = new Set<string>();
-  let firstSystemOrigin: string | undefined;
+  const systemOrigins = new Set<string>();
   let allFileOrigins = true;
   for (let index = 0; index < records.length; index += 3) {
     const scope = records[index]!;
@@ -241,13 +241,13 @@ function parseEffectiveConfig(cwd: string, stdout: string): EffectiveConfig | un
       } else {
         const resolved = path.resolve(cwd, target);
         origins.add(resolved);
-        if (scope === "system" && !firstSystemOrigin) firstSystemOrigin = resolved;
+        if (scope === "system") systemOrigins.add(resolved);
       }
     } else {
       allFileOrigins = false;
     }
   }
-  return { raw: stdout, settings, localSettings, origins, firstSystemOrigin, allFileOrigins };
+  return { raw: stdout, settings, localSettings, origins, systemOrigins, allFileOrigins };
 }
 
 function normalizeGitdirPrefix(value: string): string {
@@ -1614,7 +1614,7 @@ async function witnessEffectiveConfig(
     const env = process.env;
     const repoConfigPath = path.resolve(path.join(commonDir, "config"));
     const rootPaths = new Set<string>([repoConfigPath]);
-    if (config.firstSystemOrigin) rootPaths.add(config.firstSystemOrigin);
+    for (const systemOrigin of config.systemOrigins) rootPaths.add(systemOrigin);
     if (env.HOME) {
       rootPaths.add(path.join(env.HOME, ".gitconfig"));
       rootPaths.add(path.join(env.HOME, ".config", "git", "config"));

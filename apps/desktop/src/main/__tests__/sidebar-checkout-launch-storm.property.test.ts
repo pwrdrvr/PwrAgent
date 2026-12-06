@@ -15,6 +15,7 @@ import { StackReader, StackReadObservation } from "../stacks/stack-reader";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
 
 const git = (cwd: string, ...args: string[]) => runIsolatedGitSync(cwd, args).trim();
+const gitConfigPath = (filePath: string) => filePath.split(path.sep).join("/");
 
 function initRepo(cwd: string): string {
   git(cwd, "init", "-q", "-b", "main");
@@ -160,8 +161,8 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     const level2 = path.join(fleet.home, ".gitconfig-l2");
     const level3 = path.join(fleet.home, ".gitconfig-l3");
     await writeFile(level3, "[user]\n\tname = Level3\n");
-    await writeFile(level2, `[include]\n\tpath = ${level3}\n`);
-    await writeFile(level1, `[include]\n\tpath = ${level2}\n`);
+    await writeFile(level2, `[include]\n\tpath = ${gitConfigPath(level3)}\n`);
+    await writeFile(level1, `[include]\n\tpath = ${gitConfigPath(level2)}\n`);
     await writeFile(
       path.join(fleet.home, ".gitconfig"),
       [
@@ -169,7 +170,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
         '\tcheck = "!sh -c \\"true \\',
         '[ -d . ] && echo ok\\""',
         '[includeIf "onbranch:topic"]',
-        `\tpath = ${level1}`,
+        `\tpath = ${gitConfigPath(level1)}`,
         "",
       ].join("\n"),
     );
@@ -315,11 +316,11 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     const level2 = path.join(fleet.home, ".gitconfig-l2");
     const level3 = path.join(fleet.home, ".gitconfig-l3");
     await writeFile(level3, "[user]\n\tname = Level3\n");
-    await writeFile(level2, `[include]\n\tpath = ${level3}\n`);
-    await writeFile(level1, `[include]\n\tpath = ${level2}\n`);
+    await writeFile(level2, `[include]\n\tpath = ${gitConfigPath(level3)}\n`);
+    await writeFile(level1, `[include]\n\tpath = ${gitConfigPath(level2)}\n`);
     await writeFile(
       path.join(fleet.home, ".gitconfig"),
-      `[includeIf "onbranch:topic"]\n\tpath = ${level1}\n`,
+      `[includeIf "onbranch:topic"]\n\tpath = ${gitConfigPath(level1)}\n`,
     );
 
     const wt0Subdir = path.join(fleet.repos[0]!.worktrees[0]!, "nested-dir");
@@ -507,7 +508,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     vi.stubEnv("USERPROFILE", symlinkHome);
     await writeFile(
       path.join(symlinkHome, ".gitconfig"),
-      `[includeIf "gitdir:~/${path.basename(wt0Admin)}"]\n\tpath = ${path.join(fleet.home, "broken.gitconfig")}\n`,
+      `[includeIf "gitdir:~/${path.basename(wt0Admin)}"]\n\tpath = ${gitConfigPath(path.join(fleet.home, "broken.gitconfig"))}\n`,
     );
     now += 1_000;
     const symlinkBroken = await runSidebar();
@@ -606,7 +607,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       await writeFile(
         globalCfg,
         mode === "declined"
-          ? `[includeIf "onbranch:topic"]\n\tpath = ${targetCfg}\n`
+          ? `[includeIf "onbranch:topic"]\n\tpath = ${gitConfigPath(targetCfg)}\n`
           : '[includeIf "gitdir:~/unrelated/"]\n\tpath = ~/.gitconfig-topic\n',
       );
 
