@@ -1,11 +1,17 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
   THREAD_HISTORY_PAGE_LIMIT,
 } from "../../../lib/thread-history-limits";
 import { recordTranscriptAppend } from "../../../lib/transcript-append";
-import { isTranscriptAppend } from "../../../lib/segmented-transcript";
+import {
+  appendTranscriptHistoryPage,
+  combineTranscriptEntries,
+  createTranscriptHistoryIndex,
+  isTranscriptAppend,
+} from "../../../lib/segmented-transcript";
 import { useTranscriptWindow } from "../useTranscriptWindow";
 
 function entries(count: number): string[] {
@@ -367,5 +373,94 @@ describe("useTranscriptWindow", () => {
     expect(result.current.visibleEntries.length).toBe(
       beforeCount + THREAD_HISTORY_PAGE_LIMIT,
     );
+  });
+
+  it("keeps segmented history lazy on loadOlder and preserves a pinned prompt across non-append updates", async () => {
+    const makePage = (pageEntries: AppServerThreadEntry[]): AppServerReadThreadResponse => ({
+      backend: "codex",
+      threadId: "seg-thread",
+      fetchedAt: 1,
+      threadStatus: "idle",
+      replay: {
+        entries: pageEntries,
+        messages: [],
+        pagination: { supportsPagination: true, hasPreviousPage: false },
+      },
+    });
+
+    let oldestPageReads = 0;
+    const oldestPageEntries: AppServerThreadEntry[] = Array.from({ length: 60 }, (_, i) => ({
+      type: "message" as const,
+      role: "assistant" as const,
+      text: `Old ${i}`,
+      get id() {
+        oldestPageReads += 1;
+        return `old-${i}`;
+      },
+    }));
+    const pinnedPrompt: AppServerThreadEntry = {
+      type: "message",
+      id: "seg-prompt-0",
+      role: "user",
+      text: "Original prompt",
+    };
+    const middlePageEntries: AppServerThreadEntry[] = [
+      pinnedPrompt,
+      ...assistantEntries(59),
+    ];
+    const index = createTranscriptHistoryIndex();
+    let history = appendTranscriptHistoryPage({
+      history: undefined,
+      index,
+      page: makePage(oldestPageEntries),
+      tailEntries: [],
+    });
+    history = appendTranscriptHistoryPage({
+      history,
+      index,
+      page: makePage(middlePageEntries),
+      tailEntries: [],
+    });
+    const tailEntries: AppServerThreadEntry[] = assistantEntries(40).map((e, i) => ({
+      ...e,
+      id: `tail-${i}`,
+    }));
+
+    const initialCombined = combineTranscriptEntries(history, index, tailEntries);
+    const { result, rerender } = renderHook(
+      (props: { entries: readonly AppServerThreadEntry[] }) =>
+        useTranscriptWindow({
+          entries: props.entries,
+          onLoadOlder: vi.fn(),
+          threadKey: "t-segmented",
+        }),
+      { initialProps: { entries: initialCombined } },
+    );
+
+    expect(result.current.visibleEntries[0]?.id).toBe("seg-prompt-0");
+    expect(result.current.contiguousStartEntry?.id).toBe("tail-0");
+
+    // Non-append update (fresh tail with a newer user prompt + mutated last row)
+    // must keep seg-prompt-0 pinned and must not materialize the oldest page.
+    oldestPageReads = 0;
+    const updatedTail: AppServerThreadEntry[] = [
+      ...tailEntries.slice(0, -1),
+      { ...tailEntries.at(-1)!, id: "tail-39", text: "Updated tail" } as AppServerThreadEntry,
+      { type: "message", id: "steer-prompt", role: "user", text: "New steer" },
+    ];
+    const updatedCombined = combineTranscriptEntries(history, index, updatedTail);
+    rerender({ entries: updatedCombined });
+
+    expect(result.current.visibleEntries[0]?.id).toBe("seg-prompt-0");
+    expect(result.current.contiguousStartEntry?.id).toBe("tail-0");
+    expect(oldestPageReads).toBe(0);
+
+    // Expanding the window by one page stays inside the middle page and must
+    // still avoid materializing the oldest page.
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    rerender({ entries: updatedCombined });
+    expect(oldestPageReads).toBe(0);
   });
 });

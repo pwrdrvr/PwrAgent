@@ -557,11 +557,15 @@ function replay(scenario: Scenario): void {
           const beforeMax = maxScroll();
           act(() => view.rerender(renderTree()));
           const afterMax = maxScroll();
-          // Only if shrinking below viewport physically clamped scrollTop may scrollTop move.
+          // Only if shrinking below viewport physically clamped scrollTop may the
+          // visual reading line move. Collapsing an active work-phase group above
+          // readingTarget legitimately adjusts scrollTop via readingAnchor so
+          // screenTop stays stationary.
           if (expectedGlued) {
             // Still glued to bottom.
           } else if (readingTarget && readingTarget.scrollTop <= Math.min(beforeMax, afterMax)) {
-            assertReadingPositionHeld(`step ${step} (completeActiveTurn, post-render)`);
+            assertReadingPositionHeld(`step ${step} (completeActiveTurn, post-render)`, true);
+            readingTarget = { ...readingTarget, scrollTop: scroller.scrollTop };
           } else {
             readingTarget = captureVisibleReadingTarget();
           }

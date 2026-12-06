@@ -17,6 +17,32 @@ it.each([50, 500, 2000])("bounds mounted history at a fixed viewport with %i mes
   expect(mounted).toBeLessThan(40);
 });
 
+it("virtualizes immediately when switching from a short thread to a long thread", () => {
+  const shortEntries = Array.from({ length: 10 }, (_, index) => ({
+    type: "message" as const,
+    role: "user" as const,
+    id: `short-${index}`,
+    text: `Short ${index}`,
+  }));
+  const longEntries = Array.from({ length: 500 }, (_, index) => ({
+    type: "message" as const,
+    role: "user" as const,
+    id: `long-${index}`,
+    text: `Long ${index}`,
+  }));
+  const view = render(
+    <TranscriptList threadId="thread-short" entries={shortEntries} loading={false} loadingMore={false} onLoadOlder={vi.fn()} />,
+  );
+  expect(view.container.querySelectorAll("[data-entry-id]").length).toBe(10);
+
+  view.rerender(
+    <TranscriptList threadId="thread-long" entries={longEntries} loading={false} loadingMore={false} onLoadOlder={vi.fn()} />,
+  );
+  const mounted = view.container.querySelectorAll("[data-entry-id]").length;
+  expect(mounted).toBeGreaterThan(0);
+  expect(mounted).toBeLessThan(40);
+});
+
 it("mounts the loaded linked message before centering without paging for it", () => {
   const entries = Array.from({ length: 200 }, (_, index) => ({
     type: "message" as const, role: "user" as const, id: String(index), text: String(index),

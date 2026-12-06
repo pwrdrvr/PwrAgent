@@ -136,10 +136,12 @@ export function useTranscriptWindow<Entry>(params: {
     }
 
     const tailWindowStart = Math.max(0, entries.length - limit);
+    // Use `.at()` rather than bracket indexing so segmented transcripts stay
+    // lazy instead of materializing their entire page chain.
     const keepAnchor =
       sameThread
       && prior.windowStart < entries.length
-      && sameEntryIdentity(entries[prior.windowStart], prior.contiguousStartEntry);
+      && sameEntryIdentity(entries.at(prior.windowStart), prior.contiguousStartEntry);
     const windowStart = keepAnchor
       ? Math.min(prior.windowStart, tailWindowStart)
       : tailWindowStart;
@@ -154,20 +156,30 @@ export function useTranscriptWindow<Entry>(params: {
       };
     }
     const newestEntries = entries.slice(windowStart);
+    const segments = segmentedTranscriptDisplay(entries);
     let userMessage: Entry | undefined;
     let pinnedEntryIndex: number | undefined;
-    if (
+    const preservePinned =
       keepAnchor
       && windowStart === prior.windowStart
-      && prior.pinnedEntryCount === 1
+      && prior.pinnedEntryCount === 1;
+    if (
+      preservePinned
       && prior.pinnedEntryIndex !== undefined
       && prior.pinnedEntryIndex < windowStart
-      && sameEntryIdentity(entries[prior.pinnedEntryIndex], prior.visible[0])
+      && sameEntryIdentity(entries.at(prior.pinnedEntryIndex), prior.visible[0])
     ) {
-      userMessage = entries[prior.pinnedEntryIndex];
+      userMessage = entries.at(prior.pinnedEntryIndex);
       pinnedEntryIndex = prior.pinnedEntryIndex;
+    } else if (preservePinned && segments) {
+      const priorPinned = prior.visible[0];
+      const resolved = segments.latestPrompt((entry) =>
+        sameEntryIdentity(entry, priorPinned),
+      ) as Entry | undefined;
+      if (resolved && !newestEntries.some((entry) => sameEntryIdentity(entry, resolved))) {
+        userMessage = resolved;
+      }
     } else {
-      const segments = segmentedTranscriptDisplay(entries);
       const latestPrompt = segments?.latestPrompt() as Entry | undefined;
       if (segments) {
         if (latestPrompt && !newestEntries.includes(latestPrompt)) {

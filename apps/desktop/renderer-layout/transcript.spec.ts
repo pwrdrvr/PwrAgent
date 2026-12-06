@@ -1513,6 +1513,7 @@ test("stays scrolled up on overlay-scrollbar drag or focused-child PageUp during
 
     const settled = await list.evaluate(async (scroller, mode) => {
       const rect = scroller.getBoundingClientRect();
+      const scrollTopBeforeAppend = scroller.scrollTop;
       if (mode === "overlayScrollbar") {
         scroller.dispatchEvent(new PointerEvent("pointerdown", {
           bubbles: true,
@@ -1524,23 +1525,35 @@ test("stays scrolled up on overlay-scrollbar drag or focused-child PageUp during
         button.focus();
         button.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "PageUp" }));
       }
-      // Concurrent append grows scrollHeight right as the scroll lands.
+      // Concurrent append grows scrollHeight right after the gesture starts.
+      // Without bottom-glue detachment, appendEntry snaps scrollTop forward.
       window.transcriptLayout.appendEntry({
         type: "message",
         id: `concurrent-${mode}`,
         role: "assistant",
         text: "Concurrent streamed reply\n\n".repeat(12),
       });
+      const scrollTopAfterAppend = scroller.scrollTop;
+      // Grow a trailing element in the DOM without running a React commit so
+      // syncScrollState also sees `resized === true` on the subsequent scroll.
+      const appended = scroller.querySelector<HTMLElement>(`[data-entry-id="concurrent-${mode}"]`);
+      if (appended) appended.style.minHeight = "480px";
       const targetTop = Math.floor((scroller.scrollHeight - scroller.clientHeight) * 0.35);
       scroller.scrollTop = targetTop;
       scroller.dispatchEvent(new Event("scroll"));
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       return {
+        scrollTopBeforeAppend,
+        scrollTopAfterAppend,
         scrollTop: scroller.scrollTop,
         maxScroll: scroller.scrollHeight - scroller.clientHeight,
       };
     }, method);
 
+    expect(
+      settled.scrollTopAfterAppend,
+      `${method}: appendEntry must not snap scrollTop forward after gesture detached glue`,
+    ).toBeLessThanOrEqual(settled.scrollTopBeforeAppend + 1);
     expect(settled.scrollTop, `${method} must stay scrolled up`).toBeLessThan(settled.maxScroll - 100);
   }
 });

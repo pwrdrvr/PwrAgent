@@ -83,10 +83,15 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
   // When a live thread crosses TRANSCRIPT_WINDOW_THRESHOLD from a mounted
   // non-windowed list, keep all rows mounted for one layout commit so their
   // real heights and the current scrollTop are measured before any rows above
-  // the viewport are replaced by spacers. Cold mounts above the threshold
-  // virtualize immediately.
+  // the viewport are replaced by spacers. Cold mounts and switches from a short
+  // cached thread to a different long thread virtualize immediately.
   const windowReady = useRef(enabled);
-  const deferWindow = enabled && committed.current !== undefined && !windowReady.current;
+  const priorCommitted = committed.current;
+  const deferWindow =
+    enabled
+    && priorCommitted !== undefined
+    && !windowReady.current
+    && (model.append || priorCommitted.rows.some((row) => model.positionOf(row.id) !== undefined));
   const pinnedIds = useRef<string[]>([]);
   const pins = pinnedIds.current;
   const selectionSpan = useRef<{ start?: string; end?: string }>({});
