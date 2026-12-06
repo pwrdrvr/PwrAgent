@@ -352,6 +352,7 @@ export function ThreadMaintenanceDialog(props: {
           controller={settled.controller} directories={settled.directories}
           {...(settled.project ? { defaultProject: settled.project } : {})}
           {...(settled.cleanup ? { cleanup: settled.cleanup } : {})}
+          {...(api ? { desktopApi: api } : {})}
           onClose={props.onClose}
           {...(props.onMinimize ? { onMinimize: props.onMinimize } : {})}
           {...(settled.onExpand ? { onExpand: settled.onExpand } : {})}

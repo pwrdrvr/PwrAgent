@@ -237,7 +237,10 @@ export type ArchiveThreadOptions = {
 
 /** A thread as a bulk archive names it. A sub-thread read for its tray can
  * come without a title. */
-export type ArchiveBatchThread = Pick<NavigationThreadSummary, "id" | "source" | "federation"> & { title?: string };
+export type ArchiveBatchThread = Pick<NavigationThreadSummary, "id" | "source" | "federation"> & {
+  title?: string;
+  federationTarget?: FederationTarget;
+};
 
 /** What a bulk archive hears about each of its threads. */
 export type ArchiveBatchReporter = {

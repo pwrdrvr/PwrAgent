@@ -15,10 +15,11 @@ import {
   type ArchiveSettledSelection,
 } from "../navigation/archive-settled";
 import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
-import { ArchiveSettledLedger, type ArchiveSettledRunView } from "./archive-settled-run";
 import type { ArchiveCleanupProgress } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadMaintenanceRunItem } from "@pwragent/shared/thread-maintenance";
 import type { ArchiveCleanupSlots } from "../../lib/archive-cleanup-notice";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
+import { ArchiveSettledLedger, type ArchiveSettledOutcomeGroup, type ArchiveSettledRunView } from "./archive-settled-run";
 import type { ThreadMaintenanceLaunchRequest, ThreadMaintenanceSessionController } from "./thread-maintenance-session";
 
 /** The owner's cleanup queue, as the archive cleanup notice draws it. */
@@ -188,6 +189,17 @@ export function useArchiveSettledRun(params: {
     if (ledger) setState((state) => state.phase === "running" ? { ...state, run: ledger.view() } : state);
   }, []);
 
+  const recordUnlock = useCallback((
+    order: number,
+    item: ThreadMaintenanceRunItem,
+    runGroups?: readonly ArchiveSettledOutcomeGroup[],
+  ) => {
+    const ledger = ledgerRef.current;
+    if (!ledger || (runGroups && !ledger.ownsGroups(runGroups))) return;
+    ledger.recordUnlock(order, item);
+    setState((state) => state.phase === "running" ? { ...state, run: ledger.view() } : state);
+  }, []);
+
   /** Back to the plan. A run still archiving keeps going and is not dropped. */
   const reset = useCallback(() => {
     if (stateRef.current.phase === "running" && !stateRef.current.run.archivingDone) return;
@@ -196,7 +208,7 @@ export function useArchiveSettledRun(params: {
     setState({ phase: "idle" });
   }, []);
 
-  return useMemo(() => ({ state, find, toggle, start, stop, reset }), [find, reset, start, state, stop, toggle]);
+  return useMemo(() => ({ state, find, toggle, start, stop, reset, recordUnlock }), [find, recordUnlock, reset, start, state, stop, toggle]);
 }
 
 export type ArchiveSettledController = ReturnType<typeof useArchiveSettledRun>;

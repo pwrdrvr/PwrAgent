@@ -1,5 +1,8 @@
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { ArchiveThreadCleanupResult } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadMaintenanceRunItem } from "@pwragent/shared/thread-maintenance";
 import { archiveCleanupProblemReason, archiveCleanupProblems } from "../../lib/archive-cleanup-notice";
+import { outcomeText } from "./thread-maintenance-run-items";
 
 /** A thread the run could not finish cleanly. `kept`: archived, but its
  * worktree stayed on disk. `failed`: not archived. */
@@ -11,6 +14,12 @@ export type ArchiveSettledOutcome = {
   threadId: string;
   reason: string;
   worktreePath?: string;
+  /** Kept because Git has it locked by someone else. */
+  locked?: boolean;
+  /** Git's lock text, trimmed (`""` when locked with no reason). */
+  lockReason?: string;
+  /** Owning instance, when archived on a federated peer. */
+  federationTarget?: FederationTarget;
   /** Arrival order across the whole run. */
   order: number;
 };
@@ -53,7 +62,11 @@ export type ArchiveSettledRunView = {
   /** Every group, oldest reason first. The ledger's own list, never copied:
    * for Copy, which walks the whole run once. */
   allGroups: readonly ArchiveSettledOutcomeGroup[];
+  /** Rows acted on via Unlock and Remove, keyed by outcome `order`. */
+  unlocked?: ReadonlyMap<number, ThreadMaintenanceRunItem>;
 };
+
+const EMPTY_UNLOCKED: ReadonlyMap<number, ThreadMaintenanceRunItem> = new Map();
 
 /** Groups a view carries. Reasons are usually a handful; when each thread
  * fails differently, the rest are counted, not drawn. */
@@ -61,7 +74,13 @@ export const OUTCOME_GROUPS = 12;
 
 type Group = { kind: ArchiveSettledOutcome["kind"]; reason: string; items: ArchiveSettledOutcome[]; count: number };
 
-type ThreadRef = { id: string; source: string; title?: string };
+type ThreadRef = {
+  id: string;
+  source: string;
+  title?: string;
+  federation?: { ref?: { target?: FederationTarget } };
+  federationTarget?: FederationTarget;
+};
 type Completion = { cleanup: readonly ArchiveThreadCleanupResult[]; error?: string };
 
 /**
@@ -84,6 +103,8 @@ export class ArchiveSettledLedger {
    * leaves this list never needs to come back ahead of the one that took
    * its place. */
   private readonly top: Group[] = [];
+  private readonly lockedOrders = new Set<number>();
+  private readonly unlocked = new Map<number, ThreadMaintenanceRunItem>();
   private outcomeCount = 0;
   private keptCount = 0;
   private archivingDone = false;
@@ -134,9 +155,24 @@ export class ArchiveSettledLedger {
     this.archivingDone = true;
   }
 
+  /** Whether `groups` came from this ledger's run. */
+  ownsGroups(groups: readonly ArchiveSettledOutcomeGroup[]): boolean {
+    return groups === this.groupList;
+  }
+
+  /** Record the result of Unlock and Remove for one locked outcome row. */
+  recordUnlock(order: number, item: ThreadMaintenanceRunItem): void {
+    if (!this.lockedOrders.has(order)) return;
+    this.unlocked.set(order, item);
+  }
+
   view(): ArchiveSettledRunView {
     const archived = this.archivedKeys.size;
     const failed = this.failedKeys.size;
+    let removedUnlocks = 0;
+    for (const item of this.unlocked.values()) {
+      if (item.status === "done") removedUnlocks += 1;
+    }
     return {
       total: this.total,
       archived,
@@ -147,13 +183,14 @@ export class ArchiveSettledLedger {
       stopRequested: this.stopRequested,
       finished: this.archivingDone && this.pending.size === 0,
       notArchived: this.archivingDone ? Math.max(0, this.total - archived - failed) : 0,
-      kept: this.keptCount,
+      kept: Math.max(0, this.keptCount - removedUnlocks),
       groups: this.top.map(({ kind, reason, items, count }) => ({ kind, reason, count, items })),
       otherGroups: {
         groups: this.groupList.length - this.top.length,
         outcomes: this.outcomeCount - this.top.reduce((sum, group) => sum + group.count, 0),
       },
       allGroups: this.groupList,
+      unlocked: this.unlocked.size > 0 ? new Map(this.unlocked) : EMPTY_UNLOCKED,
     };
   }
 
@@ -165,9 +202,13 @@ export class ArchiveSettledLedger {
       this.groups.set(groupKey, group);
       this.groupList.push(group);
     }
-    group.items.push({ ...outcome, order: this.outcomeCount++ });
+    const order = this.outcomeCount++;
+    group.items.push({ ...outcome, order });
     group.count += 1;
-    if (outcome.kind === "kept") this.keptCount += 1;
+    if (outcome.kind === "kept") {
+      this.keptCount += 1;
+      if (outcome.locked && outcome.lockReason !== undefined) this.lockedOrders.add(order);
+    }
     const top = this.top;
     if (!top.includes(group)) {
       if (top.length < OUTCOME_GROUPS) top.push(group);
@@ -183,19 +224,49 @@ export class ArchiveSettledLedger {
     if (this.settledKeys.has(key)) return;
     this.settledKeys.add(key);
     const thread = this.titles.get(key);
-    const base = { key, kind: "kept" as const, title: thread?.title || thread?.id || key, backend: thread?.source ?? "", threadId: thread?.id ?? key };
+    const federationTarget = thread?.federationTarget ?? thread?.federation?.ref?.target;
+    const base = {
+      key,
+      kind: "kept" as const,
+      title: thread?.title || thread?.id || key,
+      backend: thread?.source ?? "",
+      threadId: thread?.id ?? key,
+      ...(federationTarget ? { federationTarget } : {}),
+    };
     if (completion.error) {
       this.record({ ...base, reason: completion.error });
       return;
     }
     for (const problem of archiveCleanupProblems([...completion.cleanup])) {
+      const worktreePath = problem.kept?.worktreePath ?? problem.worktreePath;
+      const locked = Boolean(problem.kept && !problem.removedWorktree);
       this.record({
         ...base,
         reason: archiveCleanupProblemReason(problem),
-        ...(problem.worktreePath ? { worktreePath: problem.worktreePath } : {}),
+        ...(worktreePath ? { worktreePath } : {}),
+        ...(locked ? { locked: true, lockReason: problem.kept!.lockReason } : {}),
       });
     }
   }
+}
+
+/**
+ * Projects an Archive Settled outcome onto the maintenance run item shape
+ * shared with Thread Maintenance's Unlock and Remove helpers.
+ */
+export function outcomeAsMaintenanceItem(outcome: ArchiveSettledOutcome): ThreadMaintenanceRunItem {
+  return {
+    itemId: String(outcome.order),
+    step: "threads",
+    action: "removeCheckout",
+    object: outcome.title,
+    backend: outcome.backend,
+    threadId: outcome.threadId,
+    ...(outcome.worktreePath ? { path: outcome.worktreePath } : {}),
+    status: outcome.kind === "kept" ? "kept" : "failed",
+    reason: outcome.reason,
+    ...(outcome.locked && outcome.lockReason !== undefined ? { lockReason: outcome.lockReason } : {}),
+  };
 }
 
 /** One kind's groups, largest first, so a reason shared by hundreds of
@@ -225,7 +296,16 @@ export function archiveSettledRunText(view: ArchiveSettledRunView, scope: string
   for (const kind of ["failed", "kept"] as const) {
     for (const group of groupOutcomes({ groups: view.allGroups }, kind)) {
       lines.push("", `${kind === "kept" ? "Worktree kept" : "Not archived"}: ${group.reason}`);
-      for (const item of group.items.slice(0, group.count)) lines.push(`  ${item.title}${item.worktreePath ? ` (${item.worktreePath})` : ""}`);
+      for (const item of group.items.slice(0, group.count)) {
+        const unlocked = view.unlocked?.get(item.order);
+        const status = unlocked
+          ? ` — ${outcomeText(unlocked)}${unlocked.detail ? `: ${unlocked.detail}` : ""}${
+            unlocked.status === "kept" && unlocked.lockReason !== undefined
+              ? unlocked.lockReason ? ` (Git has it locked: ${unlocked.lockReason})` : " (Git has it locked, with no reason given.)"
+              : ""}`
+          : "";
+        lines.push(`  ${item.title}${item.worktreePath ? ` (${item.worktreePath})` : ""}${status}`);
+      }
     }
   }
   return lines.join("\n");
