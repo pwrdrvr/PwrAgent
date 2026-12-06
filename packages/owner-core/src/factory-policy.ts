@@ -12,6 +12,18 @@ import {
 } from "@pwragent/shared/factory-autopilot";
 import { isFactoryReviewCoverageMode } from "@pwragent/shared/factory-review-coverage";
 import {
+  FACTORY_WORKFLOW_GATES,
+  FACTORY_WORKFLOW_STEP_KINDS,
+  MAX_FACTORY_PROMPT_TEXT_LENGTH,
+  MAX_FACTORY_WORKFLOW_BADGE_LENGTH,
+  MAX_FACTORY_WORKFLOW_NAME_LENGTH,
+  MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH,
+  normalizeWorkflowSteps,
+  type FactoryWorkflowGate,
+  type FactoryWorkflowStep,
+  type FactoryWorkflowStepKind,
+} from "@pwragent/shared/factory-workflow";
+import {
   FACTORY_REVIEW_DEFAULT_CONCERN_THRESHOLD,
   FACTORY_REVIEW_DEFAULT_DRIFT_THRESHOLD,
   FACTORY_REVIEW_DEFAULT_MAX_AGENT_BATCHES,
@@ -282,6 +294,58 @@ export function parseFactoryPolicy(
     }
   }
 
+  const workflow = asTable(root.workflow);
+  if (workflow) {
+    const rawSteps = Array.isArray(workflow.steps) ? workflow.steps : [];
+    const parsedSteps: FactoryWorkflowStep[] = [];
+    for (const entry of rawSteps) {
+      const table = asTable(entry);
+      if (!table) continue;
+      const id = typeof table.id === "string" && table.id.trim() ? table.id.trim().slice(0, 128) : undefined;
+      const kind = typeof table.kind === "string"
+        && (FACTORY_WORKFLOW_STEP_KINDS as readonly string[]).includes(table.kind)
+        ? table.kind as FactoryWorkflowStepKind
+        : undefined;
+      if (!id || !kind) continue;
+      const label = typeof table.label === "string" && table.label.trim()
+        ? table.label.trim().slice(0, MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH)
+        : kind;
+      const badge = typeof table.badge === "string" && table.badge.trim()
+        ? table.badge.trim().slice(0, MAX_FACTORY_WORKFLOW_BADGE_LENGTH)
+        : undefined;
+      const rawGate = typeof table.gate === "string"
+        && (FACTORY_WORKFLOW_GATES as readonly string[]).includes(table.gate)
+        ? table.gate as FactoryWorkflowGate
+        : undefined;
+      parsedSteps.push({
+        id,
+        kind,
+        label,
+        ...(badge ? { badge } : {}),
+        gate: kind === "open_pr" ? (rawGate === "auto" ? "auto" : "ask") : (rawGate === "pause" ? "pause" : "auto"),
+        enabled: typeof table.enabled === "boolean" ? table.enabled : true,
+        ...(table.when === "logic" || table.when === "always" ? { when: table.when } : {}),
+        ...(typeof table.text === "string" ? { text: table.text.slice(0, MAX_FACTORY_PROMPT_TEXT_LENGTH) } : {}),
+        ...(typeof table.auto_commit_idle_min === "number" && Number.isSafeInteger(table.auto_commit_idle_min)
+          && table.auto_commit_idle_min >= 5 && table.auto_commit_idle_min <= 60
+          ? { autoCommitIdleMin: table.auto_commit_idle_min } : {}),
+        ...(typeof table.resolve_findings === "boolean" ? { resolveFindings: table.resolve_findings } : {}),
+        ...(typeof table.fix_rounds === "number" && Number.isSafeInteger(table.fix_rounds)
+          && table.fix_rounds >= 1 && table.fix_rounds <= 3
+          ? { fixRounds: table.fix_rounds } : {}),
+        ...(typeof table.draft === "boolean" ? { draft: table.draft } : {}),
+      });
+    }
+    if (parsedSteps.length > 0) {
+      base.workflow = {
+        ...(typeof workflow.name === "string" && workflow.name.trim()
+          ? { name: workflow.name.trim().slice(0, MAX_FACTORY_WORKFLOW_NAME_LENGTH) }
+          : {}),
+        steps: normalizeWorkflowSteps(parsedSteps),
+      };
+    }
+  }
+
   return { policy: base, warnings };
 }
 
@@ -429,12 +493,20 @@ class FactoryTomlParser {
       if (this.index >= this.text.length) return root;
       if (this.peek() === "[") {
         this.index += 1;
+        const isArrayTable = this.peek() === "[";
+        if (isArrayTable) this.index += 1;
         this.skipSpaces();
         const path = this.parseKeyPath();
         this.skipSpaces();
         if (this.peek() !== "]") this.fail("Expected ]");
         this.index += 1;
-        current = this.openTable(root, path);
+        if (isArrayTable) {
+          if (this.peek() !== "]") this.fail("Expected ]]");
+          this.index += 1;
+          current = this.openTableArray(root, path);
+        } else {
+          current = this.openTable(root, path);
+        }
       } else {
         const path = this.parseKeyPath();
         this.skipSpaces();
@@ -463,6 +535,22 @@ class FactoryTomlParser {
       }
     }
     return table;
+  }
+
+  private openTableArray(root: TomlTable, path: string[]): TomlTable {
+    const parent = this.openTable(root, path.slice(0, -1));
+    const key = path[path.length - 1]!;
+    const existing = parent[key];
+    const next = newTable();
+    if (existing === undefined) {
+      parent[key] = [next];
+      return next;
+    }
+    if (Array.isArray(existing)) {
+      existing.push(next);
+      return next;
+    }
+    this.fail(`"${path.join(".")}" is already a value`);
   }
 
   private assign(table: TomlTable, path: string[], value: TomlValue): void {

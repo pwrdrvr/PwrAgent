@@ -3297,6 +3297,19 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         snoozed_at INTEGER NOT NULL,
         PRIMARY KEY (repository_key, pr_number)
       );
+      CREATE TABLE IF NOT EXISTS factory_workflow_runs (
+        thread_key TEXT PRIMARY KEY,
+        backend TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        done_json TEXT NOT NULL,
+        running_json TEXT,
+        failed_json TEXT,
+        resumed_json TEXT NOT NULL,
+        held_until INTEGER,
+        log_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
     `);
     if (!tableColumnExists(db, "factory_publications", "creation_state")) {
       db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'

@@ -1,6 +1,6 @@
 import { useRef, useState, type MutableRefObject } from "react";
 import type { FactoryQueueDecision } from "@pwragent/shared/factory-proof";
-import { CheckIcon, ClockIcon, MergeIcon } from "../../icons";
+import { BranchIcon, CheckIcon, ClockIcon, MergeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { formatRelativeTime } from "../navigation/thread-time";
 import {
@@ -61,15 +61,34 @@ function QueueRailRow(props: {
   const { item, selected, showRepo, runtime, onSelect, rowRef } = props;
   const tomb = isTombstonePhase(runtime?.phase);
   const pr = item.row.pr;
-  const updatedAt = pr?.activity?.updatedAt ?? item.row.run?.updatedAt;
+  const local = item.localItem;
+  const updatedAt = local?.lastActivityAt ?? pr?.activity?.updatedAt ?? item.row.run?.updatedAt;
   const ageText = updatedAt ? formatRelativeTime(updatedAt) : "";
   const botAuthor = item.author ? item.author.replace(/\[bot\]$/i, "") : "bot";
   const selectLabel = [
     showRepo ? item.projectLabel : undefined,
-    pr ? `#${pr.number}` : undefined,
+    pr ? `#${pr.number}` : local ? (local.branch || "local") : undefined,
     item.row.title,
     tomb ? (runtime?.tombLabel ?? "Done") : item.reasonLine,
   ].filter(Boolean).join(" · ");
+
+  const localBadges = local?.badges ?? [];
+  const visibleLocalBadges = localBadges.slice(0, 2);
+  const hiddenLocalBadgeCount = Math.max(0, localBadges.length - visibleLocalBadges.length);
+  const localStageLabel = local
+    ? (local.disposition.pill || local.disposition.nextStep?.step.label || "Local")
+    : undefined;
+  const localDiffLabel = local && (local.git.dirtyAdditions > 0 || local.git.dirtyDeletions > 0)
+    ? `+${local.git.dirtyAdditions} −${local.git.dirtyDeletions}`
+    : undefined;
+  const ahead = local?.git.baseAheadCommitCount ?? 0;
+  const behind = local?.git.baseBehindCommitCount ?? 0;
+  const localCommitLabel = local && (ahead > 0 || behind > 0)
+    ? [
+      ahead > 0 ? `↑${ahead}` : "",
+      behind > 0 ? `↓${behind}` : "",
+    ].filter(Boolean).join(" ")
+    : undefined;
 
   return (
     <li
@@ -77,6 +96,7 @@ function QueueRailRow(props: {
       data-selected={selected ? "true" : "false"}
       data-tombstone={tomb ? "true" : "false"}
       data-bot={item.isBot ? "true" : "false"}
+      data-local={local ? "true" : undefined}
       data-testid="factory-queue-row"
       data-item-id={item.id}
     >
@@ -92,6 +112,10 @@ function QueueRailRow(props: {
         {showRepo ? <FactoryRepoPill label={item.projectLabel} /> : null}
         {pr ? (
           <span className="factory-rail-row__num factory-mono">#{pr.number}</span>
+        ) : local ? (
+          <span className="factory-rail-row__branch-mark" title={local.branch || "Detached HEAD"}>
+            <BranchIcon size={12} />
+          </span>
         ) : (
           <span className="factory-spec-chip">spec</span>
         )}
@@ -109,6 +133,36 @@ function QueueRailRow(props: {
             )}
             <span>{runtime?.tombLabel ?? "Done"}</span>
           </span>
+        ) : local ? (
+          <>
+            <span
+              className="factory-reason-pill"
+              data-reason={item.section === "needs_you" ? (item.reasonKind ?? "needs_review") : "local_stage"}
+              data-local="true"
+            >
+              {localStageLabel}
+            </span>
+            <span className="factory-rail-row__reason">{item.reasonLine}</span>
+            {visibleLocalBadges.map((badge) => (
+              <span
+                key={`${badge.stepId}:${badge.label}`}
+                className="factory-step-badge"
+                data-stale={badge.stale ? "true" : "false"}
+                title={badge.stale ? `${badge.label} (stale — new commits since run)` : `${badge.label} (verified at HEAD)`}
+              >
+                {badge.stale ? "↻" : "✓"} {badge.label}
+              </span>
+            ))}
+            {hiddenLocalBadgeCount > 0 ? (
+              <span className="factory-step-badge factory-step-badge--more">+{hiddenLocalBadgeCount}</span>
+            ) : null}
+            {localDiffLabel ? (
+              <span className="factory-rail-row__git-stat factory-mono">{localDiffLabel}</span>
+            ) : null}
+            {localCommitLabel ? (
+              <span className="factory-rail-row__git-stat factory-mono">{localCommitLabel}</span>
+            ) : null}
+          </>
         ) : (
           <>
             <FactoryReasonPill
@@ -188,7 +242,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     onDismiss: () => setDraftsOpen(false),
   });
 
-  const { ready, needs, activeBackgroundCount, draftItems, draftCount } = partition;
+  const { ready, needs, prePr, activeBackgroundCount, draftItems, draftCount } = partition;
   const snoozeNow = Date.now();
   const quietNeeds: FactoryQueueItem[] = [];
   const activeNeedsAll: FactoryQueueItem[] = [];
@@ -206,8 +260,9 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
 
   const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
+  const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const waitingCount = readyOpenCount + needsOpenCount;
-  const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0;
+  const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
 
   return (
     <section className="factory-rail" aria-label="Decision queue" data-testid="factory-queue-rail">
@@ -338,6 +393,28 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
           </section>
         ) : null}
 
+        {prePr.length > 0 ? (
+          <section aria-label="Pre-PR · local" data-testid="factory-prepr-section">
+            <div className="factory-rail-section__head">
+              <span>Pre-PR · local</span>
+              <span className="factory-rail-section__count">{prePrOpenCount}</span>
+            </div>
+            <ul className="factory-rail-list">
+              {prePr.map((item) => (
+                <QueueRailRow
+                  key={item.id}
+                  item={item}
+                  selected={item.id === selectedId}
+                  showRepo={showRepo}
+                  runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
+                  onSelect={onSelect}
+                  rowRef={(el) => { rowRefs.current[item.id] = el; }}
+                />
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
         {failedProjects && failedProjects.length > 0 ? (
           <div className="factory-rail-errors" role="status">
             {failedProjects.map((entry) => (
@@ -361,8 +438,16 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
       <div className="factory-pacing" data-testid="factory-pacing">
         <strong className="factory-num">{waitingCount}</strong>
         <span>waiting on you ·</span>
+        {prePrOpenCount > 0 ? (
+          <>
+            <button type="button" onClick={() => onJumpBoard("kanban")}>
+              {prePrOpenCount} local in progress
+            </button>
+            <span>·</span>
+          </>
+        ) : null}
         <button type="button" onClick={() => onJumpBoard("timeline")}>
-          {activeBackgroundCount} active in background
+          {activeBackgroundCount} {prePrOpenCount > 0 ? "PR in background" : "active in background"}
         </button>
         {draftCount > 0 ? (
           <>

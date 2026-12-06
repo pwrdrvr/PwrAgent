@@ -1,0 +1,555 @@
+import { useMemo, useState, type RefObject } from "react";
+import {
+  inspectOpenPrNowOverride,
+  resolveStepPromptText,
+  type FactoryAdvanceLocalStepOverrideKind,
+  type FactoryLocalItem,
+  type FactoryProjectSkill,
+  type FactoryPromptSnippet,
+} from "@pwragent/shared/factory-workflow";
+import { BranchIcon, CloseIcon, ThreadIcon } from "../../icons";
+import { formatRelativeTime } from "../navigation/thread-time";
+import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
+import { FactoryRepoPill } from "./FactoryQueueView";
+
+export function FactoryLocalDrawer(props: {
+  item: FactoryLocalItem;
+  showRepo: boolean;
+  closable?: boolean;
+  autopilotOff?: boolean;
+  snippets: readonly FactoryPromptSnippet[];
+  skills: readonly FactoryProjectSkill[];
+  busy?: boolean;
+  error?: string;
+  drawerRef: RefObject<HTMLElement | null>;
+  titleRef: RefObject<HTMLHeadingElement | null>;
+  onClose: () => void;
+  onOpenThread: (threadRef: string) => void;
+  onEditWorkflow: () => void;
+  onSetupSemiAuto?: () => void;
+  onAdvanceStep: (params: {
+    stepId: string;
+    override?: FactoryAdvanceLocalStepOverrideKind;
+    commitMessage?: string;
+    branchName?: string;
+    draft?: boolean;
+  }) => Promise<void> | void;
+}) {
+  const {
+    item,
+    showRepo,
+    closable,
+    autopilotOff,
+    snippets,
+    skills,
+    busy,
+    error,
+    drawerRef,
+    titleRef,
+    onClose,
+    onOpenThread,
+    onEditWorkflow,
+    onSetupSemiAuto,
+    onAdvanceStep,
+  } = props;
+
+  const [activeTab, setActiveTab] = useState<"overview" | "log">("overview");
+  const [commitDialogOpen, setCommitDialogOpen] = useState(false);
+  const [commitMessage, setCommitMessage] = useState("");
+  const [confirmOpenPrNow, setConfirmOpenPrNow] = useState(false);
+
+  const nextStep = item.disposition.nextStep;
+  const pausedAfter = item.disposition.pausedAfter;
+  const activeStepIndex = nextStep ? item.plan.findIndex((entry) => entry.step.id === nextStep.step.id) : -1;
+  const totalDirty = item.git.dirtyFiles + item.git.untrackedFiles;
+  const ahead = item.git.baseAheadCommitCount ?? item.git.unpushedCommits;
+  const behind = item.git.baseBehindCommitCount ?? (item.git.isBehindBase ? 1 : 0);
+  const overrideInfo = useMemo(() => inspectOpenPrNowOverride(item.plan), [item.plan]);
+  const isHeld = Boolean(item.run?.heldUntil && item.run.heldUntil > Date.now());
+
+  const resolvedNextPrompt = nextStep?.step.kind === "prompt"
+    ? resolveStepPromptText(nextStep.step, item.projectKey, snippets)
+    : undefined;
+
+  const branchLabel = item.detached ? "HEAD (detached)" : (item.branch ?? "HEAD");
+
+  const workingTreeTile = totalDirty === 0
+    ? { tone: "ok" as const, value: "Clean", sub: "Everything is committed" }
+    : {
+      tone: "info" as const,
+      value: `${totalDirty} ${totalDirty === 1 ? "file" : "files"} +${item.git.dirtyAdditions} −${item.git.dirtyDeletions}`,
+      sub: item.git.untrackedFiles > 0 ? `${item.git.untrackedFiles} untracked · not committed` : "Uncommitted changes",
+    };
+
+  const branchTile = item.git.conflictedFiles && item.git.conflictedFiles.length > 0
+    ? {
+      tone: "bad" as const,
+      value: `Rebase stopped · ${item.git.conflictedFiles.length} ${item.git.conflictedFiles.length === 1 ? "file" : "files"}`,
+      sub: "Resolve conflicts or abort rebase",
+    }
+    : behind > 0
+      ? {
+        tone: "warn" as const,
+        value: `↓${behind} behind ${item.baseBranch}`,
+        sub: ahead > 0 ? `↑${ahead} ahead · not pushed` : "Not pushed",
+      }
+      : {
+        tone: "ok" as const,
+        value: `↑${ahead} ahead · ↓0 behind`,
+        sub: "Not pushed",
+      };
+
+  const reviewTile = item.review.status === "clean"
+    ? {
+      tone: "ok" as const,
+      value: "Reviewed · 0 open",
+      sub: item.review.headOid ? `/review at ${item.review.headOid.slice(0, 7)}` : "Managed review clean",
+    }
+    : item.review.status === "running"
+      ? { tone: "info" as const, value: "Review running", sub: "Managed /review in progress" }
+      : item.review.status === "open"
+        ? {
+          tone: nextStep?.status === "blocked" ? ("warn" as const) : ("info" as const),
+          value: `${item.review.open} open ${item.review.open === 1 ? "finding" : "findings"}`,
+          sub: `Round ${Math.max(1, item.review.rounds)}`,
+        }
+        : { tone: "info" as const, value: "Not run", sub: `Local diff vs ${item.baseBranch}` };
+
+  const primaryAction = (() => {
+    if (pausedAfter && nextStep) {
+      return {
+        label: `Continue to ${nextStep.step.label}`,
+        onClick: () => onAdvanceStep({ stepId: pausedAfter.step.id, override: "continue_gate" }),
+      };
+    }
+    if (!nextStep) {
+      return {
+        label: "Open thread",
+        onClick: () => onOpenThread(item.threadRef),
+      };
+    }
+    if (nextStep.status === "running" || item.agentRunning) {
+      return {
+        label: "Open thread",
+        onClick: () => onOpenThread(item.threadRef),
+      };
+    }
+    switch (nextStep.step.kind) {
+      case "commit":
+        return {
+          label: "Ask thread to commit",
+          onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
+        };
+      case "review":
+        return {
+          label: item.review.status === "open" && item.review.open > 0
+            ? `Send ${item.review.open} ${item.review.open === 1 ? "finding" : "findings"} to thread`
+            : "Run /review",
+          onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
+        };
+      case "prompt":
+        return {
+          label: `Run ${nextStep.step.label}`,
+          onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
+        };
+      case "rebase":
+        return {
+          label: item.git.conflictedFiles && item.git.conflictedFiles.length > 0
+            ? "Send conflicts to thread"
+            : `Rebase onto ${item.baseBranch}`,
+          onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
+        };
+      case "open_pr":
+        return {
+          label: nextStep.step.draft ? "Open draft PR" : "Open PR",
+          onClick: () => onAdvanceStep({ stepId: nextStep.step.id, draft: nextStep.step.draft }),
+        };
+    }
+  })();
+
+  const eyebrow = pausedAfter && nextStep
+    ? `Paused after ${pausedAfter.step.label} · step ${activeStepIndex + 1} of ${item.plan.length} is ${nextStep.step.label}`
+    : nextStep
+      ? `Workflow · step ${activeStepIndex + 1} of ${item.plan.length} · ${nextStep.step.label}`
+      : `Workflow · ${item.workflowName}`;
+
+  const handleOpenPrNowClick = () => {
+    if (overrideInfo.requiresConfirmation && !confirmOpenPrNow) {
+      setConfirmOpenPrNow(true);
+      return;
+    }
+    setConfirmOpenPrNow(false);
+    const openPrStep = item.plan.find((entry) => entry.step.kind === "open_pr")?.step.id ?? "open_pr";
+    void onAdvanceStep({ stepId: openPrStep, override: "open_pr_now" });
+  };
+
+  return (
+    <aside
+      ref={drawerRef}
+      className="factory-drawer factory-local-drawer"
+      aria-label={`Local thread ${item.title}`}
+      data-testid="factory-local-drawer"
+    >
+      <header className="factory-drawer__header factory-local-drawer__header">
+        <div className="factory-local-drawer__title-row">
+          <span className="factory-branch-chip factory-mono" title={branchLabel}>
+            <BranchIcon size={12} />
+            <span>{branchLabel}</span>
+          </span>
+          {closable ? (
+            <button
+              type="button"
+              className="factory-icon-button"
+              aria-label="Close drawer"
+              onClick={onClose}
+            >
+              <CloseIcon size={14} />
+            </button>
+          ) : null}
+        </div>
+        <h2 ref={titleRef} className="factory-drawer__title" tabIndex={-1}>
+          {item.title}
+        </h2>
+        <div className="factory-local-drawer__meta">
+          <span className="factory-local-tag">LOCAL · NO PR</span>
+          {showRepo ? <FactoryRepoPill label={item.projectLabel} /> : null}
+          <span>base {item.baseBranch}</span>
+          {item.harnessLabel ? <span>{item.harnessLabel}</span> : null}
+          <span>{item.peer ? `peer ${item.peer.instanceLabel}` : "this Mac"}</span>
+          <span>{formatRelativeTime(item.lastActivityAt)}</span>
+        </div>
+        {item.badges.length > 0 ? (
+          <div className="factory-step-badges-strip" data-testid="factory-step-badges">
+            <span className="factory-step-badges-strip__label">Passed on this branch</span>
+            {item.badges.map((badge) => (
+              <span
+                key={badge.stepId}
+                className="factory-step-badge"
+                data-stale={badge.stale ? "true" : "false"}
+                title={badge.stale
+                  ? `${badge.label} at ${badge.headOid.slice(0, 7)}; branch changed since so ${badge.stepLabel} runs again`
+                  : `${badge.label} at ${badge.headOid.slice(0, 7)}`}
+              >
+                {badge.stale ? "↻" : "✓"} {badge.label}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </header>
+
+      <div className="factory-drawer__body">
+        {error ? <p className="factory-banner" role="alert">{error}</p> : null}
+
+        <section className="factory-prepr-stepper" data-testid="factory-prepr-stepper">
+          <div className="factory-prepr-stepper__head">
+            <span className="factory-prepr-stepper__name">{item.workflowName}</span>
+            <span className="factory-prepr-stepper__count">
+              {activeStepIndex >= 0 ? `Step ${activeStepIndex + 1} of ${item.plan.length}` : `${item.plan.length} steps`}
+            </span>
+            <button type="button" className="button button--ghost button--sm" onClick={onEditWorkflow}>
+              Edit workflow
+            </button>
+          </div>
+          <ol className="factory-prepr-stepper__list">
+            {item.plan.map((entry, idx) => (
+              <li key={entry.step.id} className="factory-prepr-step" data-status={entry.status}>
+                <span className="factory-prepr-step__dot" aria-hidden="true">
+                  {entry.status === "done"
+                    ? "✓"
+                    : entry.status === "blocked"
+                      ? "✕"
+                      : entry.status === "skipped"
+                        ? "–"
+                        : entry.status === "running"
+                          ? "◌"
+                          : idx + 1}
+                </span>
+                <div className="factory-prepr-step__text">
+                  <div className="factory-prepr-step__label">
+                    {entry.step.label}
+                    {entry.step.kind !== "open_pr" && entry.step.gate === "pause" ? " ⏸" : ""}
+                  </div>
+                  {entry.subLabel ? (
+                    <div className="factory-prepr-step__sub">{entry.subLabel}</div>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ol>
+          <div className="factory-prepr-stepper__foot">
+            {item.prMode === "late"
+              ? "Nothing is pushed until Open PR. CI, GitHub review and merging then follow the normal PR flow."
+              : "CI and review run on GitHub after the PR opens."}
+          </div>
+        </section>
+
+        <section className="factory-local-proof" data-testid="factory-local-proof" aria-label="Local branch evidence">
+          <div className="factory-proof-tile" data-tone={workingTreeTile.tone}>
+            <div className="factory-proof-tile__k">Working tree</div>
+            <div className="factory-proof-tile__v">{workingTreeTile.value}</div>
+            <div className="factory-proof-tile__s">{workingTreeTile.sub}</div>
+          </div>
+          <div className="factory-proof-tile" data-tone={branchTile.tone}>
+            <div className="factory-proof-tile__k">Branch vs {item.baseBranch}</div>
+            <div className="factory-proof-tile__v">{branchTile.value}</div>
+            <div className="factory-proof-tile__s">{branchTile.sub}</div>
+          </div>
+          {item.prMode === "late" ? (
+            <div className="factory-proof-tile" data-tone={reviewTile.tone}>
+              <div className="factory-proof-tile__k">Local review</div>
+              <div className="factory-proof-tile__v">{reviewTile.value}</div>
+              <div className="factory-proof-tile__s">{reviewTile.sub}</div>
+            </div>
+          ) : null}
+          <div className="factory-proof-tile" data-tone="ok">
+            <div className="factory-proof-tile__k">Blast radius</div>
+            <div className="factory-proof-tile__v">
+              +{item.git.dirtyAdditions} −{item.git.dirtyDeletions} · ↑{ahead}
+            </div>
+            <div className="factory-proof-tile__s">Local branch · not pushed</div>
+          </div>
+        </section>
+        <p className="factory-local-proof__note">
+          {item.prMode === "late"
+            ? "No CI yet. CI starts when the PR opens; PR late keeps pushes off GitHub until then."
+            : "No PR yet. CI starts when you open the PR."}
+        </p>
+
+        <section className="factory-decision-card" data-testid="factory-decision-card">
+          <div className="factory-decision-card__eyebrow">{eyebrow}</div>
+          {resolvedNextPrompt ? (
+            <div className="factory-decision-card__quote">
+              <FactoryPromptInlinePreview text={resolvedNextPrompt.text} skills={skills} />
+            </div>
+          ) : null}
+          <div className="factory-decision-card__actions">
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={busy}
+              onClick={primaryAction.onClick}
+            >
+              {primaryAction.label}
+            </button>
+
+            {nextStep?.step.kind === "commit" && totalDirty > 0 && !item.agentRunning ? (
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={busy}
+                onClick={() => setCommitDialogOpen((open) => !open)}
+              >
+                Commit…
+              </button>
+            ) : null}
+
+            {nextStep?.step.kind === "prompt" && !item.agentRunning ? (
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={busy}
+                onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "skip" })}
+              >
+                Skip step
+              </button>
+            ) : null}
+
+            {nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={busy}
+                onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "continue_without_fixing" })}
+              >
+                Continue without fixing
+              </button>
+            ) : null}
+
+            {nextStep?.step.kind === "rebase" && item.git.conflictedFiles && item.git.conflictedFiles.length > 0 ? (
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={busy}
+                onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "abort_rebase" })}
+              >
+                Abort rebase
+              </button>
+            ) : null}
+
+            {primaryAction.label !== "Open thread" ? (
+              <button
+                type="button"
+                className="button button--ghost"
+                onClick={() => onOpenThread(item.threadRef)}
+              >
+                <ThreadIcon size={13} /> Open thread
+              </button>
+            ) : null}
+          </div>
+
+          {commitDialogOpen ? (
+            <div className="factory-local-commit-box">
+              <label className="factory-ap-field">
+                <span>Local commit message (never pushes)</span>
+                <input
+                  type="text"
+                  className="factory-input"
+                  placeholder="fix(desktop): describe local changes"
+                  value={commitMessage}
+                  onChange={(event) => setCommitMessage(event.target.value)}
+                />
+              </label>
+              <div className="factory-local-commit-box__actions">
+                <button
+                  type="button"
+                  className="button button--primary button--sm"
+                  disabled={busy || !commitMessage.trim()}
+                  onClick={() => {
+                    const msg = commitMessage.trim();
+                    setCommitDialogOpen(false);
+                    setCommitMessage("");
+                    void onAdvanceStep({
+                      stepId: nextStep?.step.id ?? "commit",
+                      override: "commit_only",
+                      commitMessage: msg,
+                    });
+                  }}
+                >
+                  Commit locally
+                </button>
+                <button
+                  type="button"
+                  className="button button--ghost button--sm"
+                  onClick={() => setCommitDialogOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {item.prMode === "late" && !item.agentRunning && nextStep?.step.kind !== "open_pr" && totalDirty === 0 ? (
+            <div className="factory-decision-card__override">
+              <button
+                type="button"
+                className="button button--ghost button--sm"
+                disabled={busy}
+                onClick={handleOpenPrNowClick}
+              >
+                Open PR now
+              </button>
+              <span className="factory-ap-help">
+                Skips {overrideInfo.skippedSteps.map((s) => s.step.label).join(", ") || "remaining pre-PR steps"}.
+              </span>
+            </div>
+          ) : null}
+
+          {confirmOpenPrNow ? (
+            <div className="factory-workflow-banner" role="alertdialog" aria-label="Confirm Open PR now">
+              <span>
+                Skip paused {overrideInfo.skippedPauseGates.length === 1 ? "gate" : "gates"} (
+                {overrideInfo.skippedPauseGates.map((s) => s.step.label).join(", ")}) and push/open PR now?
+              </span>
+              <div className="factory-workflow-banner__actions">
+                <button
+                  type="button"
+                  className="button button--primary button--sm"
+                  onClick={handleOpenPrNowClick}
+                >
+                  Confirm Open PR
+                </button>
+                <button
+                  type="button"
+                  className="button button--ghost button--sm"
+                  onClick={() => setConfirmOpenPrNow(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="factory-decision-card__autopilot">
+            {autopilotOff ? (
+              <>
+                <span>Autopilot is off for {item.projectLabel}; each step waits for you.</span>
+                {onSetupSemiAuto ? (
+                  <button type="button" className="button button--ghost button--sm" onClick={onSetupSemiAuto}>
+                    Set up Semi-auto
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <span>
+                  {isHeld
+                    ? "Autopilot is paused for this thread."
+                    : item.disposition.auto
+                      ? `Semi-auto is ready to advance ${nextStep?.step.label ?? "this workflow"}.`
+                      : "Merging always stays with you."}
+                </span>
+                <button
+                  type="button"
+                  className="button button--ghost button--sm"
+                  onClick={() => onAdvanceStep({
+                    stepId: nextStep?.step.id ?? "commit",
+                    override: isHeld ? "release_hold" : "hold",
+                  })}
+                >
+                  {isHeld ? "Resume for this thread" : "Pause for this thread"}
+                </button>
+              </>
+            )}
+          </div>
+        </section>
+
+        <div className="factory-drawer-tabs" role="tablist" aria-label="Local thread details">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "overview"}
+            onClick={() => setActiveTab("overview")}
+          >
+            Overview
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "log"}
+            onClick={() => setActiveTab("log")}
+          >
+            Workflow log ({item.run?.log?.length ?? 0})
+          </button>
+        </div>
+
+        {activeTab === "overview" ? (
+          <div className="factory-local-overview">
+            <div className="factory-ap-field__label">Local branch status</div>
+            <ul className="factory-local-overview__list">
+              <li>Branch: <code>{branchLabel}</code> targeting <code>{item.baseBranch}</code></li>
+              <li>Working tree: {workingTreeTile.value}</li>
+              <li>Commits: ↑{ahead} ahead · ↓{behind} behind {item.baseBranch}</li>
+              <li>Workflow: {item.workflowName} ({item.prMode === "late" ? "PR late" : "PR early"})</li>
+            </ul>
+          </div>
+        ) : (
+          <div className="factory-local-log">
+            {item.run?.log && item.run.log.length > 0 ? (
+              <ul className="factory-local-log__list">
+                {[...item.run.log].reverse().map((entry, idx) => (
+                  <li key={`${entry.at}-${idx}`} className="factory-local-log__entry">
+                    <span className="factory-mono">{entry.stepLabel}</span>
+                    <span>{entry.event}{entry.badge ? ` · ✓ ${entry.badge}` : ""}{entry.detail ? ` · ${entry.detail}` : ""}</span>
+                    {entry.headOid ? <span className="factory-mono">{entry.headOid.slice(0, 7)}</span> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="factory-ap-help">No workflow transitions recorded yet for this branch.</p>
+            )}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

@@ -19,6 +19,17 @@ import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/con
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryListProjectSkillsRequestPayload,
+  FactoryLocalItem,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryProjectSkillsResponse,
+  FactoryReadLocalItemsRequest,
+  FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
 import type { AgentPreset, ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import type { DecisionModelListing, DecisionProviderId, DecisionProvidersReadiness } from "@pwragent/shared/decision-models";
@@ -1635,6 +1646,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   markFactoryPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
   readFactoryProjectsBatch?: (request: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
+  readFactoryLocalItems?: (request: FactoryReadLocalItemsRequest) => Promise<FactoryLocalItem[]>;
+  advanceFactoryLocalStep?: (request: FactoryAdvanceLocalStepRequestPayload) => Promise<FactoryAdvanceLocalStepResultPayload>;
+  openFactoryLocalPullRequest?: (request: FactoryOpenLocalPrRequestPayload) => Promise<FactoryOpenLocalPrResultPayload>;
+  listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
+  readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
+  saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
   factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   openFactoryThread?: (reference: string) => Promise<void>;

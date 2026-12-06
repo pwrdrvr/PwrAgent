@@ -260,6 +260,76 @@ export async function commitAndPushCheckout(
 }
 
 /**
+ * Commits working-tree changes locally without pushing to any remote.
+ * When HEAD is detached and `branchName` is provided, creates and switches to that
+ * branch first so PR-late work stays on a named local branch.
+ */
+export async function commitCheckoutOnly(
+  git: ThreadGitRunner,
+  cwd: string,
+  request: { message: string; branchName?: string },
+): Promise<{ ok: true; branch?: string; commit: string; headOid: string } | ThreadGitActionRefusal> {
+  const message = request.message.trim();
+  if (!message) {
+    return { ok: false, reason: "message_required", message: "Enter a commit message." };
+  }
+  let plan: ThreadCommitPushPlan;
+  try {
+    plan = await readCommitPushPlan(git, cwd);
+  } catch (error) {
+    return failed("Could not read this checkout.", error);
+  }
+  if (plan.conflictedFiles > 0) {
+    return {
+      ok: false,
+      reason: "conflicted",
+      message: "Resolve merge or rebase conflicts before committing.",
+    };
+  }
+  if (plan.changedFiles === 0) {
+    return { ok: false, reason: "nothing_to_push", message: "There are no uncommitted changes." };
+  }
+
+  let branch = plan.branch;
+  if (!branch && request.branchName?.trim()) {
+    const requested = request.branchName.trim();
+    if (!isAcceptableBranchName(requested)) {
+      return { ok: false, reason: "invalid", message: `"${requested}" is not a valid branch name.` };
+    }
+    try {
+      await git(cwd, ["switch", "-c", requested], { timeoutMs: WRITE_TIMEOUT_MS });
+      branch = requested;
+    } catch (error) {
+      return failed(`Could not create branch ${requested}.`, error);
+    }
+  }
+
+  const indexTree = await readOptional(git, cwd, ["write-tree"]);
+  try {
+    await git(cwd, ["add", "--all"], { timeoutMs: WRITE_TIMEOUT_MS });
+    await git(cwd, ["commit", "--message", message], { timeoutMs: WRITE_TIMEOUT_MS });
+  } catch (error) {
+    if (indexTree) await readOptional(git, cwd, ["read-tree", indexTree]);
+    return failed("The commit failed.", error);
+  }
+  const headOid = (await readOptional(git, cwd, ["rev-parse", "HEAD"])) ?? "";
+  const commit = (await readOptional(git, cwd, ["rev-parse", "--short", "HEAD"])) ?? headOid.slice(0, 7);
+  return { ok: true, ...(branch ? { branch } : {}), commit, headOid };
+}
+
+export async function abortCheckoutRebase(
+  git: ThreadGitRunner,
+  cwd: string,
+): Promise<{ ok: true } | ThreadGitActionRefusal> {
+  try {
+    await git(cwd, ["rebase", "--abort"], { timeoutMs: WRITE_TIMEOUT_MS });
+    return { ok: true };
+  } catch (error) {
+    return failed("Could not abort rebase.", error);
+  }
+}
+
+/**
  * What a helper model reads to draft a commit message: the diff against
  * HEAD, cut to a budget, the names of untracked files, and the latest
  * subjects so the draft matches the repository's style.

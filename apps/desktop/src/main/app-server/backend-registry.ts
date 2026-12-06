@@ -2037,6 +2037,14 @@ export class DesktopBackendRegistry {
     return this.forgeToolBridge.refreshOwnedThreadPullRequests(request);
   }
 
+  attachThreadPullRequest(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    url: string;
+  }): Promise<unknown> {
+    return this.forgeToolBridge.handleAttachThreadPullRequestInspectionRequest(params);
+  }
+
   detachThreadPullRequest(params: DetachThreadPullRequestRequest): Promise<DetachThreadPullRequestResponse> {
     return this.forgeToolBridge.detachThreadPullRequest(params);
   }

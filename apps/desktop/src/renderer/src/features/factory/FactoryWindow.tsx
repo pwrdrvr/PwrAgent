@@ -44,6 +44,16 @@ import type {
   FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
 import { partitionWalkthroughQueues } from "@pwragent/shared/factory-walkthrough";
+import {
+  partitionWorkflowStepsByPhase,
+  resolveEffectiveProjectWorkflow,
+  resolveStepPromptText,
+  type FactoryAdvanceLocalStepOverrideKind,
+  type FactoryLocalItem,
+  type FactoryProjectSkill,
+  type FactoryWorkflowLibrarySnapshot,
+  type FactoryWorkflowStep,
+} from "@pwragent/shared/factory-workflow";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type { NativeVoiceApi } from "../../../../shared/native-voice";
 import { Select } from "../../components/Select";
@@ -65,6 +75,7 @@ import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { useFactoryDeliveryLoop } from "./FactoryDeliveryLoopPanel";
 import { FactoryKanbanView } from "./FactoryKanbanView";
+import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
 import { FactoryLocalAutopilotPanel, formatFactoryProjectTomlExport } from "./FactoryPolicyPanel";
 import { FactoryPrStatusStoreContext } from "./FactoryPrChip";
@@ -80,6 +91,7 @@ import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
   factoryRows,
+  localItemToFactoryRow,
   rowToWalkthroughCandidate,
 } from "./factory-board";
 import { formatBacklogBriefDraft } from "./factory-federation-todos";
@@ -573,6 +585,12 @@ function FactoryWorkspace(props: {
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
+  const [localItems, setLocalItems] = useState<FactoryLocalItem[]>([]);
+  const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
+  const [workflowLibrary, setWorkflowLibrary] = useState<FactoryWorkflowLibrarySnapshot | undefined>(undefined);
+  const [skillsByProject, setSkillsByProject] = useState<Record<string, FactoryProjectSkill[] | undefined>>({});
+  const [localStepBusy, setLocalStepBusy] = useState(false);
+  const [localStepError, setLocalStepError] = useState<string | undefined>(undefined);
 
   const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const drawerRef = useRef<HTMLElement>(null);
@@ -589,6 +607,7 @@ function FactoryWorkspace(props: {
     project: FactoryProjectOption;
     entry: FactoryProjectFleetEntry | undefined;
     ap: FactoryAutopilotProjectSnapshot | undefined;
+    locals: readonly FactoryLocalItem[] | undefined;
     hasAutopilot: boolean;
     items: FactoryQueueItem[];
     rowCount: number;
@@ -740,19 +759,36 @@ function FactoryWorkspace(props: {
     });
   }, [isFleetBusy, readFleetProjects]);
 
+  const localRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
   useEffect(() => {
     const onAgentEvent = api?.onAgentEvent;
     if (!onAgentEvent) return undefined;
     const unsubscribe = onAgentEvent((event: AgentEvent) => {
+      const method = event.notification.method;
+      if (
+        method === "turn/completed"
+        || method === "turn/started"
+        || method === "thread/archived"
+        || method === "thread/closed"
+        || method === "thread/gitWorkingState/updated"
+        || method === "factory/reviewCoverage/updated"
+      ) {
+        if (localRefreshTimerRef.current !== undefined) clearTimeout(localRefreshTimerRef.current);
+        localRefreshTimerRef.current = setTimeout(() => {
+          localRefreshTimerRef.current = undefined;
+          setLocalRefreshNonce((n) => n + 1);
+        }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+      }
       if (event.federationTarget?.scope === "remote") return;
-      if (event.notification.method === "pullRequest/status/updated") {
+      if (method === "pullRequest/status/updated") {
         const params = event.notification.params as { pr?: PrSummary } | undefined;
         if (params?.pr) {
           prStatusStore.observeLiveStatuses([params.pr], Date.now());
         }
         return;
       }
-      if (event.notification.method !== "factory/reviewCoverage/updated") return;
+      if (method !== "factory/reviewCoverage/updated") return;
       const notification = event.notification as FactoryReviewCoverageUpdatedNotification;
       const targetKey = notification.params.projectKey;
       if (!scopedProjectsRef.current.some((p) => p.key === targetKey)) return;
@@ -769,9 +805,55 @@ function FactoryWorkspace(props: {
         clearTimeout(coverageTimerRef.current);
         coverageTimerRef.current = undefined;
       }
+      if (localRefreshTimerRef.current !== undefined) {
+        clearTimeout(localRefreshTimerRef.current);
+        localRefreshTimerRef.current = undefined;
+      }
       unsubscribe();
     };
   }, [api?.onAgentEvent, flushDirtyCoverage, prStatusStore]);
+
+  // Read global Factory workflow library (PR Early / PR Late / custom workflows & prompt snippets).
+  useEffect(() => {
+    const readLibrary = api?.readFactoryWorkflowLibrary;
+    if (!readLibrary) return undefined;
+    let active = true;
+    void readLibrary().then(
+      (snapshot) => {
+        if (active) setWorkflowLibrary(snapshot);
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [api?.readFactoryWorkflowLibrary, autopilotRefreshNonce]);
+
+  // Read local pre-PR threads across tracked projects (in-memory git state + SQLite workflow runs).
+  useEffect(() => {
+    const readLocals = api?.readFactoryLocalItems;
+    if (!readLocals || props.projects.length === 0) return undefined;
+    let active = true;
+    void readLocals({ projectKeys: props.projects.map((p) => p.key) }).then(
+      (items) => {
+        if (active) setLocalItems(items);
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [api?.readFactoryLocalItems, autopilotRefreshNonce, localRefreshNonce, props.projects]);
+
+  const localItemsByProject = useMemo(() => {
+    const map = new Map<string, FactoryLocalItem[]>();
+    for (const item of localItems) {
+      const bucket = map.get(item.projectKey) ?? [];
+      bucket.push(item);
+      map.set(item.projectKey, bucket);
+    }
+    return map;
+  }, [localItems]);
 
   useEffect(() => {
     if (!online || fleet.pending) return;
@@ -938,10 +1020,11 @@ function FactoryWorkspace(props: {
     for (const project of props.projects) {
       activeKeys.add(project.key);
       const entry = fleet.entriesByProject.get(project.key);
+      const projectLocals = localItemsByProject.get(project.key);
       if (entry?.error) {
         failed.push({ projectKey: project.key, label: project.label, error: entry.error });
       }
-      if (!entry?.inventory && !entry?.branch) {
+      if (!entry?.inventory && !entry?.branch && (!projectLocals || projectLocals.length === 0)) {
         // No count: the picker must not show an unread or failed project as empty.
         reviewCounts.set(project.key, 0);
         cache.delete(project.key);
@@ -954,6 +1037,7 @@ function FactoryWorkspace(props: {
         && cached.project === project
         && cached.entry === entry
         && cached.ap === ap
+        && cached.locals === projectLocals
         && cached.hasAutopilot === hasAutopilot
       ) {
         for (const item of cached.items) items.push(item);
@@ -965,19 +1049,25 @@ function FactoryWorkspace(props: {
       }
 
       const evidenceMap = new Map<number, FactoryEvidenceSnapshot>();
-      for (const [prNum, detail] of entry.details) {
-        if (detail.evidence) evidenceMap.set(prNum, detail.evidence);
+      if (entry) {
+        for (const [prNum, detail] of entry.details) {
+          if (detail.evidence) evidenceMap.set(prNum, detail.evidence);
+        }
       }
-      const projectRows = factoryRows(
-        entry.inventory,
-        entry.branch,
-        evidenceMap,
-        ap?.runs ?? [],
-        ap?.linkedThreadsByPrUrl ?? {},
-      );
+      const prRows = entry && (entry.inventory || entry.branch)
+        ? factoryRows(
+          entry.inventory,
+          entry.branch,
+          evidenceMap,
+          ap?.runs ?? [],
+          ap?.linkedThreadsByPrUrl ?? {},
+        )
+        : [];
+      const localRows = (projectLocals ?? []).map(localItemToFactoryRow);
+      const projectRows = [...prRows, ...localRows];
       counts.set(project.key, projectRows.length);
       total += projectRows.length;
-      const repoSlug = entry.repository
+      const repoSlug = entry?.repository
         ? `${entry.repository.owner}/${entry.repository.name}`
         : project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
 
@@ -986,7 +1076,7 @@ function FactoryWorkspace(props: {
       let latestUpdatedAt = 0;
       for (const row of projectRows) {
         const prNum = row.pr?.number;
-        const detail = prNum !== undefined ? entry.details.get(prNum) : undefined;
+        const detail = prNum !== undefined ? entry?.details.get(prNum) : undefined;
         const item = buildFactoryQueueItem({
           projectKey: project.key,
           projectLabel: project.label,
@@ -1006,13 +1096,14 @@ function FactoryWorkspace(props: {
         if (item.section === "ready" || item.section === "needs_you") {
           projectReviews += 1;
         }
-        const updatedAt = row.pr?.activity?.updatedAt ?? row.run?.updatedAt ?? 0;
+        const updatedAt = row.localItem?.lastActivityAt ?? row.pr?.activity?.updatedAt ?? row.run?.updatedAt ?? 0;
         if (updatedAt > latestUpdatedAt) latestUpdatedAt = updatedAt;
       }
       cache.set(project.key, {
         project,
         entry,
         ap,
+        locals: projectLocals,
         hasAutopilot,
         items: projectItems,
         rowCount: projectRows.length,
@@ -1035,7 +1126,7 @@ function FactoryWorkspace(props: {
       totalProjectItemCount: total,
       failedProjects: failed,
     };
-  }, [autopilotSnapshots, fleet.entriesByProject, props.autopilot, props.projects]);
+  }, [autopilotSnapshots, fleet.entriesByProject, localItemsByProject, props.autopilot, props.projects]);
 
   const projectReadErrors = useMemo(
     () => new Map(failedProjects.map((failure) => [failure.projectKey, failure.error])),
@@ -1342,6 +1433,93 @@ function FactoryWorkspace(props: {
   const effectiveAutopilotSnapshot = effectiveAutopilotProject
     ? autopilotSnapshots[effectiveAutopilotProject.key]
     : undefined;
+
+  // Load merged cross-harness skills for whichever project is currently open in Autopilot or a local drawer.
+  const skillLookupProjectKey = props.overlay === "policy"
+    ? effectiveAutopilotProject?.key
+    : activeDrawerItem?.localItem?.projectKey;
+  useEffect(() => {
+    const listSkills = api?.listFactoryProjectSkills;
+    if (!listSkills || !skillLookupProjectKey) return undefined;
+    if (skillsByProject[skillLookupProjectKey] !== undefined) return undefined;
+    let active = true;
+    void listSkills({ projectKey: skillLookupProjectKey }).then(
+      (result) => {
+        if (!active) return;
+        setSkillsByProject((prev) => ({ ...prev, [skillLookupProjectKey]: result.skills }));
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [api?.listFactoryProjectSkills, skillLookupProjectKey, skillsByProject]);
+
+  const configuredHarnesses = useMemo(() => {
+    const localBackends = backendCatalogs.local ?? [];
+    const available = localBackends.filter((entry) => entry.available).map((entry) => entry.kind);
+    return available.length > 0 ? available : ["codex", "claude", "acp:antigravity"];
+  }, [backendCatalogs.local]);
+
+  const handleSaveWorkflowLibrary = useCallback(async (next: FactoryWorkflowLibrarySnapshot) => {
+    const saveLibrary = api?.saveFactoryWorkflowLibrary;
+    if (!saveLibrary) return;
+    setAutopilotBusy(true);
+    setAutopilotError(undefined);
+    try {
+      const saved = await saveLibrary(next);
+      setWorkflowLibrary(saved);
+      setLocalRefreshNonce((n) => n + 1);
+      const label = effectiveAutopilotProject?.label ?? "profile";
+      setAutopilotSavedLabel(`✓ Saved workflow · ${label}`);
+    } catch (cause) {
+      setAutopilotError(cause instanceof Error ? cause.message : "Could not save workflow.");
+    } finally {
+      setAutopilotBusy(false);
+    }
+  }, [api?.saveFactoryWorkflowLibrary, effectiveAutopilotProject?.label]);
+
+  const handleAdvanceLocalStep = useCallback(async (
+    localItem: FactoryLocalItem,
+    params: {
+      stepId: string;
+      override?: FactoryAdvanceLocalStepOverrideKind;
+      commitMessage?: string;
+      branchName?: string;
+      draft?: boolean;
+    },
+  ) => {
+    const advance = api?.advanceFactoryLocalStep;
+    if (!advance) return;
+    setLocalStepBusy(true);
+    setLocalStepError(undefined);
+    try {
+      const result = await advance({
+        projectKey: localItem.projectKey,
+        threadId: localItem.threadId,
+        backend: localItem.backend,
+        stepId: params.stepId,
+        override: params.override,
+        commitMessage: params.commitMessage,
+        branchName: params.branchName,
+        draft: params.draft,
+      });
+      if (result.prUrl) {
+        showToast(`Opened PR for ${localItem.branch || localItem.title}`);
+        const project = projectByKey.get(localItem.projectKey);
+        if (project && online) {
+          void fleet.readProjects([project], { refresh: true });
+        }
+      } else if (result.action) {
+        showToast(`Updated workflow (${result.action.replace(/_/g, " ")})`);
+      }
+      setLocalRefreshNonce((n) => n + 1);
+    } catch (cause) {
+      setLocalStepError(cause instanceof Error ? cause.message : "Could not advance workflow step.");
+    } finally {
+      setLocalStepBusy(false);
+    }
+  }, [api?.advanceFactoryLocalStep, fleet, online, projectByKey, showToast]);
 
   // Auto-load PR detail (changed files + exact check receipts) for the selected item when missing.
   const activeDrawerKey = activeDrawerItem?.id;
@@ -1656,6 +1834,7 @@ function FactoryWorkspace(props: {
     setPinnedRailOrder(undefined);
     setRuntimeById({});
     setAutopilotRefreshNonce((n) => n + 1);
+    setLocalRefreshNonce((n) => n + 1);
     federationTodos.sharedTodos.refresh();
     if (coverageTimerRef.current !== undefined) {
       clearTimeout(coverageTimerRef.current);
@@ -1982,6 +2161,32 @@ function FactoryWorkspace(props: {
   );
 
   const renderDrawer = (item: FactoryQueueItem, closable: boolean) => {
+    if (item.localItem) {
+      const localItem = item.localItem;
+      const itemAutopilotMode = autopilotSnapshots[item.projectKey]?.policy.autopilot.mode;
+      const itemAutopilotOff = Boolean(props.autopilot) && (!itemAutopilotMode || itemAutopilotMode === "off");
+      return (
+        <FactoryLocalDrawer
+          key={item.id}
+          item={localItem}
+          showRepo={hasMultipleVisibleRepos}
+          closable={closable}
+          autopilotOff={itemAutopilotOff}
+          snippets={workflowLibrary?.snippets ?? []}
+          skills={skillsByProject[item.projectKey] ?? []}
+          busy={localStepBusy}
+          error={localStepError}
+          drawerRef={drawerRef}
+          titleRef={titleRef}
+          onClose={closeBoardDrawer}
+          onOpenThread={(ref) => void props.openThread(ref)}
+          onEditWorkflow={() => props.openPolicyOverlay(item.projectKey)}
+          onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
+          onAdvanceStep={(stepParams) => handleAdvanceLocalStep(localItem, stepParams)}
+        />
+      );
+    }
+
     const project = projectByKey.get(item.projectKey);
     const fleetEntry = fleet.entriesByProject.get(item.projectKey);
     const prNumber = item.row.pr?.number;
@@ -1995,6 +2200,55 @@ function FactoryWorkspace(props: {
 
     const itemAutopilotMode = autopilotSnapshots[item.projectKey]?.policy.autopilot.mode;
     const itemAutopilotOff = Boolean(props.autopilot) && (!itemAutopilotMode || itemAutopilotMode === "off");
+
+    const effectiveWorkflow = workflowLibrary
+      ? resolveEffectiveProjectWorkflow(
+        item.projectKey,
+        workflowLibrary,
+        autopilotSnapshots[item.projectKey]?.policy.workflow,
+      )
+      : undefined;
+    const postPrSteps = effectiveWorkflow
+      ? partitionWorkflowStepsByPhase(effectiveWorkflow.steps).postPr
+      : [];
+    const ownerThreadRef = item.row.pr?.localState?.threads[0]?.threadRef ?? item.row.linkedThread?.threadRef;
+    const postPrWorkflow = effectiveWorkflow && postPrSteps.length > 0 && ownerThreadRef
+      ? {
+        workflowName: effectiveWorkflow.workflowName,
+        steps: postPrSteps,
+        onRunStep: async (step: FactoryWorkflowStep) => {
+          const parsed = parseThreadUrl(ownerThreadRef);
+          if (!parsed) throw new Error("Owning thread target is unavailable.");
+          const backend = parsed.backend ?? "codex";
+          const federationTarget = parsed.instanceId
+            ? { scope: "remote" as const, instanceId: parsed.instanceId }
+            : undefined;
+          if (step.kind === "review") {
+            if (!api?.startReview) throw new Error("Review start is unavailable.");
+            await api.startReview({
+              threadId: parsed.threadId,
+              backend,
+              federationTarget,
+              target: { type: "baseBranch", branch: item.baseRef },
+            });
+            showToast(`Started ${step.label} on #${prNumber ?? ""}`);
+            return;
+          }
+          if (!props.submit) throw new Error("Prompt submission is unavailable.");
+          const promptText = step.kind === "rebase"
+            ? `Rebase this branch cleanly onto ${item.baseRef}, verify tests/lint still pass, and push the updated branch.`
+            : resolveStepPromptText(step, item.projectKey, workflowLibrary?.snippets ?? []).text;
+          if (!promptText.trim()) throw new Error(`Step "${step.label}" has no prompt text.`);
+          await props.submit({
+            threadId: parsed.threadId,
+            backend,
+            federationTarget,
+            input: [{ type: "text", text: promptText }],
+          });
+          showToast(`Sent ${step.label} to thread`);
+        },
+      }
+      : undefined;
 
     return (
       <FactoryDecisionDrawer
@@ -2031,6 +2285,7 @@ function FactoryWorkspace(props: {
         closePrBusy={closingPrId === item.id}
         autopilotOff={itemAutopilotOff}
         onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
+        postPrWorkflow={postPrWorkflow}
         feedbackOpen={feedbackOpen}
         onFeedbackOpenChange={setFeedbackOpen}
         onMergeStart={() => patchRuntime(item.id, { phase: "merging", error: undefined, currentHeadOid: undefined })}
@@ -2266,9 +2521,16 @@ function FactoryWorkspace(props: {
           ) : homeView === "board" ? (
             <div className="factory-board-v3">
               <div className="factory-board-v3__bar">
-                <span className="factory-num">
-                  {scopedRows.length} {scopedRows.length === 1 ? "pull request" : "pull requests"}
-                </span>
+                {(() => {
+                  const localRowCount = scopedRows.filter((row) => Boolean(row.localItem)).length;
+                  const prRowCount = scopedRows.length - localRowCount;
+                  return (
+                    <span className="factory-num">
+                      {prRowCount} {prRowCount === 1 ? "pull request" : "pull requests"}
+                      {localRowCount > 0 ? ` · ${localRowCount} local` : ""}
+                    </span>
+                  );
+                })()}
                 {singleProject ? (() => {
                   const singleRepo = fleet.entriesByProject.get(singleProject.key)?.repository;
                   const slug = singleRepo
@@ -2503,7 +2765,13 @@ function FactoryWorkspace(props: {
                     type="button"
                     className="button button--ghost factory-btn--sm"
                     onClick={() => {
-                      void copyText(formatFactoryProjectTomlExport(effectiveAutopilotSnapshot)).then(
+                      const exported = formatFactoryProjectTomlExport(
+                        effectiveAutopilotSnapshot,
+                        workflowLibrary
+                          ? { projectKey: effectiveAutopilotProject.key, library: workflowLibrary }
+                          : undefined,
+                      );
+                      void copyText(exported).then(
                         () => showToast(`Copied .pwragent/factory.toml for ${effectiveAutopilotProject.label}`),
                         () => undefined,
                       );
@@ -2526,6 +2794,10 @@ function FactoryWorkspace(props: {
               error={autopilotError}
               localMachineLabel={federationTodos.localMachineLabel}
               backendOptions={autopilotBackendOptions}
+              workflowLibrary={workflowLibrary}
+              onSaveWorkflowLibrary={handleSaveWorkflowLibrary}
+              projectSkills={skillsByProject[effectiveAutopilotProject.key] ?? []}
+              configuredHarnesses={configuredHarnesses}
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);

@@ -179,6 +179,7 @@ import {
 } from "@pwragent/shared/messaging-contact-labels";
 import { DEFAULT_PASTED_IMAGE_MAX_PATCHES } from "../../shared/image-normalization";
 import { factoryProjectSettingsEdit, readFactoryProjectSettings } from "./factory-project-policy";
+import { factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
   ACP_AGENTS_ANTIGRAVITY_CLI_PATH_ENV,
@@ -314,6 +315,7 @@ export type DesktopSettingsConfig = {
     requireExactHeadReview?: boolean;
     projectPolicies?: Record<string, import("@pwragent/shared/factory-autopilot").FactoryLocalProjectPolicy>;
     tracking?: Record<string, boolean>;
+    workflowLibrary?: import("@pwragent/shared/factory-workflow").FactoryWorkflowLibrarySnapshot;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -2566,11 +2568,26 @@ export function desktopSettingsPatchToEdits(
   if (patch.worktrees) edits.push(...worktreeFolderEdits(patch.worktrees, currentTables));
   const projectPolicy = patch.factory?.projectPolicy;
   const projectTracking = patch.factory?.projectTracking;
+  const workflowLibrary = patch.factory?.workflowLibrary;
+  let updatedProjects = currentTables.factory?.projects;
   if (projectPolicy || projectTracking) {
-    const policyEdit = projectPolicy && factoryProjectSettingsEdit(currentTables.factory?.projects, projectPolicy.projectKey, projectPolicy.patch);
+    const policyEdit = projectPolicy && factoryProjectSettingsEdit(updatedProjects, projectPolicy.projectKey, projectPolicy.patch);
     if (projectTracking) {
-      edits.push(factoryProjectSettingsEdit(policyEdit?.value ?? currentTables.factory?.projects, projectTracking.projectKey, undefined, projectTracking.tracked));
-    } else if (policyEdit) edits.push(policyEdit);
+      const trackingEdit = factoryProjectSettingsEdit(policyEdit?.value ?? updatedProjects, projectTracking.projectKey, undefined, projectTracking.tracked);
+      updatedProjects = trackingEdit.value;
+      if (!workflowLibrary) edits.push(trackingEdit);
+    } else if (policyEdit) {
+      updatedProjects = policyEdit.value;
+      if (!workflowLibrary) edits.push(policyEdit);
+    }
+  }
+  if (workflowLibrary) {
+    edits.push(
+      ...factoryWorkflowLibraryEdits(
+        { ...currentTables.factory, ...(updatedProjects !== undefined ? { projects: updatedProjects } : {}) },
+        workflowLibrary,
+      ),
+    );
   }
   if (patch.factory?.requireExactHeadReview !== undefined) {
     edits.push({
@@ -2980,6 +2997,7 @@ function normalizeDesktopConfig(
     },
     factory: {
       ...readFactoryProjectSettings(factory?.projects),
+      workflowLibrary: readFactoryWorkflowLibrary(factory),
       requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
     },
     ui: {

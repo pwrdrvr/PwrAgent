@@ -17,6 +17,7 @@ import type {
   FactoryProjectPullRequest, FactoryPullRequestActivity, FactoryReceiptProjection, FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 
 export function trackingLabel(item: FactoryWorkItem): string {
   switch (item.provider) {
@@ -32,6 +33,7 @@ export type FactoryRevision = NonNullable<FactoryEvidenceSnapshot["revision"]>;
 
 export const FACTORY_PRIMARY_KANBAN_COLUMNS = [
   "Needs you",
+  "Local · pre-PR",
   "Draft / Building",
   "Checks & Review",
   "Ready to land",
@@ -307,6 +309,8 @@ export type FactoryRow = FactoryStatus & {
   branch?: FactoryBranchProjection;
   compared?: FactoryRevision;
   pr?: FactoryProjectPullRequest;
+  /** Local thread (uncommitted work or unpushed commits, no open PR). */
+  localItem?: FactoryLocalItem;
   /** Evidence read for this row's PR, when it was opened. */
   evidence?: FactoryEvidenceSnapshot;
   /** Attached Autopilot run, if any. */
@@ -318,6 +322,22 @@ export type FactoryRow = FactoryStatus & {
   title: string;
   context: string;
 };
+
+export function localItemToFactoryRow(item: FactoryLocalItem): FactoryRow {
+  const lane: FactoryLane = item.disposition.lane === "needs_you"
+    ? "Needs you"
+    : item.agentRunning
+      ? "Agents working"
+      : "Waiting";
+  return {
+    key: item.key,
+    lane,
+    reason: item.disposition.reasonLine,
+    localItem: item,
+    title: item.title,
+    context: item.branch ?? "HEAD",
+  };
+}
 
 export function factoryRows(
   project: FactoryProjectProjection | undefined,
@@ -686,6 +706,12 @@ function prReviewReadyToLand(row: FactoryRow): boolean {
  * - Snoozed PRs (without an active turn or active Autopilot run) and untriaged Intake stay out of the main path.
  */
 export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
+  if (row.localItem) {
+    if (row.localItem.snoozedUntil && row.localItem.snoozedUntil > Date.now() && !row.localItem.agentRunning) {
+      return "Snoozed / Intake";
+    }
+    return row.localItem.disposition.lane === "needs_you" ? "Needs you" : "Local · pre-PR";
+  }
   const { pr, branch, run } = row;
   if (run?.blockerKind === "reverted" || Boolean(run?.postMerge?.revertCommitOid)) {
     return "Needs you";
@@ -741,6 +767,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
 export function partitionKanbanRows(rows: readonly FactoryRow[]): Record<FactoryKanbanColumn, FactoryRow[]> {
   const columns: Record<FactoryKanbanColumn, FactoryRow[]> = {
     "Needs you": [],
+    "Local · pre-PR": [],
     "Draft / Building": [],
     "Checks & Review": [],
     "Ready to land": [],
