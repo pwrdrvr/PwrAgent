@@ -1464,16 +1464,24 @@ async function applyLatestMessagingRuntimeConfig(
   );
 }
 
+function readMessagingRuntimeState() {
+  return {
+    lease: getRuntimeMessagingLeaseCoordinator().snapshot(),
+    enabled: getDesktopMessagingRuntime().isEnabled(),
+  };
+}
+
 function resolveRuntimeMessagingState(
   messaging: DesktopSettingsSnapshot["messaging"],
   runtime: DesktopSettingsSnapshot["runtime"]["messaging"],
+  atRead?: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopSettingsSnapshot["runtime"]["messaging"] {
-  const leaseSnapshot = getRuntimeMessagingLeaseCoordinator().snapshot();
+  const leaseSnapshot = atRead?.lease ?? getRuntimeMessagingLeaseCoordinator().snapshot();
   const leaseOverrideActive = leaseSnapshot.disabledReasonKind === "lease_held";
   const overrideActive =
     runtime.overrideActive === true || leaseOverrideActive;
   const runtimeEnabled = overrideActive
-    ? getDesktopMessagingRuntime().isEnabled()
+    ? (atRead?.enabled ?? getDesktopMessagingRuntime().isEnabled())
     : messaging.enabled.value;
   const disabledReason =
     leaseSnapshot.disabledReason ?? runtime.disabledReason;
@@ -1526,6 +1534,7 @@ function selectedCodexSelectionFromSnapshot(
 
 function applyRuntimeMessagingSnapshot(
   snapshot: DesktopSettingsSnapshot,
+  runtimeState?: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopSettingsSnapshot {
   return {
     ...snapshot,
@@ -1534,6 +1543,7 @@ function applyRuntimeMessagingSnapshot(
       messaging: resolveRuntimeMessagingState(
         snapshot.messaging,
         snapshot.runtime.messaging,
+        runtimeState,
       ),
     },
   };
@@ -1541,12 +1551,14 @@ function applyRuntimeMessagingSnapshot(
 
 function applyRuntimeMessagingProjection(
   projection: DesktopMessagingSettingsProjection,
+  runtimeState: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopMessagingSettingsProjection {
   return {
     ...projection,
     runtime: resolveRuntimeMessagingState(
       projection.messaging,
       projection.runtime,
+      runtimeState,
     ),
   };
 }
@@ -2079,8 +2091,11 @@ export function registerSettingsIpcHandlers(
       await timeStartupProfileOperation({
         type: "ipc-main:readSettings",
         operation: async () => {
+          // Reading settings can outlive its window and the owner that admitted it.
+          const runtimeState = readMessagingRuntimeState();
           const snapshot = applyRuntimeMessagingSnapshot(
             await getService(service).readSettingsProjection(),
+            runtimeState,
           );
           return { snapshot };
         },
@@ -2120,11 +2135,15 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_READ_MESSAGING_CHANNEL);
   ipcMain.handle(
     SETTINGS_READ_MESSAGING_CHANNEL,
-    async (): Promise<ReadDesktopMessagingSettingsResponse> => ({
-      snapshot: applyRuntimeMessagingProjection(
-        await getService(service).readMessagingProjection(),
-      ),
-    }),
+    async (): Promise<ReadDesktopMessagingSettingsResponse> => {
+      const runtimeState = readMessagingRuntimeState();
+      return {
+        snapshot: applyRuntimeMessagingProjection(
+          await getService(service).readMessagingProjection(),
+          runtimeState,
+        ),
+      };
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL);

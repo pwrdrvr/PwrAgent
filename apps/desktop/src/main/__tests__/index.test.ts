@@ -1552,16 +1552,19 @@ describe("bootstrapApp", async () => {
   it("continues startup after the storage job, including when its window closes", async () => {
     let finish!: () => void;
     runStartupStorageMaintenanceMock.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
-    await import("../shell/index");
+    await import("../index");
     await flushMicrotasks();
     expect(runStartupStorageMaintenanceMock).toHaveBeenCalledWith(expect.objectContaining({
       existingDatabase: true, onboardingCompleted: true,
     }));
+    expect(registerSettingsIpcHandlersMock).not.toHaveBeenCalled();
     expect(createMainWindowMock).not.toHaveBeenCalled();
     appEventHandlers.get("window-all-closed")?.();
     expect(requestQuitMock).not.toHaveBeenCalled();
     finish();
     await flushMicrotasks();
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledOnce();
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledBefore(createMainWindowMock);
     expect(createMainWindowMock).toHaveBeenCalledOnce();
   });
 

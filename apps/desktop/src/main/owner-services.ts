@@ -470,6 +470,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           name: "federation",
           timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
           run: async () => {
+            // Registry events can continue through the app-server drain. Renderer
+            // delivery needs federation to hydrate and route those events.
+            disposeOwnerRendererEvents();
             await disposeDesktopFederationRuntime();
             // Release the profile lease only after the listener is down: a
             // replacement that acquired while the old socket was still bound
