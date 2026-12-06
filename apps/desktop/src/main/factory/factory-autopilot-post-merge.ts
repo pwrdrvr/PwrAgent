@@ -9,7 +9,7 @@ import {
   appendChangelogEntryIdempotently,
   buildManagedReviewRevertEvalCase,
   buildRequesterMergeNotice,
-  detectRevertCommitOnMain,
+  createMainBranchRevertIndex,
   formatChangelogEntry,
   upsertRevertEvalCohort,
   type MainBranchCommit,
@@ -229,26 +229,25 @@ export function createFactoryAutopilotPostMerge(
       && (!input.repository || factoryRunMatchesRepository(run, input.repository.slug, input.repository.id)));
     if (mergedRuns.length === 0) return [];
 
+    const revertIndex = createMainBranchRevertIndex(input.commits);
     const transitions: FactoryAutopilotTransitionResult[] = [];
     for (const run of mergedRuns) {
       if (input.active && !input.active()) break;
-      for (const commit of input.commits) {
-        const match = detectRevertCommitOnMain(commit, run);
-        if (!match.matched) continue;
-        const transition = engine.applyEvent(run.projectKey, run.id, {
-          kind: "main_revert_detected",
-          effectiveMode: input.effectiveMode,
-          revertCommitOid: commit.oid,
-          revertSubject: commit.subject,
-          revertBody: commit.body,
-          at: now(),
-        });
-        if (transition.changed) {
-          transitions.push(transition);
-          await handleTransition(transition);
-          await ports.onTransition?.(transition);
-        }
-        break;
+      const found = revertIndex.findRevertForRun(run);
+      if (!found) continue;
+      const { commit } = found;
+      const transition = engine.applyEvent(run.projectKey, run.id, {
+        kind: "main_revert_detected",
+        effectiveMode: input.effectiveMode,
+        revertCommitOid: commit.oid,
+        revertSubject: commit.subject,
+        revertBody: commit.body,
+        at: now(),
+      });
+      if (transition.changed) {
+        transitions.push(transition);
+        await handleTransition(transition);
+        await ports.onTransition?.(transition);
       }
     }
     return transitions;

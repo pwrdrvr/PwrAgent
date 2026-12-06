@@ -817,17 +817,17 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     const filterInput = screen.getByTestId("factory-scope-filter");
     expect(filterInput).toHaveFocus();
     const list = screen.getByTestId("factory-scope-list");
-    const initialRadios = within(list).getAllByRole("menuitemradio");
-    expect(initialRadios).toHaveLength(31);
-    expect(initialRadios[0]).toHaveTextContent("streaming-sitemaps");
-    expect(initialRadios[1]).toHaveTextContent("PwrAgnt");
+    const initialRows = within(list).getAllByRole("checkbox");
+    expect(initialRows).toHaveLength(31);
+    expect(initialRows[0]?.closest("label")).toHaveTextContent("streaming-sitemaps");
+    expect(initialRows[1]?.closest("label")).toHaveTextContent("PwrAgnt");
 
     // Typing "pwr" filters down to matching repos with prefix match ("PwrAgnt") ranked #1 above "docs.pwrsnap.com".
     fireEvent.change(filterInput, { target: { value: "pwr" } });
-    const filteredRadios = within(list).getAllByRole("menuitemradio");
-    expect(filteredRadios.map((el) => el.textContent?.trim())).toEqual([
-      "PwrAgnt 5",
-      "docs.pwrsnap.com 0",
+    const filteredRows = within(list).getAllByRole("checkbox");
+    expect(filteredRows.map((el) => el.closest("label")?.textContent?.trim())).toEqual([
+      "PwrAgnt 5 PRs",
+      "docs.pwrsnap.com 0 PRs",
     ]);
 
     // Pressing Enter selects the top match ("PwrAgnt") and closes the menu.

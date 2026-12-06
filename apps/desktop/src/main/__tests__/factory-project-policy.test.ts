@@ -1,11 +1,15 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { createManualPrRun, reduceFactoryRun } from "@pwragent/owner-core/factory-autopilot-engine";
+import * as gitExecutable from "../app-server/git-executable";
+import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import { factoryDispatchThread, resolveFactoryDispatchBackend } from "../factory/factory-dispatch-backend";
-import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
+import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { applyDesktopSettingsPatch, readDesktopSettingsConfig } from "../settings/desktop-config";
 
@@ -90,4 +94,113 @@ it("holds an unacknowledged merge when the owner's always-human policy cannot be
   });
   expect(result).toMatchObject({ ok: false, code: "unavailable", message: "policy unavailable" });
   expect(merge).not.toHaveBeenCalled();
+});
+
+it("accepts maxRounds: 0 for GitHub-approval-only policy across local validation, TOML parsing, and autopilot transitions", () => {
+  const patch = parseFactoryProjectPolicy({
+    riskRouting: { allowLowRiskFastPath: true, allowGithubApprovedReady: true },
+    reviewPolicy: { maxRounds: 0 },
+  });
+  expect(patch.reviewPolicy?.maxRounds).toBe(0);
+
+  const source = { ref: "origin/main", commitOid: "a".repeat(40), found: true };
+  const parsed = parseFactoryPolicy('[autopilot]\nmode = "semi_auto"\npreferred_backend = "claude"\n[review]\nmax_rounds = 0\n', source);
+  expect(parsed.warnings).toEqual([]);
+  expect(parsed.policy.review.maxRounds).toBe(0);
+  expect(parsed.policy.preferredBackend).toBe("claude");
+
+  const headOid = "b".repeat(40);
+  const run = createManualPrRun({
+    id: "run-gh-only",
+    projectKey: "directory:/repo",
+    repository: "org/repo",
+    repositoryId: "R_repo",
+    prNumber: 77,
+    url: "https://github.com/org/repo/pull/77",
+    title: "GitHub approval only PR",
+    headOid,
+    baseOid: "a".repeat(40),
+    policy: parsed.policy,
+    now: 1000,
+  });
+  const res = reduceFactoryRun(run, {
+    kind: "pr_observed",
+    prNumber: 77,
+    prUrl: "https://github.com/org/repo/pull/77",
+    headOid,
+    baseOid: "a".repeat(40),
+    checksState: "passed",
+    changedFiles: ["src/a.ts"],
+    at: 2000,
+  }, {
+    todaySpendUsd: 0,
+    activeRunCount: 0,
+  });
+  expect(res.run.review.roundCapHit).toBe(false);
+  expect(res.run.blockerKind).not.toBe("round_cap");
+  expect(res.run.stage).toBe("land");
+});
+
+it("resolves default-branch policy with 1 warm Git spawn and coalesces concurrent callers", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "factory-policy-git-"));
+  const spy = vi.spyOn(gitExecutable, "runGitCommand");
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "--allow-empty", "-m", "init"], { cwd: dir, stdio: "ignore" });
+
+    const reader = createGitDefaultBranchPolicyReader();
+    spy.mockClear();
+    await Promise.all(Array.from({ length: 8 }, () => reader.readDefaultBranchPolicy(dir)));
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    spy.mockClear();
+    await reader.readDefaultBranchPolicy(dir);
+    expect(spy.mock.calls.length).toBe(1);
+  } finally {
+    spy.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("evaluates syncInventory guards in one batch call across M pull requests", async () => {
+  const readGuardsBatch = vi.fn(async (lookups: readonly unknown[]) =>
+    lookups.map(() => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false })));
+  const readGuards = vi.fn(async () => { throw new Error("should use readGuardsBatch"); });
+  const runtime = createOwnerFactoryAutopilot({
+    leaseHeld: () => true,
+    resolveProjectDir: async () => "/repo",
+    store: {
+      listRuns: () => [], listObserveEntries: () => [], readRun: () => undefined, readRunBySource: () => undefined,
+      saveRunAndObserveEntries: () => {}, resolveObserveEntry: () => undefined,
+    },
+    policyReader: {
+      readDefaultBranchPolicy: async () => ({
+        policy: defaultFactoryPolicy({ ref: "refs/heads/main", commitOid: "a".repeat(40), found: false }),
+        warnings: [],
+      }),
+    },
+    readGuards,
+    readGuardsBatch,
+  });
+
+  await runtime.syncInventory({
+    action: "sync_inventory",
+    projectKey: "directory:/repo",
+    repository: "org/repo",
+    repositoryId: "R_repo",
+    pullRequests: Array.from({ length: 40 }, (_, i) => ({
+      prNumber: i + 1,
+      title: `PR ${i + 1}`,
+      url: `https://github.com/org/repo/pull/${i + 1}`,
+      headOid: (i + 1).toString(16).padStart(40, "a"),
+      lifecycle: "open",
+      firstParty: true,
+    })),
+  });
+
+  expect(readGuardsBatch).toHaveBeenCalledTimes(1);
+  expect(readGuardsBatch.mock.calls[0]?.[0]).toHaveLength(40);
+  expect(readGuards).not.toHaveBeenCalled();
 });

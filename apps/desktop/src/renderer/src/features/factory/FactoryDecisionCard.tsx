@@ -54,6 +54,10 @@ export interface FactoryDecisionCardProps {
   onRecheck: () => void;
   onNextItem?: () => void;
   onRevertBrief?: () => void;
+  onClosePr?: () => void;
+  closePrBusy?: boolean;
+  autopilotOff?: boolean;
+  onSetupSemiAuto?: () => void;
 }
 
 function EffectStrip({ id, parts }: { id?: string; parts: readonly ReactNode[] }) {
@@ -106,6 +110,10 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     onRecheck,
     onNextItem,
     onRevertBrief,
+    onClosePr,
+    closePrBusy,
+    autopilotOff,
+    onSetupSemiAuto,
   } = props;
 
   const [methodMenuOpen, setMethodMenuOpen] = useState(false);
@@ -129,14 +137,10 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
   const hostText = ownerHostLabel ?? item.hostLabel ?? "this machine";
   const threadText = ownerThreadTitle ? `“${ownerThreadTitle}”` : "the owning thread";
 
-  const openThreadDisabled = !ownerThreadRef || Boolean(ownerThreadOffline) || !onOpenThread;
-  const openThreadTooltip = ownerThreadOffline
-    ? `${hostText} is offline`
-    : !ownerThreadRef
-      ? "No linked thread yet"
-      : undefined;
+  const openThreadDisabled = Boolean(ownerThreadOffline) || !onOpenThread;
+  const openThreadTooltip = ownerThreadOffline ? `${hostText} is offline` : undefined;
 
-  const openThreadButton = (
+  const openThreadButton = ownerThreadRef ? (
     <button
       type="button"
       className={openThreadDisabled ? "button button--ghost factory-btn--sm tooltip-target" : "button button--ghost factory-btn--sm"}
@@ -146,7 +150,31 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     >
       Open thread <span className="factory-kbd" aria-hidden="true">O</span>
     </button>
-  );
+  ) : null;
+
+  const closePrButton = item.isBot && item.section !== "ready" && pr?.lifecycle === "open" && onClosePr ? (
+    <button
+      type="button"
+      className="button button--ghost factory-btn--sm"
+      disabled={closePrBusy}
+      onClick={onClosePr}
+    >
+      {closePrBusy ? "Closing…" : "Close PR"}
+    </button>
+  ) : null;
+
+  const autopilotOffHint = autopilotOff && onSetupSemiAuto && item.section !== "ready" && pr?.lifecycle === "open" ? (
+    <div className="factory-decision-v3__autopilot-hint">
+      <span>Autopilot is off for {item.projectLabel}.</span>
+      <button
+        type="button"
+        className="button button--ghost factory-btn--sm"
+        onClick={onSetupSemiAuto}
+      >
+        Set up Semi-auto
+      </button>
+    </div>
+  ) : null;
 
   const showAutopilotSecondary = Boolean(
     run && run.policy.autopilot.mode !== "off"
@@ -174,6 +202,7 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
         </button>
       ) : null}
       {openThreadButton}
+      {closePrButton}
       {includeAutopilotControls && showAutopilotSecondary && run?.status !== "paused" && onPauseRun ? (
         <button
           type="button"
@@ -627,14 +656,24 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
           parts={isCantUndo
             ? [
               <>{methodMeta.verb} {oidNode} into {item.baseRef}</>,
-              item.rollback.reason,
+              item.rollbackRisk.sub,
               <span className="factory-diff-del">Not cleanly revertable</span>,
             ]
             : [
               <>{methodMeta.verb} {oidNode} into {item.baseRef}</>,
-              "CI green",
-              "Review covered",
-              item.rollback.label,
+              item.decision.readyReason === "low_risk"
+                ? `Route: low-risk fast path (${
+                  item.blast.docFiles > 0
+                  && item.blast.logicFiles === 0
+                  && item.blast.testFiles === 0
+                  && (item.blast.depsConfigFiles ?? 0) === 0
+                    ? "docs only"
+                    : "low-risk diff"
+                }, CI green)`
+                : item.decision.readyReason === "github_approved"
+                  ? "Route: GitHub approval on head, CI green"
+                  : "Route: managed review (0 open findings), CI green",
+              item.rollbackRisk.value,
             ]}
         />
         {secondaryRow}
@@ -666,6 +705,7 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
           ]}
         />
         {secondaryRow}
+        {autopilotOffHint}
         {feedbackComposer}
       </section>
     );
@@ -742,6 +782,7 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
         </div>
         <EffectStrip id={effectId} parts={effect} />
         {secondaryRow}
+        {autopilotOffHint}
         {feedbackComposer}
       </section>
     );
@@ -765,7 +806,9 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
           Re-check evidence
         </button>
         {openThreadButton}
+        {closePrButton}
       </div>
+      {autopilotOffHint}
     </section>
   );
 }

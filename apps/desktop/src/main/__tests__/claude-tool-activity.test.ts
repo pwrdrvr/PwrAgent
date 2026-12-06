@@ -106,7 +106,8 @@ describe("Claude tool activity", () => {
         change: "created",
       },
     });
-    // Canvas publish whose file_path is compat.json gets title from result and pageName from single .dc.html.
+    // Canvas publish whose file_path is compat.json gets title from result and pageName from single .dc.html,
+    // and links to that page: the canvas otherwise opens on its entry page.
     expect(claudeArtifactResult(published, "publish", {
       url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
       path: "/w/compat.json",
@@ -120,10 +121,10 @@ describe("Claude tool activity", () => {
     })).toEqual({
       ...published,
       label: "Updated PwrGit · v49 · Upstream Tags After Moving On – UX Review",
-      url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+      url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk#page-Upstream-Tags-After-Moving-On---UX-Review",
       artifact: {
         id: "483c1a30-1111-4222-8333-444444444444",
-        url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk",
+        url: "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk#page-Upstream-Tags-After-Moving-On---UX-Review",
         title: "PwrGit",
         version: "v49",
         pageName: "Upstream Tags After Moving On – UX Review",
@@ -191,6 +192,56 @@ describe("Claude tool activity", () => {
     expect(claudeArtifactResult(published, "publish", "Published")).toBeUndefined();
     expect(claudeArtifactResult(published, "publish", { url: "http://claude.ai/artifact/x" })).toBeUndefined();
     expect(claudeArtifactResult(published, "publish", { url: "https://user:secret@claude.ai/artifact/x" })).toBeUndefined();
+  });
+
+  it("links a design-canvas publish to the page it changed, as the canvas resolves page links", () => {
+    // The canvas editor resolves `#page-<x>` by comparing x with each page's file name,
+    // both lowercased, runs of other characters as one `-`, `.dc.html` dropped.
+    const editorKey = (value: string) =>
+      value.replace(/\.dc\.html$/iu, "").toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "");
+    const canvas = "https://claude.ai/artifact/9vMQKXLMcp8phcnzjsJaUk";
+    const detail = { id: "artifact-1", kind: "write" as const, label: "Artifact" };
+    const pages = [
+      "Upstream Tags After Moving On - UX Review.dc.html",
+      "Published Tags - UX Review.dc.html",
+      "Reset to Remote - Forks - UX Review.dc.html",
+      "Multi-Stash Rail - UX Review.dc.html",
+      "Study B.html.dc.html",
+      "Café — Notes (v2).dc.html",
+    ];
+    for (const page of pages) {
+      const result = claudeArtifactResult(detail, "publish", { url: canvas, title: "PwrGit", updated: true }, {
+        file_path: "/w/project/compat.json",
+        files: { [`project/${page}`]: `project/${page}` },
+      });
+      const link = new URL(result?.artifact?.url ?? "");
+      expect(result?.url).toBe(link.href);
+      expect(`${link.origin}${link.pathname}`).toBe(canvas);
+      expect(link.hash.startsWith("#page-")).toBe(true);
+      const matched = pages.filter((file) => editorKey(file) === editorKey(link.hash.slice("#page-".length)));
+      expect(matched).toEqual([page]);
+    }
+
+    // A migrated canvas's page can be a plain `.html` file, published with the page list.
+    const plainPage = claudeArtifactResult(detail, "publish", { url: canvas, title: "PwrGit", updated: true }, {
+      file_path: "/w/project/compat.json",
+      files: { "project/Sign Up Flow.html": "project/Sign Up Flow.html" },
+    });
+    expect(plainPage?.artifact).toMatchObject({ url: `${canvas}#page-Sign-Up-Flow`, pageName: "Sign Up Flow" });
+
+    // A page named like the canvas is still linked, though the meta line does not repeat its name.
+    const titledPage = claudeArtifactResult(detail, "publish", { url: canvas, title: "PwrGit", updated: true }, {
+      file_path: "/w/project/compat.json",
+      files: { "project/PwrGit.dc.html": "project/PwrGit.dc.html" },
+    });
+    expect(titledPage?.artifact?.url).toBe(`${canvas}#page-PwrGit`);
+    expect(titledPage?.artifact?.pageName).toBeUndefined();
+
+    // Other artifacts keep their own link: a fragment there would be the page's own.
+    expect(claudeArtifactResult(detail, "publish", { url: canvas, title: "Site", updated: true }, {
+      file_path: "/w/index.html",
+      files: { "about.html": "about.html" },
+    })?.artifact?.url).toBe(canvas);
   });
 
   it("preserves entry-level artifact refs when grouping consecutive Claude activities", () => {

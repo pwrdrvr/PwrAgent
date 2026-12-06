@@ -579,3 +579,115 @@ it("ranks owned and human failures ahead of unowned bots even across rail refres
   expect(bot.isBot).toBe(true);
   expect(partitionFactoryQueue([bot, human], {}, [bot.id, human.id]).needs.map((item) => item.id)).toEqual([human.id, bot.id]);
 });
+
+it("v3.1 property: unowned bots NEVER sort above humans/owned threads in Needs you, regardless of reason or timestamp", () => {
+  const itemSpecArb = fc.record({
+    isBot: fc.boolean(),
+    hasThread: fc.boolean(),
+    checks: fc.constantFrom<"passed" | "failed">("passed", "failed"),
+    conflict: fc.boolean(),
+    isMigration: fc.boolean(),
+    updatedAt: fc.integer({ min: 1_700_000_000_000, max: 1_790_000_000_000 }),
+  });
+
+  fc.assert(
+    fc.property(fc.array(itemSpecArb, { minLength: 2, maxLength: 12 }), (specs) => {
+      const items = specs.map((spec, idx) => {
+        const pr = makePr({
+          number: idx + 1,
+          activity: {
+            isBot: spec.isBot,
+            author: spec.isBot ? "dependabot[bot]" : "alice",
+            checks: spec.checks,
+            updatedAt: spec.updatedAt,
+            changedFiles: spec.isMigration ? ["packages/sqlite-storage/src/migrations/0199.sql"] : ["src/app.ts"],
+          },
+          localState: {
+            threads: spec.hasThread
+              ? [{ threadRef: `pwragent://thread/t-${idx + 1}?backend=codex`, running: false, snoozed: false, settled: false }]
+              : [],
+            agentRunning: false,
+            snoozed: false,
+            settled: false,
+            mergeable: spec.conflict ? "conflicting" : "mergeable",
+          },
+        });
+        return buildFactoryQueueItem({
+          projectKey: "directory:/aster",
+          projectLabel: "Aster",
+          row: makeRow(pr),
+        });
+      });
+
+      const partition = partitionFactoryQueue(items, {});
+      let seenUnownedBot = false;
+      for (const item of partition.needs) {
+        const isUnownedBot = item.isBot && !item.hasOwningThread;
+        if (isUnownedBot) {
+          seenUnownedBot = true;
+        } else {
+          expect(seenUnownedBot).toBe(false);
+        }
+      }
+    }),
+    { numRuns: 80 },
+  );
+});
+
+it("v3.1 property: unified rollbackRisk never contradicts Careful/High dependency or migration changes and never emits 'not assessed'", () => {
+  const fileKindArb = fc.constantFrom("docs", "deps_runtime", "migration", "logic");
+  const checksArb = fc.constantFrom<"passed" | "failed" | "pending">("passed", "failed", "pending");
+
+  fc.assert(
+    fc.property(fileKindArb, checksArb, (fileKind, checks) => {
+      const files = fileKind === "docs"
+        ? [{ path: "docs/guide.md", additions: 10, deletions: 2 }]
+        : fileKind === "deps_runtime"
+          ? [
+            { path: "package.json", additions: 1, deletions: 1 },
+            { path: "pnpm-lock.yaml", additions: 140, deletions: 132 },
+          ]
+          : fileKind === "migration"
+            ? [{ path: "packages/sqlite-storage/src/migrations/0199.sql", additions: 25, deletions: 0 }]
+            : [{ path: "src/core/engine.ts", additions: 42, deletions: 18 }];
+      const pr = makePr({
+        number: 42,
+        title: fileKind === "deps_runtime" ? "Bump react from 18 to 19" : "Update change",
+        activity: {
+          checks,
+          updatedAt: 1_790_000_000_000,
+          files,
+          changedFiles: files.map((f) => f.path),
+        },
+        localState: {
+          threads: [],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+          mergeable: "mergeable",
+        },
+      });
+      const item = buildFactoryQueueItem({
+        projectKey: "directory:/aster",
+        projectLabel: "Aster",
+        row: makeRow(pr),
+      });
+
+      expect(item.rollbackRisk.reasons.length).toBeGreaterThan(0);
+      expect(item.rollbackRisk.reasons.length).toBeLessThanOrEqual(4);
+      for (const reason of item.rollbackRisk.reasons) {
+        expect(reason.toLowerCase()).not.toContain("not assessed");
+      }
+      if (fileKind === "deps_runtime") {
+        expect(item.rollbackRisk.value).toBe("Careful · Deps");
+        expect(item.rollbackRisk.tone).not.toBe("ok");
+        expect(item.rollbackRisk.word).not.toBe("Low");
+      }
+      if (fileKind === "migration") {
+        expect(item.rollbackRisk.tone).toBe("bad");
+        expect(item.rollbackRisk.word).toBe("High");
+      }
+    }),
+    { numRuns: 60 },
+  );
+});

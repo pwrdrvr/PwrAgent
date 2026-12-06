@@ -36,43 +36,84 @@ export interface FactoryAutopilotProjectGuardInput {
   threadId?: string;
 }
 
+export type FactoryAutopilotProjectGuards = Pick<
+  FactoryAutopilotGuardState,
+  "handsOff" | "mergeHeld" | "forgeAutomationPaused"
+>;
+
+/**
+ * Evaluates Forge Automation guards for a batch of PR lookups while reading
+ * `activeMergeHolds()` at most once and caching per-thread PR URL reads across
+ * the whole batch (`O(1 + H)` SQLite reads instead of `O(M + M * H)`).
+ */
+export function evaluateProjectAutopilotGuardsBatch(
+  inputs: readonly FactoryAutopilotProjectGuardInput[],
+): FactoryAutopilotProjectGuards[] {
+  if (inputs.length === 0) return [];
+  const index = getProjectForgeAutomationIndex();
+  let holdsLoaded = false;
+  let holdsError = false;
+  let holds: ReturnType<ReturnType<typeof createThreadDependencyStorage>["activeMergeHolds"]> = [];
+  const prUrlsByOwner = new Map<string, string[]>();
+
+  const readOwnerPrUrls = (owner: Parameters<ReturnType<typeof getDesktopOverlayStore>["readThreadPullRequestUrls"]>[0]) => {
+    const key = `${owner.backend}:${owner.threadId}`;
+    const cached = prUrlsByOwner.get(key);
+    if (cached !== undefined) return cached;
+    const urls = getDesktopOverlayStore().readThreadPullRequestUrls(owner);
+    prUrlsByOwner.set(key, urls);
+    return urls;
+  };
+
+  return inputs.map((input) => {
+    const automation = index.get(input.projectKey);
+    const baseBranch = input.baseBranch ?? "main";
+    const forgeAutomationPaused = !projectAllowsForgePolling(automation)
+      || !projectMergesPullRequest(automation, baseBranch);
+
+    let handsOff = false;
+    if (input.repository) {
+      const [org = "", repo = ""] = input.repository.split("/");
+      handsOff = Boolean(findHandsOffMatch(automation, { org, repo, labels: input.labels ?? [] }));
+    }
+
+    let mergeHeld = false;
+    if (input.prUrl || input.threadId) {
+      try {
+        if (!holdsLoaded) {
+          holdsLoaded = true;
+          holds = createThreadDependencyStorage().activeMergeHolds();
+        }
+        if (holdsError) {
+          mergeHeld = true;
+        } else if (holds.length > 0) {
+          assertMergeNotHeld(
+            holds,
+            { backend: "codex", threadId: input.threadId ?? "", pullRequest: input.prUrl },
+            readOwnerPrUrls,
+          );
+        }
+      } catch {
+        if (!holdsLoaded) {
+          holdsLoaded = true;
+          holdsError = true;
+        }
+        mergeHeld = true;
+      }
+    }
+
+    return { handsOff, mergeHeld, forgeAutomationPaused };
+  });
+}
+
 /**
  * Reads project Forge Automation pauses, hands-off rules, and active merge holds
  * before allowing an automatic enqueue. O(1) index read when no holds exist.
  */
 export function evaluateProjectAutopilotGuards(
   input: FactoryAutopilotProjectGuardInput,
-): Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused"> {
-  const index = getProjectForgeAutomationIndex();
-  const automation = index.get(input.projectKey);
-  const baseBranch = input.baseBranch ?? "main";
-  const forgeAutomationPaused = !projectAllowsForgePolling(automation)
-    || !projectMergesPullRequest(automation, baseBranch);
-
-  let handsOff = false;
-  if (input.repository) {
-    const [org = "", repo = ""] = input.repository.split("/");
-    handsOff = Boolean(findHandsOffMatch(automation, { org, repo, labels: input.labels ?? [] }));
-  }
-
-  let mergeHeld = false;
-  if (input.prUrl || input.threadId) {
-    try {
-      const dependencies = createThreadDependencyStorage();
-      const holds = dependencies.activeMergeHolds();
-      if (holds.length > 0) {
-        assertMergeNotHeld(
-          holds,
-          { backend: "codex", threadId: input.threadId ?? "", pullRequest: input.prUrl },
-          (owner) => getDesktopOverlayStore().readThreadPullRequestUrls(owner),
-        );
-      }
-    } catch {
-      mergeHeld = true;
-    }
-  }
-
-  return { handsOff, mergeHeld, forgeAutomationPaused };
+): FactoryAutopilotProjectGuards {
+  return evaluateProjectAutopilotGuardsBatch([input])[0]!;
 }
 
 /**

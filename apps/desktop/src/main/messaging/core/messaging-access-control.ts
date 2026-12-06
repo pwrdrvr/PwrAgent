@@ -509,6 +509,23 @@ export class MessagingAccessControl {
     return false;
   }
 
+  /** Allowed replies stay synchronous: separate awaited permission checks
+   * can combine grants from policy revisions that never authorized a turn. */
+  requireFullAccessReply(event: MessagingInboundEvent, remote: boolean): boolean | Promise<boolean> {
+    const resolution = this.resolveActorPermissions(event);
+    if (resolution === null) return this.isAuthorized(event.actor.platformUserId);
+    const required: MessagingPermissionId[] = ["message.reply", "thread.execution.full_access"];
+    if (remote) required.push("federation.remote_control");
+    for (const permission of required) {
+      if (resolution.permissions.has(permission)) continue;
+      this.recordCapabilityDenied(event, permission, resolution.roleIds, "message:full-access");
+      return permission === "message.reply"
+        ? false
+        : this.deliverCapabilityDenied(event).then(() => false);
+    }
+    return true;
+  }
+
   /**
    * Federation SCOPE gate. Every other permission answers "what may this actor
    * do"; this one answers "where". Required IN ADDITION to the action's own

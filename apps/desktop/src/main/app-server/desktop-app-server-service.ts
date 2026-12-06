@@ -1349,6 +1349,7 @@ class DesktopAppServerService {
   /** Origins by project path. Factory re-lists projects on every focus of its window. */
   private readonly factoryOrigins = new Map<string, { at: number; origin: Promise<FactoryOrigin | undefined> }>();
   private readonly factoryForgeCache = new FactoryForgeCache();
+  private readonly factoryPolicyReader = createGitDefaultBranchPolicyReader();
   private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
   private readonly pendingFactoryReviewCoverageNotifications = new Map<string, {
     projectKey: string;
@@ -4245,7 +4246,7 @@ class DesktopAppServerService {
   }
 
   private factoryActionPorts() {
-    const policyReader = createGitDefaultBranchPolicyReader();
+    const policyReader = this.factoryPolicyReader;
     return {
       enabled: () => getDesktopSettingsService().isForgeEnabled("github"),
       origin: async (key: string) => (await this.resolveFactoryProject(key))?.origin,
@@ -4607,10 +4608,101 @@ class DesktopAppServerService {
     return threads;
   }
 
+  private readCachedFactoryOrigin(folder: string, now = Date.now()): Promise<FactoryOrigin | undefined> {
+    for (const [cachedPath, cached] of this.factoryOrigins) {
+      if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(cachedPath);
+    }
+    let cached = this.factoryOrigins.get(folder);
+    if (!cached) {
+      cached = { at: now, origin: readFactoryOrigin(folder).catch(() => undefined) };
+      this.factoryOrigins.set(folder, cached);
+    }
+    return cached.origin;
+  }
+
   async setFactoryProjectTracking(projectKey: string, tracked: boolean): Promise<void> {
-    const project = (await this.listFactoryProjects(true)).find((entry) => entry.key === projectKey);
-    if (!project || (tracked && project.requiresRegistration && !project.origin)) throw new Error("Select a local GitHub project.");
-    if (project.tracked === tracked) return;
+    if (!projectKey.startsWith("directory:")) throw new Error("Select a local GitHub project.");
+    const store = this.getOverlayStore();
+    const config = getExistingDesktopConfigStore();
+    const tracking = config?.read("factory").tracking;
+    const launchpad = await store.getDirectoryLaunchpad({ directoryKey: projectKey });
+
+    let candidatePath: string | undefined;
+    let registered = false;
+    let fromPinnedOnly = false;
+
+    if (launchpad) {
+      if (
+        launchpad.directoryKind === "directory"
+        && !launchpad.hiddenFromDirectoryList
+        && launchpad.directoryPath
+        && launchpad.federationTarget?.scope !== "remote"
+      ) {
+        candidatePath = launchpad.directoryPath;
+        registered = launchpad.registeredAt !== undefined;
+      }
+    }
+
+    if (!candidatePath && !launchpad) {
+      const sidebar = config
+        ? await readLocalNavigationDirectoryIndex()
+        : this.lastDirectoriesByKey.values();
+      for (const row of sidebar) {
+        if (row.key !== projectKey) continue;
+        if (
+          row.kind === "directory"
+          && row.path
+          && !("localAvailability" in row && row.localAvailability === "unconfigured")
+        ) {
+          candidatePath = row.path;
+        }
+        break;
+      }
+    }
+
+    if (!candidatePath && tracking?.[projectKey] === true) {
+      candidatePath = trackedFactoryPath(projectKey, true);
+    }
+
+    if (!candidatePath) {
+      const overlays = await store.readAllDirectoryOverlays();
+      const pin = overlays[projectKey];
+      if (
+        pin?.pinnedRank
+        && (!launchpad || (
+          launchpad.registeredAt == null
+          && !launchpad.hiddenFromDirectoryList
+          && launchpad.directoryKind === "directory"
+          && launchpad.federationTarget?.scope !== "remote"
+        ))
+      ) {
+        const folder = projectKey.slice("directory:".length);
+        if (path.isAbsolute(folder)) {
+          candidatePath = folder;
+          fromPinnedOnly = true;
+        }
+      }
+    }
+
+    if (!candidatePath) throw new Error("Select a local GitHub project.");
+
+    const currentTracked = fromPinnedOnly ? false : (tracking?.[projectKey] ?? registered);
+    const requiresRegistration = !currentTracked;
+    if (requiresRegistration) {
+      const origin = await this.readCachedFactoryOrigin(candidatePath);
+      const hasGithubOrigin = Boolean(origin?.host === "github.com" && !origin.owner.includes("/"));
+      if (tracked && !hasGithubOrigin) {
+        throw new Error("Select a local GitHub project.");
+      }
+      if (!tracked && !fromPinnedOnly && !hasGithubOrigin) {
+        const overlays = await store.readAllDirectoryOverlays();
+        if (!overlays[projectKey]?.pinnedRank) {
+          throw new Error("Select a local GitHub project.");
+        }
+      }
+    }
+
+    if (currentTracked === tracked) return;
     await getDesktopSettingsService().writeConfigPatchTargeted({ factory: { projectTracking: { projectKey, tracked } } });
   }
 
@@ -4684,6 +4776,7 @@ class DesktopAppServerService {
     const byKey = new Map(launchpads.map((row) => [row.directoryKey, row]));
     const options: FactoryProjectOption[] = [...available];
     const listed = new Set(available.map((row) => row.key));
+    const pinnedCandidates: Array<{ key: string; label: string; path: string; registered: boolean }> = [];
     for (const pin of Object.values(await store.readAllDirectoryOverlays())) {
       if (listed.has(pin.directoryKey) || !pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
       const row = byKey.get(pin.directoryKey);
@@ -4691,8 +4784,18 @@ class DesktopAppServerService {
         || row.directoryKind !== "directory" || row.federationTarget?.scope === "remote")) continue;
       const folder = pin.directoryKey.slice("directory:".length);
       if (!path.isAbsolute(folder)) continue;
-      options.push({ key: pin.directoryKey, label: row?.directoryLabel ?? path.basename(folder),
-        path: folder, tracked: false, requiresRegistration: true });
+      pinnedCandidates.push({
+        key: pin.directoryKey,
+        label: row?.directoryLabel ?? path.basename(folder),
+        path: folder,
+        registered: false,
+      });
+    }
+    for (let start = 0; start < pinnedCandidates.length; start += 4) {
+      const batch = await Promise.all(pinnedCandidates.slice(start, start + 4).map(inspect));
+      for (const inspected of batch) {
+        options.push({ ...inspected, tracked: false, requiresRegistration: true });
+      }
     }
     return options;
   }

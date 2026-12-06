@@ -40,8 +40,43 @@ import { buildCodexFastModeMismatchNotificationParams, getCodexFastModeMismatchW
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
+import * as desktopOverlayStore from "../storage/desktop-overlay-store";
+import { DesktopMessagingBackendBridge } from "../messaging/desktop-backend-bridge";
 
 describe("DesktopBackendRegistry", () => {
+  it("keeps an explicit Claude downgrade authoritative over its remembered Full Access listing", async () => {
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore,
+      claudeBackendOptions: { inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" }) },
+    });
+    const claude = registry["claudeBackend"];
+    let applied: ThreadExecutionMode = "full-access";
+    vi.spyOn(claude, "executionMode").mockImplementation(async () => applied);
+    vi.spyOn(claude, "setExecutionMode").mockImplementation(async (_id, mode) => { applied = mode; });
+    vi.spyOn(claude, "listThreads").mockResolvedValue([{
+      id: "fixture-claude", source: "claude", title: "Fixture", titleSource: "explicit", linkedDirectories: [], executionMode: "full-access",
+    }]);
+    const read = vi.spyOn(desktopOverlayStore, "getDesktopOverlayStore")
+      .mockReturnValue(overlayStore as unknown as ReturnType<typeof desktopOverlayStore.getDesktopOverlayStore>);
+    const identity = { backend: "claude" as const, threadId: "fixture-claude" };
+    try {
+      await registry.listThreads({ backend: "claude" });
+      for (const mode of ["default", "full-access", "default"] as const) {
+        await registry.setThreadExecutionMode({ ...identity, executionMode: mode });
+        // Mode updates invalidate the list cache, but the independently retained
+        // summary is still the old listing. It cannot overrule the user's pick.
+        expect(registry.getCachedThreadSummary(identity)?.executionMode).toBe("full-access");
+        expect((await overlayStore.getThreadOverlayState(identity))?.executionMode).toBe(mode);
+        const admission = await new DesktopMessagingBackendBridge(registry).getThreadAdmissionState(identity);
+        expect(admission.thread?.executionMode).toBe(mode);
+      }
+    } finally {
+      read.mockRestore();
+      await registry.close();
+    }
+  });
+
   it.each([false, true])("only attaches a skill profile after its snapshot is saved (write fails: %s)", async (writeFails) => {
     const profile = { id: "deploy", name: "Deploy", hiddenSkills: ["publish"] };
     const snapshot = { profileId: profile.id, profileName: profile.name, hiddenSkills: profile.hiddenSkills };

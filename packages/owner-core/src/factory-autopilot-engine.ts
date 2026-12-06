@@ -2266,7 +2266,10 @@ function evaluateReadyTransitions(
       return;
     }
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
-    if (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0) {
+    if (
+      run.review.maxRounds === 0
+      || (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0)
+    ) {
       run.stage = "land";
     } else if (
       run.review.lastReviewedHeadOid === head
@@ -2346,7 +2349,10 @@ function evaluateReadyTransitions(
       run.blockerReason = undefined;
       return;
     }
-    if (!run.review.settled || run.review.lastReviewedHeadOid !== head || run.review.openBlockers > 0 || pendingCommentCount > 0) {
+    const reviewSatisfied = (run.review.maxRounds === 0 || (run.review.settled && run.review.lastReviewedHeadOid === head))
+      && run.review.openBlockers === 0
+      && pendingCommentCount === 0;
+    if (!reviewSatisfied) {
       run.stage = "review";
       run.status = "waiting";
       run.activeRole = undefined;

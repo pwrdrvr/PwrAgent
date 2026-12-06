@@ -1,10 +1,11 @@
-import type { MutableRefObject } from "react";
+import { useRef, useState, type MutableRefObject } from "react";
+import type { FactoryQueueDecision } from "@pwragent/shared/factory-proof";
 import { CheckIcon, ClockIcon, MergeIcon } from "../../icons";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { formatRelativeTime } from "../navigation/thread-time";
-import { factoryPrSummary } from "./factory-pr-summary";
-import { FactoryPrChip } from "./FactoryPrChip";
 import {
   effectiveQueueRuntimeEntry,
+  isQuietNeedsItem,
   isTombstonePhase,
   type FactoryQueueItem,
   type FactoryQueuePartition,
@@ -22,16 +23,31 @@ const REASON_LABELS: Record<ReasonPillKind, string> = {
   ready: "Ready",
 };
 
-export function FactoryReasonPill({ reason }: { reason: ReasonPillKind }) {
+const READY_REASON_LABELS: Record<NonNullable<FactoryQueueDecision["readyReason"]>, string> = {
+  github_approved: "Approved",
+  reviewed: "Reviewed",
+  low_risk: "Low-risk",
+};
+
+export function FactoryReasonPill({
+  reason,
+  readyReason,
+}: {
+  reason: ReasonPillKind;
+  readyReason?: FactoryQueueDecision["readyReason"];
+}) {
+  const label = reason === "ready" && readyReason
+    ? READY_REASON_LABELS[readyReason]
+    : REASON_LABELS[reason];
   return (
     <span className="factory-reason-pill" data-reason={reason}>
-      {REASON_LABELS[reason]}
+      {label}
     </span>
   );
 }
 
 export function FactoryRepoPill({ label }: { label: string }) {
-  return <span className="factory-repo-pill">{label}</span>;
+  return <span className="factory-repo-pill" data-testid="factory-repo-pill">{label}</span>;
 }
 
 function QueueRailRow(props: {
@@ -45,9 +61,9 @@ function QueueRailRow(props: {
   const { item, selected, showRepo, runtime, onSelect, rowRef } = props;
   const tomb = isTombstonePhase(runtime?.phase);
   const pr = item.row.pr;
-  const prSummary = pr ? factoryPrSummary(pr, item.evidence) : undefined;
   const updatedAt = pr?.activity?.updatedAt ?? item.row.run?.updatedAt;
   const ageText = updatedAt ? formatRelativeTime(updatedAt) : "";
+  const botAuthor = item.author ? item.author.replace(/\[bot\]$/i, "") : "bot";
   const selectLabel = [
     showRepo ? item.projectLabel : undefined,
     pr ? `#${pr.number}` : undefined,
@@ -60,6 +76,7 @@ function QueueRailRow(props: {
       className="factory-rail-row"
       data-selected={selected ? "true" : "false"}
       data-tombstone={tomb ? "true" : "false"}
+      data-bot={item.isBot ? "true" : "false"}
       data-testid="factory-queue-row"
       data-item-id={item.id}
     >
@@ -71,12 +88,10 @@ function QueueRailRow(props: {
         aria-label={selectLabel}
         onClick={() => onSelect(item.id, true)}
       />
-      <div className="factory-rail-row__line">
+      <div className="factory-rail-row__title-wrap">
         {showRepo ? <FactoryRepoPill label={item.projectLabel} /> : null}
         {pr ? (
-          <span className="factory-rail-row__chip">
-            <FactoryPrChip url={pr.url} number={pr.number} summary={prSummary} />
-          </span>
+          <span className="factory-rail-row__num factory-mono">#{pr.number}</span>
         ) : (
           <span className="factory-spec-chip">spec</span>
         )}
@@ -102,10 +117,19 @@ function QueueRailRow(props: {
                 : item.section === "ready"
                   ? "ready"
                   : (item.reasonKind ?? "blocked")}
+              readyReason={item.section === "ready" ? item.decision.readyReason : undefined}
             />
             <span className="factory-rail-row__reason">{item.reasonLine}</span>
           </>
         )}
+        {item.isBot ? (
+          <span
+            className="factory-bot-pill tooltip-target"
+            data-tooltip={`Opened by ${botAuthor}`}
+          >
+            bot
+          </span>
+        ) : null}
         {item.hostLabel ? (
           <span className="factory-rail-host" data-live={item.live ? "true" : "false"}>
             {item.hostLabel}
@@ -122,11 +146,15 @@ export interface FactoryQueueRailProps {
   showRepo: boolean;
   selectedId?: string;
   runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>;
+  hideBots?: boolean;
+  onToggleHideBots?: (hide: boolean) => void;
+  referenceNow?: number;
   failedProjects?: readonly { projectKey: string; label: string; error: string }[];
   onRetryProject?: (projectKey: string) => void;
   onSelect: (id: string, pointer: boolean) => void;
   onMergeAll: () => void;
   onJumpBoard: (subView: "kanban" | "timeline") => void;
+  onAdoptDraft?: (item: FactoryQueueItem) => void;
   rowRefs: MutableRefObject<Record<string, HTMLButtonElement | null>>;
 }
 
@@ -136,19 +164,50 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     showRepo,
     selectedId,
     runtime,
+    hideBots = false,
+    onToggleHideBots,
+    referenceNow = Date.now(),
     failedProjects,
     onRetryProject,
     onSelect,
     onMergeAll,
     onJumpBoard,
+    onAdoptDraft,
     rowRefs,
   } = props;
 
-  const { ready, needs, activeBackgroundCount, draftCount } = partition;
-  const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id])?.phase)).length;
-  const needsOpenCount = needs.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id])?.phase)).length;
+  const [showQuiet, setShowQuiet] = useState(false);
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  const draftsTriggerRef = useRef<HTMLButtonElement>(null);
+  const draftsPopoverRef = useRef<HTMLDivElement>(null);
+
+  useDismissableLayer({
+    open: draftsOpen,
+    surfaceRef: draftsPopoverRef,
+    triggerRef: draftsTriggerRef,
+    onDismiss: () => setDraftsOpen(false),
+  });
+
+  const { ready, needs, activeBackgroundCount, draftItems, draftCount } = partition;
+  const snoozeNow = Date.now();
+  const quietNeeds: FactoryQueueItem[] = [];
+  const activeNeedsAll: FactoryQueueItem[] = [];
+  for (const item of needs) {
+    const rt = effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow);
+    const isTomb = isTombstonePhase(rt?.phase);
+    if (!isTomb && isQuietNeedsItem(item, referenceNow)) {
+      quietNeeds.push(item);
+    } else {
+      activeNeedsAll.push(item);
+    }
+  }
+  const botNeedsCount = activeNeedsAll.filter((item) => item.isBot).length;
+  const visibleNeeds = hideBots ? activeNeedsAll.filter((item) => !item.isBot) : activeNeedsAll;
+
+  const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
+  const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const waitingCount = readyOpenCount + needsOpenCount;
-  const isEmpty = ready.length === 0 && needs.length === 0;
+  const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0;
 
   return (
     <section className="factory-rail" aria-label="Decision queue" data-testid="factory-queue-rail">
@@ -204,7 +263,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
                   item={item}
                   selected={item.id === selectedId}
                   showRepo={showRepo}
-                  runtime={effectiveQueueRuntimeEntry(item, runtime[item.id])}
+                  runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
                   onSelect={onSelect}
                   rowRef={(el) => { rowRefs.current[item.id] = el; }}
                 />
@@ -218,20 +277,64 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
             <div className="factory-rail-section__head">
               <span>Needs you</span>
               <span className="factory-rail-section__count">{needsOpenCount}</span>
+              {botNeedsCount > 0 && onToggleHideBots ? (
+                <label className="factory-rail-bot-filter" data-testid="factory-hide-bots">
+                  <input
+                    type="checkbox"
+                    checked={hideBots}
+                    onChange={(event) => onToggleHideBots(event.target.checked)}
+                  />
+                  <span>Hide bots ({botNeedsCount})</span>
+                </label>
+              ) : null}
             </div>
-            <ul className="factory-rail-list">
-              {needs.map((item) => (
-                <QueueRailRow
-                  key={item.id}
-                  item={item}
-                  selected={item.id === selectedId}
-                  showRepo={showRepo}
-                  runtime={effectiveQueueRuntimeEntry(item, runtime[item.id])}
-                  onSelect={onSelect}
-                  rowRef={(el) => { rowRefs.current[item.id] = el; }}
-                />
-              ))}
-            </ul>
+            {visibleNeeds.length > 0 ? (
+              <ul className="factory-rail-list">
+                {visibleNeeds.map((item) => (
+                  <QueueRailRow
+                    key={item.id}
+                    item={item}
+                    selected={item.id === selectedId}
+                    showRepo={showRepo}
+                    runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
+                    onSelect={onSelect}
+                    rowRef={(el) => { rowRefs.current[item.id] = el; }}
+                  />
+                ))}
+              </ul>
+            ) : hideBots && botNeedsCount > 0 ? (
+              <div className="factory-rail-note">
+                Only bot pull requests are waiting ({botNeedsCount} hidden).
+              </div>
+            ) : null}
+            {quietNeeds.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  className="factory-quiet-toggle"
+                  data-testid="factory-quiet-toggle"
+                  aria-expanded={showQuiet}
+                  onClick={() => setShowQuiet((open) => !open)}
+                >
+                  {showQuiet ? "▾" : "▸"} Quiet 10d+ · {quietNeeds.length} with no activity
+                </button>
+                {showQuiet ? (
+                  <ul className="factory-rail-list">
+                    {quietNeeds.map((item) => (
+                      <QueueRailRow
+                        key={item.id}
+                        item={item}
+                        selected={item.id === selectedId}
+                        showRepo={showRepo}
+                        runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
+                        onSelect={onSelect}
+                        rowRef={(el) => { rowRefs.current[item.id] = el; }}
+                      />
+                    ))}
+                  </ul>
+                ) : null}
+              </>
+            ) : null}
           </section>
         ) : null}
 
@@ -264,12 +367,68 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         {draftCount > 0 ? (
           <>
             <span>·</span>
-            <button type="button" onClick={() => onJumpBoard("kanban")}>
-              {draftCount} {draftCount === 1 ? "draft" : "drafts"}
+            <button
+              ref={draftsTriggerRef}
+              type="button"
+              data-testid="factory-drafts"
+              aria-haspopup="dialog"
+              aria-expanded={draftsOpen}
+              onClick={() => setDraftsOpen((open) => !open)}
+            >
+              Drafts ({draftCount})
             </button>
           </>
         ) : null}
       </div>
+
+      {draftsOpen && draftItems.length > 0 ? (
+        <div
+          ref={draftsPopoverRef}
+          className="factory-drafts-pop"
+          role="dialog"
+          aria-label="Draft pull requests"
+          data-testid="factory-drafts-popover"
+        >
+          <div className="factory-drafts-pop__head">
+            <span>Drafts with no active thread</span>
+            <span className="factory-num">{draftItems.length}</span>
+          </div>
+          <ul className="factory-drafts-pop__list">
+            {draftItems.map((draft) => {
+              const pr = draft.row.pr;
+              const age = draft.sortTimestamp ? formatRelativeTime(draft.sortTimestamp) : undefined;
+              return (
+                <li key={draft.id} className="factory-drafts-pop__row">
+                  <div className="factory-drafts-pop__main">
+                    <div className="factory-drafts-pop__title">
+                      {pr ? <span className="factory-mono factory-drafts-pop__num">#{pr.number}</span> : null}
+                      <span>{draft.row.title}</span>
+                    </div>
+                    <div className="factory-drafts-pop__meta">
+                      Draft · {draft.hasOwningThread ? "thread idle" : "no thread"}
+                      {age ? ` · last push ${age}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="button button--secondary factory-btn--sm"
+                    onClick={() => {
+                      setDraftsOpen(false);
+                      if (onAdoptDraft) onAdoptDraft(draft);
+                      else onJumpBoard("kanban");
+                    }}
+                  >
+                    Adopt
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="factory-drafts-pop__foot">
+            A draft enters Needs you only when its thread finished in the last 48h.
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

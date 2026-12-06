@@ -1,3 +1,5 @@
+import { DesktopMessagingBackendBridge } from "../messaging/desktop-backend-bridge";
+import * as desktopOverlayStore from "../storage/desktop-overlay-store";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
@@ -41,6 +43,7 @@ type Action =
   | { type: "failed-load" }
   | { type: "overlay-failure" }
   | { type: "lower-access-prompt" }
+  | { type: "messaging-admission" }
   | { type: "finish-with-blocked-close" }
   | { type: "reject-queued-native-mode"; turns: number }
   | { type: "retry-downgrade" }
@@ -341,6 +344,29 @@ async function exercise(
             });
             model.active = true;
             break;
+          case "messaging-admission": {
+            // A stale generic overlay must not override the actual worker's
+            // mode, including after queued process changes and later reads.
+            const read = vi.spyOn(desktopOverlayStore, "getDesktopOverlayStore").mockReturnValue({
+              getThreadOverlayState: async () => ({ backend, threadId: sessionId,
+                executionMode: model.applied.executionMode === "full-access" ? "default" : "full-access",
+                extraLinkedDirectories: [],
+              }),
+            } as unknown as ReturnType<typeof desktopOverlayStore.getDesktopOverlayStore>);
+            try {
+              await registry.listThreads({ backend });
+              const state = await new DesktopMessagingBackendBridge(registry).getThreadAdmissionState({ backend, threadId: sessionId });
+              expect(state.thread?.executionMode).toBe(model.applied.executionMode);
+              const admittedMode = state.thread?.executionMode;
+              if (admittedMode !== "default" && admittedMode !== "full-access") throw new Error("Unsupported Antigravity admission mode");
+              await start(admittedMode);
+              expect(prompts.at(-1)?.access).toBe(model.applied.executionMode);
+              model.active = true;
+            } finally {
+              read.mockRestore();
+            }
+            break;
+          }
           case "lower-access-prompt": {
             const previousPrompts = prompts.length;
             if (model.applied.executionMode === "full-access") {
@@ -557,6 +583,16 @@ describe("Antigravity session access", () => {
         command({ type: "finish" }),
       ]),
     ), { numRuns: 8 });
+  });
+
+  it("keeps messaging admission aligned with the real worker across queued access changes", async () => {
+    await exercise("full-access", [
+      command({ type: "messaging-admission" }),
+      command({ type: "select", access: "default" }),
+      command({ type: "finish" }),
+      command({ type: "messaging-admission" }),
+      command({ type: "finish" }),
+    ]);
   });
 
   it("refuses a lower-access prompt on a Full Access worker", async () => {

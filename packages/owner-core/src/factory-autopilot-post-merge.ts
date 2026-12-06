@@ -139,6 +139,103 @@ export function appendChangelogEntryIdempotently(
   return { content: out, changed: true };
 }
 
+export interface MainBranchRevertMatch {
+  commit: MainBranchCommit;
+  match: RevertMatchResult;
+}
+
+export interface MainBranchRevertIndex {
+  findRevertForRun(
+    run: Pick<FactoryRun, "prNumber" | "headOid" | "postMerge">,
+  ): MainBranchRevertMatch | undefined;
+}
+
+const REVERT_OID_PATTERN = /this reverts commit\s+([0-9a-f]{7,40})/gi;
+const REVERT_SUBJECT_PR_PATTERN = /#([1-9][0-9]*|0)(?![0-9])/g;
+
+/**
+ * Pre-indexes a batch of default-branch commits once in O(C) so matching R
+ * merged runs takes O(C + R) instead of scanning every commit body R * C times.
+ * Preserves the exact commit order and match-reason precedence of
+ * `detectRevertCommitOnMain`.
+ */
+export function createMainBranchRevertIndex(
+  commits: readonly MainBranchCommit[],
+): MainBranchRevertIndex {
+  const byOidPrefix = new Map<string, Array<{ index: number; commit: MainBranchCommit; ref: string }>>();
+  const allOidEntries: Array<{ index: number; commit: MainBranchCommit; ref: string }> = [];
+  const byPrNumber = new Map<number, { index: number; commit: MainBranchCommit }>();
+
+  for (let index = 0; index < commits.length; index++) {
+    const commit = commits[index]!;
+    const subject = commit.subject.trim();
+    const fullText = `${subject}\n${commit.body ?? ""}`;
+    REVERT_OID_PATTERN.lastIndex = 0;
+    let oidMatch: RegExpExecArray | null;
+    while ((oidMatch = REVERT_OID_PATTERN.exec(fullText)) !== null) {
+      const ref = oidMatch[1]?.toLowerCase();
+      if (!ref) continue;
+      const entry = { index, commit, ref };
+      allOidEntries.push(entry);
+      const prefix = ref.slice(0, 7);
+      const bucket = byOidPrefix.get(prefix);
+      if (bucket) bucket.push(entry);
+      else byOidPrefix.set(prefix, [entry]);
+    }
+
+    if (/^revert\b/i.test(subject)) {
+      REVERT_SUBJECT_PR_PATTERN.lastIndex = 0;
+      let prMatch: RegExpExecArray | null;
+      while ((prMatch = REVERT_SUBJECT_PR_PATTERN.exec(subject)) !== null) {
+        const prNumber = Number(prMatch[1]);
+        if (Number.isSafeInteger(prNumber) && !byPrNumber.has(prNumber)) {
+          byPrNumber.set(prNumber, { index, commit });
+        }
+      }
+    }
+  }
+
+  const findEarliestOidMatch = (oid: string | undefined): { index: number; commit: MainBranchCommit } | undefined => {
+    const normalized = oid?.toLowerCase();
+    if (!normalized) return undefined;
+    const candidates = normalized.length >= 7 ? byOidPrefix.get(normalized.slice(0, 7)) : allOidEntries;
+    if (!candidates) return undefined;
+    for (const entry of candidates) {
+      if (normalized.startsWith(entry.ref) || entry.ref.startsWith(normalized)) {
+        return { index: entry.index, commit: entry.commit };
+      }
+    }
+    return undefined;
+  };
+
+  return {
+    findRevertForRun(run) {
+      let best: { index: number; commit: MainBranchCommit; reason: NonNullable<RevertMatchResult["reason"]> } | undefined;
+      const consider = (
+        candidate: { index: number; commit: MainBranchCommit } | undefined,
+        reason: NonNullable<RevertMatchResult["reason"]>,
+      ) => {
+        if (!candidate) return;
+        // Strict `<` preserves reason precedence (merge_commit_oid > head_commit_oid > revert_pr_number)
+        // when the same commit matches by multiple rules.
+        if (!best || candidate.index < best.index) {
+          best = { ...candidate, reason };
+        }
+      };
+
+      consider(findEarliestOidMatch(run.postMerge?.mergeCommitOid), "merge_commit_oid");
+      consider(findEarliestOidMatch(run.headOid), "head_commit_oid");
+      if (run.prNumber !== undefined) {
+        consider(byPrNumber.get(run.prNumber), "revert_pr_number");
+      }
+
+      return best
+        ? { commit: best.commit, match: { matched: true, reason: best.reason } }
+        : undefined;
+    },
+  };
+}
+
 /**
  * Checks whether a commit on the default branch reverts a merged Factory run.
  * Matches explicit `This reverts commit <oid>` lines (merge or head commit) or

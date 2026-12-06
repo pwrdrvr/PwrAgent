@@ -8,6 +8,7 @@ import {
   inferLegacyTaskMonitorMessageOrigins,
   insertTranscriptEntry,
   mergeManagedReviewEntries,
+  reconcileNativeReviewReplay,
 } from "../app-server/thread-transcript-helpers";
 
 describe("mergeManagedReviewEntries", () => {
@@ -265,5 +266,65 @@ describe("inferLegacyTaskMonitorMessageOrigins", () => {
     expect(smallReads).toBeGreaterThan(0);
     // An O(U^2) findIndex dedup grows 9x for 3x user messages.
     expect(largeReads).toBeLessThanOrEqual(smallReads * 4);
+  });
+});
+
+describe("reconcileNativeReviewReplay", () => {
+  it("keeps entry reads linear in entry count and independent of review sub-agent count", () => {
+    const measureEntryReads = (entryCount: number, reviewCount: number): number => {
+      let reads = 0;
+      const entries: AppServerThreadEntry[] = Array.from({ length: entryCount }, (_v, index) =>
+        new Proxy<AppServerThreadEntry>(
+          {
+            type: "activity",
+            id: `act-${index}`,
+            summary: `Ran cmd ${index}`,
+            details: [],
+            turn: {
+              id: `inner-${index % reviewCount}`,
+              rootTurnId: `outer-${index % reviewCount}`,
+              status: "in_progress",
+            },
+          },
+          {
+            get(target, property, receiver) {
+              if (property === "id" || property === "turn" || property === "type") {
+                reads += 1;
+              }
+              return Reflect.get(target, property, receiver);
+            },
+          },
+        ),
+      );
+      const subAgents = Array.from({ length: reviewCount }, (_v, r) => ({
+        monitorId: `review:outer-${r}`,
+        task: `Review ${r}`,
+        status: "running" as const,
+        createdAt: 10_000 + r,
+        updatedAt: 10_000 + r,
+        backend: "codex" as const,
+        monitorThreadId: "thread-1",
+        monitorTurnId: `outer-${r}`,
+      }));
+      reconcileNativeReviewReplay({
+        backend: "codex",
+        isLatestPage: true,
+        replay: {
+          entries,
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+          threadStatus: "active",
+        },
+        subAgents,
+        threadId: "thread-1",
+      });
+      return reads;
+    };
+
+    const withTwoReviews = measureEntryReads(100, 2);
+    const withFortyReviews = measureEntryReads(100, 40);
+    const fourXEntries = measureEntryReads(400, 40);
+    expect(withFortyReviews).toBe(withTwoReviews);
+    expect(fourXEntries).toBe(withFortyReviews * 4);
   });
 });

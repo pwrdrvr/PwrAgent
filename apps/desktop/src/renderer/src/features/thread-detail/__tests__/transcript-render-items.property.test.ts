@@ -664,4 +664,114 @@ describe("PWR-275 whole-turn active work group properties", () => {
       { numRuns: 100 },
     );
   });
+
+  it("folds split-turn inline reviews as Reviewing while active and Reviewed when completed", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 4 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.integer({ min: 10_000, max: 300_000 }),
+        (activityCount, activeOnInner, includeCommentary, durationMs) => {
+          const startedAt = 10_000;
+          const completedAt = startedAt + durationMs;
+          const outerRunning: AppServerThreadTurnMetadata = {
+            id: "turn-review-outer",
+            status: "in_progress",
+            startedAt,
+          };
+          const innerRunning: AppServerThreadTurnMetadata = {
+            id: "turn-review-inner",
+            rootTurnId: outerRunning.id,
+            status: "in_progress",
+          };
+          const outerDone: AppServerThreadTurnMetadata = {
+            id: outerRunning.id,
+            status: "completed",
+            startedAt,
+            completedAt,
+            durationMs,
+          };
+          const innerDone: AppServerThreadTurnMetadata = {
+            id: innerRunning.id,
+            rootTurnId: outerRunning.id,
+            status: "completed",
+            startedAt,
+            completedAt,
+            durationMs,
+          };
+
+          const buildInnerWork = (
+            turn: AppServerThreadTurnMetadata,
+          ): AppServerThreadEntry[] => {
+            const work: AppServerThreadEntry[] = Array.from(
+              { length: activityCount },
+              (_, index): AppServerThreadActivityEntry => ({
+                type: "activity",
+                id: `act-${index}`,
+                summary: `Ran command ${index}`,
+                status: "completed",
+                details: [],
+                turn,
+              }),
+            );
+            if (includeCommentary) {
+              work.push({
+                type: "message",
+                id: "commentary-1",
+                role: "assistant",
+                phase: "commentary",
+                text: "Checking edge cases.",
+                turn,
+              });
+            }
+            return work;
+          };
+
+          const startCard: AppServerThreadEntry = {
+            type: "review",
+            id: "review-start",
+            review: "Review PR #5081",
+            displayText: "Review PR #5081",
+            turn: outerRunning,
+          };
+          const activeItems = buildTranscriptRenderItems({
+            entries: [startCard, ...buildInnerWork(innerRunning)],
+            activeTurnId: activeOnInner ? innerRunning.id : outerRunning.id,
+            now: completedAt,
+          });
+          expect(activeItems).toHaveLength(2);
+          expect(activeItems[1]).toMatchObject({
+            type: "workPhaseGroup",
+            active: true,
+            activeStartedAt: startedAt,
+            activeVerb: "Reviewing",
+            label: "Reviewing",
+          });
+
+          const settledItems = buildTranscriptRenderItems({
+            entries: [
+              { ...startCard, turn: outerDone },
+              ...buildInnerWork(innerDone),
+              {
+                type: "review",
+                id: "review-result",
+                review: "Findings",
+                turn: outerDone,
+              },
+            ],
+            now: completedAt,
+          });
+          expect(settledItems).toHaveLength(3);
+          const settledGroup = settledItems[1];
+          expect(settledGroup?.type).toBe("workPhaseGroup");
+          if (settledGroup?.type === "workPhaseGroup") {
+            expect(settledGroup.label).toMatch(
+              durationMs > 60_000 ? /^Reviewed for / : /^Previous work/,
+            );
+          }
+        },
+      ),
+    );
+  });
 });

@@ -37,11 +37,12 @@ const REPO = {
 };
 
 const POLICY: FactoryPolicy = {
+  policySource: "local",
   source: {
     ref: "refs/remotes/origin/main",
     commitOid: BASE_OID,
     path: ".pwragent/factory.toml",
-    found: true,
+    found: false,
   },
   autopilot: {
     mode: "semi_auto",
@@ -412,12 +413,42 @@ async function serveReviewTriageBoard(electronApp: ElectronApplication) {
         });
 
         ipcMain.removeHandler(input.autopilotChannel);
-        ipcMain.handle(input.autopilotChannel, (_event, command: { projectKey?: string }): FactoryAutopilotProjectSnapshot => {
+        let currentPolicy = input.policy;
+        ipcMain.handle(input.autopilotChannel, (_event, command: {
+          action?: string;
+          projectKey?: string;
+          patch?: {
+            autopilotMode?: "off" | "observe" | "semi_auto";
+            riskRouting?: { allowLowRiskFastPath?: boolean; allowGithubApprovedReady?: boolean };
+            reviewPolicy?: { maxRounds?: number };
+            preferredBackend?: string;
+          };
+        }): FactoryAutopilotProjectSnapshot => {
           const projectKey = command?.projectKey ?? "directory:/aster";
+          if (command?.action === "update_local_policy" && command.patch) {
+            currentPolicy = {
+              ...currentPolicy,
+              autopilot: {
+                ...currentPolicy.autopilot,
+                mode: command.patch.autopilotMode ?? currentPolicy.autopilot.mode,
+              },
+              review: {
+                ...currentPolicy.review,
+                ...(command.patch.reviewPolicy?.maxRounds !== undefined
+                  ? { maxRounds: command.patch.reviewPolicy.maxRounds }
+                  : {}),
+              },
+              riskRouting: {
+                ...currentPolicy.riskRouting,
+                ...command.patch.riskRouting,
+              },
+              preferredBackend: command.patch.preferredBackend ?? currentPolicy.preferredBackend,
+            };
+          }
           const runs = input.runs.map((run) => ({ ...run, projectKey }));
           return {
             projectKey,
-            policy: input.policy,
+            policy: currentPolicy,
             policyWarnings: [],
             runs,
             todaySpendUsd: 0.362,
@@ -499,23 +530,21 @@ test("renders two-tier review triage in Evidence & CI and explicit-save Review p
     await drawer.getByRole("tab", { name: "Evidence & CI" }).click();
     await expect(drawer.getByText("Tier 2 skipped · clean, low-risk")).toBeVisible();
 
-    // 4. Policy panel exposes Review policy explicit-save form (zero native <select>)
+    // 4. Local-first Autopilot drawer exposes Review policy & risk routing (zero native <select>)
     await factory.getByTestId("factory-autopilot-pill").click();
-    const reviewPolicyCard = factory.getByRole("article", { name: "Review policy" });
-    await expect(reviewPolicyCard).toBeVisible();
-    await expect(reviewPolicyCard.locator("select")).toHaveCount(0);
+    const autopilotPanel = factory.getByTestId("factory-local-autopilot");
+    await expect(autopilotPanel).toBeVisible();
+    await expect(autopilotPanel.locator("select")).toHaveCount(0);
 
-    await reviewPolicyCard.getByRole("button", { name: "Increase max Tier-2 agent batches" }).click();
-    await expect(reviewPolicyCard.getByText("Unsaved edits")).toBeVisible();
-    await expect(reviewPolicyCard.getByText(/max_agent_batches = 3/)).toBeVisible();
+    await autopilotPanel.getByRole("combobox", { name: "Review policy" }).click();
+    await factory.getByRole("option", { name: "Managed review on every PR" }).click();
+    await expect(factory.getByText(/Saved to profile/)).toBeVisible();
+    await expect(autopilotPanel.getByRole("combobox", { name: "Review policy" })).toContainText("Managed review on every PR");
 
-    await reviewPolicyCard.getByRole("combobox", { name: "Tier-1 provider" }).click();
-    await factory.getByRole("option", { name: /^Local Clef\b/i }).click();
-    await expect(reviewPolicyCard.getByText(/tier1_provider = "local_clef"/)).toBeVisible();
-
-    await reviewPolicyCard.getByRole("button", { name: "Discard" }).click();
-    await expect(reviewPolicyCard.getByText("Unsaved edits")).toHaveCount(0);
-    await expect(reviewPolicyCard.getByText(/max_agent_batches = 2/)).toBeVisible();
+    await autopilotPanel.getByRole("combobox", { name: "Review policy" }).click();
+    await factory.getByRole("option", { name: "Managed review unless low-risk" }).click();
+    await expect(autopilotPanel.getByRole("combobox", { name: "Review policy" })).toContainText("Managed review unless low-risk");
+    await expect(factory.getByRole("button", { name: /Export \.pwragent\/factory\.toml/ })).toBeVisible();
   } finally {
     await app.close();
   }

@@ -945,6 +945,7 @@ import {
   GROK_TITLE_HELPER_SESSION_POLICY,
   assistantOutputForTurn,
   attachReviewEntryMetadata,
+  reconcileNativeReviewReplay,
   buildTitleEligibilityLogDetails,
   buildTurnCausalMessagingContextId,
   buildTurnUserMessageOriginId,
@@ -5289,19 +5290,29 @@ export class DesktopBackendRegistry {
     const summary = this.threadInfoStore.findLocalSummary({
       ...(params.backend ? { backend: params.backend } : {}),
       threadId,
-    }) ?? this.findThreadListCachedSummary({
-      ...params,
-      threadId,
     });
+    // A persisted ACP session is already owner-held metadata, even before
+    // this process has listed it. Do not lose its applied access on a cold
+    // messaging admission, or scan unrelated cached inventories to find it.
+    const sessionBackend = summary?.source ?? params.backend;
+    const session = sessionBackend && isAcpBackendId(sessionBackend)
+      ? this.acpBackend.getSession(sessionBackend, threadId)
+      : undefined;
+    const observed = summary
+      ?? (session && !session.hidden ? this.acpBackend.sessionToThreadSummary(session) : undefined)
+      ?? this.findThreadListCachedSummary({
+        ...params,
+        threadId,
+      });
     // Remembered summaries survive list-cache invalidation. ACP mode changes
     // are owned by the session store; a selected-detail read must not restore
     // the old mode from a remembered row after its canonical update event.
-    const session = summary && isAcpBackendId(summary.source)
-      ? this.acpBackend.getSession(summary.source, threadId)
-      : undefined;
-    return summary && session
-      ? { ...summary, acpRuntime: session.acpRuntime, executionMode: session.executionMode ?? summary.executionMode }
-      : summary;
+    const appliedSession = session ?? (observed && isAcpBackendId(observed.source)
+      ? this.acpBackend.getSession(observed.source, threadId)
+      : undefined);
+    return observed && appliedSession
+      ? { ...observed, acpRuntime: appliedSession.acpRuntime, executionMode: appliedSession.executionMode ?? observed.executionMode }
+      : observed;
   }
 
   /** A start is visible as soon as the owner has committed its workspace,
@@ -7652,9 +7663,12 @@ export class DesktopBackendRegistry {
       replayWithTranscriptOverlays,
       messageOrigins,
     );
-    const replayWithReviewMetadata = attachReviewEntryMetadata({
+    const replayWithReviewMetadata = this.attachReconciledReviewMetadata({
+      backend,
+      isLatestPage: !request.before && appendTranscriptOverlays,
       replay: replayWithMessageOrigins,
       subAgents: transcriptCards,
+      threadId: request.threadId,
     });
     const includeAccounting = request.includeAccounting !== false;
     const pricing = includeAccounting
@@ -9732,9 +9746,12 @@ export class DesktopBackendRegistry {
       replayWithImmutableUsage,
       messageOrigins,
     );
-    const replayWithReviewMetadata = attachReviewEntryMetadata({
+    const replayWithReviewMetadata = this.attachReconciledReviewMetadata({
+      backend,
+      isLatestPage: !request.before && shouldAppendTranscriptOverlays,
       replay: replayWithMessageOrigins,
       subAgents: transcriptCards,
+      threadId: request.threadId,
     });
     this.threadTodoHandler?.importReviews?.({ backend, threadId: request.threadId },
       replayWithReviewMetadata.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
@@ -9831,6 +9848,49 @@ export class DesktopBackendRegistry {
         : {}),
       replay: contextWindow ? { ...finalReplay, contextWindow } : finalReplay,
     };
+  }
+
+  private attachReconciledReviewMetadata(params: {
+    backend: AppServerBackendKind;
+    isLatestPage: boolean;
+    replay: AppServerThreadReplay;
+    subAgents: ThreadSubAgentSummary[];
+    threadId: string;
+  }): AppServerThreadReplay {
+    const correlatedReviewTurns = new Map<string, string>();
+    const liveActiveReviewTurnIds = new Set<string>();
+    for (const review of this.context.turnState.liveReviewRecords().values()) {
+      if (
+        review.mode !== "native"
+        || review.backend !== params.backend
+        || review.parentBackend !== params.backend
+        || review.parentThreadId !== params.threadId
+        || review.reviewThreadId !== params.threadId
+      ) {
+        continue;
+      }
+      liveActiveReviewTurnIds.add(review.turnId);
+      const innerTurnId = this.context.turnState.reviewInterrupt({
+        threadId: review.reviewThreadId,
+        turnId: review.turnId,
+      });
+      if (innerTurnId && innerTurnId !== review.turnId) {
+        correlatedReviewTurns.set(innerTurnId, review.turnId);
+      }
+    }
+    const replayWithNativeReviews = reconcileNativeReviewReplay({
+      backend: params.backend,
+      correlatedReviewTurns,
+      isLatestPage: params.isLatestPage,
+      liveActiveReviewTurnIds,
+      replay: params.replay,
+      subAgents: params.subAgents,
+      threadId: params.threadId,
+    });
+    return attachReviewEntryMetadata({
+      replay: replayWithNativeReviews,
+      subAgents: params.subAgents,
+    });
   }
 
   async readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> {

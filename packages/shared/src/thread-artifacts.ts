@@ -214,15 +214,26 @@ export function artifactRefsFromEntry(
   return refs;
 }
 
+/**
+ * An event's artifact identity. `url` is the artifact's own link; `pageLink`
+ * is the fragment naming the page the event named (a design canvas's
+ * `#page-…`). They are kept apart because the link form is chosen across
+ * events (canonical over `/code/artifact/…`) while the page belongs to the
+ * publish that named it.
+ */
 function resolveArtifactIdentity(ref: AppServerThreadArtifactDetail): {
   id?: string;
   url?: string;
   urlKey?: string;
+  pageLink?: string;
 } {
-  const url = httpsArtifactUrl(ref.url);
+  const linked = httpsArtifactUrl(ref.url);
+  const hash = linked?.indexOf("#") ?? -1;
+  const url = linked && hash >= 0 ? linked.slice(0, hash) : linked;
+  const pageLink = linked && hash >= 0 && hash < linked.length - 1 ? linked.slice(hash) : undefined;
   const id = normalizeArtifactId(ref.id) ?? extractCodeArtifactUuid(url);
   const urlKey = normalizeArtifactUrlKey(url);
-  return { id, url, urlKey };
+  return { id, url, urlKey, pageLink };
 }
 
 function fallbackArtifactTitle(url: string | undefined): string {
@@ -258,6 +269,8 @@ type MutableThreadArtifact = {
   state: ThreadArtifactState;
   version?: string;
   pageName?: string;
+  /** Fragment linking to the page the latest publish named. */
+  pageLink?: string;
   touchedAt?: number;
   lastOrder: number;
   lastTurnId?: string;
@@ -313,8 +326,9 @@ function mergeThreadRecords(
   if (!target.version && donor.version) {
     target.version = donor.version;
   }
-  if (!target.pageName && donor.pageName) {
+  if (!target.pageName && !target.pageLink) {
     target.pageName = donor.pageName;
+    target.pageLink = donor.pageLink;
   }
   if (donor.lastOrder > target.lastOrder && target.state === donor.state) {
     target.lastOrder = donor.lastOrder;
@@ -399,7 +413,7 @@ export function collectThreadArtifacts(
       if (change === "unchanged" || change === "opened") {
         continue;
       }
-      const { id, url, urlKey } = resolveArtifactIdentity(ref);
+      const { id, url, urlKey, pageLink } = resolveArtifactIdentity(ref);
       if (!id && !urlKey) {
         continue;
       }
@@ -523,6 +537,7 @@ export function collectThreadArtifacts(
         }
         existing.version = version ?? (nextState === "published" ? undefined : existing.version);
         existing.pageName = pageName;
+        existing.pageLink = pageLink;
         existing.touchedAt = touchedAt ?? existing.touchedAt;
         existing.lastOrder = eventOrder;
         existing.lastTurnId = turnId ?? existing.lastTurnId;
@@ -537,6 +552,7 @@ export function collectThreadArtifacts(
           state: nextState,
           version,
           pageName,
+          pageLink,
           touchedAt,
           lastOrder: eventOrder,
           lastTurnId: turnId,
@@ -553,7 +569,7 @@ export function collectThreadArtifacts(
     .map((record) => ({
       key: record.id ?? [...record.knownUrls][0] ?? record.title,
       ...(record.id ? { id: record.id } : {}),
-      ...(record.url ? { url: record.url } : {}),
+      ...(record.url ? { url: `${record.url}${record.pageLink ?? ""}` } : {}),
       title: record.title,
       state: record.state,
       ...(record.version ? { version: record.version } : {}),
@@ -586,6 +602,8 @@ type MutableTurnArtifact = {
   verb?: TurnArtifactVerb;
   version?: string;
   pageName?: string;
+  /** Fragment linking to the page this turn's latest publish named. */
+  pageLink?: string;
   firstOrder: number;
   lastPublishOrder: number;
   lastTitleOrder: number;
@@ -730,6 +748,7 @@ export function collectTurnArtifactsByTurn(
         target.verb = donor.verb;
         target.version = donor.version ?? (donor.verb === "new" ? undefined : target.version);
         target.pageName = donor.pageName;
+        target.pageLink = donor.pageLink;
         target.lastPublishOrder = donor.lastPublishOrder;
       } else if (target.verb === "updated" && !target.version && donor.version) {
         target.version = donor.version;
@@ -788,7 +807,7 @@ export function collectTurnArtifactsByTurn(
     const turnId = entry.turn?.id;
 
     for (const ref of refs) {
-      const { id, url, urlKey } = resolveArtifactIdentity(ref);
+      const { id, url, urlKey, pageLink } = resolveArtifactIdentity(ref);
       const explicitTitle = ref.title?.trim() || undefined;
       const priorKnown = findOrBridgeKnown(id, urlKey);
       const resolvedId = id ?? priorKnown?.id;
@@ -850,11 +869,13 @@ export function collectTurnArtifactsByTurn(
           existing.verb = "new";
           existing.version = version;
           existing.pageName = pageName;
+          existing.pageLink = pageLink;
           existing.lastPublishOrder = eventOrder;
         } else if (ref.change === "updated") {
           existing.verb = "updated";
           existing.version = version ?? existing.version;
           existing.pageName = pageName;
+          existing.pageLink = pageLink;
           existing.lastPublishOrder = eventOrder;
         }
         // `opened` on an already-present row keeps its publish verb/version.
@@ -868,6 +889,7 @@ export function collectTurnArtifactsByTurn(
           verb: ref.change === "created" ? "new" : ref.change === "updated" ? "updated" : undefined,
           version: ref.change === "opened" ? undefined : version,
           pageName: ref.change === "opened" ? undefined : pageName,
+          pageLink: ref.change === "opened" ? undefined : pageLink,
           firstOrder: eventOrder,
           lastPublishOrder: ref.change === "opened" ? 0 : eventOrder,
           lastTitleOrder: resolvedTitle ? eventOrder : 0,
@@ -893,7 +915,7 @@ export function collectTurnArtifactsByTurn(
       acc.rows.map((row) => ({
         key: row.id ?? [...row.knownUrls][0] ?? row.url,
         ...(row.id ? { id: row.id } : {}),
-        url: row.url,
+        url: `${row.url}${row.pageLink ?? ""}`,
         title: row.hasExplicitTitle ? row.title : fallbackArtifactTitle(row.url),
         ...(row.verb ? { verb: row.verb } : {}),
         ...(row.version ? { version: row.version } : {}),

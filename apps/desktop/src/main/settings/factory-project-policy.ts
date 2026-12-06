@@ -20,7 +20,7 @@ const riskValidators = {
 const seatCount = integer(0, 2);
 const reviewValidators = {
   requiredReviewers: (value) => seatCount(value) || matchesFields(value, { low: seatCount, medium: seatCount, high: seatCount }),
-  maxRounds: integer(1, 3), laterRounds: oneOf("new_diff", "full_diff"), coverage: oneOf("exact_head", "substantial"),
+  maxRounds: integer(0, 3), laterRounds: oneOf("new_diff", "full_diff"), coverage: oneOf("exact_head", "substantial"),
   threshold: score, concernThreshold: score, driftThreshold: score, maxAgentBatches: integer(1, 8),
   twoTierEnabled: bool, tier1Provider: oneOf("auto", "local_clef", "typesafe_jev", "openai_decisions"),
 } satisfies Record<keyof NonNullable<FactoryLocalProjectPolicy["reviewPolicy"]>, Validator>;

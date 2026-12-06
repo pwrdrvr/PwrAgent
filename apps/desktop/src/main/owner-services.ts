@@ -24,6 +24,7 @@ import {
   createFactoryAutopilotLanding,
   enqueueAutopilotPullRequest,
   evaluateProjectAutopilotGuards,
+  evaluateProjectAutopilotGuardsBatch,
 } from "./factory/factory-autopilot-landing";
 import {
   appendProjectChangelogFile,
@@ -810,6 +811,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     },
     setProjectTracking: (projectKey, tracked) => service.setFactoryProjectTracking(projectKey, tracked),
     readGuards: async (lookup) => evaluateProjectAutopilotGuards(lookup),
+    readGuardsBatch: async (lookups) => evaluateProjectAutopilotGuardsBatch(lookups),
     resolveLinkedThreads: () => resolveAutopilotLinkedThreads().byPrUrl,
     readRunSpendUsd: (run) => {
       const threadRefs = [

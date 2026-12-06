@@ -1,0 +1,648 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+} from "@pwragent/shared/factory-projection";
+
+type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
+import { FactoryWindow } from "../FactoryWindow";
+import { formatFactoryProjectTomlExport } from "../FactoryPolicyPanel";
+
+const NOW = 1_790_000_000_000;
+const DAY = 86_400_000;
+const BASE_OID = "a".repeat(40);
+const HEAD_OID = (n: number) => `${n}`.padStart(40, "b");
+
+const pwrAgntProject: FactoryProjectOption = {
+  key: "directory:/work/PwrAgnt",
+  label: "PwrAgnt",
+  path: "/work/PwrAgnt",
+  origin: { owner: "pwrdrvr", repository: "PwrAgnt" },
+  tracked: true,
+};
+
+const docsProject: FactoryProjectOption = {
+  key: "directory:/work/docs",
+  label: "docs.pwragent.ai",
+  path: "/work/docs",
+  origin: { owner: "pwrdrvr", repository: "docs.pwragent.ai" },
+  tracked: true,
+};
+
+const untrackedRepo: FactoryProjectOption = {
+  key: "directory:/work/pwragent-site",
+  label: "pwragent-site",
+  path: "/work/pwragent-site",
+  origin: { owner: "pwrdrvr", repository: "pwragent-site" },
+  tracked: false,
+};
+
+const localOnlyDir: FactoryProjectOption = {
+  key: "directory:/work/scratch",
+  label: "scratch-notes",
+  path: "/work/scratch",
+  tracked: false,
+};
+
+function makePr(overrides: Partial<FactoryPullRequestProjection> & { number: number; title: string }): FactoryPullRequestProjection {
+  const { number, title, ...rest } = overrides;
+  return {
+    number,
+    title,
+    url: `https://github.com/pwrdrvr/PwrAgnt/pull/${number}`,
+    lifecycle: "open",
+    firstParty: true,
+    draft: false,
+    revision: { headOid: HEAD_OID(number), baseOid: BASE_OID },
+    activity: {
+      checks: "passed",
+      updatedAt: NOW - 5 * 60_000,
+      author: "huntharo",
+      isBot: false,
+      files: [{ path: "src/app.ts", additions: 12, deletions: 4 }],
+      changedFiles: ["src/app.ts"],
+    },
+    localState: {
+      threads: [],
+      agentRunning: false,
+      snoozed: false,
+      settled: false,
+      mergeable: "mergeable",
+    },
+    ...rest,
+  };
+}
+
+function makeSnapshot(projectKey: string, mode: "off" | "observe" | "semi_auto"): FactoryAutopilotProjectSnapshot {
+  return {
+    projectKey,
+    repository: projectKey === docsProject.key ? "pwrdrvr/docs.pwragent.ai" : "pwrdrvr/PwrAgnt",
+    policySource: "local",
+    repoTomlFound: false,
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/factory.toml", found: false },
+      autopilot: { mode, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" },
+      seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
+      riskRouting: { allowLowRiskFastPath: true, allowGithubApprovedReady: true },
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs: [],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+    observeEntries: [],
+    observedAt: NOW,
+  };
+}
+
+function makeProjection(projectKey: string, pullRequests: FactoryPullRequestProjection[]): FactoryProjectProjection {
+  const isDocs = projectKey === docsProject.key;
+  return {
+    projectKey,
+    repository: {
+      host: "github.com",
+      owner: "pwrdrvr",
+      name: isDocs ? "docs.pwragent.ai" : "PwrAgnt",
+    },
+    authority: {
+      source: "local_owner_github",
+      observedAt: NOW,
+    },
+    inventory: "observed",
+    truncated: false,
+    pullRequests,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("Factory v3.1 — Real-World Usability Overhaul", () => {
+  it("routes Ready to land with truthful pills, ranks humans above bots, fixes failed CI glyph + Deps/Config + unified Rollback/risk, hides empty Open thread & Off spend meter, and handles bots/quiet/drafts", async () => {
+    const pwrPrs: FactoryPullRequestProjection[] = [
+      // Ready 1: Low-risk docs PR
+      makePr({
+        number: 5081,
+        title: "docs: clarify Factory v3.1 policy precedence",
+        activity: {
+          checks: "passed",
+          updatedAt: NOW - 15 * 60_000,
+          author: "huntharo",
+          files: [{ path: "docs/factory.md", additions: 24, deletions: 4 }],
+          changedFiles: ["docs/factory.md"],
+        },
+      }),
+      // Ready 2: GitHub Approved PR
+      makePr({
+        number: 5082,
+        title: "fix(desktop): prevent double refresh on focus",
+        activity: {
+          checks: "passed",
+          review: "approved",
+          updatedAt: NOW - 20 * 60_000,
+          author: "huntharo",
+          files: [{ path: "apps/desktop/src/main/focus.ts", additions: 14, deletions: 6 }],
+          changedFiles: ["apps/desktop/src/main/focus.ts"],
+        },
+      }),
+      // Needs you 1: Fresh human failure (5m ago)
+      makePr({
+        number: 5083,
+        title: "feat(renderer): add two-line PR titles and unified rollback risk card",
+        activity: {
+          checks: "failed",
+          updatedAt: NOW - 5 * 60_000,
+          author: "huntharo",
+          files: [{ path: "apps/desktop/src/renderer/src/features/factory/FactoryQueueView.tsx", additions: 80, deletions: 20 }],
+          changedFiles: ["apps/desktop/src/renderer/src/features/factory/FactoryQueueView.tsx"],
+        },
+        localState: {
+          threads: [{ threadRef: "pwragent://thread/t-5083?backend=codex", running: false, snoozed: false, settled: false }],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+          mergeable: "mergeable",
+        },
+      }),
+      // Needs you 2: Dependabot failed PR (4d ago) — NO owning thread, deps_config files
+      makePr({
+        number: 4255,
+        title: "build(deps): bump react from 18.3.1 to 19.0.0",
+        activity: {
+          checks: "failed",
+          updatedAt: NOW - 4 * DAY,
+          author: "dependabot[bot]",
+          isBot: true,
+          files: [
+            { path: "package.json", additions: 1, deletions: 1 },
+            { path: "pnpm-lock.yaml", additions: 184, deletions: 172 },
+          ],
+          changedFiles: ["package.json", "pnpm-lock.yaml"],
+        },
+      }),
+      // Needs you 3: Quiet human PR (14d ago, >80 lines so it requires review instead of low-risk fast path)
+      makePr({
+        number: 3910,
+        title: "chore: clean up legacy migration fallback",
+        activity: {
+          checks: "passed",
+          updatedAt: NOW - 14 * DAY,
+          author: "huntharo",
+          files: [{ path: "packages/shared/src/legacy.ts", additions: 55, deletions: 49 }],
+          changedFiles: ["packages/shared/src/legacy.ts"],
+        },
+      }),
+      // Stale unowned draft (11d ago) -> Drafts footer popover, NOT Needs you
+      makePr({
+        number: 3800,
+        title: "WIP: exploratory caching prototype",
+        draft: true,
+        activity: {
+          checks: "pending",
+          updatedAt: NOW - 11 * DAY,
+          author: "huntharo",
+          files: [{ path: "packages/shared/src/cache.ts", additions: 30, deletions: 0 }],
+          changedFiles: ["packages/shared/src/cache.ts"],
+        },
+      }),
+    ];
+
+    const autopilot = vi.fn(async (req: { action: string; projectKey?: string; patch?: Record<string, unknown>; tracked?: boolean }) => {
+      if (req.action === "set_project_tracking") {
+        return { ok: true, projectKey: req.projectKey, tracked: req.tracked };
+      }
+      if (req.action === "update_local_policy") {
+        return makeSnapshot(req.projectKey ?? pwrAgntProject.key, "semi_auto");
+      }
+      return makeSnapshot(req.projectKey ?? pwrAgntProject.key, "off");
+    });
+
+    const settlePr = vi.fn(async () => ({ ok: true, action: "close_pr_and_settle" as const }));
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject, untrackedRepo, localOnlyDir]),
+      readFactoryProjectsBatch: vi.fn(async (req: { projects: Array<{ projectKey: string }> }) => (
+        req.projects.map((p) => ({
+          projectKey: p.projectKey,
+          ok: true as const,
+          projection: makeProjection(p.projectKey, p.projectKey === pwrAgntProject.key ? pwrPrs : []),
+        }))
+      )),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) => makeProjection(req.projectKey, req.projectKey === pwrAgntProject.key ? pwrPrs : [])),
+      openFactoryThread: vi.fn(async () => {}),
+      factoryAutopilot: autopilot,
+      settleFactoryPr: settlePr,
+    });
+
+    render(<FactoryWindow />);
+
+    // 1. Ready to land has 2 PRs (#5081 Low-risk + #5082 Approved) and Merge all ready (2) is enabled!
+    const mergeAllBtn = await screen.findByTestId("factory-merge-all");
+    expect(mergeAllBtn).toHaveTextContent("Merge all ready (2)");
+    expect(mergeAllBtn).toBeEnabled();
+
+    // 2. Spend meter is hidden when every tracked project's Autopilot is Off.
+    expect(screen.queryByText(/Today \$/)).toBeNull();
+
+    // 3. Single repo has visible PRs -> NO per-row repo pills cluttering the rail.
+    const rail = screen.getByTestId("factory-queue-rail");
+    expect(within(rail).queryByTestId("factory-repo-pill")).toBeNull();
+
+    // 4. Humans (#5083) sort strictly before Dependabot (#4255) in Needs you; Quiet 10d+ collapses #3910; Draft #3800 is in Drafts footer.
+    const needsSection = within(rail).getByRole("region", { name: "Needs you" });
+    const needsRows = within(needsSection).getAllByTestId("factory-queue-row");
+    expect(needsRows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("#5083"),
+      expect.stringContaining("#4255"),
+    ]);
+    expect(screen.getByTestId("factory-quiet-toggle")).toHaveTextContent("Quiet 10d+ · 1");
+    expect(screen.getByTestId("factory-drafts")).toHaveTextContent("Drafts (1)");
+
+    // Expand Quiet 10d+ reveals #3910.
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-quiet-toggle")); });
+    expect(within(rail).getByText(/clean up legacy migration fallback/)).toBeVisible();
+
+    // Open Drafts popover reveals #3800 and matches the 48h classifier threshold.
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-drafts")); });
+    const draftsPopover = await screen.findByTestId("factory-drafts-popover");
+    expect(within(draftsPopover).getByText(/exploratory caching prototype/)).toBeVisible();
+    expect(within(draftsPopover).getByText(/last 48h/i)).toBeVisible();
+
+    // Select Dependabot PR #4255 to verify critical Proof Strip & Decision Card v3.1 fixes!
+    await act(async () => {
+      fireEvent.click(within(rail).getByRole("button", { name: /bump react from 18\.3\.1 to 19\.0\.0/i }));
+    });
+    const card = screen.getByTestId("factory-decision-card");
+    // Open thread is completely hidden (not disabled) because #4255 has no owning thread.
+    expect(within(card).queryByRole("button", { name: "Open thread" })).toBeNull();
+    // Bot PR offers Close PR secondary action.
+    const closePrBtn = within(card).getByRole("button", { name: "Close PR" });
+    expect(closePrBtn).toBeVisible();
+
+    // Proof Strip: CI tile is bad (error X glyph, NEVER checkmark!), Deps / Config chip shows 2 files, Rollback & risk shows Careful · Deps.
+    const ciTile = screen.getByTestId("factory-ci-tile");
+    expect(ciTile).toHaveAttribute("data-tone", "bad");
+    const riskTile = screen.getByTestId("factory-risk-tile");
+    expect(riskTile).toHaveTextContent("Careful · Deps");
+    expect(screen.getByRole("button", { name: /Deps \/ Config/i })).toBeVisible();
+
+    // Hide bots toggle removes #4255 from the rail and reduces Queue tab count.
+    const hideBots = screen.getByTestId("factory-hide-bots");
+    await act(async () => { fireEvent.click(hideBots); });
+    expect(within(rail).queryByText(/bump react from 18\.3\.1 to 19\.0\.0/i)).toBeNull();
+
+    // Honest scope picker shows "+1 untracked" and lets user track pwragent-site in 1 click.
+    const scopeBtn = screen.getByTestId("factory-scope");
+    expect(scopeBtn).toHaveTextContent("All tracked · 1");
+    expect(scopeBtn).toHaveTextContent("+1 untracked");
+    await act(async () => { fireEvent.click(scopeBtn); });
+    const scopeDialog = await screen.findByTestId("factory-scope-menu");
+    expect(within(scopeDialog).getByText("In sidebar · not tracked · 1")).toBeVisible();
+    expect(within(scopeDialog).getByText("Can't track · 1")).toBeVisible();
+    const untrackedCheckbox = within(scopeDialog).getByRole("checkbox", { name: /pwragent-site/i });
+    await act(async () => { fireEvent.click(untrackedCheckbox); });
+    await waitFor(() => {
+      expect(autopilot).toHaveBeenCalledWith({
+        action: "set_project_tracking",
+        projectKey: untrackedRepo.key,
+        tracked: true,
+      });
+    });
+  });
+
+  it("binds local-first Autopilot drawer to the selected PR's project across multiple repos and puts Delivery loop at the top of Backlog with WIP-full override", async () => {
+    const pwrPr = makePr({ number: 5083, title: "fix: PwrAgnt queue polish" });
+    const docsPr = makePr({
+      number: 94,
+      title: "docs: update Factory guide",
+      url: "https://github.com/pwrdrvr/docs.pwragent.ai/pull/94",
+      activity: {
+        checks: "failed",
+        updatedAt: NOW - 2 * 60_000,
+        author: "huntharo",
+        files: [{ path: "docs/factory.mdx", additions: 18, deletions: 2 }],
+        changedFiles: ["docs/factory.mdx"],
+      },
+    });
+
+    const autopilot = vi.fn(async (req: { action: string; projectKey?: string; patch?: Record<string, unknown> }) => {
+      if (req.action === "update_local_policy") {
+        return makeSnapshot(req.projectKey ?? docsProject.key, "semi_auto");
+      }
+      return makeSnapshot(req.projectKey ?? pwrAgntProject.key, "off");
+    });
+
+    const factoryDeliveryLoop = vi.fn(async (req: { action: string; projectKey: string }) => {
+      const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "PWR" });
+      return {
+        projectKey: req.projectKey,
+        linearConnected: true,
+        liveExecutionAvailable: true,
+        config: {
+          ...baseCfg,
+          enrolled: true,
+          caps: { ...baseCfg.caps, perTick: { ...baseCfg.caps.perTick, implement: 2 } },
+        },
+        issues: [
+          {
+            id: "iss-1",
+            key: "PWR-101",
+            title: "Unify rollback & risk model",
+            state: "in_progress" as const,
+            url: "https://linear.app/pwr/issue/PWR-101",
+            blockedBy: [],
+            pr: { number: 5083, state: "open" as const },
+          },
+          {
+            id: "iss-2",
+            key: "PWR-102",
+            title: "Add project scope popover",
+            state: "in_progress" as const,
+            url: "https://linear.app/pwr/issue/PWR-102",
+            blockedBy: [],
+          },
+          {
+            id: "iss-3",
+            key: "PWR-103",
+            title: "Next queued Linear item when WIP is full",
+            state: "todo" as const,
+            url: "https://linear.app/pwr/issue/PWR-103",
+            blockedBy: [],
+          },
+        ],
+      };
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject, docsProject]),
+      readFactoryProjectsBatch: vi.fn(async (req: { projects: Array<{ projectKey: string }> }) => (
+        req.projects.map((p) => ({
+          projectKey: p.projectKey,
+          ok: true as const,
+          projection: makeProjection(p.projectKey, p.projectKey === docsProject.key ? [docsPr] : [pwrPr]),
+        }))
+      )),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) => makeProjection(req.projectKey, req.projectKey === docsProject.key ? [docsPr] : [pwrPr])),
+      openFactoryThread: vi.fn(async () => {}),
+      factoryAutopilot: autopilot,
+      factoryDeliveryLoop,
+      listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+    });
+
+    render(<FactoryWindow />);
+
+    // 2 repos have visible PRs -> per-row repo pills ARE shown.
+    const rail = await screen.findByTestId("factory-queue-rail");
+    const pills = await within(rail).findAllByTestId("factory-repo-pill");
+    expect(pills.length).toBeGreaterThanOrEqual(2);
+
+    // Select PR #94 from docs.pwragent.ai, then open Autopilot drawer -> defaults to docs.pwragent.ai (fixes primaryProject split-brain!).
+    await act(async () => {
+      fireEvent.click(within(rail).getByRole("button", { name: /update Factory guide/i }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-autopilot-pill"));
+    });
+    const drawer = await screen.findByTestId("factory-local-autopilot");
+    expect(within(drawer).getByRole("combobox", { name: "Autopilot project" })).toHaveTextContent("docs.pwragent.ai");
+
+    // Flip Semi-auto -> immediately saves to profile for docs.pwragent.ai without TOML PR ceremony.
+    await act(async () => {
+      fireEvent.click(within(drawer).getByRole("radio", { name: "Semi-auto" }));
+    });
+    await waitFor(() => {
+      expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
+        action: "update_local_policy",
+        projectKey: docsProject.key,
+        patch: expect.objectContaining({ autopilotMode: "semi_auto" }),
+      }));
+    });
+    expect(await screen.findByText(/Saved to profile/)).toBeVisible();
+
+    // Open Backlog -> unified Delivery loop card is at the top with 2 of 2 in pipeline, and WIP-full Linear item shows Dispatch now.
+    await act(async () => {
+      fireEvent.click(within(drawer).getByRole("button", { name: "Backlog" }));
+    });
+    const loopCard = await screen.findByTestId("factory-delivery-loop");
+    expect(within(loopCard).getByText("2 of 2 in pipeline")).toBeVisible();
+    expect(screen.getByText("Loop picks this up when a WIP slot opens")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Dispatch now" })).toBeVisible();
+  });
+
+  it("handles review findings: mixed logic+docs low-risk label, GitHub-approval-only preset, no hardcoded PWR/LAB or 'this Mac', TOML preferred_backend, scoped Backlog/failures, and background PR jump", async () => {
+    const mixedLowRiskPr = makePr({
+      number: 601,
+      title: "chore: tiny helper and doc note",
+      activity: {
+        checks: "passed",
+        updatedAt: NOW - 10 * 60_000,
+        author: "huntharo",
+        files: [
+          { path: "packages/shared/src/tiny.ts", additions: 4, deletions: 2 },
+          { path: "docs/note.md", additions: 3, deletions: 0 },
+        ],
+        changedFiles: ["packages/shared/src/tiny.ts", "docs/note.md"],
+      },
+    });
+    const bgPipelinePr = makePr({
+      number: 777,
+      title: "feat: active background pipeline PR",
+      activity: {
+        checks: "pending",
+        updatedAt: NOW - 2 * 60_000,
+        author: "huntharo",
+        files: [{ path: "src/pipeline.ts", additions: 20, deletions: 5 }],
+        changedFiles: ["src/pipeline.ts"],
+      },
+      localState: {
+        threads: [{ threadRef: "pwragent://thread/t-777?backend=codex", running: true, snoozed: false, settled: false }],
+        agentRunning: true,
+        snoozed: false,
+        settled: false,
+        mergeable: "mergeable",
+      },
+    });
+    const docsSameNumberPr = makePr({
+      number: 777,
+      title: "docs: same PR number in second repo",
+      url: "https://github.com/pwrdrvr/docs.pwragent.ai/pull/777",
+      activity: {
+        checks: "failed",
+        updatedAt: NOW - 3 * 60_000,
+        author: "huntharo",
+        files: [{ path: "docs/index.md", additions: 5, deletions: 1 }],
+        changedFiles: ["docs/index.md"],
+      },
+    });
+
+    let pwrSnap = makeSnapshot(pwrAgntProject.key, "off");
+    const autopilot = vi.fn(async (req: { action: string; projectKey?: string; patch?: { autopilotMode?: "off" | "observe" | "semi_auto"; riskRouting?: { allowLowRiskFastPath?: boolean; allowGithubApprovedReady?: boolean }; reviewPolicy?: { maxRounds?: number }; preferredBackend?: string } }) => {
+      if (req.action === "update_local_policy" && req.patch) {
+        pwrSnap = {
+          ...pwrSnap,
+          policy: {
+            ...pwrSnap.policy,
+            autopilot: {
+              ...pwrSnap.policy.autopilot,
+              mode: req.patch.autopilotMode ?? pwrSnap.policy.autopilot.mode,
+            },
+            riskRouting: {
+              ...pwrSnap.policy.riskRouting,
+              ...req.patch.riskRouting,
+            },
+            review: {
+              ...pwrSnap.policy.review,
+              ...(req.patch.reviewPolicy?.maxRounds !== undefined ? { maxRounds: req.patch.reviewPolicy.maxRounds } : {}),
+            },
+            preferredBackend: req.patch.preferredBackend ?? pwrSnap.policy.preferredBackend,
+          },
+        };
+      }
+      return pwrSnap;
+    });
+
+    const deliveryLoopCommands: unknown[] = [];
+    let loopEnrolledState = false;
+    const factoryDeliveryLoop = vi.fn(async (req: { action: string; projectKey: string }) => {
+      deliveryLoopCommands.push(req);
+      if (req.action === "enroll") loopEnrolledState = true;
+      const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey);
+      return {
+        projectKey: req.projectKey,
+        linearConnected: true,
+        liveExecutionAvailable: true,
+        config: { ...baseCfg, enrolled: loopEnrolledState, linearTeamKey: undefined },
+        issues: [
+          {
+            id: "iss-bg",
+            key: "ENG-99",
+            title: "Active background pipeline issue",
+            state: "in_progress" as const,
+            url: "https://linear.app/eng/issue/ENG-99",
+            blockedBy: [],
+            pr: { number: 777, state: "open" as const },
+          },
+        ],
+      };
+    });
+
+    const thirdProject: FactoryProjectOption = {
+      key: "directory:/work/third",
+      label: "ThirdRepo",
+      path: "/work/third",
+      origin: { owner: "pwrdrvr", repository: "third" },
+      tracked: true,
+    };
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject, docsProject, thirdProject]),
+      readFactoryProjectsBatch: vi.fn(async (req: { projects: Array<{ projectKey: string }> }) => (
+        req.projects.map((p) => {
+          if (p.projectKey === thirdProject.key) {
+            return { projectKey: p.projectKey, ok: false as const, message: "ThirdRepo network failed" };
+          }
+          return {
+            projectKey: p.projectKey,
+            ok: true as const,
+            projection: makeProjection(p.projectKey, p.projectKey === docsProject.key ? [docsSameNumberPr] : [mixedLowRiskPr, bgPipelinePr]),
+          };
+        })
+      )),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) => makeProjection(req.projectKey, req.projectKey === docsProject.key ? [docsSameNumberPr] : [mixedLowRiskPr, bgPipelinePr])),
+      openFactoryThread: vi.fn(async () => {}),
+      factoryAutopilot: autopilot,
+      factoryDeliveryLoop,
+      listThreadTodos: vi.fn(async () => ({
+        todos: [
+          {
+            id: "todo-pwr",
+            backend: "codex" as const,
+            threadId: "t-1",
+            kind: "reminder" as const,
+            status: "open" as const,
+            title: "PwrAgnt backlog item",
+            sourceProject: { key: pwrAgntProject.key, label: pwrAgntProject.label, path: pwrAgntProject.path },
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+          {
+            id: "todo-third",
+            backend: "codex" as const,
+            threadId: "t-3",
+            kind: "reminder" as const,
+            status: "open" as const,
+            title: "ThirdRepo hidden backlog item",
+            sourceProject: { key: thirdProject.key, label: thirdProject.label, path: thirdProject.path },
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ],
+        mergeMethods: { defaultMethod: "squash" as const, byProject: {} },
+      })),
+    });
+
+    render(<FactoryWindow />);
+
+    // Finding #6: mixed logic+docs PR #601 is Ready (low_risk) and NEVER displays "Docs only".
+    await screen.findByText(/Low-risk diff · review not required/);
+    expect(screen.queryByText(/Docs only/i)).toBeNull();
+
+    // Finding #9: unchecking ThirdRepo hides its failure banner AND its Backlog to-do.
+    expect(screen.getByText(/ThirdRepo: could not read/)).toBeVisible();
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    const scopeMenu = await screen.findByTestId("factory-scope-menu");
+    await act(async () => { fireEvent.click(within(scopeMenu).getByRole("checkbox", { name: /^ThirdRepo/ })); });
+    expect(screen.queryByText(/ThirdRepo: could not read/)).toBeNull();
+
+    // Finding #1 & #7: Autopilot panel uses platform-neutral backend label, switching every -> github persists maxRounds: 0 and displays "GitHub approval only", and TOML export includes preferred_backend + max_rounds.
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-autopilot-pill")); });
+    const apPanel = await screen.findByTestId("factory-local-autopilot");
+    expect(within(apPanel).queryByText(/this Mac/)).toBeNull();
+    await act(async () => { fireEvent.click(within(apPanel).getByRole("combobox", { name: "Review policy" })); });
+    await act(async () => { fireEvent.click(await screen.findByRole("option", { name: "Managed review on every PR" })); });
+    await act(async () => { fireEvent.click(within(apPanel).getByRole("combobox", { name: "Review policy" })); });
+    await act(async () => { fireEvent.click(await screen.findByRole("option", { name: "GitHub approval only" })); });
+    expect(within(apPanel).getByRole("combobox", { name: "Review policy" })).toHaveTextContent("GitHub approval only");
+    expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
+      action: "update_local_policy",
+      patch: expect.objectContaining({ reviewPolicy: { maxRounds: 0 } }),
+    }));
+    const exportedToml = formatFactoryProjectTomlExport({
+      ...pwrSnap,
+      policy: { ...pwrSnap.policy, preferredBackend: "claude", review: { ...pwrSnap.policy.review, maxRounds: 0 } },
+    });
+    expect(exportedToml).toContain('preferred_backend = "claude"');
+    expect(exportedToml).toContain("max_rounds = 0");
+
+    // Finding #2 & #9: Backlog Delivery loop has NO hardcoded PWR/LAB and hides unchecked ThirdRepo to-do; enrolling without team key omits linearTeamKey.
+    await act(async () => { fireEvent.click(within(apPanel).getByRole("button", { name: "Backlog" })); });
+    const loopCard = await screen.findByTestId("factory-delivery-loop");
+    expect(within(loopCard).queryByText(/PwrAgent|PwrSuiteLab|PWR|LAB/)).toBeNull();
+    expect(screen.getByText("PwrAgnt backlog item")).toBeVisible();
+    expect(screen.queryByText("ThirdRepo hidden backlog item")).toBeNull();
+    await act(async () => { fireEvent.click(within(loopCard).getByRole("switch", { name: "Enrolled" })); });
+    expect(deliveryLoopCommands).toContainEqual({ action: "enroll", projectKey: pwrAgntProject.key });
+
+    // Finding #8: Clicking #777 in Delivery loop jumps to PwrAgnt's background PR #777 on Board (NOT docs.pwragent.ai's PR #777!).
+    const jumpBtn = await within(loopCard).findByRole("button", { name: "#777" });
+    await act(async () => { fireEvent.click(jumpBtn); });
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+    const boardDrawer = await screen.findByRole("complementary");
+    expect(within(boardDrawer).getByRole("heading", { name: /active background pipeline PR/i })).toBeVisible();
+  });
+});

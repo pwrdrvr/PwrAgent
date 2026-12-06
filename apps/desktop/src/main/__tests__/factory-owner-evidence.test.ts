@@ -147,6 +147,63 @@ it("lists a cold GitHub sidebar directory and tracks it with one operator comman
   }
 });
 
+it("inspects only the targeted project when toggling tracking across many sidebar directories", async () => {
+  const fixture = createTempStateDb("factory-track-scale-db-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const root = await mkdtemp(path.join(tmpdir(), "factory-track-target-"));
+  try {
+    const targetKey = `directory:${root}`;
+    await runGitCommand(root, ["init", "--template=", "-b", "main"]);
+    await runGitCommand(root, ["remote", "add", "origin", "https://github.com/pwrdrvr/Target.git"]);
+    const tracking: Record<string, boolean> = {};
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => ({ tracking }) } as never);
+    const otherDirs = Array.from({ length: 8 }, (_, idx) => ({
+      key: `directory:/tmp/other-sidebar-dir-${idx}`,
+      kind: "directory" as const,
+      label: `Other ${idx}`,
+      path: `/tmp/other-sidebar-dir-${idx}`,
+      launchpadPresent: false,
+      pinnedRootCount: 0,
+      unpinnedRootCount: 0,
+      counts: { total: 0, active: 0, unread: 0, review: 0 },
+    }));
+    vi.spyOn(navigationIndex, "readLocalNavigationDirectoryIndex").mockResolvedValue([
+      ...otherDirs,
+      {
+        key: targetKey,
+        kind: "directory",
+        label: "Target",
+        path: root,
+        launchpadPresent: false,
+        pinnedRootCount: 0,
+        unpinnedRootCount: 0,
+        counts: { total: 0, active: 0, unread: 0, review: 0 },
+      },
+    ]);
+    const writeConfigPatchTargeted = vi.fn(async (input: { factory: { projectTracking: { tracked: boolean } } }) => {
+      tracking[targetKey] = input.factory.projectTracking.tracked;
+    });
+    vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue({ writeConfigPatchTargeted } as never);
+
+    const gitSpy = vi.spyOn(gitExecutable, "runGitCommand");
+    try {
+      await appServerService.setFactoryProjectTracking(targetKey, true);
+      expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
+      expect(gitSpy).toHaveBeenCalledTimes(1);
+      expect(gitSpy.mock.calls[0]?.[0]).toBe(root);
+    } finally {
+      gitSpy.mockRestore();
+    }
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // A local pin survives a launchpad reset. The picker can offer that directory
 // for registration, while unattended Factory callers still require registration.
 it("keeps pinned local folders discoverable across launchpad and pin changes", async () => {

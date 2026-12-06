@@ -6271,7 +6271,169 @@ function extractThreadEntries(
     }
   }
 
-  return entries;
+  return reconcileSplitNativeReviewEntries(entries);
+}
+
+function isTerminalTurnMetadata(
+  turn: AppServerThreadTurnMetadata | undefined,
+): boolean {
+  return Boolean(
+    turn
+    && (turn.status === "completed"
+      || turn.status === "failed"
+      || turn.status === "cancelled"
+      || turn.status === "interrupted"
+      || typeof turn.completedAt === "number"
+      || typeof turn.durationMs === "number"),
+  );
+}
+
+/**
+ * Inline native Codex reviews split work onto a child turn (`rootTurnId`
+ * naming the outer review turn) and can emit the child turn before the outer
+ * review turn (or leave the child turn marked `in_progress` after the outer
+ * turn completes). Align child entries between `enteredReviewMode` and
+ * `exitedReviewMode` and settle still-running child metadata from the
+ * completed outer review turn in O(N).
+ */
+function reconcileSplitNativeReviewEntries(
+  entries: AppServerThreadEntry[],
+): AppServerThreadEntry[] {
+  const outerReviews = new Map<string, {
+    enteredIndex?: number;
+    exitedIndex?: number;
+    turn?: AppServerThreadTurnMetadata;
+  }>();
+
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.type !== "review" || !entry.turn?.id) {
+      continue;
+    }
+    const outerTurnId = entry.turn.id;
+    let info = outerReviews.get(outerTurnId);
+    if (!info) {
+      info = {};
+      outerReviews.set(outerTurnId, info);
+    }
+    const isStart = entry.displayText !== undefined && !entry.output;
+    if (isStart) {
+      if (info.enteredIndex === undefined) {
+        info.enteredIndex = index;
+      }
+    } else if (info.exitedIndex === undefined) {
+      info.exitedIndex = index;
+    }
+    if (!info.turn || isTerminalTurnMetadata(entry.turn)) {
+      info.turn = entry.turn;
+    }
+  }
+
+  if (outerReviews.size === 0) {
+    return entries;
+  }
+
+  let settledAny = false;
+  const repositionedRoots = new Set<string>();
+  const settledEntries = entries.map((entry, index): AppServerThreadEntry => {
+    const rootTurnId =
+      typeof entry.turn?.rootTurnId === "string"
+      && entry.turn.rootTurnId !== entry.turn.id
+        ? entry.turn.rootTurnId
+        : undefined;
+    if (!rootTurnId) {
+      return entry;
+    }
+    const outer = outerReviews.get(rootTurnId);
+    if (!outer) {
+      return entry;
+    }
+    if (
+      outer.enteredIndex !== undefined
+      && (index < outer.enteredIndex
+        || (outer.exitedIndex !== undefined && index > outer.exitedIndex))
+    ) {
+      repositionedRoots.add(rootTurnId);
+    }
+    if (
+      entry.turn
+      && outer.turn
+      && isTerminalTurnMetadata(outer.turn)
+      && !isTerminalTurnMetadata(entry.turn)
+    ) {
+      settledAny = true;
+      return {
+        ...entry,
+        turn: {
+          ...entry.turn,
+          ...(outer.turn.status ? { status: outer.turn.status } : {}),
+          ...(entry.turn.startedAt === undefined && outer.turn.startedAt !== undefined
+            ? { startedAt: outer.turn.startedAt }
+            : {}),
+          ...(outer.turn.completedAt !== undefined
+            ? { completedAt: outer.turn.completedAt }
+            : {}),
+          ...(outer.turn.durationMs !== undefined
+            ? { durationMs: outer.turn.durationMs }
+            : {}),
+        },
+      };
+    }
+    return entry;
+  });
+
+  if (repositionedRoots.size === 0) {
+    return settledAny ? settledEntries : entries;
+  }
+
+  const movedByRoot = new Map<string, AppServerThreadEntry[]>();
+  for (const entry of settledEntries) {
+    const rootTurnId =
+      typeof entry.turn?.rootTurnId === "string"
+      && entry.turn.rootTurnId !== entry.turn.id
+        ? entry.turn.rootTurnId
+        : undefined;
+    if (!rootTurnId || !repositionedRoots.has(rootTurnId)) {
+      continue;
+    }
+    let bucket = movedByRoot.get(rootTurnId);
+    if (!bucket) {
+      bucket = [];
+      movedByRoot.set(rootTurnId, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const enteredIndexToRoot = new Map<number, string>();
+  for (const rootTurnId of repositionedRoots) {
+    const enteredIndex = outerReviews.get(rootTurnId)?.enteredIndex;
+    if (enteredIndex !== undefined) {
+      enteredIndexToRoot.set(enteredIndex, rootTurnId);
+    }
+  }
+
+  const reordered: AppServerThreadEntry[] = [];
+  for (let index = 0; index < settledEntries.length; index += 1) {
+    const entry = settledEntries[index]!;
+    const rootTurnId =
+      typeof entry.turn?.rootTurnId === "string"
+      && entry.turn.rootTurnId !== entry.turn.id
+        ? entry.turn.rootTurnId
+        : undefined;
+    if (rootTurnId && repositionedRoots.has(rootTurnId)) {
+      continue;
+    }
+    reordered.push(entry);
+    const anchoredRoot = enteredIndexToRoot.get(index);
+    if (anchoredRoot) {
+      const moved = movedByRoot.get(anchoredRoot);
+      if (moved) {
+        reordered.push(...moved);
+      }
+    }
+  }
+
+  return reordered;
 }
 
 function extractReplayPagination(value: unknown): AppServerThreadReplayPagination {

@@ -13,12 +13,14 @@ export interface FactoryViewPreferences {
   homeView: FactoryHomeView;
   viewMode: FactoryViewMode;
   scope: "all" | string;
+  hideBotsByScope?: Record<string, boolean>;
 }
 
 export const DEFAULT_FACTORY_VIEW_PREFERENCES: FactoryViewPreferences = {
   homeView: "queue",
   viewMode: "kanban",
   scope: "all",
+  hideBotsByScope: {},
 };
 
 const STORAGE_KEY = "pwragent.factory.viewPreferences";
@@ -30,6 +32,7 @@ type StoredPreferences = Partial<{
   homeView: string;
   viewMode: string;
   scope: string;
+  hideBotsByScope: Record<string, unknown>;
   version: number;
 }>;
 
@@ -52,7 +55,15 @@ export function readFactoryViewPreferences(): FactoryViewPreferences {
     const scope = typeof parsed.scope === "string" && parsed.scope.trim().length > 0
       ? parsed.scope
       : DEFAULT_FACTORY_VIEW_PREFERENCES.scope;
-    return { homeView, viewMode, scope };
+    const hideBotsByScope: Record<string, boolean> = {};
+    if (parsed.hideBotsByScope && typeof parsed.hideBotsByScope === "object" && !Array.isArray(parsed.hideBotsByScope)) {
+      for (const [key, value] of Object.entries(parsed.hideBotsByScope)) {
+        if (typeof value === "boolean") hideBotsByScope[key] = value;
+      }
+    }
+    return Object.keys(hideBotsByScope).length > 0
+      ? { homeView, viewMode, scope, hideBotsByScope }
+      : { homeView, viewMode, scope };
   } catch {
     return DEFAULT_FACTORY_VIEW_PREFERENCES;
   }

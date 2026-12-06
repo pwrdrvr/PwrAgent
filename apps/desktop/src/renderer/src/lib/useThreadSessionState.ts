@@ -3512,7 +3512,15 @@ function readTrailingInProgressTurn(
     return undefined;
   }
 
-  const startedAtCandidates = turnEntries
+  const rootTurnId = turnEntries.find(
+    (entry) => typeof entry.turn?.rootTurnId === "string",
+  )?.turn?.rootTurnId;
+  const startedAtCandidates = entries
+    .filter(
+      (entry) =>
+        entry.turn?.id === trailingTurnId
+        || (typeof rootTurnId === "string" && entry.turn?.id === rootTurnId),
+    )
     .map((entry) => entry.turn?.startedAt)
     .filter((value): value is number => typeof value === "number");
   return {
@@ -7327,7 +7335,9 @@ export function useThreadSessionState(params: {
   const retainedRemoteKeysJson = JSON.stringify([...retainedRemoteKeys].sort());
   const previousRetainedRemoteKeysRef = useRef(new Set<string>());
   const staleThinkingLogKeysRef = useRef<Set<string>>(new Set());
-  const threadStatusSummarySeedRef = useRef<Record<string, string>>({});
+  const threadStatusSummarySeedRef = useRef<
+    Record<string, { activeTurnId?: string; seed: string; status: "active" | "inactive" }>
+  >({});
   // Tool item notifications can outlive turn/completed when a nested command
   // returns a running session. Keep this separate from transcript retention
   // so an observed thread can still show its live work in navigation.
@@ -8178,14 +8188,31 @@ export function useThreadSessionState(params: {
 
     if (thread.threadStatus === "active" || isInactiveThreadStatus(thread.threadStatus)) {
       const summarySeed = `${thread.threadStatus}:${thread.updatedAt ?? "unknown"}`;
-      if (threadStatusSummarySeedRef.current[threadKey] !== summarySeed) {
-        threadStatusSummarySeedRef.current[threadKey] = summarySeed;
+      const previousSummary = threadStatusSummarySeedRef.current[threadKey];
+      if (previousSummary?.seed !== summarySeed) {
         const backendReportedActive = thread.threadStatus === "active";
+        const currentActiveTurnId = sessionCache.get(threadKey)?.activeTurnId;
+        threadStatusSummarySeedRef.current[threadKey] = {
+          seed: summarySeed,
+          status: backendReportedActive ? "active" : "inactive",
+          ...(currentActiveTurnId ? { activeTurnId: currentActiveTurnId } : {}),
+        };
         updateSession(threadKey, (current) => {
           // Navigation is a bootstrap/recovery projection, not a new turn.
           // Metadata can advance updatedAt while its active flag still lags
-          // a terminal event already received by this session.
-          if (backendReportedActive && liveLifecycleVersionsRef.current.has(threadKey)) {
+          // either a terminal event or a live turn start already received by
+          // this session. Only an active -> idle navigation transition recorded
+          // for the same active turn may override a live-active session.
+          const navObservedCurrentTurnActive =
+            previousSummary?.status === "active"
+            && previousSummary.activeTurnId === current.activeTurnId;
+          if (
+            liveLifecycleVersionsRef.current.has(threadKey)
+            && (
+              backendReportedActive
+              || (current.backendReportedActive && !navObservedCurrentTurnActive)
+            )
+          ) {
             return current;
           }
           const shouldRecheckStaleThinking =
@@ -9236,6 +9263,33 @@ export function useThreadSessionState(params: {
 
         if (event.notification.method === "item/started") {
           const item = getNotificationItem(event.notification.params);
+          const startedItemTurnId =
+            typeof event.notification.params.turnId === "string"
+              ? event.notification.params.turnId
+              : undefined;
+          const isConsumedItemTurn = Boolean(
+            startedItemTurnId
+            && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${startedItemTurnId}`),
+          );
+          const sessionForStartedItem =
+            !isConsumedItemTurn && current.staleThinkingRecheckAt !== undefined
+              ? {
+                  ...current,
+                  backendReportedActive: true,
+                  lastTouchedAt: nextLastTouchedAt,
+                  staleThinkingRecheckAt: undefined,
+                }
+              : current;
+          const activeItemSession =
+            !isConsumedItemTurn
+            && !sessionForStartedItem.backendReportedActive
+            && Boolean(sessionForStartedItem.activeTurnId)
+              ? {
+                  ...sessionForStartedItem,
+                  backendReportedActive: true,
+                  lastTouchedAt: nextLastTouchedAt,
+                }
+              : sessionForStartedItem;
           if (item && item.type === "reasoning" && typeof item.id === "string" && item.id.trim()) {
             const turn = buildTurnMetadata({
               fallbackId:
@@ -9245,7 +9299,7 @@ export function useThreadSessionState(params: {
               fallbackStartedAt: current.activeTurnStartedAt,
               fallbackStatus: "in_progress",
             });
-            return upsertLiveReasoningEntry(current, {
+            return upsertLiveReasoningEntry(activeItemSession, {
               itemId: item.id.trim(),
               item,
               now: nextLastTouchedAt,
@@ -9255,7 +9309,7 @@ export function useThreadSessionState(params: {
           }
           const details = item ? buildLiveToolDetails(item, undefined, event.notification.method) : [];
           if (details.length === 0) {
-            return current;
+            return sessionForStartedItem;
           }
 
           const turn = buildTurnMetadata({
@@ -9266,7 +9320,7 @@ export function useThreadSessionState(params: {
             fallbackStartedAt: current.activeTurnStartedAt,
             fallbackStatus: "in_progress",
           });
-          return upsertLiveActivityEntry(current, {
+          return upsertLiveActivityEntry(activeItemSession, {
             details,
             now: nextLastTouchedAt,
             threadId: notificationThreadId,
@@ -9594,7 +9648,14 @@ export function useThreadSessionState(params: {
             !shouldAdoptStartedTurn(withRootTurn, turnId) &&
             !transientTurnYieldedToStartedTurn
           ) {
-            return withRootTurn;
+            return withRootTurn.staleThinkingRecheckAt !== undefined || !withRootTurn.backendReportedActive
+              ? {
+                  ...withRootTurn,
+                  backendReportedActive: true,
+                  lastTouchedAt: nextLastTouchedAt,
+                  staleThinkingRecheckAt: undefined,
+                }
+              : withRootTurn;
           }
 
           return {
@@ -9611,6 +9672,7 @@ export function useThreadSessionState(params: {
             expectOwnUpdate: true,
             interacted: retainTranscript || withRootTurn.interacted,
             lastTouchedAt: nextLastTouchedAt,
+            staleThinkingRecheckAt: undefined,
           };
         }
 
@@ -10437,6 +10499,7 @@ export function useThreadSessionState(params: {
               ...current,
               backendReportedActive: true,
               lastTouchedAt: nextLastTouchedAt,
+              staleThinkingRecheckAt: undefined,
             };
           }
 

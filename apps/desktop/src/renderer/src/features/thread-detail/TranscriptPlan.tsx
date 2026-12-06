@@ -6,6 +6,7 @@ import type {
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { ThreadMarkdown } from "./ThreadMarkdown";
+import { TranscriptTime } from "./TranscriptTime";
 
 type TranscriptPlanProps = {
   applications?: DesktopApplicationsSnapshot;
@@ -49,14 +50,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
           ) : null}
         </div>
         {props.entry.createdAt ? (
-          <time className="transcript-message__time">
-            {new Intl.DateTimeFormat(undefined, {
-              month: "short",
-              day: "numeric",
-              hour: "numeric",
-              minute: "2-digit"
-            }).format(props.entry.createdAt)}
-          </time>
+          <TranscriptTime className="transcript-message__time" timestamp={props.entry.createdAt} />
         ) : null}
       </header>
 
