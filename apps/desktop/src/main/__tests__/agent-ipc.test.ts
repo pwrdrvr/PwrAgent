@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import type { AppServerThreadPlanStep } from "@pwragent/shared/contracts/normalized-app-server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentEvent,
@@ -1351,6 +1353,46 @@ describe("agent ipc", () => {
     } finally {
       disposeAgentIpcHandlers();
     }
+  });
+
+  it("starts a new plan baseline for a late window and for each reloaded document", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers, broadcastAgentEvent } = createAgentIpcHarness();
+    const { AGENT_EVENT_CHANNEL, AGENT_PLAN_STREAM_CHANNEL } = await import("../../shared/ipc");
+    const { markPlanSteps } = await import("@pwragent/shared/plan-step-stream");
+    const contents = Object.assign(new EventEmitter(), { id: 1, send: vi.fn(), mainFrame: {} });
+    const legacy = { id: 3, send: vi.fn() };
+    channelSubscribers = [contents, legacy];
+    registerAgentIpcHandlers();
+    const configure = handlers.get(AGENT_PLAN_STREAM_CHANNEL)!;
+    const source = { sender: contents, senderFrame: contents.mainFrame };
+    let steps: AppServerThreadPlanStep[] = [];
+    const append = (step: string) => {
+      const previous = steps;
+      steps = [...previous, { step, status: "pending" }];
+      markPlanSteps(steps, previous, { index: previous.length, remove: 0 });
+      const event: AgentEvent = { backend: "claude", notification: { method: "turn/plan/updated",
+        params: { threadId: "thread", turnId: "turn", plan: { steps } } } };
+      broadcastAgentEvent(event);
+      expect(legacy.send).toHaveBeenLastCalledWith(AGENT_EVENT_CHANNEL, event);
+      return contents.send.mock.lastCall!;
+    };
+    try {
+      expect(append("one")).toHaveLength(2);
+      await configure(source, "doc1", true);
+      expect(append("two")[1].notification.params.plan.steps).toEqual(steps);
+      expect(append("three")[1].planSplice).toMatchObject({ index: 2 });
+      contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      expect(append("four")).toHaveLength(2);
+      await configure(source, "doc2", true);
+      await configure(source, "doc1", false);
+      const reloaded = append("five");
+      expect(reloaded[1].notification.params.plan.steps).toEqual(steps);
+      expect(reloaded[2]).toBe("doc2");
+      expect(append("six")[1].planSplice).toMatchObject({ index: 5 });
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+    expect(handlers.has(AGENT_PLAN_STREAM_CHANNEL)).toBe(false);
   });
 
   it("registers backend and agent handlers and broadcasts backend-tagged events", async () => {

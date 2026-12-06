@@ -1,3 +1,4 @@
+import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
 import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
@@ -4051,6 +4052,15 @@ export class ClaudeBackend {
       turn.savedEntries.set(id, claudeSavedEntryVersion(entry));
     } else {
       await this.appendTurnEntries(threadId, turn, [entry]);
+    }
+    if (claudeChecklist) {
+      if (nativePlan && delta) {
+        const append = plan.steps.length > nativePlan.steps.length;
+        const index = append ? nativePlan.steps.length : nativePlan.claudeChecklist.taskIds.indexOf(delta.taskId);
+        markPlanSteps(plan.steps, nativePlan.steps, { index, remove: append ? 0 : 1 });
+      } else {
+        markPlanSteps(plan.steps);
+      }
     }
     await this.emit({ method: "turn/plan/updated", params: { threadId, turnId: turn.turnId, plan: { steps: plan.steps } } });
   }

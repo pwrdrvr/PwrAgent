@@ -1,3 +1,5 @@
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
   FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
@@ -2407,6 +2409,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     detail?: Record<string, unknown>,
   ) => void;
   reportRendererError?: (report: RendererErrorReport) => Promise<void>;
+  onAgentEventFrame?: (callback: (frame: PlanStreamFrame) => void) => () => void;
   onAgentEvent?: (callback: (event: AgentEvent) => void) => () => void;
   onPrAutoDispatchBudgetChanged?: (
     callback: (status: PrAutoDispatchBudgetStatus) => void,
@@ -2687,10 +2690,14 @@ const filledDesktopApis = new WeakMap<DesktopApi, DesktopApi>();
  * this window gets rows already filled in from that block. The filled rows
  * share the block's values, so they cost the window no copies.
  */
-function withFilledNavigationPages(api: DesktopApi): DesktopApi {
+function withExpandedTransportData(api: DesktopApi): DesktopApi {
   let filled = filledDesktopApis.get(api);
   if (!filled) {
+    // Expand plan changes after the context bridge and share the result across window listeners.
+    const subscribeFrames = api.onAgentEventFrame;
+    const subscribeEvents = subscribeFrames && subscribeToDecodedAgentEvents(subscribeFrames);
     const member = (key: string | symbol): unknown => {
+      if (key === "onAgentEvent" && subscribeEvents) return subscribeEvents;
       const value: unknown = Reflect.get(api, key);
       return key === "getNavigationQueryPage" && typeof value === "function"
         ? filledNavigationRead(value as NavigationPageRead) : value;
@@ -2736,7 +2743,7 @@ function filledNavigationRead(read: NavigationPageRead): NavigationPageRead {
 
 export function getDesktopApi(): DesktopApi | undefined {
   const api = (window as Window & { pwragent?: DesktopApi }).pwragent;
-  return api && withFilledNavigationPages(api);
+  return api && withExpandedTransportData(api);
 }
 
 export function useDesktopApi(): DesktopApi | undefined {

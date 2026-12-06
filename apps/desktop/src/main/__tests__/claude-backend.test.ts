@@ -15,6 +15,11 @@ import {
   CLAUDE_SESSION_STILL_PRESENT_MESSAGE, ClaudeBackend, ClaudeTurnActiveError,
   type ClaudeBackendOptions,
 } from "../claude/claude-backend";
+import type { WebContents } from "electron";
+import { subscribeToAgentEventFrames, subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { FederationAccountingStream } from "../federation/federation-event-stream";
+import { deliverRendererAgentEvent, forgetRendererAgentEvents, startRendererPlanStream } from "../shell/renderer-agent-event-delivery";
 import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
 import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
@@ -5289,7 +5294,7 @@ describe("Claude transcript fidelity", () => {
       .toMatchObject([{ steps: [] }]);
   });
 
-  it("bounds cumulative checklist replay bytes per create and recovers every task", async () => {
+  it("bounds cumulative checklist bytes through replay, Federation, IPC and the context bridge", async () => {
     const count = 40;
     const stringify = JSON.stringify;
     let serializedSteps = 0;
@@ -5317,6 +5322,47 @@ describe("Claude transcript fidelity", () => {
     const steps = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
       ? (notification.params.plan as { steps: object[] }).steps : []);
     expect(new Set(steps).size).toBe(count);
+    const sender = new FederationAccountingStream();
+    const receiver = new FederationAccountingStream();
+    let wireBytes = 0;
+    let ipcBytes = 0;
+    let bridgeBytes = 0;
+    let sequence = 0;
+    let deliver!: (frame: PlanStreamFrame) => void;
+    const preload = subscribeToDecodedAgentEvents((listener) => {
+      deliver = listener;
+      return () => undefined;
+    });
+    const frames = subscribeToAgentEventFrames(preload);
+    const renderer = subscribeToDecodedAgentEvents((listener) => frames((frame) => {
+      const serialized = JSON.stringify(frame);
+      bridgeBytes += Buffer.byteLength(serialized);
+      listener(JSON.parse(serialized));
+    }));
+    let rendered: AgentEvent | undefined;
+    const unsubscribe = renderer((event) => { rendered = event; });
+    const contents = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      send: (_channel: string, frame: PlanStreamFrame, generation: string) => {
+        expect(generation).toBe("document");
+        ipcBytes += Buffer.byteLength(JSON.stringify([frame, generation]));
+        deliver(structuredClone(frame));
+      },
+    }) as unknown as WebContents;
+    startRendererPlanStream(contents, "document");
+    onTestFinished(() => { unsubscribe(); forgetRendererAgentEvents(contents); });
+    for (const event of f.events.filter(({ notification }) => notification.method === "turn/plan/updated")) {
+      const wire = JSON.stringify(sender.encode(event, { epoch: "tasks", sequence: ++sequence }, true));
+      wireBytes += Buffer.byteLength(wire);
+      const remote = receiver.decode(JSON.parse(wire));
+      expect(remote).toEqual(event);
+      deliverRendererAgentEvent(contents, remote!, true);
+      expect(rendered).toEqual(event);
+    }
+    expect(sequence).toBe(count);
+    expect(wireBytes).toBeLessThan(500 * count);
+    expect(ipcBytes).toBeLessThan(500 * count);
+    expect(bridgeBytes).toBeLessThan(500 * count);
     const cold = new ClaudeSessionStore(f.root);
     expect((await cold.entries(threadId)).find((entry) => entry.type === "plan")?.steps)
       .toEqual(Array.from({ length: count }, (_, i) => ({ step: `Task ${i}`, status: "pending" })));

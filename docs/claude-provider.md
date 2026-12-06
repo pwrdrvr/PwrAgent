@@ -105,6 +105,12 @@ subject, so the next list supplies it. PwrAgent keeps task IDs in its transcript
 to match later updates when a thread resumes. Background tasks use their own
 CLI lifecycle notifications. Other tools keep a generic row with their input.
 
+Desktop windows and Federation viewers that advertise incremental plan support
+receive a full checklist on their first update. Subsequent single-task changes
+carry the changed row or deletion index. A replaced list, a new subscription
+or a missing baseline starts with a full checklist again. The renderer and
+in-process consumers receive the complete ordered plan after each update.
+
 Compaction is its own row with Claude's token counts and emits
 `thread/compacted`, the boundary Token Miser replay accounting uses.
 `/compact` itself runs in the CLI as a prompt. A model refusal is kept as a
