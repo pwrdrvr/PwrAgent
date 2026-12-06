@@ -1,10 +1,14 @@
-import { useEffect, useState, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadMaintenanceRunItem } from "@pwragent/shared/thread-maintenance";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import { CloseIcon, MinimizeIcon } from "../../icons";
 import { archiveCleanupSlotRows } from "../../lib/archive-cleanup-notice";
 import { copyText } from "../../lib/copy-text";
+import type { DesktopApi } from "../../lib/desktop-api";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { readRendererFederationTarget } from "../../lib/federation-window";
 import { ArchiveCleanupProgressBody } from "../notifications/ArchiveCleanupProgressBody";
 import {
   ARCHIVE_SETTLED_AGE_OPTIONS,
@@ -12,7 +16,15 @@ import {
 } from "../navigation/archive-settled";
 import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
 import { formatRelativeTime } from "../navigation/thread-time";
-import { archiveSettledRunText, groupOutcomes, type ArchiveSettledOutcome, type ArchiveSettledRunView } from "./archive-settled-run";
+import {
+  archiveSettledRunText,
+  groupOutcomes,
+  outcomeAsMaintenanceItem,
+  type ArchiveSettledOutcome,
+  type ArchiveSettledOutcomeGroup,
+  type ArchiveSettledRunView,
+} from "./archive-settled-run";
+import { itemAfterUnlockAndRemove, offersUnlockAndRemove, outcomeText } from "./thread-maintenance-run-items";
 import type { ThreadMaintenanceSessionStatus } from "./thread-maintenance-session";
 import {
   selectedTotals,
@@ -103,6 +115,7 @@ export function useArchiveSettledView(props: {
   directories: readonly ArchiveSettledDirectory[];
   defaultProject?: ArchiveSettledDirectory;
   cleanup?: ArchiveSettledCleanup;
+  desktopApi?: Pick<DesktopApi, "removeLockedThreadWorktrees">;
   onClose: () => void;
   onMinimize?: () => void;
   onExpand?: () => void;
@@ -113,6 +126,12 @@ export function useArchiveSettledView(props: {
   const [planAge, setPlanAge] = useState<ArchiveSettledAgeOptionId>("3d");
   const [planProject, setPlanProject] = useState<string>(props.defaultProject?.key ?? ALL_PROJECTS);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const unlock = useArchiveSettledUnlock(
+    state.phase === "running" ? state.run : undefined,
+    props.desktopApi,
+    controller.startUnlock,
+    controller.recordUnlock,
+  );
   const toggleExpanded = (key: string) => setExpanded((current) => {
     const next = new Set(current);
     if (!next.delete(key)) next.add(key);
@@ -283,7 +302,7 @@ export function useArchiveSettledView(props: {
               rows={rows} minimized={run.finished} />
           </div>
         </div>
-        <Outcomes run={run} onOpenThread={props.onOpenThread} />
+        <Outcomes run={run} onOpenThread={props.onOpenThread} unlock={unlock} />
       </div>
     ),
     foot: (
@@ -394,9 +413,133 @@ function ProjectGroup(props: {
   );
 }
 
+/**
+ * Unlock and Remove for worktrees an Archive Settled run kept because someone
+ * else's Git lock holds them. The approval is the lock text the row shows;
+ * the owner keeps the worktree if the lock says anything else by then.
+ */
+type ArchiveSettledUnlock = {
+  available: boolean;
+  isPending: (order: number) => boolean;
+  itemFor: (outcome: ArchiveSettledOutcome) => {
+    current: ThreadMaintenanceRunItem;
+    resolved?: ThreadMaintenanceRunItem;
+  };
+  start: (
+    outcome: ArchiveSettledOutcome,
+    current: ThreadMaintenanceRunItem & { lockReason: string; backend: string; threadId: string; path: string },
+  ) => void;
+};
+
+/** Prefer a completed removal, then the newer result, then the ledger's row. */
+function newerUnlockItem(
+  ledger: ThreadMaintenanceRunItem | undefined,
+  local: ThreadMaintenanceRunItem | undefined,
+): ThreadMaintenanceRunItem | undefined {
+  if (!ledger) return local;
+  if (!local) return ledger;
+  if (ledger.status === "done") return ledger;
+  if (local.status === "done") return local;
+  return (local.finishedOrder ?? 0) > (ledger.finishedOrder ?? 0) ? local : ledger;
+}
+
+function useArchiveSettledUnlock(
+  run: ArchiveSettledRunView | undefined,
+  api: Pick<DesktopApi, "removeLockedThreadWorktrees"> | undefined,
+  startUnlock?: ArchiveSettledController["startUnlock"],
+  recordUnlock?: ArchiveSettledController["recordUnlock"],
+): ArchiveSettledUnlock {
+  const runGroups = run?.allGroups;
+  const runGroupsRef = useRef(runGroups);
+  runGroupsRef.current = runGroups;
+  // Mutable refs + a version tick keep updates O(1) with no Map/Set cloning,
+  // and guard synchronously against same-tick double-clicks before commit.
+  const localRef = useRef<{
+    groups: readonly ArchiveSettledOutcomeGroup[] | undefined;
+    rows: Map<number, ThreadMaintenanceRunItem>;
+    pending: Set<number>;
+  }>({ groups: runGroups, rows: new Map(), pending: new Set() });
+  if (localRef.current.groups !== runGroups) {
+    localRef.current = { groups: runGroups, rows: new Map(), pending: new Set() };
+  }
+  const [localVersion, setLocalVersion] = useState(0);
+
+  const runUnlocked = run?.unlocked;
+  const runUnlocking = run?.unlocking;
+  const remove = api?.removeLockedThreadWorktrees;
+
+  const isPending = useCallback<ArchiveSettledUnlock["isPending"]>((order) => {
+    void localVersion;
+    return Boolean(runUnlocking?.has(order))
+      || (localRef.current.groups === runGroups && localRef.current.pending.has(order));
+  }, [localVersion, runGroups, runUnlocking]);
+
+  const itemFor = useCallback<ArchiveSettledUnlock["itemFor"]>((outcome) => {
+    void localVersion;
+    const local = localRef.current.groups === runGroups ? localRef.current.rows.get(outcome.order) : undefined;
+    const resolved = newerUnlockItem(runUnlocked?.get(outcome.order), local);
+    return resolved ? { current: resolved, resolved } : { current: outcomeAsMaintenanceItem(outcome) };
+  }, [localVersion, runGroups, runUnlocked]);
+
+  const start = useCallback<ArchiveSettledUnlock["start"]>((outcome, current) => {
+    if (!remove || !runGroups) return;
+    if (runUnlocking?.has(outcome.order)) return;
+    const local = localRef.current.groups === runGroups ? localRef.current : undefined;
+    if (local?.pending.has(outcome.order)) return;
+    if (newerUnlockItem(runUnlocked?.get(outcome.order), local?.rows.get(outcome.order))?.status === "done") return;
+    if (startUnlock && !startUnlock(outcome.order, runGroups)) return;
+    if (localRef.current.groups !== runGroups) {
+      localRef.current = { groups: runGroups, rows: new Map(), pending: new Set() };
+    }
+    const localState = localRef.current;
+    localState.pending.add(outcome.order);
+    setLocalVersion((version) => version + 1);
+    const federationTarget = outcome.federationTarget ?? readRendererFederationTarget();
+    let call: Promise<Awaited<ReturnType<typeof remove>>>;
+    try {
+      call = Promise.resolve(remove({
+        ...(federationTarget ? { federationTarget } : {}),
+        worktrees: [{
+          backend: current.backend as AppServerBackendKind,
+          threadId: current.threadId,
+          worktreePath: current.path,
+          approvedLockReason: current.lockReason,
+        }],
+      }));
+    } catch (error) {
+      call = Promise.reject(error);
+    }
+    void call
+      .then(
+        ({ results: replies }) => replies[0] ?? { status: "error" as const, message: "No result came back." },
+        (error: unknown) => ({
+          status: "error" as const,
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      )
+      .then((response) => {
+        const nextOrder = (current.finishedOrder ?? 0) + 1;
+        const nextItem = itemAfterUnlockAndRemove(current, response, nextOrder, Date.now());
+        localState.pending.delete(outcome.order);
+        if (localState.rows.get(outcome.order)?.status !== "done") {
+          localState.rows.set(outcome.order, nextItem);
+        }
+        recordUnlock?.(outcome.order, nextItem, runGroups);
+        if (runGroupsRef.current !== runGroups) return;
+        setLocalVersion((version) => version + 1);
+      });
+  }, [recordUnlock, remove, runGroups, runUnlocked, runUnlocking, startUnlock]);
+
+  return { available: Boolean(remove) && Boolean(run?.finished), isPending, itemFor, start };
+}
+
 /** Kept and failed threads, grouped by reason, closed until opened. A count
  * goes up as results arrive; nothing else moves. */
-function Outcomes(props: { run: ArchiveSettledRunView; onOpenThread?: (thread: { backend: string; threadId: string }) => void }) {
+function Outcomes(props: {
+  run: ArchiveSettledRunView;
+  onOpenThread?: (thread: { backend: string; threadId: string }) => void;
+  unlock?: ArchiveSettledUnlock;
+}) {
   const groups = [...groupOutcomes(props.run, "failed"), ...groupOutcomes(props.run, "kept")];
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   if (!groups.length && !props.run.notArchived && !props.run.otherGroups.groups) return null;
@@ -416,7 +559,7 @@ function Outcomes(props: { run: ArchiveSettledRunView; onOpenThread?: (thread: {
               <span aria-hidden="true" className={`archive-settled__caret${isOpen ? " is-open" : ""}`} />
               <span aria-hidden="true" className={`archive-settled__dot is-${group.kind}`} />
               <b>{group.kind === "kept" ? "Worktree kept" : "Not archived"}</b>
-              <span className="archive-settled__outcome-reason">{group.reason}</span>
+              <span className="archive-settled__outcome-reason" title={group.reason}>{group.reason}</span>
               <span className="archive-settled__outcome-count">{group.count}</span>
             </button>
             {isOpen ? (
@@ -425,7 +568,7 @@ function Outcomes(props: { run: ArchiveSettledRunView; onOpenThread?: (thread: {
                     bounded number of rows; Copy details lists them all. */}
                 {group.items.slice(0, Math.min(group.count, OUTCOME_ROWS)).map((item) => (
                   // A thread with several kept worktrees has several rows.
-                  <OutcomeRow key={item.order} item={item} onOpenThread={props.onOpenThread} />
+                  <OutcomeRow key={item.order} item={item} onOpenThread={props.onOpenThread} unlock={props.unlock} />
                 ))}
                 {group.count > OUTCOME_ROWS ? (
                   <li className="archive-settled__item archive-settled__more">
@@ -465,14 +608,50 @@ function Outcomes(props: { run: ArchiveSettledRunView; onOpenThread?: (thread: {
   );
 }
 
-function OutcomeRow(props: { item: ArchiveSettledOutcome; onOpenThread?: (thread: { backend: string; threadId: string }) => void }) {
-  const { item, onOpenThread } = props;
+function OutcomeRow(props: {
+  item: ArchiveSettledOutcome;
+  onOpenThread?: (thread: { backend: string; threadId: string }) => void;
+  unlock?: ArchiveSettledUnlock;
+}) {
+  const { item, onOpenThread, unlock } = props;
+  const { current, resolved } = unlock
+    ? unlock.itemFor(item)
+    : { current: outcomeAsMaintenanceItem(item), resolved: undefined };
+  const unlockable = unlock?.available && offersUnlockAndRemove(current) ? current : undefined;
+  const unlocking = unlockable ? unlock!.isPending(item.order) : false;
+  const showPath = Boolean(item.worktreePath && (item.locked || resolved));
   return (
     <li className="archive-settled__item" title={item.worktreePath}>
-      <span className="archive-settled__item-title">{item.title}</span>
-      {onOpenThread && item.backend ? (
-        <button className="archive-settled__open" type="button" aria-label={`Open thread ${item.title}`}
-          onClick={() => onOpenThread({ backend: item.backend, threadId: item.threadId })}>Open</button>
+      <div className="archive-settled__item-text">
+        <span className="archive-settled__item-title">{item.title}</span>
+        {resolved ? (
+          <p className={`archive-settled__item-outcome is-${resolved.status}`}>
+            <b>{outcomeText(resolved)}</b>{resolved.detail ? ` · ${resolved.detail}` : ""}
+          </p>
+        ) : null}
+        {showPath ? <p className="thread-maintenance__path">{item.worktreePath}</p> : null}
+        {resolved?.status === "kept" && resolved.lockReason !== undefined ? (
+          <p className="archive-settled__item-outcome">
+            {resolved.lockReason
+              ? <>Git has it locked: <span className="thread-maintenance__mono">{resolved.lockReason}</span></>
+              : "Git has it locked, with no reason given."}
+          </p>
+        ) : null}
+      </div>
+      {unlockable || (onOpenThread && item.backend) ? (
+        <span className="archive-settled__item-actions">
+          {unlockable ? (
+            <button className="button button--ghost thread-maintenance__button archive-settled__unlock" type="button"
+              disabled={unlocking} aria-label={`Unlock and remove ${item.title}`}
+              onClick={() => unlock!.start(item, unlockable)}>
+              {unlocking ? "Removing…" : "Unlock and Remove"}
+            </button>
+          ) : null}
+          {onOpenThread && item.backend ? (
+            <button className="archive-settled__open" type="button" aria-label={`Open thread ${item.title}`}
+              onClick={() => onOpenThread({ backend: item.backend, threadId: item.threadId })}>Open</button>
+          ) : null}
+        </span>
       ) : null}
     </li>
   );
@@ -492,6 +671,7 @@ export function ArchiveSettledFrame(props: {
   directories: readonly ArchiveSettledDirectory[];
   defaultProject?: ArchiveSettledDirectory;
   cleanup?: ArchiveSettledCleanup;
+  desktopApi?: Pick<DesktopApi, "removeLockedThreadWorktrees">;
   onClose: () => void;
   onMinimize?: () => void;
   onExpand?: () => void;
