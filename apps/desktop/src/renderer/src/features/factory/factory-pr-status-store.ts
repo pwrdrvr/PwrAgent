@@ -5,18 +5,23 @@ const LIVE_CACHE_LIMIT = 512;
 
 type LiveEntry = { pr: PrSummary; observedAt: number };
 type BoardEntry = { summary: PrSummary; observedAt: number };
+type SurfaceState = { live: LiveEntry; liveWinsOverBoard: boolean };
 
-function isTerminal(pr: PrSummary): boolean {
-  return pr.lifecycleState === "merged" || pr.lifecycleState === "closed";
+function isMerged(pr: PrSummary): boolean {
+  return pr.lifecycleState === "merged";
 }
 
-function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number): void {
+function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number): K | undefined {
   map.delete(key);
   map.set(key, value);
   if (map.size > capacity) {
     const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
+    if (oldest !== undefined) {
+      map.delete(oldest);
+      return oldest;
+    }
   }
+  return undefined;
 }
 
 /**
@@ -37,6 +42,7 @@ export class FactoryPrStatusStore {
   private readonly board = new Map<string, BoardEntry>();
   private readonly live = new Map<string, LiveEntry>();
   private readonly snapshots = new Map<string, PrSummary>();
+  private readonly surfaceStates = new Map<string, SurfaceState>();
   private readonly listeners = new Map<string, Set<() => void>>();
 
   subscribe(key: string, listener: () => void): () => void {
@@ -60,6 +66,17 @@ export class FactoryPrStatusStore {
     return this.live.get(key);
   }
 
+  /**
+   * Snapshot token for board-backed chips that pass a `summary` prop without an
+   * explicit `observedAt`. Remains `undefined` when no live push exists for `key`
+   * (preserving O(0) renders across board refreshes) and changes identity whenever
+   * either the live entry or the board's `observedAt` changes so `useSyncExternalStore`
+   * re-renders after a fresher board refresh supersedes an older live push.
+   */
+  getSurfaceState(key: string): SurfaceState | undefined {
+    return this.surfaceStates.get(key);
+  }
+
   getBoardObservedAt(key: string): number {
     return this.board.get(key)?.observedAt ?? 0;
   }
@@ -68,11 +85,20 @@ export class FactoryPrStatusStore {
    * Reconcile a surface-owned `PrSummary` (board row, drawer evidence, delivery
    * loop) with any fresher live `pullRequest/status/updated` observation for
    * the same PR, without letting an older board entry override the surface.
+   *
+   * Callers with an independent read timestamp (e.g. Delivery Loop ticks) pass
+   * `surfaceObservedAt`. If omitted for a PR absent from `board`, an older live
+   * entry cannot overwrite the surface unless the live entry is irreversibly merged.
    */
-  resolveSurfaceSummary(key: string, surfaceSummary: PrSummary): PrSummary {
+  resolveSurfaceSummary(key: string, surfaceSummary: PrSummary, surfaceObservedAt?: number): PrSummary {
     const liveEntry = this.live.get(key);
     if (!liveEntry) return surfaceSummary;
-    const baseObservedAt = this.board.get(key)?.observedAt ?? 0;
+    const boardEntry = this.board.get(key);
+    const baseObservedAt = surfaceObservedAt !== undefined
+      ? surfaceObservedAt
+      : boardEntry !== undefined
+        ? boardEntry.observedAt
+        : liveEntry.observedAt + 1;
     return mergeFactoryPrSummary(surfaceSummary, liveEntry.pr, {
       baseObservedAt,
       liveObservedAt: liveEntry.observedAt,
@@ -81,7 +107,7 @@ export class FactoryPrStatusStore {
 
   /**
    * Apply the latest board PR summaries. Only keys whose effective snapshot
-   * changed by value are notified.
+   * or live-reconciliation timestamp changed are notified.
    */
   updateBoard(
     entries: ReadonlyMap<string, PrSummary>,
@@ -120,17 +146,19 @@ export class FactoryPrStatusStore {
       if (!key) continue;
       const existing = this.live.get(key);
       if (existing) {
-        if (isTerminal(existing.pr) && !isTerminal(pr)) continue;
-        if (existing.observedAt > observedAt && !isTerminal(pr)) continue;
+        if (isMerged(existing.pr) && !isMerged(pr)) continue;
+        if (existing.observedAt > observedAt && (!isMerged(pr) || isMerged(existing.pr))) continue;
         if (sameFactoryPrSummary(existing.pr, pr)) {
           if (observedAt > existing.observedAt) {
-            putBounded(this.live, key, { pr: existing.pr, observedAt }, LIVE_CACHE_LIMIT);
-            if (this.board.has(key)) this.recompute(key);
+            const evicted = putBounded(this.live, key, { pr: existing.pr, observedAt }, LIVE_CACHE_LIMIT);
+            if (evicted !== undefined) this.recompute(evicted);
+            this.recompute(key);
           }
           continue;
         }
       }
-      putBounded(this.live, key, { pr, observedAt }, LIVE_CACHE_LIMIT);
+      const evicted = putBounded(this.live, key, { pr, observedAt }, LIVE_CACHE_LIMIT);
+      if (evicted !== undefined) this.recompute(evicted);
       this.recompute(key);
     }
   }
@@ -146,13 +174,31 @@ export class FactoryPrStatusStore {
       : boardEntry?.summary ?? liveEntry?.pr;
 
     const prev = this.snapshots.get(key);
-    if (sameFactoryPrSummary(prev, next)) {
-      return;
+    const snapshotChanged = !sameFactoryPrSummary(prev, next);
+    if (snapshotChanged) {
+      if (next) {
+        this.snapshots.set(key, next);
+      } else {
+        this.snapshots.delete(key);
+      }
     }
-    if (next) {
-      this.snapshots.set(key, next);
-    } else {
-      this.snapshots.delete(key);
+
+    const prevSurface = this.surfaceStates.get(key);
+    const nextSurface: SurfaceState | undefined = liveEntry
+      ? { live: liveEntry, liveWinsOverBoard: boardEntry !== undefined && liveEntry.observedAt >= boardEntry.observedAt }
+      : undefined;
+    const surfaceChanged = prevSurface?.live !== nextSurface?.live
+      || prevSurface?.liveWinsOverBoard !== nextSurface?.liveWinsOverBoard;
+    if (surfaceChanged) {
+      if (nextSurface) {
+        this.surfaceStates.set(key, nextSurface);
+      } else {
+        this.surfaceStates.delete(key);
+      }
+    }
+
+    if (!snapshotChanged && !surfaceChanged) {
+      return;
     }
     const set = this.listeners.get(key);
     if (!set) return;

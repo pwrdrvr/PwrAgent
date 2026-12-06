@@ -3591,14 +3591,21 @@ it("keeps PR chips green on inconclusive selected evidence and applies live pull
     truncated: false,
     pullRequests: [pr4480],
   };
+  let inventoryObservedAt = observedAt;
+  let currentPr4480: FactoryProjectProjection["pullRequests"][number] = pr4480;
   const readFactoryProject = vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => {
-    if (!request.selection) return baseProjection;
-    return {
+    const projection: FactoryProjectProjection = {
       ...baseProjection,
+      authority: { source: "local_owner_github", observedAt: inventoryObservedAt },
+      pullRequests: [currentPr4480],
+    };
+    if (!request.selection) return projection;
+    return {
+      ...projection,
       selected: {
         kind: "observed",
         evidence: {
-          pullRequest: pr4480,
+          pullRequest: currentPr4480,
           revision: { headOid, baseOid },
           revisionState: "current",
           ci: "inconclusive",
@@ -3611,13 +3618,15 @@ it("keeps PR chips green on inconclusive selected evidence and applies live pull
       },
     };
   });
-  const setTranscriptPullRequests = vi.fn(async () => ({ prs: [] }));
+  const setTranscriptPullRequests = vi.fn(async () => ({ statuses: [] }));
+  const onTranscriptPullRequestStatuses = vi.fn(() => () => {});
   const agentListeners = new Set<(event: AgentEvent) => void>();
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [aster],
     openFactoryThread: vi.fn(async () => {}),
     readFactoryProject,
     setTranscriptPullRequests,
+    onTranscriptPullRequestStatuses,
     onAgentEvent: (listener: (event: AgentEvent) => void) => {
       agentListeners.add(listener);
       return () => { agentListeners.delete(listener); };
@@ -3686,5 +3695,29 @@ it("keeps PR chips green on inconclusive selected evidence and applies live pull
     }
   });
   expect(readFactoryProject).toHaveBeenCalledTimes(2);
+  expect(setTranscriptPullRequests).not.toHaveBeenCalled();
+
+  // Refresh the board with a fresher inventory timestamp (even though the earlier selected detail is retained).
+  // Both board and drawer surface-summary chips must supersede the older live push and show the refreshed status.
+  inventoryObservedAt = Date.now() + 60_000;
+  currentPr4480 = {
+    ...pr4480,
+    activity: {
+      ...pr4480.activity,
+      checks: "passed",
+      mergeable: "clean",
+    },
+  };
+  await click(screen.getByRole("button", { name: "Refresh pull requests" }));
+
+  await waitFor(() => {
+    const chipsAfterRefresh = screen.getAllByRole("button", { name: /^Open northwind-labs\/Aster#4480 \(/ });
+    expect(chipsAfterRefresh.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chipsAfterRefresh) {
+      expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · checks passing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("checks failing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("merge conflict"));
+    }
+  });
   expect(setTranscriptPullRequests).not.toHaveBeenCalled();
 });

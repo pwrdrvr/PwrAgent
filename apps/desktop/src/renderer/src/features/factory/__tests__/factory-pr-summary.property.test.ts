@@ -306,8 +306,8 @@ describe("deliveryLoopPrSummary", () => {
 
 describe("FactoryPrStatusStore model", () => {
   type StoreStep =
-    | { kind: "board"; prIndex: number; check: "passing" | "failing" | "pending"; merge: "mergeable" | "conflicting"; lifecycle: "open" | "merged"; head: "h1" | "h2"; dt: number }
-    | { kind: "live"; prIndex: number; check: "passing" | "failing" | "pending"; merge: "mergeable" | "conflicting"; lifecycle: "open" | "merged"; head: "h1" | "h2"; dt: number; withMeta: boolean }
+    | { kind: "board"; prIndex: number; check: "passing" | "failing" | "pending"; merge: "mergeable" | "conflicting"; lifecycle: "open" | "closed" | "merged"; head: "h1" | "h2"; dt: number }
+    | { kind: "live"; prIndex: number; check: "passing" | "failing" | "pending"; merge: "mergeable" | "conflicting"; lifecycle: "open" | "closed" | "merged"; head: "h1" | "h2"; dt: number; withMeta: boolean }
     | { kind: "unrelatedLive"; id: number; dt: number }
     | { kind: "removeBoard"; prIndex: number };
 
@@ -317,7 +317,7 @@ describe("FactoryPrStatusStore model", () => {
       prIndex: fc.integer({ min: 0, max: 3 }),
       check: fc.constantFrom("passing" as const, "failing" as const, "pending" as const),
       merge: fc.constantFrom("mergeable" as const, "conflicting" as const),
-      lifecycle: fc.constantFrom("open" as const, "merged" as const),
+      lifecycle: fc.constantFrom("open" as const, "closed" as const, "merged" as const),
       head: fc.constantFrom("h1" as const, "h2" as const),
       dt: fc.integer({ min: -2, max: 5 }),
     }),
@@ -326,7 +326,7 @@ describe("FactoryPrStatusStore model", () => {
       prIndex: fc.integer({ min: 0, max: 3 }),
       check: fc.constantFrom("passing" as const, "failing" as const, "pending" as const),
       merge: fc.constantFrom("mergeable" as const, "conflicting" as const),
-      lifecycle: fc.constantFrom("open" as const, "merged" as const),
+      lifecycle: fc.constantFrom("open" as const, "closed" as const, "merged" as const),
       head: fc.constantFrom("h1" as const, "h2" as const),
       dt: fc.integer({ min: -2, max: 5 }),
       withMeta: fc.boolean(),
@@ -344,7 +344,7 @@ describe("FactoryPrStatusStore model", () => {
 
   function makePr(
     number: number,
-    spec: { check: "passing" | "failing" | "pending"; merge: "mergeable" | "conflicting"; lifecycle: "open" | "merged"; head: "h1" | "h2"; withMeta?: boolean },
+    spec: { check: "passing" | "failing" | "pending"; merge: "mergeable" | "conflicting"; lifecycle: "open" | "closed" | "merged"; head: "h1" | "h2"; withMeta?: boolean },
   ) {
     const headSha = spec.head === "h1" ? "1".repeat(40) : "2".repeat(40);
     return {
@@ -382,6 +382,7 @@ describe("FactoryPrStatusStore model", () => {
         }
         const beforeCounts = [...counts];
         const beforeRefs = keys.map((k) => store.getSnapshot(k));
+        const beforeSurfaces = keys.map((k) => store.getSurfaceState(k));
 
         if (step.kind === "unrelatedLive") {
           store.observeLiveStatuses([makePr(step.id, { check: "passing", merge: "mergeable", lifecycle: "open", head: "h1" })], now);
@@ -405,9 +406,12 @@ describe("FactoryPrStatusStore model", () => {
         } else {
           const pr = makePr(4480 + step.prIndex, step);
           const prevLive = liveModel.get(key);
-          const isTerminal = (p: ReturnType<typeof makePr>) => p.lifecycleState === "merged";
-          if (!prevLive || !(isTerminal(prevLive.pr) && !isTerminal(pr)) && !(prevLive.observedAt > now && !isTerminal(pr))) {
-            liveModel.set(key, { pr, observedAt: Math.max(prevLive?.observedAt ?? 0, now) });
+          const isMerged = (p: ReturnType<typeof makePr>) => p.lifecycleState === "merged";
+          const skip = prevLive
+            && ((isMerged(prevLive.pr) && !isMerged(pr))
+              || (prevLive.observedAt > now && (!isMerged(pr) || isMerged(prevLive.pr))));
+          if (!skip) {
+            liveModel.set(key, { pr, observedAt: sameFactoryPrSummary(prevLive?.pr, pr) ? Math.max(prevLive?.observedAt ?? 0, now) : now });
           }
           store.observeLiveStatuses([pr], now);
         }
@@ -421,13 +425,14 @@ describe("FactoryPrStatusStore model", () => {
             ? mergeFactoryPrSummary(b.summary, l.pr, { baseObservedAt: b.observedAt, liveObservedAt: l.observedAt })
             : b?.summary ?? l?.pr;
           const actual = store.getSnapshot(k);
+          const afterSurface = store.getSurfaceState(k);
           expect(sameFactoryPrSummary(actual, expected)).toBe(true);
           if (i !== step.prIndex) {
             // Updating one PR must NEVER notify unrelated PRs or replace their object reference.
             expect(counts[i]).toBe(beforeCounts[i]);
             expect(actual).toBe(beforeRefs[i]);
-          } else if (sameFactoryPrSummary(beforeRefs[i], expected)) {
-            // Identical content must keep referential identity and emit 0 notifications.
+          } else if (sameFactoryPrSummary(beforeRefs[i], expected) && beforeSurfaces[i] === afterSurface) {
+            // Identical content and unchanged live/board precedence must keep referential identity and emit 0 notifications.
             expect(counts[i]).toBe(beforeCounts[i]);
             expect(actual).toBe(beforeRefs[i]);
           }
@@ -445,6 +450,102 @@ describe("FactoryPrStatusStore model", () => {
       { kind: "board", prIndex: 0, check: "passing", merge: "mergeable", lifecycle: "open", head: "h1", dt: 2 },
       { kind: "live", prIndex: 0, check: "failing", merge: "conflicting", lifecycle: "open", head: "h1", dt: 2, withMeta: true },
     ]);
+  });
+
+  // Pinned regression: closed PRs can reopen, while stale closed observations never overwrite merged.
+  it("allows reopening closed PRs and prevents stale closed observations from overwriting merged", () => {
+    replayStore([
+      { kind: "live", prIndex: 0, check: "passing", merge: "mergeable", lifecycle: "closed", head: "h1", dt: 0, withMeta: true },
+      { kind: "live", prIndex: 0, check: "passing", merge: "mergeable", lifecycle: "open", head: "h1", dt: 2, withMeta: true },
+      { kind: "board", prIndex: 1, check: "passing", merge: "mergeable", lifecycle: "merged", head: "h1", dt: 2 },
+      { kind: "live", prIndex: 1, check: "failing", merge: "conflicting", lifecycle: "closed", head: "h1", dt: -1, withMeta: false },
+    ]);
+    const store = new FactoryPrStatusStore();
+    const key = factoryPrKey("https://github.com/pwrdrvr/PwrAgent/pull/4480")!;
+    store.observeLiveStatuses([makePr(4480, { check: "passing", merge: "mergeable", lifecycle: "merged", head: "h1" })], 2000);
+    store.observeLiveStatuses([makePr(4480, { check: "failing", merge: "conflicting", lifecycle: "closed", head: "h1" })], 1000);
+    expect(store.getSnapshot(key)?.lifecycleState).toBe("merged");
+  });
+
+  // Pinned regression: clearing mergeQueue/labels or reopening a closed PR must not resurrect stale fields.
+  it("does not resurrect cleared mergeQueue, labels, or closedAt/mergedAt from older summaries", () => {
+    const base = {
+      ...makePr(4480, { check: "passing", merge: "mergeable", lifecycle: "open", head: "h1", withMeta: true }),
+      mergeQueue: { kind: "merge_queue" as const, state: "queued" as const, position: 2 },
+      labels: ["hands-off"],
+    };
+    const fresherClearedLive = {
+      ...makePr(4480, { check: "passing", merge: "mergeable", lifecycle: "open", head: "h1", withMeta: false }),
+      labels: [] as string[],
+    };
+    const reconciled = mergeFactoryPrSummary(base, fresherClearedLive, { baseObservedAt: 1000, liveObservedAt: 2000 });
+    expect(reconciled.mergeQueue).toBeUndefined();
+    expect(reconciled.labels).toEqual([]);
+    expect(reconciled.headRefName).toBe("feat/pr-4480");
+    expect(reconciled.commitCount).toBe(5);
+
+    const closedOlder = {
+      ...makePr(4480, { check: "passing", merge: "mergeable", lifecycle: "closed", head: "h1" }),
+      closedAt: 1500,
+    };
+    const reopenedFresher = makePr(4480, { check: "passing", merge: "mergeable", lifecycle: "open", head: "h1" });
+    const reopened = mergeFactoryPrSummary(closedOlder, reopenedFresher, { baseObservedAt: 1000, liveObservedAt: 2000 });
+    expect(reopened.lifecycleState).toBe("open");
+    expect(reopened.closedAt).toBeUndefined();
+    expect(reopened.mergedAt).toBeUndefined();
+  });
+
+  // Pinned regression: evicting live LRU entries cleans up snapshots/surfaceStates without leaking.
+  it("recomputes and removes snapshots when live entries are evicted past the 512-entry LRU bound", () => {
+    const store = new FactoryPrStatusStore();
+    const boardKey = factoryPrKey("https://github.com/pwrdrvr/PwrAgent/pull/1")!;
+    const boardSummary = makePr(1, { check: "passing", merge: "mergeable", lifecycle: "open", head: "h1" });
+    store.updateBoard(new Map([[boardKey, boardSummary]]), 1000);
+    // Live push overrides board #1, and off-board #2 enters live cache next.
+    store.observeLiveStatuses([
+      makePr(1, { check: "failing", merge: "conflicting", lifecycle: "open", head: "h1" }),
+      makePr(2, { check: "failing", merge: "conflicting", lifecycle: "open", head: "h1" }),
+    ], 2000);
+    const evictedOffboardKey = factoryPrKey("https://github.com/pwrdrvr/PwrAgent/pull/2")!;
+    expect(store.getSnapshot(boardKey)?.checkState).toBe("failing");
+    expect(store.getSnapshot(evictedOffboardKey)?.checkState).toBe("failing");
+
+    // Push 512 more distinct live PRs so both #1 and #2 are evicted from the 512-entry LRU.
+    const batch = Array.from({ length: 512 }, (_, index) =>
+      makePr(100 + index, { check: "passing", merge: "mergeable", lifecycle: "open", head: "h1" }),
+    );
+    store.observeLiveStatuses(batch, 3000);
+
+    // Board #1 falls back cleanly to its board summary; off-board #2 is deleted from snapshots.
+    expect(store.getSnapshot(boardKey)).toBe(boardSummary);
+    expect(store.getSurfaceState(boardKey)).toBeUndefined();
+    expect(store.getSnapshot(evictedOffboardKey)).toBeUndefined();
+    expect(store.getSurfaceState(evictedOffboardKey)).toBeUndefined();
+  });
+
+  // Pinned regression: independent non-board surfaces (e.g. Delivery Loop) are not overwritten by older live entries.
+  it("respects explicit surfaceObservedAt and preserves off-board surface summaries over non-merged live entries", () => {
+    const store = new FactoryPrStatusStore();
+    const key = factoryPrKey("https://github.com/pwrdrvr/PwrAgent/pull/4480")!;
+    const staleLive = makePr(4480, { check: "failing", merge: "conflicting", lifecycle: "open", head: "h1", withMeta: true });
+    store.observeLiveStatuses([staleLive], 2000);
+
+    // Off-board delivery-loop read with no timestamp: stale non-merged live must not overwrite it.
+    const loopPr = makePr(4480, { check: "passing", merge: "mergeable", lifecycle: "open", head: "h2" });
+    const offboardResolved = store.resolveSurfaceSummary(key, loopPr);
+    expect(offboardResolved.checkState).toBe("passing");
+    expect(offboardResolved.headSha).toBe(loopPr.headSha);
+
+    // On-board PR with an older board timestamp (1000 < 2000), but an independent Delivery Loop read at 3000.
+    store.updateBoard(new Map([[key, makePr(4480, { check: "pending", merge: "mergeable", lifecycle: "open", head: "h1" })]]), 1000);
+    const freshLoopResolved = store.resolveSurfaceSummary(key, loopPr, 3000);
+    expect(freshLoopResolved.checkState).toBe("passing");
+    expect(freshLoopResolved.headSha).toBe(loopPr.headSha);
+
+    // Irreversible merged live status still overrides even an off-board surface summary.
+    const mergedLive = makePr(4480, { check: "passing", merge: "mergeable", lifecycle: "merged", head: "h2" });
+    store.observeLiveStatuses([mergedLive], 2500);
+    expect(store.resolveSurfaceSummary(key, loopPr, 3000).lifecycleState).toBe("merged");
   });
 
   it("never reopens a merged PR and keeps O(1) notifications across arbitrary board/live interleavings", () => {

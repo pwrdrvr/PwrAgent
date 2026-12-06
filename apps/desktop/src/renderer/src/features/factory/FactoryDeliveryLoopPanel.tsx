@@ -204,6 +204,7 @@ function CapMeterRow(props: {
 function DeliveryLoopIssueCard(props: {
   issue: FactoryDeliveryLoopIssueInput;
   planned?: FactoryDeliveryLoopPlannedAction;
+  observedAt?: number;
   dryRun: boolean;
   selected: boolean;
   onSelect: (issueId: string) => void;
@@ -238,6 +239,7 @@ function DeliveryLoopIssueCard(props: {
             number={issue.pr.number}
             title={issue.pr.title}
             summary={prSummary}
+            observedAt={props.observedAt}
           />
         ) : null}
       </span>
@@ -667,6 +669,7 @@ export function FactoryDeliveryLoopPanel(props: {
                       key={item.id}
                       issue={item}
                       planned={plannedByIssueId.get(item.id)}
+                      observedAt={lastTick?.evaluatedAt}
                       dryRun={dryRun}
                       selected={selectedIssue?.id === item.id}
                       onSelect={setSelectedIssueId}

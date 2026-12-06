@@ -104,6 +104,8 @@ export function FactoryPrChip(props: {
   number?: number;
   title?: string;
   summary?: PrSummary;
+  /** Observation timestamp (epoch ms) for independent non-board surfaces such as Delivery Loop reads. */
+  observedAt?: number;
   /** The pointer moved onto or off the chip: a row with its own hover card yields to the PR card. */
   onHoverChange?: (hovered: boolean) => void;
 }) {
@@ -111,21 +113,28 @@ export function FactoryPrChip(props: {
   const legacySummaries = useContext(FactoryPrSummariesContext);
   const key = factoryPrKey(props.url);
   const hasSurfaceSummary = props.summary !== undefined;
+  const hasExplicitObservedAt = props.observedAt !== undefined;
 
   const subscribe = useCallback(
     (listener: () => void) => (store && key ? store.subscribe(key, listener) : () => {}),
     [key, store],
   );
-  // When a surface supplies its own summary, only live push entries need to
-  // wake this chip; otherwise subscribe to the full board+live snapshot.
+  // When a surface supplies its own summary + explicit observedAt, only live
+  // push entries need to wake this chip. When a board-backed surface passes
+  // summary without observedAt, track `getSurfaceState` so a fresher board
+  // refresh (committed in FactoryWindow's layout effect) also wakes the chip to
+  // supersede an older live push. Otherwise subscribe to the full snapshot.
   const getSnapshot = useCallback(() => {
     if (!store || !key) return undefined;
-    return hasSurfaceSummary ? store.getLiveEntry(key) : store.getSnapshot(key);
-  }, [hasSurfaceSummary, key, store]);
+    if (hasSurfaceSummary) {
+      return hasExplicitObservedAt ? store.getLiveEntry(key) : store.getSurfaceState(key);
+    }
+    return store.getSnapshot(key);
+  }, [hasExplicitObservedAt, hasSurfaceSummary, key, store]);
   const storeValue = useSyncExternalStore(subscribe, getSnapshot, () => undefined);
 
   const resolvedPr = props.summary
-    ? (store && key && storeValue ? store.resolveSurfaceSummary(key, props.summary) : props.summary)
+    ? (store && key && storeValue ? store.resolveSurfaceSummary(key, props.summary, props.observedAt) : props.summary)
     : ((storeValue as PrSummary | undefined) ?? (key ? legacySummaries.get(key) : undefined));
   const stablePr = useStablePrSummary(resolvedPr);
 

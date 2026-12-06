@@ -1119,7 +1119,10 @@ function FactoryWorkspace(props: {
       const key = factoryPrKey(pr.url);
       if (!key) continue;
       const entry = fleet.entriesByProject.get(item.projectKey);
-      const observedAt = entry?.details.get(pr.number)?.observedAt ?? entry?.inventory?.authority.observedAt ?? 0;
+      const observedAt = Math.max(
+        entry?.details.get(pr.number)?.observedAt ?? 0,
+        entry?.inventory?.authority.observedAt ?? 0,
+      );
       map.set(key, observedAt);
     }
     return map;

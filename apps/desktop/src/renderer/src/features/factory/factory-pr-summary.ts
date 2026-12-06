@@ -218,18 +218,19 @@ export function sameFactoryPrSummary(left: PrSummary | undefined, right: PrSumma
     && sameStringList(left.labels, right.labels);
 }
 
-function isTerminalLifecycle(lifecycle: PrSummary["lifecycleState"]): boolean {
-  return lifecycle === "merged" || lifecycle === "closed";
+function isMergedLifecycle(lifecycle: PrSummary["lifecycleState"]): boolean {
+  return lifecycle === "merged";
 }
 
 /**
  * Reconciles a board/surface `PrSummary` with a live `pullRequest/status/updated`
  * observation from the owner's PR status registry.
  *
- * - Terminal observations (`merged`/`closed`) are irreversible and always win.
- * - Otherwise the fresher observation owns status fields, while missing display
- *   metadata (`headRefName`, `commitCount`, `createdAt`, `mergeQueue`, `labels`)
- *   is backfilled when both describe the same head (or for immutable `createdAt`).
+ * - Merged observations (`merged`) are irreversible and always win over non-merged states.
+ * - Open and closed observations are ordered strictly by `observedAt` so closed PRs can reopen.
+ * - Otherwise the fresher observation owns mutable status fields (including cleared `mergeQueue`
+ *   and `labels`), while missing immutable/head-scoped display metadata (`headRefName`,
+ *   `commitCount`, `createdAt`, diff stats) is backfilled when both describe the same head.
  */
 export function mergeFactoryPrSummary(
   base: PrSummary,
@@ -237,10 +238,10 @@ export function mergeFactoryPrSummary(
   options: { baseObservedAt: number; liveObservedAt: number },
 ): PrSummary {
   const sameHead = Boolean(!base.headSha || !live.headSha || base.headSha === live.headSha);
-  const liveTerminal = isTerminalLifecycle(live.lifecycleState);
-  const baseTerminal = isTerminalLifecycle(base.lifecycleState);
-  const preferLive = liveTerminal
-    || (!baseTerminal && options.liveObservedAt >= options.baseObservedAt);
+  const liveMerged = isMergedLifecycle(live.lifecycleState);
+  const baseMerged = isMergedLifecycle(base.lifecycleState);
+  const preferLive = (liveMerged && !baseMerged)
+    || (liveMerged === baseMerged && options.liveObservedAt >= options.baseObservedAt);
   const primary = preferLive ? live : base;
   const secondary = preferLive ? base : live;
   const merged: PrSummary = {
@@ -250,15 +251,17 @@ export function mergeFactoryPrSummary(
     ...(!primary.headRefName && secondary.headRefName ? { headRefName: secondary.headRefName } : {}),
     ...(!primary.baseRefName && secondary.baseRefName ? { baseRefName: secondary.baseRefName } : {}),
     ...(primary.createdAt === undefined && secondary.createdAt !== undefined ? { createdAt: secondary.createdAt } : {}),
-    ...(primary.mergedAt === undefined && secondary.mergedAt !== undefined ? { mergedAt: secondary.mergedAt } : {}),
-    ...(primary.closedAt === undefined && secondary.closedAt !== undefined ? { closedAt: secondary.closedAt } : {}),
+    ...(primary.lifecycleState === "merged" && primary.mergedAt === undefined && secondary.mergedAt !== undefined
+      ? { mergedAt: secondary.mergedAt }
+      : {}),
+    ...(primary.lifecycleState === "closed" && primary.closedAt === undefined && secondary.closedAt !== undefined
+      ? { closedAt: secondary.closedAt }
+      : {}),
     ...(sameHead && primary.commitCount === undefined && secondary.commitCount !== undefined ? { commitCount: secondary.commitCount } : {}),
     ...(sameHead && primary.additions === undefined && secondary.additions !== undefined && secondary.deletions !== undefined
       ? { additions: secondary.additions, deletions: secondary.deletions }
       : {}),
     ...(sameHead && primary.changedFiles === undefined && secondary.changedFiles !== undefined ? { changedFiles: secondary.changedFiles } : {}),
-    ...(sameHead && !primary.mergeQueue && secondary.mergeQueue ? { mergeQueue: secondary.mergeQueue } : {}),
-    ...(sameHead && (!primary.labels || primary.labels.length === 0) && secondary.labels?.length ? { labels: secondary.labels } : {}),
   };
   return sameFactoryPrSummary(base, merged) ? base : sameFactoryPrSummary(live, merged) ? live : merged;
 }

@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -5,7 +6,7 @@ import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { FactoryRow } from "../factory-board";
 import { FactoryPrStatusStore } from "../factory-pr-status-store";
-import { factoryPrSummaries, factoryPrSummary } from "../factory-pr-summary";
+import { factoryPrKey, factoryPrSummaries, factoryPrSummary } from "../factory-pr-summary";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { FactoryPreparation, boardPreparationItems } from "../FactoryPreparation";
 import { FactoryPrChip, FactoryPrStatusStoreContext, FactoryPrSummariesContext } from "../FactoryPrChip";
@@ -72,6 +73,62 @@ describe("FactoryPrChip", () => {
       </FactoryPrSummariesContext.Provider>,
     );
     expect(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 / })).toHaveClass("pr-chip--failing");
+  });
+
+  it("updates a surface-summary chip when a fresher board refresh supersedes an older live push in useLayoutEffect", () => {
+    const store = new FactoryPrStatusStore();
+    const initialRow = failingRow({ pr: { ...failingRow().pr!, activity: { checks: "passed" } } });
+    const initialSummary = factoryPrSummary(initialRow.pr!)!;
+    const key = factoryPrKey(URL)!;
+    store.updateBoard(new Map([[key, initialSummary]]), 1000);
+
+    function BoardHarness(props: { summary: ReturnType<typeof factoryPrSummary>; observedAt: number }) {
+      useLayoutEffect(() => {
+        if (props.summary) {
+          store.updateBoard(new Map([[key, props.summary]]), props.observedAt);
+        }
+      }, [props.observedAt, props.summary]);
+      return (
+        <FactoryPrStatusStoreContext.Provider value={store}>
+          <FactoryPrChip url={URL} number={5022} summary={props.summary} />
+        </FactoryPrStatusStoreContext.Provider>
+      );
+    }
+
+    const { rerender } = render(<BoardHarness summary={initialSummary} observedAt={1000} />);
+    expect(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 / })).toHaveClass("pr-chip--passing");
+
+    // Live push at t = 2000 overrides the board summary from t = 1000.
+    act(() => {
+      store.observeLiveStatuses([{
+        ...initialSummary,
+        state: "failing",
+        checkState: "failing",
+      }], 2000);
+    });
+    expect(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 / })).toHaveClass("pr-chip--failing");
+
+    // Board refreshes at t = 3000: FactoryWindow re-renders children BEFORE useLayoutEffect updates the store.
+    // The chip must still wake up and render the fresher t = 3000 passing summary instead of staying stuck on t = 2000.
+    const refreshedSummary = { ...initialSummary, state: "passing" as const, checkState: "passing" as const };
+    rerender(<BoardHarness summary={refreshedSummary} observedAt={3000} />);
+    expect(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 / })).toHaveClass("pr-chip--passing");
+  });
+
+  it("uses explicit observedAt on independent surface chips instead of stale board timestamps", () => {
+    const store = new FactoryPrStatusStore();
+    const key = factoryPrKey(URL)!;
+    const baseSummary = factoryPrSummary(failingRow().pr!)!;
+    store.updateBoard(new Map([[key, baseSummary]]), 1000);
+    store.observeLiveStatuses([{ ...baseSummary, state: "failing", checkState: "failing" }], 2000);
+
+    const fresherDeliveryLoopSummary = { ...baseSummary, state: "passing" as const, checkState: "passing" as const };
+    render(
+      <FactoryPrStatusStoreContext.Provider value={store}>
+        <FactoryPrChip url={URL} number={5022} summary={fresherDeliveryLoopSummary} observedAt={3000} />
+      </FactoryPrStatusStoreContext.Provider>,
+    );
+    expect(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 / })).toHaveClass("pr-chip--passing");
   });
 
   it("renders branch, merge conflict, commit count, and timeline in the hover card and updates live via FactoryPrStatusStore", () => {
