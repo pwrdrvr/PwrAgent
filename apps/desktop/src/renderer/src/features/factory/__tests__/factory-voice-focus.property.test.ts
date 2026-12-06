@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { OperatorFocusFactoryMode, OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+import { partitionWalkthroughQueues } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryRow } from "../factory-board";
 import {
@@ -98,7 +99,6 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
   const passedKeys = new Set<string>();
   let publishedSnapshots: OperatorFocusSnapshot[] = [];
   const stepSnapshots: Array<OperatorFocusSnapshot | undefined> = [];
-  const selections: Array<{ key: string; number?: number; repositoryId?: string } | undefined> = [];
 
   function currentRows(): FactoryRow[] {
     return project.key === PROJECT_A.key ? initialRows : [];
@@ -179,7 +179,6 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
         },
       } as never,
       selectedTodoId,
-      repositoryId: project.key === PROJECT_A.key ? "repo-a" : "repo-b",
       selectProject: (next) => {
         project = next;
         selectedKey = undefined;
@@ -190,15 +189,11 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
         showPolicy = false;
       },
       select: (row) => { selectedKey = row.key; },
-      setSelection: (sel) => {
-        selections.push(sel);
-        selectedKey = sel?.key;
-      },
+      clearSelection: () => { selectedKey = undefined; },
       setTask: (next) => { task = next; },
       setWalkthroughQueue: (next) => { walkthroughQueue = next as "needs_you" | undefined; },
       setSelectedTodoId: (next) => { selectedTodoId = next; },
       markPassed: (key) => { passedKeys.add(key); },
-      readPr: vi.fn(),
       onTogglePolicy: (show) => { showPolicy = show; },
       onFactoryFocusChange: () => {},
       publishOperatorFocus: async (snapshot) => { publishedSnapshots.push(snapshot); },
@@ -269,12 +264,7 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
         expect(passedKeys.has(selectedKey)).toBe(false);
       }
     }
-    // Invariant 5: Switching project + focusing PR must never attach the previous project's repositoryId!
-    if (step.kind === "switchProject" && step.projectKey !== PROJECT_A.key && step.prNumber !== undefined) {
-      expect(selections.at(-1)?.repositoryId).not.toBe("repo-a");
-    }
-    // Invariant 6: Returned focus snapshot matches the next render derived from mutated UI state
-    // (including mode, queuePrNumbers, focusedTodoId, and focusedPr except unloaded PR overrides).
+    // Successful receipts must describe the post-command drawer, including project ownership.
     const didSwitchProject = project.key !== previousProjectKey;
     const postMode = currentMode();
     const postRows = didSwitchProject ? [] : currentRows();
@@ -290,24 +280,11 @@ async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promis
         ? postSelectedRow
         : undefined;
     const postRepo = project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
-    const requestedPrNumber = step.kind === "focusPr"
-      ? step.prNumber
-      : step.kind === "switchProject" || step.kind === "compound"
-        ? step.prNumber
-        : undefined;
-    const unloadedPrOverride = requestedPrNumber !== undefined
-      && !postRows.some((r) => (r.pr?.number ?? r.run?.prNumber) === requestedPrNumber)
-      ? {
-          number: requestedPrNumber,
-          ...(postRepo ? { url: `https://github.com/${postRepo}/pull/${requestedPrNumber}` } : {}),
-        }
-      : undefined;
     const expectedPostFocus = buildFactoryFocusSnapshot({
       projectKey: project.key,
       repository: postRepo,
       mode: postMode,
       focusedRow: postFocusedRow,
-      focusedPrOverride: unloadedPrOverride,
       focusedTodoId: postMode === "todos" ? selectedTodoId : undefined,
       queueRows: postQueueRows,
     });
@@ -445,15 +422,13 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
             intake: 0,
           },
         } as never,
-        repositoryId: "repo-a",
         selectProject: vi.fn(),
         select: vi.fn(),
-        setSelection: vi.fn(),
+        clearSelection: vi.fn(),
         setTask: vi.fn(),
         setWalkthroughQueue,
         setSelectedTodoId: vi.fn(),
         markPassed: vi.fn(),
-        readPr: vi.fn(),
         onTogglePolicy: vi.fn(),
         onFactoryFocusChange: vi.fn(),
         publishOperatorFocus: vi.fn(async () => {}),
@@ -490,10 +465,11 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
     ]);
   });
 
-  it("pinned: switching project with a PR number does not bind the old project's repositoryId", async () => {
-    await replayUiCommands(2, [
+  it("refuses to publish a PR absent from the requested project", async () => {
+    const [snapshot] = await replayUiCommands(2, [
       { kind: "switchProject", projectKey: PROJECT_B.key, prNumber: 7 },
     ]);
+    expect(snapshot).toBeUndefined();
   });
 
   it("pinned: buildFactoryFocusSnapshot drops focusedPr in non-PR modes even if a row is passed", () => {
@@ -530,4 +506,92 @@ describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
       { numRuns: Number(process.env.MBT_RUNS ?? 60) },
     );
   });
+});
+
+function queueCommands(numbers: readonly number[], visit = () => {}) {
+  // Each project can have its own PR with the same number.
+  const projects = numbers.map((_, index) => ({ ...PROJECT_A, key: String(index), origin: { owner: "team", repository: String(index) } }));
+  const rows = numbers.map((number, index) => {
+    const row = makeRow(number);
+    row.key = `github:${index}:${number}`;
+    const pr = { ...row.pr!, url: `https://github.com/team/${index}/pull/${number}` };
+    Object.defineProperty(pr, "number", { get: () => { visit(); return number; } });
+    return { ...row, pr };
+  });
+  const owners = new Map(rows.map((row, i) => [row.key, { projectKey: String(i), repositorySlug: `team/${i}` }]));
+  const ctx: FactoryUiCommandContext = {
+    currentMode: "queue", projectKey: "0", projectOptions: projects, rows, queueRows: rows,
+    ownerForRow: (row) => owners.get(row.key), focusedRow: rows[0],
+    walkthroughPartition: partitionWalkthroughQueues([], { now: 0 }),
+    selectProject: vi.fn(), select: (row) => { ctx.focusedRow = row; }, clearSelection: vi.fn(),
+    setTask: vi.fn(), setWalkthroughQueue: vi.fn(), setSelectedTodoId: vi.fn(), markPassed: vi.fn(),
+    onTogglePolicy: vi.fn(), onFactoryFocusChange: vi.fn(),
+  };
+  return { ctx, rows, call: (args: Parameters<typeof runFactoryUiCommand>[0]["args"]) =>
+    runFactoryUiCommand({ kind: "focus_item", requestId: "queue", args }, ctx) };
+}
+
+async function checkQueueSteps(numbers: number[], directions: Array<"next" | "previous">) {
+  const { rows, ctx, call } = queueCommands(numbers);
+  let index = 0;
+  for (const advance of directions) {
+    index = (index + (advance === "next" ? 1 : -1) + rows.length) % rows.length;
+    const { response } = await call({ advance });
+    expect(ctx.focusedRow?.key).toBe(rows[index]!.key);
+    expect(response.ok && response.data.focus.factory?.projectKey).toBe(String(index));
+  }
+}
+
+it("advances past the second repository with the same PR number", async () => {
+  await checkQueueSteps([42, 42], ["next", "next"]);
+});
+
+it("matches the drawer position through forward and backward steps across repositories", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 1, max: 4 }), { minLength: 1, maxLength: 12 }),
+    fc.array(fc.constantFrom("next" as const, "previous" as const), { minLength: 1, maxLength: 20 }),
+    checkQueueSteps), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+});
+
+it("requires a repository for an ambiguous PR number and selects the qualified row", async () => {
+  const { call, ctx, rows } = queueCommands([42, 42]);
+  const ambiguous = await call({ prNumber: 42 });
+  expect(ambiguous.response).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  expect(ctx.onFactoryFocusChange).not.toHaveBeenCalled();
+  const qualified = await call({ repository: "team/1", prNumber: 42 });
+  expect(qualified.response).toMatchObject({ ok: true, data: { focus: { factory: { repository: "team/1", focusedPr: { url: rows[1]!.pr.url } } } } });
+  expect(ctx.focusedRow?.key).toBe(rows[1]!.key);
+});
+
+it("requires an unambiguous project when two owners have the same repository name", async () => {
+  const { ctx, call } = queueCommands([42, 42]);
+  ctx.projectOptions = ctx.projectOptions.map((project) => ({
+    ...project, origin: { owner: project.key, repository: "shared" },
+  }));
+  expect((await call({ repository: "shared", prNumber: 42 })).response).toMatchObject({
+    ok: false, error: { code: "invalid_arguments" },
+  });
+  expect((await call({ projectKey: "0", repository: "1/shared", prNumber: 42 })).response.ok).toBe(false);
+  expect(ctx.onFactoryFocusChange).not.toHaveBeenCalled();
+  expect((await call({ repository: "1/shared", prNumber: 42 })).response.ok).toBe(true);
+  expect(ctx.focusedRow?.key).toBe(ctx.rows[1]?.key);
+});
+
+it("keeps row visits linear over a full traversal of an unchanged queue", async () => {
+  const size = 24;
+  let visits = 0;
+  const { call } = queueCommands(Array.from({ length: size }, (_, i) => i + 1), () => { visits++; });
+  for (let step = 0; step < size; step++) await call({ advance: "next" });
+  expect(visits).toBeLessThanOrEqual(size * 8);
+});
+
+it("reindexes navigation and the published numbers when a queue refresh replaces its rows", async () => {
+  const { ctx, rows, call } = queueCommands([10, 20, 30]);
+  await call({ advance: "next" });
+  const refreshed = [rows[1]!, rows[0]!];
+  ctx.rows = refreshed;
+  ctx.queueRows = refreshed;
+  const { response } = await call({ advance: "next" });
+  expect(response).toMatchObject({ ok: true, data: { focus: { factory: {
+    projectKey: "0", focusedPr: { number: 10 }, queuePrNumbers: [20, 10],
+  } } } });
 });

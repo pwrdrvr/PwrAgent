@@ -541,12 +541,11 @@ describe("Feature 3: Director Voice runFactoryUiCommand in Queue mode", () => {
       setHomeView,
       selectProject: vi.fn(),
       select,
-      setSelection: vi.fn(),
+      clearSelection: vi.fn(),
       setTask: vi.fn(),
       setWalkthroughQueue: vi.fn(),
       setSelectedTodoId: vi.fn(),
       markPassed: vi.fn(),
-      readPr: vi.fn(),
       onTogglePolicy: vi.fn(),
       onFactoryFocusChange,
     };

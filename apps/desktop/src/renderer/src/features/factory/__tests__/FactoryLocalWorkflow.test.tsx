@@ -18,6 +18,7 @@ import { FactoryLocalDrawer } from "../FactoryLocalDrawer";
 import {
   buildFactoryQueueItem,
   partitionFactoryQueue,
+  groupFactoryRailNeeds,
 } from "../factory-queue-model";
 import { FactoryQueueRail } from "../FactoryQueueView";
 import { FactorySkillPromptComposer } from "../FactorySkillPromptComposer";
@@ -238,7 +239,9 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
         partition={partition}
         showRepo={false}
         runtime={{}}
-        referenceNow={NOW}
+        needsGroups={groupFactoryRailNeeds(partition.needs, {}, false, NOW, NOW)}
+        showQuiet={false}
+        onToggleQuiet={vi.fn()}
         onSelect={vi.fn()}
         onMergeAll={vi.fn()}
         onJumpBoard={vi.fn()}

@@ -6,27 +6,48 @@ import { OPERATOR_FOCUS_VIEWS, type OperatorFocusFactory, type OperatorFocusSnap
 type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number };
 type WindowState = {
   webContents: WebContents;
-  activation?: { order: number; kind: "main" | "factory" };
+  kind?: "main" | "factory";
+  newer?: WindowState;
+  older?: WindowState;
   publication?: Entry;
 };
 
 const windows = new Map<number, WindowState>();
 const observers = new Set<(entry: Entry) => void>();
-let focusOrder = 0;
+// Native focus events move a window to the front. Destruction unlinks it in constant work.
+let newest: WindowState | undefined;
+
+function unlink(window: WindowState): void {
+  if (window.newer) window.newer.older = window.older;
+  if (window.older) window.older.newer = window.newer;
+  if (newest === window) newest = window.older;
+  window.newer = undefined;
+  window.older = undefined;
+}
 
 function stateFor(webContents: WebContents): WindowState {
   const existing = windows.get(webContents.id);
   if (existing) return existing;
   const id = webContents.id;
-  const state = { webContents };
+  const state: WindowState = { webContents };
   windows.set(id, state);
-  webContents.once("destroyed", () => { windows.delete(id); });
+  webContents.once("destroyed", () => {
+    unlink(state);
+    if (windows.get(id) === state) windows.delete(id);
+  });
   return state;
 }
 
 /** Native window activation determines which renderer's publications to serve. */
 export function recordOperatorWindowFocus(webContents: WebContents, kind: "main" | "factory"): void {
-  if (!webContents.isDestroyed()) stateFor(webContents).activation = { order: ++focusOrder, kind };
+  if (webContents.isDestroyed()) return;
+  const state = stateFor(webContents);
+  state.kind = kind;
+  if (newest === state) return;
+  unlink(state);
+  state.older = newest;
+  if (newest) newest.newer = state;
+  newest = state;
 }
 
 /** Observe selection acknowledgements without polling or persisting UI state. */
@@ -66,20 +87,17 @@ export function currentLocalMainOperatorFocusWebContents(): WebContents | undefi
 }
 
 function lastFocusedWindow(kind?: "main"): WindowState | undefined {
-  let latest: WindowState | undefined;
-  let latestOrder = 0;
-  for (const [id, window] of windows) {
+  let window = newest;
+  while (window) {
+    const older = window.older;
     if (window.webContents.isDestroyed()) {
-      windows.delete(id);
-      continue;
+      unlink(window);
+    } else if (!kind || window.kind === kind) {
+      return window;
     }
-    const activation = window.activation;
-    if (activation && (!kind || activation.kind === kind) && activation.order > latestOrder) {
-      latest = window;
-      latestOrder = activation.order;
-    }
+    window = older;
   }
-  return latest;
+  return undefined;
 }
 
 function copyFocusFactory(factory: OperatorFocusFactory): OperatorFocusFactory {
@@ -147,7 +165,7 @@ function copyOperatorFocus(focus: OperatorFocusSnapshot): OperatorFocusSnapshot 
 /** Test seam: drop every published focus. */
 export function resetOperatorFocusRegistry(): void {
   windows.clear();
-  focusOrder = 0;
+  newest = undefined;
 }
 
 const MAX_TEXT = 500;

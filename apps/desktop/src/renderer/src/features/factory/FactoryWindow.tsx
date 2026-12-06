@@ -102,7 +102,7 @@ import { factoryPrKey, factoryPrSummaries } from "./factory-pr-summary";
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
-  isQuietNeedsItem,
+  groupFactoryRailNeeds,
   isTombstonePhase,
   nextOpenQueueItemId,
   partitionFactoryQueue,
@@ -1280,16 +1280,20 @@ function FactoryWorkspace(props: {
     });
   }, [activeScope]);
 
-  const visibleRailOrder = useMemo(() => {
-    const visibleNeeds = partition.needs.filter((item) => {
-      const rt = effectiveQueueRuntimeEntry(item, mergedRuntimeById[item.id], snoozeClockNow);
-      const isTomb = isTombstonePhase(rt?.phase);
-      if (!isTomb && isQuietNeedsItem(item, referenceNow)) return false;
-      if (hideBots && item.isBot) return false;
-      return true;
-    });
-    return [...partition.ready, ...visibleNeeds];
-  }, [hideBots, mergedRuntimeById, partition.needs, partition.ready, referenceNow, snoozeClockNow]);
+  const [showQuiet, setShowQuiet] = useState(false);
+  const needsGroups = useMemo(
+    () => groupFactoryRailNeeds(partition.needs, mergedRuntimeById, hideBots, referenceNow, snoozeClockNow),
+    [partition.needs, mergedRuntimeById, hideBots, referenceNow, snoozeClockNow],
+  );
+  const visibleRailOrder = useMemo(
+    () => [...partition.ready, ...needsGroups.visibleNeeds],
+    [partition.ready, needsGroups],
+  );
+  const selectableRail = useMemo(
+    () => [...visibleRailOrder, ...(showQuiet ? needsGroups.quietNeeds : []), ...partition.prePr],
+    [visibleRailOrder, showQuiet, needsGroups.quietNeeds, partition.prePr],
+  );
+  const railItemById = useMemo(() => new Map(selectableRail.map((item) => [item.id, item])), [selectableRail]);
 
   const hasMultipleVisibleRepos = useMemo(() => {
     const repos = new Set<string>();
@@ -1366,15 +1370,7 @@ function FactoryWorkspace(props: {
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
 
   // Keep selectedQueueId pointing at a valid rail item (defaults to first visible rail item).
-  const activeQueueItem = useMemo(() => {
-    if (selectedQueueId && itemById.has(selectedQueueId)) {
-      const found = itemById.get(selectedQueueId);
-      if (found && partition.railOrder.some((entry) => entry.id === found.id)) {
-        if (!hideBots || !found.isBot) return found;
-      }
-    }
-    return visibleRailOrder[0] ?? partition.railOrder[0];
-  }, [hideBots, itemById, partition.railOrder, selectedQueueId, visibleRailOrder]);
+  const activeQueueItem = (selectedQueueId ? railItemById.get(selectedQueueId) : undefined) ?? selectableRail[0];
 
   const boardSelectedPrRef = useRef<{ projectKey: string; prNumber: number } | undefined>(undefined);
   const activeBoardItem = useMemo(() => {
@@ -1818,6 +1814,7 @@ function FactoryWorkspace(props: {
   }, [closingPrId, patchRuntime, props.autopilot, scheduleAutoAdvance, showToast]);
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
+    if (nextView !== "queue") setShowQuiet(false);
     homeViewRef.current = nextView;
     setHomeView(nextView);
     writeFactoryViewPreferences({ homeView: nextView });
@@ -2083,6 +2080,7 @@ function FactoryWorkspace(props: {
       ...(needsYouPrNumbers.length > 0 ? { needsYouPrNumbers } : {}),
     };
   }, [mergedRuntimeById, partition.background.length, partition.needs, partition.ready, snoozeClockNow]);
+  const voiceQueueRows = useMemo(() => selectableRail.map((item) => item.row), [selectableRail]);
   const focusSnapshot = useMemo(
     () => buildFactoryFocusSnapshot({
       projectKey: singleProject?.key ?? primaryProjectKey,
@@ -2090,10 +2088,10 @@ function FactoryWorkspace(props: {
       mode: currentVoiceMode,
       focusedRow: activeDrawerItem?.row,
       focusedRowOwner: activeDrawerItem,
-      queueRows: partition.railOrder.map((i) => i.row),
+      queueRows: voiceQueueRows,
       queueSummary: voiceQueueSummary,
     }),
-    [activeDrawerItem, currentRepoSlug, currentVoiceMode, partition.railOrder, primaryProjectKey, singleProject?.key, voiceQueueSummary],
+    [activeDrawerItem, currentRepoSlug, currentVoiceMode, primaryProjectKey, singleProject?.key, voiceQueueRows, voiceQueueSummary],
   );
   useEffect(() => {
     props.onFactoryFocusChange(focusSnapshot);
@@ -2103,17 +2101,18 @@ function FactoryWorkspace(props: {
   uiCommandContextRef.current = {
     projectOptions: props.projects,
     ownerForRow: (row) => itemByRowKey.get(row.key),
-    projectKey: singleProject?.key ?? primaryProjectKey,
-    currentRepositorySlug: currentRepoSlug,
+    findProjectPr: (projectKey, number) => allQueueItems.find((item) =>
+      item.projectKey === projectKey && (item.row.pr?.number ?? item.row.run?.prNumber) === number)?.row,
+    projectKey: singleProject?.key,
+    currentRepositorySlug: singleProject ? currentRepoSlug : undefined,
     currentMode: currentVoiceMode,
     rows: scopedRows,
-    queueRows: partition.railOrder.map((item) => item.row),
+    queueRows: voiceQueueRows,
     selectedRow: activeDrawerItem?.row,
     focusedRow: activeDrawerItem?.row,
     walkthroughQueue: undefined,
     walkthroughPartition,
     selectedTodoId: undefined,
-    repositoryId: primaryProjectKey ? fleet.entriesByProject.get(primaryProjectKey)?.inventory?.repository.id : undefined,
     queueSummary: voiceQueueSummary,
     setHomeView: handleSelectHomeView,
     selectProject: (project) => handleSelectScope(project.key),
@@ -2122,15 +2121,7 @@ function FactoryWorkspace(props: {
       if (homeViewRef.current === "queue" && matched) setSelectedQueueId(matched.id);
       else setBoardSelectedRowKey(row.key);
     },
-    setSelection: (sel) => {
-      if (!sel) {
-        setBoardSelectedRowKey(undefined);
-        return;
-      }
-      const matched = itemByRowKey.get(sel.key);
-      if (homeViewRef.current === "queue" && matched) setSelectedQueueId(matched.id);
-      else setBoardSelectedRowKey(sel.key);
-    },
+    clearSelection: () => setBoardSelectedRowKey(undefined),
     setTask: (task) => {
       if (task === "brief") openBriefForProject();
       else if (task === "decisions") handleSelectHomeView("backlog");
@@ -2142,10 +2133,6 @@ function FactoryWorkspace(props: {
     },
     setSelectedTodoId: () => undefined,
     markPassed: () => undefined,
-    readPr: (prNumber, compare) => {
-      if (!primaryProject) return;
-      void fleet.readPrDetail({ project: primaryProject, prNumber, compare });
-    },
     onTogglePolicy: (show) => {
       if (show) props.openPolicyOverlay();
       else props.closeOverlay();
@@ -2523,7 +2510,9 @@ function FactoryWorkspace(props: {
                 runtime={mergedRuntimeById}
                 hideBots={hideBots}
                 onToggleHideBots={handleToggleHideBots}
-                referenceNow={referenceNow}
+                needsGroups={needsGroups}
+                showQuiet={showQuiet}
+                onToggleQuiet={() => setShowQuiet((open) => !open)}
                 failedProjects={failedProjects.filter((f) => (
                   activeSelectedKeys
                     ? activeSelectedKeys.has(f.projectKey)

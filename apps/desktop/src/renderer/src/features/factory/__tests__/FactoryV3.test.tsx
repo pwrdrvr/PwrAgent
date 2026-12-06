@@ -454,6 +454,14 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
       response: { ok: true, data: expect.objectContaining({ focus: expected }) },
     }));
+    // Crossing project scope must select a loaded drawer row before confirming the PR.
+    await act(async () => command({ requestId: "missing", kind: "focus_item", args: { projectKey: pwrgitProject.key, prNumber: 9999 } }));
+    expect(reportFactoryUiCommandResult.mock.lastCall?.[0].response).toMatchObject({ ok: false, error: { code: "not_found" } });
+    await act(async () => command({ requestId: "qualified", kind: "focus_item", args: { projectKey: pwrgitProject.key, mode: "queue", prNumber: 112 } }));
+    expect(reportFactoryUiCommandResult.mock.lastCall?.[0].response).toMatchObject({ ok: true, data: { focus: expected } });
+    await waitFor(() => expect(publishOperatorFocus).toHaveBeenLastCalledWith(expected));
+    expect(screen.getByTestId("factory-scope")).toHaveTextContent("PwrGit");
+    expect(screen.getByRole("tab", { name: /^Queue/ })).toHaveAttribute("aria-selected", "true");
   });
 
   it("closes the merge-method menu on a press outside it, and only there", async () => {
