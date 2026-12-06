@@ -56,6 +56,37 @@ export function usePullRequestMergeService(): PullRequestMergeService | undefine
   return useContext(PullRequestMergeContext);
 }
 
+/**
+ * What lets a PR card merge one of `thread`'s attached PRs: the sidebar row,
+ * the Pull Requests panel, and the thread's own transcript all offer the
+ * same merge through this. A thread another PwrAgent owns merges there, with
+ * its own holds, when that owner accepts the request. Main refuses a PR the
+ * thread does not have attached, so callers pass this only to those chips.
+ */
+export function useThreadPullRequestMerge(
+  thread: Pick<NavigationThreadSummary, "source" | "id" | "federation"> | undefined,
+): { thread: ThreadPullRequestMergeTarget; service: PullRequestMergeService } | undefined {
+  const service = usePullRequestMergeService();
+  const target = service && thread ? threadPullRequestMergeTarget(thread) : undefined;
+  // Keyed on the route, not the thread's federation object, which a
+  // navigation snapshot rebuilds with equal content: memoized chips keep
+  // bailing out.
+  const owner = target?.federationTarget?.scope === "remote" ? target.federationTarget.instanceId : undefined;
+  const routed = target !== undefined;
+  const source = thread?.source;
+  const id = thread?.id;
+  return useMemo(() => service && routed && source && id
+    ? {
+        thread: {
+          backend: source,
+          threadId: id,
+          ...(owner ? { federationTarget: { scope: "remote" as const, instanceId: owner } } : {}),
+        },
+        service,
+      }
+    : undefined, [service, routed, owner, source, id]);
+}
+
 export function PullRequestMergeProvider(props: {
   /** Omitted where PR cards must not merge. */
   desktopApi: DesktopApi | undefined;
