@@ -6,7 +6,10 @@ import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
  * and several worktrees arrives as several projects with the same label.
  */
 export interface FactoryScopeRepositoryGroup {
-  /** The checkout that tracking registers: the shortest path, so a primary clone wins over its worktrees. */
+  /**
+   * The checkout that tracking registers: a clone over a linked worktree, then
+   * the shortest path, so a worktree that is later archived is not the one tracked.
+   */
   project: FactoryProjectOption;
   checkoutCount: number;
 }
@@ -15,6 +18,7 @@ export interface FactoryScopeProjectPartition {
   tracked: FactoryProjectOption[];
   /** One row per repository that no tracked project already covers. */
   untrackedRepositories: FactoryScopeRepositoryGroup[];
+  /** One row per repository without a GitHub origin. */
   untrackable: FactoryProjectOption[];
 }
 
@@ -28,6 +32,7 @@ export function factoryProjectRepositoryIdentity(project: FactoryProjectOption):
 }
 
 function isPreferredCheckout(candidate: FactoryProjectOption, current: FactoryProjectOption): boolean {
+  if (Boolean(candidate.linkedWorktree) !== Boolean(current.linkedWorktree)) return !candidate.linkedWorktree;
   if (candidate.path.length !== current.path.length) return candidate.path.length < current.path.length;
   if (candidate.path !== current.path) return candidate.path < current.path;
   return candidate.key < current.key;
@@ -38,12 +43,18 @@ export function partitionFactoryScopeProjects(
 ): FactoryScopeProjectPartition {
   const tracked: FactoryProjectOption[] = [];
   const untrackedCheckouts: FactoryProjectOption[] = [];
-  const untrackable: FactoryProjectOption[] = [];
+  const untrackable = new Map<string, FactoryProjectOption>();
   for (const project of projects) {
     const isTracked = project.tracked ?? !project.requiresRegistration;
-    if (isTracked) tracked.push(project);
-    else if (project.origin || project.tracked === undefined) untrackedCheckouts.push(project);
-    else untrackable.push(project);
+    if (isTracked) {
+      tracked.push(project);
+    } else if (project.origin || project.tracked === undefined) {
+      untrackedCheckouts.push(project);
+    } else {
+      const identity = factoryProjectRepositoryIdentity(project);
+      const current = untrackable.get(identity);
+      if (!current || isPreferredCheckout(project, current)) untrackable.set(identity, project);
+    }
   }
 
   // Another checkout of a tracked repository would read the same pull
@@ -62,7 +73,7 @@ export function partitionFactoryScopeProjects(
     if (isPreferredCheckout(project, group.project)) group.project = project;
   }
 
-  return { tracked, untrackedRepositories: [...groups.values()], untrackable };
+  return { tracked, untrackedRepositories: [...groups.values()], untrackable: [...untrackable.values()] };
 }
 
 /** The last two folders of a checkout path, enough to tell same-named checkouts apart. */

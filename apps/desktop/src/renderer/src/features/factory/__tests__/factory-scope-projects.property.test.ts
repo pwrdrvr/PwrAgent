@@ -25,6 +25,7 @@ function checkout(
   repository: string,
   checkoutPath: string,
   tracked: boolean,
+  options: { linkedWorktree?: boolean; cachedRepositoryKey?: boolean } = {},
 ): FactoryProjectOption {
   const [owner, name] = repository.split("/") as [string, string];
   return {
@@ -34,24 +35,31 @@ function checkout(
     tracked,
     ...(tracked ? {} : { requiresRegistration: true as const }),
     origin: { owner, repository: name },
-    repositoryKey: `github.com/${owner}/${name}`.toLowerCase(),
+    // Main omits repositoryKey when neither origin nor the cached identity resolved one.
+    ...(options.cachedRepositoryKey === false ? {} : { repositoryKey: `github.com/${owner}/${name}`.toLowerCase() }),
+    ...(options.linkedWorktree ? { linkedWorktree: true as const } : {}),
   };
 }
 
 // The sidebar's directories: each is a distinct path, a checkout of one of a
-// few repositories, tracked or not.
+// few repositories, tracked or not, a clone or a linked worktree. GitHub
+// owners are case-insensitive, so origins may differ in case.
 const sidebarArb = fc.uniqueArray(
   fc.record({
     repository: fc.constantFrom(...REPOSITORIES),
+    upperOwner: fc.boolean(),
     folder: fc.stringMatching(/^[a-z0-9]{1,12}$/),
     depth: fc.integer({ min: 0, max: 3 }),
     tracked: fc.boolean(),
+    linkedWorktree: fc.boolean(),
+    cachedRepositoryKey: fc.boolean(),
   }),
   { minLength: 1, maxLength: 12, selector: (row) => `${row.depth}/${row.folder}` },
 ).map((rows) => rows.map((row) => checkout(
-  row.repository,
+  row.upperOwner ? row.repository.replace(/^[^/]+/, (owner) => owner.toUpperCase()) : row.repository,
   `/Users/dev/${"w/".repeat(row.depth)}${row.folder}/${row.repository.split("/")[1]}`,
   row.tracked,
+  { linkedWorktree: row.linkedWorktree, cachedRepositoryKey: row.cachedRepositoryKey },
 )));
 
 describe("partitionFactoryScopeProjects", () => {
@@ -95,16 +103,47 @@ describe("partitionFactoryScopeProjects", () => {
     ));
   });
 
+  it("tracks a clone, never a worktree, when the group has a clone", () => {
+    fc.assert(fc.property(sidebarArb, (projects) => {
+      const { untrackedRepositories } = partitionFactoryScopeProjects(projects);
+      for (const group of untrackedRepositories) {
+        const identity = factoryProjectRepositoryIdentity(group.project);
+        const hasClone = projects.some((project) => !project.tracked
+          && !project.linkedWorktree
+          && factoryProjectRepositoryIdentity(project) === identity);
+        if (hasClone) expect(group.project.linkedWorktree).toBeUndefined();
+      }
+    }));
+  });
+
   it("collapses a clone and its worktrees into one row that tracks the clone", () => {
     const projects = [
-      checkout("pwrdrvr/PwrAgent", "/Users/dev/.pwragent/worktrees/mxb90rsa/PwrAgnt", false),
-      checkout("pwrdrvr/PwrAgent", "/Users/dev/pwrdrvr/PwrAgnt", false),
-      checkout("pwrdrvr/PwrAgent", "/Users/dev/.pwragent/worktrees/k2j4h5g6/PwrAgnt", false),
+      checkout("pwrdrvr/PwrAgent", "/Users/dev/.pwragent/worktrees/mxb90rsa/PwrAgnt", false, { linkedWorktree: true }),
+      checkout("pwrdrvr/PwrAgent", "/Users/dev/Documents/Projects/pwrdrvr/PwrAgnt", false),
+      checkout("pwrdrvr/PwrAgent", "/Users/dev/wt/k2/PwrAgnt", false, { linkedWorktree: true }),
     ];
     const { untrackedRepositories } = partitionFactoryScopeProjects(projects);
     expect(untrackedRepositories).toHaveLength(1);
     expect(untrackedRepositories[0]!.checkoutCount).toBe(3);
-    expect(untrackedRepositories[0]!.project.path).toBe("/Users/dev/pwrdrvr/PwrAgnt");
+    // The clone wins even though a worktree has the shorter path.
+    expect(untrackedRepositories[0]!.project.path).toBe("/Users/dev/Documents/Projects/pwrdrvr/PwrAgnt");
+  });
+
+  it("lists a repository without a GitHub origin once under Can't track", () => {
+    const gitlab = (checkoutPath: string, linkedWorktree: boolean): FactoryProjectOption => ({
+      key: `directory:${checkoutPath}`,
+      label: "infra",
+      path: checkoutPath,
+      tracked: false,
+      requiresRegistration: true,
+      repositoryKey: "gitlab.com/northwind/infra",
+      ...(linkedWorktree ? { linkedWorktree: true as const } : {}),
+    });
+    const { untrackable } = partitionFactoryScopeProjects([
+      gitlab("/Users/dev/wt/x1/infra", true),
+      gitlab("/Users/dev/src/northwind/infra", false),
+    ]);
+    expect(untrackable.map((project) => project.path)).toEqual(["/Users/dev/src/northwind/infra"]);
   });
 
   it("does not offer other checkouts of a tracked repository", () => {

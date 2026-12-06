@@ -390,7 +390,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     ? factoryCheckoutPathHint(project.path)
                     : "";
                   return (
-                    <label key={project.key} className="factory-scope-row" title={project.path}>
+                    <label key={project.key} className="factory-scope-row tooltip-target" data-tooltip={project.path}>
                       <input
                         type="checkbox"
                         checked={checked}
@@ -405,9 +405,11 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       <span className="factory-scope-row__name">{project.label}</span>{" "}
                       {pathHint ? <><span className="factory-scope-row__slug factory-mono">{pathHint}</span>{" "}</> : null}
                       <span
-                        className="factory-scope-row__meta factory-num"
+                        className={count === undefined && readError !== undefined
+                          ? "factory-scope-row__meta factory-num tooltip-target"
+                          : "factory-scope-row__meta factory-num"}
                         data-nonzero={count !== undefined && count > 0 ? "true" : "false"}
-                        title={count === undefined ? readError : undefined}
+                        data-tooltip={count === undefined ? readError : undefined}
                       >
                         {count !== undefined
                           ? `${count} ${count === 1 ? "PR" : "PRs"}`
@@ -438,8 +440,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     return (
                       <label
                         key={project.key}
-                        className="factory-scope-row"
-                        title={project.path}
+                        className="factory-scope-row tooltip-target"
+                        data-tooltip={project.path}
                         data-busy={isTracking ? "true" : undefined}
                       >
                         <input
