@@ -30,7 +30,7 @@ describe("git-executable global launch circuit breaker integration", () => {
     });
 
     // Fill the global breaker window (0 OS spawns) and trip it through runGitCommand.
-    for (let i = 0; i < 240; i++) {
+    for (let i = 0; i < 400; i++) {
       gitLaunchCircuitBreaker.admit({ cwd: "/repo/storm", args: ["rev-parse", "--git-dir"], purpose: "stack-checkout" });
     }
 
@@ -44,7 +44,7 @@ describe("git-executable global launch circuit breaker integration", () => {
     expect(loggedErrors).toHaveLength(1);
     const payload = loggedErrors[0]!.payload;
     expect(payload.event).toBe("opened");
-    expect(payload.windowLaunches).toBe(240);
+    expect(payload.windowLaunches).toBe(400);
     expect(payload.trigger).toMatchObject({
       purpose: "directory-status",
       command: "status",

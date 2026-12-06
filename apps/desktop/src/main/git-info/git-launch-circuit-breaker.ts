@@ -63,7 +63,7 @@ export function isGitLaunchCircuitOpenError(error: unknown): error is GitLaunchC
     || (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "GIT_LAUNCH_CIRCUIT_OPEN");
 }
 
-const DEFAULT_MAX_LAUNCHES = 240;
+const DEFAULT_MAX_LAUNCHES = 400;
 const DEFAULT_WINDOW_MS = 2_000;
 const DEFAULT_COOLDOWN_MS = 5_000;
 const DEFAULT_LOG_INTERVAL_MS = 10_000;
