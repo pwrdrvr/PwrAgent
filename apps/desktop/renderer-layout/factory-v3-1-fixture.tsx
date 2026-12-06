@@ -111,7 +111,7 @@ const pwrAgntPrs: FactoryPullRequestProjection[] = [
   // Ready 1: Low-risk docs PR
   pr("pwrdrvr/PwrAgnt", {
     number: 5084,
-    title: "docs(factory): clarify local profile policy precedence over repo factory.toml",
+    title: "docs(factory): clarify local profile policy precedence over repo FACTORY.md",
     activity: {
       checks: "passed",
       updatedAt: NOW - 12 * MIN,
@@ -286,7 +286,7 @@ const pwrAgntPrs: FactoryPullRequestProjection[] = [
 const docsPrs: FactoryPullRequestProjection[] = [
   pr("pwrdrvr/docs.pwragent.ai", {
     number: 94,
-    title: "docs: add Factory v3.1 Semi-auto quickstart without factory.toml",
+    title: "docs: add Factory v3.1 Semi-auto quickstart without FACTORY.md",
     activity: {
       checks: "passed",
       review: "approved",
@@ -303,9 +303,9 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
     projectKey: pwrAgnt.key,
     repository: "pwrdrvr/PwrAgnt",
     policySource: "local",
-    repoTomlFound: false,
+    repoPolicyFound: false,
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/factory.toml", found: false },
+      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: false },
       autopilot: { mode: "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true, linearTeam: "PWR" },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -330,9 +330,9 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
     projectKey: docsSite.key,
     repository: "pwrdrvr/docs.pwragent.ai",
     policySource: "local",
-    repoTomlFound: false,
+    repoPolicyFound: false,
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/factory.toml", found: false },
+      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: false },
       autopilot: { mode: "off", dailySpendUsd: 30, maxConcurrentRuns: 2 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },

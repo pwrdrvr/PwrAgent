@@ -32,7 +32,7 @@ const BASE = "b".repeat(40);
 
 function makePolicy(mode: FactoryAutopilotMode): FactoryPolicy {
   return {
-    source: { ref: "main", commitOid: BASE, path: ".pwragent/factory.toml", found: true },
+    source: { ref: "main", commitOid: BASE, path: ".pwragent/FACTORY.md", found: true },
     autopilot: { mode, dailySpendUsd: 30, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: false },
     triage: { specNeededThreshold: 0.7, sensitiveForcesHuman: true },

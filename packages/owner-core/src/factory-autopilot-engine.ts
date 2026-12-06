@@ -2643,7 +2643,7 @@ export class FactoryAutopilotEngine {
       policy: input.policy,
       policyWarnings: input.policyWarnings,
       policySource: input.policy.policySource ?? (input.policy.source.found ? "repo" : "default"),
-      repoTomlFound: input.policy.source.found,
+      repoPolicyFound: input.policy.source.found,
       todaySpendUsd,
       dailySpendCapUsd: input.policy.autopilot.dailySpendUsd,
       activeRunCount,

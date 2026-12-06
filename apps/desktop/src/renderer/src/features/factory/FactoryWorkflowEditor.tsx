@@ -395,7 +395,7 @@ export function FactoryWorkflowSection(props: {
 
       {isRepoLocked ? (
         <p className="factory-ap-override-note" role="status">
-          Team workflow in <code>.pwragent/factory.toml</code> takes precedence over profile workflows.
+          Team workflow in <code>.pwragent/FACTORY.md</code> takes precedence over profile workflows.
         </p>
       ) : null}
 

@@ -11,7 +11,7 @@ import type {
 
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import { FactoryWindow } from "../FactoryWindow";
-import { formatFactoryProjectTomlExport } from "../FactoryPolicyPanel";
+import { formatFactoryProjectMarkdownExport } from "../FactoryPolicyPanel";
 
 const NOW = 1_790_000_000_000;
 const DAY = 86_400_000;
@@ -83,9 +83,9 @@ function makeSnapshot(projectKey: string, mode: "off" | "observe" | "semi_auto")
     projectKey,
     repository: projectKey === docsProject.key ? "pwrdrvr/docs.pwragent.ai" : "pwrdrvr/PwrAgnt",
     policySource: "local",
-    repoTomlFound: false,
+    repoPolicyFound: false,
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/factory.toml", found: false },
+      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: false },
       autopilot: { mode, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -636,12 +636,12 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       action: "update_local_policy",
       patch: expect.objectContaining({ reviewPolicy: { maxRounds: 0 } }),
     }));
-    const exportedToml = formatFactoryProjectTomlExport({
+    const exportedMarkdown = formatFactoryProjectMarkdownExport({
       ...pwrSnap,
       policy: { ...pwrSnap.policy, preferredBackend: "claude", review: { ...pwrSnap.policy.review, maxRounds: 0 } },
     });
-    expect(exportedToml).toContain('preferred_backend = "claude"');
-    expect(exportedToml).toContain("max_rounds = 0");
+    expect(exportedMarkdown).toContain('preferred_backend: "claude"');
+    expect(exportedMarkdown).toContain("max_rounds: 0");
 
     // Finding #2 & #9: Backlog Delivery loop has NO hardcoded PWR/LAB and hides unchecked ThirdRepo to-do; enrolling without team key omits linearTeamKey.
     await act(async () => { fireEvent.click(within(apPanel).getByRole("button", { name: "Backlog" })); });

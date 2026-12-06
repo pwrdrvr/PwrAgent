@@ -9,7 +9,7 @@ import type {
 import { FACTORY_LANES, FACTORY_STAGES, factoryRows, factoryTrack } from "../factory-board";
 
 const POLICY: FactoryPolicy = {
-  source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/factory.toml", found: true },
+  source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/FACTORY.md", found: true },
   autopilot: { mode: "enforce", dailySpendUsd: 60, maxConcurrentRuns: 3 },
   intake: { label: "factory", redMain: true },
   triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },

@@ -216,7 +216,8 @@ describe("Factory review-vs-logic staleness classification", () => {
       "apps/desktop/AGENTS.md",
       "CLAUDE.md",
       ".agents/skills/model-based-bug-hunt/SKILL.md",
-      ".pwragent/factory.toml",
+      ".pwragent/FACTORY.md",
+      ".pwragent/workflows/bugfix.md",
       ".github/workflows/ci.yml",
     );
 
@@ -256,14 +257,15 @@ describe("Factory review-vs-logic staleness classification", () => {
     );
   });
 
-  it("never downgrades AGENTS.md, CLAUDE.md, skills, factory.toml, or workflows to doc-only", () => {
+  it("never downgrades AGENTS.md, CLAUDE.md, skills, FACTORY.md, or workflows to doc-only", () => {
     for (const file of [
       "AGENTS.md",
       "apps/desktop/AGENTS.md",
       "CLAUDE.md",
       ".agents/skills/foo/SKILL.md",
       ".claude/skills/foo/SKILL.md",
-      ".pwragent/factory.toml",
+      ".pwragent/FACTORY.md",
+      ".pwragent/workflows/bugfix.md",
       ".github/workflows/release.yml",
     ]) {
       expect(classifyReviewChangedPath(file)).toBe("logic");

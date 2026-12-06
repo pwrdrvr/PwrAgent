@@ -41,7 +41,7 @@ const POLICY: FactoryPolicy = {
   source: {
     ref: "refs/remotes/origin/main",
     commitOid: BASE_OID,
-    path: ".pwragent/factory.toml",
+    path: ".pwragent/FACTORY.md",
     found: false,
   },
   autopilot: {
@@ -544,7 +544,7 @@ test("renders two-tier review triage in Evidence & CI and explicit-save Review p
     await autopilotPanel.getByRole("combobox", { name: "Review policy" }).click();
     await factory.getByRole("option", { name: "Managed review unless low-risk" }).click();
     await expect(autopilotPanel.getByRole("combobox", { name: "Review policy" })).toContainText("Managed review unless low-risk");
-    await expect(factory.getByRole("button", { name: /Export \.pwragent\/factory\.toml/ })).toBeVisible();
+    await expect(factory.getByRole("button", { name: /Export \.pwragent\/FACTORY\.md/ })).toBeVisible();
   } finally {
     await app.close();
   }

@@ -78,7 +78,7 @@ substantial coverage. In order:
 
 1. **Hard gates fail closed.** No settled review, open findings, an
    unreadable or truncated diff, an always-human or policy-enforcement path
-   (instruction files, workflows, `.pwragent/factory.toml`, and the Factory
+   (instruction files, workflows, `.pwragent/FACTORY.md`, `.pwragent/workflows/`, and the Factory
    policy, landing-risk, and coverage sources), a sensitive change (auth,
    secrets, payments, personal data, migrations), product logic outside the
    files the reviewed patch touched, or more than 600 changed logic lines or
@@ -110,7 +110,7 @@ evaluator version, and the policy.
 The strictest setting wins: Settings → Factory "Require review strictly on
 the exact final commit" (`[factory] require_exact_head_review` in the
 profile's `config.toml`, default `false`), or the repository's
-`.pwragent/factory.toml` `[review] coverage = "exact_head"` read from the
+`.pwragent/FACTORY.md` (`review.coverage: exact_head`) read from the
 default branch.
 
 ### Known limits

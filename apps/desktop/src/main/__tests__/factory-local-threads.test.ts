@@ -155,7 +155,7 @@ describe("factory-local-threads main-process orchestration", () => {
     expect(reviewStep?.status).not.toBe("done");
   });
 
-  it("applies repo-defined factory.toml workflow over profile workflow library", async () => {
+  it("applies repo-defined FACTORY.md workflow over profile workflow library", async () => {
     const repoSteps: FactoryWorkflowStep[] = [
       { id: "commit", kind: "commit", label: "Commit", gate: "auto", enabled: true, when: "always" },
       { id: "cat", kind: "prompt", label: "Cat", badge: "Cat", gate: "auto", enabled: true, when: "always", text: "Run Cat" },
