@@ -60,6 +60,8 @@ const DEFAULT_BRANCH_CANDIDATES = [
 
 const POLICY_PATH = FACTORY_POLICY_PATH;
 const MAX_REPO_WORKFLOW_FILES = 32;
+const MAX_POLICY_BLOB_BYTES = 128 * 1024;
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 
 function gitEnv(): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
@@ -73,18 +75,116 @@ function gitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-async function git(cwd: string, args: string[], maxBuffer = 65_536, trim = true): Promise<string | undefined> {
+async function git(
+  cwd: string,
+  args: string[],
+  maxBuffer = 65_536,
+  trim = true,
+  input?: string,
+): Promise<string | undefined> {
   try {
     const result = await runGitCommand(cwd, args, {
       env: gitEnv(),
       timeout: 3_000,
       maxBuffer,
+      ...(input !== undefined ? { input } : {}),
     });
     return trim ? result.stdout.trim() : result.stdout;
   } catch (error) {
     if (isGitLaunchCircuitOpenError(error)) throw error;
     return undefined;
   }
+}
+
+interface TreeBlobEntry {
+  path: string;
+  oid: string;
+  size: number;
+}
+
+function parseLsTreeEntries(output: string): TreeBlobEntry[] {
+  const entries: TreeBlobEntry[] = [];
+  for (const record of output.split("\0")) {
+    if (!record) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const header = record.slice(0, tabIdx);
+    const filePath = record.slice(tabIdx + 1);
+    const parts = header.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const [mode, type, oid, rawSize] = parts;
+    if (!mode || !REGULAR_FILE_MODES.has(mode) || type !== "blob" || !oid || !isGitObjectId(oid)) {
+      continue;
+    }
+    const size = Number(rawSize);
+    if (!Number.isSafeInteger(size) || size < 0) continue;
+    entries.push({ path: filePath, oid: oid.toLowerCase(), size });
+  }
+  return entries;
+}
+
+async function readGitBlobsBatch(
+  projectDir: string,
+  entries: readonly TreeBlobEntry[],
+): Promise<Map<string, string>> {
+  const contents = new Map<string, string>();
+  if (entries.length === 0) return contents;
+
+  const uniqueOids = [...new Set(entries.map((entry) => entry.oid))];
+  const maxBuffer = (uniqueOids.length * MAX_POLICY_BLOB_BYTES) + 65_536;
+  const raw = await git(
+    projectDir,
+    ["cat-file", "--batch"],
+    maxBuffer,
+    false,
+    `${uniqueOids.join("\n")}\n`,
+  );
+
+  let framingOk = false;
+  if (raw !== undefined) {
+    const buf = Buffer.from(raw, "utf8");
+    let offset = 0;
+    framingOk = true;
+    for (const expectedOid of uniqueOids) {
+      const nlIdx = buf.indexOf(0x0a, offset);
+      if (nlIdx < 0) {
+        framingOk = false;
+        break;
+      }
+      const header = buf.subarray(offset, nlIdx).toString("utf8");
+      const [oid, type, rawSize] = header.split(" ");
+      const size = Number(rawSize);
+      if (
+        oid?.toLowerCase() !== expectedOid
+        || type !== "blob"
+        || !Number.isSafeInteger(size)
+        || size < 0
+      ) {
+        framingOk = false;
+        break;
+      }
+      const bodyStart = nlIdx + 1;
+      const bodyEnd = bodyStart + size;
+      if (bodyEnd >= buf.length || buf[bodyEnd] !== 0x0a) {
+        framingOk = false;
+        break;
+      }
+      contents.set(expectedOid, buf.subarray(bodyStart, bodyEnd).toString("utf8"));
+      offset = bodyEnd + 1;
+    }
+  }
+
+  if (!framingOk) {
+    for (const oid of uniqueOids) {
+      if (contents.has(oid)) continue;
+      const single = await git(projectDir, ["cat-file", "blob", oid], MAX_POLICY_BLOB_BYTES + 4_096, false);
+      if (single !== undefined) {
+        contents.set(oid, single);
+      }
+    }
+  }
+
+  return contents;
 }
 
 export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: FactoryLocalProjectPolicy): ParsedFactoryPolicy {
@@ -136,8 +236,8 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
       [
         "ls-tree",
         "-r",
+        "-l",
         "-z",
-        "--name-only",
         resolved.oid,
         "--",
         POLICY_PATH,
@@ -149,17 +249,26 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
     if (listed === undefined) {
       throw new Error("Cannot verify the default branch Factory policy.");
     }
-    const treePaths = listed
-      .split("\0")
-      .filter((entry) => entry.length > 0);
-    const hasPolicyFile = treePaths.includes(POLICY_PATH);
-    const workflowPaths = treePaths
-      .filter((entry) => entry.startsWith(`${FACTORY_WORKFLOWS_DIR}/`) && entry.toLowerCase().endsWith(".md"))
-      .sort()
+    const blobEntries = parseLsTreeEntries(listed);
+    const policyEntry = blobEntries.find((entry) => entry.path === POLICY_PATH);
+    const workflowEntries = blobEntries
+      .filter((entry) => entry.path.startsWith(`${FACTORY_WORKFLOWS_DIR}/`) && entry.path.toLowerCase().endsWith(".md"))
+      .sort((a, b) => a.path.localeCompare(b.path))
       .slice(0, MAX_REPO_WORKFLOW_FILES);
 
+    const readableEntries: TreeBlobEntry[] = [];
+    if (policyEntry && policyEntry.size <= MAX_POLICY_BLOB_BYTES) {
+      readableEntries.push(policyEntry);
+    }
+    for (const entry of workflowEntries) {
+      if (entry.size <= MAX_POLICY_BLOB_BYTES) {
+        readableEntries.push(entry);
+      }
+    }
+    const blobsByOid = await readGitBlobsBatch(projectDir, readableEntries);
+
     let result: ParsedFactoryPolicy;
-    if (!hasPolicyFile) {
+    if (!policyEntry) {
       result = {
         policy: defaultFactoryPolicy({
           ref: resolved.ref,
@@ -168,8 +277,17 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
         }),
         warnings: [],
       };
+    } else if (policyEntry.size > MAX_POLICY_BLOB_BYTES) {
+      result = {
+        policy: defaultFactoryPolicy({
+          ref: resolved.ref,
+          commitOid: resolved.oid,
+          found: true,
+        }),
+        warnings: [`${POLICY_PATH} exceeds 128 KiB; falling back to observe defaults.`],
+      };
     } else {
-      const rawMarkdown = await git(projectDir, ["show", `${resolved.oid}:${POLICY_PATH}`], 131_072, false);
+      const rawMarkdown = blobsByOid.get(policyEntry.oid);
       if (rawMarkdown === undefined) {
         throw new Error("Cannot verify the default branch Factory policy.");
       }
@@ -180,16 +298,20 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
       });
     }
 
-    if (workflowPaths.length > 0) {
+    if (workflowEntries.length > 0) {
       const repoWorkflows: FactoryRepoWorkflowDocument[] = [];
       const workflowWarnings: string[] = [];
-      for (const workflowPath of workflowPaths) {
-        const rawWorkflow = await git(projectDir, ["show", `${resolved.oid}:${workflowPath}`], 131_072, false);
-        if (rawWorkflow === undefined) {
-          workflowWarnings.push(`Could not read ${workflowPath} from default branch.`);
+      for (const workflowEntry of workflowEntries) {
+        if (workflowEntry.size > MAX_POLICY_BLOB_BYTES) {
+          workflowWarnings.push(`${workflowEntry.path} exceeds 128 KiB; skipping workflow document.`);
           continue;
         }
-        const parsedWorkflow = parseFactoryWorkflowMarkdown(workflowPath, rawWorkflow);
+        const rawWorkflow = blobsByOid.get(workflowEntry.oid);
+        if (rawWorkflow === undefined) {
+          workflowWarnings.push(`Could not read ${workflowEntry.path} from default branch.`);
+          continue;
+        }
+        const parsedWorkflow = parseFactoryWorkflowMarkdown(workflowEntry.path, rawWorkflow);
         workflowWarnings.push(...parsedWorkflow.warnings);
         if (parsedWorkflow.workflow) {
           repoWorkflows.push(parsedWorkflow.workflow);

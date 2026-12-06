@@ -316,6 +316,36 @@ workflow:
     const failed = parseFactoryPolicy(invalidScalar, SOURCE);
     expect(failed.policy.autopilot.mode).toBe("observe");
     expect(failed.warnings.length).toBeGreaterThan(0);
+
+    // Folded block scalar (>) must preserve newlines around more-indented lines (YAML 1.2 §8.1.3).
+    const folded = `---
+workflow:
+  steps:
+    - id: commit
+      kind: commit
+      label: Commit
+      gate: auto
+    - id: audit
+      kind: prompt
+      label: Folded
+      gate: pause
+      text: >
+        Intro line
+          code_line_1
+          code_line_2
+        Outro line
+---
+`;
+    const parsedFolded = parseFactoryPolicy(folded, SOURCE);
+    expect(parsedFolded.warnings).toEqual([]);
+    expect(parsedFolded.policy.workflow?.steps[1]?.text).toBe("Intro line\n  code_line_1\n  code_line_2\nOutro line\n");
+
+    // Multi-line flow sequence with comments and trailing commas parses linearly without quadratic blowup.
+    const manyCommands = Array.from({ length: 400 }, (_, i) => `    "cmd_${i}", # item ${i}`).join("\n");
+    const parsedMany = parseFactoryPolicy(`---\nverify:\n  commands: [\n${manyCommands}\n  ]\n---\n`, SOURCE);
+    expect(parsedMany.warnings).toEqual([]);
+    expect(parsedMany.policy.verify.commands).toHaveLength(400);
+    expect(parsedMany.policy.verify.commands[399]).toBe("cmd_399");
   });
 
   it("strips rawMarkdown and repoWorkflows when cloning policy onto persisted FactoryRun rows", () => {

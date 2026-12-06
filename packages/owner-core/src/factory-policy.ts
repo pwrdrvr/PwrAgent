@@ -868,17 +868,22 @@ class FactoryYamlParser {
   }
 
   private collectContinuationFlow(initial: string, startLine: number): string {
-    let acc = initial;
-    while (!isBalancedFlow(acc)) {
+    const parts = [initial];
+    const state: FlowBalanceState = { depth: 0, quote: undefined };
+    advanceFlowBalance(state, initial);
+    while (state.quote !== undefined || state.depth > 0) {
       if (this.cursor >= this.lines.length) {
         throw new Error(`Unterminated flow collection starting on line ${startLine}`);
       }
       const next = this.lines[this.cursor]!;
       this.cursor += 1;
       const chunk = stripInlineComment(next.content).trim();
-      if (chunk) acc = `${acc} ${chunk}`;
+      if (chunk) {
+        parts.push(chunk);
+        advanceFlowBalance(state, chunk);
+      }
     }
-    return acc;
+    return parts.join(" ");
   }
 
   private skipEmpty(): void {
@@ -897,25 +902,36 @@ class FactoryYamlParser {
   }
 }
 
+function isMoreIndentedLine(line: string): boolean {
+  return line.length > 0 && (line[0] === " " || line[0] === "\t");
+}
+
 function foldBlockScalarLines(lines: readonly string[]): string {
   if (lines.length === 0) return "";
-  let out = "";
-  for (let i = 0; i < lines.length; i += 1) {
-    const current = lines[i]!;
-    if (i === 0) {
-      out = current;
+  const parts: string[] = [];
+  let pendingBlanks = 0;
+  let prevNonEmpty: string | undefined;
+
+  for (const current of lines) {
+    if (current === "") {
+      pendingBlanks += 1;
       continue;
     }
-    const prev = lines[i - 1]!;
-    if (current === "") {
-      out += "\n";
-    } else if (prev === "") {
-      out += current;
+    if (prevNonEmpty === undefined) {
+      if (pendingBlanks > 0) parts.push("\n".repeat(pendingBlanks));
     } else {
-      out += ` ${current}`;
+      const moreIndented = isMoreIndentedLine(prevNonEmpty) || isMoreIndentedLine(current);
+      if (pendingBlanks === 0) {
+        parts.push(moreIndented ? "\n" : " ");
+      } else {
+        parts.push("\n".repeat(moreIndented ? pendingBlanks + 1 : pendingBlanks));
+      }
     }
+    parts.push(current);
+    prevNonEmpty = current;
+    pendingBlanks = 0;
   }
-  return out;
+  return parts.join("");
 }
 
 function isSequenceContent(content: string): boolean {
@@ -1011,28 +1027,36 @@ function stripInlineComment(text: string): string {
   return text;
 }
 
-function isBalancedFlow(text: string): boolean {
-  let depth = 0;
-  let quote: '"' | "'" | undefined;
+interface FlowBalanceState {
+  depth: number;
+  quote: '"' | "'" | undefined;
+}
+
+function advanceFlowBalance(state: FlowBalanceState, text: string): void {
   for (let idx = 0; idx < text.length; idx += 1) {
     const ch = text[idx]!;
-    if (quote === '"') {
+    if (state.quote === '"') {
       if (ch === "\\") idx += 1;
-      else if (ch === '"') quote = undefined;
-    } else if (quote === "'") {
+      else if (ch === '"') state.quote = undefined;
+    } else if (state.quote === "'") {
       if (ch === "'") {
         if (text[idx + 1] === "'") idx += 1;
-        else quote = undefined;
+        else state.quote = undefined;
       }
     } else if (ch === '"' || ch === "'") {
-      quote = ch;
+      state.quote = ch;
     } else if (ch === "[" || ch === "{") {
-      depth += 1;
+      state.depth += 1;
     } else if (ch === "]" || ch === "}") {
-      depth -= 1;
+      state.depth -= 1;
     }
   }
-  return quote === undefined && depth <= 0;
+}
+
+function isBalancedFlow(text: string): boolean {
+  const state: FlowBalanceState = { depth: 0, quote: undefined };
+  advanceFlowBalance(state, text);
+  return state.quote === undefined && state.depth <= 0;
 }
 
 function parseInlineScalarOrFlow(text: string, lineNumber: number, depth: number): YamlValue {

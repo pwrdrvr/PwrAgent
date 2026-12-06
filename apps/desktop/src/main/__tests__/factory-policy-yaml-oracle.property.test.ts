@@ -64,7 +64,7 @@ describe("parseFactoryPolicy YAML frontmatter differential oracle", () => {
     const blockScalarStyleArb = fc.constantFrom("|", "|-", ">", ">-");
     const cmdArb = fc.stringMatching(/^[a-z0-9 _./:-]{1,28}$/).filter((s) => s.trim().length > 0);
     const labelArb = fc.stringMatching(/^[A-Za-z0-9 _.'-]{1,24}$/).filter((s) => s.trim().length > 0);
-    const promptLineArb = fc.stringMatching(/^[A-Za-z0-9 _.,'()-]{1,30}$/).filter((s) => s.trim().length > 0);
+    const promptLineArb = fc.stringMatching(/^[A-Za-z0-9._'()-][A-Za-z0-9 _.,'()-]{0,29}$/);
     const bodyArb = fc.stringMatching(/^[A-Za-z0-9 #*._\-\n]{0,80}$/);
 
     fc.assert(
@@ -74,7 +74,7 @@ describe("parseFactoryPolicy YAML frontmatter differential oracle", () => {
           spend: fc.integer({ min: 0, max: 500 }),
           concurrent: fc.integer({ min: 1, max: 20 }),
           autopilotStyle: fc.constantFrom("block", "inline_flow", "indented_flow"),
-          commandsStyle: fc.constantFrom("block", "inline_flow", "indented_flow"),
+          commandsStyle: fc.constantFrom("block", "inline_flow", "indented_flow", "multiline_flow"),
           stepsStyle: fc.constantFrom("block", "flow_items", "block_scalar_prompt"),
           boolStyle: boolStyleArb,
           nullLiteral: nullLiteralArb,
@@ -92,6 +92,7 @@ describe("parseFactoryPolicy YAML frontmatter differential oracle", () => {
           workflowName: labelArb,
           promptLines: fc.array(promptLineArb, { minLength: 1, maxLength: 3 }),
           includeTabInBlockScalar: fc.boolean(),
+          includeMoreIndentedFolded: fc.boolean(),
           body: bodyArb,
         }),
         (c) => {
@@ -137,6 +138,13 @@ describe("parseFactoryPolicy YAML frontmatter differential oracle", () => {
             );
           } else if (c.commandsStyle === "inline_flow") {
             sections.push("verify:", `  commands: [${quotedCmds.join(", ")}]`);
+          } else if (c.commandsStyle === "multiline_flow") {
+            sections.push(
+              "verify:",
+              c.commands.length > 0
+                ? ["  commands: [", ...quotedCmds.map((cmd, idx) => `    ${cmd}, # cmd ${idx}`), "  ]"].join("\n")
+                : "  commands: [\n  ]",
+            );
           } else {
             sections.push("verify:", "  commands:", `    [${quotedCmds.join(", ")}]`);
           }
@@ -160,9 +168,11 @@ describe("parseFactoryPolicy YAML frontmatter differential oracle", () => {
             );
           } else if (c.stepsStyle === "block_scalar_prompt") {
             const scalarStyle = c.includeTabInBlockScalar ? "|" : c.blockScalarStyle;
-            const scalarLines = c.promptLines.map((line, idx) => (
-              c.includeTabInBlockScalar && idx === 1 ? `        \t${line}` : `        ${line}`
-            ));
+            const scalarLines = c.promptLines.map((line, idx) => {
+              if (c.includeTabInBlockScalar && idx === 1) return `        \t${line}`;
+              if (c.includeMoreIndentedFolded && idx === 1) return `          ${line}`;
+              return `        ${line}`;
+            });
             sections.push(
               "    - id: commit",
               "      kind: commit",
