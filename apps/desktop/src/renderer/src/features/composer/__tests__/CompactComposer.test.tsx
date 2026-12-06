@@ -164,6 +164,20 @@ describe("CompactComposer", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("takes no pasted or dropped image while disabled", async () => {
+    // A screenshot accepted mid-send became a "newer draft" that made a
+    // failed send drop the operator's text.
+    renderComposer({ disabled: true });
+    const input = screen.getByRole("textbox", { name: "Message Thread t1" });
+    const file = new File(["a"], "a.png", { type: "image/png" });
+    await act(async () => {
+      pasteImage(input, file);
+      fireEvent.drop(input, { dataTransfer: { files: [file], items: [{ getAsFile: () => file, kind: "file", type: file.type }], types: ["Files"] } });
+    });
+    expect(normalizeImageFile).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: "Pasted images" })).toBeNull();
+  });
+
   it("does not send on Enter while disabled", () => {
     // The button checks `disabled`; the key path has to agree. A disabled
     // `<textarea>` used to swallow the keydown natively, but the editor only

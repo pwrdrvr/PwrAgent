@@ -628,8 +628,16 @@ export function CompactComposer(props: CompactComposerProps) {
     [fetchLinearPastedImages, imagesSupported, onAttachmentError],
   );
 
+  // A disabled composer takes no attachments, as its editor takes no text.
+  // One that did let a screenshot arrive mid-send, and a failed send then
+  // treated it as a newer draft and dropped what the operator had typed.
+  const disabled = props.disabled;
   const onPaste = useCallback(
     (event: ClipboardEvent<HTMLElement>) => {
+      if (disabled) {
+        event.preventDefault();
+        return;
+      }
       if (attachTransferredFiles(event.clipboardData)) {
         event.preventDefault();
         return;
@@ -640,22 +648,27 @@ export function CompactComposer(props: CompactComposerProps) {
         void attachLinearPastedImages(text);
       }
     },
-    [attachLinearPastedImages, attachTransferredFiles],
+    [attachLinearPastedImages, attachTransferredFiles, disabled],
   );
 
   const onDragOver = useCallback((event: DragEvent<HTMLElement>) => {
     if (!hasAnyFiles(event.dataTransfer)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
-  }, []);
+    event.dataTransfer.dropEffect = disabled ? "none" : "copy";
+  }, [disabled]);
 
   const onDrop = useCallback(
     (event: DragEvent<HTMLElement>) => {
+      if (disabled) {
+        // Still claimed, so the window never navigates to the dropped file.
+        if (hasAnyFiles(event.dataTransfer)) event.preventDefault();
+        return;
+      }
       if (attachTransferredFiles(event.dataTransfer)) {
         event.preventDefault();
       }
     },
-    [attachTransferredFiles],
+    [attachTransferredFiles, disabled],
   );
 
   // The editor forwards the keys it does not claim itself: Enter without
