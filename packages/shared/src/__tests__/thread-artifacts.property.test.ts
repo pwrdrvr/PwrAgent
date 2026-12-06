@@ -750,61 +750,132 @@ describe("thread artifacts", () => {
     expect(collectTurnArtifactsByTurn(upgradedEntries).get("t1")?.[0]?.title).toBe("claude.ai/artifact/9vMQK…");
   });
 
-  it("property: a page link from the latest publish survives later reads, touches and opens of the same artifact", () => {
-    const canvas = canonicalUrlFor(0);
-    const pages = ["Upstream-Tags", "Published-Tags"] as const;
-    type CanvasOp =
-      | { kind: "publish"; page?: (typeof pages)[number] }
-      | { kind: "read" | "touched" | "opened" };
-    const opArb: fc.Arbitrary<CanvasOp> = fc.oneof(
-      fc.record({ kind: fc.constant("publish" as const), page: fc.option(fc.constantFrom(...pages), { nil: undefined }) }),
-      fc.record({ kind: fc.constantFrom("read" as const, "touched" as const, "opened" as const) }),
-    );
-    const entryFor = (op: CanvasOp, seq: number): AppServerThreadActivityEntry => {
-      const page = op.kind === "publish" ? op.page : undefined;
-      const url = page ? `${canvas}#page-${page}` : canvas;
-      const change: AppServerThreadArtifactChange = op.kind === "publish" ? "updated" : op.kind;
-      const ref: AppServerThreadArtifactRef = {
-        id: UUIDS[0],
-        url,
-        title: "PwrGit",
-        change,
-        ...(page ? { pageName: page } : {}),
-        touchedAt: 1_700_000_000_000 + seq * 1_000,
-      };
-      return {
-        type: "activity",
-        id: `act-${seq}`,
-        summary: `${change} PwrGit`,
-        createdAt: 1_700_000_000_000 + seq * 1_000,
-        status: "completed",
-        details: [],
-        artifacts: [ref],
-        turn: { id: "t1", status: "completed", startedAt: 1_700_000_000_000, completedAt: 1_700_000_100_000 },
-      };
+  // Page-link model. A design-canvas publish names the page it changed and
+  // links to it (`…#page-<name>`). The rule: a link names the page its row
+  // names. For the Details record that is the latest publish's page; for a
+  // turn card it is the latest publish in that turn. Reads, touches and opens
+  // leave the page alone, and either URL form can carry any event.
+  type PageLinkOp = {
+    kind: "publish" | "read" | "touched" | "opened" | "deleted";
+    form: "canonical" | "codeUuid";
+    /** Without the artifact id, a canonical link joins other events only through a bridge. */
+    withId?: boolean;
+    created?: boolean;
+    page?: "Upstream-Tags" | "Published-Tags";
+    turn: 1 | 2;
+  };
+  const pageLinkOpArb: fc.Arbitrary<PageLinkOp> = fc.record({
+    kind: fc.constantFrom("publish" as const, "publish" as const, "read" as const, "touched" as const, "opened" as const, "deleted" as const),
+    form: fc.constantFrom("canonical" as const, "codeUuid" as const),
+    page: fc.option(fc.constantFrom("Upstream-Tags" as const, "Published-Tags" as const), { nil: undefined }),
+    turn: fc.constantFrom(1 as const, 2 as const),
+    withId: fc.boolean(),
+    created: fc.boolean(),
+  }).map((op) => (op.kind === "publish" ? op : { ...op, page: undefined }));
+
+  const pageLinkEntry = (op: PageLinkOp, seq: number): AppServerThreadActivityEntry => {
+    const base = op.form === "canonical" ? canonicalUrlFor(0) : codeUuidUrlFor(0);
+    const url = op.page ? `${base}#page-${op.page}` : base;
+    const change: AppServerThreadArtifactChange = op.kind === "publish" ? (op.created ? "created" : "updated") : op.kind;
+    const ref: AppServerThreadArtifactRef = {
+      ...(op.withId === false ? {} : { id: UUIDS[0] }),
+      url,
+      title: "PwrGit",
+      change,
+      ...(op.page ? { pageName: op.page } : {}),
+      touchedAt: 1_700_000_000_000 + seq * 1_000,
     };
+    return {
+      type: "activity",
+      id: `act-${seq}`,
+      summary: `${change} PwrGit`,
+      createdAt: 1_700_000_000_000 + seq * 1_000,
+      status: "completed",
+      details: [],
+      artifacts: [ref],
+      turn: {
+        id: `t${op.turn}`,
+        status: "completed",
+        startedAt: 1_700_000_000_000 + op.turn * 10_000,
+        completedAt: 1_700_000_000_000 + op.turn * 10_000 + 5_000,
+      },
+    };
+  };
 
-    fc.assert(fc.property(fc.array(opArb, { minLength: 1, maxLength: 8 }), (ops) => {
-      const entries = ops.map(entryFor);
-      const publishes = ops.filter((op): op is Extract<CanvasOp, { kind: "publish" }> => op.kind === "publish");
-      const lastPage = publishes.at(-1)?.page;
-      // The link names the page the latest publish named, and nothing else.
-      const expectedUrl = lastPage ? `${canvas}#page-${lastPage}` : canvas;
+  const pageOfUrl = (url: string | undefined): string | undefined => {
+    const hash = url?.indexOf("#") ?? -1;
+    return url && hash >= 0 ? url.slice(hash + "#page-".length) : undefined;
+  };
 
-      const record = collectThreadArtifacts(entries)[0];
-      if (publishes.length > 0) {
-        expect(record?.pageName).toBe(lastPage);
-        expect(record?.url).toBe(expectedUrl);
-      } else if (record) {
-        // A touch alone records nothing; a read or open records the bare link.
-        expect(record.url).toBe(canvas);
+  function replayPageLinks(rawOps: readonly PageLinkOp[]): void {
+    // Turns run in order: a turn-1 event never follows a turn-2 event.
+    const ops = [...rawOps].sort((left, right) => left.turn - right.turn);
+    const entries = ops.map(pageLinkEntry);
+
+    const records = collectThreadArtifacts(entries);
+    const byTurn = collectTurnArtifactsByTurn(entries);
+    // Every record and card with a link: the link names exactly the page it names.
+    // A deleted record has no link.
+    for (const item of [...records, ...[...byTurn.values()].flat()].filter((row) => row.url)) {
+      expect({ key: item.key, linked: pageOfUrl(item.url) }).toEqual({ key: item.key, linked: item.pageName });
+    }
+    // Ordering oracles hold where every event carries the id, so all of them reach one record.
+    if (ops.some((op) => op.withId === false)) {
+      return;
+    }
+
+    const sinceDelete = ops.slice(ops.map((op) => op.kind).lastIndexOf("deleted") + 1);
+    const lastPublish = sinceDelete.filter((op) => op.kind === "publish").at(-1);
+    const record = records[0];
+    if (lastPublish && record) {
+      expect({ page: record.pageName, linked: pageOfUrl(record.url) })
+        .toEqual({ page: lastPublish.page, linked: lastPublish.page });
+    }
+
+    for (const turn of [1, 2] as const) {
+      const turnOps = ops.filter((op) => op.turn === turn);
+      const sinceTurnDelete = turnOps.slice(turnOps.map((op) => op.kind).lastIndexOf("deleted") + 1);
+      const turnPublish = sinceTurnDelete.filter((op) => op.kind === "publish").at(-1);
+      const row = byTurn.get(`t${turn}`)?.[0];
+      // Scope: a card for a turn that only opened the canvas names no page; which
+      // page its link opens is not part of this rule.
+      if (turnPublish && row) {
+        expect({ turn, page: row.pageName, linked: pageOfUrl(row.url) })
+          .toEqual({ turn, page: turnPublish.page, linked: turnPublish.page });
       }
+    }
+  }
 
-      const row = collectTurnArtifactsByTurn(entries).get("t1")?.[0];
-      if (row && publishes.length > 0) {
-        expect(row.pageName).toBe(lastPage);
-        expect(row.url).toBe(expectedUrl);
-      }
-    }));
+  // #5084 review: a read of the canvas after a page publish dropped the page link.
+  it("keeps a page link through a later read of the same canvas", () => {
+    replayPageLinks([
+      { kind: "publish", form: "canonical", page: "Upstream-Tags", turn: 1 },
+      { kind: "read", form: "canonical", turn: 1 },
+    ]);
+  });
+
+  // Model search: a page published through `/code/artifact/<uuid>`, then a read of the
+  // canonical link. The canonical form won and took the bare link with it.
+  it("keeps a page link when a later event upgrades the link to the canonical form", () => {
+    replayPageLinks([
+      { kind: "publish", form: "codeUuid", page: "Upstream-Tags", turn: 1 },
+      { kind: "read", form: "canonical", turn: 1 },
+    ]);
+  });
+
+  // The same upgrade the other way: a canonical page link, then a page-less publish
+  // through the `/code/` form. The canonical form stays, and must lose the old page.
+  it("drops an older page link when a page-less publish arrives through the other link form", () => {
+    replayPageLinks([
+      { kind: "publish", form: "canonical", page: "Upstream-Tags", turn: 1 },
+      { kind: "publish", form: "codeUuid", turn: 1 },
+    ]);
+  });
+
+  it("property: a link names the page its record or turn card names", () => {
+    fc.assert(fc.property(fc.array(pageLinkOpArb, { minLength: 1, maxLength: 10 }), replayPageLinks), {
+      // MBT_RUNS widens a local search; the shared package has no Node types.
+      numRuns: Number((globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.MBT_RUNS ?? 20),
+    });
   });
 });
