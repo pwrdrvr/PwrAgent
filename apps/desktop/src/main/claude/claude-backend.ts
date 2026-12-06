@@ -1322,6 +1322,30 @@ export class ClaudeBackend {
     return this.sessions.get(threadId)?.config.permissionMode;
   }
 
+  /** Resolve a Claude model alias (such as `opus` or `opus[1m]`) via the live SDK catalog. */
+  resolveKnownModel(model: string | undefined): string | undefined {
+    const trimmed = model?.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.includes(",")) {
+      return trimmed
+        .split(",")
+        .map((part) => this.resolveKnownModel(part) ?? part.trim())
+        .filter(Boolean)
+        .join(", ");
+    }
+    const bare = trimmed.replace(/\[1m\]$/i, "");
+    const resolved = this.sdkCatalogResolutions?.get(trimmed.toLowerCase())
+      ?? this.sdkCatalogResolutions?.get(bare.toLowerCase());
+    return (resolved ?? trimmed).replace(/\[1m\]$/i, "");
+  }
+
+  /** The resolved model for an active Claude session, used before its first usage row lands. */
+  liveResolvedModel(threadId: string): string | undefined {
+    const live = this.sessions.get(threadId);
+    if (!live) return undefined;
+    return this.resolveKnownModel(live.config.model ?? live.session.thread.model);
+  }
+
   /** See `ClaudeSessionStore.changeToken`. */
   async archiveCleanupChangeToken(): Promise<string> {
     return await this.store.changeToken();

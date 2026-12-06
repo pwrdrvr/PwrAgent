@@ -467,12 +467,22 @@ export class ThreadUsageLedger {
 
   private observeAcpContextWindow(event: AgentEvent): void {
     const { notification, backend } = event;
-    if (notification.method !== "thread/contextWindow/updated" || !isAcpBackendId(backend)
+    const isAcp = isAcpBackendId(backend);
+    if (notification.method !== "thread/contextWindow/updated"
+      || (!isAcp && backend !== "claude")
       || event.federationTarget?.scope === "remote") return;
     const { source, turnId, threadId, usedTokens, modelContextWindow } = notification.params;
-    if (source || typeof turnId !== "string" || !turnId
+    if (source || typeof threadId !== "string" || !threadId
       || typeof usedTokens !== "number" || !Number.isFinite(usedTokens) || usedTokens < 0
       || typeof modelContextWindow !== "number" || !Number.isFinite(modelContextWindow) || modelContextWindow <= 0) return;
+    if (usedTokens > 0) {
+      this.host().tokenMiserStore?.recordParentContextTokens({
+        backend,
+        threadId,
+        usedTokens,
+      });
+    }
+    if (!isAcp || typeof turnId !== "string" || !turnId) return;
     const recent = this.recentlyCompletedThreadUsageTurns.get([backend, threadId].join(":"));
     if (recent?.turnId === turnId && !recent.acpPromptSettling) return;
     const key = JSON.stringify([backend, threadId, turnId]);
@@ -484,13 +494,6 @@ export class ThreadUsageLedger {
       peakContextTokens: Math.max(previous?.peakContextTokens ?? 0, usedTokens),
       modelContextWindow,
     });
-    if (usedTokens > 0) {
-      this.host().tokenMiserStore?.recordParentContextTokens({
-        backend,
-        threadId,
-        usedTokens,
-      });
-    }
     if (this.acpTurnContexts.size > 1_000) {
       this.acpTurnContexts.delete(this.acpTurnContexts.keys().next().value!);
     }
@@ -3628,14 +3631,29 @@ export class ThreadUsageLedger {
             ...(runtime?.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
           };
         }
+      } else if (backend === "claude") {
+        const sessionModel = this.context.providers.claude?.liveResolvedModel?.(threadId);
+        if (sessionModel) return { model: sessionModel };
       }
       return undefined;
     }
     if (!isAcpBackendId(backend)) {
-      return this.context.stores.usage.readLatestThreadUsageModel({
+      const latest = await this.context.stores.usage.readLatestThreadUsageModel({
         backend,
         threadId,
       });
+      if (backend === "claude") {
+        const resolved = this.context.providers.claude?.resolveKnownModel?.(latest?.model)
+          ?? latest?.model
+          ?? this.context.providers.claude?.liveResolvedModel?.(threadId);
+        if (resolved) {
+          return {
+            ...(latest ?? {}),
+            model: resolved,
+          };
+        }
+      }
+      return latest;
     }
     const latest = await this.context.stores.usage.readLatestThreadUsageModel({
       backend,
@@ -3661,7 +3679,7 @@ export class ThreadUsageLedger {
     if (!supportsTokenMiserLedgerBackend(event.backend)) {
       return;
     }
-    if (isAcpBackendId(event.backend)) {
+    if (isAcpBackendId(event.backend) || event.backend === "claude") {
       await this.recordAcpContextWindowParentModelRequest(event);
       return;
     }
@@ -3782,8 +3800,9 @@ export class ThreadUsageLedger {
   }
 
   /**
-   * ACP backends (such as Antigravity) report per-turn token totals only at
-   * turn end, but emit live mid-turn `thread/contextWindow/updated` (`usedTokens`)
+   * Backends whose `thread/tokenUsage/updated` does not carry a monotonically
+   * growing session-cumulative `total` (ACP backends like Antigravity and
+   * Claude Code) emit live mid-turn `thread/contextWindow/updated` (`usedTokens`)
    * as each model step grows the active context window. Use monotonic increases
    * in `usedTokens` as the thread's parent model request boundary for cached
    * payload replay accounting, and treat sharp (>50%) drops as compaction /
