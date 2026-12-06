@@ -54,6 +54,8 @@ export type ClaudeSession = {
   sdkSessionId?: string;
   /** Claude cleared the conversation. Only a later init can name a resumable session. */
   awaitingResetInit?: true;
+  /** Past reset sessions for SDK sub-agent transcript reads, newest first. */
+  resetSessionIds?: string[];
   /**
    * The folder whose Claude project holds `sdkSessionId`'s file, when the
    * thread has since moved to another cwd. Claude keeps a resumed session's

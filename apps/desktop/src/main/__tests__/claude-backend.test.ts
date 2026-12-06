@@ -196,7 +196,12 @@ describe("Claude SDK backend", () => {
       expect(entries).toContainEqual(expect.objectContaining({ text: "Earlier answer" }));
       expect.soft(entries).toContainEqual(expect.objectContaining({ type: "activity", summary: expect.stringMatching(/reset|clear/i) }));
       expect.soft((await f.store.read(threadId)).sdkSessionId).toBe(laterInit ? confirmed : undefined);
-      const reopened = f.openBackend();
+      // A cold reader still finds the sub-agent under the discarded session.
+      const reopened = f.openBackend({ ...f.backendOptions, getSubagentMessages: async (id) =>
+        id === previous ? [{ type: "assistant", uuid: "child", session_id: id, parent_tool_use_id: "call",
+          parent_agent_id: null, message: { role: "assistant", content: [{ type: "text", text: "Earlier report" }] } }] : [],
+      });
+      expect((await reopened.readSubAgentTranscript(threadId, "agent")).lastAssistantMessage).toBe("Earlier report");
       await reopened.startTurn({ threadId, input: [{ type: "text", text: "Next" }] });
       await f.waitForTurn();
       expect(f.queries[1].resume).toBe(laterInit ? confirmed : undefined);
@@ -206,11 +211,18 @@ describe("Claude SDK backend", () => {
       }
     });
 
-    it("reports transcript loss flushed after a successful result and input EOF", async () => {
+    it.each([false, true])("reports transcript loss at EOF when saving the warning fails = %s", async (rejectNotice) => {
       // Exercise the shipped SDK's stdin/stdout handling. Only the CLI process
       // is simulated: it flushes the warning once the SDK closes its input.
       const sdk = await import("@anthropic-ai/claude-agent-sdk");
       const f = await fixture();
+      if (rejectNotice) {
+        const append = f.store.append.bind(f.store);
+        vi.spyOn(f.store, "append").mockImplementation(async (id, entries, end) => {
+          if (entries.some((row) => row.id === `notice:${conversation}`)) throw new Error("EDQUOT");
+          await append(id, entries, end);
+        });
+      }
       const backend = f.openBackend({ ...f.backendOptions, query: ({ prompt, options }) => sdk.query({
         prompt, options: { ...options, spawnClaudeCodeProcess: () => {
           const child = Object.assign(new EventEmitter(), {
@@ -265,19 +277,33 @@ describe("Claude SDK backend", () => {
       expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
     });
 
-    it("settles the current task row only from its own run's notification", async () => {
+    it.each([false, true])("settles each task row from its own run when A's first notification is delayed = %s", async (delayed) => {
       const f = await fixture(async function* () {
         for (const run of ["A", "B"]) {
+          const start = { type: "system", subtype: "task_started", task_id: "same", run_id: run,
+            tool_use_id: `call-${run}`, description: run, is_backgrounded: true } as SDKMessage;
+          if (delayed && run === "A") yield start;
           yield { type: "assistant", parent_tool_use_id: null, message: { id: run, content: [
             { type: "tool_use", id: `call-${run}`, name: "Bash", input: { command: "sleep 1" } },
           ] } } as SDKMessage;
-          yield { type: "system", subtype: "task_started", task_id: "same", run_id: run,
-            tool_use_id: `call-${run}`, description: run, is_backgrounded: true } as SDKMessage;
+          if (!delayed || run !== "A") yield start;
           yield { type: "user", message: { content: [
             { type: "tool_result", tool_use_id: `call-${run}`, content: "Running" },
           ] }, tool_use_result: { backgroundTaskId: "same" } } as SDKMessage;
-          if (run === "B") yield { type: "system", subtype: "task_notification", task_id: "same",
-            run_id: "A", status: "failed", summary: "late A" } as SDKMessage;
+          if (run === "A" && delayed) {
+            // The old row also has to survive its desktop turn.
+            yield success;
+            yield { type: "system", subtype: "init", session_id: confirmed } as SDKMessage;
+            continue;
+          }
+          if (run === "B") {
+            for (const tool_use_id of [undefined, "call-B"]) {
+              yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id,
+                run_id: "A", status: "failed", summary: "Mismatched receipt" } as SDKMessage;
+            }
+            yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id: "call-A",
+              run_id: "A", status: "completed", summary: "finished A" } as SDKMessage;
+          }
           yield { type: "system", subtype: "task_notification", task_id: "same", run_id: run,
             status: "completed", summary: `finished ${run}` } as SDKMessage;
         }
@@ -286,6 +312,7 @@ describe("Claude SDK backend", () => {
       const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
       await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run twice" }] });
       await f.waitForTurn();
+      if (delayed) await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
       const entries = await f.store.entries(threadId);
       for (const run of ["A", "B"]) {
         const row = entries.find((entry) => entry.id === `call-${run}`);
@@ -295,6 +322,7 @@ describe("Claude SDK backend", () => {
     });
 
     it("marks an unfinished detached call failed when its process exits", async () => {
+      const exit = Promise.withResolvers<void>();
       const f = await fixture(async function* () {
         yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
           { type: "tool_use", id: "unfinished", name: "WebFetch", input: { url: "https://example.org" } },
@@ -303,9 +331,18 @@ describe("Claude SDK backend", () => {
           { type: "tool_result", tool_use_id: "unfinished", content: "Still running" },
         ] } } as SDKMessage;
         yield success;
+        await exit.promise;
       });
       const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
       const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Fetch" }] });
+      try {
+        await f.waitForTurn();
+        expect.soft(() => f.backend.assertWorkspaceMovable(threadId)).toThrow("background tasks");
+        expect((await f.backend.previewRewind(threadId, { messageId: `user:${turnId}`, turnId })).unavailableReason)
+          .toContain("background tasks");
+      } finally {
+        exit.resolve();
+      }
       await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
       const entries = await f.store.entries(threadId);
       expect(entries.find((row) => row.id === "unfinished")).toMatchObject({
@@ -4486,6 +4523,27 @@ describe("Claude SDK backend", () => {
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
+  it("drains the pending read when the task follow-up grace expires", async () => {
+    const closed = Promise.withResolvers<void>();
+    const f = await fixture(async function* (_options, prompt) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield { type: "system", subtype: "task_started", task_id: "one", description: "Run", is_backgrounded: true } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Started" } as SDKMessage;
+      yield { type: "system", subtype: "task_notification", task_id: "one", status: "completed", summary: "Done" } as SDKMessage;
+      await input.next(); // CLI waits for stdin EOF while PwrAgent awaits its next output.
+      yield { type: "system", subtype: "session_writes_lost", uuid: "00000000-0000-4000-8000-000000000001",
+        session_id: "one", error_code: "ENOSPC", lost: ["transcript"], transcript_session_ids: ["one"] };
+    });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 1 });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }], onSessionClosed: closed.resolve });
+    await closed.promise;
+    expect(f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []))
+      .toContainEqual(expect.stringContaining("ENOSPC"));
+    expect(f.events.filter(({ notification }) => notification.method === "turn/completed")).toHaveLength(1);
+  });
+
   it("closes the session when Claude runs no follow-up for a settled task", async () => {
     const f = await fixture(async function* () {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
@@ -4496,7 +4554,7 @@ describe("Claude SDK backend", () => {
       // The CLI stays connected; nothing else arrives.
       await new Promise<void>(() => {});
     });
-    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50 });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50, exitNoticeDrainMs: 10 });
     const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
     const started = Date.now();
     await backend.startTurn({ threadId, input: [{ type: "text", text: "Sleep" }] });

@@ -165,6 +165,8 @@ export type ClaudeBackendOptions = {
   planLimits?: PlanLimitStore;
   /** Overrides CLAUDE_TASK_FOLLOW_UP_GRACE_MS. */
   taskFollowUpGraceMs?: number;
+  /** Maximum wait for a CLI to finish its output after stdin closes. */
+  exitNoticeDrainMs?: number;
   /** Maximum wait for launch-time MCP configuration. */
   mcpStartupTimeoutMs?: number;
   /** Overrides CLAUDE_LIVE_USAGE_INTERVAL_MS. */
@@ -616,7 +618,10 @@ type LiveSession = {
   /** Re-reads the wakes when the soonest one stops holding the session. */
   wakeExpiryTimer?: ReturnType<typeof setTimeout>;
   /** Tool rows a task may still settle, with the desktop turn that shows them. */
-  toolRows: Map<string, { entry: AppServerThreadActivityEntry; turnId: string; toolName: string }>;
+  toolRows: Map<string, {
+    entry: AppServerThreadActivityEntry; turnId: string; toolName: string;
+    taskRun?: { taskId: string; runId: string };
+  }>;
   /** Tool calls answered with a background placeholder and not yet settled. */
   launchedToolUseIds: Set<string>;
   /** Web calls still loading after the CLI yielded to a user message. */
@@ -1295,6 +1300,7 @@ export class ClaudeBackend {
         linkedDirectories: params.linkedDirectories ?? [{ id: params.cwd, kind: "local", label: path.basename(params.cwd), path: params.cwd }],
       },
       forkFromSdkSessionId,
+      ...(source.resetSessionIds ? { resetSessionIds: source.resetSessionIds } : {}),
       // A pending rewind point is where the source's conversation continues.
       ...(source.resumeSessionAt ? { resumeSessionAt: source.resumeSessionAt } : {}),
       ...(source.contextWindow ? { contextWindow: source.contextWindow } : {}),
@@ -1539,6 +1545,7 @@ export class ClaudeBackend {
     // before a fork, lives under that earlier session.
     const sessionIds = [...new Set([
       session.sdkSessionId,
+      ...session.resetSessionIds ?? [],
       ...(session.sessionRestarts ?? []).map((restart) => restart.previousSdkSessionId).reverse(),
       session.forkFromSdkSessionId,
     ].filter((id): id is string => Boolean(id)))];
@@ -1586,7 +1593,7 @@ export class ClaudeBackend {
     if (live?.turn || (live?.sessionState !== undefined && live.sessionState !== "idle")) {
       throw new Error("Interrupt the active Claude turn before archiving.");
     }
-    if (live && (!archived || live.tasks.active().length > 0 || !live.sessionWakes.hasPending())) {
+    if (live && (!archived || this.hasRunningTasks(live) || !live.sessionWakes.hasPending())) {
       throw new Error("Stop Claude's background tasks before archiving.");
     }
     // Only Claude's own scheduled wakes keep this process; archiving ends them.
@@ -1611,7 +1618,7 @@ export class ClaudeBackend {
     if (live?.turn || (!live && this.starting.has(threadId))) {
       throw new Error("Wait for the active Claude turn to finish before moving this thread.");
     }
-    if (live && live.tasks.active().length > 0) {
+    if (live && this.hasRunningTasks(live)) {
       throw new Error("Stop Claude's background tasks before moving this thread.");
     }
   }
@@ -2362,6 +2369,7 @@ export class ClaudeBackend {
     let failure: string | undefined;
     const iterator = live.query![Symbol.asyncIterator]();
     let drain = false;
+    let pendingExitRead: Promise<IteratorResult<SDKMessage, void>> | undefined;
     try {
       for (;;) {
         const pending = iterator.next();
@@ -2376,7 +2384,12 @@ export class ClaudeBackend {
           if (live.turn?.abandoned) await this.endTurn(live, live.turn);
           if (!live.turn && this.sessionSettled(live)) break;
         }
-        if (step === CLAUDE_WAKE || step.done) break;
+        if (step === CLAUDE_WAKE) {
+          drain = true;
+          pendingExitRead = pending;
+          break;
+        }
+        if (step.done) break;
         const message = step.value;
         live.messageSeq += 1;
         const topLevel = (message.type === "assistant" || message.type === "stream_event") && !message.parent_tool_use_id;
@@ -2406,6 +2419,11 @@ export class ClaudeBackend {
             turn.needsUsageBaseline = false;
           }
           const reset = (metadata: ClaudeSession) => {
+            // Sub-agent transcripts stay with their parent SDK sessions.
+            // These IDs are read-only history, including a reset before init.
+            metadata.resetSessionIds = [...new Set([
+              metadata.sdkSessionId, message.session_id, metadata.forkFromSdkSessionId, ...metadata.resetSessionIds ?? [],
+            ].filter((id): id is string => Boolean(id)))];
             metadata.awaitingResetInit = true;
             delete metadata.sdkSessionId;
             delete metadata.forkFromSdkSessionId;
@@ -2604,7 +2622,7 @@ export class ClaudeBackend {
       const turn = live.turn;
       if (turn?.started && !live.controller.signal.aborted) failure = await this.turnFailure(live, turn);
       if (drain && !live.controller.signal.aborted && !live.released) {
-        await this.drainExitNotices(live, iterator);
+        await this.drainExitNotices(live, iterator, pendingExitRead);
       }
     } catch (error) {
       failure ??= claudeExceptionMessage(error, live.stderr);
@@ -2619,14 +2637,18 @@ export class ClaudeBackend {
    * a result we already accepted.
    */
   private async drainExitNotices(
-    live: LiveSession, iterator: AsyncIterator<SDKMessage>,
+    live: LiveSession, iterator: AsyncIterator<SDKMessage>, pending?: Promise<IteratorResult<SDKMessage>>,
   ): Promise<void> {
     live.input.close();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 2_000); });
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), this.options.exitNoticeDrainMs ?? 2_000);
+    });
     try {
       for (;;) {
-        const step = await Promise.race([iterator.next(), deadline]);
+        // A grace wake leaves next() in flight. It owns the first exit frame.
+        const step = await Promise.race([pending ?? iterator.next(), deadline]);
+        pending = undefined;
         if (!step || step.done) return;
         if (step.value.type === "system" && step.value.subtype === "session_writes_lost") {
           await this.consumeNotice(step.value, live, live.turn, "");
@@ -2747,16 +2769,20 @@ export class ClaudeBackend {
     return live.lastNotificationSeq < live.lastResultSeq || live.followUpWaivedAt === live.messageSeq;
   }
 
+  private hasRunningTasks(live: LiveSession): boolean {
+    return live.detachedToolUseIds.size > 0 || live.tasks.active().length > 0;
+  }
+
   /** Ending the process would end work: a running task, or a wake Claude scheduled. */
   private processHoldsWork(live: LiveSession): boolean {
-    return live.detachedToolUseIds.size > 0 || live.tasks.active().length > 0 || live.sessionWakes.hasPending();
+    return this.hasRunningTasks(live) || live.sessionWakes.hasPending();
   }
 
   /** Bound the wait for a follow-up Claude may not run. */
   private armFollowUpGrace(live: LiveSession): void {
     if (live.followUpTimer) clearTimeout(live.followUpTimer);
     live.followUpTimer = undefined;
-    if (live.turn || live.tasks.active().length > 0) return;
+    if (live.turn || this.hasRunningTasks(live)) return;
     if (live.lastNotificationSeq < live.lastResultSeq) return;
     if (live.sessionState !== undefined && live.sessionState !== "idle") return;
     const armedAt = live.messageSeq;
@@ -3047,17 +3073,30 @@ export class ClaudeBackend {
     if (message.type !== "system") return;
     const before = live.tasks.active();
     const { settled } = live.tasks.apply(message);
+    // The tracker follows the newest run. Keep the run identity with its
+    // tool row so a late terminal receipt can finish that row on any turn.
+    if ((message.subtype === "task_started" || message.subtype === "task_progress")
+      && message.run_id && message.tool_use_id) {
+      const row = live.toolRows.get(message.tool_use_id);
+      if (row && (!row.taskRun || (row.taskRun.taskId === message.task_id && row.taskRun.runId < message.run_id))) {
+        row.taskRun = { taskId: message.task_id, runId: message.run_id };
+      }
+    }
     // Claude answers a task that ends with a native turn. Its terminal
     // task_updated arrives before the notification, and either can be first.
     const active = new Set(live.tasks.active().map((task) => task.taskId));
     if (before.some((task) => !active.has(task.taskId)) || (settled && !settled.task.ambient)) {
       live.lastNotificationSeq = live.messageSeq;
     }
-    if (settled?.task.toolUseId) {
-      const { task, summary } = settled;
-      const status = task.status === "completed" ? "completed" : task.status === "stopped" ? "cancelled" : "failed";
-      await this.settleTaskToolCall(live, settled.task.toolUseId, status, summary);
+    if (message.subtype !== "task_notification") return;
+    const toolUseId = settled?.task.toolUseId ?? message.tool_use_id;
+    if (!toolUseId) return;
+    if (!settled) {
+      const owner = live.toolRows.get(toolUseId)?.taskRun;
+      if (!owner || owner.taskId !== message.task_id || owner.runId !== message.run_id) return;
     }
+    const status = message.status === "completed" ? "completed" : message.status === "stopped" ? "cancelled" : "failed";
+    await this.settleTaskToolCall(live, toolUseId, status, message.summary);
   }
 
   /**
@@ -3862,8 +3901,12 @@ export class ClaudeBackend {
       if (entry?.type !== "activity") continue;
       // A background launch answers with a placeholder. The task's
       // notification completes the row.
+      // A task start can also precede its tool row. Bind it at the launch
+      // result using the same lookup that recognizes a background call.
+      const background = !detached && !block.is_error ? live.tasks.backgroundTaskForToolUse(block.tool_use_id) : undefined;
+      if (row && background?.runId) row.taskRun = { taskId: background.taskId, runId: background.runId };
       const launchedTask = !detached && !block.is_error
-        && (live.tasks.isBackgroundToolUse(block.tool_use_id) || claudeBackgroundLaunch(message.tool_use_result));
+        && (background !== undefined || claudeBackgroundLaunch(message.tool_use_result));
       if (launchedTask) live.launchedToolUseIds.add(block.tool_use_id);
       else if (!detached) live.tasks.settleForeground(block.tool_use_id);
       entry.status = block.is_error ? "failed" : launchedTask ? "in_progress" : "completed";
@@ -3982,8 +4025,8 @@ export class ClaudeBackend {
         createdAt: turn?.entries.get(id)?.createdAt ?? Date.now(), turn: { id: turn?.turnId ?? live.lastTurnId },
       };
       if (turn) {
-        turn.entries.set(id, entry);
         await this.appendTurnEntries(threadId, turn, [entry]);
+        turn.entries.set(id, entry);
       } else {
         await this.store.append(threadId, [entry]);
       }
@@ -4046,8 +4089,10 @@ export class ClaudeBackend {
         const sessions = message.transcript_session_ids?.join(", ");
         const text = `Claude could not save ${what} (${message.error_code}).`
           + (sessions ? ` Resuming these sessions may omit messages: ${sessions}.` : "");
-        await record("Claude could not save session data", text, "warning");
         await warn(text);
+        await record("Claude could not save session data", text, "warning").catch((error: unknown) => {
+          claudeBackendLog.warn("Could not persist Claude's write-loss warning", { threadId, error });
+        });
         return;
       }
       case "status":
@@ -4367,7 +4412,7 @@ export class ClaudeBackend {
     if (live?.turn || (!live && this.starting.has(threadId))) {
       throw new Error("Wait for the active Claude turn to finish before rewinding.");
     }
-    if (live && live.tasks.active().length > 0) throw new Error("Stop Claude's background tasks before rewinding.");
+    if (live && this.hasRunningTasks(live)) throw new Error("Stop Claude's background tasks before rewinding.");
   }
 
   /**

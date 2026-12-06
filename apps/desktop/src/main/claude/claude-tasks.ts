@@ -282,9 +282,12 @@ export class ClaudeTaskTracker {
     }
   }
 
-  /** Whether the call launched a task that now runs in the background. */
-  isBackgroundToolUse(toolUseId: string): boolean {
-    return [...this.tasks.values()].some((task) => task.toolUseId === toolUseId && task.backgrounded && task.status === "running");
+  /** The running background task launched by this tool call, when registered. */
+  backgroundTaskForToolUse(toolUseId: string): ClaudeTask | undefined {
+    for (const task of this.tasks.values()) {
+      if (task.toolUseId === toolUseId && task.backgrounded && task.status === "running") return task;
+    }
+    return undefined;
   }
 
   /** Tool calls whose task has not settled, whether or not it is activity. */
