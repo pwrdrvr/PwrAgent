@@ -8,6 +8,8 @@ import type {
 
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { NAVIGATION_QUERY_PROTOCOL_VERSION } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
 import "../src/renderer/src/styles/app.css";
@@ -391,7 +393,44 @@ const makeProjection = (projectKey: string): FactoryProjectProjection => {
   };
 };
 
+// The New brief panel's start: the project's new-thread settings and this
+// machine's provider catalog, as the composer reads them.
+const fixtureBackends = [
+  {
+    kind: "codex",
+    label: "Codex",
+    available: true,
+    capabilities: { createThread: true },
+    launchpadOptions: {
+      models: [
+        { id: "gpt-5.5", label: "GPT-5.5", current: true, supportsReasoning: true, reasoningEfforts: ["low", "medium", "high", "xhigh"] },
+        { id: "gpt-5.5-mini", label: "GPT-5.5 mini", supportsReasoning: true, reasoningEfforts: ["low", "medium", "high"] },
+      ],
+      reasoningEfforts: ["low", "medium", "high", "xhigh"],
+    },
+  },
+  {
+    kind: "claude",
+    label: "Claude",
+    available: true,
+    capabilities: { createThread: true },
+    launchpadOptions: {
+      models: [
+        { id: "claude-opus-5-5", label: "Opus 5.5", current: true, supportsReasoning: true, reasoningEfforts: ["low", "medium", "high", "max"] },
+      ],
+    },
+  },
+] as unknown as BackendSummary[];
+
 const api: Partial<DesktopApi> = {
+  getNavigationLaunchpadConfig: async () => ({
+    protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
+    revision: "fixture",
+    defaults: { backend: "codex", executionMode: "default", workMode: "local", model: "gpt-5.5", reasoningEffort: "high" },
+  }),
+  materializeDirectoryLaunchpad: (async () => ({ backend: "codex", threadId: "fixture-brief" })) as unknown as DesktopApi["materializeDirectoryLaunchpad"],
+  submitThreadReply: (async () => ({ backend: "codex", threadId: "fixture-brief", queueStatus: "started" })) as unknown as DesktopApi["submitThreadReply"],
+  listBackends: async () => ({ fetchedAt: NOW, backends: fixtureBackends }),
   listFactoryProjects: async () => projectsList,
   readFactoryProjectsBatch: async (req) => req.projects.map((p) => ({
     projectKey: p.projectKey,

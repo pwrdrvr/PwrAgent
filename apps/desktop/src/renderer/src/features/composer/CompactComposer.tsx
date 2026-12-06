@@ -108,6 +108,8 @@ export type CompactComposerProps = {
   canSteer?: boolean;
   canAttachLocalFiles?: boolean;
   disabled?: boolean;
+  /** Extra class on the root, for a host that sizes the field differently. */
+  className?: string;
   /** Shared draft store for a failed submission displaced by newer text. */
   draftStore?: ComposerDraftStore;
   draftScopeKey?: string;
@@ -169,6 +171,10 @@ export type CompactComposerProps = {
   ) => void | boolean | Promise<boolean | void>;
   pastedImageMaxPatches?: number;
   placeholder?: string;
+  /** The field's accessible name. Defaults to `Message <threadTitle>`. */
+  label?: string;
+  /** The primary button's idle text. Defaults to Send (Queue while busy). */
+  sendLabel?: string;
   /** Rendered at the bottom of the settings chip's menu. */
   secondaryActions?: CompactComposerAction[];
   /** Access and the menu's open hook; see the type's doc comment. */
@@ -755,7 +761,7 @@ export function CompactComposer(props: CompactComposerProps) {
   ) : null;
 
   return (
-    <div className="compact-composer">
+    <div className={["compact-composer", props.className].filter(Boolean).join(" ")}>
       <div className="compact-composer__field">
         <ComposerTiptapInput
           ref={mentions.inputRef}
@@ -766,7 +772,7 @@ export function CompactComposer(props: CompactComposerProps) {
           inlineHint={mentions.commandInlineHint}
           disabled={props.disabled}
           id={inputId}
-          label={`Message ${props.threadTitle}`}
+          label={props.label ?? `Message ${props.threadTitle}`}
           markdownConversion
           onChange={mentions.handleChange}
           onDragOver={onDragOver}
@@ -963,7 +969,7 @@ export function CompactComposer(props: CompactComposerProps) {
               ? "Sending…"
               : props.busy
                 ? "Queue"
-                : "Send"}
+                : props.sendLabel ?? "Send"}
         </button>
         {queueTooltip.tooltipNode}
       </div>
