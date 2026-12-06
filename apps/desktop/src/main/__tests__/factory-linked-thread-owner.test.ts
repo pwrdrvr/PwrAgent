@@ -178,3 +178,37 @@ it("keeps inventory links when a command returns a snapshot for an older reposit
     lease.mockRestore();
   }
 });
+
+it("snoozes only the runs linked to the selected thread before the snooze clears settlement", async () => {
+  const overlay = getDesktopOverlayStore();
+  const selected = { backend: "codex", threadId: "snooze-a-selected" } as const;
+  const alternate = { backend: "codex", threadId: "snooze-b-alternate" } as const;
+  const urls = [10, 11, 12].map((number) => `https://github.com/northwind/aster/pull/${number}`);
+  const prs = urls.map((url, index) => pr(url, index + 10));
+  const runtime = owner.factoryAutopilot!;
+  const lease = vi.spyOn(owner.federationLease, "snapshot");
+  lease.mockReturnValue({ ...owner.federationLease.snapshot(), leaseHeld: true });
+  try {
+    await overlay.setThreadPullRequests({ ...selected, prs });
+    await overlay.setThreadPullRequests({ ...alternate, prs: [prs[1]!] });
+    overlay.setThreadsSettled({ threads: [selected], settled: true, at: Date.now() });
+    const before = await runtime.command({
+      action: "sync_inventory", projectKey, repository, repositoryId: repository,
+      pullRequests: prs.map(({ url, number }) => ({ prNumber: number, title: `PR ${number}`, url })),
+    }) as FactoryAutopilotProjectSnapshot;
+    expect(urls.map((url) => before.linkedThreadsByPrUrl?.[url]?.threadId))
+      .toEqual([selected.threadId, alternate.threadId, selected.threadId]);
+
+    const snoozedUntil = Date.now() + 3_600_000;
+    const after = await runtime.command({
+      action: "snooze_run", projectKey, prNumber: 10, prUrl: urls[0], snoozedUntil,
+    }) as FactoryAutopilotProjectSnapshot;
+
+    expect((await overlay.getThreadOverlayState(selected))?.settledAt).toBeUndefined();
+    expect(after.linkedThreadsByPrUrl?.[urls[1]!]?.threadId).toBe(selected.threadId);
+    expect(after.runs.filter((run) => run.snoozedUntil === snoozedUntil).map((run) => run.prNumber).sort())
+      .toEqual([10, 12]);
+  } finally {
+    lease.mockRestore();
+  }
+});
