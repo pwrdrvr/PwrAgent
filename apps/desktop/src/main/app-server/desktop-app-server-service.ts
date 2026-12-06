@@ -4666,6 +4666,7 @@ class DesktopAppServerService {
     const byKey = new Map(launchpads.map((row) => [row.directoryKey, row]));
     const options: FactoryProjectOption[] = [...available];
     const listed = new Set(available.map((row) => row.key));
+    const pinnedCandidates: Array<{ key: string; label: string; path: string; registered: boolean }> = [];
     for (const pin of Object.values(await store.readAllDirectoryOverlays())) {
       if (listed.has(pin.directoryKey) || !pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
       const row = byKey.get(pin.directoryKey);
@@ -4673,8 +4674,18 @@ class DesktopAppServerService {
         || row.directoryKind !== "directory" || row.federationTarget?.scope === "remote")) continue;
       const folder = pin.directoryKey.slice("directory:".length);
       if (!path.isAbsolute(folder)) continue;
-      options.push({ key: pin.directoryKey, label: row?.directoryLabel ?? path.basename(folder),
-        path: folder, tracked: false, requiresRegistration: true });
+      pinnedCandidates.push({
+        key: pin.directoryKey,
+        label: row?.directoryLabel ?? path.basename(folder),
+        path: folder,
+        registered: false,
+      });
+    }
+    for (let start = 0; start < pinnedCandidates.length; start += 4) {
+      const batch = await Promise.all(pinnedCandidates.slice(start, start + 4).map(inspect));
+      for (const inspected of batch) {
+        options.push({ ...inspected, tracked: false, requiresRegistration: true });
+      }
     }
     return options;
   }

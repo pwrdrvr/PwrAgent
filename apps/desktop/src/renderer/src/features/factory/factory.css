@@ -8147,7 +8147,19 @@
 }
 
 .factory-ap-local .select-trigger:focus-visible,
-.factory-loop-card .select-trigger:focus-visible {
+.factory-loop-card .select-trigger:focus-visible,
+.factory-loop-card__team-input:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+.factory-loop-card__team-input {
+  width: 140px;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-size: 12.5px;
 }

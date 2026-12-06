@@ -101,10 +101,14 @@ function formatReviewProof(item: FactoryQueueItem): { tone: "ok" | "bad" | "warn
     };
   }
   if (item.section === "ready" && item.decision.readyReason === "low_risk") {
+    const isDocsOnly = item.blast.docFiles > 0
+      && item.blast.logicFiles === 0
+      && item.blast.testFiles === 0
+      && (item.blast.depsConfigFiles ?? 0) === 0;
     return {
       tone: "ok",
       value: "Low-risk fast path",
-      detail: item.blast.docFiles > 0 && item.blast.testFiles === 0
+      detail: isDocsOnly
         ? "Docs only · review not required"
         : "Low-risk diff · review not required",
     };

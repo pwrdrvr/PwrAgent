@@ -494,7 +494,9 @@ export function buildFactoryQueueItem(params: {
     rollbackKind: rollback.kind,
     filesObserved,
     changedFiles,
-    changedLines: change ? change.additions + change.deletions : pr?.activity?.size && pr.activity.size.additions + pr.activity.size.deletions,
+    changedLines: change
+      ? change.additions + change.deletions
+      : (activityAdditions !== undefined && activityDeletions !== undefined ? activityAdditions + activityDeletions : undefined),
     riskRouting: params.riskRouting,
     policyPending: params.policyPending,
     reviewDecision: pr?.activity?.review,

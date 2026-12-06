@@ -138,15 +138,18 @@ const REVIEW_POLICY_PRESET_OPTIONS: readonly SelectOption<ReviewPolicyPreset>[] 
   { value: "github", label: "GitHub approval only" },
 ];
 
-const DEFAULT_BACKEND_OPTIONS: readonly SelectOption<string>[] = [
-  { value: "codex", label: "Codex · this Mac" },
-  { value: "claude", label: "Claude Code · this Mac" },
-];
+function defaultBackendOptions(localMachineLabel?: string): SelectOption<string>[] {
+  const host = localMachineLabel?.trim() || "this machine";
+  return [
+    { value: "codex", label: `Codex · ${host}` },
+    { value: "claude", label: `Claude Code · ${host}` },
+  ];
+}
 
 function inferReviewPolicyPreset(snapshot: FactoryAutopilotProjectSnapshot): ReviewPolicyPreset {
+  if (snapshot.policy.review.maxRounds === 0) return "github";
   const routing = snapshot.policy.riskRouting;
   if (routing?.allowLowRiskFastPath === false) return "every";
-  if (routing?.allowGithubApprovedReady !== false && snapshot.policy.review.maxRounds === 0) return "github";
   return "risky";
 }
 
@@ -158,6 +161,14 @@ export function formatFactoryProjectTomlExport(snapshot: FactoryAutopilotProject
     `daily_spend_usd = ${policy.autopilot.dailySpendUsd}`,
     `max_concurrent_runs = ${policy.autopilot.maxConcurrentRuns}`,
   ];
+  if (policy.preferredBackend?.trim()) {
+    lines.push(`preferred_backend = "${policy.preferredBackend.trim()}"`);
+  }
+  lines.push(
+    "",
+    "[review]",
+    `max_rounds = ${policy.review.maxRounds}`,
+  );
   if (policy.riskRouting) {
     lines.push(
       "",
@@ -179,6 +190,7 @@ export function FactoryLocalAutopilotPanel(props: {
   snapshot?: FactoryAutopilotProjectSnapshot;
   busy?: boolean;
   error?: string;
+  localMachineLabel?: string;
   backendOptions?: readonly SelectOption<string>[];
   onSelectProject: (projectKey: string) => void;
   onUpdateLocalPolicy: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void> | void;
@@ -191,6 +203,7 @@ export function FactoryLocalAutopilotPanel(props: {
     snapshot,
     busy,
     error,
+    localMachineLabel,
     onSelectProject,
     onUpdateLocalPolicy,
     onOpenBacklog,
@@ -208,17 +221,18 @@ export function FactoryLocalAutopilotPanel(props: {
   const backendOptions = useMemo<SelectOption<string>[]>(() => {
     const base = props.backendOptions && props.backendOptions.length > 0
       ? [...props.backendOptions]
-      : [...DEFAULT_BACKEND_OPTIONS];
+      : defaultBackendOptions(localMachineLabel);
     const current = snapshot?.policy.preferredBackend;
     if (current && !base.some((option) => option.value === current)) {
       base.push({ value: current, label: current });
     }
     return base;
-  }, [props.backendOptions, snapshot?.policy.preferredBackend]);
+  }, [localMachineLabel, props.backendOptions, snapshot?.policy.preferredBackend]);
 
-  const effectiveMode: "off" | "observe" | "semi_auto" = snapshot?.policy.autopilot.mode === "observe"
+  const rawMode = snapshot?.policy.autopilot.mode;
+  const effectiveMode: "off" | "observe" | "semi_auto" = rawMode === "observe"
     ? "observe"
-    : snapshot?.policy.autopilot.mode === "semi_auto" || snapshot?.policy.autopilot.mode === "enforce"
+    : rawMode === "semi_auto" || rawMode === "enforce"
       ? "semi_auto"
       : "off";
   const allowLowRisk = snapshot?.policy.riskRouting?.allowLowRiskFastPath !== false;
@@ -229,6 +243,7 @@ export function FactoryLocalAutopilotPanel(props: {
     ?? snapshot?.policy.policySource
     ?? (snapshot?.repoTomlFound || snapshot?.policy.source.found ? "repo" : "local");
   const isRepoOverride = policySource === "repo" || Boolean(snapshot?.repoTomlFound) || Boolean(snapshot?.policy.source.found);
+  const controlsDisabled = Boolean(busy || isRepoOverride);
 
   const applyPatch = (patch: FactoryLocalProjectPolicy) => {
     void onUpdateLocalPolicy(selectedProject.key, patch);
@@ -266,7 +281,9 @@ export function FactoryLocalAutopilotPanel(props: {
 
       {isRepoOverride ? (
         <p className="factory-ap-override-note" role="status">
-          Team override in <code>.pwragent/factory.toml</code> takes precedence over profile defaults.
+          {rawMode === "enforce"
+            ? <>Repo policy sets <code>mode = &quot;enforce&quot;</code> in <code>.pwragent/factory.toml</code>. Edit that file in the repository to change these settings.</>
+            : <>Team override in <code>.pwragent/factory.toml</code> takes precedence over local profile settings. Edit that file in the repository to change these controls.</>}
         </p>
       ) : null}
 
@@ -287,14 +304,18 @@ export function FactoryLocalAutopilotPanel(props: {
               type="button"
               role="radio"
               aria-checked={effectiveMode === value}
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => applyPatch({ autopilotMode: value })}
             >
               {label}
             </button>
           ))}
         </div>
-        <div className="factory-ap-help">{AUTOPILOT_MODE_HELP[effectiveMode]}</div>
+        <div className="factory-ap-help">
+          {rawMode === "enforce"
+            ? "Enforce mode is active via .pwragent/factory.toml."
+            : AUTOPILOT_MODE_HELP[effectiveMode]}
+        </div>
       </div>
 
       <div className="factory-ap-field">
@@ -304,15 +325,18 @@ export function FactoryLocalAutopilotPanel(props: {
           aria-label="Review policy"
           value={reviewPreset}
           options={REVIEW_POLICY_PRESET_OPTIONS}
-          disabled={busy}
+          disabled={controlsDisabled}
           onChange={(nextPreset) => {
+            const positiveRounds = snapshot?.policy.review.maxRounds && snapshot.policy.review.maxRounds > 0
+              ? snapshot.policy.review.maxRounds
+              : 3;
             if (nextPreset === "every") {
               applyPatch({
                 riskRouting: {
                   allowLowRiskFastPath: false,
                   allowGithubApprovedReady: allowGithubApproved,
                 },
-                reviewPolicy: { maxRounds: 2 },
+                reviewPolicy: { maxRounds: positiveRounds },
               });
             } else if (nextPreset === "github") {
               applyPatch({
@@ -328,7 +352,7 @@ export function FactoryLocalAutopilotPanel(props: {
                   allowLowRiskFastPath: true,
                   allowGithubApprovedReady: allowGithubApproved,
                 },
-                reviewPolicy: { maxRounds: 2 },
+                reviewPolicy: { maxRounds: positiveRounds },
               });
             }
           }}
@@ -342,7 +366,7 @@ export function FactoryLocalAutopilotPanel(props: {
           role="switch"
           aria-checked={allowLowRisk}
           aria-label="Low-risk fast path"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => applyPatch({
             riskRouting: {
               allowLowRiskFastPath: !allowLowRisk,
@@ -365,7 +389,7 @@ export function FactoryLocalAutopilotPanel(props: {
           role="switch"
           aria-checked={allowGithubApproved}
           aria-label="Allow GitHub approvals"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => applyPatch({
             riskRouting: {
               allowLowRiskFastPath: allowLowRisk,
@@ -388,7 +412,7 @@ export function FactoryLocalAutopilotPanel(props: {
           aria-label="Backend"
           value={preferredBackend}
           options={backendOptions}
-          disabled={busy}
+          disabled={controlsDisabled}
           onChange={(nextBackend) => applyPatch({ preferredBackend: nextBackend })}
         />
       </div>

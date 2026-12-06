@@ -2,7 +2,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { createManualPrRun, reduceFactoryRun } from "@pwragent/owner-core/factory-autopilot-engine";
+import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import { factoryDispatchThread, resolveFactoryDispatchBackend } from "../factory/factory-dispatch-backend";
 import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
@@ -90,4 +92,49 @@ it("holds an unacknowledged merge when the owner's always-human policy cannot be
   });
   expect(result).toMatchObject({ ok: false, code: "unavailable", message: "policy unavailable" });
   expect(merge).not.toHaveBeenCalled();
+});
+
+it("accepts maxRounds: 0 for GitHub-approval-only policy across local validation, TOML parsing, and autopilot transitions", () => {
+  const patch = parseFactoryProjectPolicy({
+    riskRouting: { allowLowRiskFastPath: true, allowGithubApprovedReady: true },
+    reviewPolicy: { maxRounds: 0 },
+  });
+  expect(patch.reviewPolicy?.maxRounds).toBe(0);
+
+  const source = { ref: "origin/main", commitOid: "a".repeat(40), found: true };
+  const parsed = parseFactoryPolicy('[autopilot]\nmode = "semi_auto"\npreferred_backend = "claude"\n[review]\nmax_rounds = 0\n', source);
+  expect(parsed.warnings).toEqual([]);
+  expect(parsed.policy.review.maxRounds).toBe(0);
+  expect(parsed.policy.preferredBackend).toBe("claude");
+
+  const headOid = "b".repeat(40);
+  const run = createManualPrRun({
+    id: "run-gh-only",
+    projectKey: "directory:/repo",
+    repository: "org/repo",
+    repositoryId: "R_repo",
+    prNumber: 77,
+    url: "https://github.com/org/repo/pull/77",
+    title: "GitHub approval only PR",
+    headOid,
+    baseOid: "a".repeat(40),
+    policy: parsed.policy,
+    now: 1000,
+  });
+  const res = reduceFactoryRun(run, {
+    kind: "pr_observed",
+    prNumber: 77,
+    prUrl: "https://github.com/org/repo/pull/77",
+    headOid,
+    baseOid: "a".repeat(40),
+    checksState: "passed",
+    changedFiles: ["src/a.ts"],
+    at: 2000,
+  }, {
+    todaySpendUsd: 0,
+    activeRunCount: 0,
+  });
+  expect(res.run.review.roundCapHit).toBe(false);
+  expect(res.run.blockerKind).not.toBe("round_cap");
+  expect(res.run.stage).toBe("land");
 });

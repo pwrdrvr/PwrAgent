@@ -662,7 +662,14 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
             : [
               <>{methodMeta.verb} {oidNode} into {item.baseRef}</>,
               item.decision.readyReason === "low_risk"
-                ? `Route: low-risk fast path (${item.blast.docFiles > 0 && item.blast.testFiles === 0 ? "docs only" : "low-risk diff"}, CI green)`
+                ? `Route: low-risk fast path (${
+                  item.blast.docFiles > 0
+                  && item.blast.logicFiles === 0
+                  && item.blast.testFiles === 0
+                  && (item.blast.depsConfigFiles ?? 0) === 0
+                    ? "docs only"
+                    : "low-risk diff"
+                }, CI green)`
                 : item.decision.readyReason === "github_approved"
                   ? "Route: GitHub approval on head, CI green"
                   : "Route: managed review (0 open findings), CI green",

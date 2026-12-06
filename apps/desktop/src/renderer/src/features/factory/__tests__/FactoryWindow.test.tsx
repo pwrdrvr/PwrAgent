@@ -3093,18 +3093,18 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
   await click(screen.getByRole("tab", { name: /^Backlog/ }));
   const loopRegion = await screen.findByTestId("factory-delivery-loop");
   expect(within(loopRegion).getByText("Delivery loop")).toBeVisible();
-  expect(within(loopRegion).getByText("AST")).toBeVisible();
+  expect(within(loopRegion).getByDisplayValue("AST")).toBeVisible();
 
   // Switch to Cedar: Delivery loop reflects Cedar's team key CDR.
   await selectScopeProject(/^Cedar\b/);
   await waitFor(() => {
-    expect(within(screen.getByTestId("factory-delivery-loop")).getByText("CDR")).toBeVisible();
+    expect(within(screen.getByTestId("factory-delivery-loop")).getByDisplayValue("CDR")).toBeVisible();
   });
 
   // Switch to non-Linear project (Birch): Delivery loop shows not-connected state cleanly.
   await selectScopeProject(/^Birch\b/);
   await waitFor(() => {
-    expect(within(screen.getByTestId("factory-delivery-loop")).queryByText("CDR")).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("factory-delivery-loop")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
   });
   expect(within(screen.getByTestId("factory-delivery-loop")).getByText(/Linear isn't connected/)).toBeVisible();
 });

@@ -425,7 +425,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
             })}
           </ul>
           <div className="factory-drafts-pop__foot">
-            A draft enters Needs you only when its thread finished in the last 72h.
+            A draft enters Needs you only when its thread finished in the last 48h.
           </div>
         </div>
       ) : null}

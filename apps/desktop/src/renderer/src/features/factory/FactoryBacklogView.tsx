@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   threadTodoBlockingItems,
   type ThreadTodo,
@@ -152,6 +152,7 @@ function BacklogRowMenu(props: {
 
 export interface FactoryBacklogViewProps {
   scope: "all" | string;
+  selectedProjectKeys?: ReadonlySet<string>;
   /** When true, `todos` are already filtered for the active project (including federated repositoryKey matches). */
   preFiltered?: boolean;
   projects: readonly FactoryProjectOption[];
@@ -203,6 +204,7 @@ function isIssueInDeliveryPipeline(issue: FactoryDeliveryLoopIssueInput): boolea
 export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const {
     scope,
+    selectedProjectKeys,
     preFiltered,
     projects,
     todos,
@@ -242,6 +244,18 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     [projects],
   );
 
+  const selectedRepoKeys = useMemo(() => {
+    if (!selectedProjectKeys) return undefined;
+    const keys = new Set<string>();
+    for (const p of projects) {
+      if (!selectedProjectKeys.has(p.key)) continue;
+      if (p.repositoryKey) keys.add(p.repositoryKey.toLowerCase());
+      for (const rk of p.repositoryKeys ?? []) keys.add(rk.toLowerCase());
+      if (p.origin) keys.add(`github.com/${p.origin.owner}/${p.origin.repository}`.toLowerCase());
+    }
+    return keys;
+  }, [projects, selectedProjectKeys]);
+
   const backlogTodos = useMemo(() => {
     const eligible: ThreadTodo[] = [];
     for (const card of todos) {
@@ -251,11 +265,20 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       if (card.action?.type === "merge_pull_request") continue;
       const cardProject = card.targetProject ?? card.sourceProject;
       const projectKey = cardProject?.key;
-      if (!preFiltered && scope !== "all" && projectKey && projectKey !== scope) continue;
+      const repoKey = cardProject?.repositoryKey?.toLowerCase();
+      if (!preFiltered) {
+        if (selectedProjectKeys) {
+          const matchesKey = Boolean(projectKey && selectedProjectKeys.has(projectKey));
+          const matchesRepo = Boolean(repoKey && selectedRepoKeys?.has(repoKey));
+          if (!matchesKey && !matchesRepo) continue;
+        } else if (scope !== "all" && projectKey && projectKey !== scope) {
+          continue;
+        }
+      }
       eligible.push(card);
     }
     return eligible;
-  }, [doneIds, preFiltered, scope, todos]);
+  }, [doneIds, preFiltered, scope, selectedProjectKeys, selectedRepoKeys, todos]);
 
   const stalenessPartition = useMemo(
     () => partitionThreadTodosByStaleness(
@@ -268,15 +291,15 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
   const loopEnrolled = Boolean(deliveryLoopSnapshot?.config.enrolled);
   const wipCap = Math.max(1, Math.min(9, deliveryLoopSnapshot?.config.caps.perTick.implement ?? 2));
-  const activeTeamKey = linearTeamKey ?? deliveryLoopSnapshot?.config.linearTeamKey ?? "PWR";
+  const activeTeamKey = (linearTeamKey ?? deliveryLoopSnapshot?.config.linearTeamKey ?? "").trim();
+  const [teamInput, setTeamInput] = useState(activeTeamKey);
+  useEffect(() => {
+    setTeamInput(activeTeamKey);
+  }, [activeTeamKey, deliveryLoopSnapshot?.projectKey]);
 
   const linearTeamOptions = useMemo(() => {
-    const base = availableLinearTeams && availableLinearTeams.length > 0
-      ? [...availableLinearTeams]
-      : [
-        { key: "PWR", label: "Linear · PWR (PwrAgent)" },
-        { key: "LAB", label: "Linear · LAB (PwrSuiteLab)" },
-      ];
+    if (!availableLinearTeams || availableLinearTeams.length === 0) return [];
+    const base = [...availableLinearTeams];
     if (activeTeamKey && !base.some((team) => team.key === activeTeamKey)) {
       base.unshift({ key: activeTeamKey, label: `Linear · ${activeTeamKey}` });
     }
@@ -344,7 +367,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
     if (deliveryLoopSnapshot) {
       const loopProjectLabel = projectLabelByKey.get(deliveryLoopSnapshot.projectKey);
-      if (scope === "all" || scope === deliveryLoopSnapshot.projectKey) {
+      const loopInScope = selectedProjectKeys
+        ? selectedProjectKeys.has(deliveryLoopSnapshot.projectKey)
+        : (scope === "all" || scope === deliveryLoopSnapshot.projectKey);
+      if (loopInScope) {
         for (const issue of deliveryLoopSnapshot.issues) {
           if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
           if (pipelineIssueIds.has(issue.id)) continue;
@@ -384,6 +410,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     pipelineIssueIds,
     projectLabelByKey,
     scope,
+    selectedProjectKeys,
     stalenessPartition.active,
   ]);
 
@@ -498,10 +525,11 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const handleToggleEnrolled = () => {
     if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
     if (!loopEnrolled) {
+      const normalizedTeam = (linearTeamOptions.length > 0 ? activeTeamKey : teamInput).trim().toUpperCase();
       void onDeliveryLoopCommand({
         action: "enroll",
         projectKey: deliveryLoopSnapshot.projectKey,
-        linearTeamKey: activeTeamKey,
+        ...(normalizedTeam ? { linearTeamKey: normalizedTeam } : {}),
       });
     } else {
       void onDeliveryLoopCommand({
@@ -523,7 +551,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     });
   };
 
-  const handleTeamChange = (nextTeam: string) => {
+  const handleTeamChange = (nextTeamRaw: string) => {
+    const nextTeam = nextTeamRaw.trim().toUpperCase();
+    if (!nextTeam || nextTeam === activeTeamKey) return;
     onChangeLinearTeam?.(nextTeam);
     if (onDeliveryLoopCommand && deliveryLoopSnapshot) {
       void onDeliveryLoopCommand(
@@ -545,14 +575,33 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             </h3>
             {deliveryLoopSnapshot.linearConnected ? (
               <>
-                <Select
-                  className="factory-loop-card__team"
-                  aria-label="Linear team"
-                  value={activeTeamKey}
-                  options={linearTeamOptions}
-                  disabled={deliveryLoopBusy}
-                  onChange={handleTeamChange}
-                />
+                {linearTeamOptions.length > 0 ? (
+                  <Select
+                    className="factory-loop-card__team"
+                    aria-label="Linear team"
+                    value={activeTeamKey}
+                    options={linearTeamOptions}
+                    disabled={deliveryLoopBusy}
+                    onChange={handleTeamChange}
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    className="factory-loop-card__team-input factory-mono"
+                    aria-label="Linear team"
+                    placeholder="Linear team key"
+                    value={teamInput}
+                    disabled={deliveryLoopBusy}
+                    onChange={(event) => setTeamInput(event.target.value)}
+                    onBlur={() => handleTeamChange(teamInput)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        handleTeamChange(teamInput);
+                      }
+                    }}
+                  />
+                )}
                 <div className="factory-loop-card__enroll">
                   <button
                     type="button"

@@ -230,7 +230,7 @@ const pwrAgntPrs: FactoryPullRequestProjection[] = [
       changedFiles: ["package.json", "pnpm-lock.yaml"],
     },
   }),
-  // Quiet 10d+ rows (collapsed by default)
+  // Quiet 10d+ rows (collapsed by default; >80 lines so they need review instead of low-risk fast path)
   pr("pwrdrvr/PwrAgnt", {
     number: 3910,
     title: "chore(storage): drop legacy migration compatibility shim",
@@ -238,7 +238,7 @@ const pwrAgntPrs: FactoryPullRequestProjection[] = [
       checks: "passed",
       updatedAt: NOW - 14 * DAY,
       author: "huntharo",
-      files: [{ path: "packages/sqlite-storage/src/compat.ts", additions: 4, deletions: 62 }],
+      files: [{ path: "packages/sqlite-storage/src/compat.ts", additions: 34, deletions: 62 }],
       changedFiles: ["packages/sqlite-storage/src/compat.ts"],
     },
   }),
@@ -249,7 +249,7 @@ const pwrAgntPrs: FactoryPullRequestProjection[] = [
       checks: "passed",
       updatedAt: NOW - 19 * DAY,
       author: "huntharo",
-      files: [{ path: "packages/federation/src/capabilities.ts", additions: 18, deletions: 31 }],
+      files: [{ path: "packages/federation/src/capabilities.ts", additions: 58, deletions: 41 }],
       changedFiles: ["packages/federation/src/capabilities.ts"],
     },
   }),

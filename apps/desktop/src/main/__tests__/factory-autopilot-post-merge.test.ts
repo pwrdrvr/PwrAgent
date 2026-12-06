@@ -216,4 +216,58 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
     const snapshot = engine.readProjectSnapshot({ projectKey, policy, policyWarnings: [] });
     expect(snapshot.observeEntries.filter((entry) => entry.step === "post_merge")).toHaveLength(mode === "observe" ? 2 : 0);
   });
+
+  it("detects reverts for legacy slug-only manual_pr runs when repositoryId is a GitHub node ID", async () => {
+    const { engine, policy } = await setupHarness("semi_auto");
+    const projectKey = "directory:/example/aster";
+    let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const headOid = "a".repeat(40);
+    const mergeCommitOid = "b".repeat(40);
+    const revertOid = "c".repeat(40);
+    const notifyRevert = vi.fn(async () => undefined);
+
+    const attached = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind/aster",
+      repositoryId: "northwind/aster",
+      prNumber: 701,
+      url: "https://github.com/northwind/aster/pull/701",
+      title: "Legacy slug-only run",
+      headOid,
+      baseOid: "9".repeat(40),
+      policy,
+    });
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "pr_observed",
+      prNumber: 701,
+      prUrl: "https://github.com/northwind/aster/pull/701",
+      headOid,
+      baseOid: "9".repeat(40),
+      lifecycle: "merged",
+      mergeCommitOid,
+      at: ++clock,
+    });
+
+    const postMerge = createFactoryAutopilotPostMerge(engine, {
+      notifyRequester: vi.fn(async () => true),
+      notifyRevert,
+      appendChangelog: vi.fn(async () => true),
+      recordRevertEvalCase: vi.fn(async () => undefined),
+    });
+
+    const transitions = await postMerge.observeMainCommits({
+      projectKey,
+      repository: { slug: "northwind/aster", id: "R_kgDOAsterNodeId" },
+      commits: [{
+        oid: revertOid,
+        subject: 'Revert "Legacy slug-only run (#701)"',
+        body: `This reverts commit ${mergeCommitOid}.`,
+      }],
+      effectiveMode: "semi_auto",
+    });
+
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0]!.run.postMerge?.revertCommitOid).toBe(revertOid);
+    expect(notifyRevert).toHaveBeenCalledOnce();
+  });
 });

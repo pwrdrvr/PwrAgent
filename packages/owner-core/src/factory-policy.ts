@@ -183,13 +183,13 @@ export function parseFactoryPolicy(
 
   const review = asTable(root.review);
   if (review) {
-    if (typeof review.max_rounds === "number" && Number.isInteger(review.max_rounds) && review.max_rounds >= 1) {
+    if (typeof review.max_rounds === "number" && Number.isInteger(review.max_rounds) && review.max_rounds >= 0) {
       if (review.max_rounds > DEFAULT_REVIEW_MAX_ROUNDS) {
         warnings.push(`review.max_rounds is capped at ${DEFAULT_REVIEW_MAX_ROUNDS}.`);
       }
       base.review.maxRounds = Math.min(DEFAULT_REVIEW_MAX_ROUNDS, review.max_rounds);
     } else if (review.max_rounds !== undefined) {
-      warnings.push("review.max_rounds must be a positive integer; using default 3.");
+      warnings.push("review.max_rounds must be a non-negative integer; using default 3.");
     }
     if (review.later_rounds === "new_diff" || review.later_rounds === "full_diff") {
       base.review.laterRounds = review.later_rounds;

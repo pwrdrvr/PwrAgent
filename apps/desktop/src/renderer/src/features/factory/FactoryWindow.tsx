@@ -986,10 +986,23 @@ function FactoryWorkspace(props: {
 
   const backendCatalogs = useFactoryBackendCatalogs({
     api: api ?? undefined,
-    enabled: Boolean(api?.startReview),
+    enabled: Boolean(api?.startReview || props.overlay === "policy"),
     rows: scopedRows,
     localInstanceId: federationTodos.localInstanceId,
   });
+
+  const autopilotBackendOptions = useMemo(() => {
+    const localBackends = backendCatalogs.local;
+    if (!localBackends || localBackends.length === 0) return undefined;
+    const hostSuffix = federationTodos.localMachineLabel?.trim();
+    const available = localBackends
+      .filter((entry) => entry.available)
+      .map((entry) => ({
+        value: entry.kind,
+        label: hostSuffix ? `${entry.label} · ${hostSuffix}` : entry.label,
+      }));
+    return available.length > 0 ? available : undefined;
+  }, [backendCatalogs.local, federationTodos.localMachineLabel]);
 
   const referenceNow = useMemo(() => {
     let latest = 0;
@@ -1109,7 +1122,7 @@ function FactoryWorkspace(props: {
   const boardSelectedPrRef = useRef<{ projectKey: string; prNumber: number } | undefined>(undefined);
   const activeBoardItem = useMemo(() => {
     if (!boardSelectedRowKey) return undefined;
-    const exact = itemByRowKey.get(boardSelectedRowKey);
+    const exact = itemById.get(boardSelectedRowKey) ?? itemByRowKey.get(boardSelectedRowKey);
     if (exact) {
       if (exact.row.pr) {
         boardSelectedPrRef.current = { projectKey: exact.projectKey, prNumber: exact.row.pr.number };
@@ -1123,7 +1136,7 @@ function FactoryWorkspace(props: {
       );
     }
     return undefined;
-  }, [boardSelectedRowKey, itemByRowKey, scopedQueueItems]);
+  }, [boardSelectedRowKey, itemById, itemByRowKey, scopedQueueItems]);
   const activeDrawerItem = homeView === "queue" ? activeQueueItem : homeView === "board" ? activeBoardItem : undefined;
 
   // Bind titlebar & Autopilot default project to the currently selected PR's project (never silently locked to first repo).
@@ -2057,7 +2070,11 @@ function FactoryWorkspace(props: {
                 hideBots={hideBots}
                 onToggleHideBots={handleToggleHideBots}
                 referenceNow={referenceNow}
-                failedProjects={failedProjects.filter((f) => activeScope === "all" || f.projectKey === activeScope)}
+                failedProjects={failedProjects.filter((f) => (
+                  activeSelectedKeys
+                    ? activeSelectedKeys.has(f.projectKey)
+                    : (activeScope === "all" || f.projectKey === activeScope)
+                ))}
                 onRetryProject={(key) => {
                   const project = projectByKey.get(key);
                   if (project) void fleet.readProjects([project], { refresh: true });
@@ -2069,7 +2086,7 @@ function FactoryWorkspace(props: {
                   handleSelectHomeView("board");
                 }}
                 onAdoptDraft={(draft) => {
-                  setBoardSelectedRowKey(draft.row.key);
+                  setBoardSelectedRowKey(draft.id);
                   handleSelectHomeView("board");
                 }}
                 rowRefs={rowRefs}
@@ -2189,6 +2206,7 @@ function FactoryWorkspace(props: {
           ) : (
             <FactoryBacklogView
               scope={activeScope}
+              selectedProjectKeys={activeSelectedKeys ?? undefined}
               preFiltered={activeScope !== "all"}
               projects={props.projects}
               todos={activeScope === "all" ? (federationTodos.sharedTodos.todos ?? []) : federationTodos.projectTodos}
@@ -2207,8 +2225,26 @@ function FactoryWorkspace(props: {
                 }
                 : undefined}
               onJumpToPr={(prNumber) => {
-                const match = allQueueItems.find((entry) => entry.row.pr?.number === prNumber);
-                if (match) {
+                const targetProjectKey = deliveryLoopState.snapshot?.projectKey ?? primaryProjectKey;
+                const match = allQueueItems.find((entry) => (
+                  entry.row.pr?.number === prNumber
+                  && (!targetProjectKey || entry.projectKey === targetProjectKey)
+                ));
+                if (!match) return;
+                if (activeSelectedKeys && !activeSelectedKeys.has(match.projectKey)) {
+                  const nextKeys = new Set(activeSelectedKeys);
+                  nextKeys.add(match.projectKey);
+                  const isAll = nextKeys.size === props.projects.length;
+                  setSelectedProjectKeys(isAll ? null : nextKeys);
+                  setScope(isAll ? "all" : nextKeys.size === 1 ? [...nextKeys][0]! : "all");
+                } else if (activeScope !== "all" && activeScope !== match.projectKey) {
+                  setScope(match.projectKey);
+                  setSelectedProjectKeys(null);
+                }
+                if (match.section === "background") {
+                  setBoardSelectedRowKey(match.id);
+                  handleSelectHomeView("board");
+                } else {
                   setSelectedQueueId(match.id);
                   handleSelectHomeView("queue");
                 }
@@ -2335,6 +2371,8 @@ function FactoryWorkspace(props: {
               snapshot={effectiveAutopilotSnapshot}
               busy={autopilotBusy}
               error={autopilotError}
+              localMachineLabel={federationTodos.localMachineLabel}
+              backendOptions={autopilotBackendOptions}
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);

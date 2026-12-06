@@ -56,3 +56,36 @@ it("checks only missing tracked PRs, validates repository identity and coalesces
   response.data.repository.id = "REPLACED";
   await expect(readFactoryHeadlessOutcomes(inventory, [run(1)], read)).rejects.toThrow(/verify/);
 });
+
+it("tolerates per-PR NOT_FOUND errors for deleted/transferred PRs while throwing on fatal GraphQL errors", async () => {
+  const inventory: FactoryProjectProjection = {
+    projectKey: "directory:/repo", authority: { source: "local_owner_github", observedAt: 1 },
+    repository: { host: "github.com", owner: "org", name: "repo", id: "R" },
+    inventory: "observed", truncated: true, pullRequests: [],
+  };
+  const run = (prNumber: number) => ({
+    repository: "org/repo", source: { kind: "manual_pr", repositoryId: "R" }, title: String(prNumber),
+    prUrl: `https://github.com/org/repo/pull/${prNumber}`, prNumber, prLifecycle: "open",
+  }) as FactoryRun;
+  const oid = "d".repeat(40);
+  const partialRead = vi.fn(async () => ({
+    errors: [{ type: "NOT_FOUND", path: ["repository", "pr99"], message: "Could not resolve to a PullRequest with the number of 99." }],
+    data: {
+      repository: {
+        id: "R",
+        pr99: null,
+        pr10: { number: 10, state: "MERGED", mergeCommit: { oid } },
+        defaultBranchRef: { target: { history: { nodes: [{ oid, messageHeadline: "Revert #10", messageBody: "" }] } } },
+      },
+    },
+  }));
+  const outcomes = await readFactoryHeadlessOutcomes(inventory, [run(99), run(10)], partialRead);
+  expect(outcomes.terminal).toEqual([expect.objectContaining({ prNumber: 10, lifecycle: "merged", mergeCommitOid: oid })]);
+  expect(outcomes.commits).toEqual([{ oid, subject: "Revert #10", body: "" }]);
+
+  const fatalRead = vi.fn(async () => ({
+    errors: [{ type: "FORBIDDEN", path: ["repository", "pr10"], message: "Resource not accessible" }],
+    data: { repository: { id: "R", pr10: null } },
+  }));
+  await expect(readFactoryHeadlessOutcomes(inventory, [run(10)], fatalRead)).rejects.toThrow(/verify/);
+});

@@ -39,7 +39,18 @@ export async function readFactoryHeadlessOutcomes(
     [key: `pr${number}`]: { number: number; state: string; headRefOid?: string; mergeCommit?: { oid?: string } } | undefined;
   } } } | undefined;
   const repo = raw?.data?.repository;
-  if (!repo || raw?.errors?.length || repo.id !== id) throw new Error("GitHub could not verify the tracked Factory outcomes.");
+  const isPerPrNotFound = (error: unknown): boolean => {
+    if (!error || typeof error !== "object") return false;
+    const record = error as { type?: unknown; path?: unknown };
+    return record.type === "NOT_FOUND"
+      && Array.isArray(record.path)
+      && record.path.length === 2
+      && record.path[0] === "repository"
+      && typeof record.path[1] === "string"
+      && /^pr\d+$/.test(record.path[1]);
+  };
+  const fatalErrors = (raw?.errors ?? []).filter((error) => !isPerPrNotFound(error));
+  if (!repo || fatalErrors.length > 0 || repo.id !== id) throw new Error("GitHub could not verify the tracked Factory outcomes.");
   for (const [number, run] of tracked) {
     const pr = repo[`pr${number}`];
     if (pr?.number !== number || !run.prUrl || (pr.state !== "MERGED" && pr.state !== "CLOSED")) continue;
