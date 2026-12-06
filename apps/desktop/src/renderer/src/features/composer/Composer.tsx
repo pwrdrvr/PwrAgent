@@ -7341,7 +7341,7 @@ function useComposerController(props: ComposerProps) {
       setSteering(false);
       steeringRequestIdRef.current = undefined;
     }
-  }, [props.activeTurnConfirmed, props.activeTurnId]);
+  }, [composerScopeKey, props.activeTurnConfirmed, props.activeTurnId]);
 
   useEffect(() => {
     if (!props.desktopApi?.onAgentEvent || !props.thread) {

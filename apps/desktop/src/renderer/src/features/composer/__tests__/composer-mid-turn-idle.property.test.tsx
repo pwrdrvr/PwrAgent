@@ -379,4 +379,198 @@ describe("Composer mid-turn mount across premature idle", () => {
     });
     expect(readThread).toHaveBeenCalledTimes(1);
   });
+
+  // Shrunk cross-thread MBT counterexample: switching between two active threads
+  // with identical activeTurnId cleared Composer's ref on scope change without
+  // re-syncing props.activeTurnId / props.activeTurnConfirmed.
+  it("retains Stop and confirmed thinking when switching between two active threads with the same turnId", async () => {
+    const listeners = new Set<Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]>();
+    const emit = (event: AgentEvent): void => {
+      for (const listener of [...listeners]) {
+        listener(event);
+      }
+    };
+    const threadA = makeThread("thread-a");
+    const threadB = makeThread("thread-b");
+    let latestSession: SessionSnapshot | undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (callback) => {
+        listeners.add(callback);
+        return () => {
+          listeners.delete(callback);
+        };
+      },
+      readThread: vi.fn(async ({ threadId }) => ({
+        backend: "codex" as const,
+        fetchedAt: Date.now(),
+        threadId,
+        threadStatus: "active" as const,
+        replay: {
+          entries: [
+            {
+              type: "message" as const,
+              id: `${threadId}-user`,
+              role: "user" as const,
+              text: "Work",
+              turn: { id: "turn-1", status: "in_progress" as const, startedAt: 1_000 },
+            },
+          ],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      })),
+    };
+
+    const view = render(
+      <SessionComposerHarness
+        desktopApi={desktopApi}
+        mountComposer
+        onSession={(session) => {
+          latestSession = session;
+        }}
+        thread={threadA}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: threadA.id, turnId: "turn-1", turn: { id: "turn-1", status: "inProgress" } },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: threadB.id, turnId: "turn-1", turn: { id: "turn-1", status: "inProgress" } },
+        },
+      });
+    });
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+
+    // Switch Composer to Thread B which has the same confirmed activeTurnId ("turn-1").
+    view.rerender(
+      <SessionComposerHarness
+        desktopApi={desktopApi}
+        mountComposer
+        onSession={(session) => {
+          latestSession = session;
+        }}
+        thread={threadB}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(latestSession?.activeTurnId).toBe("turn-1");
+    expect(latestSession?.activeTurnConfirmed).toBe(true);
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+
+    // Premature idle on Thread B must still be ignored after the switch.
+    await act(async () => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "thread/status/changed",
+          params: { threadId: threadB.id, status: { type: "idle" } },
+        },
+      });
+    });
+    expect(latestSession?.activeTurnId).toBe("turn-1");
+    expect(latestSession?.thinkingThreadKeys["codex:thread-b"]).toBe(true);
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+  });
+
+  // Scaling work-budget regression: repeated active/idle bursts on a thread with
+  // settled history must trigger zero extra readThread calls and zero entries array rewrites.
+  it("keeps active/idle status bursts O(1) with zero extra reads and stable entries identity", async () => {
+    vi.useFakeTimers();
+    const listeners = new Set<Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]>();
+    const emit = (event: AgentEvent): void => {
+      for (const listener of [...listeners]) {
+        listener(event);
+      }
+    };
+    const thread = makeThread("thread-burst-scale");
+    const historyEntries = Array.from({ length: 100 }, (_, index) => ({
+      type: "message" as const,
+      id: `hist-${index}`,
+      role: (index % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      text: `Message ${index}`,
+      turn: { id: `turn-hist-${Math.floor(index / 2)}`, status: "completed" as const },
+    }));
+    const readThread = vi.fn(async () => ({
+      backend: "codex" as const,
+      fetchedAt: Date.now(),
+      threadId: thread.id,
+      threadStatus: "idle" as const,
+      replay: {
+        entries: historyEntries,
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    }));
+
+    let latestSession: SessionSnapshot | undefined;
+    let previousEntries: unknown;
+    let entryIdentityChanges = 0;
+
+    render(
+      <SessionComposerHarness
+        desktopApi={{
+          onAgentEvent: (callback) => {
+            listeners.add(callback);
+            return () => {
+              listeners.delete(callback);
+            };
+          },
+          readThread,
+        }}
+        mountComposer
+        onSession={(session) => {
+          latestSession = session;
+          if (previousEntries !== undefined && previousEntries !== session.entries) {
+            entryIdentityChanges += 1;
+          }
+          previousEntries = session.entries;
+        }}
+        thread={thread}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(readThread).toHaveBeenCalledTimes(1);
+    entryIdentityChanges = 0;
+    previousEntries = latestSession?.entries;
+
+    for (let burst = 0; burst < 40; burst += 1) {
+      await act(async () => {
+        emit({
+          backend: "codex",
+          notification: {
+            method: "thread/status/changed",
+            params: { threadId: thread.id, status: { type: "active", activeFlags: [] } },
+          },
+        });
+        emit({
+          backend: "codex",
+          notification: {
+            method: "thread/status/changed",
+            params: { threadId: thread.id, status: { type: "idle" } },
+          },
+        });
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(readThread).toHaveBeenCalledTimes(1);
+    expect(entryIdentityChanges).toBe(0);
+  });
 });

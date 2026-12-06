@@ -412,6 +412,113 @@ describe("Codex consecutive turn readiness", () => {
     });
   });
 
+  // Shrunk MBT counterexample (seed 368464852): turn 1's idle status passed
+  // observeTurnStatus's watermark check, yielded in a post-status async observer
+  // while turn 2 started, then resumed and fanned out stale idle to listeners.
+  it("suppresses stale idle fan-out when turn 2 starts after observeTurnStatus", async () => {
+    const threadId = "thread-1";
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/read"] },
+    });
+    let turnCounter = 0;
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      turnCounter += 1;
+      return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      threadTitleGenerationService: null,
+    });
+
+    const internal = registry as unknown as {
+      observeTurnNotifications: (delivery: { event: { notification?: AppServerNotification } }) => Promise<void>;
+    };
+    const originalObserveNotifications = internal.observeTurnNotifications.bind(registry);
+    let pauseIdleBeforeListeners = false;
+    let releaseIdleBeforeListeners!: () => void;
+    let idlePausedBeforeListeners!: () => void;
+    const idleGate = new Promise<void>((resolve) => { releaseIdleBeforeListeners = resolve; });
+    const idleEntered = new Promise<void>((resolve) => { idlePausedBeforeListeners = resolve; });
+    internal.observeTurnNotifications = async (delivery) => {
+      await originalObserveNotifications(delivery);
+      if (
+        pauseIdleBeforeListeners
+        && delivery.event.notification?.method === "thread/status/changed"
+        && (delivery.event.notification.params.status as { type?: string } | undefined)?.type === "idle"
+      ) {
+        pauseIdleBeforeListeners = false;
+        idlePausedBeforeListeners();
+        await idleGate;
+      }
+    };
+
+    let turn2Announced = false;
+    const statusesAfterTurn2Announced: string[] = [];
+    registry.onEvent(({ backend, notification }) => {
+      if (backend !== "codex") return;
+      if (
+        notification.method === "turn/started"
+        && notification.params.threadId === threadId
+        && turnCounter >= 1
+        && notification.params.turnId === `pending:${threadId}`
+      ) {
+        turn2Announced = true;
+        return;
+      }
+      if (
+        notification.method === "thread/status/changed"
+        && notification.params.threadId === threadId
+        && turn2Announced
+      ) {
+        statusesAfterTurn2Announced.push((notification.params.status as { type?: string } | undefined)?.type ?? "unknown");
+      }
+    });
+
+    try {
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "first turn" }],
+      });
+      await codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId,
+          turnId: "turn-1",
+          turn: { id: "turn-1", status: "completed", output: [] },
+        },
+      });
+
+      pauseIdleBeforeListeners = true;
+      const idleEmit = codexClient.emit({
+        method: "thread/status/changed",
+        params: { threadId, status: { type: "idle" } },
+      });
+      await idleEntered;
+
+      // Start turn 2 while turn 1's idle delivery is suspended between
+      // observeTurnStatus and observeTurnListeners.
+      await registry.startTurn({
+        backend: "codex",
+        threadId,
+        input: [{ type: "text", text: "second turn" }],
+      });
+
+      releaseIdleBeforeListeners();
+      await idleEmit;
+
+      expect(statusesAfterTurn2Announced).not.toContain("idle");
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(true);
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId })).toMatchObject({
+        turnId: "turn-2",
+      });
+    } finally {
+      releaseIdleBeforeListeners();
+      await registry.close();
+    }
+  });
+
   it("does not let a concurrent readThread suppress status-only idle teardown", async () => {
     const threadId = "thread-1";
     const codexClient = new MockBackendClient({
