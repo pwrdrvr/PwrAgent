@@ -128,6 +128,41 @@ export function classifyAutomaticCommandEligibility(params: {
   return { eligible: true, shellMode: "subshell" };
 }
 
+/**
+ * Eligibility check for unwrapped Bash outputs reduced in PostToolUse (such as
+ * Claude Code `auto` mode, where PreToolUse command rewriting is skipped to
+ * avoid conflicting with the server-side auto-mode permission classifier).
+ * Unlike PreToolUse wrapping, PostToolUse runs after native execution so
+ * shell-wrapper limitations (Windows, brace-unsafe mutations, trailing
+ * backslash) do not apply, while protected/literal file reads, explicit v2
+ * captures, interactive commands, and background jobs remain excluded.
+ */
+function isEligibleForPostToolBashReduction(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > MAX_WRAPPABLE_COMMAND_LENGTH || trimmed.includes("\0")) {
+    return false;
+  }
+  if (trimmed.includes("pwragent-tm-") || trimmed.includes("pwragent-capture-")) {
+    return false;
+  }
+  if (INTERACTIVE_COMMAND_PATTERN.test(trimmed)) {
+    return false;
+  }
+  if (BACKGROUND_AMPERSAND_PATTERN.test(trimmed)) {
+    return false;
+  }
+  if (containsProtectedFileRead(trimmed)) {
+    return false;
+  }
+  if (LITERAL_FILE_READ_PATTERN.test(trimmed)) {
+    return false;
+  }
+  if (SHELL_STATE_ONLY_PATTERN.test(trimmed) && !/[;&|\n]/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
 export function isInspectionCommand(command: string): boolean {
   const trimmed = command.trim();
   if (!trimmed) return false;
@@ -924,8 +959,9 @@ export class AutomaticCommandTokenMiser {
   }
 
   /**
-   * Reduces oversized output from a non-Bash Claude tool (such as Grep or Glob)
-   * directly inside PostToolUse before model delivery.
+   * Reduces oversized output directly inside PostToolUse before model delivery,
+   * covering Grep/Glob and unwrapped Claude Bash commands (e.g. in `auto`
+   * permission mode where PreToolUse input rewriting is skipped).
    */
   async reducePostToolUseOutput(params: {
     backend: AutomaticCommandBackend;
@@ -945,14 +981,25 @@ export class AutomaticCommandTokenMiser {
     ) {
       return undefined;
     }
+    if (params.toolName === "Bash" && !isEligibleForPostToolBashReduction(params.commandLabel)) {
+      return undefined;
+    }
     if (!await this.options.isEnabledForThread(params.backend, params.threadId).catch(() => false)) {
       return undefined;
     }
     const originalBytes = utf8ByteLength(params.output);
     const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.backend);
+    if (params.toolName === "Bash") {
+      const inspectionPassCapBytes = Math.min(providerCapBytes, AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES);
+      if (isInspectionCommand(params.commandLabel) && originalBytes <= inspectionPassCapBytes) {
+        return undefined;
+      }
+    }
+    const exitCode = params.toolName === "Bash" ? 0 : undefined;
     const handle = this.options.store.issueOutputHandle();
     const baseDigest = buildDeterministicCommandDigest({
       command: params.commandLabel,
+      ...(exitCode !== undefined ? { exitCode } : {}),
       output: params.output,
       originalBytes,
       handle,
@@ -1043,6 +1090,7 @@ export class AutomaticCommandTokenMiser {
       if (prefixNote) {
         const enrichedDigest = buildDeterministicCommandDigest({
           command: params.commandLabel,
+          ...(exitCode !== undefined ? { exitCode } : {}),
           output: params.output,
           originalBytes,
           handle,

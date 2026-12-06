@@ -1858,6 +1858,9 @@ export class ClaudeBackend {
             params.readAgentMemory,
           ),
           claudeTokenMiserHooks(this.options.tokenMiser ? {
+            isAutoPermissionMode: () => current.config.permissionMode === "auto",
+            hasPendingBashSlot: (toolUseId) =>
+              this.options.tokenMiser?.getOriginalBashCommand(threadId, toolUseId) !== undefined,
             prepareBashCommand: async (request) => {
               const turnId = current.turn?.turnId;
               if (!turnId) return undefined;
