@@ -7,7 +7,10 @@ const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 55_000;
 const ANTIGRAVITY_PRE_TOOL_USE_TIMEOUT_MS = 3_000;
+const CODEX_PRE_TOOL_USE_TIMEOUT_MS = 3_000;
+const CODEX_POST_TOOL_USE_TIMEOUT_MS = 5_000;
 const ANTIGRAVITY_PRE_TOOL_USE_FLAG = "--antigravity-pre-tool-use";
+const CODEX_PRE_TOOL_USE_FLAG = "--codex-pre-tool-use";
 const TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV =
   "PWRAGENT_TOKEN_MISER_BRIDGE_DESCRIPTOR_PATH";
 
@@ -18,13 +21,17 @@ type BridgeDescriptor = {
 };
 
 async function main(): Promise<void> {
-  const isAntigravityPreToolUse = process.argv[2] === ANTIGRAVITY_PRE_TOOL_USE_FLAG;
+  const modeArg = process.argv[2];
+  const isAntigravityPreToolUse = modeArg === ANTIGRAVITY_PRE_TOOL_USE_FLAG;
+  const isCodexPreToolUse = modeArg === CODEX_PRE_TOOL_USE_FLAG;
   try {
     const rawHookPayload = await readTokenMiserHookInput(
       process.stdin,
       MAX_REQUEST_BYTES,
     );
-    const descriptor = readDescriptor(isAntigravityPreToolUse ? process.argv[3] : process.argv[2]);
+    const descriptor = readDescriptor(
+      isAntigravityPreToolUse || isCodexPreToolUse ? process.argv[3] : process.argv[2],
+    );
     if (!descriptor) {
       if (isAntigravityPreToolUse) {
         writeFileSync(1, '{"decision":"ask"}\n');
@@ -42,6 +49,47 @@ async function main(): Promise<void> {
         1,
         `${JSON.stringify(hookOutput ?? { decision: "ask" })}\n`,
       );
+      return;
+    }
+    if (isCodexPreToolUse) {
+      const targetUrl = new URL("/v1/codex/pre-tool-use", descriptor.url).toString();
+      const hookOutput = await postHookPayload(
+        { ...descriptor, url: targetUrl },
+        rawHookPayload,
+        CODEX_PRE_TOOL_USE_TIMEOUT_MS,
+      );
+      if (hookOutput) {
+        writeFileSync(1, `${JSON.stringify(hookOutput)}\n`);
+      }
+      return;
+    }
+    let parsedPayload: Record<string, unknown> | undefined;
+    try {
+      const value: unknown = JSON.parse(rawHookPayload);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        parsedPayload = value as Record<string, unknown>;
+      }
+    } catch {
+      return;
+    }
+    if (!parsedPayload) {
+      return;
+    }
+    const isLegacyForkPostToolUse =
+      parsedPayload.token_miser_acceptance_version === 1
+      || typeof parsedPayload.is_code_mode_nested === "boolean";
+    if (!isLegacyForkPostToolUse) {
+      if (
+        parsedPayload.hook_event_name === "PostToolUse"
+        && parsedPayload.tool_name === "Bash"
+      ) {
+        const targetUrl = new URL("/v1/codex/post-tool-use", descriptor.url).toString();
+        await postHookPayload(
+          { ...descriptor, url: targetUrl },
+          rawHookPayload,
+          CODEX_POST_TOOL_USE_TIMEOUT_MS,
+        );
+      }
       return;
     }
     const hookOutput = await postHookPayload(descriptor, rawHookPayload, REQUEST_TIMEOUT_MS);

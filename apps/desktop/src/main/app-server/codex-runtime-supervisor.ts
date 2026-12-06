@@ -113,6 +113,7 @@ export interface CodexRuntimeSupervisorHost extends Pick<RegistryHostPorts,
   listActiveCodexWorkThreadIds(): string[];
   readonly stoppingRunningTurnsForShutdown: boolean;
   readonly nativeVoiceLeases: number;
+  readonly resolveTokenMiserBoundedCommands: () => boolean;
   readonly resolveTokenMiserEnabledFn: () => boolean;
   readonly shutdownRequested: boolean;
   startTurnNow(params: {
@@ -141,6 +142,7 @@ export interface CodexRuntimeSupervisorHost extends Pick<RegistryHostPorts,
   tokenMiserReducerCapabilityState?: "supported" | "unsupported";
   tokenMiserRuntimePreparationFailure?: string;
   readonly tokenMiserServerCapabilities: WeakMap<BackendClient, Promise<CodexServerCapabilities | undefined>>;
+  readonly trustedTokenMiserPluginHookClients: WeakSet<BackendClient>;
 }
 
 type PendingCodexTurnResponse = {
@@ -1330,11 +1332,15 @@ export class CodexRuntimeSupervisor {
       // Clear the breaker; the next request starts the selected Codex.
       codex.resetAppServerRestarts?.("Codex runtime changed");
       this.host().tokenMiserServerCapabilities.delete(codex);
+      this.host().trustedTokenMiserPluginHookClients.delete(codex);
       this.host().tokenMiserReducerCapabilityState = undefined;
       this.host().tokenMiserCodeModeGroupingVersion = undefined;
       this.host().tokenMiserPostToolUseExactOutputVersion = undefined;
       this.host().tokenMiserRuntimePreparationFailure = undefined;
-      if (this.host().resolveTokenMiserEnabledFn()) {
+      if (
+        this.host().resolveTokenMiserEnabledFn()
+        || (process.platform !== "win32" && this.host().resolveTokenMiserBoundedCommands())
+      ) {
         await this.host().prepareTokenMiserRuntime();
       }
       if (completesManagedSwitch) {

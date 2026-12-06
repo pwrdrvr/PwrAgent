@@ -7,6 +7,7 @@ import { createCommandInvocation } from "@pwrdrvr/agent-transport";
 import { TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV } from "./token-miser-hook-bridge.js";
 
 export const TOKEN_MISER_PLUGIN_NAME = "pwragent-token-miser";
+export const TOKEN_MISER_PLUGIN_VERSION = "0.2.0";
 /**
  * Pre-scoping marketplace name. Every profile registered under this one name
  * while pointing at its own per-profile root, so the first profile to activate
@@ -60,6 +61,10 @@ export class TokenMiserPluginManager {
       }>
     | undefined;
 
+  get pluginId(): string {
+    return `${TOKEN_MISER_PLUGIN_NAME}@${buildTokenMiserMarketplaceName(this.options.profileName)}`;
+  }
+
   async ensurePluginSource(): Promise<{
     marketplacePath: string;
     marketplaceRoot: string;
@@ -107,10 +112,11 @@ export class TokenMiserPluginManager {
         mode: 0o700,
       }),
     ]);
+    const platform = this.options.platform ?? process.platform;
     await Promise.all([
       writePrivateJsonAtomic(path.join(manifestDir, "plugin.json"), {
         name: TOKEN_MISER_PLUGIN_NAME,
-        version: "0.1.0",
+        version: TOKEN_MISER_PLUGIN_VERSION,
         description: "PwrAgent Token Miser oversized tool-output gate.",
         author: { name: "PwrDrvr LLC" },
         license: "MIT",
@@ -130,6 +136,29 @@ export class TokenMiserPluginManager {
       writePrivateJsonAtomic(path.join(hooksDir, "hooks.json"), {
         description: "PwrAgent Token Miser lifecycle hook.",
         hooks: {
+          ...(platform !== "win32"
+            ? {
+                PreToolUse: [
+                  {
+                    matcher: "Bash",
+                    hooks: [
+                      {
+                        type: "command",
+                        command: buildHookCommand({
+                          executablePath: this.options.executablePath,
+                          hookEntryPath: this.options.hookEntryPath,
+                          platform,
+                          args: ["--codex-pre-tool-use"],
+                        }),
+                        timeout: 10,
+                        statusMessage:
+                          "Token Miser is preparing bounded command capture",
+                      },
+                    ],
+                  },
+                ],
+              }
+            : {}),
           PostToolUse: [
             {
               hooks: [
@@ -138,7 +167,7 @@ export class TokenMiserPluginManager {
                   command: buildHookCommand({
                     executablePath: this.options.executablePath,
                     hookEntryPath: this.options.hookEntryPath,
-                    platform: this.options.platform ?? process.platform,
+                    platform,
                   }),
                   timeout: 60,
                   statusMessage: "Token Miser is checking large tool output",
@@ -253,13 +282,16 @@ export function buildHookCommand(params: {
   executablePath: string;
   hookEntryPath: string;
   platform: NodeJS.Platform;
+  args?: readonly string[];
 }): string {
+  const extraArgs = params.args ?? [];
   if (params.platform === "win32") {
     return [
       'set "ELECTRON_RUN_AS_NODE=1"',
       [
         quoteWindows(params.executablePath),
         quoteWindows(params.hookEntryPath),
+        ...extraArgs.map(quoteWindows),
         `"%${TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV}%"`,
       ].join(" "),
     ].join(" && ");
@@ -268,6 +300,7 @@ export function buildHookCommand(params: {
     "ELECTRON_RUN_AS_NODE=1",
     quotePosix(params.executablePath),
     quotePosix(params.hookEntryPath),
+    ...extraArgs.map(quotePosix),
     `"$${TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV}"`,
   ].join(" ");
 }

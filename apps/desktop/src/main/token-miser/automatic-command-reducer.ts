@@ -25,7 +25,7 @@ import { getMainLogger } from "../log.js";
 
 const tokenMiserAutoLog = getMainLogger("pwragent:token-miser");
 
-export type AutomaticCommandBackend = "acp:antigravity" | "claude";
+export type AutomaticCommandBackend = "acp:antigravity" | "claude" | "codex";
 
 export type AutomaticCommandEligibility =
   | { eligible: true; shellMode: "subshell" | "brace" }
@@ -78,6 +78,7 @@ export function classifyAutomaticCommandEligibility(params: {
   backend: AutomaticCommandBackend;
   isDaemon?: boolean;
   runInBackground?: boolean;
+  tty?: boolean;
   platform?: NodeJS.Platform;
 }): AutomaticCommandEligibility {
   if ((params.platform ?? process.platform) === "win32") {
@@ -85,6 +86,9 @@ export function classifyAutomaticCommandEligibility(params: {
   }
   if (params.isDaemon || params.runInBackground) {
     return { eligible: false, reason: "background_or_daemon" };
+  }
+  if (params.tty) {
+    return { eligible: false, reason: "interactive_tty" };
   }
   const trimmed = params.command.trim();
   if (!trimmed || trimmed.length > MAX_WRAPPABLE_COMMAND_LENGTH || trimmed.includes("\0")) {
@@ -200,27 +204,60 @@ export function buildAutomaticCommandWrapper(params: {
   const done = quotePosix(params.donePath);
   const resp = quotePosix(params.respPath);
   const ready = quotePosix(params.readyPath);
-  const openGroup = params.shellMode === "brace" ? "{ " : "( ";
-  const closeGroup = params.shellMode === "brace" ? "}" : ")";
+  if (params.shellMode === "brace") {
+    return [
+      `{ ${params.command}`,
+      `} >| ${out} 2>&1`,
+      "__tm_rc=$?",
+      `__tm_sz=$(command wc -c < ${out} 2>/dev/null | command tr -d '[:space:]')`,
+      `if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt ${threshold} ]; then`,
+      `  printf '%s\\n' "$__tm_rc" >| ${done}`,
+      "  __tm_i=0",
+      `  while [ ! -s ${ready} ] && [ "$__tm_i" -lt ${maxWait} ]; do`,
+      "    command sleep 0.025 2>/dev/null || command sleep 1",
+      "    __tm_i=$((__tm_i + 1))",
+      "  done",
+      `  if [ -s ${resp} ]; then`,
+      `    command cat ${resp}`,
+      "  else",
+      `    command cat ${out}`,
+      "  fi",
+      "else",
+      `  command cat ${out}`,
+      "fi",
+      '(exit "$__tm_rc")',
+    ].join("\n");
+  }
+  // Subshell mode probes temp-file writability before redirecting so commands
+  // running inside read-only or restricted sandboxes (such as Codex's
+  // read-only sandbox) fail open cleanly with untouched stdout/stderr and
+  // exact exit status without duplicating the original command text.
   return [
-    `${openGroup}${params.command}`,
-    `${closeGroup} >| ${out} 2>&1`,
+    "__tm_w=0",
+    `if ( : >> ${out} && : >> ${done} ) 2>/dev/null; then`,
+    "  __tm_w=1",
+    "fi",
+    `( if [ "$__tm_w" -eq 1 ]; then exec >| ${out} 2>&1; fi`,
+    params.command,
+    ")",
     "__tm_rc=$?",
-    `__tm_sz=$(command wc -c < ${out} 2>/dev/null | command tr -d '[:space:]')`,
-    `if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt ${threshold} ]; then`,
-    `  printf '%s\\n' "$__tm_rc" >| ${done}`,
-    "  __tm_i=0",
-    `  while [ ! -s ${ready} ] && [ "$__tm_i" -lt ${maxWait} ]; do`,
-    "    command sleep 0.025 2>/dev/null || command sleep 1",
-    "    __tm_i=$((__tm_i + 1))",
-    "  done",
-    `  if [ -s ${resp} ]; then`,
-    `    command cat ${resp}`,
+    'if [ "$__tm_w" -eq 1 ]; then',
+    `  __tm_sz=$(command wc -c < ${out} 2>/dev/null | command tr -d '[:space:]')`,
+    `  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt ${threshold} ]; then`,
+    `    printf '%s\\n' "$__tm_rc" >| ${done}`,
+    "    __tm_i=0",
+    `    while [ ! -s ${ready} ] && [ "$__tm_i" -lt ${maxWait} ]; do`,
+    "      command sleep 0.025 2>/dev/null || command sleep 1",
+    "      __tm_i=$((__tm_i + 1))",
+    "    done",
+    `    if [ -s ${resp} ]; then`,
+    `      command cat ${resp}`,
+    "    else",
+    `      command cat ${out}`,
+    "    fi",
     "  else",
     `    command cat ${out}`,
     "  fi",
-    "else",
-    `  command cat ${out}`,
     "fi",
     '(exit "$__tm_rc")',
   ].join("\n");
@@ -559,6 +596,10 @@ export type AutomaticCommandTokenMiserOptions = {
     model?: string;
     serviceTier?: string;
   } | undefined>;
+  getParentCumulativeInputTokens?: (
+    backend: AutomaticCommandBackend,
+    threadId: string,
+  ) => number | undefined;
   resolveHelper?: (params: {
     backend: AutomaticCommandBackend;
     threadId: string;
@@ -616,6 +657,7 @@ export class AutomaticCommandTokenMiser {
     command: string;
     isDaemon?: boolean;
     runInBackground?: boolean;
+    tty?: boolean;
   }): Promise<{ wrappedCommand: string; originalCommand: string; slotId: string } | undefined> {
     if (this.closed || !params.threadId || !params.turnId || !params.toolUseId) {
       return undefined;
@@ -625,6 +667,7 @@ export class AutomaticCommandTokenMiser {
       backend: params.backend,
       isDaemon: params.isDaemon,
       runInBackground: params.runInBackground,
+      tty: params.tty,
       platform: this.options.platform,
     });
     if (!eligibility.eligible) {
@@ -852,6 +895,10 @@ export class AutomaticCommandTokenMiser {
           const visibleCharacters = Math.min(originalBytes, providerCapBytes);
           const passSummary = decision.summary?.trim()
             || "Passed through unchanged after model evaluation.";
+          const parentCumulativeInputTokens = this.options.getParentCumulativeInputTokens?.(
+            slot.backend,
+            slot.threadId,
+          );
           const stagedPass = await this.options.store.stage({
             backend: slot.backend,
             threadId: slot.threadId,
@@ -864,6 +911,7 @@ export class AutomaticCommandTokenMiser {
             replacementCharacters: visibleCharacters,
             summary: { summary: passSummary, usefulDetails: [] },
             disposition: "passed_through",
+            ...(parentCumulativeInputTokens !== undefined ? { parentCumulativeInputTokens } : {}),
             ...(helperUsage ? { helperUsage } : {}),
             ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
             ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
@@ -915,6 +963,10 @@ export class AutomaticCommandTokenMiser {
         return;
       }
 
+      const parentCumulativeInputTokens = this.options.getParentCumulativeInputTokens?.(
+        slot.backend,
+        slot.threadId,
+      );
       const staged = await this.options.store.stage({
         handle,
         backend: slot.backend,
@@ -931,6 +983,7 @@ export class AutomaticCommandTokenMiser {
           usefulDetails: digest.usefulDetails,
         },
         disposition: "summarized",
+        ...(parentCumulativeInputTokens !== undefined ? { parentCumulativeInputTokens } : {}),
         ...(helperUsage ? { helperUsage } : {}),
         ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
         ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),

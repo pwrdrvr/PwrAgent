@@ -97,6 +97,7 @@ function createReviewHarness(options: {
     flushQueuedAgentChange: async () => { await step("flushQueuedAgentChange"); },
     flushQueuedExecutionModeIfPresent: async () => { await step("flushQueuedExecutionModeIfPresent"); },
     resolveTokenMiserEnabledForOverride: () => false,
+    resolveCodexTokenMiserEnabledForOverride: () => false,
     resolveThreadEnvironmentCwd: async () => { await step("resolveThreadEnvironmentCwd"); return undefined; },
     getClient: () => client,
     threadStarts: { admit: async <T>(_identity: unknown, start: () => Promise<T>) => await start() },

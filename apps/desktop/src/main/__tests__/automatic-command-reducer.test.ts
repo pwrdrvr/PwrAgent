@@ -18,6 +18,7 @@ import {
   TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES,
   TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES,
   TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES,
+  TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
 } from "../token-miser/token-miser-types";
 import { createClaudePermissionHandler } from "../claude/claude-permissions";
 import { claudeTokenMiserHooks } from "../claude/claude-token-miser-hooks";
@@ -152,6 +153,8 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     { backend: "acp:antigravity" as const, exitCode: 1, expectedCap: TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES },
     { backend: "claude" as const, exitCode: 0, expectedCap: TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES },
     { backend: "claude" as const, exitCode: 1, expectedCap: TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES },
+    { backend: "codex" as const, exitCode: 0, expectedCap: TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES },
+    { backend: "codex" as const, exitCode: 1, expectedCap: TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES },
   ])("reduces noisy $backend command (exit $exitCode), preserves exit status & error details, and commits only on confirmation", async ({
     backend,
     exitCode,
@@ -163,7 +166,11 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       store,
       isEnabledForThread: async () => true,
       resolveParentModel: async () => ({
-        model: backend === "claude" ? "claude-sonnet-5-5" : "gemini-4-neon",
+        model: backend === "claude"
+          ? "claude-sonnet-5-5"
+          : backend === "codex"
+            ? "gpt-5.4"
+            : "gemini-4-neon",
       }),
     });
     cleanups.push(() => reducer.close());
@@ -172,7 +179,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     await fs.writeFile(
       fixturePath,
       [
-        "for (let i = 1; i <= 400; i++) {",
+        "for (let i = 1; i <= 500; i++) {",
         "  console.log(`ok ${i} - verbose noisy test output line number ${i} padding-0123456789abcdef0123456789`);",
         "}",
         ...(exitCode !== 0
@@ -190,7 +197,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       threadId: "t-noisy",
       turnId: "turn-1",
       toolUseId: "call-noisy",
-      toolName: backend === "claude" ? "Bash" : "run_command",
+      toolName: backend === "acp:antigravity" ? "run_command" : "Bash",
       command: `node ${JSON.stringify(fixturePath)}`,
     });
     expect(prepared).toBeDefined();
@@ -227,7 +234,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const rows = await store.listMetadata("t-noisy");
     expect(rows).toHaveLength(1);
     const row = rows[0]!;
-    expect(row.backend).toBe(backend);
+    expect(row.backend ?? "codex").toBe(backend);
     expect(row.disposition).toBe("summarized");
     expect(row.baselineParentTokens).toBe(estimateTokenCount(expectedCap));
     expect(row.replacementCharacters).toBeLessThan(expectedCap);
@@ -251,9 +258,14 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       expect(multiModelPriced!.savingsMicros).toBeGreaterThan(0);
     }
 
-    // Exact retrieval via MCP tools works for both claude and acp:antigravity without Codex XML wrapper,
-    // and confirms retrievedCharacters.
-    const tools = buildTokenMiserToolDefinitions(store);
+    // Exact retrieval via MCP/direct delivery works for codex, claude, and acp:antigravity
+    // without the legacy Codex XML wrapper, and confirms retrievedCharacters.
+    const tools = buildTokenMiserToolDefinitions(
+      store,
+      undefined,
+      undefined,
+      backend === "codex" ? { directDelivery: true } : undefined,
+    );
     const searchTool = tools.find((tool) => tool.name === "search_token_miser_output")!;
     const readTool = tools.find((tool) => tool.name === "read_token_miser_output")!;
     const searchResult = await searchTool.dispatch(
@@ -1703,5 +1715,56 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const ansiDense = "\u001b[33m\u001b[1mA\u001b[0m".repeat(120);
     const cleanedDense = buildAutomaticHelperInput({ output: ansiDense, maxBytes: 1_000 });
     expect(cleanedDense).toBe("A".repeat(120));
+  });
+
+  it.skipIf(process.platform === "win32")("subshell wrapper fails open cleanly with zero stderr when temp files are unwritable (read-only sandbox)", async () => {
+    const dir = await makeTempDir("tm-ro-sandbox-");
+    const outPath = path.join(dir, "ro.out");
+    const donePath = path.join(dir, "ro.done");
+    const respPath = path.join(dir, "ro.resp");
+    const readyPath = path.join(dir, "ro.ready");
+    await Promise.all([outPath, donePath, respPath, readyPath].map((p) => fs.writeFile(p, "", { mode: 0o400 })));
+    cleanups.push(async () => {
+      await Promise.all([outPath, donePath, respPath, readyPath].map((p) => fs.chmod(p, 0o600).catch(() => {})));
+    });
+
+    const wrapped = buildAutomaticCommandWrapper({
+      command: "printf 'direct-ro-output\\n'; exit 7",
+      shellMode: "subshell",
+      outPath,
+      donePath,
+      respPath,
+      readyPath,
+      thresholdBytes: 10,
+      maxWaitIterations: 2,
+    });
+
+    let stdout: string;
+    let stderr: string;
+    let code = 0;
+    try {
+      const res = await execFileAsync("/bin/sh", ["-c", wrapped], { encoding: "utf8" });
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (error) {
+      const err = error as { stdout?: string; stderr?: string; code?: number };
+      stdout = err.stdout ?? "";
+      stderr = err.stderr ?? "";
+      code = typeof err.code === "number" ? err.code : -1;
+    }
+    expect(code).toBe(7);
+    expect(stdout).toBe("direct-ro-output\n");
+    expect(stderr).toBe("");
+    expect((await fs.stat(outPath)).size).toBe(0);
+    expect((await fs.stat(donePath)).size).toBe(0);
+  });
+
+  it("skips interactive Codex tty sessions cleanly", () => {
+    expect(classifyAutomaticCommandEligibility({
+      backend: "codex",
+      command: "pnpm test",
+      tty: true,
+      platform: "darwin",
+    })).toEqual({ eligible: false, reason: "interactive_tty" });
   });
 });

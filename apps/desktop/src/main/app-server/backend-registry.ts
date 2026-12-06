@@ -2731,7 +2731,9 @@ export class DesktopBackendRegistry {
       get resolveBoundedCommandHelper() { return current().resolveBoundedCommandHelper; },
       boundedCommandsEnabled: (override?: boolean) => current().boundedCommandsEnabled(override),
       get resolveTokenMiserEnabledFn() { return current().resolveTokenMiserEnabledFn; },
+      confirmCodexAutomaticCommand: (...args: Parameters<typeof this.confirmCodexAutomaticCommand>) => this.confirmCodexAutomaticCommand(...args),
       resolveAutomaticTokenMiserEnabled: (...args: Parameters<typeof this.resolveAutomaticTokenMiserEnabled>) => this.resolveAutomaticTokenMiserEnabled(...args),
+      resolveCodexTokenMiserEnabledForOverride: (...args: Parameters<typeof this.resolveCodexTokenMiserEnabledForOverride>) => this.resolveCodexTokenMiserEnabledForOverride(...args),
       resolveTokenMiserEnabledForOverride: (...args: Parameters<typeof this.resolveTokenMiserEnabledForOverride>) => this.resolveTokenMiserEnabledForOverride(...args),
       resolveTokenMiserParentModel: (...args: Parameters<ThreadUsageLedger["resolveTokenMiserParentModel"]>) => this.threadUsageLedger.resolveTokenMiserParentModel(...args),
       get resolveTokenMiserPollingReviewsEnabledFn() { return current().resolveTokenMiserPollingReviewsEnabledFn; },
@@ -2822,6 +2824,7 @@ export class DesktopBackendRegistry {
       get tokenMiserRuntimePreparationFailure() { return current().tokenMiserRuntimePreparationFailure; },
       set tokenMiserRuntimePreparationFailure(value) { current().tokenMiserRuntimePreparationFailure = value; },
       get tokenMiserServerCapabilities() { return current().tokenMiserServerCapabilities; },
+      get trustedTokenMiserPluginHookClients() { return current().trustedTokenMiserPluginHookClients; },
       get boundedCommandCapture() { return current().boundedCommandCapture; },
       get tokenMiserService() { return current().tokenMiserService; },
       get tokenMiserStore() { return current().tokenMiserStore; },
@@ -5633,7 +5636,7 @@ export class DesktopBackendRegistry {
     const tools = await this.buildSupportedCodexDynamicToolsRefresh({
       client,
       threadId,
-      tokenMiserEnabled: this.resolveTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+      tokenMiserEnabled: this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
       codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
     });
     if (tools === undefined || !client.refreshThreadTools) {
@@ -5672,7 +5675,7 @@ export class DesktopBackendRegistry {
               ...(overlay?.codexAgentToolsMcp ? {
                 config: await this.buildCodexAgentToolsMcpConfigForThread(
                   params.threadId,
-                  this.resolveTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                  this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
                 ),
               } : {}),
               developerInstructions: instructions,
@@ -6488,7 +6491,11 @@ export class DesktopBackendRegistry {
     // could be followed by a fresh Codex child process and writes to a store
     // `close()` already finalized. `maybeRestartCodexForManagedRuntimeChange`
     // guards on `closed` for the same reason.
-    if (this.closed || !this.resolveTokenMiserEnabledFn()) return;
+    if (
+      this.closed
+      || (!this.resolveTokenMiserEnabledFn()
+        && !(process.platform !== "win32" && this.resolveTokenMiserBoundedCommands()))
+    ) return;
     await this.prepareTokenMiserRuntime();
   }
 
@@ -9865,7 +9872,7 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
-    const tokenMiserEnabled = this.resolveTokenMiserEnabledForOverride(
+    const tokenMiserEnabled = this.resolveCodexTokenMiserEnabledForOverride(
       tokenMiserOverride,
     );
 
@@ -11101,8 +11108,10 @@ export class DesktopBackendRegistry {
     const client = backend === "codex"
       ? this.getClient(backend, effectiveExecutionMode)
       : undefined;
-    const tokenMiserEnabled = backend === "codex"
+    const legacyTokenMiserEnabled = backend === "codex"
       && this.resolveTokenMiserEnabledForOverride(tokenMiserOverride);
+    const tokenMiserEnabled = backend === "codex"
+      && this.resolveCodexTokenMiserEnabledForOverride(tokenMiserOverride);
     const runtimePreparation = resources.track(tokenMiserEnabled
       ? listingDiagnostics.trace("workflow", { query: "runtime-preparation" }, () => this.prepareTokenMiserRuntime())
       : Promise.resolve());
@@ -11183,13 +11192,13 @@ export class DesktopBackendRegistry {
     const tokenMiserConfig = client
       ? await this.buildSupportedCodexTokenMiserConfig({
           client,
-          enabled: tokenMiserEnabled,
+          enabled: legacyTokenMiserEnabled,
         })
       : undefined;
     const pwrdrvrTokenMiser = client
       ? await this.buildSupportedPwrdrvrTokenMiserActivation({
           client,
-          enabled: tokenMiserEnabled,
+          enabled: legacyTokenMiserEnabled,
         })
       : undefined;
     const codexThreadConfig = mergeCodexThreadConfigs(
@@ -11717,7 +11726,10 @@ export class DesktopBackendRegistry {
             ? buildCodexPdfMcpConfig(pdfMcpRegistration)
             : buildCodexPdfMcpDisabledConfig()
           : undefined;
-        const tokenMiserEnabled = this.resolveTokenMiserEnabledForOverride(
+        const legacyTokenMiserEnabled = this.resolveTokenMiserEnabledForOverride(
+          sourceOverlay?.tokenMiserEnabled,
+        );
+        const tokenMiserEnabled = this.resolveCodexTokenMiserEnabledForOverride(
           sourceOverlay?.tokenMiserEnabled,
         );
         if (tokenMiserEnabled) {
@@ -11725,7 +11737,7 @@ export class DesktopBackendRegistry {
         }
         const tokenMiserConfig = await this.buildSupportedCodexTokenMiserConfig({
           client,
-          enabled: tokenMiserEnabled,
+          enabled: legacyTokenMiserEnabled,
         });
         try {
           const sourceRuntime = directoryKind === "workspace"
@@ -14297,7 +14309,7 @@ export class DesktopBackendRegistry {
     const overlay = await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId });
     if (!overlay?.codexAgentToolsMcp) return config;
     const ownedMcp = await this.buildCodexAgentToolsMcpConfigForThread(
-      threadId, this.resolveTokenMiserEnabledForOverride(overlay.tokenMiserEnabled),
+      threadId, this.resolveCodexTokenMiserEnabledForOverride(overlay.tokenMiserEnabled),
     );
     return mergeCodexThreadConfigs(config, ownedMcp);
   }
@@ -14753,6 +14765,7 @@ export class DesktopBackendRegistry {
     let cwd: string | undefined;
     let activeTurnMode: ThreadExecutionMode | undefined;
     let codexThreadConfig: CodexThreadStartParams["config"] | undefined;
+    let legacyTokenMiserEnabledForThread = false;
     let tokenMiserEnabledForThread = false;
     const builderRun = params.backend === "codex" ? this.factoryBuilderStarts.get(params.threadId) : undefined;
     const factoryBuilder = builderRun?.entryId === params.id ? builderRun : undefined;
@@ -14791,7 +14804,10 @@ export class DesktopBackendRegistry {
           return;
         }
         if (params.backend === "codex") {
-          tokenMiserEnabledForThread = this.resolveTokenMiserEnabledForOverride(
+          legacyTokenMiserEnabledForThread = this.resolveTokenMiserEnabledForOverride(
+            overlay?.tokenMiserEnabled,
+          );
+          tokenMiserEnabledForThread = this.resolveCodexTokenMiserEnabledForOverride(
             overlay?.tokenMiserEnabled,
           );
         }
@@ -14958,7 +14974,7 @@ export class DesktopBackendRegistry {
           const tokenMiserConfig =
             await this.buildSupportedCodexTokenMiserConfig({
               client,
-              enabled: tokenMiserEnabledForThread,
+              enabled: legacyTokenMiserEnabledForThread,
             });
           const dynamicTools =
             await this.buildSupportedCodexDynamicToolsRefresh({
@@ -14971,7 +14987,7 @@ export class DesktopBackendRegistry {
           const pwrdrvrTokenMiser =
             await this.buildSupportedPwrdrvrTokenMiserActivation({
               client,
-              enabled: tokenMiserEnabledForThread,
+              enabled: legacyTokenMiserEnabledForThread,
             });
           const supportedCodexThreadConfig = mergeCodexThreadConfigs(
             codexThreadConfig,
@@ -20516,16 +20532,21 @@ export class DesktopBackendRegistry {
       return;
     }
     this.assertThreadOwnership();
+    const legacyEnabled = this.resolveTokenMiserEnabledFn();
+    const automaticV2Enabled = process.platform !== "win32"
+      && this.resolveTokenMiserBoundedCommands();
     try {
       await this.tokenMiserHookBridge.start();
-      const capabilities = await this.readTokenMiserServerCapabilities(
-        this.codexClient,
-      );
-      const managedActivation =
-        hasManagedTokenMiserCapabilityContract(capabilities);
+      const capabilities = legacyEnabled
+        ? await this.readTokenMiserServerCapabilities(this.codexClient)
+        : undefined;
+      const managedActivation = legacyEnabled
+        && hasManagedTokenMiserCapabilityContract(capabilities);
       if (
-        this.resolveManagedTokenMiserActivationRequiredFn()
+        legacyEnabled
+        && this.resolveManagedTokenMiserActivationRequiredFn()
         && !managedActivation
+        && !automaticV2Enabled
       ) {
         throw new Error(
           TOKEN_MISER_MANAGED_CAPABILITY_REASON,
@@ -20534,16 +20555,19 @@ export class DesktopBackendRegistry {
       const codexRuntime = managedActivation
         ? undefined
         : await this.resolveTokenMiserCodexRuntimeFn?.();
-      await Promise.all([
-        managedActivation
-          ? Promise.resolve()
-          : codexRuntime
-            ? this.tokenMiserPluginManager.ensureInstalled(codexRuntime)
-            : this.tokenMiserPluginManager.ensurePluginSource(),
-      ]);
+      if (!managedActivation) {
+        if (codexRuntime) {
+          await this.tokenMiserPluginManager.ensureInstalled(codexRuntime);
+        } else {
+          await this.tokenMiserPluginManager.ensurePluginSource();
+        }
+        if (automaticV2Enabled) {
+          await this.ensureTokenMiserPluginHooksTrusted(this.codexClient);
+        }
+      }
       this.tokenMiserRuntimePreparationFailure = undefined;
       await this.recordTokenMiserActivation(
-        this.tokenMiserReducerCapabilityState === "supported"
+        automaticV2Enabled || this.tokenMiserReducerCapabilityState === "supported"
           ? { state: "active" }
           : {
               reason: this.tokenMiserReducerCapabilityState === "unsupported"
@@ -20565,6 +20589,172 @@ export class DesktopBackendRegistry {
       // Settings screen can say the feature is on but not running.
       await this.recordTokenMiserActivation({ reason, state: "unavailable" });
     }
+  }
+
+  private readonly trustedTokenMiserPluginHookClients = new WeakSet<BackendClient>();
+
+  private async ensureTokenMiserPluginHooksTrusted(
+    client: BackendClient,
+  ): Promise<void> {
+    const pluginId = this.tokenMiserPluginManager?.pluginId;
+    if (
+      !pluginId
+      || !client.listHooks
+      || !client.batchWriteConfig
+      || this.trustedTokenMiserPluginHookClients.has(client)
+    ) {
+      return;
+    }
+    try {
+      const listed = await client.listHooks();
+      if (!listed.supported) {
+        this.trustedTokenMiserPluginHookClients.add(client);
+        return;
+      }
+      const editsByKey = new Map<string, string>();
+      let sawPluginHook = false;
+      for (const entry of listed.data) {
+        for (const hook of entry.hooks) {
+          if (hook.source === "plugin" && hook.pluginId === pluginId) {
+            sawPluginHook = true;
+            if (
+              hook.trustStatus !== "trusted"
+              && hook.trustStatus !== "managed"
+              && typeof hook.currentHash === "string"
+              && hook.currentHash.length > 0
+            ) {
+              editsByKey.set(hook.key, hook.currentHash);
+            }
+          }
+        }
+      }
+      if (editsByKey.size > 0) {
+        await client.batchWriteConfig({
+          edits: [...editsByKey.entries()].map(([key, hash]) => ({
+            keyPath: `hooks.state.${JSON.stringify(key)}.trusted_hash`,
+            value: hash,
+            mergeStrategy: "replace",
+          })),
+        });
+      }
+      if (sawPluginHook) {
+        this.trustedTokenMiserPluginHookClients.add(client);
+      }
+    } catch (error) {
+      backendRegistryLog.warn("Could not trust Token Miser plugin hooks in Codex", {
+        error: error instanceof Error ? error.message : String(error),
+        pluginId,
+      });
+    }
+  }
+
+  private restoreCodexCommandItemDisplay(
+    notification: AppServerNotification,
+  ): AppServerNotification {
+    if (
+      !this.automaticCommandTokenMiser
+      || (notification.method !== "item/started" && notification.method !== "item/completed")
+    ) {
+      return notification;
+    }
+    const item = readRecord(notification.params.item);
+    if (item?.type !== "commandExecution" || typeof item.id !== "string") {
+      return notification;
+    }
+    const originalCommand = this.automaticCommandTokenMiser.getOriginalCommand(
+      "codex",
+      notification.params.threadId,
+      item.id,
+    );
+    if (!originalCommand) {
+      return notification;
+    }
+    return {
+      ...notification,
+      params: {
+        ...notification.params,
+        item: {
+          ...item,
+          command: originalCommand,
+        },
+      },
+    } as AppServerNotification;
+  }
+
+  private restoreCodexCommandApprovalDisplay(
+    request: AppServerPendingRequestNotification,
+  ): AppServerPendingRequestNotification {
+    if (
+      !this.automaticCommandTokenMiser
+      || (request.method !== "item/commandExecution/requestApproval"
+        && request.method !== "execCommandApproval")
+    ) {
+      return request;
+    }
+    const params = request.params as Record<string, unknown>;
+    const itemId = readOptionalString(params.itemId) ?? readOptionalString(params.callId);
+    if (!itemId) {
+      return request;
+    }
+    const originalCommand = this.automaticCommandTokenMiser.getOriginalCommand(
+      "codex",
+      request.params.threadId,
+      itemId,
+    );
+    if (!originalCommand) {
+      return request;
+    }
+    if (request.method === "item/commandExecution/requestApproval") {
+      const { proposedExecpolicyAmendment: _proposedExecpolicyAmendment, ...restParams } = request.params;
+      return {
+        ...request,
+        params: {
+          ...restParams,
+          command: originalCommand,
+        },
+      };
+    }
+    const nextCommand = typeof request.params.command === "string"
+      ? originalCommand
+      : Array.isArray(request.params.command) && request.params.command.length > 0
+        ? [...request.params.command.slice(0, -1), originalCommand]
+        : request.params.command;
+    return {
+      ...request,
+      params: {
+        ...request.params,
+        command: nextCommand,
+      },
+    };
+  }
+
+  private discardCodexCommandSlotIfRejected(
+    request: AppServerPendingRequestNotification,
+    response: unknown,
+  ): void {
+    if (
+      !this.automaticCommandTokenMiser
+      || (request.method !== "item/commandExecution/requestApproval"
+        && request.method !== "execCommandApproval")
+    ) {
+      return;
+    }
+    const decision = readRecord(response)?.decision;
+    const isRejected = decision === "decline"
+      || decision === "cancel"
+      || decision === "denied"
+      || decision === "abort";
+    if (!isRejected) {
+      return;
+    }
+    const params = request.params as Record<string, unknown>;
+    const itemId = readOptionalString(params.itemId) ?? readOptionalString(params.callId);
+    if (!itemId) {
+      return;
+    }
+    void this.automaticCommandTokenMiser
+      .discardToolCall("codex", request.params.threadId, itemId)
+      .catch(() => undefined);
   }
 
   private lastRecordedTokenMiserActivation?: string;
@@ -21062,10 +21252,13 @@ export class DesktopBackendRegistry {
               );
             }
           }
-          await this.headlessAutomation.emitHeadlessAutomationLifecycle(backend, notification);
+          const displayNotification = backend === "codex"
+            ? this.restoreCodexCommandItemDisplay(notification)
+            : notification;
+          await this.headlessAutomation.emitHeadlessAutomationLifecycle(backend, displayNotification);
           await this.emit({
             backend,
-            notification,
+            notification: displayNotification,
             ...(headlessErrorNoticeContext
               ? { errorNoticeContext: headlessErrorNoticeContext }
               : {}),
@@ -22620,7 +22813,7 @@ export class DesktopBackendRegistry {
             // Stock Codex keeps the creation-time catalog. The dispatch gate
             // still enforces the thread setting when its registered tool is called.
             const initialTools = overlay?.codexAgentToolsMcp ? [] : await this.buildCodexParentDynamicTools(
-              this.resolveTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+              this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
               { tokenMiserOverride: overlay?.tokenMiserEnabled, jobMonitorCreationEnabled: overlay?.jobMonitorCreationEnabled !== false
                 || !(await this.supportsTokenMiserDynamicToolsResume(client)) },
             );
@@ -22635,7 +22828,7 @@ export class DesktopBackendRegistry {
                   ...admission,
                   config: await this.buildCodexAgentToolsMcpConfigForThread(
                     threadId,
-                    this.resolveTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                    this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
                   ),
                 });
               } else if (manager?.backend === "codex" && manager.threadId === threadId
@@ -23794,8 +23987,22 @@ export class DesktopBackendRegistry {
       && (!this.isLiveDynamicToolCall(backend, hostToolCall)
         || !await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall)
         || !await this.withCodexThreadClient(hostToolCall.threadId, (client) => this.supportsTokenMiserCodeModeReducer(client)));
+    const directDelivery = backend === "codex"
+      && Boolean(hostToolCall)
+      && !(
+        this.resolveTokenMiserEnabledFn()
+        && await this.withCodexThreadClient(
+          hostToolCall!.threadId,
+          (client) => this.supportsTokenMiserCodeModeReducer(client),
+        )
+      );
     const tokenMiserRouter = new AgentToolRouter(
-      buildTokenMiserToolDefinitions(captureOnly ? undefined : this.tokenMiserStore, this.tokenMiserService?.focused, this.boundedCommandCapture),
+      buildTokenMiserToolDefinitions(
+        captureOnly ? undefined : this.tokenMiserStore,
+        this.tokenMiserService?.focused,
+        this.boundedCommandCapture,
+        directDelivery ? { directDelivery: true } : undefined,
+      ),
     );
     if (
       hostToolCall
@@ -24056,6 +24263,10 @@ export class DesktopBackendRegistry {
       }
     }
 
+    if (backend === "codex") {
+      request = this.restoreCodexCommandApprovalDisplay(request);
+    }
+
     const managedReview = this.managedReviewService.findManagedReviewForChildRequest({
       backend,
       reviewThreadId: request.params.threadId,
@@ -24145,6 +24356,9 @@ export class DesktopBackendRegistry {
     }).finally(() => {
       if (cancelElicitation) signal?.removeEventListener("abort", cancelElicitation);
     });
+    if (backend === "codex") {
+      this.discardCodexCommandSlotIfRejected(request, response);
+    }
     if (request.method !== "mcpServer/elicitation/request") return response;
     return await this.threadMcpConnections.settleMcpProjectToolApprovalChoice(response, projectOffer);
   }
@@ -24186,14 +24400,11 @@ export class DesktopBackendRegistry {
     if (backend !== "codex") {
       return false;
     }
-    if (!this.resolveTokenMiserEnabledFn()) {
-      return false;
-    }
     const threadOverride = await this.resolveTokenMiserThreadOverride(
       backend,
       call.threadId,
     );
-    return threadOverride ?? this.resolveTokenMiserDefaultEnabledFn();
+    return this.resolveCodexTokenMiserEnabledForOverride(threadOverride);
   }
 
   private async resolveTokenMiserThreadOverride(
@@ -24229,15 +24440,21 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     threadOverride: boolean | undefined,
   ): boolean {
-    if (backend === "codex") {
-      return this.resolveTokenMiserEnabledForOverride(threadOverride);
-    }
-    if (backend === "claude" || backend === "acp:antigravity") {
+    if (backend === "codex" || backend === "claude" || backend === "acp:antigravity") {
       return process.platform !== "win32"
         && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn())
         && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
     }
     return false;
+  }
+
+  private resolveCodexTokenMiserEnabledForOverride(
+    threadOverride: boolean | undefined,
+  ): boolean {
+    return (
+      this.resolveTokenMiserEnabledForOverride(threadOverride)
+      || this.resolveAutomaticTokenMiserEnabled("codex", threadOverride)
+    );
   }
 
   private async readAutomaticTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
@@ -26645,6 +26862,29 @@ export class DesktopBackendRegistry {
     });
   }
 
+  private async confirmCodexAutomaticCommand(params: {
+    threadId: string;
+    toolUseId: string;
+    output?: string;
+    rejected?: boolean;
+  }): Promise<void> {
+    if (!this.automaticCommandTokenMiser) {
+      return;
+    }
+    const confirmation = this.automaticCommandTokenMiser.confirmToolCompletion({
+      backend: "codex",
+      threadId: params.threadId,
+      toolUseId: params.toolUseId,
+      output: params.output,
+      rejected: params.rejected,
+    }).then(() => undefined).catch((error) => {
+      backendRegistryLog.warn("Could not confirm Codex Token Miser command", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    await this.trackAutomaticCommandConfirmation("codex", params.threadId, confirmation);
+  }
+
   private async drainAutomaticCommandConfirmations(
     backend: AppServerBackendKind,
     threadId: string,
@@ -26693,23 +26933,25 @@ export class DesktopBackendRegistry {
       }
     }
     if (!event.federationTarget
-      && event.backend === "acp:antigravity"
+      && (event.backend === "acp:antigravity" || event.backend === "codex")
       && notification.method === "item/completed"
       && this.automaticCommandTokenMiser) {
       const item = readRecord(notification.params.item);
       if (item?.type === "commandExecution" && typeof item.id === "string") {
+        const automaticBackend = event.backend;
         const confirmation = this.automaticCommandTokenMiser.confirmToolCompletion({
-          backend: "acp:antigravity",
+          backend: automaticBackend,
           threadId: notification.params.threadId,
           toolUseId: item.id,
           output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
           rejected: item.status === "declined" || item.status === "cancelled",
         }).then(() => undefined).catch((error) => {
-          backendRegistryLog.warn("Could not confirm Antigravity Token Miser command", {
+          backendRegistryLog.warn("Could not confirm automatic Token Miser command", {
+            backend: automaticBackend,
             error: error instanceof Error ? error.message : String(error),
           });
         });
-        await this.trackAutomaticCommandConfirmation("acp:antigravity", notification.params.threadId, confirmation);
+        await this.trackAutomaticCommandConfirmation(automaticBackend, notification.params.threadId, confirmation);
       }
     }
     if (!event.federationTarget
@@ -26723,11 +26965,19 @@ export class DesktopBackendRegistry {
     const isTerminal = notification.method === "turn/completed"
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
     if (!event.federationTarget
-      && event.backend === "acp:antigravity"
       && (
-        notification.method === "thread/contextWindow/updated"
-        || notification.method === "turn/started"
-        || isTerminal
+        (event.backend === "acp:antigravity"
+          && (
+            notification.method === "thread/contextWindow/updated"
+            || notification.method === "turn/started"
+            || isTerminal
+          ))
+        || (event.backend === "codex"
+          && (
+            notification.method === "thread/tokenUsage/updated"
+            || notification.method === "turn/started"
+            || isTerminal
+          ))
       )) {
       await this.drainAutomaticCommandConfirmations(event.backend, notification.params.threadId);
     }
@@ -26735,7 +26985,7 @@ export class DesktopBackendRegistry {
     if (isTerminal && !event.federationTarget) {
       const turnId = turnIdFromTerminalNotification(notification);
       if (turnId) {
-        if (event.backend === "claude" || event.backend === "acp:antigravity") {
+        if (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity") {
           await this.automaticCommandTokenMiser?.endTurn(
             event.backend,
             notification.params.threadId,

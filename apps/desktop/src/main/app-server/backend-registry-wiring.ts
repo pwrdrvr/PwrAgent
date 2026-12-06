@@ -82,9 +82,18 @@ import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gate
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { READ_MCP_CONTEXT } from "../mcp-connections/mcp-gateway-context";
 import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
-import { getTokenMiserBridgeDescriptorPath, TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
+import {
+  buildCodexPreToolUseRewriteOutput,
+  getTokenMiserBridgeDescriptorPath,
+  parseCodexPostToolUsePayload,
+  parseCodexPreToolUsePayload,
+  TokenMiserHookBridge,
+} from "../token-miser/token-miser-hook-bridge";
 import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
-import { TOKEN_MISER_DIAGNOSTICS_DIRNAME } from "../token-miser/token-miser-types";
+import {
+  serializeToolResponse,
+  TOKEN_MISER_DIAGNOSTICS_DIRNAME,
+} from "../token-miser/token-miser-types";
 import { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
 import { generateAcpStructuredObject } from "./acp-structured-generation";
 import { boundedCommandHelper, BOUNDED_HELPER_TIMEOUT_MS } from "../token-miser/bounded-command-helper";
@@ -983,6 +992,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
+      getParentCumulativeInputTokens: (backend, threadId) =>
+        ports.liveThreadReplayInputCursor.get(
+          [backend, threadId].join(":"),
+        )?.cumulativeInputTokens,
       resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
     tokenMiserHookBridge = new TokenMiserHookBridge({
@@ -1035,6 +1048,37 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ? { decision: "ask", overwrite: { CommandLine: prepared.wrappedCommand } }
           : { decision: "ask" };
       },
+      handleCodexPreToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser) return undefined;
+        const parsed = parseCodexPreToolUsePayload(payload);
+        if (!parsed) return undefined;
+        const turnId = parsed.turnId || context.turnState.activeTurnIdForThread({
+          backend: "codex",
+          threadId: parsed.threadId,
+        }) || "";
+        if (!turnId) return undefined;
+        const prepared = await automaticCommandTokenMiser.prepareCommand({
+          backend: "codex",
+          threadId: parsed.threadId,
+          turnId,
+          toolUseId: parsed.toolUseId,
+          toolName: "Bash",
+          command: parsed.command,
+          tty: parsed.tty,
+        });
+        return prepared
+          ? buildCodexPreToolUseRewriteOutput(parsed.toolInput, prepared.wrappedCommand)
+          : undefined;
+      },
+      handleCodexPostToolUse: async (payload) => {
+        const parsed = parseCodexPostToolUsePayload(payload);
+        if (!parsed) return;
+        await ports.confirmCodexAutomaticCommand({
+          threadId: parsed.threadId,
+          toolUseId: parsed.toolUseId,
+          output: serializeToolResponse(parsed.toolResponse),
+        });
+      },
     });
     tokenMiserCodeModeReducerDescriptorPath =
       tokenMiserHookBridge.codeModeReducerDescriptorPath;
@@ -1059,6 +1103,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
+      getParentCumulativeInputTokens: (backend, threadId) =>
+        ports.liveThreadReplayInputCursor.get(
+          [backend, threadId].join(":"),
+        )?.cumulativeInputTokens,
       resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
   }
@@ -1178,6 +1226,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               tokenMiserStore: (
                 context.backend === "codex"
                   ? Boolean(context.tokenMiserEnabled)
+                    || ports.resolveAutomaticTokenMiserEnabled(
+                      "codex",
+                      context.threadId
+                        ? await ports.resolveTokenMiserThreadOverride("codex", context.threadId)
+                        : undefined,
+                    )
                   : ports.resolveAutomaticTokenMiserEnabled(
                       context.backend,
                       context.threadId
@@ -1185,6 +1239,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                         : undefined,
                     )
               ) ? ports.tokenMiserStore : undefined,
+              tokenMiserDirectDelivery: context.backend === "codex"
+                && ports.tokenMiserReducerCapabilityState !== "supported",
               tokenMiserFocused: context.backend === "codex" ? ports.tokenMiserService?.focused : undefined,
               boundedCommandCapture: ["acp:antigravity", "claude", "codex"].includes(context.backend) && ports.resolveTokenMiserBoundedCommands()
                 ? ports.boundedCommandCapture : undefined,

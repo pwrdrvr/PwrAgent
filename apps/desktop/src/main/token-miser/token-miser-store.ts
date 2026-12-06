@@ -408,9 +408,7 @@ export class TokenMiserStore {
       turnId: params.turnId,
       toolUseId: params.toolUseId,
       toolName: params.toolName,
-      ...(params.backend && params.backend !== "codex"
-        ? { backend: params.backend }
-        : {}),
+      ...(params.backend ? { backend: params.backend } : {}),
       createdAt: params.now ?? Date.now(),
       originalCharacters,
       baselineParentTokens: Math.min(

@@ -8,6 +8,11 @@ import {
   type AutomaticCommandBackend,
 } from "../token-miser/automatic-command-reducer";
 import {
+  buildCodexPreToolUseRewriteOutput,
+  parseCodexPostToolUsePayload,
+  parseCodexPreToolUsePayload,
+} from "../token-miser/token-miser-hook-bridge";
+import {
   estimateTokenCount,
   takeUtf8Prefix,
   TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES,
@@ -33,8 +38,8 @@ function hasLoneSurrogate(text: string): boolean {
 }
 
 describe("automatic command Token Miser properties", () => {
-  it("always skips Windows, daemons/background commands, source reads, protected instructions, interactive tools, and already-wrapped commands", () => {
-    const backendArb = fc.constantFrom<AutomaticCommandBackend>("claude", "acp:antigravity");
+  it("always skips Windows, daemons/background commands, interactive tty, source reads, protected instructions, interactive tools, and already-wrapped commands", () => {
+    const backendArb = fc.constantFrom<AutomaticCommandBackend>("claude", "acp:antigravity", "codex");
     const sourcePathArb = fc.constantFrom(
       "src/app.ts",
       "apps/desktop/src/main/index.ts",
@@ -74,6 +79,13 @@ describe("automatic command Token Miser properties", () => {
           runInBackground: true,
           platform: "darwin",
         })).toEqual({ eligible: false, reason: "background_or_daemon" });
+
+        expect(classifyAutomaticCommandEligibility({
+          backend,
+          command: "node --test noisy.test.mjs",
+          tty: true,
+          platform: "darwin",
+        })).toEqual({ eligible: false, reason: "interactive_tty" });
       }),
       { numRuns: 60 },
     );
@@ -108,6 +120,11 @@ describe("automatic command Token Miser properties", () => {
     })).toEqual({ eligible: false, reason: "shell_state_with_exit" });
     expect(classifyAutomaticCommandEligibility({
       backend: "acp:antigravity",
+      command: "cd apps/desktop && pnpm test",
+      platform: "darwin",
+    })).toEqual({ eligible: true, shellMode: "subshell" });
+    expect(classifyAutomaticCommandEligibility({
+      backend: "codex",
       command: "cd apps/desktop && pnpm test",
       platform: "darwin",
     })).toEqual({ eligible: true, shellMode: "subshell" });
@@ -168,8 +185,19 @@ describe("automatic command Token Miser properties", () => {
             readyPath: "/tmp/pwragent-tm-1-slot-ready",
           });
           expect(wrapped).toContain('(exit "$__tm_rc")');
+          if (shellMode === "subshell") {
+            expect(wrapped).toContain("__tm_w=0");
+            expect(wrapped).toContain("exec >|");
+            // Command must never be duplicated in the subshell wrapper.
+            expect(wrapped.split(command)).toHaveLength(2);
+          }
           expect(classifyAutomaticCommandEligibility({
             backend: "claude",
+            command: wrapped,
+            platform: "darwin",
+          })).toEqual({ eligible: false, reason: "already_wrapped" });
+          expect(classifyAutomaticCommandEligibility({
+            backend: "codex",
             command: wrapped,
             platform: "darwin",
           })).toEqual({ eligible: false, reason: "already_wrapped" });
@@ -241,6 +269,63 @@ describe("automatic command Token Miser properties", () => {
           if (utf8ByteLength(output) <= maxBytes && !output.includes("\u001b")) {
             expect(result).toBe(output);
           }
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+
+  it("enforces the upstream Codex PreToolUse/PostToolUse wire contract across generated payloads", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 1, maxLength: 60 }).filter((s) => s.trim().length > 0),
+        fc.string({ minLength: 1, maxLength: 60 }).filter((s) => s.trim().length > 0),
+        fc.string({ minLength: 1, maxLength: 120 }).filter((s) => s.trim().length > 0),
+        fc.boolean(),
+        (sessionId, toolUseId, command, tty) => {
+          const parsedPre = parseCodexPreToolUsePayload({
+            hook_event_name: "PreToolUse",
+            session_id: sessionId,
+            turn_id: "turn-1",
+            tool_name: "Bash",
+            tool_use_id: toolUseId,
+            tool_input: { command, tty },
+          });
+          expect(parsedPre).toBeDefined();
+          expect(parsedPre!.threadId).toBe(sessionId.trim());
+          expect(parsedPre!.toolUseId).toBe(toolUseId.trim());
+          expect(parsedPre!.command).toBe(command);
+          expect(parsedPre!.tty).toBe(tty);
+
+          const rewrite = buildCodexPreToolUseRewriteOutput(parsedPre!.toolInput, `wrapped:${command}`);
+          expect(rewrite.hookSpecificOutput.hookEventName).toBe("PreToolUse");
+          expect(rewrite.hookSpecificOutput.permissionDecision).toBe("allow");
+          expect(typeof rewrite.hookSpecificOutput.updatedInput.command).toBe("string");
+          expect(rewrite.hookSpecificOutput.updatedInput.command).toBe(`wrapped:${command}`);
+
+          // Non-Bash tools must always fail open (undefined).
+          expect(parseCodexPreToolUsePayload({
+            hook_event_name: "PreToolUse",
+            session_id: sessionId,
+            turn_id: "turn-1",
+            tool_name: "apply_patch",
+            tool_use_id: toolUseId,
+            tool_input: { command },
+          })).toBeUndefined();
+
+          const parsedPost = parseCodexPostToolUsePayload({
+            hook_event_name: "PostToolUse",
+            session_id: sessionId,
+            turn_id: "turn-1",
+            tool_name: "Bash",
+            tool_use_id: toolUseId,
+            tool_response: "ok",
+          });
+          expect(parsedPost).toEqual({
+            threadId: sessionId.trim(),
+            toolUseId: toolUseId.trim(),
+            toolResponse: "ok",
+          });
         },
       ),
       { numRuns: 40 },

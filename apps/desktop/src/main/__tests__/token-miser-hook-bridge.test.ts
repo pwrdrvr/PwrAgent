@@ -2,7 +2,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
+import {
+  buildCodexPreToolUseRewriteOutput,
+  parseCodexPostToolUsePayload,
+  parseCodexPreToolUsePayload,
+  TokenMiserHookBridge,
+} from "../token-miser/token-miser-hook-bridge";
 import type { TokenMiserService } from "../token-miser/token-miser-service";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -710,6 +715,122 @@ describe("TokenMiserHookBridge", () => {
 
     const restarted = await bridge.start();
     expect(restarted.url).not.toBe(descriptor.url);
+  });
+
+  it("routes Codex v2 PreToolUse and PostToolUse hooks and fails open on errors", async () => {
+    const stateDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "pwragent-token-miser-codex-v2-bridge-"),
+    );
+    const seenPost: unknown[] = [];
+    const bridge = new TokenMiserHookBridge({
+      stateDir,
+      service: {} as TokenMiserService,
+      handleCodexPreToolUse: async (body) => {
+        const parsed = parseCodexPreToolUsePayload(body);
+        if (!parsed) return undefined;
+        if (parsed.command === "throw") {
+          throw new Error("boom");
+        }
+        return buildCodexPreToolUseRewriteOutput(parsed.toolInput, `wrapped:${parsed.command}`);
+      },
+      handleCodexPostToolUse: async (body) => {
+        const parsed = parseCodexPostToolUsePayload(body);
+        if (!parsed) return;
+        seenPost.push(parsed);
+      },
+    });
+    cleanups.push(async () => {
+      await bridge.close();
+      await fs.rm(stateDir, { force: true, recursive: true });
+    });
+
+    const descriptor = await bridge.start();
+    const preUrl = new URL("/v1/codex/pre-tool-use", descriptor.url).toString();
+    const postUrl = new URL("/v1/codex/post-tool-use", descriptor.url).toString();
+
+    const unauthorized = await fetch(preUrl, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    expect(unauthorized.status).toBe(404);
+
+    const rewritten = await fetch(preUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${descriptor.token}` },
+      body: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: "codex-thread-1",
+        turn_id: "turn-1",
+        tool_name: "Bash",
+        tool_use_id: "call-1",
+        tool_input: { command: "pnpm test" },
+      }),
+    });
+    expect(rewritten.status).toBe(200);
+    expect(await rewritten.json()).toEqual({
+      hookOutput: {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          updatedInput: {
+            command: "wrapped:pnpm test",
+          },
+        },
+      },
+    });
+
+    const failed = await fetch(preUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${descriptor.token}` },
+      body: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: "codex-thread-1",
+        turn_id: "turn-1",
+        tool_name: "Bash",
+        tool_use_id: "call-2",
+        tool_input: { command: "throw" },
+      }),
+    });
+    expect(failed.status).toBe(200);
+    expect(await failed.json()).toEqual({ hookOutput: null });
+
+    const nonBash = await fetch(preUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${descriptor.token}` },
+      body: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: "codex-thread-1",
+        turn_id: "turn-1",
+        tool_name: "apply_patch",
+        tool_use_id: "call-3",
+        tool_input: { input: "*** Begin Patch" },
+      }),
+    });
+    expect(nonBash.status).toBe(200);
+    expect(await nonBash.json()).toEqual({ hookOutput: null });
+
+    const confirmed = await fetch(postUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${descriptor.token}` },
+      body: JSON.stringify({
+        hook_event_name: "PostToolUse",
+        session_id: "codex-thread-1",
+        turn_id: "turn-1",
+        tool_name: "Bash",
+        tool_use_id: "call-1",
+        tool_input: { command: "wrapped:pnpm test" },
+        tool_response: "Output reference: o1 (...)",
+      }),
+    });
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.json()).toEqual({ hookOutput: null });
+    expect(seenPost).toEqual([
+      {
+        threadId: "codex-thread-1",
+        toolUseId: "call-1",
+        toolResponse: "Output reference: o1 (...)",
+      },
+    ]);
   });
 });
 

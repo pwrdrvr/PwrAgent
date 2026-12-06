@@ -242,6 +242,7 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
     backend: AppServerBackendKind;
     threadId: string;
   }): { backend: AppServerBackendKind; threadId: string; turnId: string } | undefined;
+  resolveCodexTokenMiserEnabledForOverride(threadOverride: boolean | undefined): boolean;
   resolveTokenMiserEnabledForOverride(threadOverride: boolean | undefined): boolean;
   scheduleQueuedAgentChange(threadId: string): void;
   onReviewSubAgentCardPersisted?(params: {
@@ -874,10 +875,9 @@ export class ManagedReviewService {
           })
         : undefined;
       if (reviewBackend === "codex" && !pinnedBranchReview) {
-        tokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(
-          params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined,
-        );
-        if (tokenMiserEnabled) {
+        const threadOverride = params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined;
+        tokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(threadOverride);
+        if (tokenMiserEnabled || this.host().resolveCodexTokenMiserEnabledForOverride(threadOverride)) {
           await this.host().prepareTokenMiserRuntime();
         }
       }
