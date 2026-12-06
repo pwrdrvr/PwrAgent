@@ -122,8 +122,11 @@ export type FactoryActionFailure = {
 export type FactoryReadyResult = FactoryActionFailure | { ok: true; prNumber: number; headOid: string };
 export type FactoryMergeResult = FactoryActionFailure | { ok: true; prNumber: number; headOid: string; mergeCommitSha: string };
 
+export const FACTORY_PROJECTS_BATCH_LIMIT = 64;
+
 export interface FactoryProjectsBatchRequest {
   projects: Array<{ projectKey: string; repository?: string }>;
+  refresh?: boolean;
   waitForReviewCoverage?: boolean;
 }
 

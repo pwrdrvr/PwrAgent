@@ -23,7 +23,7 @@ const CHECK_LIMIT = 64;
 const REVIEW_LIMIT = 8;
 const STATUS_MAX_AGE_MS = 60_000;
 const FILE_LIMIT = 100;
-const REPOSITORY_CACHE_LIMIT = 32;
+export const FACTORY_REPOSITORY_CACHE_LIMIT = 256;
 
 const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
 // Read with the list so every row has a lane and safety/policy signals before it is opened.
@@ -434,7 +434,12 @@ function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
 export class FactoryForgeCache {
   private readonly repositories = new Map<string, RepositoryCache>();
   private readonly pending = new Map<string, Map<string, Promise<RepositoryCache>>>();
+  private readonly capacity: number;
   private order = 0;
+
+  constructor(capacity = FACTORY_REPOSITORY_CACHE_LIMIT) {
+    this.capacity = capacity;
+  }
 
   invalidatePullRequest(origin: GitHubRepoRef, number: number) {
     const key = repositoryKey({ ...origin, provider: "github" });
@@ -448,7 +453,7 @@ export class FactoryForgeCache {
 
   get(key: string) {
     const entry = this.repositories.get(key);
-    if (entry) putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
+    if (entry) putBounded(this.repositories, key, entry, this.capacity);
     return entry;
   }
 
@@ -482,7 +487,7 @@ export class FactoryForgeCache {
         if (listed && listed.head && listed.head === cached.value?.row.head) cached.checksInvalidated = true;
         putBounded(entry.details, selection.number, cached, FACTORY_PROJECT_PAGE_LIMIT);
       }
-      putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
+      putBounded(this.repositories, key, entry, this.capacity);
       return entry;
     }).finally(() => {
       requests.delete(requestKey);

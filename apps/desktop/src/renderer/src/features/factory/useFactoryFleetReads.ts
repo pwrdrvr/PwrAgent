@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import type {
-  FactoryProjectsBatchRequest,
-  FactoryProjectsBatchResult,
+import {
+  FACTORY_PROJECTS_BATCH_LIMIT,
+  type FactoryProjectsBatchRequest,
+  type FactoryProjectsBatchResult,
 } from "@pwragent/shared/factory-proof";
 import type {
   FactoryBranchSelection,
@@ -184,8 +185,8 @@ export function useFactoryFleetReads(params: {
     let succeeded = false;
 
     try {
-      if (eligible.length === 1 || !readProjectsBatch || refresh) {
-        // Bounded concurrency of 3 when falling back to per-project reads or explicit refresh.
+      if (eligible.length === 1 || !readProjectsBatch) {
+        // Bounded concurrency of 3 when reading a single project or falling back without batch support.
         const concurrency = Math.min(3, eligible.length);
         const results = new Array<
           { project: FactoryProjectOption; ok: true; projection: FactoryProjectProjection }
@@ -248,14 +249,20 @@ export function useFactoryFleetReads(params: {
         setEntriesByProject(next);
         if (eligible.length === 1 && singleError) setError(singleError);
       } else {
-        const batchResults = await readProjectsBatch({
-          projects: eligible.map((project) => ({
-            projectKey: project.key,
-            repository: project.origin?.repository,
-          })),
-          ...(waitForReviewCoverage !== undefined ? { waitForReviewCoverage } : {}),
-        });
-        if (fleetSeqRef.current !== seq) return false;
+        const batchResults: FactoryProjectsBatchResult = [];
+        for (let start = 0; start < eligible.length; start += FACTORY_PROJECTS_BATCH_LIMIT) {
+          const chunk = eligible.slice(start, start + FACTORY_PROJECTS_BATCH_LIMIT);
+          const chunkResults = await readProjectsBatch({
+            projects: chunk.map((project) => ({
+              projectKey: project.key,
+              repository: project.origin?.repository,
+            })),
+            ...(refresh ? { refresh: true } : {}),
+            ...(waitForReviewCoverage !== undefined ? { waitForReviewCoverage } : {}),
+          });
+          if (fleetSeqRef.current !== seq) return false;
+          batchResults.push(...chunkResults);
+        }
         const projectByKey = new Map(eligible.map((project) => [project.key, project]));
         const next = new Map(entriesRef.current);
         let anyObserved = false;

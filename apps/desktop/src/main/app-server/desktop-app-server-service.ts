@@ -4296,11 +4296,14 @@ class DesktopAppServerService {
 
   readFactoryProjectsBatch(request: FactoryProjectsBatchRequest) {
     const activity = createFactoryActivitySnapshot();
-    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage) => {
+    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
       const project = await this.resolveFactoryProject(item.projectKey);
       if (!project?.origin) throw new Error("Registered project origin unavailable.");
       const repository = item.repository ?? project.origin.repo;
-      return this.readFactoryProject({ projectKey: item.projectKey, repository, waitForReviewCoverage }, { ...project, activity });
+      return this.readFactoryProject(
+        { projectKey: item.projectKey, repository, waitForReviewCoverage, ...(refresh ? { refresh: true } : {}) },
+        { ...project, activity },
+      );
     });
   }
 
@@ -4426,7 +4429,12 @@ class DesktopAppServerService {
         }, fleetProject?.activity);
       },
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
-      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+      github: (...args) => {
+        const client = this.getForgeCiClient();
+        return typeof client.requestGithubForFactoryBoard === "function"
+          ? client.requestGithubForFactoryBoard(...args)
+          : client.requestGithub(...args);
+      },
     });
   }
 
@@ -4723,7 +4731,8 @@ class DesktopAppServerService {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const projects = launchpads.flatMap((project) =>
-      project.directoryKind === "directory" && !project.hiddenFromDirectoryList
+      project.directoryKey.startsWith("directory:")
+        && project.directoryKind === "directory" && !project.hiddenFromDirectoryList
         && project.directoryPath && project.federationTarget?.scope !== "remote"
         ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath, registered: project.registeredAt !== undefined }]
         : [],
@@ -4819,7 +4828,12 @@ class DesktopAppServerService {
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
       takeToken: (source, bucketKey) => {
         if (source === "merge_offer") return this.takePrPollingToken("Review offer stack check", [], [], 4, bucketKey);
-        return this.takePrPollingToken(source === "operator_merge_preflight" ? "Operator merge preflight" : "Agent CI read", [], [], 0, bucketKey);
+        const label = source === "operator_merge_preflight"
+          ? "Operator merge preflight"
+          : source === "factory_board"
+            ? "Factory board read"
+            : "Agent CI read";
+        return this.takePrPollingToken(label, [], [], 0, bucketKey);
       },
     });
     return this.forgeCiClient;

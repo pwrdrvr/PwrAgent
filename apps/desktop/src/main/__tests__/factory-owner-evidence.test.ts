@@ -259,6 +259,31 @@ it("keeps pinned local folders discoverable across launchpad and pin changes", a
   }
 });
 
+it("excludes subthread and peer launchpad keys from listFactoryProjects", async () => {
+  const fixture = createTempStateDb("factory-non-dir-keys-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const folder = path.join(tmpdir(), "factory-real-dir");
+  const realKey = `directory:${folder}`;
+  const baseLaunchpad = {
+    directoryKind: "directory" as const, directoryLabel: "PwrAgnt", directoryPath: folder,
+    backend: "codex" as const, executionMode: "default" as const, workMode: "local" as const,
+    prompt: "", createdAt: 1, updatedAt: 1,
+  };
+  try {
+    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: realKey, registeredAt: 1 });
+    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: "subthread:codex:t1:same-worktree" });
+    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: `peer:pwr_peer:${realKey}` });
+    const options = await appServerService.listFactoryProjects(true);
+    expect(options.map((row) => row.key)).toEqual([realKey]);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
 it("reads a parked or checked-out issue candidate without a forge call and keeps its identity after publication", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const root = await mkdtemp(path.join(tmpdir(), "factory-branch-"));

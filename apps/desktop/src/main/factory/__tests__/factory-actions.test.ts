@@ -102,6 +102,25 @@ it("rejects an oversized batch before reading any project", async () => {
   expect(read).not.toHaveBeenCalled();
 });
 
+it("forwards refresh: true to batch readers and rejects invalid refresh values", async () => {
+  const read = vi.fn(async (project: { projectKey: string }, waitForReviewCoverage: boolean, refresh: boolean) => ({
+    projectKey: project.projectKey,
+    waitForReviewCoverage,
+    refresh,
+  }) as unknown as FactoryProjectProjection);
+  const rows = await readFactoryProjectsBatch({
+    projects: [{ projectKey: "directory:/a" }],
+    refresh: true,
+    waitForReviewCoverage: false,
+  }, read);
+  expect(read).toHaveBeenCalledWith({ projectKey: "directory:/a" }, false, true);
+  expect(rows[0]).toMatchObject({ ok: true, projectKey: "directory:/a" });
+  await expect(readFactoryProjectsBatch({
+    projects: [{ projectKey: "directory:/a" }],
+    refresh: "yes" as unknown as boolean,
+  }, read)).rejects.toThrow("64");
+});
+
 it("refuses server-side merges touching always-human paths, migrations, irreversible ops, or >100 files unless explicitly acknowledged", async () => {
   const gatedCases: Array<{
     name: string;

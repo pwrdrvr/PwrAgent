@@ -18,10 +18,15 @@ import { ForgeRequestQueueFull, ForgeRequestSlots } from "./forge-request-slots"
 import { getForgeHostRegistry } from "./forge-host-registry";
 import { ForgeHostTokenBuckets } from "./pr-status-token-bucket";
 
+/** Per-host token reserve for interactive Factory board/detail reads so multi-repo
+ * fleets do not exhaust or starve the 20-token shared background PR polling bucket. */
+export const FACTORY_BOARD_TOKEN_BUCKET_CAPACITY = 128;
+export const FACTORY_BOARD_TOKEN_BUCKET_REFILL_PER_MINUTE = 128;
+
 type Payload = Record<string, unknown>;
 type Artifact = { id?: number; jobId?: number; name?: string; sizeBytes?: number; expired?: boolean; expiresAt?: string; createdAt?: string; fileType?: string; url: string };
 type Read = (repo: ForgeRepository, endpoint: string, signal?: AbortSignal, raw?: boolean) => Promise<unknown>;
-type ForgeRequestSource = "shared" | "operator_merge_preflight" | "merge_offer";
+type ForgeRequestSource = "shared" | "operator_merge_preflight" | "merge_offer" | "factory_board";
 /** One GitHub REST or GraphQL request. `path` is relative to the REST root; `graphql` posts to the host's GraphQL endpoint. */
 export type GithubRequest = {
   method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -123,6 +128,10 @@ export class ForgeCiClient {
   private readonly slotsByHost = new Map<string, ForgeRequestSlots>();
   private readonly cooldowns = new Map<string, number>();
   private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets();
+  private readonly factoryBoardBudgets = new ForgeHostTokenBuckets({
+    capacity: FACTORY_BOARD_TOKEN_BUCKET_CAPACITY,
+    refillPerMinute: FACTORY_BOARD_TOKEN_BUCKET_REFILL_PER_MINUTE,
+  });
   constructor(private readonly options: {
     gitlab: Pick<GitLabPrFetcher, "readApi">;
     enabled: (provider: ForgeRepository["provider"]) => boolean;
@@ -256,6 +265,11 @@ export class ForgeCiClient {
     return this.requestGithubWithSource(r, request, undefined, "merge_offer");
   }
 
+  /** Interactive Factory board and detail reads draw from a per-host reserve sized for multi-repo fleets. */
+  async requestGithubForFactoryBoard(r: ForgeRepository, request: GithubRequest, signal?: AbortSignal): Promise<unknown> {
+    return this.requestGithubWithSource(r, request, signal, "factory_board");
+  }
+
   private async requestGithubWithSource(
     r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource,
   ): Promise<unknown> {
@@ -315,7 +329,11 @@ export class ForgeCiClient {
         this.assertAvailable(r.provider, r.host, key);
         // GitLab's existing transport owns its own admission token.
         if (r.provider === "github") {
-          const reserved = source === "operator_merge_preflight" && this.operatorMergePreflightBudgets.tryTake(key);
+          const reserved = source === "operator_merge_preflight"
+            ? this.operatorMergePreflightBudgets.tryTake(key)
+            : source === "factory_board"
+              ? this.factoryBoardBudgets.tryTake(key)
+              : false;
           if (!reserved && !this.options.takeToken(source, key)) {
             throw new ForgeReadError("rate_limited", "The forge request budget for this host is exhausted. Retry later.");
           }
