@@ -1,3 +1,4 @@
+import { recordOperatorWindowFocus } from "./native-voice/operator-focus-registry";
 import { flushRendererAgentEvents, forgetRendererAgentEvents } from "./renderer-agent-event-delivery";
 import type { BrowserWindow, WebContents } from "electron";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -89,6 +90,9 @@ export function registerWindowChannels(
     webContents,
     ...(federationTarget ? { federationTarget } : {}),
   });
+  if ((kind === WINDOW_KIND_MAIN && !federationTarget) || kind === WINDOW_KIND_FACTORY) {
+    window.on("focus", () => recordOperatorWindowFocus(webContents, kind));
+  }
   window.on("close", () => flushRendererAgentEvents(webContents));
   window.on("closed", () => {
     forgetRendererAgentEvents(webContents);

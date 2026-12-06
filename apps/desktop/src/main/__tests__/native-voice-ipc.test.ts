@@ -1,3 +1,4 @@
+import type { WebContents } from "electron";
 import { EventEmitter } from "node:events";
 import { NATIVE_VOICE_CAMERA_CHANNEL, NATIVE_VOICE_CAMERA_FRAME_CHANNEL, NATIVE_VOICE_CAMERA_CUE_CHANNEL, NATIVE_VOICE_CAMERA_REPEAT_CHANNEL } from "../../shared/native-voice-camera";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -55,7 +56,7 @@ vi.mock("../shell/window-channels", () => ({
   isFactoryWindowWebContents: (contents?: { id: number }) => Boolean(contents && mocks.factoryWindowIds.has(contents.id)),
 }));
 import { nativeVoiceMediaRules, registerNativeVoiceIpcHandlers } from "../shell/ipc/native-voice";
-import { readOperatorFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
+import { readOperatorFocus, recordOperatorWindowFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
 import { buildPwrAgentStarMapToolDefinitions } from "../agent-tools/pwragent-star-map-agent-tools";
 import { createStarMapAgentToolsHandler } from "../star-map/star-map-agent-tools-service";
 type MediaRuleArgs = Parameters<typeof nativeVoiceMediaRules.check>;
@@ -432,9 +433,11 @@ describe("native voice IPC permission boundary", () => {
     vi.useFakeTimers();
     vi.setSystemTime(10_000);
     const mainFocus = { view: "thread", lens: "inbox" };
+    recordOperatorWindowFocus(main as unknown as WebContents, "main");
     await publish({ sender: main }, mainFocus);
     const queue = { mode: "queue", repository: "pwrdrvr/PwrAgent", queuePrNumbers: [4255, 4371] };
     const selected = { view: "factory", factory: { ...queue, focusedPr: { number: 4371, title: "Relay Codex agent tools" } } };
+    recordOperatorWindowFocus(factory as unknown as WebContents, "factory");
     await publish({ sender: factory }, selected);
     vi.setSystemTime(568_206);
     await expect(read()).resolves.toMatchObject({
@@ -479,6 +482,7 @@ describe("native voice IPC permission boundary", () => {
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: window }, { ...focus, view: "screen-share" });
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: window }, { ...focus, thread: { ...focus.thread, backend: "unknown" } });
     expect(readOperatorFocus()).toBeUndefined();
+    recordOperatorWindowFocus(window as unknown as WebContents, "main");
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: window }, focus);
     expect(readOperatorFocus()?.focus).toEqual(focus);
 
@@ -501,6 +505,7 @@ describe("native voice IPC permission boundary", () => {
     const factoryFocus = { view: "factory", factory: { projectKey: "dir:/aster", repository: "northwind-labs/Aster", mode: "board" } };
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: viewer }, factoryFocus);
     expect(readOperatorFocus()?.focus).toEqual(focus);
+    recordOperatorWindowFocus(factoryWindow as unknown as WebContents, "factory");
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: factoryWindow }, factoryFocus);
     expect(readOperatorFocus()?.focus).toEqual(factoryFocus);
   });

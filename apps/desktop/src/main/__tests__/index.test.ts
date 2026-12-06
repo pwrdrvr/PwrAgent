@@ -2113,10 +2113,10 @@ describe("bootstrapApp", async () => {
     await flushMicrotasks();
     const { registerWindowChannels, WINDOW_KIND_MAIN } = await import("../shell/window-channels");
     const { WINDOW_OPEN_SETTINGS_CHANNEL } = await import("../../shared/ipc");
-    const windows = [0, 1].map(() => {
+    const windows = [0, 1].map((id) => {
       const window = Object.assign(new EventEmitter(), {
         visible: true,
-        webContents: { isDestroyed: () => false },
+        webContents: Object.assign(new EventEmitter(), { id, isDestroyed: () => false }),
         getChildWindows: () => [],
         isDestroyed: () => false,
         isVisible: () => window.visible,

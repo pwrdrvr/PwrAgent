@@ -15,6 +15,7 @@ import {
 import type { FactoryWalkthroughQueueId } from "@pwragent/shared/factory-autopilot";
 import { FACTORY_WALKTHROUGH_QUEUES, type FactoryWalkthroughPartition } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import type { FactoryQueueItem } from "./factory-queue-model";
 import type { FactoryRow } from "./factory-board";
 import type { WalkthroughRowItem } from "./FactoryWalkthroughPanel";
 
@@ -88,6 +89,7 @@ export function buildFactoryFocusSnapshot(params: {
   repository?: string;
   mode: OperatorFocusFactoryMode;
   focusedRow?: FactoryRow;
+  focusedRowOwner?: Pick<FactoryQueueItem, "projectKey" | "repositorySlug">;
   focusedPrOverride?: OperatorFocusFactoryPr;
   focusedTodoId?: string;
   queueRows: readonly FactoryRow[];
@@ -111,10 +113,13 @@ export function buildFactoryFocusSnapshot(params: {
     if (queuePrNumbers.length >= MAX_QUEUE_PR_NUMBERS) break;
   }
   const queueSummary = sanitizeQueueSummary(params.queueSummary);
+  const owner = focusedRow && allowsPrFocus ? params.focusedRowOwner : undefined;
+  const projectKey = owner ? owner.projectKey : params.projectKey;
+  const repository = owner ? owner.repositorySlug : params.repository;
   const factory: OperatorFocusFactory = {
     mode: params.mode,
-    ...(params.projectKey ? { projectKey: params.projectKey.slice(0, 500) } : {}),
-    ...(params.repository ? { repository: params.repository.slice(0, 500) } : {}),
+    ...(projectKey ? { projectKey: projectKey.slice(0, 500) } : {}),
+    ...(repository ? { repository: repository.slice(0, 500) } : {}),
     ...(focusedPr ? { focusedPr } : {}),
     ...(focusedTodoId ? { focusedTodoId: focusedTodoId.slice(0, 500) } : {}),
     ...(queuePrNumbers.length > 0 ? { queuePrNumbers } : {}),
@@ -165,6 +170,7 @@ export function nextQueueRow(
 
 export interface FactoryUiCommandContext {
   projectOptions: readonly FactoryProjectOption[];
+  ownerForRow?: (row: FactoryRow) => Pick<FactoryQueueItem, "projectKey" | "repositorySlug"> | undefined;
   projectKey?: string;
   currentRepositorySlug?: string;
   currentMode: OperatorFocusFactoryMode;
@@ -461,6 +467,7 @@ export async function runFactoryUiCommand(
     repository: nextRepository,
     mode: nextMode,
     focusedRow: nextFocusedRow,
+    focusedRowOwner: nextFocusedRow && ctx.ownerForRow?.(nextFocusedRow),
     focusedPrOverride: nextFocusedPrOverride,
     focusedTodoId: nextMode === "todos" || nextMode === "backlog" ? nextTodoId : undefined,
     queueRows: nextQueueRows,

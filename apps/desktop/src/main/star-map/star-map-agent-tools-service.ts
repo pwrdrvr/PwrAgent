@@ -24,7 +24,7 @@ const readStarMapView = () => getOwnerHostServices().starMap.readView();
 const readOperatorFocus = () => getOwnerHostServices().starMap.readFocus();
 
 const FOCUS_NOT_PUBLISHED_MESSAGE =
-  "No open local main or Factory window has published a selection. Ask the operator which item they mean.";
+  "Selection is unavailable for the last focused local main or Factory window. Ask the operator which item they mean.";
 
 const OPEN_THREAD_FORBIDDEN_MESSAGE =
   "open_thread belongs to the Voice manager. It focuses the operator's window on a thread when the user asks, and replaces the thread they are working in. It does not read a thread or make one available to you: use read_thread, get_thread_status, or search_threads, and give the operator a threadLink when they should open one.";

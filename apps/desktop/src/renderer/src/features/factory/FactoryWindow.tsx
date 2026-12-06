@@ -2089,10 +2089,11 @@ function FactoryWorkspace(props: {
       repository: currentRepoSlug,
       mode: currentVoiceMode,
       focusedRow: activeDrawerItem?.row,
+      focusedRowOwner: activeDrawerItem,
       queueRows: partition.railOrder.map((i) => i.row),
       queueSummary: voiceQueueSummary,
     }),
-    [activeDrawerItem?.row, currentRepoSlug, currentVoiceMode, partition.railOrder, primaryProjectKey, singleProject?.key, voiceQueueSummary],
+    [activeDrawerItem, currentRepoSlug, currentVoiceMode, partition.railOrder, primaryProjectKey, singleProject?.key, voiceQueueSummary],
   );
   useEffect(() => {
     props.onFactoryFocusChange(focusSnapshot);
@@ -2101,6 +2102,7 @@ function FactoryWorkspace(props: {
   const uiCommandContextRef = useRef<FactoryUiCommandContext>({} as FactoryUiCommandContext);
   uiCommandContextRef.current = {
     projectOptions: props.projects,
+    ownerForRow: (row) => itemByRowKey.get(row.key),
     projectKey: singleProject?.key ?? primaryProjectKey,
     currentRepositorySlug: currentRepoSlug,
     currentMode: currentVoiceMode,

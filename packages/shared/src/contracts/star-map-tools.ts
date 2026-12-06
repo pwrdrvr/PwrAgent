@@ -455,7 +455,7 @@ export type OpenThreadToolArgs = {
 };
 
 export type ReadOperatorFocusToolData = {
-  /** The latest selection published by a still-open PwrAgent window. */
+  /** The latest selection from the last activated, still-open local main or Factory window. */
   selectionStatus: "current";
   /** Elapsed time since main received that publication. Idle selections do not expire. */
   msSinceLastPublish: number;

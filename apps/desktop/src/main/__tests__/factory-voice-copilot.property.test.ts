@@ -33,6 +33,7 @@ import {
 import {
   publishOperatorFocus,
   readOperatorFocus,
+  recordOperatorWindowFocus,
   resetOperatorFocusRegistry,
 } from "../shell/native-voice/operator-focus-registry";
 
@@ -1316,6 +1317,7 @@ describe("focus_factory_item round-trip and FactoryCommandBus sender verificatio
         queuePrNumbers: [42, 43],
       },
     };
+    recordOperatorWindowFocus(factoryWc, "factory");
     publishOperatorFocus({ webContents: factoryWc, focus: updatedFocus });
     expect(resolveFactoryUiCommand({
       senderId: factoryWc.id,

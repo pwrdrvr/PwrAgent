@@ -244,6 +244,7 @@ describe("native voice ownership", () => {
     expect(NATIVE_VOICE_PROMPTS.director).toContain("read_operator_focus");
     expect(NATIVE_VOICE_PROMPTS.director).toContain("including on follow-ups");
     expect(NATIVE_VOICE_PROMPTS.director).toContain("idle selection stays current");
+    expect(NATIVE_VOICE_PROMPTS.director).toContain("no PR or to-do was identified");
     await director.manager.stopOwner(1);
   });
 

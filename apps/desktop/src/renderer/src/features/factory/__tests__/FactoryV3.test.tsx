@@ -1,7 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
+import type { DesktopApi } from "../../../lib/desktop-api";
 import { threadTodoUrl } from "../prepare-for-merge";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type {
@@ -212,6 +214,7 @@ function makeShowcaseProjections(): {
 }
 
 function stubFleetApi(overrides?: {
+  voice?: Pick<DesktopApi, "publishOperatorFocus" | "reportFactoryUiCommandResult" | "onFactoryUiCommand">;
   mergePr?: (req: FactoryMergeRequest) => Promise<FactoryMergeResult>;
   markReadyPr?: (req: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
   readBatch?: (req: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
@@ -307,6 +310,7 @@ function stubFleetApi(overrides?: {
   const factoryDeliveryLoop = overrides?.deliveryLoop ? vi.fn(overrides.deliveryLoop) : undefined;
 
   vi.stubGlobal("pwragent", {
+    ...overrides?.voice,
     listFactoryProjects: async () => [pwragentProject, pwrgitProject],
     openFactoryThread: vi.fn(async () => {}),
     readFactoryProject,
@@ -424,6 +428,32 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(await drawer.findByText(/Merged into main/)).toBeVisible();
     const mergedRow = screen.getAllByTestId("factory-queue-row").find((el) => el.textContent?.includes("Stabilize renderer queue keyboard focus"));
     expect(mergedRow).toHaveAttribute("data-tombstone", "true");
+  });
+
+  it("publishes the selected drawer row's repository in All projects", async () => {
+    const publishOperatorFocus = vi.fn(async (_snapshot: unknown) => {});
+    const reportFactoryUiCommandResult = vi.fn(async (_result: FactoryUiCommandResult) => {});
+    let command: (request: FactoryUiCommand) => void;
+    stubFleetApi({
+      voice: {
+        publishOperatorFocus,
+        reportFactoryUiCommandResult,
+        onFactoryUiCommand: (listener) => { command = listener; return () => {}; },
+      },
+    });
+    render(<FactoryWindow />);
+    fireEvent.click(await screen.findByRole("button", { name: /PwrGit.*#112/ }));
+    const expected = expect.objectContaining({
+      factory: expect.objectContaining({
+        projectKey: pwrgitProject.key, repository: "pwrdrvr/PwrGit", focusedPr: expect.objectContaining({ number: 112 }),
+      }),
+    });
+    await waitFor(() => expect(publishOperatorFocus).toHaveBeenLastCalledWith(expected));
+    // The immediate voice-command receipt and the displayed drawer must agree on the owner.
+    await act(async () => command({ requestId: "queue", kind: "focus_item", args: { mode: "queue" } }));
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      response: { ok: true, data: expect.objectContaining({ focus: expected }) },
+    }));
   });
 
   it("closes the merge-method menu on a press outside it, and only there", async () => {
