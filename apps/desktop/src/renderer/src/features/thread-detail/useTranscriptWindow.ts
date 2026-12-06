@@ -53,17 +53,29 @@ function isUserMessageEntry(entry: unknown): boolean {
   return record.type === "message" && record.role === "user";
 }
 
+function sameEntryIdentity(left: unknown, right: unknown): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  const leftId = (left as { id?: unknown }).id;
+  const rightId = (right as { id?: unknown }).id;
+  return typeof leftId === "string" && leftId === rightId;
+}
+
 function newestUserMessageBeforeWindow<Entry>(
   entries: readonly Entry[],
   windowStart: number,
-): Entry | undefined {
+): { entry: Entry; index: number } | undefined {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (!isUserMessageEntry(entry)) {
       continue;
     }
 
-    return index < windowStart ? entry : undefined;
+    return index < windowStart ? { entry, index } : undefined;
   }
 
   return undefined;
@@ -93,23 +105,92 @@ export function useTranscriptWindow<Entry>(params: {
       ?? DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT
     : DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT;
 
-  const previous = useRef<{ source: readonly Entry[]; visible: Entry[] }>(undefined);
+  const previous = useRef<{
+    threadKey?: string;
+    source: readonly Entry[];
+    visible: Entry[];
+    windowStart: number;
+    pinnedEntryCount: number;
+    pinnedEntryIndex?: number;
+    contiguousStartEntry?: Entry;
+    limit: number;
+  }>(undefined);
   const entryWindow = useMemo(() => {
-    const windowStart = Math.max(0, entries.length - limit);
+    const prior = previous.current;
+    const sameThread =
+      prior !== undefined
+      && prior.threadKey === threadKey
+      && prior.source.length > 0;
+    // Live appends on the same thread keep the current top boundary anchored so
+    // appending at the bottom never evicts visible or scrolled-past rows from
+    // the top and keeps downstream projection and virtualization O(1).
+    if (sameThread && prior.limit === limit && isTranscriptAppend(prior.source, entries)) {
+      const added = entries.slice(prior.source.length);
+      return {
+        contiguousStartEntry: prior.contiguousStartEntry ?? added[0],
+        pinnedEntryCount: prior.pinnedEntryCount,
+        pinnedEntryIndex: prior.pinnedEntryIndex,
+        visibleEntries: appendTranscriptSnapshot(prior.visible, added),
+        windowStart: prior.windowStart,
+      };
+    }
+
+    const tailWindowStart = Math.max(0, entries.length - limit);
+    // Use `.at()` rather than bracket indexing so segmented transcripts stay
+    // lazy instead of materializing their entire page chain.
+    const keepAnchor =
+      sameThread
+      && prior.windowStart < entries.length
+      && sameEntryIdentity(entries.at(prior.windowStart), prior.contiguousStartEntry);
+    const windowStart = keepAnchor
+      ? Math.min(prior.windowStart, tailWindowStart)
+      : tailWindowStart;
     if (windowStart === 0) {
-      const prior = previous.current;
-      const visibleEntries = prior && prior.source.length === prior.visible.length
-        && isTranscriptAppend(prior.source, entries)
-        ? appendTranscriptSnapshot(prior.visible, entries.slice(prior.source.length))
-        : entries.slice();
-      return { visibleEntries, contiguousStartEntry: visibleEntries[0], pinnedEntryCount: 0 };
+      const visibleEntries = entries.slice();
+      return {
+        visibleEntries,
+        contiguousStartEntry: visibleEntries[0],
+        pinnedEntryCount: 0,
+        pinnedEntryIndex: undefined,
+        windowStart: 0,
+      };
     }
     const newestEntries = entries.slice(windowStart);
     const segments = segmentedTranscriptDisplay(entries);
-    const latestPrompt = segments?.latestPrompt() as Entry | undefined;
-    const userMessage = segments
-      ? latestPrompt && !newestEntries.includes(latestPrompt) ? latestPrompt : undefined
-      : newestUserMessageBeforeWindow(entries, windowStart);
+    let userMessage: Entry | undefined;
+    let pinnedEntryIndex: number | undefined;
+    const preservePinned =
+      keepAnchor
+      && windowStart === prior.windowStart
+      && prior.pinnedEntryCount === 1;
+    if (
+      preservePinned
+      && prior.pinnedEntryIndex !== undefined
+      && prior.pinnedEntryIndex < windowStart
+      && sameEntryIdentity(entries.at(prior.pinnedEntryIndex), prior.visible[0])
+    ) {
+      userMessage = entries.at(prior.pinnedEntryIndex);
+      pinnedEntryIndex = prior.pinnedEntryIndex;
+    } else if (preservePinned && segments) {
+      const priorPinned = prior.visible[0];
+      const resolved = segments.latestPrompt((entry) =>
+        sameEntryIdentity(entry, priorPinned),
+      ) as Entry | undefined;
+      if (resolved && !newestEntries.some((entry) => sameEntryIdentity(entry, resolved))) {
+        userMessage = resolved;
+      }
+    } else {
+      const latestPrompt = segments?.latestPrompt() as Entry | undefined;
+      if (segments) {
+        if (latestPrompt && !newestEntries.includes(latestPrompt)) {
+          userMessage = latestPrompt;
+        }
+      } else {
+        const pinned = newestUserMessageBeforeWindow(entries, windowStart);
+        userMessage = pinned?.entry;
+        pinnedEntryIndex = pinned?.index;
+      }
+    }
 
     // A busy first turn can cross the render cap before its first response
     // finishes. Keep one context row outside the cap so the response never
@@ -119,19 +200,41 @@ export function useTranscriptWindow<Entry>(params: {
     return {
       contiguousStartEntry: newestEntries[0],
       pinnedEntryCount: userMessage ? 1 : 0,
+      pinnedEntryIndex,
       visibleEntries: userMessage
         ? [userMessage, ...newestEntries]
         : newestEntries,
+      windowStart,
     };
-  }, [entries, limit]);
+  }, [entries, limit, threadKey]);
   const {
     contiguousStartEntry,
     pinnedEntryCount,
+    pinnedEntryIndex,
     visibleEntries,
+    windowStart,
   } = entryWindow;
   useLayoutEffect(() => {
-    previous.current = { source: entries, visible: visibleEntries };
-  }, [entries, visibleEntries]);
+    previous.current = {
+      threadKey,
+      source: entries,
+      visible: visibleEntries,
+      windowStart,
+      pinnedEntryCount,
+      pinnedEntryIndex,
+      contiguousStartEntry,
+      limit,
+    };
+  }, [
+    contiguousStartEntry,
+    entries,
+    limit,
+    pinnedEntryCount,
+    pinnedEntryIndex,
+    threadKey,
+    visibleEntries,
+    windowStart,
+  ]);
   const entryCount = entries.length;
   const hiddenCount = entryCount - visibleEntries.length;
   const canLoadFromServer = Boolean(
@@ -175,8 +278,9 @@ export function useTranscriptWindow<Entry>(params: {
   );
 
   const loadOlder = useCallback(async () => {
+    const visibleContiguousCount = Math.max(limit, entryCount - windowStart);
     if (hiddenCount > 0) {
-      expandLimit(Math.min(entryCount, limit + THREAD_HISTORY_PAGE_LIMIT));
+      expandLimit(Math.min(entryCount, visibleContiguousCount + THREAD_HISTORY_PAGE_LIMIT));
       return;
     }
     if (canLoadFromServer) {
@@ -184,7 +288,7 @@ export function useTranscriptWindow<Entry>(params: {
       // Otherwise the newly loaded entries would remain hidden behind the
       // existing tail window until a second upward scroll.
       expandLimit(
-        limit + THREAD_HISTORY_PAGE_LIMIT + pinnedEntryCount,
+        visibleContiguousCount + THREAD_HISTORY_PAGE_LIMIT + pinnedEntryCount,
       );
     }
     await onLoadOlder();
@@ -196,6 +300,7 @@ export function useTranscriptWindow<Entry>(params: {
     limit,
     onLoadOlder,
     pinnedEntryCount,
+    windowStart,
   ]);
 
   return {

@@ -5,6 +5,7 @@ import type { AppServerThreadEntry, AppServerThreadMessageEntry } from "@pwragen
 import type { ThreadViewportState } from "../src/renderer/src/lib/useThreadSessionState";
 import { recordTranscriptAppend } from "../src/renderer/src/lib/transcript-append";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
+import { useTranscriptWindow } from "../src/renderer/src/features/thread-detail/useTranscriptWindow";
 import { ImageGalleryLayer, openImageGallery } from "../src/renderer/src/features/thread-detail/ImageGalleryLayer";
 import { collectThreadImageGallery } from "../src/renderer/src/features/thread-detail/thread-image-gallery";
 import "../src/renderer/src/styles/fonts.css";
@@ -89,9 +90,48 @@ const defaultTranscript = {
 let transcript = defaultTranscript;
 let threadId: string | undefined;
 let panelHeight = 240;
+let useWindow = false;
 let savedViewport: ThreadViewportState | undefined;
 function saveViewport(viewport?: ThreadViewportState) {
   savedViewport = viewport;
+}
+
+function WindowedTranscriptList({
+  transcript: state,
+  pending: pendingMessage,
+  threadId: currentThreadId,
+}: {
+  transcript: typeof defaultTranscript;
+  pending?: AppServerThreadMessageEntry;
+  threadId?: string;
+}) {
+  const win = useTranscriptWindow({
+    entries: state.entries,
+    onLoadOlder: async () => undefined,
+    threadKey: currentThreadId,
+  });
+  return (
+    <TranscriptList
+      {...state}
+      entries={win.visibleEntries}
+      pagination={win.visiblePagination}
+      prependAnchorId={win.contiguousStartEntry?.id}
+      pendingAssistantMessage={pendingMessage}
+      threadId={currentThreadId}
+      onViewportChange={saveViewport}
+      parentThreadBackend="codex"
+      onOpenImage={(image) => {
+        const gallery = collectThreadImageGallery(state.entries);
+        const items = gallery.length > 0 ? gallery : [image];
+        const index = Math.max(0, items.findIndex((candidate) => candidate.url === image.url));
+        openImageGallery({
+          items: items.map((item) => ({ src: item.url, alt: item.alt ?? "Transcript image" })),
+          index,
+        });
+      }}
+      onLoadOlder={win.loadOlder}
+    />
+  );
 }
 
 function draw() {
@@ -99,23 +139,27 @@ function draw() {
     <>
       {findOpen && <ThreadFindBar containerRef={panel} onClose={() => { findOpen = false; draw(); }} />}
       <section ref={panel} className="transcript-panel" style={{ display: "flex", width: 800, height: panelHeight }}>
-        <TranscriptList
-          {...transcript}
-          pendingAssistantMessage={pending}
-          threadId={threadId}
-          onViewportChange={saveViewport}
-          parentThreadBackend="codex"
-          onOpenImage={(image) => {
-            const gallery = collectThreadImageGallery(transcript.entries);
-            const items = gallery.length > 0 ? gallery : [image];
-            const index = Math.max(0, items.findIndex((candidate) => candidate.url === image.url));
-            openImageGallery({
-              items: items.map((item) => ({ src: item.url, alt: item.alt ?? "Transcript image" })),
-              index,
-            });
-          }}
-          onLoadOlder={async () => undefined}
-        />
+        {useWindow ? (
+          <WindowedTranscriptList transcript={transcript} pending={pending} threadId={threadId} />
+        ) : (
+          <TranscriptList
+            {...transcript}
+            pendingAssistantMessage={pending}
+            threadId={threadId}
+            onViewportChange={saveViewport}
+            parentThreadBackend="codex"
+            onOpenImage={(image) => {
+              const gallery = collectThreadImageGallery(transcript.entries);
+              const items = gallery.length > 0 ? gallery : [image];
+              const index = Math.max(0, items.findIndex((candidate) => candidate.url === image.url));
+              openImageGallery({
+                items: items.map((item) => ({ src: item.url, alt: item.alt ?? "Transcript image" })),
+                index,
+              });
+            }}
+            onLoadOlder={async () => undefined}
+          />
+        )}
       </section>
       <ImageGalleryLayer />
     </>,
@@ -168,6 +212,7 @@ const transcriptLayout = {
     findOpen = false;
     pending = undefined;
     panelHeight = 240;
+    useWindow = false;
     threadId = identified ? "codex:fixture" : undefined;
     const entries = fixtureEntries[contents];
     transcript = { ...defaultTranscript, entries, prependAnchorId: entries[0]!.id };
@@ -181,11 +226,13 @@ const transcriptLayout = {
       activeTurnStartedAt?: number;
       pendingStatusText?: string;
       theme?: "dark" | "light";
+      useWindow?: boolean;
     } = {},
   ) {
     flushSync(() => root.render(null));
     findOpen = false;
     pending = undefined;
+    useWindow = Boolean(options.useWindow);
     if (options.theme) {
       document.documentElement.dataset.theme = options.theme;
     } else {
@@ -212,6 +259,13 @@ const transcriptLayout = {
     transcript = {
       ...transcript,
       entries: recordTranscriptAppend(transcript.entries, [...transcript.entries, { ...reply, id }]),
+    };
+    draw();
+  },
+  appendEntry(entry: AppServerThreadEntry) {
+    transcript = {
+      ...transcript,
+      entries: recordTranscriptAppend(transcript.entries, [...transcript.entries, entry]),
     };
     draw();
   },

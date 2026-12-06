@@ -261,6 +261,7 @@ type TranscriptListProps = {
 type ScrollSnapshot = {
   clientHeight: number;
   distanceFromBottom: number;
+  entryCount: number;
   firstMessageId?: string;
   lastMessageId?: string;
   scrollHeight: number;
@@ -1334,6 +1335,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return {
       clientHeight: container.clientHeight,
       distanceFromBottom,
+      entryCount: transcriptEntries.length,
       firstMessageId,
       lastMessageId,
       scrollHeight: container.scrollHeight,
@@ -1653,7 +1655,8 @@ export function TranscriptList(props: TranscriptListProps) {
       previousSnapshot &&
         previousSnapshot.threadId === props.threadId &&
         previousSnapshot.lastMessageId === lastMessageId &&
-        previousSnapshot.firstMessageId !== firstMessageId
+        previousSnapshot.firstMessageId !== firstMessageId &&
+        transcriptEntries.length > previousSnapshot.entryCount
     );
     if (!previousSnapshot || previousSnapshot.threadId !== props.threadId) {
       if (restoredViewport) {
@@ -1908,16 +1911,31 @@ export function TranscriptList(props: TranscriptListProps) {
           event.currentTarget.dataset.focusOrigin = "pointer";
           const container = event.currentTarget;
           const rect = container.getBoundingClientRect();
-          if (event.clientX >= rect.left + container.clientWidth) disableBottomGlue();
+          // Classic scrollbars sit past clientWidth; macOS overlay scrollbars
+          // sit inside the rightmost gutter of the scroller itself.
+          if (
+            event.clientX >= rect.left + container.clientWidth
+            || (event.target === container && event.clientX >= rect.right - 16)
+          ) {
+            disableBottomGlue();
+          }
         }}
         onKeyDown={(event) => {
-          if (event.target !== event.currentTarget) return;
           if (event.key === "End" && !event.shiftKey) {
+            if (event.target !== event.currentTarget) return;
             // Layout can already have clamped the viewport to the bottom,
             // so a deliberate End press may produce no scroll event.
             event.preventDefault();
             jumpToLatest();
           } else if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
+            const target = event.target;
+            if (
+              target instanceof HTMLElement
+              && target !== event.currentTarget
+              && target.closest("input, textarea, select, [contenteditable='true'], [role='menu'], [role='listbox']")
+            ) {
+              return;
+            }
             disableBottomGlue();
           }
         }}
