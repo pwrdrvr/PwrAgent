@@ -7776,6 +7776,32 @@
   color: var(--danger-text);
 }
 
+/* An untracked repository: a click tracks it, so the box offers a plus. */
+.factory-scope-row__box--track {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
+.factory-scope-row--track:hover:not([aria-disabled="true"]) .factory-scope-row__box--track {
+  border-style: solid;
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.factory-scope-row--track[aria-disabled="true"] {
+  cursor: progress;
+}
+
+.factory-scope-row--track[aria-disabled="true"] .factory-scope-row__box--track {
+  opacity: 0.55;
+}
+
+/* A checkout without a GitHub remote cannot be tracked: the box keeps its
+   slot so names align, but drops its outline so it offers nothing. */
+.factory-scope-row__box--unavailable {
+  border-color: transparent;
+}
+
 /* Out of view: not picked while others are, or hidden. */
 .factory-scope-row--filter[data-visible="false"] .factory-scope-row__name {
   color: var(--text-muted);
@@ -7815,15 +7841,14 @@
   background: var(--surface-overlay-hover);
 }
 
+/* Dimmed with text tokens, not opacity: an opacity fade drops the label
+   below WCAG AA contrast (axe color-contrast). */
 .factory-scope-row[data-disabled="true"] {
-  opacity: 0.55;
   cursor: default;
 }
 
-.factory-scope-row input {
-  margin: 0;
-  accent-color: var(--accent);
-  flex: none;
+.factory-scope-row[data-disabled="true"] .factory-scope-row__name {
+  color: var(--text-muted);
 }
 
 .factory-scope-row__name {

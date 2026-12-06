@@ -243,7 +243,7 @@ async function replay(commands: readonly Command[]) {
         .includes(`${REPOSITORIES[command.repository]!.owner}/${REPOSITORIES[command.repository]!.name}`));
       if (!offeredRow) continue;
       trackedKey = undefined;
-      fireEvent.click(offeredRow.querySelector("input")!);
+      fireEvent.click(offeredRow);
       expect({ label, trackedKey }).toEqual({ label, trackedKey: expected?.key });
       // The owner marks the chosen checkout tracked.
       const chosen = model.checkouts.find((checkout) => checkout.key === trackedKey);
