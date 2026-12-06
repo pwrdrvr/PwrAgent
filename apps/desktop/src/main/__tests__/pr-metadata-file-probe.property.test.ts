@@ -1,6 +1,10 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runPrMetadataFileProbe } from "../pr-status/pr-metadata-process";
+import {
+  PR_METADATA_PRIORITY,
+  runPrMetadataFileProbe,
+  runPrMetadataProcess,
+} from "../pr-status/pr-metadata-process";
 
 describe("runPrMetadataFileProbe progress-aware stall watchdog", () => {
   afterEach(() => {
@@ -111,40 +115,287 @@ describe("runPrMetadataFileProbe progress-aware stall watchdog", () => {
     expect(runawayAborted).toBe(true);
   });
 
-  it("does not extend inactivityTimer when heartbeat is called after demand cancellation", async () => {
+  // Pinned MBT counterexample: cancelling demand.signal while a probe is
+  // running an uninterruptible step must reject the caller immediately (0ms)
+  // rather than blocking for inactivityTimeoutMs, while still keeping stall
+  // timers armed on abandoned hung workers so 3 cancelled stalled probes
+  // cannot deadlock the pool.
+  it("cancels in-flight probes immediately without deadlocking the pool when abandoned workers stall", async () => {
     vi.useFakeTimers();
 
-    const demandController = new AbortController();
-    const cancelReason = new Error("demand cancelled");
-    let settled = false;
-    const probe = runPrMetadataFileProbe(
-      async (_signal, heartbeat) => {
-        for (let step = 0; step < 20; step++) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    const controllers = [0, 1, 2].map(() => new AbortController());
+    const reasons = [0, 1, 2].map((i) => new Error(`demand cancelled ${i}`));
+    const releases: (() => void)[] = [];
+    const settled = [false, false, false];
+    const stalledProbes = controllers.map((controller, i) =>
+      runPrMetadataFileProbe(
+        async (_signal, heartbeat) => {
+          // Simulates an uninterruptible libuv fs call plus a late heartbeat
+          // after cancellation.
+          await new Promise<void>((resolve) => {
+            releases.push(resolve);
+          });
           heartbeat();
-        }
-        return "finished";
-      },
-      { signal: demandController.signal },
-      { inactivityTimeoutMs: 200, maxDurationMs: 5_000 },
-    ).then(
-      () => {
-        settled = true;
-        return "resolved";
-      },
-      (error: unknown) => {
-        settled = true;
-        return error;
-      },
+          return `late:${i}`;
+        },
+        { signal: controller.signal },
+        { inactivityTimeoutMs: 200, maxDurationMs: 5_000 },
+      ).then(
+        () => {
+          settled[i] = true;
+          return "resolved";
+        },
+        (error: unknown) => {
+          settled[i] = true;
+          return error;
+        },
+      ),
     );
 
-    await vi.advanceTimersByTimeAsync(150);
-    demandController.abort(cancelReason);
-    // Inactivity timer last reset at t=100ms, so without post-abort resets it
-    // expires at t=300ms (well before maxDurationMs=5,000ms).
+    // Let all 3 probes enter their callbacks.
+    await vi.advanceTimersByTimeAsync(10);
+    expect(releases).toHaveLength(3);
+
+    // Abort all 3 demands -> callers must reject immediately (0ms advance).
+    controllers.forEach((controller, i) => controller.abort(reasons[i]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toEqual([true, true, true]);
+    expect(await Promise.all(stalledProbes)).toEqual(reasons);
+
+    // A 4th background probe queued behind the 3 abandoned hung workers must
+    // fast-fail with undefined once inactivityTimeoutMs elapses instead of
+    // hanging forever.
+    const fourth = runPrMetadataFileProbe(
+      async () => "fourth",
+      undefined,
+      { inactivityTimeoutMs: 200, maxDurationMs: 5_000 },
+    );
     await vi.advanceTimersByTimeAsync(250);
-    expect(settled).toBe(true);
-    expect(await probe).toBe(cancelReason);
-    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await fourth).toBeUndefined();
+
+    // Once the 3 abandoned hung workers finally finish, all 3 slots recover.
+    for (const release of releases) release();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const recovered = Promise.all([0, 1, 2].map((i) =>
+      runPrMetadataFileProbe(
+        async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 20));
+          return `recovered:${i}`;
+        },
+        undefined,
+        { inactivityTimeoutMs: 200, maxDurationMs: 2_000 },
+      ),
+    ));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await recovered).toEqual(["recovered:0", "recovered:1", "recovered:2"]);
+  });
+
+  it("maintains concurrency, immediate cancellation, and slot recovery across interleaved probe sequences", async () => {
+    vi.useFakeTimers();
+
+    type Action =
+      | { kind: "progressing"; steps: number; stepMs: number }
+      | { kind: "stalled"; releaseAfterMs: number }
+      | { kind: "runaway"; steps: number; stepMs: number }
+      | { kind: "selected" }
+      | { kind: "process"; durationMs: number }
+      | { kind: "cancel"; targetIndex: number }
+      | { kind: "advance"; ms: number };
+
+    const actionArb: fc.Arbitrary<Action> = fc.oneof(
+      fc.record({
+        kind: fc.constant("progressing" as const),
+        steps: fc.integer({ min: 1, max: 6 }),
+        stepMs: fc.constantFrom(30, 80, 120),
+      }),
+      fc.record({
+        kind: fc.constant("stalled" as const),
+        releaseAfterMs: fc.constantFrom(300, 700, 1_200),
+      }),
+      fc.record({
+        kind: fc.constant("runaway" as const),
+        steps: fc.constant(15),
+        stepMs: fc.constant(80),
+      }),
+      fc.constant({ kind: "selected" as const }),
+      fc.record({
+        kind: fc.constant("process" as const),
+        durationMs: fc.constantFrom(50, 150),
+      }),
+      fc.record({
+        kind: fc.constant("cancel" as const),
+        targetIndex: fc.integer({ min: 0, max: 7 }),
+      }),
+      fc.record({
+        kind: fc.constant("advance" as const),
+        ms: fc.constantFrom(50, 100, 250, 500),
+      }),
+    );
+
+    const inactivityTimeoutMs = 200;
+    const maxDurationMs = 900;
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(actionArb, { minLength: 4, maxLength: 18, size: "max" }),
+        async (actions) => {
+          let activeFileCallbacks = 0;
+          let peakFileCallbacks = 0;
+          const jobs: {
+            kind: Action["kind"];
+            controller: AbortController;
+            cancelled: boolean;
+            settled: boolean;
+            promise: Promise<void>;
+          }[] = [];
+
+          for (const action of actions) {
+            if (action.kind === "advance") {
+              await vi.advanceTimersByTimeAsync(action.ms);
+              continue;
+            }
+            if (action.kind === "cancel") {
+              if (!jobs.length) continue;
+              const target = jobs[action.targetIndex % jobs.length]!;
+              if (!target.cancelled && !target.settled) {
+                target.cancelled = true;
+                target.controller.abort(new Error("cancelled"));
+                await vi.advanceTimersByTimeAsync(0);
+                if (target.kind !== "process") {
+                  expect({ kind: target.kind, settledImmediately: target.settled })
+                    .toEqual({ kind: target.kind, settledImmediately: true });
+                }
+              }
+              continue;
+            }
+
+            const controller = new AbortController();
+            const entry = {
+              kind: action.kind,
+              controller,
+              cancelled: false,
+              settled: false,
+              promise: Promise.resolve(),
+            };
+
+            if (action.kind === "process") {
+              entry.promise = runPrMetadataProcess(
+                async () => {
+                  await new Promise<void>((resolve) => setTimeout(resolve, action.durationMs));
+                  return "proc";
+                },
+                { signal: controller.signal },
+              ).then(
+                () => { entry.settled = true; },
+                () => { entry.settled = true; },
+              );
+            } else if (action.kind === "progressing") {
+              entry.promise = runPrMetadataFileProbe(
+                async (signal, heartbeat) => {
+                  activeFileCallbacks++;
+                  peakFileCallbacks = Math.max(peakFileCallbacks, activeFileCallbacks);
+                  try {
+                    for (let i = 0; i < action.steps; i++) {
+                      signal.throwIfAborted();
+                      await new Promise<void>((resolve) => setTimeout(resolve, action.stepMs));
+                      signal.throwIfAborted();
+                      heartbeat();
+                    }
+                    return "ok";
+                  } finally {
+                    activeFileCallbacks--;
+                  }
+                },
+                { signal: controller.signal },
+                { inactivityTimeoutMs, maxDurationMs },
+              ).then(
+                () => { entry.settled = true; },
+                () => { entry.settled = true; },
+              );
+            } else if (action.kind === "stalled") {
+              entry.promise = runPrMetadataFileProbe(
+                async () => {
+                  activeFileCallbacks++;
+                  peakFileCallbacks = Math.max(peakFileCallbacks, activeFileCallbacks);
+                  try {
+                    await new Promise<void>((resolve) => setTimeout(resolve, action.releaseAfterMs));
+                    return "late";
+                  } finally {
+                    activeFileCallbacks--;
+                  }
+                },
+                { signal: controller.signal },
+                { inactivityTimeoutMs, maxDurationMs },
+              ).then(
+                () => { entry.settled = true; },
+                () => { entry.settled = true; },
+              );
+            } else if (action.kind === "runaway") {
+              entry.promise = runPrMetadataFileProbe(
+                async (signal, heartbeat) => {
+                  activeFileCallbacks++;
+                  peakFileCallbacks = Math.max(peakFileCallbacks, activeFileCallbacks);
+                  try {
+                    for (let i = 0; i < action.steps; i++) {
+                      if (signal.aborted) return "aborted";
+                      await new Promise<void>((resolve) => setTimeout(resolve, action.stepMs));
+                      heartbeat();
+                    }
+                    return "finished";
+                  } finally {
+                    activeFileCallbacks--;
+                  }
+                },
+                { signal: controller.signal },
+                { inactivityTimeoutMs, maxDurationMs },
+              ).then(
+                () => { entry.settled = true; },
+                () => { entry.settled = true; },
+              );
+            } else {
+              entry.promise = runPrMetadataFileProbe(
+                async () => {
+                  activeFileCallbacks++;
+                  peakFileCallbacks = Math.max(peakFileCallbacks, activeFileCallbacks);
+                  try {
+                    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+                    return "selected-ok";
+                  } finally {
+                    activeFileCallbacks--;
+                  }
+                },
+                { signal: controller.signal, priority: () => PR_METADATA_PRIORITY.selected },
+                { inactivityTimeoutMs, maxDurationMs },
+              ).then(
+                () => { entry.settled = true; },
+                () => { entry.settled = true; },
+              );
+            }
+            jobs.push(entry);
+          }
+
+          await vi.advanceTimersByTimeAsync(10_000);
+          await Promise.all(jobs.map((j) => j.promise));
+
+          expect(peakFileCallbacks).toBeLessThanOrEqual(3);
+          expect(activeFileCallbacks).toBe(0);
+
+          const probeCheck = Promise.all([0, 1, 2].map((i) =>
+            runPrMetadataFileProbe(
+              async () => {
+                await new Promise<void>((resolve) => setTimeout(resolve, 20));
+                return `healthy:${i}`;
+              },
+              undefined,
+              { inactivityTimeoutMs, maxDurationMs },
+            ),
+          ));
+          await vi.advanceTimersByTimeAsync(200);
+          expect(await probeCheck).toEqual(["healthy:0", "healthy:1", "healthy:2"]);
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 25) },
+    );
   });
 });

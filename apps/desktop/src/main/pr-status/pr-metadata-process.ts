@@ -133,48 +133,62 @@ export async function runPrMetadataFileProbe<T>(
   return await enqueueProcess(async (fileSlot) => {
     if (!fileSlot) return undefined;
     const controller = new AbortController();
-    const signal = demand?.signal ? AbortSignal.any([demand.signal, controller.signal]) : controller.signal;
+    const demandSignal = demand?.signal;
+    const signal = demandSignal ? AbortSignal.any([demandSignal, controller.signal]) : controller.signal;
     let timedOut = false;
-    let settled = false;
+    let operationSettled = false;
     let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
     let maxDurationTimer: ReturnType<typeof setTimeout> | undefined;
     let resolveTimeout: (() => void) | undefined;
-    const triggerTimeout = () => {
-      if (settled || timedOut) return;
-      timedOut = true;
+    const clearTimers = () => {
       clearTimeout(inactivityTimer);
       clearTimeout(maxDurationTimer);
+    };
+    const triggerTimeout = () => {
+      if (operationSettled || timedOut) return;
+      timedOut = true;
+      clearTimers();
       timedOutFileProbes++;
       controller.abort();
       wakeProcessJobs();
       resolveTimeout?.();
     };
     const heartbeat = () => {
-      if (settled || timedOut || signal.aborted) return;
+      if (operationSettled || timedOut || signal.aborted) return;
       clearTimeout(inactivityTimer);
       inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
     };
     const operation = Promise.resolve().then(() => read(signal, heartbeat)).catch(() => undefined).finally(() => {
-      // The deadline can free the mapper slot while a libuv worker is still
-      // blocked. Keep the filesystem reservation until the operation settles.
+      // The deadline or cancellation can free the mapper slot while a libuv
+      // worker is still blocked. Keep the filesystem reservation and stall
+      // timers armed until the operation settles so abandoned hung workers
+      // still trip `timedOutFileProbes` instead of deadlocking the pool.
+      operationSettled = true;
+      clearTimers();
       activeFileProbes--;
       if (timedOut) timedOutFileProbes--;
       wakeProcessJobs();
     });
+    let onDemandAbort: (() => void) | undefined;
+    const timeoutOrAbort = new Promise<undefined>((resolve) => {
+      resolveTimeout = () => resolve(undefined);
+      inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
+      if (maxDurationMs > inactivityTimeoutMs) {
+        maxDurationTimer = setTimeout(triggerTimeout, maxDurationMs);
+      }
+      if (demandSignal) {
+        onDemandAbort = () => resolve(undefined);
+        if (demandSignal.aborted) onDemandAbort();
+        else demandSignal.addEventListener("abort", onDemandAbort, { once: true });
+      }
+    });
     try {
-      const result = await Promise.race([operation, new Promise<undefined>((resolve) => {
-        resolveTimeout = () => resolve(undefined);
-        inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
-        if (maxDurationMs > inactivityTimeoutMs) {
-          maxDurationTimer = setTimeout(triggerTimeout, maxDurationMs);
-        }
-      })]);
-      demand?.signal?.throwIfAborted();
+      const result = await Promise.race([operation, timeoutOrAbort]);
+      demandSignal?.throwIfAborted();
       return result;
     } finally {
-      settled = true;
-      clearTimeout(inactivityTimer);
-      clearTimeout(maxDurationTimer);
+      if (demandSignal && onDemandAbort) demandSignal.removeEventListener("abort", onDemandAbort);
+      resolveTimeout = undefined;
     }
   }, demand, true);
 }
