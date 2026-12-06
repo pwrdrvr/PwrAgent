@@ -7,6 +7,7 @@ export type ClaudeTaskStatus = "running" | "completed" | "failed" | "stopped";
 
 export type ClaudeTask = {
   taskId: string;
+  runId?: string;
   toolUseId?: string;
   taskType?: string;
   subagentType?: string;
@@ -87,13 +88,38 @@ export class ClaudeTaskTracker {
 
   constructor(private readonly now: () => number = Date.now) {}
 
+  /** Run IDs sort in opening order. A resumed task owns fresh state even
+   * when its snapshot or progress arrives before its start. Older CLIs
+   * identify the whole lifecycle by task ID alone.
+   */
+  private acceptRun(taskId: string, runId?: string): boolean {
+    const current = this.tasks.get(taskId);
+    if (current?.runId !== undefined && (runId === undefined || runId < current.runId)) return false;
+    if (runId !== undefined && current?.runId !== runId) {
+      if (current && current.runId === undefined) {
+        current.runId = runId;
+      } else {
+        this.linedTaskIds.delete(taskId);
+        this.tasks.set(taskId, {
+          taskId, runId, description: "", ambient: false, backgrounded: false,
+          status: "running", startedAt: this.now(),
+        });
+      }
+    }
+    return true;
+  }
+
   /** Returns the task a notification settled. */
   apply(message: SDKMessage): { settled?: ClaudeTaskSettlement } {
     if (message.type !== "system") return {};
+    if ((message.subtype === "task_started" || message.subtype === "task_updated"
+      || message.subtype === "task_progress" || message.subtype === "task_notification")
+      && !this.acceptRun(message.task_id, message.run_id)) return {};
     let settled: ClaudeTaskSettlement | undefined;
     if (message.subtype === "task_started") {
       const previous = this.tasks.get(message.task_id);
       this.tasks.set(message.task_id, {
+        ...previous,
         taskId: message.task_id,
         toolUseId: message.tool_use_id ?? previous?.toolUseId,
         taskType: message.task_type ?? previous?.taskType,
@@ -104,7 +130,7 @@ export class ClaudeTaskTracker {
         // or workflow the live set already names is a background task.
         backgrounded: message.is_backgrounded
           ?? (previous?.backgrounded === true || this.liveBackground?.has(message.task_id) === true),
-        status: "running",
+        status: message.run_id === undefined ? "running" : previous?.status ?? "running",
         startedAt: previous?.startedAt ?? this.now(),
       });
     } else if (message.subtype === "task_updated") {
@@ -119,6 +145,7 @@ export class ClaudeTaskTracker {
     } else if (message.subtype === "task_progress") {
       const task = this.tasks.get(message.task_id);
       if (task) {
+        task.toolUseId ??= message.tool_use_id;
         const progress = message.summary
           ?? (message.last_tool_name ? `${message.usage.tool_uses} tool uses · last ${message.last_tool_name}` : undefined);
         if (progress) task.progress = progress;
@@ -144,14 +171,22 @@ export class ClaudeTaskTracker {
       this.tasks.set(task.taskId, task);
       settled = { task, summary: message.summary };
     } else if (message.subtype === "background_tasks_changed") {
-      this.liveBackground = new Set(message.tasks.map((entry) => entry.task_id));
+      const nextLive = new Set<string>();
       for (const entry of message.tasks) {
+        if (!this.acceptRun(entry.task_id, entry.run_id)) {
+          // This row describes an earlier run. It says nothing about whether
+          // the current one joined or left the background set.
+          if (!this.liveBackground || this.liveBackground.has(entry.task_id)) nextLive.add(entry.task_id);
+          continue;
+        }
+        nextLive.add(entry.task_id);
         const task = this.tasks.get(entry.task_id);
         if (task) {
           // A finishing task leaves the set after its notification; the set
           // never revives a task that already settled.
           task.backgrounded = true;
           task.namedLive = true;
+          task.description ||= entry.description;
           task.taskType ??= entry.task_type;
           task.subagentType ??= entry.subagent_type;
           task.ambient ||= entry.ambient === true;
@@ -165,6 +200,7 @@ export class ClaudeTaskTracker {
           });
         }
       }
+      this.liveBackground = nextLive;
     }
     return { settled };
   }

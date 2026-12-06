@@ -181,6 +181,33 @@ const CARD_STATUS: Record<Terminal, string> = {
 };
 
 describe("Claude sub-agent projection", () => {
+
+  it.each(["task_started", "task_progress", "task_updated", "task_notification", "background_tasks_changed"] as const)(
+    "ignores a stale %s after a task ID starts a newer run", (subtype) => {
+      const tracker = new ClaudeTaskTracker();
+      const base = { type: "system", task_id: "agent" } as const;
+      const start = { ...base, subtype: "task_started", task_type: "local_agent", description: "Old task",
+        tool_use_id: "old-call", run_id: "A", is_backgrounded: true } as const;
+      tracker.apply(start as SDKMessage);
+      tracker.apply({ ...base, subtype: "task_notification", run_id: "A", status: "completed", summary: "Old output" } as SDKMessage);
+      tracker.apply({ ...start, run_id: "B", tool_use_id: "new-call", description: "New task" } as SDKMessage);
+      const old = { ...base, run_id: "A" };
+      const stale = {
+        task_started: start,
+        task_progress: { ...old, subtype, description: "Old activity", usage: { tool_uses: 1, total_tokens: 10, duration_ms: 3 } },
+        task_updated: { ...old, subtype, patch: { status: "completed" } },
+        task_notification: { ...old, subtype, status: "completed", summary: "Old output", output_file: "" },
+        background_tasks_changed: { type: "system", subtype, tasks: [
+          { task_id: "agent", run_id: "A", task_type: "local_agent", description: "Old task", ambient: true },
+        ] },
+      }[subtype];
+      expect(tracker.apply(stale as SDKMessage).settled).toBeUndefined();
+      expect(tracker.active()).toMatchObject([{ description: "New task", toolUseId: "new-call", status: "running" }]);
+      expect(tracker.subAgentActivities()).toEqual([]);
+      expect(tracker.apply({ ...base, subtype: "task_notification", run_id: "B", status: "completed",
+        summary: "New output" } as SDKMessage).settled?.task.toolUseId).toBe("new-call");
+    },
+  );
   it("never shows a sub-agent in Actions, keeps it in Waiting For, and gives it one card that follows its lifecycle", () => {
     fc.assert(fc.property(scenario, ({ plans, steps }) => {
       const tracker = new ClaudeTaskTracker(() => 1_000);
