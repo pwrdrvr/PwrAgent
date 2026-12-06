@@ -596,6 +596,12 @@ type StarMapScreenProps = {
   pastedImageMaxPatches?: number;
   /** Settings -> General -> Reviews: whether a new review panel opens with Auto-fix on. */
   reviewAutoFixDefault?: boolean;
+  /**
+   * Whether Git settings let Auto-fix run here, so a PR card's Auto-fix row
+   * claims a wake only where main can dispatch one. Undefined until the
+   * settings load.
+   */
+  prAutoFixAvailable?: boolean;
   threadPricingSummaryEnabled?: boolean;
   /**
    * Which surface this is, for the published view snapshot. The map is its
@@ -3365,9 +3371,14 @@ export function StarMapScreen(props: StarMapScreenProps) {
   // and no Continue After dialog to open.
   const threadPrWatchIndicators = useThreadPrWatchIndicators(desktopApi);
   const prWatchActions = useThreadPrWatchActions(desktopApi, showUndoNotice);
+  const prAutoFixAvailable = props.prAutoFixAvailable;
   const threadPrWatchContext = useMemo(
-    () => ({ byThreadKey: threadPrWatchIndicators, ...prWatchActions }),
-    [threadPrWatchIndicators, prWatchActions],
+    () => ({
+      byThreadKey: threadPrWatchIndicators,
+      ...(prAutoFixAvailable !== undefined ? { autoFixAvailable: prAutoFixAvailable } : {}),
+      ...prWatchActions,
+    }),
+    [threadPrWatchIndicators, prAutoFixAvailable, prWatchActions],
   );
   const threadDependencyContext = useThreadDependencyIndicatorsValue(
     useThreadDependencyIndicators(desktopApi), undefined,

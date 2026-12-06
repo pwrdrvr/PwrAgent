@@ -96,6 +96,8 @@ type DetailsFoldersSectionProps = {
   /** The primary folder's Auto-fix control, beside its PR. */
   autoFix?: ReactNode;
   onPortaledInteractionChange?: (open: boolean) => void;
+  /** Holds an unpinned rail open while a PR chip's card, outside it, is open. */
+  onPrCardOpenChange?: (open: boolean) => void;
   /** Tracked projects, which Attach folder offers before the disk picker. */
   trackedDirectories?: readonly NavigationDirectoryView[];
   /** The owner's read of each of the thread's folders, from its selected detail. */
@@ -602,7 +604,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
                 showRepoPrefix={needsRepoPrefix(props.thread, pr, props.thread.prs ?? [])}
                 cardPlacement="inline"
                 // The card sits partly outside an unpinned rail.
-                onCardOpenChange={props.onPortaledInteractionChange}
+                onCardOpenChange={props.onPrCardOpenChange}
                 onOpen={openExternalUrl}
               />
               <span className="details-row__text">

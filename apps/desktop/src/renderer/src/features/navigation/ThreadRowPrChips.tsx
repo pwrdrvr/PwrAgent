@@ -4,9 +4,11 @@ import { PrChip } from "../pr-status/PrChip";
 import { PrRollupChip } from "../pr-status/PrRollupChip";
 import { useThreadPullRequestMerge } from "../pr-status/pull-request-merge-context";
 import {
+  canManageThreadPrWatches,
   resolvePrChipWatch,
   useThreadAutoFixRepository,
   useThreadPrWatches,
+  useThreadPrWatchIndicatorsContext,
 } from "../pr-watches/useThreadPrWatchIndicators";
 
 /**
@@ -22,13 +24,16 @@ export const ThreadRowPrChip = memo(function ThreadRowPrChip(
   const watches = useThreadPrWatches(thread);
   const autoFixRepository = useThreadAutoFixRepository(thread);
   const merge = useThreadPullRequestMerge(thread);
+  // The chip's own menu offers the thread's watch actions, and the card says
+  // so, only where this window can run them for this thread.
+  const manageWatches = canManageThreadPrWatches(useThreadPrWatchIndicatorsContext(), thread);
   return (
     <PrChip
       {...chip}
       watch={resolvePrChipWatch(watches, chip.pr, autoFixRepository)}
       stackThread={thread}
       // The row's own menu takes over where the row supplies one.
-      menuThread={thread}
+      menuThread={manageWatches ? thread : undefined}
       showStackTag
       cardActions
       merge={merge}

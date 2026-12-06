@@ -4123,6 +4123,45 @@ describe("ThreadContextPanel", () => {
     expect(screen.queryByRole("tabpanel")).not.toBeInTheDocument();
   });
 
+  it("keeps a folder menu's hold on the rail when a PR card closes", async () => {
+    // A PR chip's enterable card holds the unpinned rail on its own channel.
+    // Its closing must not release a menu that is still open.
+    vi.useFakeTimers();
+    const pr = {
+      provider: "github.com", org: "acme", repo: "orbit", number: 12,
+      url: "https://github.com/acme/orbit/pull/12",
+      state: "passing", checkState: "passing", lifecycleState: "open", reviewState: "ready_for_review",
+    } as const;
+    renderPanel({
+      thread: {
+        ...baseThread,
+        linkedDirectories: [{ id: "/fixture/orbit", kind: "local", label: "orbit", path: "/fixture/orbit" }],
+        prs: [pr],
+      },
+    });
+
+    const rail = screen.getByLabelText("Thread context");
+    mockRailRect(rail);
+    fireEvent.mouseEnter(rail, { clientX: 980, clientY: 120 });
+    await advanceHoverRevealDelay();
+    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Folder actions for orbit" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+
+    const chip = document.querySelector<HTMLElement>(`[data-pr-url="${pr.url}"]`);
+    if (!chip) throw new Error("no PR chip");
+    fireEvent.focus(chip);
+    expect(document.querySelector(".pr-status-card")).not.toBeNull();
+    fireEvent.blur(chip);
+    expect(document.querySelector(".pr-status-card")).toBeNull();
+
+    fireEvent.mouseMove(document, { clientX: 500, clientY: 380 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(301);
+    });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+  });
+
   it("does not let cursor polling close a portaled sub-agent dialog", async () => {
     vi.useFakeTimers();
     const getWindowPointerSnapshot = vi

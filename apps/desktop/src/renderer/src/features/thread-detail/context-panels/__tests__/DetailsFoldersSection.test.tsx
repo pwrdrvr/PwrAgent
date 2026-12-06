@@ -340,7 +340,7 @@ describe("DetailsFoldersSection", () => {
   it("holds an unpinned rail open while a PR chip's card, which sits outside it, is open", () => {
     // The rail hides once the pointer leaves its rect; the chip's enterable
     // card portals to document.body and opens partly outside it.
-    const onPortaledInteractionChange = vi.fn();
+    const onPrCardOpenChange = vi.fn();
     const pr = {
       provider: "github.com", org: "acme", repo: "orbit", number: 12,
       url: "https://github.com/acme/orbit/pull/12",
@@ -349,16 +349,16 @@ describe("DetailsFoldersSection", () => {
     render(<DetailsFoldersSection
       thread={{ ...childThread, linkedDirectories: [sharedCheckout], prs: [pr] }}
       hideTooltip={() => undefined} showTooltip={() => undefined}
-      onPortaledInteractionChange={onPortaledInteractionChange}
+      onPrCardOpenChange={onPrCardOpenChange}
     />);
     const chip = screen.getByRole("button", { name: /Open acme\/orbit#12/ });
 
     fireEvent.focus(chip);
     expect(document.querySelector(".pr-status-card")).not.toBeNull();
-    expect(onPortaledInteractionChange).toHaveBeenLastCalledWith(true);
+    expect(onPrCardOpenChange).toHaveBeenLastCalledWith(true);
 
     fireEvent.blur(chip);
     expect(document.querySelector(".pr-status-card")).toBeNull();
-    expect(onPortaledInteractionChange).toHaveBeenLastCalledWith(false);
+    expect(onPrCardOpenChange).toHaveBeenLastCalledWith(false);
   });
 });

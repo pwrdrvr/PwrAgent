@@ -72,10 +72,15 @@ const ATTACHED_PR: PrSummary = {
   allowedMergeMethods: ["squash"],
 };
 
-function thread(id: string, prs?: PrSummary[]): NavigationThreadSummary {
+function thread(
+  id: string,
+  prs?: PrSummary[],
+  patch?: Partial<NavigationThreadSummary>,
+): NavigationThreadSummary {
   return {
     id,
     ...(prs ? { prs } : {}),
+    ...patch,
     title: `Thread ${id}`,
     titleSource: "generated",
     linkedDirectories: [],
@@ -92,6 +97,9 @@ function renderMap(
     onRefreshLocalThreads?: () => Promise<void>;
     /** Attached to the first thread. */
     prs?: PrSummary[];
+    /** Merged into the first thread. */
+    firstThread?: Partial<NavigationThreadSummary>;
+    prAutoFixAvailable?: boolean;
   },
 ) {
   const desktopApi = overrides?.desktopApi ?? buildDesktopApi();
@@ -99,13 +107,14 @@ function renderMap(
     <StarMapScreen
       desktopApi={desktopApi}
       localThreads={Array.from({ length: threadCount }, (_, index) =>
-        thread(`t${index}`, index === 0 ? overrides?.prs : undefined),
+        index === 0 ? thread("t0", overrides?.prs, overrides?.firstThread) : thread(`t${index}`),
       )}
       sessionKeys={{}}
       localInstanceLabel="Mac-Mini-M4"
       onOpenLocalThread={() => undefined}
       onFocusLocalInstance={() => undefined}
       onRefreshLocalThreads={overrides?.onRefreshLocalThreads}
+      prAutoFixAvailable={overrides?.prAutoFixAvailable}
     />
   );
   const result = render(screenFor(count));
@@ -863,5 +872,35 @@ describe("star map selection in the projects lens", () => {
     await waitFor(() => expect(manageThreadDependencies).toHaveBeenCalledWith(expect.objectContaining({
       action: "cancel", dependencyId: "wait-merge-build",
     })));
+  });
+
+  it("claims Auto-fix on a thread card's PR only where Git settings let it run", async () => {
+    // The main window's cards read Auto-fix availability from Git settings;
+    // the map's must too, or an opted-in thread reads "Auto-fix on" while
+    // main will never dispatch a repair.
+    const autoFixRow = async (prAutoFixAvailable: boolean) => {
+      const view = renderMap(1, {
+        prs: [ATTACHED_PR],
+        firstThread: { prAutoDispatchEnabled: true, primaryGitRepository: "github.com/acme/orbit" },
+        prAutoFixAvailable,
+      });
+      await ready();
+      const chip = await waitFor(() => {
+        const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+        if (!element) throw new Error("no PR chip");
+        return element;
+      });
+      fireEvent.focus(chip);
+      const card = await waitFor(() => {
+        const element = document.querySelector<HTMLElement>(".pr-status-card");
+        if (!element) throw new Error("no PR card");
+        return element;
+      });
+      const shown = card.textContent?.includes("Auto-fix") ?? false;
+      view.unmount();
+      return shown;
+    };
+    expect(await autoFixRow(true)).toBe(true);
+    expect(await autoFixRow(false)).toBe(false);
   });
 });

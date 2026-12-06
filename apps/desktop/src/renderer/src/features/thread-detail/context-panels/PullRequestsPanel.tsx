@@ -41,7 +41,7 @@ type PullRequestsPanelProps = {
   onSetThreadPrAutoDispatch?: (enabled: boolean, prKey?: string) => Promise<void>;
   thread: NavigationThreadSummary;
   /** Holds an unpinned rail open while a chip's card, outside it, is open. */
-  onPortaledInteractionChange?: (open: boolean) => void;
+  onPrCardOpenChange?: (open: boolean) => void;
 };
 
 type WatchHistoryState = {
@@ -247,7 +247,7 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                     cardActions
                     cardPlacement="inline"
                     merge={merge}
-                    onCardOpenChange={props.onPortaledInteractionChange}
+                    onCardOpenChange={props.onPrCardOpenChange}
                   />
                   {lifecycle === "merged" ? (
                     <RailStatusChip tone="merged">Merged</RailStatusChip>
