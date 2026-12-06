@@ -44358,6 +44358,8 @@ div.composer-error-row__toggle {
 }
 
 .transcript-questionnaire__preview {
+  /* Tab reaches the sample from its option while hover leaves every choice in place. */
+  order: 1;
   margin: 0;
   max-height: 12em;
   overflow: auto;

@@ -34,6 +34,35 @@ async function withStores<T>(test: (writer: ClaudeSessionStore, reader: ClaudeSe
   }
 }
 
+it("replays task deltas across warm reads, TodoWrite replacements, rewind and undo", async () => {
+  await withStores(async (writer, reader) => {
+    const plan = {
+      id: "plan:t1", type: "plan" as const, turn: { id: "t1" },
+      claudeChecklist: { listId: "tasks", taskIds: ["1"] },
+      steps: [{ step: "Original", status: "pending" as const }],
+    };
+    await writer.append(id, [plan]);
+    const initial = (await reader.entries(id))[0];
+    const done = { step: "Original", status: "completed" as const };
+    await writer.appendChecklistDelta(id, { type: "pwragent_checklist_delta", id: plan.id, change: { ...done, taskId: "1" } });
+    const history = await reader.transcript(id);
+    expect(history.page({}, new Map())?.entries[0]).toMatchObject({ steps: [done] });
+    expect(initial).toMatchObject({ steps: plan.steps });
+    const todo = { id: plan.id, type: "plan" as const, turn: plan.turn, steps: [{ step: "Todo", status: "pending" as const }] };
+    await writer.append(id, [todo]);
+    expect((await reader.transcript(id)).entryById(plan.id)).toEqual(todo);
+    expect(history.checklist("tasks")?.steps).toEqual([done]);
+    const later = { ...plan, id: "plan:t2", turn: { id: "t2" } };
+    await writer.append(id, [later]);
+    await writer.appendChecklistDelta(id, { type: "pwragent_checklist_delta", id: later.id, change: { taskId: "1", deleted: true } });
+    expect((await reader.transcript(id)).checklist("tasks")?.steps).toEqual([]);
+    const rewind = await writer.truncate(id, later.id);
+    expect((await reader.transcript(id)).checklist("tasks")?.steps).toEqual([done]);
+    await writer.undoTruncation(id, rewind);
+    expect((await reader.transcript(id)).checklist("tasks")?.steps).toEqual([]);
+  });
+});
+
 it.each([
   { priorEntries: 32, newEntries: 1 },
   { priorEntries: 220, newEntries: 8 },

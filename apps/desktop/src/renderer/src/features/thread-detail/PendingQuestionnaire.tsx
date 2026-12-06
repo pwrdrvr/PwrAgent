@@ -1,6 +1,7 @@
 import {
   type ClipboardEvent,
   type DragEvent,
+  Fragment,
   useId,
   useLayoutEffect,
   useRef,
@@ -130,6 +131,15 @@ export function resizeFreeformTextarea(element: HTMLTextAreaElement | null): voi
 export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   const question = props.state.questions[props.state.currentIndex];
   const answer = props.state.answers[props.state.currentIndex];
+  const promptRef = useRef<HTMLHeadingElement>(null);
+  const focusAfterAdvance = useRef<{ requestId: string; index: number } | undefined>(undefined);
+  useLayoutEffect(() => {
+    const target = focusAfterAdvance.current;
+    if (target?.requestId === props.state.requestId && target.index === props.state.currentIndex) {
+      promptRef.current?.focus();
+    }
+    focusAfterAdvance.current = undefined;
+  }, [props.state.requestId, props.state.currentIndex]);
   const freeformRef = useRef<HTMLTextAreaElement | null>(null);
   // Both belong to the question the images were pasted into, which need not
   // be the one showing by the time they are ready.
@@ -280,7 +290,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
 
       <div className="transcript-questionnaire__prompt">
         {question.header ? <p className="eyebrow">{question.header}</p> : null}
-        <h3>{question.question}</h3>
+        <h3 ref={promptRef} tabIndex={-1}>{question.question}</h3>
         {question.multiSelect ? (
           <p className="transcript-questionnaire__hint">Choose any that apply.</p>
         ) : null}
@@ -307,6 +317,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
               return;
             }
 
+            focusAfterAdvance.current = { requestId: props.state.requestId, index: props.state.currentIndex + 1 };
             change((current) => answerQuestionnaireOptionAndAdvance(current, optionKey));
           }}
         />
@@ -444,11 +455,21 @@ function QuestionnaireOptions({
   const previewId = useId();
   const [hoveredKey, setHoveredKey] = useState<string>();
   const [focusedKey, setFocusedKey] = useState<string>();
-  const consideredKey = hoveredKey ?? focusedKey;
+  const [inPreview, setInPreview] = useState(false);
+  const consideredKey = inPreview ? focusedKey : hoveredKey ?? focusedKey;
   const hasPreviews = options.some((option) => option.preview);
   const preview = options.find((option) => option.key === consideredKey)?.preview;
   return (
-    <div className="transcript-questionnaire__options" onMouseLeave={hasPreviews ? () => setHoveredKey(undefined) : undefined}>
+    <div
+      className="transcript-questionnaire__options"
+      onMouseLeave={hasPreviews ? () => setHoveredKey(undefined) : undefined}
+      onBlur={hasPreviews ? (event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setFocusedKey(undefined);
+          setInPreview(false);
+        }
+      } : undefined}
+    >
       {blockedByScreenshots ? (
         <p className="transcript-questionnaire__hint" id={screenshotChoiceHintId}>
           Remove the screenshots to choose an option.
@@ -459,46 +480,55 @@ function QuestionnaireOptions({
           ? answer.optionKeys.includes(option.key)
           : answer?.kind === "option" && answer.optionKey === option.key;
         return (
-          <button
-            key={option.key}
-            className={`transcript-questionnaire__option${
-              selected ? " is-selected" : ""
-            }`}
-            type="button"
-            aria-pressed={selected}
-            aria-describedby={blockedByScreenshots ? screenshotChoiceHintId
-              : preview && consideredKey === option.key ? previewId : undefined}
-            onMouseEnter={hasPreviews ? () => setHoveredKey(option.key) : undefined}
-            onFocus={hasPreviews ? () => {
-              setFocusedKey(option.key);
-              setHoveredKey(undefined);
-            } : undefined}
-            onBlur={hasPreviews ? () => setFocusedKey(undefined) : undefined}
-            disabled={disabled}
-            onClick={() => onChoose(option.key)}
-          >
-            <span className="transcript-questionnaire__option-label">
-              <span className="transcript-questionnaire__option-key">
-                {option.key}
+          <Fragment key={option.key}>
+            <button
+              id={`${previewId}-${option.key}`}
+              className={`transcript-questionnaire__option${
+                selected ? " is-selected" : ""
+              }`}
+              type="button"
+              aria-pressed={selected}
+              aria-describedby={blockedByScreenshots ? screenshotChoiceHintId
+                : preview && consideredKey === option.key ? previewId : undefined}
+              onMouseEnter={hasPreviews ? () => setHoveredKey(option.key) : undefined}
+              onFocus={hasPreviews ? () => {
+                setInPreview(false);
+                setFocusedKey(option.key);
+                setHoveredKey(undefined);
+              } : undefined}
+              disabled={disabled}
+              onClick={() => onChoose(option.key)}
+            >
+              <span className="transcript-questionnaire__option-label">
+                <span className="transcript-questionnaire__option-key">
+                  {option.key}
+                </span>
+                <span>{option.recommended ? withoutRecommendedMarker(option.label) : option.label}</span>
+                {option.recommended ? (
+                  <span className="transcript-questionnaire__recommended">
+                    Recommended
+                  </span>
+                ) : null}
               </span>
-              <span>{option.recommended ? withoutRecommendedMarker(option.label) : option.label}</span>
-              {option.recommended ? (
-                <span className="transcript-questionnaire__recommended">
-                  Recommended
+              {option.description ? (
+                <span className="transcript-questionnaire__option-description">
+                  {option.description}
                 </span>
               ) : null}
-            </span>
-            {option.description ? (
-              <span className="transcript-questionnaire__option-description">
-                {option.description}
-              </span>
+            </button>
+            {preview && consideredKey === option.key ? (
+              <pre
+                id={previewId}
+                className="transcript-questionnaire__preview"
+                tabIndex={0}
+                role="region"
+                aria-labelledby={`${previewId}-${option.key}`}
+                onFocus={() => { setFocusedKey(option.key); setInPreview(true); }}
+              >{preview}</pre>
             ) : null}
-          </button>
+          </Fragment>
         );
       })}
-      {preview ? (
-        <pre id={previewId} className="transcript-questionnaire__preview">{preview}</pre>
-      ) : null}
     </div>
   );
 }

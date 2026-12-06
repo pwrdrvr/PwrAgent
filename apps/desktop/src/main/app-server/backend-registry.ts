@@ -24351,6 +24351,10 @@ export class DesktopBackendRegistry {
           },
         } as AppServerPendingRequestNotification
       : request;
+    // Elicitation IDs belong to the child server. The parent card is resolved by request ID.
+    if (managedReview && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+      delete routedRequest.params.elicitationId;
+    }
     const routedBackend = managedReview?.parentBackend ?? backend;
     if (managedReview) {
       backendRegistryLog.info("managed review request routed to parent", {
@@ -24376,6 +24380,10 @@ export class DesktopBackendRegistry {
     let cancelElicitation: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
+        ...(managedReview ? { owner: {
+          backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
+          ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
+        } } : {}),
         backend: routedBackend,
         notification: routedRequest,
         resolve,
@@ -27974,14 +27982,18 @@ export class DesktopBackendRegistry {
     const { event } = delivery;
     if (event.notification.method === "mcpServer/elicitation/complete") {
       const { threadId } = event.notification.params;
-      const resolvedPending: Array<{ requestId: string; turnId?: string }> = [];
+      const resolvedPending: PendingServerRequest[] = [];
       for (const [key, pending] of this.pendingServerRequests) {
         if (
-          pending.backend !== event.backend
+          (pending.owner?.backend ?? pending.backend) !== event.backend
           || pending.notification.method !== "mcpServer/elicitation/request"
-          || pending.notification.params.threadId !== threadId
+          || (pending.owner?.threadId ?? pending.notification.params.threadId) !== threadId
           || pending.notification.params.mode !== "url"
-          || !matchesMcpElicitationCompletion(pending.notification.params, event.notification.params)
+          || !matchesMcpElicitationCompletion({
+            requestId: pending.notification.params.requestId,
+            serverName: pending.notification.params.serverName,
+            elicitationId: pending.owner?.elicitationId ?? pending.notification.params.elicitationId,
+          }, event.notification.params)
         ) {
           continue;
         }
@@ -27997,22 +28009,17 @@ export class DesktopBackendRegistry {
           });
         }
         pending.resolve({ action: "accept" });
-        resolvedPending.push({
-          requestId: pending.notification.params.requestId,
-          ...(typeof pending.notification.params.turnId === "string"
-            ? { turnId: pending.notification.params.turnId }
-            : {}),
-        });
+        resolvedPending.push(pending);
       }
-      for (const resolved of resolvedPending) {
+      for (const { backend, notification } of resolvedPending) {
         await this.emit({
-          backend: event.backend,
+          backend,
           notification: {
             method: "serverRequest/resolved",
             params: {
-              threadId,
-              ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
-              requestId: resolved.requestId,
+              threadId: notification.params.threadId,
+              ...(notification.params.turnId ? { turnId: notification.params.turnId } : {}),
+              requestId: notification.params.requestId,
             },
           },
         });

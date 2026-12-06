@@ -1,6 +1,13 @@
 import type { AppServerThreadEntry, AppServerThreadPlanEntry, AppServerThreadPlanStep } from "@pwragent/shared/contracts/normalized-app-server";
 
 type TaskStep = AppServerThreadPlanStep & { taskId: string };
+export type ClaudeChecklistDelta = TaskStep | { taskId: string; deleted: true };
+export type ClaudeChecklistDeltaRecord = {
+  type: "pwragent_checklist_delta";
+  id: string;
+  change: ClaudeChecklistDelta;
+};
+
 type ChecklistIdentity = { listId: string; taskIds: string[] };
 export type ClaudeChecklistPlan = AppServerThreadPlanEntry & { claudeChecklist: ChecklistIdentity };
 
@@ -44,35 +51,39 @@ export class ClaudeChecklist {
     });
   }
 
-  apply(tool: ChecklistTool, result: unknown): boolean {
+  apply(tool: ChecklistTool, result: unknown): "snapshot" | ClaudeChecklistDelta | undefined {
     const output = record(result);
-    if (!output) return false;
+    if (!output) return undefined;
     if (tool === "TaskList") {
-      if (!Array.isArray(output.tasks)) return false;
+      if (!Array.isArray(output.tasks)) return undefined;
       const next = new Map<string, TaskStep>();
       for (const task of output.tasks) {
         const step = taskStep(task);
-        if (!step || next.has(step.taskId)) return false;
+        if (!step || next.has(step.taskId)) return undefined;
         next.set(step.taskId, step);
       }
       this.tasks = next;
-      return true;
+      return "snapshot";
     }
     if (tool === "TaskCreate") {
       const step = taskStep(output.task, true);
-      if (!step) return false;
-      this.tasks.set(step.taskId, step);
-      return true;
+      if (!step) return undefined;
+      return this.applyDelta(step);
     }
-    if (output.success !== true || typeof output.taskId !== "string" || !Array.isArray(output.updatedFields)) return false;
+    if (output.success !== true || typeof output.taskId !== "string" || !Array.isArray(output.updatedFields)) return undefined;
     const previous = this.tasks.get(output.taskId);
-    if (!previous) return false;
+    if (!previous) return undefined;
     const status = record(output.statusChange)?.to;
-    if (output.updatedFields.includes("deleted")) return this.tasks.delete(output.taskId);
+    if (output.updatedFields.includes("deleted")) return this.applyDelta({ taskId: output.taskId, deleted: true });
     // A rename acknowledgement names the field, but only a later list supplies its saved value.
-    if (!output.updatedFields.includes("status") || !isStatus(status) || previous.status === status) return false;
-    this.tasks.set(output.taskId, { ...previous, status });
-    return true;
+    if (!output.updatedFields.includes("status") || !isStatus(status) || previous.status === status) return undefined;
+    return this.applyDelta({ ...previous, status });
+  }
+
+  applyDelta(change: ClaudeChecklistDelta): ClaudeChecklistDelta {
+    if ("deleted" in change) this.tasks.delete(change.taskId);
+    else this.tasks.set(change.taskId, change);
+    return change;
   }
 
   plan(listId: string): Pick<ClaudeChecklistPlan, "steps" | "claudeChecklist"> {

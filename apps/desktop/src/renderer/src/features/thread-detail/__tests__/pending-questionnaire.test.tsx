@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQuestionnaireState, type PendingQuestionnaireState } from "../questionnaire";
 import { PendingQuestionnaire } from "../PendingQuestionnaire";
@@ -115,6 +115,32 @@ describe("PendingQuestionnaire", () => {
     expect(screen.queryByText(/<b>sample/)).toBeNull();
     expect(onChange).not.toHaveBeenCalled();
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("keeps a long preview reachable by keyboard from its own option", () => {
+    const state = buildState();
+    state.questions[0].options[0].preview = "line\n".repeat(100);
+    render(<PendingQuestionnaire state={state} onSubmit={vi.fn()} onChange={vi.fn()} />);
+    const button = screen.getByRole("button", { name: /Small patch/ });
+    act(() => button.focus());
+    const preview = document.getElementById(button.getAttribute("aria-describedby")!)!;
+    expect(preview.tabIndex).toBe(0);
+    expect(button.nextElementSibling).toBe(preview);
+    act(() => preview.focus());
+    expect(preview).toHaveFocus();
+    act(() => screen.getByRole("button", { name: /Large refactor/ }).focus());
+    expect(preview).not.toBeInTheDocument();
+  });
+
+  it("moves keyboard focus into the next question after a choice advances", () => {
+    let state = buildState();
+    const view = () => <PendingQuestionnaire state={state} onSubmit={vi.fn()} onChange={(next) => { state = next; }} />;
+    const { rerender } = render(view());
+    const first = screen.getByRole("button", { name: /Small patch/ });
+    act(() => first.focus());
+    fireEvent.click(first);
+    rerender(view());
+    expect(screen.getByRole("heading", { name: state.questions[1].question })).toHaveFocus();
   });
 
   it("lets a multi-select question take several options and Other before moving on", () => {

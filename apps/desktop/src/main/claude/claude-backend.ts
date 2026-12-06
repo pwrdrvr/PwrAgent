@@ -73,7 +73,7 @@ import {
   CLAUDE_EXIT_PLAN_TOOL, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
   threadExecutionModeForClaudePermission,
 } from "./claude-permissions";
-import { ClaudeChecklist, isClaudeChecklistTool, type ChecklistTool, type ClaudeChecklistPlan } from "./claude-checklist";
+import { ClaudeChecklist, isClaudeChecklistPlan, isClaudeChecklistTool, type ChecklistTool, type ClaudeChecklistDelta, type ClaudeChecklistPlan } from "./claude-checklist";
 import { createClaudeElicitationHandler } from "./claude-elicitation";
 import { runClaudeExcerptQuery, type ClaudeExcerptRequest } from "./claude-excerpt-query";
 import { applyClaudeDefaultContextWindow, claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus, resolveClaudeWireModel } from "./claude-models";
@@ -3947,9 +3947,8 @@ export class ClaudeBackend {
         if (singleToolResult !== undefined && !block.is_error && !launchedTask) {
           const listId = live.titleEnv?.CLAUDE_CODE_TASK_LIST_ID || live.session.sdkSessionId || threadId;
           turn.checklist ??= new ClaudeChecklist((await this.store.transcript(threadId)).checklist(listId));
-          if (turn.checklist.apply(checklistTool, singleToolResult)) {
-            await this.publishPlan(live, turn, turn.checklist.plan(listId));
-          }
+          const change = turn.checklist.apply(checklistTool, singleToolResult);
+          if (change) await this.publishPlan(live, turn, turn.checklist.plan(listId), change === "snapshot" ? undefined : change);
         }
       }
       // An image block is drawn on the row, never shown as its base64.
@@ -4027,6 +4026,7 @@ export class ClaudeBackend {
   private async publishPlan(
     live: LiveSession, turn: RunningTurn,
     plan: { steps: AppServerThreadPlanStep[]; claudeChecklist?: ClaudeChecklistPlan["claudeChecklist"] },
+    delta?: ClaudeChecklistDelta,
   ): Promise<void> {
     const threadId = live.session.thread.id;
     const id = `plan:${turn.turnId}`;
@@ -4038,7 +4038,12 @@ export class ClaudeBackend {
     if (plan.claudeChecklist && previous?.type === "plan" && previous.steps.length === plan.steps.length
       && turn.savedEntries.get(id) === claudeSavedEntryHash(entry)) return;
     turn.entries.set(id, entry);
-    await this.appendTurnEntries(threadId, turn, [entry]);
+    if (delta && previous && isClaudeChecklistPlan(previous) && previous.claudeChecklist.listId === plan.claudeChecklist?.listId) {
+      await this.store.appendChecklistDelta(threadId, { type: "pwragent_checklist_delta", id, change: delta });
+      turn.savedEntries.set(id, claudeSavedEntryHash(entry));
+    } else {
+      await this.appendTurnEntries(threadId, turn, [entry]);
+    }
     await this.emit({ method: "turn/plan/updated", params: { threadId, turnId: turn.turnId, plan: { steps: plan.steps } } });
   }
 

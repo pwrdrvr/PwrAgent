@@ -11144,6 +11144,20 @@ describe("MessagingController", () => {
     expect(errorNotices).toHaveLength(1);
   });
 
+  it("clears the cached plan artifact after the last checklist item is removed", async () => {
+    const harness = await createHarness();
+    await bindThread(harness);
+    for (const steps of [[{ step: "Deleted task", status: "pending" as const }], []]) {
+      await harness.controller.handleBackendEvent({ backend: "codex", notification: {
+        method: "turn/plan/updated", params: { threadId: "thread-1", turnId: "turn-1", plan: { steps } },
+      } });
+    }
+    await harness.controller.handleBackendEvent({ backend: "codex", notification: { method: "turn/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+    } });
+    expect(harness.delivered.filter((intent) => "artifactDelivery" in intent)).toEqual([]);
+  });
+
   it("delivers a completed plan artifact as markdown attachment plus inline preview", async () => {
     const harness = await createHarness();
     await bindThread(harness);

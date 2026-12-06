@@ -1,3 +1,4 @@
+import type { ClaudeChecklistDeltaRecord } from "./claude-checklist";
 import type { ClaudeUsageTotals } from "./claude-usage";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -391,6 +392,16 @@ export class ClaudeSessionStore {
       );
       await appendFile(destination, [...retained, ...record].map((line) => JSON.stringify(line)).join("\n") + "\n", { mode: 0o600 });
     });
+  }
+
+  async appendChecklistDelta(id: string, delta: ClaudeChecklistDeltaRecord): Promise<void> {
+    if (this.forgotten.has(id)) return;
+    const held = this.memory.get(id);
+    if (held) {
+      held.history.apply([structuredClone(delta)]);
+      return;
+    }
+    await this.withWrite(id, () => appendFile(this.file(id, "jsonl"), JSON.stringify(delta) + "\n", { mode: 0o600 }));
   }
 
   /** Drop `beforeEntryId` and every entry recorded after it; returns the truncation's id. */

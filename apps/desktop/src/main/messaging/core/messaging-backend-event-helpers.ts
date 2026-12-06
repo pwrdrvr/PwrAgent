@@ -288,7 +288,7 @@ export function planEntryForBackendEvent(
     }
     return [{ step: record.step.trim(), status: record.status }];
   });
-  if (!explanation && steps.length === 0) {
+  if (!explanation && steps.length === 0 && params.plan.steps.length > 0) {
     return undefined;
   }
   return planEntryFromUpdate({

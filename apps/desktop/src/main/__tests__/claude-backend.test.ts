@@ -5289,6 +5289,28 @@ describe("Claude transcript fidelity", () => {
       .toMatchObject([{ steps: [] }]);
   });
 
+  it("bounds cumulative checklist replay bytes per create and recovers every task", async () => {
+    const count = 40;
+    const f = await fixture(async function* () {
+      yield init;
+      for (let i = 0; i < count; i++) {
+        yield call(`call-${i}`, "TaskCreate", {});
+        yield answer(`call-${i}`, "Created", { task: { id: String(i), subject: `Task ${i}` } });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const lines = (await readFile(path.join(f.root, `${threadId}.jsonl`), "utf8")).trimEnd().split("\n");
+    const bytes = lines.filter((line) => JSON.parse(line).id === `plan:${turnId}`)
+      .reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+    expect(bytes).toBeLessThan(300 * count);
+    const cold = new ClaudeSessionStore(f.root);
+    expect((await cold.entries(threadId)).find((entry) => entry.type === "plan")?.steps)
+      .toEqual(Array.from({ length: count }, (_, i) => ({ step: `Task ${i}`, status: "pending" })));
+  });
+
   it("resumes checklist IDs from saved history when the next CLI only acknowledges a status", async () => {
     const f = await fixture(async function* (options) {
       yield init;
