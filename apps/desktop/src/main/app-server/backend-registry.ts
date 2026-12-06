@@ -9,6 +9,7 @@ import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurable
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
+import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
   buildSandboxedGitConfigTodo,
   readSandboxedGitConfigFailure,
@@ -7316,6 +7317,22 @@ export class DesktopBackendRegistry {
         }
         return { commands: commandSession.availableCommands, skills: [], ...(cwd ? { cwd: path.resolve(cwd) } : {}) };
       };
+
+      if (backend === "acp:grok" && !params.threadId && params.catalog !== "commands") {
+        // Before the first send there is no session to advertise skills. Grok's
+        // list extension accepts the launch directory alone, including the
+        // parent of a scratch project that hasn't been created yet.
+        const cwd = cwds.find((directory) => directory?.trim()) ?? resolveScratchProjectsRoot();
+        const entry: AppServerListSkillsResponse["data"][number] = { skills: [] };
+        try {
+          using lease = await this.acpBackend.acquireClientForNewSession(backend, "default", cwd);
+          entry.skills = await lease.client.listGrokSkills?.(cwd) ?? [];
+        } catch (cause) {
+          entry.errors = [cause instanceof Error ? cause.message : String(cause)];
+        }
+        if (params.catalog !== "skills") entry.commands = (await readCommands()).commands;
+        return { data: [entry] };
+      }
 
       if (backend === "acp:grok" && session && params.catalog !== "commands") {
         // Paths are specific to Grok's session. The repository command cache

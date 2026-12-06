@@ -3359,6 +3359,39 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("lists Grok launchpad skills before the first message and replaces them on Refresh", async () => {
+    const backend = "acp:grok" as const;
+    const cwd = toTestRepositoryPath("/worktrees/topic");
+    const commands = [{ name: "compact" }];
+    const skill = { name: "release", path: "/skills/release/SKILL.md", scope: "user" };
+    const transport = new FakeAcpAgentTransport();
+    const rpc = transport.request.bind(transport);
+    let skills = [skill];
+    const calls = vi.spyOn(transport, "request").mockImplementation(async (method, params) =>
+      method === "_x.ai/skills/list" ? { result: { skills } } : await rpc(method, params));
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAvailableCommandsStore: createAcpAvailableCommandsStoreMock([{ backendId: backend, repositoryPath: cwd, commands, observedAt: 1 }]),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+    });
+    try {
+      const draft = { backend, cwd, catalog: "skills" as const };
+      expect((await registry.listSkills(draft)).data[0]?.skills).toEqual([{ ...skill, scope: "grok-user", enabled: true }]);
+      skills = [];
+      expect((await registry.listSkills({ ...draft, refresh: true })).data[0]?.skills).toEqual([]);
+      expect((await registry.listSkills({ backend, cwd })).data[0]).toMatchObject({ commands, skills: [] });
+      expect((await registry.listSkills({ backend, cwd, catalog: "commands" })).data[0]?.commands).toEqual(commands);
+      expect(calls.mock.calls.filter(([method]) => method === "_x.ai/skills/list").map(([, params]) => params))
+        .toEqual(Array(3).fill({ cwd, refresh: true }));
+      expect(calls.mock.calls.some(([method]) => method === "session/new")).toBe(false);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("uses Grok's session advertisement for picker reads and its exact workspace for a rescan", async () => {
     const backend = "acp:grok" as const;
     const threadId = "grok-catalog";

@@ -1231,6 +1231,15 @@ export class AcpAgentClient {
     });
   }
 
+  async listGrokSkills(cwd: string, protocolSessionId?: string): Promise<AppServerSkillSummary[]> {
+    const result = await this.options.transport.request("_x.ai/skills/list", {
+      cwd,
+      ...(protocolSessionId ? { sessionId: protocolSessionId } : {}),
+      refresh: true,
+    }, GROK_SKILLS_LIST_TIMEOUT_MS);
+    return grokListedSkills(result);
+  }
+
   async refreshGrokSkills(cwd: string, sessionId: string): Promise<boolean> {
     const protocolSessionId = this.protocolSessionIdFor(sessionId);
     const scans = this.grokSkillScans.get(sessionId) ?? { issued: 0, applied: 0, pending: 0 };
@@ -1238,12 +1247,7 @@ export class AcpAgentClient {
     const sequence = ++scans.issued;
     scans.pending++;
     try {
-      const result = await this.options.transport.request("_x.ai/skills/list", {
-        cwd,
-        sessionId: protocolSessionId,
-        refresh: true,
-      }, GROK_SKILLS_LIST_TIMEOUT_MS);
-      const skills = grokListedSkills(result);
+      const skills = await this.listGrokSkills(cwd, protocolSessionId);
       const session = this.options.store.getSession(this.options.backendId, sessionId);
       if (!session || protocolSessionIdForMetadata(session) !== protocolSessionId || session.cwd !== cwd) return false;
       // A newer successful scan or any command advertisement supersedes this reply.

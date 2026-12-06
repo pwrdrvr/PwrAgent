@@ -368,6 +368,7 @@ export type AcpRuntimeClient = Pick<
       | "offersThoughtLevel"
       | "ownsSession"
       | "readProviderStatus"
+      | "listGrokSkills"
       | "refreshGrokSkills"
       | "rebindAntigravityWorkspace"
       | "sendControlPrompt"

@@ -122,7 +122,7 @@ export function useThreadSkills(params: {
         cwds,
         federationTarget: launchpad.federationTarget,
         key: `launchpad:${launchpad.backend}:${targetKey}${launchpad.directoryKey}`
-          + (launchpad.backend === "acp:antigravity" ? `:${JSON.stringify(cwds)}` : ""),
+          + (launchpad.backend === "acp:antigravity" || launchpad.backend === "acp:grok" ? `:${JSON.stringify(cwds)}` : ""),
         threadId: undefined,
       };
     }
@@ -215,7 +215,10 @@ export function useThreadSkills(params: {
       try {
         const response = await desktopApi.listSkills({
           backend: skillTarget.backend,
-          ...(skillTarget.backend === "acp:grok" && skillTarget.threadId && options.force ? { refresh: true } : {}),
+          ...(skillTarget.backend === "acp:grok" && options.force ? { refresh: true } : {}),
+          // A draft's slash-command fallback may start a provider session to
+          // discover commands. The dollar picker only needs the list extension.
+          ...(skillTarget.backend === "acp:grok" && !skillTarget.threadId && !options.includeCommands ? { catalog: "skills" } : {}),
           ...(skillTarget.backend === "acp:antigravity"
             ? { catalog: options.commandsOnly ? "commands" : "skills" }
             : {}),
