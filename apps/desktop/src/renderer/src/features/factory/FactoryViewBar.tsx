@@ -431,7 +431,10 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         ? "Loading…"
                         : "Not loaded";
                   // Tri-state, so `aria-pressed` cannot describe it: the name
-                  // carries the state and what the next click does.
+                  // carries the state and what the next click does. It opens
+                  // with the row's visible text, word for word, so speech
+                  // input can name it (WCAG 2.5.3, axe label-content-name-mismatch).
+                  const visibleText = [project.label, pathHint, metaText].filter(Boolean).join(" ");
                   const stateText = state === "include"
                     ? "selected"
                     : state === "exclude"
@@ -450,7 +453,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       data-tooltip={project.path}
                       data-scope-filter-state={state}
                       data-visible={visible ? "true" : "false"}
-                      aria-label={`${project.label}: ${stateText}, ${metaText}. Click to ${nextText}.`}
+                      aria-label={`${visibleText}, ${stateText}. Click to ${nextText}.`}
                       onClick={() => cycleProject(project.key)}
                     >
                       <span className={`factory-scope-row__box factory-scope-row__box--${state}`} aria-hidden="true">
