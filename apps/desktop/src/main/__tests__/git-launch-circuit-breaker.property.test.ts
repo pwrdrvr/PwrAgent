@@ -187,7 +187,9 @@ describe("GitLaunchCircuitBreaker property & reference-model oracles", () => {
       expect(() => degenerateGitStormCaller("/repos/hot-repo")).toThrow(GitLaunchCircuitOpenError);
     }
     expect(logs).toHaveLength(1);
-    expect(breaker.status()).toMatchObject({ open: true, suppressedSinceOpen: 501, totalTrips: 1 });
+    // Calling status() mid-cooldown after now - windowMs passes the trip timestamps
+    // must preserve the trip window count and diagnostics without pruning them.
+    expect(breaker.status()).toMatchObject({ open: true, windowLaunches: 20, suppressedSinceOpen: 501, totalTrips: 1 });
 
     // Once cooldown elapses, the next launch succeeds and logs one recovery summary.
     now += 5_000;
@@ -200,6 +202,44 @@ describe("GitLaunchCircuitBreaker property & reference-model oracles", () => {
       retryAfterMs: 0,
     });
     expect(breaker.status()).toMatchObject({ open: false, windowLaunches: 1, suppressedSinceOpen: 0 });
+  });
+
+  it("preserves trip window diagnostics across status() calls and subsequent still-open logs mid-cooldown", () => {
+    let now = 20_000;
+    const logs: GitLaunchCircuitLogDetails[] = [];
+    const breaker = new GitLaunchCircuitBreaker({
+      maxLaunches: 5,
+      windowMs: 1_000,
+      cooldownMs: 5_000,
+      logIntervalMs: 1_500,
+      now: () => now,
+      onLog: (details) => logs.push(details),
+    });
+
+    for (let i = 0; i < 5; i++) {
+      now += 10;
+      breaker.admit({ cwd: "/repos/storm-target", args: ["rev-parse", "--git-dir"], purpose: "stack-checkout" });
+    }
+    now += 10;
+    expect(() => breaker.admit({ cwd: "/repos/storm-target", args: ["rev-parse", "--git-dir"], purpose: "stack-checkout" }))
+      .toThrow(GitLaunchCircuitOpenError);
+    expect(logs).toHaveLength(1);
+
+    // Advance past windowMs (1_000) and logIntervalMs (1_500), while still inside cooldownMs (5_000).
+    now += 2_000;
+    expect(breaker.status()).toMatchObject({ open: true, windowLaunches: 5, suppressedSinceOpen: 1, totalTrips: 1 });
+
+    expect(() => breaker.admit({ cwd: "/repos/storm-target", args: ["rev-parse", "--git-dir"], purpose: "stack-checkout" }))
+      .toThrow(GitLaunchCircuitOpenError);
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toMatchObject({
+      event: "still-open",
+      windowLaunches: 5,
+      distinctCwds: 1,
+      topCwds: [{ cwd: "/repos/storm-target", count: 5 }],
+      startsByPurpose: { "stack-checkout": 5 },
+      startsByCommand: { "rev-parse": 5 },
+    });
   });
 
   it("redacts credentials, auth headers, tokens, and commit messages in logged git args and bounds length", () => {

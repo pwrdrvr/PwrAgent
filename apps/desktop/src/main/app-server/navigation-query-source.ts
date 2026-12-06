@@ -628,6 +628,7 @@ export function subscribedThreadsMayReferencePullRequest(params: {
   const latestStacks = registry ? latestStackProjections.get(registry) : undefined;
   const freshStacks = registry
     && latestStacks
+    && latestStacks.prScope
     && latestStacks.overlayStore === overlayStore
     && latestStacks.epoch === stackInputEpochs.get(registry)?.value
     && latestStacks.version === navigationIndexVersion(registry, overlayStore, false)
@@ -640,7 +641,7 @@ export function subscribedThreadsMayReferencePullRequest(params: {
       const row = live.publishedRow(ref);
       if (row && isStackCandidateThread(row)) {
         if (!freshStacks) return true;
-        if (row.stackMemberships?.length) hasStackParticipant = true;
+        hasStackParticipant = true;
       }
     } else {
       fallbackRefs.push(ref);
@@ -652,11 +653,7 @@ export function subscribedThreadsMayReferencePullRequest(params: {
       if (prListMatches(prs)) return true;
     }
     if (!freshStacks) return true;
-  }
-  if (!hasStackParticipant && freshStacks?.stacks.length) {
-    const selectedKeys = new Set(params.threads.map((ref) => buildThreadIdentityKey(ref.backend, ref.threadId)));
-    hasStackParticipant = freshStacks.stacks.some((stack) =>
-      stack.layers.some((layer) => layer.thread && selectedKeys.has(layer.thread.key)));
+    hasStackParticipant = true;
   }
   if (hasStackParticipant) {
     if (params.prKeys.some((prKey) => pullRequestStatusEventRelevant({ prKey }, freshStacks?.prScope))) return true;
@@ -756,7 +753,7 @@ async function readNavigationQueryIndex(
         && (event.notification.params as { sourceMethod?: unknown } | undefined)?.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) {
         return;
       }
-      if ((params.includeStacks ? stackIndexEventInvalidates(event.notification, stackPrScope, event.federationLocalOnly)
+      if ((params.includeStacks ? stackIndexEventInvalidates(event.notification, stackPrScope, params.viewer ? false : event.federationLocalOnly)
         : !viewerEvent
           && event.notification.method !== "pullRequest/status/updated"
           && navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params))

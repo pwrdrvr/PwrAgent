@@ -647,8 +647,18 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
         gitBranch: "feat-1",
         linkedDirectories: [{ id: "dir-1", path: "/repo/wt", label: "wt", kind: "local", worktreePath: "/repo/wt", gitBranch: "feat-1" }],
       }),
+      makeThread("sibling-git-thread", {
+        gitBranch: "feat-2",
+        linkedDirectories: [{ id: "dir-2", path: "/repo/wt2", label: "wt2", kind: "local", worktreePath: "/repo/wt2", gitBranch: "feat-2" }],
+      }),
       makeThread("plain-thread", { linkedDirectories: [] }),
     ];
+    // Attach a stored PR to sibling-git-thread so freshStacks.prScope records github.com/pwrdrvr/pwragnt
+    // while git-thread itself is NOT yet a member of any stack.
+    db.raw.prepare("INSERT OR REPLACE INTO threads(thread_id, payload) VALUES (?, ?)").run(
+      buildThreadIdentityKey("codex", "sibling-git-thread"),
+      JSON.stringify({ backend: "codex", threadId: "sibling-git-thread", prs: [makePr(4100, "pending", "pwrdrvr/PwrAgnt")] }),
+    );
     const { registry, listeners } = createTestRegistry(threads);
     mocks.registry = registry;
 
@@ -657,7 +667,7 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
       expect(subscribedThreadsMayReferencePullRequest({
         registry,
         threads: [{ backend: "codex", threadId: "git-thread" }],
-        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+        prKeys: ["github.com/other/unrelated#9999"],
       })).toBe(true);
 
       // 2. Settled LiveNavigationIndex without stack projection: plain non-Git threads filter out,
@@ -675,15 +685,23 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
       expect(subscribedThreadsMayReferencePullRequest({
         registry,
         threads: [{ backend: "codex", threadId: "git-thread" }],
-        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+        prKeys: ["github.com/other/unrelated#9999"],
       })).toBe(true);
 
-      // 3. Once a fresh stack projection completes, non-stack Git threads filter out unrelated PRs.
+      // 3. Once a fresh stack projection completes:
+      //    - Unstacked Git candidate threads still forward PRs in repositories covered by prScope
+      //      (e.g. a newly opened PR in the same repo before stackInputEpoch advances).
+      //    - PRs in unrelated repositories outside prScope are filtered out.
       await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "test-stacks", includeStacks: true, registry });
       expect(subscribedThreadsMayReferencePullRequest({
         registry,
         threads: [{ backend: "codex", threadId: "git-thread" }],
         prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+      })).toBe(true);
+      expect(subscribedThreadsMayReferencePullRequest({
+        registry,
+        threads: [{ backend: "codex", threadId: "git-thread" }],
+        prKeys: ["github.com/other/unrelated#9999"],
       })).toBe(false);
 
       // 4. After a stack-invalidating event makes latestStackProjections stale, Git-bearing threads
@@ -697,7 +715,24 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
       expect(subscribedThreadsMayReferencePullRequest({
         registry,
         threads: [{ backend: "codex", threadId: "git-thread" }],
-        prKeys: ["github.com/pwrdrvr/PwrAgnt#9999"],
+        prKeys: ["github.com/other/unrelated#9999"],
+      })).toBe(true);
+
+      // 5. If a stack projection finishes with an unavailable/incomplete catalog (prScope: undefined),
+      // freshStacks is NOT treated as authoritative and Git candidates stay conservative.
+      const incompleteSpy = vi.spyOn(StackReader.prototype, "read").mockResolvedValueOnce({
+        stacks: [],
+        catalogs: [{ status: "unavailable" }],
+      });
+      try {
+        await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "test-stacks-incomplete", includeStacks: true, registry });
+      } finally {
+        incompleteSpy.mockRestore();
+      }
+      expect(subscribedThreadsMayReferencePullRequest({
+        registry,
+        threads: [{ backend: "codex", threadId: "git-thread" }],
+        prKeys: ["github.com/other/unrelated#9999"],
       })).toBe(true);
     } finally {
       mocks.registry = undefined;
@@ -706,7 +741,7 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
     }
   });
 
-  it("still invalidates viewer projections on federationLocalOnly liveIndex/reconciled while keeping owner-only reads cached", async () => {
+  it("still invalidates viewer projections (including includeStacks) on federationLocalOnly liveIndex/reconciled while keeping owner-only reads cached", async () => {
     const db = openInMemoryStateDb();
     const overlayStore = new SqliteOverlayStore(db);
     mocks.profileStore = overlayStore;
@@ -719,8 +754,11 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
 
     try {
       const viewerSource = {};
+      const stackedViewerSource = {};
       let viewerProjects = 0;
+      let stackedViewerProjects = 0;
       await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-read", registry });
+      await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-stacks", includeStacks: true, registry });
       await loadLocalNavigationQueryIndex({
         backend: "all",
         callerReason: "viewer-read",
@@ -733,8 +771,22 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
           },
         },
       });
+      await loadLocalNavigationQueryIndex({
+        backend: "all",
+        callerReason: "viewer-stacks-read",
+        includeStacks: true,
+        registry,
+        viewer: {
+          source: stackedViewerSource,
+          project: async (index) => {
+            stackedViewerProjects++;
+            return index;
+          },
+        },
+      });
       const initialListCalls = listCalls;
       expect(viewerProjects).toBe(1);
+      expect(stackedViewerProjects).toBe(1);
 
       for (const listener of listeners) {
         listener({
@@ -747,11 +799,12 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
         } as AgentEvent);
       }
 
-      // Owner-only read remains cached (no extra provider list call).
+      // Owner-only reads (both stack-free and includeStacks) remain cached.
       await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-read-2", registry });
+      await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-stacks-2", includeStacks: true, registry });
       expect(listCalls).toBe(initialListCalls);
 
-      // Viewer projection was invalidated and runs its projection again.
+      // Both stack-free and includeStacks viewer projections were invalidated and run again.
       await loadLocalNavigationQueryIndex({
         backend: "all",
         callerReason: "viewer-read-2",
@@ -764,7 +817,21 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
           },
         },
       });
+      await loadLocalNavigationQueryIndex({
+        backend: "all",
+        callerReason: "viewer-stacks-read-2",
+        includeStacks: true,
+        registry,
+        viewer: {
+          source: stackedViewerSource,
+          project: async (index) => {
+            stackedViewerProjects++;
+            return index;
+          },
+        },
+      });
       expect(viewerProjects).toBe(2);
+      expect(stackedViewerProjects).toBe(2);
     } finally {
       mocks.registry = undefined;
       mocks.profileStore = undefined;

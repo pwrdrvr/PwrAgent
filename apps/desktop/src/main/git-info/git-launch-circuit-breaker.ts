@@ -448,12 +448,12 @@ export class GitLaunchCircuitBreaker {
   status(): { open: boolean; retryAfterMs: number; windowLaunches: number; totalTrips: number; suppressedSinceOpen: number } {
     const now = this.now();
     this.maybeCloseExpired(now);
-    this.prune(now);
     const open = this.openUntil > now;
+    if (!open) this.prune(now);
     return {
       open,
       retryAfterMs: open ? Math.max(1, Math.ceil(this.openUntil - now)) : 0,
-      windowLaunches: this.activeLaunchCount(),
+      windowLaunches: open ? this.openWindowLaunches : this.activeLaunchCount(),
       totalTrips: this.totalTrips,
       suppressedSinceOpen: this.suppressedSinceOpen,
     };
