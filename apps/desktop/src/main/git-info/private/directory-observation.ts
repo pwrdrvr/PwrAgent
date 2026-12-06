@@ -41,6 +41,7 @@ export function gitPointerTarget(parent: string, target: string): string {
 export type GitDirectoryObservation = {
   repository: boolean;
   relationship: string;
+  localRelationship?: string;
   head: string;
   checkoutRoot?: string;
   gitDirectory?: string;
@@ -275,6 +276,11 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
         resolved, directory.signature, dotGitPath, dotGit.signature, link,
         gitdir, admin.signature, common, commonState?.signature, commonInfo.signature,
         config?.signature, worktreeConfig?.signature, backlink?.signature,
+      ]),
+      localRelationship: JSON.stringify([
+        resolved, directory.signature, dotGitPath, dotGit.signature, link,
+        gitdir, admin.signature, common, commonState?.signature, commonInfo.signature,
+        worktreeConfig?.signature, backlink?.signature,
       ]),
       // Ref table contents matter to branch enrichment, but refreshing refs
       // does not change the checkout identity used by the stack reader.
