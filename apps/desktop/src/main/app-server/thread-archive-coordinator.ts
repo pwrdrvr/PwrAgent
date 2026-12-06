@@ -5138,12 +5138,19 @@ export class ThreadArchiveCoordinator {
     // through recordArchiveWorkspaceChange.
     if (backend && threadId) {
       const key = buildThreadIdentityKey(backend, threadId);
-      if (change === "archived" || change === "deleted") {
-        this.archivedObservationSequences.set(key, this.host().threadInfoStore.reserveObservationSequence());
-      } else if (change === "active") {
-        this.archivedObservationSequences.delete(key);
+      // Only a fresh archive/delete/active mutation updates the staleness fence
+      // and fleet index membership. An acknowledged duplicate `thread/archived`
+      // notification arrives with `workspaceChanged = false` after the local
+      // archive already recorded both, and must not advance the fence past
+      // post-archive listings or overwrite a subsequent restore back to archived.
+      if (workspaceChanged) {
+        if (change === "archived" || change === "deleted") {
+          this.archivedObservationSequences.set(key, this.host().threadInfoStore.reserveObservationSequence());
+        } else if (change === "active") {
+          this.archivedObservationSequences.delete(key);
+        }
+        this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
       }
-      this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
     } else if (workspaceChanged) this.cleanupInventory.noteArchiveFleetChange(undefined, change, "workspace change without an identity");
     if (workspaceChanged) {
       this.archiveWorkspaceRevision += 1;

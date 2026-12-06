@@ -21235,14 +21235,16 @@ export class DesktopBackendRegistry {
     }
     // A listing that started before an archive must not write workspace
     // overlays or cwd syncs onto a thread whose archive cleanup is in flight.
-    const currentActiveThreads = params.archived
-      ? visibleThreads
-      : visibleThreads.filter((thread) =>
-          !this.threadArchiveCoordinator.isActiveObservationStale(
-            { backend: "codex", threadId: thread.id },
+    const isStaleActiveObservation = params.archived
+      ? undefined
+      : (threadId: string) =>
+          this.threadArchiveCoordinator.isActiveObservationStale(
+            { backend: "codex", threadId },
             observationSequence,
-          ),
-        );
+          );
+    const currentActiveThreads = isStaleActiveObservation
+      ? visibleThreads.filter((thread) => !isStaleActiveObservation(thread.id))
+      : visibleThreads;
     // Archive cleanup also lists archived threads. Reading that collection
     // must not try to reopen their workspaces or classify them as missing.
     if (!params.archived) {
@@ -21254,6 +21256,7 @@ export class DesktopBackendRegistry {
     const reconciledOverlaysByThreadId =
       await this.threadDirectoryService.reconcileCodexDirectoryRelationshipsFromSource({
         diagnostics,
+        isObservationStale: isStaleActiveObservation,
         overlaysByThreadId,
         threads: currentActiveThreads,
       });
@@ -21263,11 +21266,15 @@ export class DesktopBackendRegistry {
       params.enrichDirectories === false &&
       shouldBackfillCodexDirectoryRelationships(diagnostics?.callerReason)
     ) {
+      const backfillThreads = isStaleActiveObservation
+        ? currentActiveThreads.filter((thread) => !isStaleActiveObservation(thread.id))
+        : currentActiveThreads;
       const updatedOverlaysByThreadId =
         await this.threadDirectoryService.backfillMissingCodexDirectoryRelationships({
           diagnostics,
+          isObservationStale: isStaleActiveObservation,
           overlaysByThreadId,
-          threads: currentActiveThreads,
+          threads: backfillThreads,
         });
       Object.assign(overlaysByThreadId, updatedOverlaysByThreadId);
     }

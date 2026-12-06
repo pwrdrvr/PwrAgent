@@ -77,14 +77,16 @@ type Step =
   | { kind: "startList"; enriched: boolean }
   | { kind: "finishList" }
   | { kind: "archiveNext"; emitProviderArchived: boolean }
+  | { kind: "emitProviderArchived"; targetIndex: number }
   | { kind: "tickPacer"; steps: number }
   | { kind: "staleObserve"; targetIndex: number; enriched: boolean }
-  | { kind: "externalRestore"; targetIndex: number };
+  | { kind: "externalRestore"; targetIndex: number; advanceUpdatedAt?: boolean };
 
 const stepArb: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ kind: fc.constant("startList" as const), enriched: fc.boolean() }),
   fc.constant({ kind: "finishList" as const }),
   fc.record({ kind: fc.constant("archiveNext" as const), emitProviderArchived: fc.boolean() }),
+  fc.record({ kind: fc.constant("emitProviderArchived" as const), targetIndex: fc.integer({ min: 0, max: 11 }) }),
   fc.record({ kind: fc.constant("tickPacer" as const), steps: fc.integer({ min: 1, max: 3 }) }),
   fc.record({ kind: fc.constant("externalRestore" as const), targetIndex: fc.integer({ min: 0, max: 11 }) }),
 );
@@ -140,6 +142,13 @@ async function replay(scenario: Scenario) {
     },
   });
 
+  const verifyQueries: Array<{ archived: boolean; cwd?: string }> = [];
+  const originalListPage = fixture.client.listArchiveCleanupThreadsPage.getMockImplementation()!;
+  fixture.client.listArchiveCleanupThreadsPage.mockImplementation(async (params) => {
+    if (params.cwd) verifyQueries.push({ archived: params.archived, cwd: params.cwd });
+    return await originalListPage(params);
+  });
+
   // Wire `listThreads` to snapshot active rows when called and pause until `finishList` releases it,
   // reproducing a sidebar/navigation refresh that starts before an archive and finishes after it.
   const parkedLists: Array<{ release: () => void; promise: Promise<AppServerThreadSummary[]> }> = [];
@@ -176,6 +185,7 @@ async function replay(scenario: Scenario) {
   const coordinator = registryModules(fixture.registry).threadArchiveCoordinator;
   const archivedIds: string[] = [];
   const externallyRestoredIds = new Set<string>();
+  const providerPagesAtRestore = new Map<string, number>();
   const pendingListCalls: Promise<unknown>[] = [];
   let nextTarget = 0;
   let externalRestoreClock = 2_000_000;
@@ -217,6 +227,10 @@ async function replay(scenario: Scenario) {
         if (step.emitProviderArchived) {
           await fixture.receiveProviderNotification({ method: "thread/archived", params: { threadId } });
         }
+      } else if (step.kind === "emitProviderArchived") {
+        const id = targetIds[step.targetIndex % targetIds.length]!;
+        if (!archivedIds.includes(id) || completions.has(id)) continue;
+        await fixture.receiveProviderNotification({ method: "thread/archived", params: { threadId: id } });
       } else if (step.kind === "tickPacer") {
         await advancePacerSteps(step.steps);
       } else if (step.kind === "staleObserve") {
@@ -237,11 +251,16 @@ async function replay(scenario: Scenario) {
         if (!row.archived) continue;
         // Externally restore only if its cleanup has not already completed removal.
         if (completions.has(id) || fsModel.removed.has(row.thread.projectKey!)) continue;
-        // Codex `thread/unarchive` advances `updated_at` (protocol-captured behavior
-        // relied upon by `readArchiveFleetCodexDelta`).
+        // Codex `thread/unarchive` normally advances `updated_at` (protocol-captured behavior
+        // relied upon by `readArchiveFleetCodexDelta`). Callers can pass `advanceUpdatedAt: false`
+        // to test old-`updatedAt` restores that only fresh active listings + `verifyObservedActive`
+        // can catch.
         row.archived = false;
-        row.updatedAt = (externalRestoreClock += 1);
+        if (step.advanceUpdatedAt !== false) {
+          row.updatedAt = (externalRestoreClock += 1);
+        }
         externallyRestoredIds.add(id);
+        providerPagesAtRestore.set(id, fixture.counts.providerPages);
       }
     }
 
@@ -288,6 +307,8 @@ async function replay(scenario: Scenario) {
       expect(completion.cleanup[0]!.removedWorktree, `${id} removedWorktree`).toBe(true);
       expect(fsModel.removed.has(wt), `${id} worktree removed`).toBe(true);
     }
+
+    return { verifyQueries, counts: fixture.counts, completions, externallyRestoredIds, providerPagesAtRestore };
   } finally {
     await fixture.registry.close();
   }
@@ -393,10 +414,11 @@ describe("bulk archive background cleanup with overlapping active listings", () 
     });
   });
 
-  // Safety oracle: a thread genuinely restored externally (with an old updatedAt) and observed by
-  // a fresh active listThreads started after archive must still keep its worktree.
+  // Safety oracle: a thread already indexed as archived in the fleet index that is genuinely
+  // restored externally (with an old updatedAt below the fleet delta watermark) and observed by
+  // a fresh active listThreads started after archive must keep its worktree via verifyObservedActive.
   it("keeps the worktree when a thread is genuinely restored externally and revealed by a fresh active listing", async () => {
-    await replay({
+    const result = await replay({
       targetCount: 6,
       unrelatedCount: 3,
       steps: [
@@ -406,13 +428,227 @@ describe("bulk archive background cleanup with overlapping active listings", () 
         { kind: "archiveNext", emitProviderArchived: false },
         { kind: "archiveNext", emitProviderArchived: false },
         { kind: "archiveNext", emitProviderArchived: false },
-        // Externally restore settled-5 before its queued cleanup reaches worktree removal.
-        { kind: "externalRestore", targetIndex: 5 },
+        // Advance the pacer so the fleet index builds with settled-5 archived while settled-5
+        // is still waiting behind the 4-worker concurrency limit.
+        { kind: "tickPacer", steps: 8 },
+        // Externally restore settled-5 with its pre-archive updatedAt (below the fleet watermark)
+        // so only the fresh active listing + verifyObservedActive can flip it back to active.
+        { kind: "externalRestore", targetIndex: 5, advanceUpdatedAt: false },
         // A fresh active listThreads starts AFTER the archive and reveals settled-5 as active.
         { kind: "startList", enriched: false },
         { kind: "finishList" },
       ],
     });
+    expect(result.externallyRestoredIds.has("settled-5")).toBe(true);
+    expect(result.providerPagesAtRestore.get("settled-5") ?? 0).toBeGreaterThan(0);
+    expect(result.verifyQueries).toContainEqual({
+      archived: false,
+      cwd: "/contrived/worktrees/settled-5",
+    });
+    expect(fsModel.removed.has("/contrived/worktrees/settled-5")).toBe(false);
+  });
+
+  // Delayed acknowledged duplicate `thread/archived` notifications must not advance
+  // archivedObservationSequences past a post-archive active listing that already started.
+  it("does not advance the archive observation fence when an acknowledged duplicate thread/archived arrives after a fresh listing starts", async () => {
+    const result = await replay({
+      targetCount: 6,
+      unrelatedCount: 3,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "tickPacer", steps: 8 },
+        // Restore settled-5 with an old updatedAt, start a fresh post-archive active listThreads,
+        // then deliver the delayed acknowledged thread/archived before the listing finishes.
+        { kind: "externalRestore", targetIndex: 5, advanceUpdatedAt: false },
+        { kind: "startList", enriched: false },
+        { kind: "emitProviderArchived", targetIndex: 5 },
+        { kind: "finishList" },
+      ],
+    });
+    expect(result.externallyRestoredIds.has("settled-5")).toBe(true);
+    expect(result.providerPagesAtRestore.get("settled-5") ?? 0).toBeGreaterThan(0);
+    expect(result.verifyQueries).toContainEqual({
+      archived: false,
+      cwd: "/contrived/worktrees/settled-5",
+    });
+    expect(fsModel.removed.has("/contrived/worktrees/settled-5")).toBe(false);
+  });
+
+  // Pinned MBT counterexample (seed 364525519): an acknowledged duplicate `thread/archived`
+  // arriving after the fleet index already observed an external restore must not mark the
+  // restored row archived again and remove its active worktree.
+  it("does not overwrite a fleet-observed external restore when an acknowledged duplicate thread/archived arrives late", async () => {
+    await replay({
+      targetCount: 4,
+      unrelatedCount: 2,
+      steps: [
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "archiveNext", emitProviderArchived: false },
+        { kind: "externalRestore", targetIndex: 1 },
+        { kind: "externalRestore", targetIndex: 0 },
+        { kind: "tickPacer", steps: 1 },
+        { kind: "emitProviderArchived", targetIndex: 0 },
+        { kind: "emitProviderArchived", targetIndex: 1 },
+      ],
+    });
+    expect(fsModel.removed.has("/contrived/worktrees/settled-1")).toBe(false);
+  });
+
+  // Re-check staleness across async directory reconciliation: archiving a thread while an earlier
+  // thread's replaceWorkspaceLinkedDirectory await is in flight must not write an overlay onto it.
+  it("re-checks active observation staleness across awaits during Codex directory relationship reconciliation", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const wt1 = "/contrived/worktrees/reconcile-1";
+    const wt2 = "/contrived/worktrees/reconcile-2";
+    const fleet: Fleet = {
+      rows: new Map([
+        ["reconcile-1", { thread: raw("reconcile-1", wt1, 1_000), archived: false, updatedAt: 1_000 }],
+        ["reconcile-2", { thread: raw("reconcile-2", wt2, 1_001), archived: false, updatedAt: 1_001 }],
+      ]),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: ["reconcile-2"],
+      checkouts: new Set([wt1, wt2]),
+    };
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint());
+    fixture.client.listThreads.mockImplementation(async () => [
+      { ...raw("reconcile-1", wt1, 1_000), linkedDirectories: [worktree(wt1, wt1)] },
+      { ...raw("reconcile-2", wt2, 1_001), linkedDirectories: [worktree(wt2, wt2)] },
+    ]);
+    const directoryService = registryModules(fixture.registry).threadDirectoryService;
+    const originalReplace = directoryService.replaceWorkspaceLinkedDirectory.bind(directoryService);
+    const replacedThreadIds: string[] = [];
+    let archiveReconcile2Promise: Promise<unknown> | undefined;
+    vi.spyOn(directoryService, "replaceWorkspaceLinkedDirectory").mockImplementation(async (params) => {
+      replacedThreadIds.push(params.threadId);
+      if (params.threadId === "reconcile-1") {
+        // Archive reconcile-2 mid-loop before reconcile-1's overlay write resolves.
+        archiveReconcile2Promise = fixture.registry.archiveThread({
+          backend: "codex",
+          threadId: "reconcile-2",
+          backgroundCleanup: true,
+        });
+        await archiveReconcile2Promise;
+      }
+      return await originalReplace(params);
+    });
+    const completions = new Map<string, CompletionRecord>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method !== "thread/archiveCleanup/completed") return;
+      const params = event.notification.params as CompletionRecord;
+      completions.set(params.threadId, params);
+    });
+    try {
+      await fixture.registry.listThreads({
+        backend: "codex",
+        archived: false,
+        callerReason: "navigation-snapshot",
+        enrichDirectories: true,
+        forceRefresh: true,
+      });
+      await archiveReconcile2Promise;
+      for (let guard = 0; guard < 200 && !completions.has("reconcile-2"); guard += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(replacedThreadIds).toEqual(["reconcile-1"]);
+      const result = completions.get("reconcile-2");
+      expect(result?.error).toBeUndefined();
+      expect(result?.cleanup[0]?.skippedReason).toBeUndefined();
+      expect(result?.cleanup[0]?.removedWorktree).toBe(true);
+      expect(fsModel.removed.has(wt2)).toBe(true);
+    } finally {
+      await fixture.registry.close();
+    }
+  });
+
+  // Re-check staleness across async directory backfill: archiving a thread while
+  // codex.enrichThreadDirectories is in flight must skip replaceWorkspaceLinkedDirectory on it.
+  it("re-checks active observation staleness across awaits during Codex directory relationship backfill", async () => {
+    vi.useFakeTimers();
+    fsModel.removed.clear();
+    fsModel.aliases.clear();
+    const wt = "/contrived/.worktrees/backfill-1";
+    const fleet: Fleet = {
+      rows: new Map([
+        ["backfill-1", { thread: raw("backfill-1", wt, 1_000), archived: false, updatedAt: 1_000 }],
+      ]),
+      overlays: new Map<string, ThreadOverlayState>(),
+      targets: ["backfill-1"],
+      checkouts: new Set([wt]),
+    };
+    const fixture = buildFleetRegistry(fsModel, fleet, createMemoryCheckpoint());
+    fixture.client.listThreads.mockImplementation(async () => [
+      { ...raw("backfill-1", wt, 1_000), linkedDirectories: [{ id: wt, kind: "local", label: "repo", path: wt }] },
+    ]);
+    fixture.client.readArchiveCleanupThreadSummary.mockImplementation(async (threadId: string) => {
+      const row = fleet.rows.get(threadId);
+      if (!row) throw new Error(`Thread metadata was not found: ${threadId}`);
+      return { ...row.thread, updatedAt: row.updatedAt, linkedDirectories: [worktree(wt, wt)] };
+    });
+    fixture.client.enrichArchiveCleanupThreads.mockImplementation(async (threads: AppServerThreadSummary[]) =>
+      threads.map((thread) => ({
+        ...thread,
+        linkedDirectories: thread.projectKey === wt ? [worktree(wt, wt)] : thread.linkedDirectories,
+      })),
+    );
+    let releaseEnrich!: () => void;
+    let enteredEnrich!: () => void;
+    const enrichEntered = new Promise<void>((resolve) => { enteredEnrich = resolve; });
+    const enrichGate = new Promise<void>((resolve) => { releaseEnrich = resolve; });
+    (fixture.client as Record<string, unknown>).enrichThreadDirectories = vi.fn(
+      async (threads: AppServerThreadSummary[]) => {
+        enteredEnrich();
+        await enrichGate;
+        return threads.map((thread) => ({
+          ...thread,
+          linkedDirectories: [worktree(wt, wt)],
+        }));
+      },
+    );
+    const directoryService = registryModules(fixture.registry).threadDirectoryService;
+    const replaceSpy = vi.spyOn(directoryService, "replaceWorkspaceLinkedDirectory");
+    const completions = new Map<string, CompletionRecord>();
+    fixture.registry.onEvent((event: AgentEvent) => {
+      if (event.notification.method !== "thread/archiveCleanup/completed") return;
+      const params = event.notification.params as CompletionRecord;
+      completions.set(params.threadId, params);
+    });
+    try {
+      const listPromise = fixture.registry.listThreads({
+        backend: "codex",
+        archived: false,
+        callerReason: "directory-relationship-reconcile",
+        enrichDirectories: false,
+        forceRefresh: true,
+      });
+      await enrichEntered;
+      await fixture.registry.archiveThread({
+        backend: "codex",
+        threadId: "backfill-1",
+        backgroundCleanup: true,
+      });
+      releaseEnrich();
+      await listPromise;
+      for (let guard = 0; guard < 200 && !completions.has("backfill-1"); guard += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
+      }
+      expect(replaceSpy).not.toHaveBeenCalled();
+      const result = completions.get("backfill-1");
+      expect(result?.error).toBeUndefined();
+      expect(result?.cleanup[0]?.skippedReason).toBeUndefined();
+      expect(result?.cleanup[0]?.removedWorktree).toBe(true);
+      expect(fsModel.removed.has(wt)).toBe(true);
+    } finally {
+      await fixture.registry.close();
+    }
   });
 
   // Large-batch overflow regression (> ARCHIVE_CLEANUP_QUEUE_LIMIT = 256): mirrors bulk Archive
@@ -511,8 +747,13 @@ describe("bulk archive background cleanup with overlapping active listings", () 
   });
 
   it("property: bulk background archive cleanups never misclassify still-archived threads as active under interleaved listings and restores", async () => {
-    await fc.assert(fc.asyncProperty(scenarioArb, replay), {
-      numRuns: Number(process.env.MBT_RUNS ?? 5),
-    });
+    await fc.assert(
+      fc.asyncProperty(scenarioArb, async (scenario) => {
+        await replay(scenario);
+      }),
+      {
+        numRuns: Number(process.env.MBT_RUNS ?? 5),
+      },
+    );
   });
 });
