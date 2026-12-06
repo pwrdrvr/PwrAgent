@@ -1373,6 +1373,51 @@ export class AutomaticCommandTokenMiser {
     await this.disposeSlot(key, slot, true);
   }
 
+  hasActiveSlot(
+    backend: AutomaticCommandBackend,
+    threadId: string,
+    toolUseId: string,
+  ): boolean {
+    const slot = this.slots.get(this.slotKey(backend, threadId, toolUseId));
+    return Boolean(slot && !slot.confirming);
+  }
+
+  hasTurnWork(
+    backend: AutomaticCommandBackend,
+    threadId: string,
+    turnId?: string,
+  ): boolean {
+    for (const entry of this.inFlightPostToolUse) {
+      if (
+        entry.backend === backend
+        && entry.threadId === threadId
+        && (turnId === undefined || entry.turnId === turnId)
+      ) {
+        return true;
+      }
+    }
+    for (const slot of this.slots.values()) {
+      if (
+        !slot.confirming
+        && slot.backend === backend
+        && slot.threadId === threadId
+        && (turnId === undefined || slot.turnId === turnId)
+      ) {
+        return true;
+      }
+    }
+    for (const remembered of this.rememberedOriginalCommands.values()) {
+      if (
+        remembered.backend === backend
+        && remembered.threadId === threadId
+        && (turnId === undefined || remembered.turnId === turnId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async endTurn(
     backend: AutomaticCommandBackend,
     threadId: string,
