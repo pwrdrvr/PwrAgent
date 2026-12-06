@@ -4,10 +4,12 @@ import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "./git-executable";
 import { inspectMaintenanceWorkspaceWithGit } from "./thread-maintenance-workspace";
 import { WORKSPACE_KEEP_REASONS } from "./thread-archive-sweeper";
+import { missingWorktreeRepository } from "./worktree-archive-service";
 import { readWorktreeLockHolder } from "./worktree-volume-lock";
 
 export const HIBERNATION_WORKSPACE_KEEP_REASONS = {
   missing: "Checkout missing",
+  repositoryGone: "Repository no longer exists",
   notGit: "Not a Git checkout",
   primary: "Main checkout",
   overLimit: "Changes over the snapshot limit",
@@ -62,6 +64,10 @@ export async function inspectHibernationWorkspace(
   cwd: string,
   options: { signal: AbortSignal; limitBytes: number; removeRebuildableOutput: boolean },
 ): Promise<HibernationWorkspaceInspection> {
+  options.signal.throwIfAborted();
+  // The remaining files may be the only copy. Recheck every pass so that
+  // restoring the repository makes the checkout inspectable again.
+  if (await missingWorktreeRepository(cwd)) return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.repositoryGone };
   const inspected = await inspectMaintenanceWorkspaceWithGit(cwd, {
     signal: options.signal,
     limitBytes: options.limitBytes,

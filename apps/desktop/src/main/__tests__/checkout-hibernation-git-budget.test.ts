@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -8,6 +8,7 @@ import * as gitExecutable from "../app-server/git-executable";
 import { HIBERNATION_WORKSPACE_KEEP_REASONS, inspectHibernationWorkspace } from "../app-server/checkout-hibernation-workspace";
 import { SnapshotTreeMismatchError, WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { inspectRegisterableWorktree } from "../app-server/worktree-maintenance-registration";
+import { inspectMaintenanceWorkspace } from "../app-server/thread-maintenance-workspace";
 
 const execute = promisify(execFile);
 const roots: string[] = [];
@@ -41,6 +42,40 @@ async function createRepo() {
 }
 
 describe("checkout hibernation Git read budgets and real-Git oracles", () => {
+  it("keeps a checkout without probing Git while its repository is away and inspects it again when it returns", async () => {
+    const { root, repo } = await createRepo();
+    const checkout = path.join(root, "checkout");
+    await rawGit(repo, ["worktree", "add", "--detach", checkout]);
+    const options = { signal: new AbortController().signal, limitBytes: 1024, removeRebuildableOutput: true };
+    const note = path.join(checkout, "notes.txt");
+    await writeFile(note, "pending work\n");
+    const spy = vi.spyOn(gitExecutable, "runGitCommand");
+    const away = path.join(root, "moved-repository");
+    await rename(repo, away);
+    expect(await inspectHibernationWorkspace(checkout, options)).toEqual({ keep: "Repository no longer exists" });
+    expect(spy).not.toHaveBeenCalled();
+    expect(await readFile(note, "utf8")).toBe("pending work\n");
+    await expect(inspectMaintenanceWorkspace(checkout, { ...options, rebuildableOutputIsClean: true }))
+      .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("fatal:") });
+    await rename(away, repo);
+    expect(await inspectHibernationWorkspace(checkout, options)).toEqual({ files: 1, bytes: 13 });
+  });
+
+  it("reports a broken worktree registration under a live repository", async () => {
+    const { root, repo } = await createRepo();
+    const checkout = path.join(root, "checkout");
+    await rawGit(repo, ["worktree", "add", "--detach", checkout]);
+    const admin = await rawGit(checkout, ["rev-parse", "--absolute-git-dir"]);
+    await rename(admin, path.join(root, "moved-registration"));
+    const options = { signal: new AbortController().signal, limitBytes: 1024, removeRebuildableOutput: true };
+    await expect(inspectHibernationWorkspace(checkout, options))
+      .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("fatal:") });
+    // A gitdir line embedded in a malformed file proves nothing about the repository.
+    await writeFile(path.join(checkout, ".git"), `invalid\ngitdir: ${path.join(root, "gone")}\n`);
+    await expect(inspectHibernationWorkspace(checkout, options))
+      .rejects.toMatchObject({ code: 128, stderr: expect.stringContaining("invalid gitfile format") });
+  });
+
   it("inspectRegisterableWorktree uses one rev-parse and zero worktree-list calls as sibling worktrees grow", async () => {
     const { root, repo } = await createRepo();
     const checkouts: string[] = [];
