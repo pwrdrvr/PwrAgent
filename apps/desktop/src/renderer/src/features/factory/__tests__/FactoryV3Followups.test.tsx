@@ -939,4 +939,45 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     renderBar({ include: [], exclude: [tracked.key] });
     expect(screen.getByRole("button", { name: "Clear project selection" })).toBeVisible();
   });
+
+  it("names every tracked row by its visible text first, in every filter state (WCAG 2.5.3)", () => {
+    const project = (name: string): FactoryProjectOption => ({
+      key: `directory:/example/${name}`, label: name, path: `/example/${name}`, tracked: true,
+    });
+    const projects = ["aster", "birch", "cedar", "juniper"].map(project);
+    render(
+      <FactoryViewBar
+        scope="all"
+        scopeFilter={{ include: [projects[0]!.key], exclude: [projects[1]!.key] }}
+        projects={projects}
+        projectItemCounts={new Map([[projects[0]!.key, 1], [projects[1]!.key, 3]])}
+        projectReadErrors={new Map([[projects[2]!.key, "GitHub rate limit"]])}
+        totalItemCount={4}
+        scopeOpen
+        onToggleScopeMenu={vi.fn()}
+        onSelectScope={vi.fn()}
+        onCycleScopeProject={vi.fn()}
+        homeView="queue"
+        onSelectHomeView={vi.fn()}
+        queueCount={0}
+        backlogCount={0}
+        boardViewMode="kanban"
+        onSelectBoardViewMode={vi.fn()}
+        busy={false}
+        online
+        onRefresh={vi.fn()}
+        onOpenShortcuts={vi.fn()}
+      />,
+    );
+
+    const rows = [...screen.getByTestId("factory-scope-list").querySelectorAll<HTMLElement>("[data-scope-filter-state]")];
+    expect(rows.map((row) => row.dataset.scopeFilterState).sort()).toEqual(["exclude", "include", "neutral", "neutral"]);
+    for (const row of rows) {
+      // What a speech-input user reads off the row: its text, minus decorative marks.
+      const shown = row.cloneNode(true) as HTMLElement;
+      for (const hidden of shown.querySelectorAll("[aria-hidden='true']")) hidden.remove();
+      const visibleText = (shown.textContent ?? "").replace(/\s+/g, " ").trim();
+      expect(row.getAttribute("aria-label")?.startsWith(`${visibleText},`)).toBe(true);
+    }
+  });
 });
