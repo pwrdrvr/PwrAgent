@@ -835,6 +835,80 @@ test("a measured transcript keeps the reading line and bottom-follow through dis
   await expect.poll(distance).toBeLessThanOrEqual(1);
 });
 
+test("command card disclosure controls keep their position when lazy fonts finish loading", async ({ page }) => {
+  let releaseFonts!: () => void;
+  const fontsGate = new Promise<void>((resolve) => {
+    releaseFonts = resolve;
+  });
+  let gatedRequests = 0;
+  await page.route("**/*.woff2", async (route) => {
+    const url = route.request().url();
+    if (url.includes("geist-mono") || url.includes("geist-sans-latin-700")) {
+      gatedRequests += 1;
+      await fontsGate;
+    }
+    await route.continue();
+  });
+
+  await open(page);
+  try {
+    await page.evaluate(() => window.transcriptLayout.renderEntries([
+      {
+        type: "activity", id: "cmd-bare", summary: "Ran verification", status: "completed",
+        details: [{ kind: "command", id: "c1", label: "Ran verification",
+          command: { displayCommand: "verify", output: "result\n".repeat(35) } }],
+      },
+      {
+        type: "activity", id: "cmd-meta", summary: "Ran build", status: "completed",
+        details: [{ kind: "command", id: "c2", label: "Ran build",
+          command: { displayCommand: "pnpm build", cwd: "/repo/apps/desktop", exitCode: 0, output: "line\n".repeat(35) } }],
+      },
+    ], { height: 720 }));
+    // Settle the base sans face before opening command cards so only the gated
+    // command-card fonts can swap between `before` and `after`.
+    await page.evaluate(async () => {
+      await document.fonts.load('400 11px "Geist Sans"');
+      await document.fonts.ready;
+    });
+
+    const list = page.locator(".transcript-list__items");
+    for (const name of ["Ran verification", "Ran build"]) {
+      await list.getByRole("button", { name }).click();
+    }
+    const showMoreButtons = list.getByRole("button", { name: /Show \d+ more lines/ });
+    await expect(showMoreButtons).toHaveCount(2);
+    await expect.poll(() => gatedRequests).toBeGreaterThan(0);
+
+    const measure = () => list.evaluate((root) => ({
+      metas: Array.from(root.querySelectorAll(".transcript-command__meta"), (el) => {
+        const rect = el.getBoundingClientRect();
+        return { top: rect.top, height: rect.height };
+      }),
+      toggles: Array.from(root.querySelectorAll(".transcript-command__toggle"), (el) => {
+        const rect = el.getBoundingClientRect();
+        return { top: rect.top, left: rect.left, width: rect.width, height: rect.height };
+      }),
+    }));
+
+    const before = await measure();
+
+    releaseFonts();
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const monoLoaded = await page.evaluate(() =>
+      Array.from(document.fonts).some((font) => font.family.includes("Geist Mono") && font.status === "loaded"),
+    );
+    expect(monoLoaded).toBe(true);
+
+    const after = await measure();
+    expect(after).toEqual(before);
+  } finally {
+    releaseFonts();
+  }
+});
+
 test("live appends keep an open table viewer's source row mounted", async ({ page }) => {
   await open(page);
   await page.evaluate(() => window.transcriptLayout.renderEntries([
