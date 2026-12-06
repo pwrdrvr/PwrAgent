@@ -15,6 +15,8 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { OPENAI_DECISIONS_MODEL, OPENAI_DECISIONS_ORIGIN, openAIDecisionSafetyMaterial } from "@pwragent/shared/openai-decisions";
 import { codexModelProviderAccountKey, usageAccountKey } from "../usage-account-identity";
 import { ClaudeBackend } from "../claude/claude-backend";
+import { claudeTokenMiserHooks } from "../claude/claude-token-miser-hooks";
+import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
 import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-store";
@@ -27,7 +29,8 @@ import * as settingsOwner from "../settings/desktop-settings-singleton";
 import * as ownerHost from "../owner-host";
 import { resolveActiveProfileName } from "../profile";
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtempSync, rmSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +43,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TokenMiserCodeModeObservation, TokenMiserObjectMetadata } from "../token-miser/token-miser-types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fc from "fast-check";
 import { DesktopBackendRegistry, disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import * as navigationQuerySource from "../app-server/navigation-query-source";
 import { createLocalThreadFamilyPricingReader } from "../app-server/thread-family-pricing-source";
@@ -2331,6 +2335,333 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const codexLiveCards = registry.listLiveTokenMiserSubAgents(sharedThreadId, "codex");
     expect(agLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${agEntry.objectId}`]);
     expect(codexLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${codexEntry.objectId}`]);
+  });
+
+  it("tracks Claude live context-window replays, compaction resets, and retrieval context tokens", async () => {
+    const tokenMiserStore = new TokenMiserStore(path.join(directory, "claude-replay-objects"));
+    Object.assign(registry, { tokenMiserStore });
+    const ledger = registryModules(registry).threadUsageLedger as unknown as {
+      observeAcpContextWindow(event: AgentEvent): void;
+      recordTokenMiserParentModelRequest(event: AgentEvent): Promise<void>;
+    };
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.integer({ min: 500, max: 10_000 }), { minLength: 3, maxLength: 7 }),
+        async (deltas) => {
+          const threadId = `claude-replay-${randomUUID()}`;
+          const gate = await tokenMiserStore.store({
+            backend: "claude",
+            baselineCharacters: 18_000,
+            baselineParentTokenCap: 7_500,
+            objectId: randomUUID(),
+            output: "c".repeat(18_000),
+            parentModel: "claude-opus-5-5",
+            replacementCharacters: 1_200,
+            summary: { summary: "Claude gate.", usefulDetails: [] },
+            threadId,
+            toolName: "Bash",
+            toolUseId: "toolu_1",
+            turnId: "turn-1",
+          });
+
+          let used = 20_000;
+          for (const delta of deltas) {
+            used += delta;
+            const event: AgentEvent = {
+              backend: "claude",
+              notification: {
+                method: "thread/contextWindow/updated",
+                params: {
+                  threadId,
+                  turnId: "turn-1",
+                  usedTokens: used,
+                  modelContextWindow: 1_000_000,
+                },
+              },
+            };
+            ledger.observeAcpContextWindow(event);
+            await ledger.recordTokenMiserParentModelRequest(event);
+          }
+
+          await tokenMiserStore.flushThread(threadId);
+          const updated = await tokenMiserStore.readMetadata(gate.objectId);
+          // First two observations warm up the gate; every subsequent strictly increasing observation counts as 1 replay.
+          expect(updated?.parentRequestsObservedAfterGate).toBe(deltas.length);
+          expect(updated?.cachedReplayCount).toBe(deltas.length - 2);
+
+          // Verify observeAcpContextWindow populated Claude parentContextTokens for retrieval round-trip accounting.
+          expect(await tokenMiserStore.confirmDirectRetrieval({
+            objectId: gate.objectId,
+            threadId,
+            backend: "claude",
+            bytes: 512,
+          })).toBe(true);
+          const afterRetrieval = await tokenMiserStore.readMetadata(gate.objectId);
+          expect(afterRetrieval?.retrievalRequestCachedTokens).toBe(used);
+          expect(afterRetrieval?.retrievalRequestUncachedTokens).toBe(
+            Math.max(1_000, Math.round(used * 0.05)),
+          );
+
+          // A >50% context drop (compaction) stops replay tracking on the older gate.
+          const compactedEvent: AgentEvent = {
+            backend: "claude",
+            notification: {
+              method: "thread/contextWindow/updated",
+              params: {
+                threadId,
+                turnId: "turn-2",
+                usedTokens: Math.floor(used / 4),
+                modelContextWindow: 1_000_000,
+              },
+            },
+          };
+          ledger.observeAcpContextWindow(compactedEvent);
+          await ledger.recordTokenMiserParentModelRequest(compactedEvent);
+          await tokenMiserStore.flushThread(threadId);
+          const stopped = await tokenMiserStore.readMetadata(gate.objectId);
+          expect(stopped?.replayTrackingStoppedAt).toEqual(expect.any(Number));
+          expect(stopped?.cachedReplayCount).toBe(deltas.length - 2);
+        },
+      ),
+      { numRuns: 5 },
+    );
+  });
+
+  it("resolves Claude Turn-1 live parent model and SDK catalog aliases for Token Miser pricing", async () => {
+    const ledger = registryModules(registry).threadUsageLedger;
+    const claudeBackend = (registry as unknown as {
+      claudeBackend: {
+        sessions: Map<string, { config: { model?: string }; session: { thread: { model?: string } } }>;
+        sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
+      };
+    }).claudeBackend;
+
+    claudeBackend.sdkCatalogResolutions = new Map([
+      ["default", "claude-opus-5-5[1m]"],
+      ["opus", "claude-opus-5-5"],
+      ["opus[1m]", "claude-opus-5-5[1m]"],
+    ]);
+    claudeBackend.sessions.set("claude-turn-1", {
+      config: { model: "opus[1m]" },
+      session: { thread: { model: "opus[1m]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-200k", {
+      config: { model: "opus[200k]" },
+      session: { thread: { model: "opus[200k]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-concrete-200k", {
+      config: { model: "claude-opus-5-5[200k]" },
+      session: { thread: { model: "claude-opus-5-5[200k]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-default", {
+      config: {},
+      session: { thread: {} },
+    });
+
+    try {
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-1", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-200k", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-concrete-200k", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-default", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+    } finally {
+      claudeBackend.sessions.delete("claude-turn-1");
+      claudeBackend.sessions.delete("claude-turn-200k");
+      claudeBackend.sessions.delete("claude-turn-concrete-200k");
+      claudeBackend.sessions.delete("claude-turn-default");
+    }
+
+    // Once a usage row exists with a raw alias like "opus", resolve it to the canonical model id.
+    await store.upsertThreadUsageLine({
+      line: {
+        backend: "claude",
+        createdAt: Date.now(),
+        currency: "USD",
+        inputTokens: 1_000,
+        cachedInputTokens: 500,
+        uncachedInputTokens: 500,
+        outputTokens: 100,
+        reasoningOutputTokens: 0,
+        totalTokens: 1_100,
+        model: "opus",
+        priceStatus: "priced",
+        provider: "anthropic",
+        scope: "turn",
+        source: "live",
+        status: "finalized",
+        threadId: "claude-turn-2",
+        turnId: "t1",
+        totalCostMicros: 10_000,
+        uncachedInputCostMicros: 5_000,
+        cachedInputCostMicros: 2_000,
+        outputCostMicros: 3_000,
+        usageLineId: "claude-turn-2:t1:live",
+      },
+    });
+    const turn2 = await ledger.resolveTokenMiserParentModel("claude-turn-2", "claude");
+    expect(turn2?.model).toBe("claude-opus-5-5");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "replays a realistic multi-step Claude Turn-1 fixture with Bash, Glob, contextWindow replays, and positive USD savings",
+    async () => {
+    const tokenMiserStore = new TokenMiserStore(path.join(directory, "claude-fixture-objects"));
+    Object.assign(registry, { tokenMiserStore });
+    const ledger = registryModules(registry).threadUsageLedger as unknown as {
+      observeAcpContextWindow(event: AgentEvent): void;
+      recordTokenMiserParentModelRequest(event: AgentEvent): Promise<void>;
+      resolveTokenMiserParentModel(threadId: string, backend: "claude"): Promise<{ model?: string; serviceTier?: string } | undefined>;
+      withTokenMiserAccounting(params: {
+        backend: "claude";
+        threadId: string;
+        accounting: ThreadToolAccounting;
+      }): Promise<ThreadToolAccounting>;
+    };
+    const claudeBackend = (registry as unknown as {
+      claudeBackend: {
+        sessions: Map<string, { config: { model?: string }; session: { thread: { model?: string } } }>;
+        sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
+      };
+    }).claudeBackend;
+    const threadId = `claude-fixture-${randomUUID()}`;
+    const turnId = "turn-claude-1";
+    claudeBackend.sdkCatalogResolutions = new Map([["opus[1m]", "claude-opus-5-5[1m]"]]);
+    claudeBackend.sessions.set(threadId, {
+      config: { model: "opus[1m]" },
+      session: { thread: { model: "opus[1m]" } },
+    });
+
+    const reducer = new AutomaticCommandTokenMiser({
+      store: tokenMiserStore,
+      isEnabledForThread: async () => true,
+      resolveParentModel: (backend, tid) => ledger.resolveTokenMiserParentModel(tid, backend as "claude"),
+    });
+    const hooks = claudeTokenMiserHooks({
+      prepareBashCommand: (req) => reducer.prepareCommand({
+        backend: "claude",
+        threadId,
+        turnId,
+        toolName: "Bash",
+        ...req,
+      }),
+      confirmBashCompletion: async (req) => {
+        await reducer.confirmToolCompletion({
+          backend: "claude",
+          threadId,
+          ...req,
+        });
+      },
+      reducePostToolUseOutput: (req) => reducer.reducePostToolUseOutput({
+        backend: "claude",
+        threadId,
+        turnId,
+        ...req,
+      }),
+    });
+
+    try {
+      tokenMiserStore.startTurn(threadId, turnId, "claude");
+      // 1. Run a realistic noisy Bash command (>18 KB) via Claude PreToolUse + POSIX shell + PostToolUse.
+      const noisyPath = path.join(directory, "noisy.log");
+      const noisyBody = `${"INFO build step ok padding 0123456789abcdef0123456789\n".repeat(360)}FAIL src/price.test.mjs expected 76.29 got 76.28\n`;
+      await fs.writeFile(noisyPath, noisyBody, "utf8");
+      const preHook = hooks.PreToolUse![0]!.hooks[0]!;
+      const postHook = hooks.PostToolUse![0]!.hooks[0]!;
+      const preOut = await preHook(
+        {
+          hook_event_name: "PreToolUse",
+          tool_name: "Bash",
+          tool_use_id: "toolu_bash_1",
+          tool_input: { command: `sh -c 'cat "$1"' -- '${noisyPath}'` },
+          session_id: "sess-claude",
+          transcript_path: "/tmp/t.jsonl",
+          cwd: directory,
+        } as never,
+        "toolu_bash_1",
+        { signal: new AbortController().signal },
+      );
+      const wrapped = (preOut as { hookSpecificOutput?: { updatedInput?: { command?: string } } })
+        .hookSpecificOutput?.updatedInput?.command;
+      expect(wrapped).toBeDefined();
+      const { stdout } = await promisify(execFile)("/bin/sh", ["-c", wrapped!], { encoding: "utf8" });
+      expect(stdout).toContain("Output reference:");
+      expect(stdout).toContain("FAIL src/price.test.mjs expected 76.29 got 76.28");
+      await postHook(
+        {
+          hook_event_name: "PostToolUse",
+          tool_name: "Bash",
+          tool_use_id: "toolu_bash_1",
+          tool_input: { command: wrapped },
+          tool_response: { stdout, stderr: "" },
+          session_id: "sess-claude",
+          transcript_path: "/tmp/t.jsonl",
+          cwd: directory,
+        } as never,
+        "toolu_bash_1",
+        { signal: new AbortController().signal },
+      );
+
+      // 2. Also run an oversized Glob filenames[] result in the same turn.
+      const filenames = Array.from(
+        { length: 220 },
+        (_, idx) => `apps/desktop/src/main/feature-${idx}/module_${idx}.ts`,
+      );
+      const globOut = await postHook(
+        {
+          hook_event_name: "PostToolUse",
+          tool_name: "Glob",
+          tool_use_id: "toolu_glob_1",
+          tool_input: { pattern: "**/*.ts", path: "apps/desktop" },
+          tool_response: { durationMs: 10, numFiles: filenames.length, filenames, truncated: false },
+          session_id: "sess-claude",
+          transcript_path: "/tmp/t.jsonl",
+          cwd: directory,
+        } as never,
+        "toolu_glob_1",
+        { signal: new AbortController().signal },
+      );
+      expect((globOut as { hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[] } } })
+        .hookSpecificOutput?.updatedToolOutput?.filenames?.[0]).toContain("Output reference:");
+
+      // 3. Emit 5 live Claude context-window updates (2 warm-up + 3 counted cached replays).
+      for (const usedTokens of [25_000, 32_000, 41_000, 50_000, 62_000]) {
+        const event: AgentEvent = {
+          backend: "claude",
+          notification: {
+            method: "thread/contextWindow/updated",
+            params: { threadId, turnId, usedTokens, modelContextWindow: 1_000_000 },
+          },
+        };
+        ledger.observeAcpContextWindow(event);
+        await ledger.recordTokenMiserParentModelRequest(event);
+      }
+      await tokenMiserStore.flushThread(threadId);
+
+      // 4. Verify Token Miser accounting reports both interceptions, live cached replays, and positive USD savings.
+      const entries = await tokenMiserStore.listMetadata(threadId);
+      expect(entries).toHaveLength(2);
+      for (const entry of entries) {
+        expect(entry.parentModel).toBe("claude-opus-5-5");
+        expect(entry.cachedReplayCount).toBe(3);
+      }
+      const accounting = await ledger.withTokenMiserAccounting({
+        backend: "claude",
+        threadId,
+        accounting: await store.readThreadToolAccounting({ backend: "claude", threadId }),
+      });
+      expect(accounting.tokenMiser?.interceptionCount).toBe(2);
+      expect(accounting.tokenMiser?.cachedReplayCount).toBe(6);
+      expect(accounting.tokenMiser?.savings?.pricedGateCount).toBe(2);
+      expect(accounting.tokenMiser?.savings?.directlyObservedReplayCount).toBe(6);
+      expect(accounting.tokenMiser?.savings?.savingsMicros ?? 0).toBeGreaterThan(0);
+    } finally {
+      await reducer.close();
+      claudeBackend.sessions.delete(threadId);
+    }
   });
 });
 

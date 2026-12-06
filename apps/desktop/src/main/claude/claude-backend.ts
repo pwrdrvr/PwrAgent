@@ -1322,6 +1322,48 @@ export class ClaudeBackend {
     return this.sessions.get(threadId)?.config.permissionMode;
   }
 
+  /** Resolve a Claude model alias (such as `opus`, `opus[1m]`, or `opus[200k]`) via the live SDK catalog. */
+  resolveKnownModel(model: string | undefined): string | undefined {
+    const trimmed = model?.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.includes(",")) {
+      const resolvedParts = trimmed
+        .split(",")
+        .map((part) => this.resolveKnownModel(part))
+        .filter((part): part is string => Boolean(part));
+      return resolvedParts.length > 0 ? resolvedParts.join(", ") : undefined;
+    }
+    let current = trimmed;
+    const visited = new Set<string>();
+    while (visited.size < 8) {
+      const normalized = current.trim();
+      if (!normalized) return undefined;
+      const lower = normalized.toLowerCase();
+      if (visited.has(lower)) break;
+      visited.add(lower);
+      const bare = normalized.replace(/\[(?:1m|200k)\]$/i, "").trim();
+      const next = this.sdkCatalogResolutions?.get(lower)
+        ?? (bare ? this.sdkCatalogResolutions?.get(bare.toLowerCase()) : undefined);
+      const nextTrimmed = next?.trim();
+      if (!nextTrimmed || visited.has(nextTrimmed.toLowerCase())) {
+        current = nextTrimmed || normalized;
+        break;
+      }
+      current = nextTrimmed;
+    }
+    const finalModel = current.replace(/\[(?:1m|200k)\]$/i, "").trim();
+    if (!finalModel || finalModel.toLowerCase() === "default") return undefined;
+    return finalModel;
+  }
+
+  /** The resolved model for an active Claude session, used before its first usage row lands. */
+  liveResolvedModel(threadId: string): string | undefined {
+    const live = this.sessions.get(threadId);
+    if (!live) return undefined;
+    const explicit = live.config.model ?? live.session.thread.model;
+    return this.resolveKnownModel(explicit?.trim() || "default");
+  }
+
   /** See `ClaudeSessionStore.changeToken`. */
   async archiveCleanupChangeToken(): Promise<string> {
     return await this.store.changeToken();

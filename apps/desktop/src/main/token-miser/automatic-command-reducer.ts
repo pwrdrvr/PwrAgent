@@ -15,6 +15,8 @@ import {
 } from "./token-miser-output-cache.js";
 import {
   AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+  AUTOMATIC_HELPER_TIMEOUT_MS,
+  GATE_TIMEOUT_MS,
   type BoundedCommandHelper,
 } from "./bounded-command-helper.js";
 import type { TokenMiserStagedObject, TokenMiserStore } from "./token-miser-store.js";
@@ -34,7 +36,13 @@ export const AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES = 10_240;
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
 const DEFAULT_SLOT_TTL_MS = 2 * 60 * 60_000; // 2 hours: never unlink files under live long-running commands
-const DEFAULT_MAX_WAIT_ITERATIONS = 640; // 640 * 25ms = 16s fail-open ceiling (covers 3s decision + 10s helper)
+const WRAPPER_POLL_INTERVAL_MS = 25;
+const WRAPPER_WAIT_HEADROOM_MS = 3_000;
+// Fail-open ceiling: covers decision gate + automatic helper + headroom (3s + 30s + 3s = 36s).
+export const DEFAULT_MAX_WAIT_ITERATIONS = Math.ceil(
+  (GATE_TIMEOUT_MS + AUTOMATIC_HELPER_TIMEOUT_MS + WRAPPER_WAIT_HEADROOM_MS)
+  / WRAPPER_POLL_INTERVAL_MS,
+);
 const DEFAULT_DIGEST_TARGET_BYTES = 2_400;
 const OVER_CAP_DIGEST_TARGET_BYTES = 3_200;
 const MIN_NET_SAVINGS_BYTES = 1_536;
