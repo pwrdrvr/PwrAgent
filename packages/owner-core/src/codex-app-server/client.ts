@@ -9270,19 +9270,22 @@ export class CodexAppServerClient {
         this.takeGuardianDenialLimitMessage(method, params),
       );
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
-      if (helperThreadId && this.retiredHelperThreadIds.has(helperThreadId)) {
-        if (method === "thread/closed") {
-          this.subscribedThreads.delete(helperThreadId);
-          this.keptSubAgentThreads.delete(helperThreadId);
-        }
-        return;
-      }
       if (helperThreadId && this.helperThreadIds.has(helperThreadId)) {
         if (method === "thread/closed") {
           this.subscribedThreads.delete(helperThreadId);
           this.keptSubAgentThreads.delete(helperThreadId);
         }
         this.handleHelperThreadNotification(normalized.method, normalized);
+        if (isLiveTurnActivityMethod(method, normalized.method)) {
+          this.noteLiveTurnActivity();
+        }
+        return;
+      }
+      if (helperThreadId && this.retiredHelperThreadIds.has(helperThreadId)) {
+        if (method === "thread/closed") {
+          this.subscribedThreads.delete(helperThreadId);
+          this.keptSubAgentThreads.delete(helperThreadId);
+        }
         if (isLiveTurnActivityMethod(method, normalized.method)) {
           this.noteLiveTurnActivity();
         }
@@ -13831,7 +13834,10 @@ export class CodexAppServerClient {
       threadId = extractThreadIdFromValue(result);
       // Own notifications before instruction validation and MCP attestation
       // await further RPCs. Tool handlers still require successful attestation.
-      if (threadId) this.helperThreadIds.add(threadId);
+      if (threadId) {
+        this.retiredHelperThreadIds.delete(threadId);
+        this.helperThreadIds.add(threadId);
+      }
       return result;
     } finally {
       resolveStarted(threadId);

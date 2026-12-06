@@ -470,4 +470,168 @@ describe("Codex notification recognition and helper-thread isolation", () => {
       { numRuns: 15 },
     );
   });
+
+  it("wakes live-turn activity waiters on retired helper terminal notifications without leaking or invalidating listings", async () => {
+    const helperThreadId = "01a24b78-5d54-78a1-a2fd-b5b5ff5e3c5f";
+    const { client, notifications, emitServerMessage, flush } = createFakeCodexClient(
+      (method) => {
+        switch (method) {
+          case "model/list":
+            return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
+          case "account/read":
+            return { account: { email: "test@example.com" } };
+          case "config/read":
+            return { config: { mcp_servers: {} } };
+          case "thread/start":
+            return { thread: { id: helperThreadId, cwd: "/tmp/helper" }, instructionSources: [] };
+          case "mcpServerStatus/list":
+            return { data: [], nextCursor: null };
+          case "turn/start":
+            return {
+              turn: {
+                id: "turn-helper-1",
+                items: [{ type: "agentMessage", text: JSON.stringify({ summary: "ok" }) }],
+              },
+            };
+          case "thread/unsubscribe":
+            return {};
+          default:
+            return {};
+        }
+      },
+    );
+
+    try {
+      const result = await client.generateStructuredObject({
+        helper: "token_miser_focused_summaries",
+        model: "gpt-5.4-mini",
+        prompt: "Summarize output.",
+        schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
+        isMatch: (value): value is Record<string, unknown> =>
+          typeof value === "object" && value !== null && "summary" in value,
+      });
+      expect(result.status).toBe("ok");
+
+      const internals = client as unknown as {
+        liveTurnActivitySequence: number;
+        activeThreadListingGeneration: number;
+        waitForLiveTurnActivity: (sinceSequence: number) => Promise<void>;
+      };
+      const listingGenBefore = internals.activeThreadListingGeneration;
+
+      const seqBeforeNotLoaded = internals.liveTurnActivitySequence;
+      let wokeOnNotLoaded = false;
+      const waitNotLoaded = internals.waitForLiveTurnActivity(seqBeforeNotLoaded).then(() => {
+        wokeOnNotLoaded = true;
+      });
+      emitServerMessage({
+        jsonrpc: "2.0",
+        method: "thread/status/changed",
+        params: { threadId: helperThreadId, status: { type: "notLoaded" } },
+      });
+      await flush();
+      expect(wokeOnNotLoaded).toBe(true);
+      await waitNotLoaded;
+      expect(internals.liveTurnActivitySequence).toBeGreaterThan(seqBeforeNotLoaded);
+
+      const seqBeforeClosed = internals.liveTurnActivitySequence;
+      let wokeOnClosed = false;
+      const waitClosed = internals.waitForLiveTurnActivity(seqBeforeClosed).then(() => {
+        wokeOnClosed = true;
+      });
+      emitServerMessage({
+        jsonrpc: "2.0",
+        method: "thread/closed",
+        params: { threadId: helperThreadId },
+      });
+      await flush();
+      expect(wokeOnClosed).toBe(true);
+      await waitClosed;
+      expect(internals.liveTurnActivitySequence).toBeGreaterThan(seqBeforeClosed);
+
+      expect(internals.activeThreadListingGeneration).toBe(listingGenBefore);
+      expect(notifications).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("prioritizes an active helper thread when a previously retired helper thread ID is reused", async () => {
+    const reusedThreadId = "helper-thread-reused";
+    let turnNumber = 0;
+
+    const fake = createFakeCodexClient(
+      (method) => {
+        switch (method) {
+          case "model/list":
+            return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
+          case "account/read":
+            return { account: { email: "test@example.com" } };
+          case "config/read":
+            return { config: { mcp_servers: {} } };
+          case "thread/start":
+            return { thread: { id: reusedThreadId, cwd: "/tmp/helper" }, instructionSources: [] };
+          case "mcpServerStatus/list":
+            return { data: [], nextCursor: null };
+          case "turn/start": {
+            turnNumber += 1;
+            const turnId = `turn-reused-${turnNumber}`;
+            const label = `answer-${turnNumber}`;
+            queueMicrotask(() => {
+              fake.emitServerMessage({
+                jsonrpc: "2.0",
+                method: "item/completed",
+                params: {
+                  threadId: reusedThreadId,
+                  turnId,
+                  item: { id: `item-${turnNumber}`, type: "agentMessage", text: JSON.stringify({ title: label }) },
+                },
+              });
+              fake.emitServerMessage({
+                jsonrpc: "2.0",
+                method: "turn/completed",
+                params: {
+                  threadId: reusedThreadId,
+                  turn: { id: turnId, status: "completed", items: [] },
+                },
+              });
+            });
+            return { turn: { id: turnId } };
+          }
+          case "thread/unsubscribe":
+            return {};
+          default:
+            return {};
+        }
+      },
+    );
+    const { client, notifications } = fake;
+
+    try {
+      const first = await client.generateStructuredObject({
+        helper: "thread_titles",
+        model: "gpt-5.4-mini",
+        prompt: "First turn",
+        schema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] },
+        isMatch: (value): value is Record<string, unknown> =>
+          typeof value === "object" && value !== null && "title" in value,
+        turnTimeoutMs: 500,
+      });
+      expect(first).toMatchObject({ status: "ok", object: { title: "answer-1" } });
+
+      const second = await client.generateStructuredObject({
+        helper: "thread_titles",
+        model: "gpt-5.4-mini",
+        prompt: "Second turn on reused id",
+        schema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] },
+        isMatch: (value): value is Record<string, unknown> =>
+          typeof value === "object" && value !== null && "title" in value,
+        turnTimeoutMs: 500,
+      });
+      expect(second).toMatchObject({ status: "ok", object: { title: "answer-2" } });
+      expect(notifications).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
 });
