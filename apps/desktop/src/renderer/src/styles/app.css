@@ -8009,6 +8009,12 @@ button.stack-display__thread,
   color: var(--text-primary);
 }
 
+/* A layer's card sits above the popover, which outranks `.pr-status-card`,
+   so a card placed over the popover when there is no room beside it shows. */
+.pr-status-card.stack-popover__card {
+  z-index: 142;
+}
+
 .stack-popover .stack-display__list {
   max-height: min(55vh, 420px);
   overflow-y: auto;

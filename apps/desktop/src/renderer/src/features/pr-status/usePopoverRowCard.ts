@@ -26,7 +26,7 @@ export type PopoverRowCardControls = {
  * cross into it. A row the pointer crosses while heading for the open card
  * takes the card only once the pointer stops or turns away.
  */
-export function usePopoverRowCard({ popoverRef, livePrs, renderCard, onCardEnter, onCardLeave }: {
+export function usePopoverRowCard({ popoverRef, livePrs, renderCard, onCardEnter, onCardLeave, className = "pr-status-card" }: {
   /** The list the card opens beside. */
   popoverRef: RefObject<HTMLElement | null>;
   /** The list's PRs now, so a status update reaches an open card. */
@@ -37,6 +37,8 @@ export function usePopoverRowCard({ popoverRef, livePrs, renderCard, onCardEnter
   onCardEnter?: () => void;
   /** The pointer left the card, which now closes after the hover grace. */
   onCardLeave?: () => void;
+  /** The card's classes. A list on a higher layer than `.pr-status-card` lifts its card above itself. */
+  className?: string;
 }) {
   const { cancelHoverDismiss: holdCard, dismissAfterGrace: releaseCard } =
     useHoverTransitionGrace(() => hide());
@@ -63,7 +65,7 @@ export function usePopoverRowCard({ popoverRef, livePrs, renderCard, onCardEnter
     tooltipNode,
     getElement,
   } = useViewportTooltip({
-    className: "pr-status-card",
+    className,
     placement: "beside",
     getAnchorRect: (target) =>
       popoverRef.current?.getBoundingClientRect() ?? target.getBoundingClientRect(),

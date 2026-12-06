@@ -97,15 +97,21 @@ function readLayerPr(stack: StackSummary, layer: StackLayer, candidates: readonl
 /**
  * The layer's PR chip, as the `+N PRs` list draws it. It is a pointer
  * shortcut beside the row's button, not a second control: the row's button
- * opens the PR, and resting on the row shows its card.
+ * opens the PR, and resting on the row shows its card. A layer held by a
+ * lower one wears no state of its own, as in the list: the stack's lead
+ * chip speaks for it.
  */
-function LayerChip({ pr }: { pr: PrSummary }) {
-  const presentation = resolvePrChipPresentation(pr);
+function LayerChip({ pr, held, watchingCi }: { pr: PrSummary; held: boolean; watchingCi: boolean }) {
+  const presentation = held ? undefined : resolvePrChipPresentation(pr);
   return (
-    <span aria-hidden="true" className={["pr-chip", "stack-display__chip", ...prChipModifierClasses(presentation)].join(" ")}>
-      <PrChipFace label={prNumberLabel(pr, false)} repoPrefix="" pulse={presentation.hasFailingChecksStillRunning}
-        queueBadge={resolvePrChipQueueBadge(pr)} watchingCi={false} hideDot />
-      {presentation.isDraft ? <PrChipDraftBar /> : null}
+    <span aria-hidden="true" className={[
+      "pr-chip",
+      "stack-display__chip",
+      ...(presentation ? prChipModifierClasses(presentation) : []),
+    ].join(" ")}>
+      <PrChipFace label={prNumberLabel(pr, false)} repoPrefix="" pulse={presentation?.hasFailingChecksStillRunning === true}
+        queueBadge={held ? undefined : resolvePrChipQueueBadge(pr)} watchingCi={!held && watchingCi} hideDot />
+      {presentation?.isDraft ? <PrChipDraftBar /> : null}
     </span>
   );
 }
@@ -116,19 +122,24 @@ function layerStatus(pr: PrSummary | undefined) {
   return knownPrStatus(prStatusLabel(pr));
 }
 
-/** Every layer's PR, as its row shows it. */
-export function stackLayerPrs(stack: StackSummary, thread: NavigationThreadSummary, navigation?: StackNavigation) {
+/** Each layer's PR, and the other thread that holds it, if any, in layer order. */
+function stackLayerRows(stack: StackSummary, thread: NavigationThreadSummary, navigation?: StackNavigation) {
   const thisThreadKey = stackThreadKey(thread);
   return stack.layers.map((layer) => {
     const other = layer.thread?.key !== thisThreadKey ? layer.thread : undefined;
     const owner = other && navigation?.findThread(thread, other.key);
-    return readLayerPr(stack, layer, [...(owner?.prs ?? []), ...(thread.prs ?? [])]);
+    return { other, owner, pr: readLayerPr(stack, layer, [...(owner?.prs ?? []), ...(thread.prs ?? [])]) };
   });
+}
+
+/** Every layer's PR, as its row shows it. */
+export function stackLayerPrs(stack: StackSummary, thread: NavigationThreadSummary, navigation?: StackNavigation) {
+  return stackLayerRows(stack, thread, navigation).map(({ pr }) => pr);
 }
 
 type StackNavigation = NonNullable<ContextType<typeof StackNavigationContext>>;
 
-export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowCard }: {
+export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowCard, watchingCi }: {
   stack: StackSummary;
   thread: NavigationThreadSummary;
   /** Set for one PR's popover, absent when the rail marks every attached layer. */
@@ -141,10 +152,12 @@ export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowC
    * as it does in the `+N PRs` list.
    */
   rowCard?: PopoverRowCard;
+  /** Whether a layer's PR has a CI watch, which its chip shows. */
+  watchingCi?: (pr: PrSummary) => boolean;
 }) {
   const navigation = useContext(StackNavigationContext);
   const thisThreadKey = stackThreadKey(thread);
-  const layerPrs = stackLayerPrs(stack, thread, navigation);
+  const layerRows = stackLayerRows(stack, thread, navigation);
   return (
     <>
       <StackHeading count={stack.layers.length} trunk={stack.trunk} inferred={stack.inferred} />
@@ -155,18 +168,18 @@ export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen, rowC
       } : undefined}>
         {stack.layers.toReversed().map((layer, index) => {
           const layerPosition = stack.layers.length - index;
-          const other = layer.thread?.key !== thisThreadKey ? layer.thread : undefined;
-          const owner = other && navigation?.findThread(thread, other.key);
+          const { other, owner, pr } = layerRows[layerPosition - 1]!;
           const current = !currentPr
             ? layer.thread?.key === thisThreadKey || thread.prs?.some((pr) =>
               pr.number === layer.pullRequest?.number && stackRepository(pr) === stack.repository)
             : stackRepository(currentPr) === stack.repository && currentPr.number === layer.pullRequest?.number;
-          const pr = layerPrs[layerPosition - 1];
           const title = pr?.title?.trim() || layer.pullRequest?.title?.trim() || layer.branch;
           const position = `${layerPosition}/${stack.layers.length}`;
           const number = layer.pullRequest ? `#${layer.pullRequest.number}` : "no PR yet";
           const prefix = !rowCard ? number : pr ? position : `${position} · ${number}`;
-          const chip = rowCard && pr ? <LayerChip pr={pr} /> : null;
+          const open = pr && resolveLifecycleState(pr) !== "merged";
+          const chip = rowCard && pr ? <LayerChip pr={pr} held={Boolean(open && layer.heldBy)}
+            watchingCi={Boolean(open && watchingCi?.(pr))} /> : null;
           const { label: health, stale } = describeStackLayerHealth(layer, pr);
           const url = pr?.url;
           return (

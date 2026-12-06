@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type MutableRefObject, type ReactNode, type RefObject } from "react";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
+import { compactStackMembership, type CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { elementRect, sidebarPrCardBridge, type BridgedHoverCard } from "../../lib/hover-card-bridge";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
@@ -58,7 +58,10 @@ function StackPopover({
   const renderCard = useCallback((layerPr: PrSummary, card: PopoverRowCardControls) => {
     const attached = thread.prs?.some((candidate) => candidate.url === layerPr.url);
     const own = layerPr.url === pr.url;
-    const layerMember = stackMembershipForPr(thread, layerPr);
+    // A layer the thread does not hold has no membership of its own; the stack shown gives it one.
+    const layerPosition = stack ? stack.layers.findIndex((layer) => layer.pullRequest?.number === layerPr.number) + 1 : 0;
+    const layerMember = stackMembershipForPr(thread, layerPr)
+      ?? (stack && layerPosition ? compactStackMembership(stack, layerPosition) : undefined);
     return (
       <>
         <PrStatusCard pr={layerPr} branchDrift={own ? branchDrift : undefined} watch={own ? watch : undefined}
@@ -68,11 +71,11 @@ function StackPopover({
           onLayoutChange={card.relayout} />
       </>
     );
-  }, [thread, pr.url, branchDrift, watch, merge, onDetach]);
+  }, [thread, stack, pr.url, branchDrift, watch, merge, onDetach]);
   // The card renders inside the popover's React tree, so React's pointer
   // enter and leave already count it as part of the popover: crossing into
   // it does not leave the popover, and leaving both does.
-  const rowCard = usePopoverRowCard({ popoverRef: body, livePrs: layerPrs, renderCard });
+  const rowCard = usePopoverRowCard({ popoverRef: body, livePrs: layerPrs, renderCard, className: "pr-status-card stack-popover__card" });
   cardSurface.current = rowCard.getElement;
   // The popover's own focus on a row shows no card after a click.
   const quiet = useRef(false);
@@ -136,7 +139,8 @@ function StackPopover({
         }
       }}
       onMouseLeave={rowCard.leaveList}>
-      {stack ? <StackBody stack={stack} thread={thread} currentPr={pr} rowCard={rows} onThreadOpen={close} onOpen={(url) => {
+      {stack ? <StackBody stack={stack} thread={thread} currentPr={pr} rowCard={rows}
+        watchingCi={watch?.ci ? (layerPr) => layerPr.url === pr.url : undefined} onThreadOpen={close} onOpen={(url) => {
         close();
         onOpen(url);
       }} /> : <>

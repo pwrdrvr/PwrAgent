@@ -126,6 +126,9 @@ test("keeps the stack popover while the pointer crosses into a layer's card and 
   const cardBox = (await card.boundingBox())!;
   const popoverBox = (await popover.boundingBox())!;
   expect(overlap(cardBox as DOMRect, popoverBox as DOMRect)).toBe(false);
+  // Placed over the popover when there is no room beside it, the card still shows.
+  const layer = (locator: typeof card) => locator.evaluate((element) => Number(getComputedStyle(element).zIndex));
+  expect(await layer(card)).toBeGreaterThan(await layer(popover));
   await shoot(page, "stack-popover-card");
 
   // Into the card, past both hover graces.

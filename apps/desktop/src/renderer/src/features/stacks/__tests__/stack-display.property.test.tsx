@@ -8,6 +8,8 @@ import { ThreadRow } from "../../navigation/ThreadRow";
 import { PrChip } from "../../pr-status/PrChip";
 import { PrRollupChip } from "../../pr-status/PrRollupChip";
 import { PullRequestsPanel } from "../../thread-detail/context-panels/PullRequestsPanel";
+import type { PrChipWatch } from "../../pr-watches/useThreadPrWatchIndicators";
+import { stackHoldForPr } from "../stack-pr-data";
 
 afterEach(() => {
   cleanup();
@@ -272,7 +274,11 @@ function readLayerChipsAndCards(surface: HTMLElement) {
     return {
       position: row.getAttribute("data-position"),
       chip: row.querySelector(".pr-chip")?.textContent,
+      // The chip's state classes, less the class naming the surface it is on.
+      state: [...row.querySelector(".pr-chip")?.classList ?? []]
+        .filter((name) => name !== "stack-display__chip" && name !== "pr-rollup-popover__chip").sort().join(" "),
       draft: Boolean(row.querySelector(".pr-chip__draft-bar")),
+      eye: Boolean(row.querySelector(".pr-chip__watch")),
       card: card?.textContent?.match(/example\/ledger#\d+/)?.[0],
       described: Boolean(card) && row.querySelector("button")?.getAttribute("aria-describedby") === card!.id,
     };
@@ -280,32 +286,40 @@ function readLayerChipsAndCards(surface: HTMLElement) {
 }
 
 // The stack popover and the `+N PRs` list both show a stack's PRs. Each
-// layer with a PR wears that PR's chip, and resting on it shows the PR's
-// card, whichever of the two the operator opened.
+// layer with a PR wears that PR's chip, in the same state, and resting on it
+// shows the PR's card, whichever of the two the operator opened. A layer
+// held by a lower one wears no state of its own in either.
 it("gives every stack layer the same PR chip and card in the stack popover as in the PR list", () => {
-  fc.assert(fc.property(fc.integer({ min: 2, max: 6 }), fc.boolean(), (height, draft) => {
-    const { prs, thread } = fixture(height, false, undefined, draft);
+  const ciWatch: PrChipWatch = { ci: { createdAt: 1, notifyOn: ["success", "failure"] } };
+  fc.assert(fc.property(fc.integer({ min: 2, max: 6 }), fc.boolean(), fc.boolean(), fc.boolean(), (height, draft, held, watched) => {
+    const { prs, thread } = fixture(height, false, held ? amberStates[2] : undefined, draft);
+    const top = prs.at(-1)!;
     const expected = prs.toReversed().map((pr, index) => ({
       position: String(pr.number - 9),
       chip: `#${pr.number}`,
-      draft: draft && index === 0,
+      draft: draft && index === 0 && !held,
+      eye: watched && index === 0 && !held,
       card: `example/ledger#${pr.number}`,
       described: true,
     }));
     vi.useFakeTimers();
-    const stackView = render(<PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()}
-      showRepoPrefix={false} showStackTag />);
+    const stackView = render(<PrChip stackThread={thread} pr={top} onOpen={vi.fn()}
+      showRepoPrefix={false} showStackTag {...(watched ? { watch: ciWatch } : {})} />);
+    let stackRows: ReturnType<typeof readLayerChipsAndCards>;
     try {
       fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
-      expect(readLayerChipsAndCards(screen.getByRole("dialog", { name: /^Stack for/ }))).toEqual(expected);
+      stackRows = readLayerChipsAndCards(screen.getByRole("dialog", { name: /^Stack for/ }));
+      expect(stackRows).toMatchObject(expected);
     } finally {
       stackView.unmount();
     }
+    const heldPrUrls = prs.filter((pr) => stackHoldForPr(thread, pr)).map((pr) => pr.url).join("\n") || undefined;
     const listView = render(<PrRollupChip stackThread={thread} prs={prs} onOpen={vi.fn()}
-      threadTitle={thread.title} repoPrefixedUrls="" />);
+      threadTitle={thread.title} repoPrefixedUrls="" heldPrUrls={heldPrUrls}
+      prWatches={watched ? { watches: [], byPrKey: new Map([[buildPullRequestStatusKey(top), ciWatch]]) } : undefined} />);
     try {
       fireEvent.click(screen.getByRole("button", { name: /^\d+ pull requests/ }));
-      expect(readLayerChipsAndCards(screen.getByRole("group", { name: /^Pull requests for/ }))).toEqual(expected);
+      expect(readLayerChipsAndCards(screen.getByRole("group", { name: /^Pull requests for/ }))).toEqual(stackRows);
     } finally {
       listView.unmount();
       vi.useRealTimers();
@@ -353,4 +367,19 @@ it("shows the focused layer's card when the keyboard opens the stack, not a clic
   expect(screen.getByRole("tooltip").textContent).toContain("example/ledger#12");
   fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
   expect(screen.getByRole("tooltip").textContent).toContain("example/ledger#11");
+});
+
+// A layer this thread does not hold still has its place in the stack shown.
+it("gives a layer the thread does not hold its stack position on its card", () => {
+  const { prs, thread } = fixture(3, false);
+  const top = prs.at(-1)!;
+  vi.useFakeTimers();
+  render(<PrChip stackThread={{ ...thread, prs: [top], stackMemberships: thread.stackMemberships!.slice(-1) }}
+    pr={top} onOpen={vi.fn()} showRepoPrefix={false} showStackTag />);
+  fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
+  fireEvent.mouseEnter(screen.getByRole("dialog", { name: /^Stack for/ }).querySelector('[data-position="1"]')!);
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  const card = screen.getByRole("tooltip");
+  expect(card.textContent).toContain("example/ledger#10");
+  expect(card.textContent).toMatch(/Position\s*1 of 3/);
 });
