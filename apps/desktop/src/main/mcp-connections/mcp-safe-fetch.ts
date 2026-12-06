@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { getMainLogger } from "../log";
-import { discoveryFailure, mcpDiscoveryContext, mcpDiscoveryPhaseContext } from "./mcp-discovery";
+import { MCP_SLOW_DIAGNOSTIC_MS, discoveryFailure, mcpDiscoveryContext, mcpDiscoveryPhaseContext } from "./mcp-discovery";
 
 const MAX_REDIRECTS = 5;
 const log = getMainLogger("pwragent:mcp-connections");
@@ -28,7 +28,7 @@ export function createMcpSafeFetch(options: McpSafeFetchOptions = {}): FetchLike
         endpoint: diagnosticEndpoint(url),
         redirectCount,
       };
-      if (options.connectionId) log.info("MCP HTTP request started", fields);
+      if (options.connectionId) log.debug("MCP HTTP request started", fields);
       let response: Response;
       try {
         response = await fetchFn(url, requestInit);
@@ -38,9 +38,11 @@ export function createMcpSafeFetch(options: McpSafeFetchOptions = {}): FetchLike
         });
         throw error;
       }
-      if (options.connectionId) log.info("MCP HTTP response headers received", {
-        ...fields, status: response.status, elapsedMs: Date.now() - startedAt,
-      });
+      if (options.connectionId) {
+        const elapsedMs = Date.now() - startedAt;
+        const level = response.status >= 400 || elapsedMs >= MCP_SLOW_DIAGNOSTIC_MS ? "info" : "debug";
+        log[level]("MCP HTTP response headers received", { ...fields, status: response.status, elapsedMs });
+      }
       if (!isRedirect(response.status)) {
         return await sanitizeHtmlResponse(response, url);
       }

@@ -8,6 +8,9 @@ import type { McpContextMethod } from "./mcp-gateway-context";
 
 const log = getMainLogger("pwragent:mcp-connections");
 
+// Slow responses and phases stay visible at the default info level.
+export const MCP_SLOW_DIAGNOSTIC_MS = 5_000;
+
 export type McpDiscoveryPhase = "registration" | "initialize" | "tools/list" | "auth/refresh" | McpContextMethod;
 export const mcpDiscoveryContext = new AsyncLocalStorage<McpDiscovery>();
 export const mcpDiscoveryPhaseContext = new AsyncLocalStorage<{ phase: McpDiscoveryPhase; page?: number }>();
@@ -81,13 +84,15 @@ export class McpDiscovery {
   async phase<T>(phase: McpDiscoveryPhase, operation: () => Promise<T>, page?: number, preserveError = false): Promise<T> {
     const startedAt = Date.now();
     const fields = { connectionId: this.connectionId, discoveryId: this.id, ...this.context, phase, ...(page === undefined ? {} : { page }) };
-    log.info("MCP discovery phase started", fields);
+    log.debug("MCP discovery phase started", fields);
     try {
       this.remaining();
       const result = await waitForMcp(mcpDiscoveryContext.run(this, async () =>
         await mcpDiscoveryPhaseContext.run({ phase, page }, operation)), this.signal);
       this.remaining();
-      log.info("MCP discovery phase completed", { ...fields, elapsedMs: Date.now() - startedAt });
+      const elapsedMs = Date.now() - startedAt;
+      const level = elapsedMs >= MCP_SLOW_DIAGNOSTIC_MS ? "info" : "debug";
+      log[level]("MCP discovery phase completed", { ...fields, elapsedMs });
       return result;
     } catch (error) {
       // A nested phase already has the useful attribution.

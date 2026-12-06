@@ -3653,7 +3653,7 @@ export class McpConnectionGatewayService {
     }
     const start = pending;
     start.waiters += 1;
-    connectionLog.info("MCP initialization waiter joined", {
+    connectionLog.debug("MCP initialization waiter joined", {
       connectionId: grant.connectionId, discoveryId: discovery.id, startDiscoveryId: start.discoveryId,
     });
     try {
