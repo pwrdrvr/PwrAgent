@@ -114,7 +114,7 @@ import {
 import type { SubmitPreparation } from "./prepare-for-merge";
 import { useFactoryBackendCatalogs } from "./useFactoryBackendCatalogs";
 import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
-import { useFactoryFleetReads } from "./useFactoryFleetReads";
+import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactoryFleetReads";
 import { useFactoryKeyboard } from "./useFactoryKeyboard";
 import "./factory.css";
 
@@ -126,6 +126,40 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
 };
 
 type FactoryOverlay = "policy" | "brief" | "mergeAll" | "keys" | "prepare" | null;
+
+const AUTOPILOT_IPC_CONCURRENCY = 4;
+
+function sameStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameFactoryProjectList(a: readonly FactoryProjectOption[], b: readonly FactoryProjectOption[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.key !== right.key
+      || left.label !== right.label
+      || left.path !== right.path
+      || left.tracked !== right.tracked
+      || left.requiresRegistration !== right.requiresRegistration
+      || left.repositoryKey !== right.repositoryKey
+      || left.origin?.owner !== right.origin?.owner
+      || left.origin?.repository !== right.origin?.repository
+      || !sameStringArray(left.repositoryKeys, right.repositoryKeys)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export const REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS = 150;
 
@@ -251,7 +285,7 @@ export function FactoryWindow() {
     if (list) void list().then(
       (result) => {
         if (!active) return;
-        setProjects(result);
+        setProjects((prev) => (prev && sameFactoryProjectList(prev, result) ? prev : result));
         setListing(false);
       },
       () => {
@@ -547,6 +581,17 @@ function FactoryWorkspace(props: {
   const lostFocusAtRef = useRef<number | undefined>(undefined);
   const initialReadStartedRef = useRef(false);
   const syncedInventoryRef = useRef<Record<string, string>>({});
+  const fetchedSnapshotNonceRef = useRef<Map<string, number>>(new Map());
+  const projectQueueCacheRef = useRef<Map<string, {
+    project: FactoryProjectOption;
+    entry: FactoryProjectFleetEntry | undefined;
+    ap: FactoryAutopilotProjectSnapshot | undefined;
+    hasAutopilot: boolean;
+    items: FactoryQueueItem[];
+    rowCount: number;
+    reviewCount: number;
+    latestUpdatedAt: number;
+  }>>(new Map());
   const requestedPrDetailsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((message: string) => {
@@ -561,23 +606,28 @@ function FactoryWorkspace(props: {
     if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
   }, []);
 
+  const projectByKey = useMemo(
+    () => new Map(props.projects.map((p) => [p.key, p])),
+    [props.projects],
+  );
+
   // Resolve valid scope (if selected project was removed, fall back to All tracked).
   const activeSelectedKeys = useMemo(() => {
     if (!selectedProjectKeys) return null;
     const valid = new Set<string>();
     for (const key of selectedProjectKeys) {
-      if (props.projects.some((p) => p.key === key)) valid.add(key);
+      if (projectByKey.has(key)) valid.add(key);
     }
     if (valid.size === 0 || valid.size === props.projects.length) return null;
     return valid;
-  }, [props.projects, selectedProjectKeys]);
+  }, [projectByKey, props.projects.length, selectedProjectKeys]);
 
   const activeScope: "all" | string = activeSelectedKeys
     ? (activeSelectedKeys.size === 1 ? [...activeSelectedKeys][0]! : "all")
-    : (scope === "all" || props.projects.some((p) => p.key === scope) ? scope : "all");
+    : (scope === "all" || projectByKey.has(scope) ? scope : "all");
   const singleProject = activeScope === "all"
     ? undefined
-    : props.projects.find((p) => p.key === activeScope);
+    : projectByKey.get(activeScope);
   const primaryProject = singleProject ?? props.projects.find((p) => p.origin) ?? props.projects[0];
   const scopedProjects = useMemo(() => {
     if (activeSelectedKeys) {
@@ -585,10 +635,6 @@ function FactoryWorkspace(props: {
     }
     return singleProject ? [singleProject] : props.projects;
   }, [activeSelectedKeys, props.projects, singleProject]);
-  const projectByKey = useMemo(
-    () => new Map(props.projects.map((p) => [p.key, p])),
-    [props.projects],
-  );
 
   const fleet = useFactoryFleetReads({
     readProject: props.read,
@@ -758,32 +804,67 @@ function FactoryWorkspace(props: {
     : undefined;
 
   useEffect(() => {
-    if (!props.autopilot || props.projects.length === 0) return undefined;
+    fetchedSnapshotNonceRef.current.clear();
+  }, [props.autopilot]);
+
+  useEffect(() => {
+    const autopilot = props.autopilot;
+    if (!autopilot || props.projects.length === 0) return undefined;
+    const pendingProjects = props.projects.filter(
+      (project) => fetchedSnapshotNonceRef.current.get(project.key) !== autopilotRefreshNonce,
+    );
+    if (pendingProjects.length === 0) return undefined;
+    for (const project of pendingProjects) {
+      fetchedSnapshotNonceRef.current.set(project.key, autopilotRefreshNonce);
+    }
     let active = true;
-    for (const project of props.projects) {
-      const repo = project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
-      void props.autopilot({
-        action: "snapshot",
-        projectKey: project.key,
-        repository: repo,
-      }).then(
-        (result) => {
+    let cursor = 0;
+    const completedKeys = new Set<string>();
+    const concurrency = Math.min(AUTOPILOT_IPC_CONCURRENCY, pendingProjects.length);
+    const worker = async () => {
+      while (active && cursor < pendingProjects.length) {
+        const project = pendingProjects[cursor++]!;
+        const repo = project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
+        try {
+          const result = await autopilot({
+            action: "snapshot",
+            projectKey: project.key,
+            repository: repo,
+          });
           if (!active) return;
+          completedKeys.add(project.key);
           setAutopilotSnapshots((prev) => ({
             ...prev,
             [project.key]: result as FactoryAutopilotProjectSnapshot,
           }));
           setAutopilotError(undefined);
-        },
-        () => undefined,
-      );
-    }
-    return () => { active = false; };
+        } catch {
+          if (fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+            fetchedSnapshotNonceRef.current.delete(project.key);
+          }
+        }
+      }
+    };
+    void Promise.all(Array.from({ length: concurrency }, worker));
+    return () => {
+      active = false;
+      for (const project of pendingProjects) {
+        if (!completedKeys.has(project.key) && fetchedSnapshotNonceRef.current.get(project.key) === autopilotRefreshNonce) {
+          fetchedSnapshotNonceRef.current.delete(project.key);
+        }
+      }
+    };
   }, [props.autopilot, props.projects, autopilotRefreshNonce]);
 
   // Sync observed inventory into Autopilot runs (zero extra GitHub queries).
   useEffect(() => {
-    if (!props.autopilot) return;
+    const autopilot = props.autopilot;
+    if (!autopilot) return;
+    const pendingSyncs: Array<{
+      project: FactoryProjectOption;
+      inventory: NonNullable<FactoryProjectFleetEntry["inventory"]>;
+      syncKey: string;
+    }> = [];
     for (const project of scopedProjects) {
       const entry = fleet.entriesByProject.get(project.key);
       const inventory = entry?.inventory;
@@ -791,26 +872,34 @@ function FactoryWorkspace(props: {
       const syncKey = `${inventory.projectKey}:${inventory.repository.id}:${inventory.authority.observedAt}:${inventory.pullRequests.length}:${autopilotRefreshNonce}`;
       if (syncedInventoryRef.current[project.key] === syncKey) continue;
       syncedInventoryRef.current[project.key] = syncKey;
-      void props.autopilot({
-        action: "sync_inventory",
-        projectKey: project.key,
-        repository: `${inventory.repository.owner}/${inventory.repository.name}`,
-        repositoryId: inventory.repository.id,
-        pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
-      }).then(
-        (result) => {
+      pendingSyncs.push({ project, inventory, syncKey });
+    }
+    if (pendingSyncs.length === 0) return;
+    let cursor = 0;
+    const concurrency = Math.min(AUTOPILOT_IPC_CONCURRENCY, pendingSyncs.length);
+    const worker = async () => {
+      while (cursor < pendingSyncs.length) {
+        const { project, inventory, syncKey } = pendingSyncs[cursor++]!;
+        try {
+          const result = await autopilot({
+            action: "sync_inventory",
+            projectKey: project.key,
+            repository: `${inventory.repository.owner}/${inventory.repository.name}`,
+            repositoryId: inventory.repository.id!,
+            pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
+          });
           setAutopilotSnapshots((prev) => ({
             ...prev,
             [project.key]: result as FactoryAutopilotProjectSnapshot,
           }));
-        },
-        () => {
+        } catch {
           if (syncedInventoryRef.current[project.key] === syncKey) {
             delete syncedInventoryRef.current[project.key];
           }
-        },
-      );
-    }
+        }
+      }
+    };
+    void Promise.all(Array.from({ length: concurrency }, worker));
   }, [props.autopilot, fleet.entriesByProject, scopedProjects, autopilotRefreshNonce]);
 
   const deliveryLoopState = useFactoryDeliveryLoop({
@@ -820,7 +909,8 @@ function FactoryWorkspace(props: {
     refreshNonce: autopilotRefreshNonce,
   });
 
-  // Build rows & queue items across all loaded projects (O(projects * PRs), single pass!).
+  // Build rows & queue items across all loaded projects with per-project memoization
+  // so updating one project's PR detail or policy rebuilds only that project (O(M), not O(P * M)).
   const {
     allQueueItems,
     projectItemCounts,
@@ -834,9 +924,13 @@ function FactoryWorkspace(props: {
     const reviewCounts = new Map<string, number>();
     const lastActivity = new Map<string, number>();
     const failed: { projectKey: string; label: string; error: string }[] = [];
+    const cache = projectQueueCacheRef.current;
+    const activeKeys = new Set<string>();
+    const hasAutopilot = Boolean(props.autopilot);
     let total = 0;
 
     for (const project of props.projects) {
+      activeKeys.add(project.key);
       const entry = fleet.entriesByProject.get(project.key);
       if (entry?.error) {
         failed.push({ projectKey: project.key, label: project.label, error: entry.error });
@@ -844,13 +938,30 @@ function FactoryWorkspace(props: {
       if (!entry?.inventory && !entry?.branch) {
         counts.set(project.key, 0);
         reviewCounts.set(project.key, 0);
+        cache.delete(project.key);
         continue;
       }
+      const ap = autopilotSnapshots[project.key];
+      const cached = cache.get(project.key);
+      if (
+        cached
+        && cached.project === project
+        && cached.entry === entry
+        && cached.ap === ap
+        && cached.hasAutopilot === hasAutopilot
+      ) {
+        for (const item of cached.items) items.push(item);
+        counts.set(project.key, cached.rowCount);
+        total += cached.rowCount;
+        reviewCounts.set(project.key, cached.reviewCount);
+        if (cached.latestUpdatedAt > 0) lastActivity.set(project.key, cached.latestUpdatedAt);
+        continue;
+      }
+
       const evidenceMap = new Map<number, FactoryEvidenceSnapshot>();
       for (const [prNum, detail] of entry.details) {
         if (detail.evidence) evidenceMap.set(prNum, detail.evidence);
       }
-      const ap = autopilotSnapshots[project.key];
       const projectRows = factoryRows(
         entry.inventory,
         entry.branch,
@@ -864,6 +975,7 @@ function FactoryWorkspace(props: {
         ? `${entry.repository.owner}/${entry.repository.name}`
         : project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
 
+      const projectItems: FactoryQueueItem[] = [];
       let projectReviews = 0;
       let latestUpdatedAt = 0;
       for (const row of projectRows) {
@@ -880,8 +992,9 @@ function FactoryWorkspace(props: {
           policyAlwaysHumanMatches: row.run?.seats?.alwaysHumanMatches,
           alwaysHumanPatterns: ap?.policy?.seats?.alwaysHuman,
           riskRouting: ap?.policy?.riskRouting,
-          policyPending: Boolean(props.autopilot && !ap?.policy),
+          policyPending: Boolean(hasAutopilot && !ap?.policy),
         });
+        projectItems.push(item);
         items.push(item);
         if (item.section === "ready" || item.section === "needs_you") {
           projectReviews += 1;
@@ -889,8 +1002,22 @@ function FactoryWorkspace(props: {
         const updatedAt = row.pr?.activity?.updatedAt ?? row.run?.updatedAt ?? 0;
         if (updatedAt > latestUpdatedAt) latestUpdatedAt = updatedAt;
       }
+      cache.set(project.key, {
+        project,
+        entry,
+        ap,
+        hasAutopilot,
+        items: projectItems,
+        rowCount: projectRows.length,
+        reviewCount: projectReviews,
+        latestUpdatedAt,
+      });
       reviewCounts.set(project.key, projectReviews);
       if (latestUpdatedAt > 0) lastActivity.set(project.key, latestUpdatedAt);
+    }
+
+    for (const cachedKey of cache.keys()) {
+      if (!activeKeys.has(cachedKey)) cache.delete(cachedKey);
     }
 
     return {
@@ -1055,8 +1182,8 @@ function FactoryWorkspace(props: {
     [mergedRuntimeById, partition.ready, snoozeClockNow],
   );
 
-  const factoryThreadStalenessByKey = useMemo(() => {
-    const map = new Map<string, ThreadTodoStalenessThreadContext>();
+  const factoryThreadStalenessByKey = useMemo<ReadonlyMap<string, ThreadTodoStalenessThreadContext>>(() => {
+    const map = new Map<string, { threadKey: string; running: boolean; prs: ThreadTodoStalenessPrSummary[] }>();
     for (const item of allQueueItems) {
       const pr = item.row.pr;
       if (!pr) continue;
@@ -1077,8 +1204,8 @@ function FactoryWorkspace(props: {
           : buildThreadIdentityKey(parsed.backend, parsed.threadId);
         const existing = map.get(key);
         if (existing) {
-          const prs = existing.prs ? [...existing.prs, prSummary] : [prSummary];
-          map.set(key, { ...existing, running: existing.running || linked.running, prs });
+          existing.prs.push(prSummary);
+          existing.running = existing.running || linked.running;
         } else {
           map.set(key, { threadKey: key, running: linked.running, prs: [prSummary] });
         }

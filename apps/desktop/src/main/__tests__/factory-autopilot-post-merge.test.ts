@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
+import * as postMergeCore from "@pwragent/owner-core/factory-autopilot-post-merge";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
@@ -269,5 +270,77 @@ describe("Factory Autopilot Slice 6 after-merge workflow", () => {
     expect(transitions).toHaveLength(1);
     expect(transitions[0]!.run.postMerge?.revertCommitOid).toBe(revertOid);
     expect(notifyRevert).toHaveBeenCalledOnce();
+  });
+
+  it("indexes main commits once in O(C + R) instead of scanning every commit body per merged run", async () => {
+    const { engine, policy } = await setupHarness("semi_auto");
+    const projectKey = "directory:/example/aster";
+    let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+    for (let i = 1; i <= 50; i++) {
+      const headOid = i.toString(16).padStart(40, "a");
+      const mergeCommitOid = (1000 + i).toString(16).padStart(40, "b");
+      const attached = engine.attachOrUpdateManualPr({
+        projectKey,
+        repository: "northwind/aster",
+        repositoryId: "R_kgDOAsterNodeId",
+        prNumber: i,
+        url: `https://github.com/northwind/aster/pull/${i}`,
+        title: `Merged PR #${i}`,
+        headOid,
+        baseOid: "9".repeat(40),
+        policy,
+      });
+      engine.applyEvent(projectKey, attached.run.id, {
+        kind: "pr_observed",
+        prNumber: i,
+        prUrl: `https://github.com/northwind/aster/pull/${i}`,
+        headOid,
+        baseOid: "9".repeat(40),
+        lifecycle: "merged",
+        mergeCommitOid,
+        at: ++clock,
+      });
+    }
+
+    const targetMergeOid = (1000 + 37).toString(16).padStart(40, "b");
+    const revertOid = "f".repeat(40);
+    const commits = Array.from({ length: 32 }, (_, idx) => (
+      idx === 15
+        ? {
+            oid: revertOid,
+            subject: 'Revert "Merged PR #37 (#37)"',
+            body: `This reverts commit ${targetMergeOid}.`,
+          }
+        : {
+            oid: (2000 + idx).toString(16).padStart(40, "c"),
+            subject: `feat: regular commit ${idx}`,
+            body: "No revert marker here.",
+          }
+    ));
+
+    const detectSpy = vi.spyOn(postMergeCore, "detectRevertCommitOnMain");
+    const indexSpy = vi.spyOn(postMergeCore, "createMainBranchRevertIndex");
+    try {
+      const postMerge = createFactoryAutopilotPostMerge(engine, {
+        notifyRequester: vi.fn(async () => true),
+        notifyRevert: vi.fn(async () => undefined),
+        appendChangelog: vi.fn(async () => true),
+        recordRevertEvalCase: vi.fn(async () => undefined),
+      });
+      const transitions = await postMerge.observeMainCommits({
+        projectKey,
+        repository: { slug: "northwind/aster", id: "R_kgDOAsterNodeId" },
+        commits,
+        effectiveMode: "semi_auto",
+      });
+      expect(transitions).toHaveLength(1);
+      expect(transitions[0]!.run.prNumber).toBe(37);
+      expect(transitions[0]!.run.postMerge?.revertCommitOid).toBe(revertOid);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(detectSpy).not.toHaveBeenCalled();
+    } finally {
+      detectSpy.mockRestore();
+      indexSpy.mockRestore();
+    }
   });
 });

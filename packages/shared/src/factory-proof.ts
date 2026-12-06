@@ -146,6 +146,22 @@ export interface FactoryGroupedFile {
 const migration = /(?:^|[/_.-])(?:migrations?|migrate|drizzle|prisma)(?:[/_.-]|$)|\.(?:sql|sqlite3?|prisma)$/i;
 const irreversible = /(?:^|\/)\.github\/workflows\/[^/]*(?:release|publish|deploy)|(?:^|\/)(?:scripts|ops)\/.*(?:purge|destroy|wipe|truncate|drop|delete|reset)[/_.-]/i;
 const policy = createReviewCoveragePolicyMatcher();
+const MAX_POLICY_MATCHER_CACHE = 64;
+const policyMatcherCache = new Map<string, (filePath: string) => boolean>();
+
+function getReviewCoveragePolicyMatcher(patterns?: readonly string[]): (filePath: string) => boolean {
+  if (!patterns?.length) return policy;
+  const cacheKey = patterns.join("\0");
+  const cached = policyMatcherCache.get(cacheKey);
+  if (cached) return cached;
+  const compiled = createReviewCoveragePolicyMatcher(patterns);
+  if (policyMatcherCache.size >= MAX_POLICY_MATCHER_CACHE) {
+    const oldest = policyMatcherCache.keys().next().value;
+    if (oldest !== undefined) policyMatcherCache.delete(oldest);
+  }
+  policyMatcherCache.set(cacheKey, compiled);
+  return compiled;
+}
 
 function changesMigration(file: string): boolean {
   return classifyReviewCoveragePath(file) === "logic"
@@ -206,9 +222,7 @@ export function summarizeFactoryBlastRadius(input: FactoryBlastRadiusInput): Fac
   const areas = new Map<string, number>();
   const flags = new Set<string>();
   const matches = new Set(input.alwaysHumanMatches);
-  const matcher = input.alwaysHumanPatterns?.length
-    ? createReviewCoveragePolicyMatcher(input.alwaysHumanPatterns)
-    : policy;
+  const matcher = getReviewCoveragePolicyMatcher(input.alwaysHumanPatterns);
   for (const file of files) {
     counts[classifyFactoryChangedFileGroup(file)]++;
     const area = productArea(file);

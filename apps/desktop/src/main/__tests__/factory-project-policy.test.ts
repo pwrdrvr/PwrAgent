@@ -1,13 +1,15 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { createManualPrRun, reduceFactoryRun } from "@pwragent/owner-core/factory-autopilot-engine";
+import * as gitExecutable from "../app-server/git-executable";
 import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import { factoryDispatchThread, resolveFactoryDispatchBackend } from "../factory/factory-dispatch-backend";
-import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
+import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { applyDesktopSettingsPatch, readDesktopSettingsConfig } from "../settings/desktop-config";
 
@@ -137,4 +139,68 @@ it("accepts maxRounds: 0 for GitHub-approval-only policy across local validation
   expect(res.run.review.roundCapHit).toBe(false);
   expect(res.run.blockerKind).not.toBe("round_cap");
   expect(res.run.stage).toBe("land");
+});
+
+it("resolves default-branch policy with 1 warm Git spawn and coalesces concurrent callers", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "factory-policy-git-"));
+  const spy = vi.spyOn(gitExecutable, "runGitCommand");
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "--allow-empty", "-m", "init"], { cwd: dir, stdio: "ignore" });
+
+    const reader = createGitDefaultBranchPolicyReader();
+    spy.mockClear();
+    await Promise.all(Array.from({ length: 8 }, () => reader.readDefaultBranchPolicy(dir)));
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    spy.mockClear();
+    await reader.readDefaultBranchPolicy(dir);
+    expect(spy.mock.calls.length).toBe(1);
+  } finally {
+    spy.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("evaluates syncInventory guards in one batch call across M pull requests", async () => {
+  const readGuardsBatch = vi.fn(async (lookups: readonly unknown[]) =>
+    lookups.map(() => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false })));
+  const readGuards = vi.fn(async () => { throw new Error("should use readGuardsBatch"); });
+  const runtime = createOwnerFactoryAutopilot({
+    leaseHeld: () => true,
+    resolveProjectDir: async () => "/repo",
+    store: {
+      listRuns: () => [], listObserveEntries: () => [], readRun: () => undefined, readRunBySource: () => undefined,
+      saveRunAndObserveEntries: () => {}, resolveObserveEntry: () => undefined,
+    },
+    policyReader: {
+      readDefaultBranchPolicy: async () => ({
+        policy: defaultFactoryPolicy({ ref: "refs/heads/main", commitOid: "a".repeat(40), found: false }),
+        warnings: [],
+      }),
+    },
+    readGuards,
+    readGuardsBatch,
+  });
+
+  await runtime.syncInventory({
+    action: "sync_inventory",
+    projectKey: "directory:/repo",
+    repository: "org/repo",
+    repositoryId: "R_repo",
+    pullRequests: Array.from({ length: 40 }, (_, i) => ({
+      prNumber: i + 1,
+      title: `PR ${i + 1}`,
+      url: `https://github.com/org/repo/pull/${i + 1}`,
+      headOid: (i + 1).toString(16).padStart(40, "a"),
+      lifecycle: "open",
+      firstParty: true,
+    })),
+  });
+
+  expect(readGuardsBatch).toHaveBeenCalledTimes(1);
+  expect(readGuardsBatch.mock.calls[0]?.[0]).toHaveLength(40);
+  expect(readGuards).not.toHaveBeenCalled();
 });

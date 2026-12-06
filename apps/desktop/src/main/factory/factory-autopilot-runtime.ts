@@ -74,59 +74,93 @@ export interface DefaultBranchPolicyReader {
  */
 export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader {
   const cache = new Map<string, { oid: string; ref: string; result: ParsedFactoryPolicy }>();
+  const inFlight = new Map<string, Promise<ParsedFactoryPolicy>>();
 
-  return {
-    async readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy> {
-      const resolved = await resolveDefaultBranchTip(projectDir);
-      if (!resolved) {
-        return {
-          policy: defaultFactoryPolicy({
-            ref: "refs/remotes/origin/main",
-            commitOid: "0000000000000000000000000000000000000000",
-            found: false,
-          }),
-          warnings: [],
-        };
-      }
-      const cached = cache.get(projectDir);
-      if (cached && cached.oid === resolved.oid && cached.ref === resolved.ref) {
-        return cached.result;
-      }
-      const rawToml = await git(projectDir, ["show", `${resolved.oid}:${POLICY_PATH}`], 131_072, false);
-      if (rawToml === undefined && await git(projectDir, ["ls-tree", "--name-only", resolved.oid, "--", POLICY_PATH]) !== "") {
-        throw new Error("Cannot verify the default branch Factory policy.");
-      }
-      const result: ParsedFactoryPolicy = rawToml === undefined
-        ? {
-          policy: defaultFactoryPolicy({
-            ref: resolved.ref,
-            commitOid: resolved.oid,
-            found: false,
-          }),
-          warnings: [],
-        }
-        : parseFactoryPolicy(rawToml, {
+  async function readUncoalesced(projectDir: string): Promise<ParsedFactoryPolicy> {
+    const resolved = await resolveDefaultBranchTip(projectDir);
+    if (!resolved) {
+      return {
+        policy: defaultFactoryPolicy({
+          ref: "refs/remotes/origin/main",
+          commitOid: "0000000000000000000000000000000000000000",
+          found: false,
+        }),
+        warnings: [],
+      };
+    }
+    const cached = cache.get(projectDir);
+    if (cached && cached.oid === resolved.oid && cached.ref === resolved.ref) {
+      return cached.result;
+    }
+    const rawToml = await git(projectDir, ["show", `${resolved.oid}:${POLICY_PATH}`], 131_072, false);
+    if (rawToml === undefined && await git(projectDir, ["ls-tree", "--name-only", resolved.oid, "--", POLICY_PATH]) !== "") {
+      throw new Error("Cannot verify the default branch Factory policy.");
+    }
+    const result: ParsedFactoryPolicy = rawToml === undefined
+      ? {
+        policy: defaultFactoryPolicy({
           ref: resolved.ref,
           commitOid: resolved.oid,
-          found: true,
-        });
-      cache.set(projectDir, { oid: resolved.oid, ref: resolved.ref, result });
-      return result;
+          found: false,
+        }),
+        warnings: [],
+      }
+      : parseFactoryPolicy(rawToml, {
+        ref: resolved.ref,
+        commitOid: resolved.oid,
+        found: true,
+      });
+    cache.set(projectDir, { oid: resolved.oid, ref: resolved.ref, result });
+    return result;
+  }
+
+  return {
+    readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy> {
+      const pending = inFlight.get(projectDir);
+      if (pending) return pending;
+      const promise = readUncoalesced(projectDir).finally(() => {
+        if (inFlight.get(projectDir) === promise) inFlight.delete(projectDir);
+      });
+      inFlight.set(projectDir, promise);
+      return promise;
     },
   };
 }
 
 async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: string; oid: string } | undefined> {
+  // Resolve all candidate refs (including `refs/remotes/origin/HEAD` symref target & commit OID)
+  // in a single Git subprocess instead of up to 6 sequential spawns.
+  const output = await git(projectDir, [
+    "for-each-ref",
+    "--format=%(refname)\t%(symref)\t%(objecttype)\t%(objectname)\t%(*objecttype)\t%(*objectname)",
+    ...DEFAULT_BRANCH_CANDIDATES,
+  ]);
+  if (!output) return undefined;
+
+  const byRef = new Map<string, { symref: string; commitOid?: string }>();
+  for (const line of output.split(/\r?\n/)) {
+    if (!line) continue;
+    const [refname = "", symref = "", objectType = "", objectName = "", peeledType = "", peeledName = ""] = line.split("\t");
+    if (!refname) continue;
+    const rawOid = objectType === "commit" ? objectName : peeledType === "commit" ? peeledName : "";
+    const commitOid = rawOid && isGitObjectId(rawOid) ? rawOid.toLowerCase() : undefined;
+    byRef.set(refname, { symref, commitOid });
+  }
+
   for (const candidate of DEFAULT_BRANCH_CANDIDATES) {
-    let ref: string = candidate;
+    const entry = byRef.get(candidate);
+    if (!entry) continue;
     if (candidate === "refs/remotes/origin/HEAD") {
-      const target = await git(projectDir, ["symbolic-ref", "--quiet", candidate]);
-      if (!target) continue;
-      ref = target;
+      if (!entry.symref) continue;
+      if (entry.commitOid) return { ref: entry.symref, oid: entry.commitOid };
+      const targetOid = await git(projectDir, ["rev-parse", "--verify", "--quiet", `${entry.symref}^{commit}`]);
+      if (targetOid && isGitObjectId(targetOid)) {
+        return { ref: entry.symref, oid: targetOid.toLowerCase() };
+      }
+      continue;
     }
-    const oid = await git(projectDir, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-    if (oid && isGitObjectId(oid)) {
-      return { ref, oid: oid.toLowerCase() };
+    if (entry.commitOid) {
+      return { ref: candidate, oid: entry.commitOid };
     }
   }
   return undefined;
@@ -151,6 +185,10 @@ export interface FactoryAutopilotRuntimeOptions {
     lookup: FactoryAutopilotGuardLookup,
   ) => Promise<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>
     | Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>;
+  readGuardsBatch?: (
+    lookups: readonly FactoryAutopilotGuardLookup[],
+  ) => Promise<Array<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>>
+    | Array<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>;
   resolveLinkedThreads?: () => Promise<Record<string, FactoryLinkedThreadInfo>> | Record<string, FactoryLinkedThreadInfo>;
   readRunSpendUsd?: (run: FactoryRun) => Promise<number | undefined> | number | undefined;
   snoozeThread?: (params: { threadRef: string; snoozedUntil: number | null }) => Promise<void>;
@@ -1047,8 +1085,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     requireLease();
     knownProjects.set(parsed.projectKey, { repository: parsed.repository });
     const eligiblePrs = parsed.pullRequests.filter((pr) => pr.firstParty !== false);
+    const hasGuardReader = Boolean(options.readGuardsBatch || options.readGuards);
     const existingRunsByPr = new Map<number, FactoryRun>();
-    if (options.readGuards && eligiblePrs.length > 0) {
+    if (hasGuardReader && eligiblePrs.length > 0) {
       for (const run of engine.listRuns(parsed.projectKey, 200)) {
         if (!factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)) continue;
         if (run.prNumber !== undefined && !existingRunsByPr.has(run.prNumber)) {
@@ -1056,18 +1095,23 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         }
       }
     }
-    const batchItems = [];
-    for (const pr of eligiblePrs) {
-      const prGuards = options.readGuards
-        ? await readGuardsForContext({
-          projectKey: parsed.projectKey,
-          repository: parsed.repository,
-          prUrl: pr.url,
-          threadId: extractRunThreadId(existingRunsByPr.get(pr.prNumber)),
-        })
-        : undefined;
-      batchItems.push({ ...pr, guards: prGuards });
-    }
+    const guardLookups = hasGuardReader
+      ? eligiblePrs.map((pr) => ({
+        projectKey: parsed.projectKey,
+        repository: parsed.repository,
+        prUrl: pr.url,
+        threadId: extractRunThreadId(existingRunsByPr.get(pr.prNumber)),
+      }))
+      : undefined;
+    const batchGuards = guardLookups
+      ? (options.readGuardsBatch
+        ? await options.readGuardsBatch(guardLookups)
+        : await Promise.all(guardLookups.map((lookup) => readGuardsForContext(lookup))))
+      : undefined;
+    const batchItems = eligiblePrs.map((pr, index) => ({
+      ...pr,
+      guards: batchGuards?.[index],
+    }));
     const { policy } = await readPolicy(parsed.projectKey);
     if (active && (!active() || (policy.autopilot.mode !== "observe" && policy.autopilot.mode !== "semi_auto"))) return;
     requireLease();

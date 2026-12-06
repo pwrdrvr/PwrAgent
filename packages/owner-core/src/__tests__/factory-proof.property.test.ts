@@ -6,6 +6,11 @@ import type { FactoryBatchItem } from "@pwragent/shared/factory-proof";
 import {
   buildFactoryBatchMergePlan, classifyFactoryQueueBucket, classifyFactoryRollback, extractFactoryUserSummary, summarizeFactoryBlastRadius,
 } from "../factory-proof";
+import {
+  createMainBranchRevertIndex,
+  detectRevertCommitOnMain,
+  type MainBranchCommit,
+} from "../factory-autopilot-post-merge";
 
 const green: FactoryBatchItem = {
   projectKey: "directory:test", prNumber: 42, prUrl: "https://github.com/org/test/pull/42",
@@ -134,4 +139,63 @@ it.each([[0, true], [48, true], [49, false], [-1, false]] as const)("checks a li
   const updatedAt = now - hours * 3_600_000;
   expect(hasRecentFactoryCompletion([{ updatedAt }], undefined, now)).toBe(expected);
   expect(hasRecentFactoryCompletion([], updatedAt, now)).toBe(expected);
+});
+
+it("matches detectRevertCommitOnMain identically via createMainBranchRevertIndex across random commit streams", () => {
+  const oids = [
+    "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+    "a1b2c3d999999999999999999999999999999999",
+    "deadbeef1234567890abcdef1234567890abcdef",
+    "0123456789abcdef0123456789abcdef01234567",
+  ] as const;
+
+  const commitArb: fc.Arbitrary<MainBranchCommit> = fc.record({
+    oid: fc.constantFrom("1".repeat(40), "2".repeat(40), "3".repeat(40), "4".repeat(40)),
+    subject: fc.oneof(
+      fc.constant("feat: normal commit"),
+      fc.constantFrom(1, 2, 10, 12, 100).map((n) => `Revert "Fix something (#${n})"`),
+      fc.constantFrom(1, 10).map((n) => `revert: undo #${n} and #${n + 1}`),
+      fc.constant("Not a revert (#1)"),
+    ),
+    body: fc.oneof(
+      fc.constant(undefined),
+      fc.constant("Ordinary commit body"),
+      fc.tuple(fc.constantFrom(...oids), fc.boolean()).map(([oid, short]) =>
+        `This reverts commit ${short ? oid.slice(0, 7) : oid.toUpperCase()}.`),
+      fc.tuple(fc.constantFrom(...oids), fc.constantFrom(...oids)).map(([a, b]) =>
+        `This reverts commit ${a.slice(0, 10)}.\nThis reverts commit ${b}.`),
+    ),
+  });
+
+  const runArb = fc.record({
+    prNumber: fc.option(fc.constantFrom(1, 2, 10, 12, 100), { nil: undefined }),
+    headOid: fc.option(fc.constantFrom(...oids), { nil: undefined }),
+    mergeCommitOid: fc.option(fc.constantFrom(...oids), { nil: undefined }),
+  }).map(({ prNumber, headOid, mergeCommitOid }) => ({
+    prNumber,
+    headOid,
+    postMerge: mergeCommitOid ? { mergeCommitOid, mergedAt: 1000, requesterNotified: false, changelogAppended: false } : undefined,
+  }));
+
+  fc.assert(
+    fc.property(
+      fc.array(commitArb, { minLength: 0, maxLength: 16, size: "max" }),
+      fc.array(runArb, { minLength: 1, maxLength: 12, size: "max" }),
+      (commits, runs) => {
+        const index = createMainBranchRevertIndex(commits);
+        for (const run of runs) {
+          let oracle: { commit: MainBranchCommit; match: ReturnType<typeof detectRevertCommitOnMain> } | undefined;
+          for (const commit of commits) {
+            const match = detectRevertCommitOnMain(commit, run);
+            if (match.matched) {
+              oracle = { commit, match };
+              break;
+            }
+          }
+          expect(index.findRevertForRun(run)).toEqual(oracle);
+        }
+      },
+    ),
+    { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+  );
 });

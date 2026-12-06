@@ -7,7 +7,8 @@ import type {
   FactoryAutopilotProjectSnapshot,
   FactoryPolicy,
 } from "@pwragent/shared/factory-autopilot";
-import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import * as queueModel from "../factory-queue-model";
 import { FactoryWindow } from "../FactoryWindow";
 
 const asterKey = "directory:/example/aster";
@@ -224,5 +225,114 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
 
     await waitFor(() => expect(snapshotCalls).toBeGreaterThanOrEqual(2));
     await waitFor(() => expect(syncAttempts).toBeGreaterThanOrEqual(2));
+  });
+
+  it("keeps multi-project queue projection linear under staggered snapshots and avoids work on unchanged window focus", async () => {
+    const P = 8;
+    const M = 10;
+    const projects: FactoryProjectOption[] = Array.from({ length: P }, (_, i) => ({
+      key: `directory:/example/proj-${i}`,
+      label: `Proj ${i}`,
+      path: `/example/proj-${i}`,
+      tracked: true,
+      origin: { owner: "northwind-labs", repository: `proj-${i}` },
+    }));
+    const makeProj = (projectKey: string, idx: number): FactoryProjectProjection => ({
+      projectKey,
+      repository: { host: "github.com", owner: "northwind-labs", name: `proj-${idx}`, id: `repo-${idx}` },
+      authority: { source: "local_owner_github", observedAt: 1_790_000_000_000 },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: Array.from({ length: M }, (_, j) => ({
+        number: j + 1,
+        title: `Proj ${idx} PR #${j + 1}`,
+        url: `https://github.com/northwind-labs/proj-${idx}/pull/${j + 1}`,
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: (idx * 100 + j + 1).toString(16).padStart(40, "a"), baseOid: "b".repeat(40) },
+        activity: {
+          author: "alice",
+          checks: "passed",
+          review: "approved",
+          mergeable: "clean",
+          updatedAt: 1_790_000_000_000 - j * 1000,
+          changedFiles: ["src/index.ts"],
+          files: [{ path: "src/index.ts", additions: 5, deletions: 1 }],
+        },
+      })),
+    });
+
+    const buildSpy = vi.spyOn(queueModel, "buildFactoryQueueItem");
+    const listFactoryProjects = vi.fn(async () => projects.map((p) => ({ ...p })));
+    const readFactoryProjectsBatch = vi.fn(async (req: { projects: Array<{ projectKey: string }> }) =>
+      req.projects.map((entry) => {
+        const idx = projects.findIndex((p) => p.key === entry.projectKey);
+        return { projectKey: entry.projectKey, ok: true as const, projection: makeProj(entry.projectKey, idx) };
+      }),
+    );
+    const readFactoryProject = vi.fn(async (req: FactoryProjectReadRequest) => {
+      const idx = projects.findIndex((p) => p.key === req.projectKey);
+      return makeProj(req.projectKey, idx);
+    });
+
+    let snapshotCalls = 0;
+    let syncCalls = 0;
+    const pendingSnapshots = new Map<string, ReturnType<typeof deferred<FactoryAutopilotProjectSnapshot>>>();
+    const factoryAutopilot = vi.fn(async (cmd: FactoryAutopilotCommand) => {
+      if (cmd.action === "snapshot") {
+        snapshotCalls += 1;
+        const gate = deferred<FactoryAutopilotProjectSnapshot>();
+        pendingSnapshots.set(cmd.projectKey, gate);
+        return gate.promise;
+      }
+      if (cmd.action === "sync_inventory") {
+        syncCalls += 1;
+        return makeSnapshot(cmd.projectKey, "observe", 0, []);
+      }
+      return makeSnapshot(cmd.projectKey, "observe", 0, []);
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects,
+      readFactoryProject,
+      readFactoryProjectsBatch,
+      factoryAutopilot,
+      openFactoryThread: vi.fn(async () => {}),
+    });
+
+    render(<FactoryWindow />);
+    await waitFor(() => expect(syncCalls).toBe(P));
+
+    // Resolve each project's snapshot in its own React commit to expose O(P^2 * M) rebuilds.
+    for (let resolved = 0; resolved < P; resolved++) {
+      await waitFor(() => expect(pendingSnapshots.size).toBeGreaterThan(0));
+      const [key, gate] = pendingSnapshots.entries().next().value!;
+      pendingSnapshots.delete(key);
+      await act(async () => {
+        gate.resolve(makeSnapshot(key, "observe", 0, []));
+        await Promise.resolve();
+      });
+    }
+    await waitFor(() => expect(snapshotCalls).toBe(P));
+
+    // Per-project memoization keeps total builds strictly O(P * M):
+    // inventory (P*M) + sync (P*M) + snapshots (P*M) + 1 auto-detail (M) <= 3.5 * P * M.
+    // Without per-project memoization, P staggered snapshot commits alone exceed P^2 * M (640+).
+    expect(buildSpy.mock.calls.length).toBeLessThanOrEqual(4 * P * M);
+
+    // Unchanged window focus must trigger 0 extra autopilot snapshots and 0 item rebuilds.
+    buildSpy.mockClear();
+    const listBeforeFocus = listFactoryProjects.mock.calls.length;
+    const snapshotsBeforeFocus = snapshotCalls;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(listFactoryProjects.mock.calls.length).toBeGreaterThan(listBeforeFocus));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(snapshotCalls).toBe(snapshotsBeforeFocus);
+    expect(buildSpy.mock.calls.length).toBe(0);
   });
 });
