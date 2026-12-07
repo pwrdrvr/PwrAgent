@@ -103,9 +103,8 @@ describe("PwrAgent tool discovery", () => {
     expect(used.filter((name) => !VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     expect(forbidden.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     expect(onDemand.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
-    // The manager's one route to a thread with more access than its own: a
-    // card the operator starts. Without it the refusal is a dead end.
-    expect(onDemand).toEqual(["add_todo"]);
+    // Project setup and operator-started cards are loaded only for those requests.
+    expect(onDemand.sort()).toEqual(["add_todo", "configure_factory_project_workflow", "read_factory_project_setup"]);
     // Every eager tool earns its per-turn cost by being one the instructions use.
     expect([...VOICE_MANAGER_EAGER_TOOLS].filter((name) => !used.includes(name))).toEqual([]);
   });
@@ -126,6 +125,8 @@ describe("PwrAgent tool discovery", () => {
   it("finds Factory co-pilot tools from natural Factory voice queries", () => {
     const names = (query: string, limit = 5) =>
       searchPwrAgentTools(catalog, query, limit).map((tool) => tool.name);
+    expect(names("set up factory project workflows")).toContain("configure_factory_project_workflow");
+    expect(names("inspect project workflow setup readiness")).toContain("read_factory_project_setup");
     expect(names("factory board lanes backlog todos")).toContain("read_factory_state");
     expect(names("factory pr review staleness logic diff")).toContain("read_factory_pr_evidence");
     expect(names("factory risk assessment factory_pr_review_v1")).toContain("assess_factory_pr");

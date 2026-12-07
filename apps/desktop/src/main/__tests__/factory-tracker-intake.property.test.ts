@@ -1002,6 +1002,13 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
     const storedIssues = new Map<string, FactoryDeliveryLoopIssueInput>();
     const store: FactoryDeliveryLoopStore = {
       readConfig: (pk) => configs.get(pk),
+      updateConfig: (projectKey, update) => {
+        const current = configs.get(projectKey);
+        const config = update(current);
+        if (config === current) return { config, changed: false };
+        configs.set(projectKey, structuredClone(config));
+        return { config, changed: true };
+      },
       saveConfig: (cfg) => {
         configs.set(cfg.projectKey, structuredClone(cfg));
         return true;

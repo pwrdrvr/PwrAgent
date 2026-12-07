@@ -134,6 +134,11 @@ async function scanRepoSkillDirectory(
   return entries;
 }
 
+export async function readFactoryRepoSkills(projectPath: string): Promise<FactoryProjectSkillCatalogEntry[]> {
+  const roots = [".agents/skills", ".claude/skills"];
+  return (await Promise.all(roots.map((root) => scanRepoSkillDirectory(projectPath, root)))).flat();
+}
+
 export interface FactoryProjectSkillsPorts {
   listBackendSkills: (backend: AppServerBackendKind, cwd: string) => Promise<AppServerSkillSummary[]>;
   configuredHarnesses: () => AppServerBackendKind[];
@@ -147,9 +152,8 @@ export async function collectFactoryProjectSkills(
   const configuredHarnesses = ports.configuredHarnesses();
   const entries: FactoryProjectSkillCatalogEntry[] = [];
 
-  const [agentsSkills, claudeSkills, ...backendResults] = await Promise.all([
-    scanRepoSkillDirectory(projectPath, ".agents/skills"),
-    scanRepoSkillDirectory(projectPath, ".claude/skills"),
+  const [repoSkills, ...backendResults] = await Promise.all([
+    readFactoryRepoSkills(projectPath),
     ...configuredHarnesses.map(async (harness) => {
       try {
         const list = await Promise.race([
@@ -165,7 +169,7 @@ export async function collectFactoryProjectSkills(
     }),
   ]);
 
-  entries.push(...agentsSkills, ...claudeSkills);
+  entries.push(...repoSkills);
   for (const { harness, list } of backendResults) {
     for (const skill of list) {
       const { displayPath, origin } = classifySkillOrigin(skill, projectPath);

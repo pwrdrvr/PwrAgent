@@ -12,7 +12,7 @@ import type {
   FactoryDeliveryLoopState,
 } from "@pwragent/shared/factory-delivery-loop";
 import { isLinearMcpServerUrl } from "@pwragent/shared/linear-paste";
-import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
+import type { McpConnectionRecord, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { SandboxerCleanupTransport } from "../mcp-connections/sandboxer-pr-cleanup";
 
 const LINEAR_SCOPE_KEY = JSON.stringify(["pwragent-factory-delivery-loop"]);
@@ -715,15 +715,16 @@ export function parseLinearIssuesPayload(raw: unknown): HydratedLinearIssue[] {
   return parsed;
 }
 
+export function isEnabledLinearConnection(connection: McpConnectionRecord): boolean {
+  return connection.enabled && (
+    connection.linearPasteImages !== undefined
+    || (typeof connection.serverUrl === "string" && isLinearMcpServerUrl(connection.serverUrl))
+    || /\blinear\b/i.test(connection.displayName ?? "")
+  );
+}
+
 export function selectLinearMcpConnectionIds(connections: readonly McpConnectionStatus[]): string[] {
-  const candidates = connections.filter((connection) => (
-    connection.enabled
-    && (
-      connection.linearPasteImages !== undefined
-      || (typeof connection.serverUrl === "string" && isLinearMcpServerUrl(connection.serverUrl))
-      || /\blinear\b/i.test(connection.displayName ?? "")
-    )
-  ));
+  const candidates = connections.filter(isEnabledLinearConnection);
   candidates.sort((left, right) => {
     const leftReady = left.state === "ready" ? 0 : 1;
     const rightReady = right.state === "ready" ? 0 : 1;
@@ -751,6 +752,10 @@ function findMatchingTool(
     if (match) return match;
   }
   return undefined;
+}
+
+export function findLinearIssueListingTool(names: readonly string[]): string | undefined {
+  return findMatchingTool(names, ["list_issues", "search_issues", "get_issues"]);
 }
 
 export function createFactoryDeliveryLoopLinearClient(
@@ -1278,11 +1283,7 @@ export function createFactoryDeliveryLoopLinearClient(
 
     async fetchTeamIssues({ teamKey, projectId, signal }): Promise<HydratedLinearIssue[]> {
       return await withLinearSession(signal, async (session, toolNames) => {
-        const listTool = findMatchingTool(toolNames, [
-          "list_issues",
-          "search_issues",
-          "get_issues",
-        ]);
+        const listTool = findLinearIssueListingTool(toolNames);
         if (!listTool) {
           throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
         }
@@ -1308,11 +1309,7 @@ export function createFactoryDeliveryLoopLinearClient(
       warnings?: string[];
     }> {
       return await withLinearSession(signal, async (session, toolNames) => {
-        const listTool = findMatchingTool(toolNames, [
-          "list_issues",
-          "search_issues",
-          "get_issues",
-        ]);
+        const listTool = findLinearIssueListingTool(toolNames);
         if (!listTool) {
           throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
         }

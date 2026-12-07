@@ -1,0 +1,76 @@
+---
+name: factory-project-setup
+description: Set up Factory workflows for a project, inspect repository policy and profile presets, configure steps and gates, enroll in dry run, or propose a shared Factory policy PR.
+---
+# Set up Factory for a project
+
+Identify the local project by its registered `directory:…` projectKey. For “this project”, use operator focus or the current thread’s project. Resolve an ambiguous project or machine before making changes. Call `read_factory_project_setup` with the key. Report the policy ref, status and warnings, effective workflow source, and delivery-loop mode. An unresolved default branch needs investigation before proposing a replacement policy.
+
+## Discover verification and review requirements
+
+Inspect repository instructions, CI workflow triggers and job names, package scripts, and the project skills returned by inspection. Match test, lint and build commands to those used by CI. Confirm required checks from branch protection or rulesets when available. Record unknown requirements explicitly. Select relevant skills by their discovered names and paths. A Voice Manager can use the returned policy and skills and send repository discovery to the project worktree.
+
+## Profile workflows
+
+Use the returned presets, including `pr-early` and `pr-late`, or a custom library ID. Assign a preset with `configure_factory_project_workflow`:
+
+```json
+{"projectKey":"directory:/path/to/repo","action":"assign_workflow","workflowId":"pr-late"}
+```
+
+Omitting `steps` restores the preset for this project. To customize it, supply the complete ordered step list. Start from the existing steps to preserve unrelated gates. Each step has a unique `id`, `kind`, `label` (up to 40 characters) and `gate`, with optional `badge` (up to 18 characters) and `enabled`. Commit is first and open_pr appears once. Both are always enabled. Other steps can run before or after open_pr.
+
+| Kind | Gate | Profile options |
+| --- | --- | --- |
+| commit | auto or pause | autoCommitIdleMin (5–60 or null) |
+| review | auto or pause | resolveFindings, fixRounds (1–3) |
+| prompt | auto or pause | when (always or logic), inline text or snippetId |
+| rebase | auto or pause | |
+| open_pr | ask or auto | draft |
+
+A pause stops semi-auto after the step. An ask gate waits for permission to open the PR. Prompt text can mention a discovered skill as `[$skill](path)`. Reuse a returned snippet ID when appropriate. Snippets have id, name, text, revision and scope (`profile` or the directory key). The project-scoped snippet wins on an ID collision. A project override records the preset revision it was based on. Re-read after changing the assignment. A default-branch workflow takes precedence over the saved profile assignment.
+
+## Shared repository policy
+
+Create or edit `.pwragent/FACTORY.md` through an isolated worktree PR. Use `handoff_task` with the project path in `cwd` and `workspaceMode: "new_worktree"`, or `add_todo` with a `start_thread` action and workMode `worktree`. Include the project, verified commands, intended gates and requested policy changes in the handoff. The Voice Manager uses the card route. Leave the operator’s checkout untouched.
+
+Factory reads the repository’s default-branch tip. A worktree or PR cannot change its own effective policy. The YAML frontmatter supplies policy and the Markdown body supplies agent instructions. Repository files never grant standing merge or spend authority. A spend cap limits usage and a gate governs one workflow step. Neither authorizes a purchase, live enrollment or merge.
+
+For example, after verifying the commands in the project:
+
+```markdown
+---
+autopilot:
+  mode: observe
+verify:
+  commands: ["pnpm test", "pnpm lint"]
+workflow:
+  name: Reviewed PR
+  steps:
+    - {id: commit, kind: commit, label: Commit, gate: auto}
+    - {id: review, kind: review, label: Review, gate: pause}
+    - {id: open_pr, kind: open_pr, label: Open PR, gate: ask}
+---
+Run the project checks and summarize the review findings before opening the PR.
+```
+
+Use only the sections the project needs. The policy reader accepts these YAML fields:
+
+| Section | Fields |
+| --- | --- |
+| autopilot | mode (off, observe, semi_auto, enforce), preferred_backend, daily_spend_usd (nonnegative), max_concurrent_runs (1–20) |
+| intake | linear_team, label, red_main (boolean) |
+| triage | spec_needed_threshold (0–1), sensitive_forces_human (boolean) |
+| verify | commands, ui_paths (string lists) |
+| risk_routing | allow_github_approved_ready, allow_low_risk_fast_path (booleans), low_risk_max_lines, low_risk_max_files (nonnegative integers) |
+| review | max_rounds (0–3), later_rounds (new_diff or full_diff), coverage (substantial or exact_head), two_tier_enabled, max_agent_batches (1–8), threshold, concern_threshold, drift_threshold (0–1), tier1_provider (auto, local_clef, typesafe_jev or openai_decisions) |
+| seats | by_band with low, medium, high (0, 1 or 2 each), or those bands directly under seats. always_human extends mandatory path patterns. agent_approval_counts is fixed to false. |
+| workflow | name and steps |
+
+Repository steps use id, kind, label, badge, gate and enabled. Kind-specific YAML keys are auto_commit_idle_min, resolve_findings, fix_rounds, when, text and draft. Use inline prompt text in repository steps. Named documents under `.pwragent/workflows/<name>.md` accept top-level name, description and steps, followed by Markdown instructions. Use the main policy’s workflow section to select repository-wide steps.
+
+## Enroll in dry run
+
+Read tracker readiness, enrollment, mode, requiredChecks and caps. Tracker discovery reports the last local observation. An untested connection needs verification in the operator controls. Check the team scope before expecting Linear intake. If the operator wants enrollment, call the same configure tool with action `enroll_dry_run` and the project key. Supply linearTeamKey or linearProjectId only when known. Re-read and report the observed enrollment and mode. Inspect the dry-run plan before the operator considers live execution in Factory. Keep standing authority and live-mode decisions in the operator controls.
+
+The loop reports per-issue caps for implement, ciFix, reviewFix, mergeQueueFix, noCiTicks, totalAttempts, reviewerBootRetries and infraFailures. The perTick limits cover implement, fix, reviewer, preflight and notifications. Preserve the operator’s caps, required checks and review gate during enrollment.

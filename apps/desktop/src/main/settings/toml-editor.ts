@@ -69,6 +69,8 @@ export type TomlEdit =
       comment?: string;
       /** Update existing rows in place using this stable identity field. */
       identityKey?: string;
+      /** Replace only rows matching this field, including removal of their omitted keys. */
+      replaceRowsWhere?: { field: string; equals: string; ownedFields?: readonly string[] };
     }
   | { op: "deleteTableArray"; path: readonly string[] };
 
@@ -391,6 +393,10 @@ function planEdits(model: SourceModel, edits: readonly TomlEdit[]): EditPlan {
       const entries = new Map(edit.value.map((row) => [row[identityKey], row]));
       const sections = findTableArraySections(model, tableName);
       for (const section of sections) {
+        if (edit.replaceRowsWhere) {
+          const field = findKey(section, edit.replaceRowsWhere.field);
+          if (!field || parseExistingValue(model.lines, field)?.value !== edit.replaceRowsWhere.equals) continue;
+        }
         const key = findKey(section, identityKey);
         const identity = key && parseExistingValue(model.lines, key)?.value;
         const row = typeof identity === "string" ? entries.get(identity) : undefined;
@@ -402,6 +408,14 @@ function planEdits(model: SourceModel, edits: readonly TomlEdit[]): EditPlan {
           continue;
         }
         entries.delete(row[identityKey]);
+        if (edit.replaceRowsWhere) {
+          for (const field of section.keys) {
+            if (!Object.hasOwn(row, field.name)
+              && (!edit.replaceRowsWhere.ownedFields || edit.replaceRowsWhere.ownedFields.includes(field.name))) {
+              lineOps.push({ kind: "replace", startLine: field.startLine, endLine: field.endLine, newLines: [] });
+            }
+          }
+        }
         for (const [name, value] of Object.entries(row)) {
           const field = findKey(section, name);
           if (!field) {

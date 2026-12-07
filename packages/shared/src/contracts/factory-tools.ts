@@ -1,3 +1,4 @@
+import type { FactoryWorkflowStep } from "../factory-workflow";
 import type {
   AppServerBackendKind,
   ThreadIdentifier,
@@ -10,6 +11,8 @@ import type {
 import { OPERATOR_FOCUS_FACTORY_MODES } from "./star-map-tools";
 
 export const PWRAGENT_FACTORY_OPERATION_NAMES = [
+  "read_factory_project_setup",
+  "configure_factory_project_workflow",
   "read_factory_state",
   "read_factory_pr_evidence",
   "focus_factory_item",
@@ -113,7 +116,13 @@ export type ScheduleFactoryMergeAfterReadyToolArgs = {
   createIsolatedWorktree?: boolean;
 };
 
+export type ConfigureFactoryProjectWorkflowArgs =
+  | { projectKey: string; action: "assign_workflow"; workflowId: string; steps?: FactoryWorkflowStep[] }
+  | { projectKey: string; action: "enroll_dry_run"; linearTeamKey?: string; linearProjectId?: string };
+
 export type PwrAgentFactoryToolArgsByOperation = {
+  read_factory_project_setup: { projectKey: string };
+  configure_factory_project_workflow: ConfigureFactoryProjectWorkflowArgs;
   read_factory_state: ReadFactoryStateToolArgs;
   read_factory_pr_evidence: ReadFactoryPrEvidenceToolArgs;
   focus_factory_item: FocusFactoryItemToolArgs;

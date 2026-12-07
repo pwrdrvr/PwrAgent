@@ -2204,6 +2204,7 @@ export type DesktopSettingsConfigPatch = {
     requireExactHeadReview?: boolean;
     projectPolicy?: { projectKey: string; patch: import("../factory-autopilot").FactoryLocalProjectPolicy };
     projectTracking?: { projectKey: string; tracked: boolean };
+    projectWorkflow?: { projectKey: string; assignment: import("../factory-workflow").FactoryProjectWorkflowAssignment };
     workflowLibrary?: import("../factory-workflow").FactoryWorkflowLibrarySnapshot;
   };
   ui?: {

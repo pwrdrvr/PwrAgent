@@ -1588,6 +1588,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     }));
   }
+  let factoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
   factoryConditionalMergeRef = wireOwnerFactoryTools({
     host,
     registry,
@@ -1596,6 +1597,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     federationRuntime,
     decisionHandler,
     factoryAutopilot,
+    getDeliveryLoop: () => factoryDeliveryLoop,
+    mcpGateway,
     factoryAutopilotLanding: factoryAutopilotLandingRef,
     recordTerminalPrLifecycle,
     ownerSubscriptions,
@@ -2029,7 +2032,7 @@ wireOwnerRendererEvents();
 
   const factoryWorkItemDag = factoryOperator ? createFactoryWorkItemDagStorage() : undefined;
 
-  const factoryDeliveryLoop = factoryOperator ? (() => {
+  factoryDeliveryLoop = factoryOperator ? (() => {
     const linearClient = createFactoryDeliveryLoopLinearClient({
       listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
       openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),

@@ -940,6 +940,11 @@ export interface FactoryDeliveryLoopStore {
   listEnrolledConfigs?(): FactoryDeliveryLoopConfig[];
   /** Saves config only when semantic fields differ from persisted state. Returns true when a commit occurred. */
   saveConfig(config: FactoryDeliveryLoopConfig): boolean;
+  /** Evaluate against the current row under the write lock. Returning the row itself preserves it. */
+  updateConfig(
+    projectKey: string,
+    update: (current: FactoryDeliveryLoopConfig | undefined) => FactoryDeliveryLoopConfig,
+  ): { config: FactoryDeliveryLoopConfig; changed: boolean };
   listIssues(projectKey: string): FactoryDeliveryLoopIssueInput[];
   /**
    * Upserts only issues whose persisted JSON differs from the stored row in one
