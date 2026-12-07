@@ -144,6 +144,7 @@ import {
   type RefObject,
   type SetStateAction,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -521,9 +522,11 @@ import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
 import {
+  composerSavePromptProject,
   slashCommandMatchesText,
   type SlashCommandSuggestion,
 } from "./slash-command-suggestions";
+import { SavePromptHost, TranscriptSavePromptContext } from "../saved-prompts/SavePrompt";
 import { SlashPickerEmptyTab, SlashPickerTabs } from "./SlashPickerTabs";
 import { SLASH_PICKER_LISTBOX_LABELS, slashPickerKeyAction } from "./slash-picker-tabs";
 import { useSlashPickerSources } from "./useSlashPickerSources";
@@ -2294,6 +2297,8 @@ function ComposerThreadOptionsMenu(props: {
   mcpConnectionCount?: number;
   onAgentThreadChange?: (agentThread: boolean) => void;
   onAgentPresets?: () => void;
+  /** The draft as canonical Markdown, offered to Save draft as prompt. */
+  draftText?: string;
   onShowMcpInventory?: () => void;
   /** Whose own MCP config the inventory row opens. */
   mcpInventoryAgent?: "codex" | "claude";
@@ -2324,6 +2329,7 @@ function ComposerThreadOptionsMenu(props: {
   renderFoldedItems?: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const savePrompt = useContext(TranscriptSavePromptContext);
   const [requestedJobMonitorCreation, setRequestedJobMonitorCreation] = useState<boolean>();
   const [failedJobMonitorCreation, setFailedJobMonitorCreation] = useState<boolean>();
   const [jobMonitorEnabledDuringTurn, setJobMonitorEnabledDuringTurn] = useState<string>();
@@ -2565,6 +2571,12 @@ function ComposerThreadOptionsMenu(props: {
             <button className="composer-dropdown__option" disabled={props.disabled} role="menuitem" type="button"
               onClick={() => { hideMenuTooltip(); setOpen(false); props.onAgentPresets?.(); }}>
               Start from preset…
+            </button>
+          ) : null}
+          {savePrompt && props.draftText?.trim() ? (
+            <button className="composer-dropdown__option" role="menuitem" type="button"
+              onClick={() => { hideMenuTooltip(); setOpen(false); savePrompt(props.draftText!); }}>
+              Save draft as prompt…
             </button>
           ) : null}
           {props.onJobMonitorCreationChange ? (
@@ -3384,7 +3396,12 @@ function ComposerApplicationButton(props: {
 
 export const Composer = memo(function Composer(props: ComposerProps) {
   const view = useComposerController(props);
-  return <ComposerView render={view} />;
+  // Save draft as prompt (thread options) opens its dialog through this host.
+  return (
+    <SavePromptHost desktopApi={props.desktopApi} project={composerSavePromptProject(props)}>
+      <ComposerView render={view} />
+    </SavePromptHost>
+  );
 });
 
 function useScopedComposerError<Meta = undefined>(scopeKey: string) {
@@ -16988,6 +17005,7 @@ function useComposerController(props: ComposerProps) {
             key={composerScopeKey}
             triggerRef={threadOptionsTriggerRef}
             renderFoldedItems={renderFoldedComposerItems}
+            draftText={canonicalDraft}
             agentThread={props.thread?.agentChange && !props.thread.agentChange.error
               ? props.thread.agentChange.enabled
               : Boolean(props.launchpad?.agent ?? props.thread?.agent)}

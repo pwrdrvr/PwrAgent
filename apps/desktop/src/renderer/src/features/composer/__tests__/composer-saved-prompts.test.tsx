@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ComposerDraftSnapshotRecord } from "@pwragent/shared/contracts/composer-drafts";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import type { SavedPrompt, SavedPromptsListRequest } from "@pwragent/shared/saved-prompts";
+import type { AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import type { SavedPrompt, SavedPromptSaveRequest, SavedPromptsListRequest } from "@pwragent/shared/saved-prompts";
 import { Composer } from "../Composer";
 
 const THREAD: NavigationThreadSummary = {
@@ -38,24 +39,25 @@ function sent(text: string, updatedAt: number, scope: Partial<ComposerDraftSnaps
 
 function renderComposer(
   prompts: SavedPrompt[],
-  options: { compactCommand?: boolean; sentDrafts?: ComposerDraftSnapshotRecord[] } = {},
+  options: { compactCommand?: boolean; sentDrafts?: ComposerDraftSnapshotRecord[]; skills?: AppServerSkillSummary[] } = {},
 ) {
   const listSavedPrompts = vi.fn(async (_request: SavedPromptsListRequest) => ({ prompts }));
   const listSentComposerDrafts = vi.fn(async () => ({ drafts: options.sentDrafts ?? [] }));
+  const saveSavedPrompt = vi.fn(async (request: SavedPromptSaveRequest) => prompt(request.name, request.body));
   const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "thread-1", turnId: "turn-1" }));
   const compactThread = vi.fn(async () => ({ backend: "codex" as const, threadId: "thread-1", turnId: "compact-1" }));
   render(
     <Composer
-      desktopApi={{ onAgentEvent: () => () => undefined, startTurn, listSavedPrompts, listSentComposerDrafts, compactThread }}
+      desktopApi={{ onAgentEvent: () => () => undefined, startTurn, listSavedPrompts, listSentComposerDrafts, saveSavedPrompt, compactThread }}
       disabled={false}
       providerCommands={options.compactCommand
         ? [{ name: "compact", description: "Compact this thread's context.", backend: "codex", scope: "backend", source: "provider" }]
         : undefined}
-      skills={[]}
+      skills={options.skills ?? []}
       thread={THREAD}
     />,
   );
-  return { compactThread, listSavedPrompts, startTurn, reply: screen.getByLabelText("Reply") };
+  return { compactThread, listSavedPrompts, saveSavedPrompt, startTurn, reply: screen.getByLabelText("Reply") };
 }
 
 async function type(reply: HTMLElement, value: string) {
@@ -162,6 +164,55 @@ describe("saved prompts on the / picker", () => {
     await press(reply, "Enter");
     expect(reply).toHaveValue("Fix the flaky test.");
     expect(startTurn).not.toHaveBeenCalled();
+  });
+
+  it("saves the draft as a prompt from Thread options, for this project, without sending it", async () => {
+    const { reply, saveSavedPrompt, startTurn } = renderComposer([]);
+    fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+    // Nothing to save yet.
+    expect(screen.queryByRole("menuitem", { name: "Save draft as prompt…" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+
+    await type(reply, "Audit this PR for scaling bugs.");
+    fireEvent.click(screen.getByRole("button", { name: /^Thread options/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Save draft as prompt…" }));
+    });
+    const dialog = screen.getByRole("dialog", { name: "Save as prompt" });
+    expect(within(dialog).getByRole("textbox", { name: "Prompt" })).toHaveValue("Audit this PR for scaling bugs.");
+    expect(within(dialog).getByRole("combobox", { name: "Offer in" })).toHaveTextContent("This project (repo)");
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save prompt" }));
+    });
+    expect(saveSavedPrompt).toHaveBeenCalledWith({
+      name: "audit-this-pr-for",
+      body: "Audit this PR for scaling bugs.",
+      projectPath: "/repo",
+    });
+    expect(reply).toHaveValue("Audit this PR for scaling bugs.");
+    expect(startTurn).not.toHaveBeenCalled();
+  });
+
+  it("keeps a skill chip in the draft it saves as a prompt", async () => {
+    const body = "Use [$scaling-audit](/skills/scaling/SKILL.md) on this PR.";
+    const { reply, saveSavedPrompt } = renderComposer([prompt("scaling", body)], {
+      skills: [{ name: "scaling-audit", path: "/skills/scaling/SKILL.md", description: "Find quadratic work." }],
+    });
+    await type(reply, "/scaling");
+    await waitFor(() => expect(screen.getByRole("option", { name: /\/scaling/ })).toBeInTheDocument());
+    await press(reply, "Enter");
+    // The chip shows as its name in the draft, not as Markdown.
+    expect((reply as HTMLTextAreaElement).value).not.toContain("](");
+    fireEvent.click(screen.getByRole("button", { name: /^Thread options/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Save draft as prompt…" }));
+    });
+    const dialog = screen.getByRole("dialog", { name: "Save as prompt" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "again" } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save prompt" }));
+    });
+    expect(saveSavedPrompt).toHaveBeenCalledWith(expect.objectContaining({ body }));
   });
 
   it("keeps Enter from sending the bare / on an empty Prompts tab", async () => {

@@ -108,7 +108,7 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi }) {
         <div className="settings-archive-empty">
           <p className="settings-archive-empty__title">No saved prompts</p>
           <p className="settings-archive-empty__detail">
-            Hover a message you sent and choose Save as prompt, or save a draft from the composer&apos;s menu.
+            Hover a message you sent and choose Save as prompt, or choose Save draft as prompt in the composer&apos;s Thread options.
           </p>
         </div>
       ) : null}

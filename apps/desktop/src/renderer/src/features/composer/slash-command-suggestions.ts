@@ -98,10 +98,20 @@ export function rankSlashCommandSuggestions(
 }
 
 export type ComposerProjectSource = {
-  directory?: { path?: string };
-  launchpad?: { directoryPath?: string };
-  thread?: { linkedDirectories?: readonly { path: string }[] };
+  directory?: { label?: string; path?: string };
+  launchpad?: { directoryLabel?: string; directoryPath?: string };
+  thread?: { linkedDirectories?: readonly { label?: string; path: string }[] };
 };
+
+/** The composer's project, named, for Save draft as prompt's Offer in. */
+export function composerSavePromptProject(props: ComposerProjectSource): { label: string; path: string } | undefined {
+  const path = composerProjectPath(props);
+  if (!path) return undefined;
+  const label = props.thread
+    ? props.thread.linkedDirectories?.[0]?.label
+    : props.launchpad?.directoryPath ? props.launchpad.directoryLabel : props.directory?.label;
+  return { label: label || path, path };
+}
 
 /**
  * The project checkout whose prompts this composer offers: a thread's
