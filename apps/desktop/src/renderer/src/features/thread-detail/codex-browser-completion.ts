@@ -483,7 +483,7 @@ export function projectCodexBrowserUseEntries(
       hasSegmentTurn = true;
     }
 
-    if (entry.type === "review") {
+    if (entry.type === "review" || (entry.type === "activity" && entry.hookPrompt)) {
       resetSegment(entryTurnId, true);
       result.push(entry);
       continue;

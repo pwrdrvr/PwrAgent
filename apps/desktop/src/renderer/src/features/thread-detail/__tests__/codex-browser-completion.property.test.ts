@@ -200,6 +200,17 @@ it("preserves original item order for all surviving entries across arbitrary tur
   );
 });
 
+it("keeps a browser completion after a revision hook when the browser call preceded it", () => {
+  const activity = browserActivity("preview", "turn-1", { backend: "iab", browserId: "iab" });
+  const hook: AppServerThreadActivityEntry = {
+    id: "revision", type: "activity", hookPrompt: true, summary: "Hook prompt", turn: activity.turn,
+    details: [{ id: "fragment", kind: "command", label: "Hook run guide-review", hookRunId: "guide-review" }],
+  };
+  const afterHook = commentary(directive("Revised preview"));
+  const projected = projectCodexBrowserUseEntries([activity, hook, afterHook], "codex");
+  expect(projected.map(entry => entry.id)).toEqual([activity.id, hook.id, afterHook.id]);
+});
+
 it("never associates a ::browser-complete marker across turn, user, final-answer, or already-claimed boundaries", () => {
   const crossTurn = projectCodexBrowserUseEntries(
     [
