@@ -1,5 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   FactoryAutopilotCommand,
@@ -60,6 +62,51 @@ function makeProjection(projectKey: string, repo: string): FactoryProjectProject
   };
 }
 
+function mockEmptyFleet(
+  projectCount: number,
+  snapshotReply: (key: string) => Promise<void>,
+  batchReply: () => Promise<void>,
+) {
+  const projects: FactoryProjectOption[] = Array.from({ length: projectCount }, (_, index) => ({
+    key: `directory:/repos/Repo${index}`,
+    label: `Repo${index}`,
+    path: `/repos/Repo${index}`,
+    tracked: true,
+    origin: { owner: "pwrdrvr", repository: `Repo${index}` },
+    repositoryKey: `github.com/pwrdrvr/repo${index}`,
+  }));
+  const callsByProject = new Map<string, string[]>();
+  const readFactoryProjectsBatch = vi.fn(async (req: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> => {
+    await batchReply();
+    return req.projects.map((item) => ({
+      projectKey: item.projectKey,
+      ok: true,
+      projection: makeProjection(item.projectKey, item.repository ?? pathBasename(item.projectKey)),
+    }));
+  });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => projects,
+    openFactoryThread: vi.fn(),
+    readFactoryProject: vi.fn(async () => { throw new Error("expected batch read"); }),
+    readFactoryProjectsBatch,
+    factoryAutopilot: async (cmd: FactoryAutopilotCommand) => {
+      if (cmd.action !== "snapshot" && cmd.action !== "sync_inventory") return undefined;
+      const actions = callsByProject.get(cmd.projectKey) ?? [];
+      actions.push(cmd.action);
+      callsByProject.set(cmd.projectKey, actions);
+      if (cmd.action === "snapshot") await snapshotReply(cmd.projectKey);
+      return makeSnapshot(cmd.projectKey, `pwrdrvr/${pathBasename(cmd.projectKey)}`);
+    },
+  });
+  return () => {
+    expect(readFactoryProjectsBatch).toHaveBeenCalledTimes(1);
+    expect(callsByProject.size).toBe(projectCount);
+    for (const project of projects) {
+      expect(callsByProject.get(project.key), project.key).toHaveLength(1);
+    }
+  };
+}
+
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
@@ -69,72 +116,39 @@ afterEach(() => {
 
 describe("FactoryWindow Autopilot cold-open fanout scaling", () => {
   it.each([8, 16, 32])("issues exactly 1 Autopilot IPC per empty repository at N=%i even when fleet batch settles mid-snapshot sweep", async (projectCount) => {
-    const projects: FactoryProjectOption[] = Array.from({ length: projectCount }, (_, index) => ({
-      key: `directory:/repos/Repo${index}`,
-      label: `Repo${index}`,
-      path: `/repos/Repo${index}`,
-      tracked: true,
-      origin: { owner: "pwrdrvr", repository: `Repo${index}` },
-      repositoryKey: `github.com/pwrdrvr/repo${index}`,
-    }));
+    const snapshots = Promise.withResolvers<void>();
+    const expectOneCallPerProject = mockEmptyFleet(projectCount, () => snapshots.promise, async () => {});
+    await act(async () => { render(<FactoryWindow />); });
+    await act(async () => { snapshots.resolve(); });
+    expectOneCallPerProject();
+  });
 
-    const callsByProject = new Map<string, string[]>();
-    const pendingResolvers: Array<() => void> = [];
-
-    const factoryAutopilot = vi.fn(async (cmd: FactoryAutopilotCommand): Promise<unknown> => {
-      if (cmd.action !== "snapshot" && cmd.action !== "sync_inventory") return undefined;
-      const list = callsByProject.get(cmd.projectKey) ?? [];
-      list.push(cmd.action);
-      callsByProject.set(cmd.projectKey, list);
-      const repoName = pathBasename(cmd.projectKey);
-      // Delay snapshot calls behind a barrier so readFactoryProjectsBatch
-      // completes while most snapshots are still queued and 2 are in flight.
-      if (cmd.action === "snapshot") {
-        await new Promise<void>((resolve) => { pendingResolvers.push(resolve); });
-      }
-      return makeSnapshot(cmd.projectKey, `pwrdrvr/${repoName}`);
-    });
-
-    const readFactoryProjectsBatch = vi.fn(async (req: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> =>
-      req.projects.map((item) => ({
-        projectKey: item.projectKey,
-        ok: true as const,
-        projection: makeProjection(item.projectKey, item.repository ?? pathBasename(item.projectKey)),
-      })));
-
-    vi.stubGlobal("pwragent", {
-      listFactoryProjects: async () => projects,
-      openFactoryThread: vi.fn(async () => {}),
-      readFactoryProject: vi.fn(async () => { throw new Error("expected batch read"); }),
-      readFactoryProjectsBatch,
-      factoryAutopilot,
-    });
-
-    render(<FactoryWindow />);
-
-    await waitFor(() => expect(readFactoryProjectsBatch).toHaveBeenCalledTimes(1));
-
-    // Drain any queued snapshot promises iteratively until all workers finish.
-    for (let wave = 0; wave < projectCount + 4; wave++) {
-      await act(async () => {
-        const batch = pendingResolvers.splice(0);
-        for (const resolve of batch) resolve();
-        await Promise.resolve();
-      });
-    }
-
-    await waitFor(() => {
-      expect(callsByProject.size).toBe(projectCount);
-    });
-
-    const totalCalls = [...callsByProject.values()].reduce((sum, list) => sum + list.length, 0);
-    // Pre-fix: projects whose snapshot hadn't finished yet when readFactoryProjectsBatch returned
-    // received BOTH `snapshot` AND `sync_inventory` (2N calls for N empty repos).
-    // Fixed: each empty repo receives strictly 1 Autopilot IPC (N total).
-    expect(totalCalls).toBe(projectCount);
-    for (const [key, actions] of callsByProject) {
-      expect(actions, `duplicate autopilot calls for ${key}: ${actions.join(", ")}`).toHaveLength(1);
-    }
+  it("reuses a snapshot that settles between the fleet commit and its inventory effect", async () => {
+    // Repo1 frees a worker for Repo2. The batch lands, then Repo2 and Repo0 finish.
+    const scheduler = fc.schedulerFor([3, 1, 4, 2]);
+    const inventoryCommit = Promise.withResolvers<void>();
+    let batchReturned = false;
+    const expectOneCallPerProject = mockEmptyFleet(
+      3,
+      (key) => scheduler.schedule(Promise.resolve(), key),
+      async () => {
+        await scheduler.schedule(Promise.resolve(), "fleet batch");
+        batchReturned = true;
+      },
+    );
+    const tree = () => (
+      <Profiler id="factory" onRender={() => { if (batchReturned) inventoryCommit.resolve(); }}>
+        <FactoryWindow />
+      </Profiler>
+    );
+    const view = await act(async () => render(tree()));
+    // Let React commit outside act so the snapshot IPCs can settle before passive effects.
+    const replies = scheduler.waitNext(2)
+      .then(() => inventoryCommit.promise)
+      .then(() => scheduler.waitNext(2));
+    await waitFor(() => replies);
+    await act(async () => { view.rerender(tree()); });
+    expectOneCallPerProject();
   });
 
   it("still calls sync_inventory after awaiting an in-flight snapshot that reports stale runs on an empty repo", async () => {
