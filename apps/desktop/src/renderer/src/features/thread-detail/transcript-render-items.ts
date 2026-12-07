@@ -1,4 +1,4 @@
-import { collectTurnOutputFiles } from "./thread-output-files";
+import { collectTurnOutputFiles, supportsThreadOutputFiles } from "./thread-output-files";
 import type {
   AppServerBackendKind,
   AppServerThreadActivityEntry,
@@ -1058,7 +1058,7 @@ function attachTurnArtifactCards(
   const byTurn = collectTurnArtifactsByTurn(entries, {
     priorEntries: priorArtifactEntries,
   });
-  const filesByTurn = !backend || backend === "claude" ? collectTurnOutputFiles(entries) : undefined;
+  const filesByTurn = !backend || supportsThreadOutputFiles(backend) ? collectTurnOutputFiles(entries, activeTurnId) : undefined;
   for (const turnId of filesByTurn?.keys() ?? []) {
     if (!byTurn.has(turnId)) byTurn.set(turnId, []);
   }
@@ -1146,7 +1146,7 @@ function attachTurnArtifactCards(
       turnId,
       turn: turnMetadataById.get(turnId),
       artifacts,
-      ...(files ? { outputFiles: Array.from(files.values()) } : {}),
+      ...(files ? { outputFiles: files } : {}),
     });
     insertAfterIndex.set(anchor, list);
   }

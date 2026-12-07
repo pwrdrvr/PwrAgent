@@ -69,7 +69,7 @@ it("opens a native Codex PDF and copies a server-owned URI from turn end and Det
       id: `call-${environmentId}`, tool: "generate", status: "completed",
       result: { content: environmentId === "dev" ? [pdf, job, job] : [job] } }),
   }));
-  const card = buildTranscriptRenderItems({ entries }).at(-1);
+  const card = buildTranscriptRenderItems({ entries, backend: "codex" }).at(-1);
   expect(card?.type).toBe("turnArtifacts");
   if (card?.type !== "turnArtifacts") throw new Error("Missing turn-end files");
   const detailFiles = createThreadOutputFilesCollector().collect({ entries });
