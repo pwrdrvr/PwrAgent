@@ -940,11 +940,13 @@ export function reduceFactoryRun(
           next.blockerKind = "checks_failed";
           next.blockerReason = next.verification.checksState === "conflict" ? "Checks conflict" : "Checks failed";
         } else if (next.verification?.headOid === next.headOid && next.verification?.verifierPassed === false) {
+          if (next.stage === "land" && !next.queuedInMergeQueue) next.stage = "verify";
           next.status = "needs_you";
           next.activeRole = undefined;
           next.blockerKind = "verifier_failed";
           next.blockerReason = "Verification failed at current head";
-        } else if (!next.queuedInMergeQueue) {
+          next.activeSummary = "Verification failed";
+        } else if (!next.queuedInMergeQueue || next.stage === "land") {
           evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
         }
       }
@@ -1400,7 +1402,6 @@ export function reduceFactoryRun(
         next.blockerKind = undefined;
         next.blockerReason = undefined;
         next.activeSummary = "In the merge queue";
-        return finalize(current, next, effects, observeEntries, event.at);
       }
 
       evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
@@ -2238,15 +2239,19 @@ function evaluateReadyTransitions(
   const checksPending = run.verification?.headOid === head && run.verification.checksState === "pending";
   const verifierRequired = run.policy.verify.commands.length > 0;
   const verifierDone = !verifierRequired || (run.verification?.headOid === head && run.verification.verifierPassed === true);
+  const verifierFailed = verifierRequired && run.verification?.headOid === head && run.verification.verifierPassed === false;
+
+  if (verifierFailed && (run.stage === "verify" || (run.stage === "land" && !run.queuedInMergeQueue))) {
+    run.stage = "verify";
+    run.status = "needs_you";
+    run.activeRole = undefined;
+    run.blockerReason = (run.blockerKind === "verifier_failed" && run.blockerReason) || "Verification failed at current head";
+    run.blockerKind = "verifier_failed";
+    run.activeSummary = "Verification failed";
+    return;
+  }
 
   if (run.stage === "verify") {
-    if (verifierRequired && run.verification?.headOid === head && run.verification.verifierPassed === false) {
-      run.status = "needs_you";
-      run.activeRole = undefined;
-      run.blockerKind = "verifier_failed";
-      run.blockerReason = run.blockerReason || "Verification failed at current head";
-      return;
-    }
     if (verifierRequired && run.verification?.verifierPassed !== true) {
       if (mode === "enforce") {
         if (checkCapsBeforeAction(at)) {
@@ -2376,27 +2381,34 @@ function evaluateReadyTransitions(
   }
 
   if (run.stage === "land") {
-    if (run.prFilesIncomplete || run.prFilesHeadOid !== head) return;
-    const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     if (!checksPassed || !verifierDone) {
+      if (run.queuedInMergeQueue) return;
       run.stage = "verify";
       run.status = "waiting";
       run.activeRole = undefined;
       run.blockerKind = undefined;
       run.blockerReason = undefined;
+      run.activeSummary = checksPending
+        ? "Checks in progress"
+        : verifierDone ? "Waiting for checks at current head" : "Waiting for verification";
       return;
     }
+    const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     const reviewSatisfied = (run.review.maxRounds === 0 || (run.review.settled && run.review.lastReviewedHeadOid === head))
       && run.review.openBlockers === 0
       && pendingCommentCount === 0;
     if (!reviewSatisfied) {
+      if (run.queuedInMergeQueue) return;
       run.stage = "review";
       run.status = "waiting";
       run.activeRole = undefined;
       run.blockerKind = undefined;
       run.blockerReason = undefined;
+      run.activeSummary = "Waiting for review";
       return;
     }
+    // File evidence gates seat evaluation and enqueue, even after verification and review pass.
+    if (run.prFilesIncomplete || run.prFilesHeadOid !== head) return;
     const seats = run.seats?.commitOid === head
       ? run.seats
       : evaluateSeats({
@@ -2414,6 +2426,17 @@ function evaluateReadyTransitions(
       run.blockerKind = "seats_needed";
       const remaining = seats.requiredSeats - seats.filledSeats;
       run.blockerReason = `Approve: ${remaining} more ${remaining === 1 ? "person" : "people"} required (${seats.filledSeats}/${seats.requiredSeats})`;
+      return;
+    }
+
+    // GitHub already owns the queue entry. Keep approval warnings current without enqueueing again.
+    if (run.queuedInMergeQueue) {
+      if (run.blockerKind === "seats_needed") {
+        run.status = "waiting";
+        run.blockerKind = undefined;
+        run.blockerReason = undefined;
+        run.activeSummary = "In the merge queue";
+      }
       return;
     }
 
