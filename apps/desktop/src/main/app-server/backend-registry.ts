@@ -11411,6 +11411,9 @@ export class DesktopBackendRegistry {
     backendRegistryLog.info("startThread", {
       backend,
       cwd,
+      ...(params.pendingStart ? { startId: params.pendingStart.startId } : {}),
+      requestedWorkMode: workMode ?? null,
+      ...(effectiveWorkMode !== undefined ? { resolvedWorkMode: effectiveWorkMode } : {}),
       executionMode,
       model: modelSettings.model ?? null,
       reasoningEffort: modelSettings.reasoningEffort ?? null,

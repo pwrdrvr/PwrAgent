@@ -113,7 +113,9 @@ describe("to-do dispatch model picker", () => {
     chooseModelSettingsOption("Model", "GPT-6-Sol", LABEL);
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
-    expect(onRun).toHaveBeenCalledWith(todo, { modelSettings: { backend: "codex", model: "gpt-6-sol" } });
+    expect(onRun).toHaveBeenCalledWith(todo, {
+      modelSettings: { backend: "codex", model: "gpt-6-sol" }, workMode: "worktree",
+    });
   });
 
   it("always shows the Model fact first and opens This thread, Recent, then the editor with display labels", async () => {
@@ -162,7 +164,7 @@ describe("to-do dispatch model picker", () => {
     rerender(tree(base, false));
     rerender(tree(base));
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
-    expect(onRun).toHaveBeenCalledWith(base, { modelSettings: codex });
+    expect(onRun).toHaveBeenCalledWith(base, { modelSettings: codex, workMode: "worktree" });
     fireEvent.click(screen.getByRole("button", { name: "↺ This thread's settings" }));
     expect(screen.queryByText("Picked for this card")).toBeNull();
   });
@@ -230,6 +232,7 @@ describe("to-do dispatch model picker", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     expect(onRun).toHaveBeenCalledWith(base, {
       modelSettings: { backend: "codex", model: "sol", reasoningEffort: "medium" },
+      workMode: "worktree",
     });
   });
 
@@ -287,7 +290,7 @@ describe("to-do dispatch model picker", () => {
     const failed = { ...base, error: "Unavailable", dispatchDefaults: { thread, lastDispatch: codex } };
     rerender(tree(failed));
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(onRun).toHaveBeenLastCalledWith(failed, { modelSettings: thread });
+    expect(onRun).toHaveBeenLastCalledWith(failed, { modelSettings: thread, workMode: "worktree" });
     expect(screen.getByRole("button", { name: /^Model for the new thread:/ }).getAttribute("data-tooltip")).toBe("Settings for the start on this thread's machine.");
   });
 });

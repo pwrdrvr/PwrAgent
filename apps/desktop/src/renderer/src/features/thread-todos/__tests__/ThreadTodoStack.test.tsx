@@ -915,7 +915,9 @@ describe("thread to-do checklists", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     });
-    expect(handoffView.run).toHaveBeenCalledWith(handoff, { allowOpenItems: true, modelSettings: { backend: "codex" } }, START_HOOKS);
+    expect(handoffView.run).toHaveBeenCalledWith(handoff, {
+      allowOpenItems: true, modelSettings: { backend: "codex" }, workMode: "local",
+    }, START_HOOKS);
   });
 
   it("starts a thread at once when only the new thread's steps are open", async () => {
@@ -942,7 +944,9 @@ describe("thread to-do checklists", () => {
       fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     });
     expect(screen.queryByText(/still open/)).toBeNull();
-    expect(view.run).toHaveBeenCalledWith(handoff, { modelSettings: { backend: "codex" } }, START_HOOKS);
+    expect(view.run).toHaveBeenCalledWith(handoff, {
+      modelSettings: { backend: "codex" }, workMode: "local",
+    }, START_HOOKS);
     cleanup();
 
     // A peer's card may live on an older owner, which blocks on every open
