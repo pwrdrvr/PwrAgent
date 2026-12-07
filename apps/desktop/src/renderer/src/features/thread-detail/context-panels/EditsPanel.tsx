@@ -497,7 +497,11 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
   const showViewToggle = props.groups.length > 1;
   useEffect(() => {
     if (!props.artifactsRevealKey) return;
-    const target = bodyRef.current?.querySelector<HTMLElement>('[data-details-section="artifacts"]');
+    // A turn's overflow link names Details for both its pages and its files;
+    // Output files follows Artifacts, so the first one present is the target.
+    const target = bodyRef.current?.querySelector<HTMLElement>(
+      '[data-details-section="artifacts"], [data-details-section="output-files"]',
+    );
     if (target) {
       target.scrollIntoView?.({ block: "start" });
     } else if (bodyRef.current) {
@@ -586,7 +590,6 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
         {dockTooltip.tooltipNode}
       </div>
       <div ref={bodyRef} className="edits-panel__body">
-        {props.outputFiles?.length ? <ThreadOutputFiles files={props.outputFiles} /> : null}
         {hasArtifacts ? (
           <ThreadArtifactsSection
             artifacts={artifacts}
@@ -594,6 +597,7 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
             onScrollToTurn={props.onScrollToTurn}
           />
         ) : null}
+        {props.outputFiles?.length ? <ThreadOutputFiles files={props.outputFiles} /> : null}
         {hasUnpublishedCommits ? (
           <UnpublishedCommitsSection
             backend={props.backend}

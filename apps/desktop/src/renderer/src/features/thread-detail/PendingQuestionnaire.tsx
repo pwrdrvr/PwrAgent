@@ -2,6 +2,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   Fragment,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -442,6 +443,13 @@ function withoutRecommendedMarker(label: string): string {
   return label.replace(/\s*\(recommended\)\s*/gi, " ").trim() || label;
 }
 
+/**
+ * The preview sits below every option, so the pointer crosses the later
+ * options on its way there. A later option takes over the preview only after
+ * the pointer rests on it this long; one above takes over at once.
+ */
+export const PREVIEW_HOVER_SWITCH_MS = 250;
+
 function QuestionnaireOptions({
   options, answer, blockedByScreenshots, disabled, onChoose,
 }: {
@@ -456,13 +464,35 @@ function QuestionnaireOptions({
   const [hoveredKey, setHoveredKey] = useState<string>();
   const [focusedKey, setFocusedKey] = useState<string>();
   const [inPreview, setInPreview] = useState(false);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const consideredKey = inPreview ? focusedKey : hoveredKey ?? focusedKey;
   const hasPreviews = options.some((option) => option.preview);
   const preview = options.find((option) => option.key === consideredKey)?.preview;
+  useEffect(() => () => clearTimeout(hoverTimerRef.current), []);
+  const cancelHoverSwitch = () => {
+    clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = undefined;
+  };
+  const hoverOption = (key: string) => {
+    cancelHoverSwitch();
+    const index = options.findIndex((option) => option.key === key);
+    const shownIndex = options.findIndex((option) => option.key === consideredKey);
+    if (preview && shownIndex >= 0 && index > shownIndex) {
+      hoverTimerRef.current = setTimeout(() => {
+        hoverTimerRef.current = undefined;
+        setHoveredKey(key);
+      }, PREVIEW_HOVER_SWITCH_MS);
+      return;
+    }
+    setHoveredKey(key);
+  };
   return (
     <div
       className="transcript-questionnaire__options"
-      onMouseLeave={hasPreviews ? () => setHoveredKey(undefined) : undefined}
+      onMouseLeave={hasPreviews ? () => {
+        cancelHoverSwitch();
+        setHoveredKey(undefined);
+      } : undefined}
       onBlur={hasPreviews ? (event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           setFocusedKey(undefined);
@@ -479,19 +509,21 @@ function QuestionnaireOptions({
         const selected = answer?.kind === "multi"
           ? answer.optionKeys.includes(option.key)
           : answer?.kind === "option" && answer.optionKey === option.key;
+        const previewed = Boolean(preview) && consideredKey === option.key;
         return (
           <Fragment key={option.key}>
             <button
               id={`${previewId}-${option.key}`}
               className={`transcript-questionnaire__option${
                 selected ? " is-selected" : ""
-              }`}
+              }${previewed ? " is-previewed" : ""}`}
               type="button"
               aria-pressed={selected}
               aria-describedby={blockedByScreenshots ? screenshotChoiceHintId
-                : preview && consideredKey === option.key ? previewId : undefined}
-              onMouseEnter={hasPreviews ? () => setHoveredKey(option.key) : undefined}
+                : previewed ? previewId : undefined}
+              onMouseEnter={hasPreviews ? () => hoverOption(option.key) : undefined}
               onFocus={hasPreviews ? () => {
+                cancelHoverSwitch();
                 setInPreview(false);
                 setFocusedKey(option.key);
                 setHoveredKey(undefined);
@@ -516,13 +548,14 @@ function QuestionnaireOptions({
                 </span>
               ) : null}
             </button>
-            {preview && consideredKey === option.key ? (
+            {previewed ? (
               <pre
                 id={previewId}
                 className="transcript-questionnaire__preview"
                 tabIndex={0}
                 role="region"
                 aria-labelledby={`${previewId}-${option.key}`}
+                onMouseEnter={cancelHoverSwitch}
                 onFocus={() => { setFocusedKey(option.key); setInPreview(true); }}
               >{preview}</pre>
             ) : null}

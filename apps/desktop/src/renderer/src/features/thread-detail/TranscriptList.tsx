@@ -102,7 +102,7 @@ import { TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
-import { ThreadOutputFiles } from "./ThreadOutputFiles";
+import { TranscriptTurnOutputFiles } from "./ThreadOutputFiles";
 import { TranscriptTurnArtifacts } from "./TranscriptTurnArtifacts";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
 import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
@@ -1188,7 +1188,13 @@ export function TranscriptList(props: TranscriptListProps) {
             desktopApi={props.desktopApi}
             onOpenInDetails={props.onOpenArtifactsInDetails}
           />
-          {item.outputFiles?.length ? <ThreadOutputFiles files={item.outputFiles} /> : null}
+          {item.outputFiles?.length ? (
+            <TranscriptTurnOutputFiles
+              files={item.outputFiles}
+              desktopApi={props.desktopApi}
+              onOpenInDetails={props.onOpenArtifactsInDetails}
+            />
+          ) : null}
         </>
       ) : isRewindMarkerEntry(item.entry) && item.entry.type === "activity" ? (
         <TranscriptRewindMarker

@@ -44293,8 +44293,10 @@ div.composer-error-row__toggle {
 }
 
 /* Hover is neutral: it shared the chosen answer's accent, so pointing at a
-   second answer drew two chosen answers. */
-.transcript-questionnaire__option:hover:not(:disabled):not(.is-selected):not(:focus-visible) {
+   second answer drew two chosen answers. The option whose preview is open
+   keeps that paint while the pointer reads the preview below the options. */
+.transcript-questionnaire__option:hover:not(:disabled):not(.is-selected):not(:focus-visible),
+.transcript-questionnaire__option.is-previewed:not(:disabled):not(.is-selected):not(:focus-visible) {
   border-color: var(--border-strong);
   background: var(--surface-overlay-hover);
 }
@@ -44363,9 +44365,21 @@ div.composer-error-row__toggle {
   margin: 0;
   max-height: 12em;
   overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.transcript-questionnaire__preview:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .transcript-questionnaire__freeform {
