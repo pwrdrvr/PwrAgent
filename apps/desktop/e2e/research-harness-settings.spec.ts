@@ -185,8 +185,11 @@ test("MathOS Platform settings sign in, find the team, and import a swarm from t
 
     // Measured with the first row uncovered: the sticky section header can sit over it after scrolling.
     await section.getByRole("radio", { name: "MathOS Platform", exact: true }).evaluate((element) => element.scrollIntoView({ block: "center" }));
+    const headingId = await section.getAttribute("aria-labelledby");
+    expect(headingId).toBeTruthy();
     const { violations } = await new AxeBuilder({ page: app.window }).setLegacyMode(true)
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).include("section:has(#settings-section-experimental-open-math-harness-heading)").analyze();
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .include(`section[aria-labelledby="${headingId}"]`).analyze();
     expect(violations.map((v) => `${v.id} ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`)).toEqual([]);
     await capture(app.window, testInfo, "settings-saved");
 

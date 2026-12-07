@@ -1259,6 +1259,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                 ? ports.boundedCommandCapture : undefined,
               starMapHandler: ports.starMapHandler,
               threadTodoHandler: ports.threadTodoHandler,
+              fileOutlineTool: ports.fileOutlineTool,
               terminalOutputHandler: ports.terminalOutputHandler,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
               factoryHandler: ports.factoryHandler,

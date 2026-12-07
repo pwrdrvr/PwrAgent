@@ -1489,6 +1489,7 @@ export class DesktopSettingsService {
           config.experimental?.researchEnabled,
           false,
         ),
+        fileOutlineEnabled: this.resolveConfigBoolean(config.experimental?.fileOutlineEnabled, false),
         resourceCheckoutsEnabled: this.resolveConfigBoolean(
           config.experimental?.resourceCheckoutsEnabled,
           false,

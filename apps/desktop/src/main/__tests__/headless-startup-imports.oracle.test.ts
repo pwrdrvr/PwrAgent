@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { buildHeadless } from "../../../scripts/build-headless.mjs";
@@ -30,10 +31,13 @@ const PROBE = `
 
 let root: string | undefined;
 let bundle: string;
+let outlineImports: string[];
 
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "pa-startup-imports-"));
-  await buildHeadless({ outputDirectory: path.join(root, "dist"), sourcemap: false, logLevel: "warning" });
+  const result = await buildHeadless({ outputDirectory: path.join(root, "dist"), sourcemap: false, logLevel: "warning" });
+  const outline = Object.values(result.metafile.outputs).find(output => output.entryPoint?.endsWith("file-outline-worker.ts"))!;
+  outlineImports = outline.imports.filter(dep => dep.kind === "dynamic-import" && dep.external).map(dep => dep.path);
   bundle = path.join(root, "dist/index.js");
 });
 
@@ -55,4 +59,13 @@ it("loading the built headless owner defers the packages it needs only on first 
   // The probe saw the owner's real dependency graph, so an absence means something.
   expect(loaded).toContain("better-sqlite3");
   expect(loaded.filter(name => LOADED_ON_FIRST_USE.includes(name))).toEqual([]);
+});
+
+it("loads the selected outline parser by an absolute file URL in checkout builds", () => {
+  // A native Windows drive path is a URL scheme to import(). A literal # in
+  // a POSIX checkout path starts a fragment. Convert back to verify each URL.
+  const parserPaths = outlineImports.map(specifier => fileURLToPath(specifier).split(path.sep).join("/"));
+  for (const name of ["typescript", "@lezer/python", "@lezer/go", "@lezer/rust"]) {
+    expect(parserPaths.some(file => file.includes("/node_modules/" + name + "/"))).toBe(true);
+  }
 });

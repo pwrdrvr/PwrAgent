@@ -6236,6 +6236,23 @@ describe("DesktopSettingsService", () => {
     }
   });
 
+  it("persists file outlines independently of Token Miser", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(configPath, "[experimental]\ntoken_miser_enabled = true\n");
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = open();
+    expect((await service.readSettingsProjection()).experimental.fileOutlineEnabled).toEqual({ value: false, source: "default" });
+    for (const enabled of [true, false]) {
+      await service.writeConfigPatchTargeted({ experimental: { fileOutlineEnabled: enabled } });
+      const reopened = open();
+      expect(reopened.readExperimentalConfig().fileOutlineEnabled).toBe(enabled);
+      const { experimental } = await reopened.readSettingsProjection();
+      expect(experimental.fileOutlineEnabled).toEqual({ value: enabled, source: "config" });
+      expect(experimental.tokenMiserEnabled.value).toBe(true);
+    }
+  });
+
   it("defaults Federation resource checkout tools to off and persists the additive flag", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");

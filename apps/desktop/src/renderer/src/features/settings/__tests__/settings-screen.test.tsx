@@ -5015,6 +5015,20 @@ describe("SettingsScreen", () => {
     expect(readTokenMiserUsage).toHaveBeenCalledTimes(1);
   });
 
+  it("offers the default-off file outline tool and writes its own setting", async () => {
+    const settings = createSettingsState(createSnapshot());
+    render(<SettingsScreen
+      desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={settings} onClose={() => undefined}
+    />);
+    const toggle = screen.getByRole("switch", { name: "Enable file outlines" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({
+      experimental: { fileOutlineEnabled: true },
+    }));
+  });
+
   it("offers the default-off Codex MCP tool transport and writes its own setting", async () => {
     const settings = createSettingsState(createSnapshot());
     render(<SettingsScreen

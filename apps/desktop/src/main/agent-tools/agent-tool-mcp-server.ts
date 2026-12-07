@@ -45,6 +45,7 @@ import {
   buildPwrAgentCapabilityOrientation,
   CREATE_JOB_MONITOR,
   HANDOFF_TASK,
+  FILE_OUTLINE,
   ORIENTED_PWRAGENT_TOOLS,
 } from "./pwragent-capability-orientation.js";
 import { PWRAGENT_TOOL_SEARCH, searchPwrAgentMcpTools } from "./pwragent-tool-search.js";
@@ -840,7 +841,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const antigravityHttp = context.backend === "acp:antigravity" && !context.stdioFallback;
     if (!antigravityHttp) {
       const candidates = catalog ?? await this.resolveMcpTools(context, ORIENTED_PWRAGENT_TOOLS);
-      if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR)) return [];
+      if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR || name === FILE_OUTLINE)) return [];
     }
     const tools: AgentMcpTool[] = [];
     for (const tool of ACP_MCP_TOOL_DISCOVERY) {
