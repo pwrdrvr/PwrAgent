@@ -966,3 +966,119 @@ describe("Sidebar project index reorder", () => {
     expect(onSetDirectoryPin).not.toHaveBeenCalled();
   });
 });
+
+describe("ProjectIndex new thread", () => {
+  const launchEntries: ProjectIndexEntry[] = [
+    { key: "dir:atlas-api", label: "atlas-api", containsSelection: false, active: false, review: false, launch: "local" },
+    { key: "dir:atlas-web", label: "atlas-web", containsSelection: true, active: false, review: false, launch: "local", launchpadDraft: true },
+    { key: "dir:harbor", label: "harbor", containsSelection: false, active: false, review: false, launch: "remote" },
+    { key: "dir:notes", label: "notes", containsSelection: false, active: false, review: false },
+  ];
+
+  it("gives a name the header's + and machine chevron, which start a thread instead of jumping", () => {
+    const onNewThread = vi.fn();
+    const onOpenMachineMenu = vi.fn();
+    const { onJump } = renderIndex({ projects: launchEntries, onNewThread, onOpenMachineMenu });
+    fireEvent.click(screen.getByRole("button", { name: "Start a thread in atlas-api" }));
+    expect(onNewThread).toHaveBeenCalledWith("dir:atlas-api");
+    const chevron = screen.getByRole("button", { name: "Pick a machine for a thread in atlas-api" });
+    expect(chevron).toHaveAttribute("aria-haspopup", "menu");
+    expect(chevron.parentElement).toHaveClass("project-index__launch--split");
+    fireEvent.click(chevron);
+    expect(onOpenMachineMenu).toHaveBeenCalledWith("dir:atlas-api", chevron);
+    expect(onJump).not.toHaveBeenCalled();
+    // An unsent launchpad draft tints the +, as on the header.
+    expect(screen.getByRole("button", { name: "Start a thread in atlas-web" })).toHaveClass("has-draft");
+  });
+
+  it("makes a peer-only project's one + the machine menu, and gives no + where the header has none", () => {
+    const onOpenMachineMenu = vi.fn();
+    renderIndex({ projects: launchEntries, onNewThread: vi.fn(), onOpenMachineMenu, machineMenuKey: "dir:harbor" });
+    const harbor = screen.getByRole("button", { name: "Pick a machine for a thread in harbor" });
+    expect(harbor).toHaveClass("project-index__launch-button");
+    expect(harbor.parentElement).not.toHaveClass("project-index__launch--split");
+    expect(harbor).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("button", { name: "Start a thread in harbor" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /thread in notes$/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pick a machine for a thread in atlas-api" }))
+      .toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("drops the chevron, and a peer-only project's +, with no machine to offer", () => {
+    renderIndex({ projects: launchEntries, onNewThread: vi.fn() });
+    const plus = screen.getByRole("button", { name: "Start a thread in atlas-api" });
+    expect(plus.parentElement).not.toHaveClass("project-index__launch--split");
+    expect(screen.queryByRole("button", { name: /^Pick a machine/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps the names one Tab stop, and reaches a name's + and chevron with the arrows", () => {
+    renderIndex({ projects: launchEntries, onNewThread: vi.fn(), onOpenMachineMenu: vi.fn() });
+    const api = screen.getByRole("button", { name: "Jump to atlas-api" });
+    const plus = screen.getByRole("button", { name: "Start a thread in atlas-api" });
+    const chevron = screen.getByRole("button", { name: "Pick a machine for a thread in atlas-api" });
+    expect(plus).toHaveAttribute("tabindex", "-1");
+    expect(chevron).toHaveAttribute("tabindex", "-1");
+    act(() => api.focus());
+    fireEvent.keyDown(api, { key: "ArrowRight" });
+    expect(plus).toHaveFocus();
+    fireEvent.keyDown(plus, { key: "ArrowRight" });
+    expect(chevron).toHaveFocus();
+    // The end of the pair is the end.
+    fireEvent.keyDown(chevron, { key: "ArrowRight" });
+    expect(chevron).toHaveFocus();
+    fireEvent.keyDown(chevron, { key: "ArrowLeft" });
+    expect(plus).toHaveFocus();
+    fireEvent.keyDown(plus, { key: "ArrowLeft" });
+    expect(api).toHaveFocus();
+    // ↓ from a + walks the names, as from its name.
+    fireEvent.keyDown(api, { key: "ArrowRight" });
+    fireEvent.keyDown(plus, { key: "ArrowDown" });
+    expect(screen.getByRole("button", { name: "Jump to atlas-web" })).toHaveFocus();
+    // A name without a + stays put on →.
+    const notes = screen.getByRole("button", { name: "Jump to notes" });
+    act(() => notes.focus());
+    fireEvent.keyDown(notes, { key: "ArrowRight" });
+    expect(notes).toHaveFocus();
+  });
+});
+
+describe("Sidebar project index new thread", () => {
+  const peers = [
+    { availability: "available" as const, instanceId: "studio-work", label: "Studio Mac / work" },
+  ];
+
+  it("opens the project's launchpad from its +, as the header's + does", async () => {
+    const onOpenLaunchpad = vi.fn<(directory: NavigationDirectorySummary) => Promise<void>>(
+      async () => undefined,
+    );
+    renderSidebar({ onOpenLaunchpad });
+    const nav = screen.getByRole("navigation", { name: "Project index" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Start a thread in relay" }));
+    await waitFor(() => expect(onOpenLaunchpad).toHaveBeenCalledTimes(1));
+    expect(onOpenLaunchpad.mock.calls[0]![0]).toMatchObject({ key: "directory:/fixture/relay" });
+    // No peers: the + stands alone.
+    expect(within(nav).queryByRole("button", { name: /^Pick a machine/ })).not.toBeInTheDocument();
+  });
+
+  it("opens the machine menu from its chevron, shown open there and not on the header", async () => {
+    const onCreateThreadOnFederationTarget = vi.fn(async () => undefined);
+    renderSidebar({
+      browseMode: "directories",
+      newThreadFederationTargets: peers,
+      onCreateThreadOnFederationTarget,
+    });
+    const nav = screen.getByRole("navigation", { name: "Project index" });
+    const chevron = within(nav).getByRole("button", { name: "Pick a machine for a thread in relay" });
+    fireEvent.click(chevron);
+    const menu = await screen.findByRole("menu", { name: "Start a new thread in relay on another machine" });
+    expect(chevron).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Start a new thread in relay on another machine" }))
+      .toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Studio Mac / work" }));
+    expect(onCreateThreadOnFederationTarget).toHaveBeenCalledWith(
+      "studio-work",
+      expect.objectContaining({ kind: "directory", label: "relay", path: "/fixture/relay" }),
+    );
+    expect(chevron).toHaveAttribute("aria-expanded", "false");
+  });
+});

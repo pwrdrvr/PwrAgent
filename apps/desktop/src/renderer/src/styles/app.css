@@ -6501,7 +6501,14 @@ textarea,
   background: var(--accent);
 }
 
-.project-index__item:hover {
+/* The row stays lit while the pointer is on its "+", its "+" has the
+   keyboard, or its machine menu is open. `:where` keeps this at the weight
+   of a plain `:hover`, so the selection's tint still wins. */
+:where(
+  .project-index__list > li:hover,
+  .project-index__list > li:has(> .project-index__launch :focus-visible),
+  .project-index__list > li:has(> .project-index__launch [aria-expanded="true"])
+) > .project-index__item {
   background: var(--bg-panel-hover);
   color: var(--text-primary);
 }
@@ -6542,6 +6549,108 @@ textarea,
   flex: none;
   align-items: center;
   color: var(--text-muted);
+}
+
+/* The name's own "+", as its project header has: hover a name and the
+   header's split button rises over its right end. "+" opens the project's
+   launchpad on this machine; the chevron is the machine menu, there only
+   when peers are connected. A project set up only on a peer has the one
+   "+", which is the machine menu.
+
+   It covers the turn marks the way the header's cluster covers its counts,
+   on the row's own colour with a short fade so a long name runs under it
+   instead of being cut by an edge. The span lets the pointer through, so
+   the fade and any gap still jump to the project; only the buttons take
+   it, and only while they show. */
+.project-index__launch {
+  display: flex;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  align-items: center;
+  padding: 0 2px 0 12px;
+  border-radius: 0 6px 6px 0;
+  background: linear-gradient(to right, transparent, var(--bg-panel-hover) 10px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.project-index__list > li:has(> .project-index__item.is-selected) > .project-index__launch {
+  background: linear-gradient(to right, transparent, var(--bg-row-active) 10px);
+}
+
+.project-index__list > li:hover > .project-index__launch,
+.project-index__launch:has(:focus-visible),
+.project-index__launch:has([aria-expanded="true"]) {
+  opacity: 1;
+}
+
+.project-index__list > li:hover > .project-index__launch button,
+.project-index__launch:has(:focus-visible) button,
+.project-index__launch:has([aria-expanded="true"]) button {
+  pointer-events: auto;
+}
+
+/* A held name or a moving seam is not a moment to start a thread. */
+.project-index__list > li.is-pointer-dragging > .project-index__launch,
+.is-project-index-resizing .project-index__launch {
+  opacity: 0;
+}
+
+.is-project-index-resizing .project-index__launch button {
+  pointer-events: none;
+}
+
+.project-index__launch-button,
+.project-index__launch-targets {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  appearance: none;
+}
+
+.project-index__launch-button {
+  width: 20px;
+}
+
+.project-index__launch-targets {
+  width: 14px;
+}
+
+/* As the header's pair: hovering either half warms both glyphs, and the
+   half under the pointer takes the pill. */
+.project-index__launch--split:hover .project-index__launch-button,
+.project-index__launch--split:hover .project-index__launch-targets {
+  color: var(--accent);
+}
+
+.project-index__launch .project-index__launch-button:hover,
+.project-index__launch .project-index__launch-targets:hover,
+.project-index__launch .project-index__launch-button:focus-visible,
+.project-index__launch .project-index__launch-targets:focus-visible,
+.project-index__launch [aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.project-index__launch .project-index__launch-button:focus-visible,
+.project-index__launch .project-index__launch-targets:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* An unsent launchpad draft tints the "+", as on the header. */
+.project-index__launch-button.has-draft {
+  color: var(--accent-bright);
 }
 
 /* Names drag to reorder the pins (`ProjectIndex`), with the folder drag's

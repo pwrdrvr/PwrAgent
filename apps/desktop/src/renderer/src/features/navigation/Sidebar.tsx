@@ -208,6 +208,7 @@ import {
 import {
   buildLaunchpadSelectionKey,
   DirectoriesList,
+  hasPendingLaunchpadState,
   isPinnableDirectoryKind,
   type ProjectRevealRequest,
 } from "./DirectoriesList";
@@ -1384,6 +1385,12 @@ function SidebarContent(props: SidebarProps) {
         directoryKey: string;
         directoryLabel: string;
         directory: FederationProjectDirectory;
+        /**
+         * Opened from the project index. Its chevron sits at the sidebar's
+         * left, so the card hangs from the "+"'s left edge and opens over
+         * the list; and only the index's chevron shows it as open.
+         */
+        fromIndex?: boolean;
       }
     | undefined
   >();
@@ -1934,6 +1941,14 @@ function SidebarContent(props: SidebarProps) {
       ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
       ...(isPinnedDirectory(directory) ? { pinned: true } : {}),
       ...(isPinnableDirectoryKind(directory) ? { movable: true } : {}),
+      // The header's "+": a project set up only on a peer starts its
+      // thread there, through the machine menu.
+      ...(directory.localAvailability === "unconfigured"
+        ? { launch: "remote" as const }
+        : {
+            launch: "local" as const,
+            ...(hasPendingLaunchpadState(directory) ? { launchpadDraft: true } : {}),
+          }),
     }));
   }, [indexSelectedItemKey, projectIndexEnabled, renderedDirectories, selectedThreadDirectoryKeys]);
   // One project needs no map.
@@ -2577,12 +2592,16 @@ function SidebarContent(props: SidebarProps) {
     // `requestedPosition.x` is the chevron's right edge. Right-align the card
     // to it now that the card has been measured — the directory row sits at
     // the sidebar's right edge, so a left-aligned card would hang over the
-    // thread pane instead of reading as this row's menu.
+    // thread pane instead of reading as this row's menu. The project index
+    // sits at the left edge instead and asks for the "+"'s left edge, so its
+    // card opens rightward over the list.
     const menuRect = menu.getBoundingClientRect();
     const nextPosition = placeThreadContextMenu(
       {
         ...directoryTargetMenu.requestedPosition,
-        x: directoryTargetMenu.requestedPosition.x - menuRect.width,
+        x: directoryTargetMenu.fromIndex
+          ? directoryTargetMenu.requestedPosition.x
+          : directoryTargetMenu.requestedPosition.x - menuRect.width,
       },
       menuRect,
     );
@@ -2956,6 +2975,7 @@ function SidebarContent(props: SidebarProps) {
   const openDirectoryTargetMenu = useEventCallback((
     directory: NavigationDirectorySummary,
     position: ThreadContextMenuPosition,
+    fromIndex?: boolean,
   ): void => {
     rememberMenuOpener(directoryTargetMenuOpenerRef, directoryTargetMenuRef);
     setContextMenu(undefined);
@@ -2966,6 +2986,7 @@ function SidebarContent(props: SidebarProps) {
       directoryKey: directory.key,
       directoryLabel: formatDirectoryDisplayLabel(directory) ?? directory.label,
       directory: federationProjectDirectory(directory),
+      ...(fromIndex ? { fromIndex: true } : {}),
     });
   });
 
@@ -3064,6 +3085,25 @@ function SidebarContent(props: SidebarProps) {
     leave: (target: HTMLElement): void => projectCardRef.current?.leave(target),
     hide: (): void => projectCardRef.current?.hide(),
   }), [directoryForProjectCard]);
+  // The index's "+" and chevron do what the header's do.
+  const startThreadFromIndex = useEventCallback((key: string): void => {
+    const directory = directoryForProjectCard(key);
+    if (directory) startProjectCardThreadHere(directory);
+  });
+  const openMachineMenuFromIndex = useEventCallback((key: string, anchor: HTMLElement): void => {
+    const directory = directoryForProjectCard(key);
+    if (!directory) return;
+    // Hang the card from the pair's "+", so it reads as the pair's menu.
+    const rect = anchor.getBoundingClientRect();
+    const plus = anchor.parentElement?.querySelector("button")?.getBoundingClientRect() ?? rect;
+    openDirectoryTargetMenu(directory, {
+      x: plus.left,
+      y: rect.bottom + 4,
+      anchorTop: rect.top,
+      anchorLeft: plus.left,
+      anchorRight: rect.right,
+    }, true);
+  });
 
   // One card for every thread row, opened by delegation from the sidebar
   // root. Its actions are the row's context-menu handlers, bound per thread.
@@ -4741,6 +4781,17 @@ function SidebarContent(props: SidebarProps) {
               onDropProject={projectIndexReorders ? dropProjectFromIndex : undefined}
               onMoveProject={projectIndexReorders ? moveProjectFromIndex : undefined}
               projectCard={projectIndexCard}
+              onNewThread={startThreadFromIndex}
+              onOpenMachineMenu={
+                listedFederationThreadTargets.length > 0
+                  ? openMachineMenuFromIndex
+                  : undefined
+              }
+              machineMenuKey={
+                directoryTargetMenu?.fromIndex
+                  ? directoryTargetMenu.directoryKey
+                  : undefined
+              }
             />
           ) : null}
           <div
@@ -4814,7 +4865,9 @@ function SidebarContent(props: SidebarProps) {
                     : undefined
                 }
                 openFederationTargetMenuDirectoryKey={
-                  directoryTargetMenu?.directoryKey
+                  directoryTargetMenu?.fromIndex
+                    ? undefined
+                    : directoryTargetMenu?.directoryKey
                 }
                 projectCardRef={projectCardRef}
                 onPrefetchPullRequests={forwardedPrefetchPullRequests}
