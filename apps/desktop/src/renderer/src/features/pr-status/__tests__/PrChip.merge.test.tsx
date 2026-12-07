@@ -118,6 +118,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -407,6 +408,12 @@ describe("PullRequestMergeProvider", () => {
     const copyText = vi.fn(async () => undefined);
     const onOpen = vi.fn();
     const retained = { ...THREAD, instanceId: owner.instanceId, title: "Old checklist" };
+    let ownerTitle = retained.title;
+    const readPage = vi.fn(async () => ({
+      entries: [{ row: { ...thread, ref: { ...THREAD, ownerInstanceId: owner.instanceId }, title: ownerTitle, titleSource: "explicit" } }],
+    }));
+    vi.stubGlobal("pwragent", { getNavigationQueryPage: readPage });
+    desktopApi.mergeThreadPullRequest.mockRejectedValueOnce(new Error("Merge conflict"));
     function Card() {
       const merge = useThreadPullRequestMerge(thread);
       return <PrChip pr={pr()} showRepoPrefix={false} onOpen={onOpen} cardActions {...(merge ? { merge } : {})} />;
@@ -437,10 +444,29 @@ describe("PullRequestMergeProvider", () => {
       instanceId: owner.instanceId, instanceLabel: "Build Mac",
     });
     rerender(view([], notice));
-    const toast = within(screen.getByRole("status"));
-    fireEvent.click(toast.getByRole("button", { name: "Copy notice" }));
-    expect(copyText).toHaveBeenCalledWith(expect.stringContaining(`Thread: ${expected}\n`));
-    expect(toast.getByRole("button", { name: `Open thread ${expected}` })).toBeInTheDocument();
+    await act(async () => {});
+    function expectNoticeTitle(label: string) {
+      const toast = within(screen.getByRole("status"));
+      fireEvent.click(toast.getByRole("button", { name: "Copy notice" }));
+      expect(copyText).toHaveBeenLastCalledWith(expect.stringContaining(`Thread: ${label}\n`));
+      expect(toast.getByRole("button", { name: `Open thread ${label}` })).toBeInTheDocument();
+    }
+    expectNoticeTitle(expected);
+    const renamed: NavigationThreadSummary = { ...thread, title: "Ready to ship", titleSource: "explicit" };
+    rerender(view([renamed], notice));
+    expectNoticeTitle(renamed.title);
+    rerender(view([], notice));
+    expectNoticeTitle(renamed.title);
+
+    // A fresh owner read can also rename the off-page thread without a navigation row.
+    rerender(view([]));
+    ownerTitle = "Owner confirmed release";
+    vi.setSystemTime(Date.now() + 60_000);
+    readPage.mockClear();
+    rerender(view([], notice));
+    await act(async () => {});
+    expect(readPage).toHaveBeenCalledOnce();
+    expectNoticeTitle(ownerTitle);
   });
 
   it("uses the latest thread label when confirming an already open merge card", async () => {

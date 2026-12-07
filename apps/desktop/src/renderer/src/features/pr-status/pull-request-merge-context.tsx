@@ -9,6 +9,7 @@ import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-to
 import type { DesktopApi } from "../../lib/desktop-api";
 import { isFederationViewerWindow } from "../../lib/federation-window";
 import { ipcErrorMessage } from "../../lib/open-path-failure";
+import { captureThreadTitleGeneration } from "../../lib/thread-link-rows";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 
@@ -117,6 +118,7 @@ export function PullRequestMergeProvider(props: {
     const subjects = {
       threadLink: {
         ...(threadLink ?? { title: thread.threadId }),
+        ...(threadLink?.titleOrigin === "owner" ? { titleCaptureGeneration: captureThreadTitleGeneration() } : {}),
         backend: thread.backend,
         threadId: thread.threadId,
         ...(thread.federationTarget?.scope === "remote" ? { instanceId: thread.federationTarget.instanceId } : {}),
