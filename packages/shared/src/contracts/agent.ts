@@ -711,6 +711,32 @@ export type RemoveCodexMcpServerResponse = {
   removed: true;
 };
 
+export type ReadMcpAppRequest = {
+  backend: "codex";
+  federationTarget?: FederationTarget;
+  threadId: ThreadIdentifier;
+  turnId: string;
+  itemId: string;
+};
+
+export type ReadMcpAppResponse = {
+  /** Identifies the invocation and registration that supplied this document. */
+  binding: string;
+  server: string;
+  tool: string;
+  resourceUri: string;
+  network?: { resourceDomains: string[]; connectDomains: string[] };
+  html: string;
+  arguments: unknown;
+  result: unknown;
+};
+
+export type CallMcpAppToolRequest = ReadMcpAppRequest & {
+  binding: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+};
+
 export type ListThreadMcpServersRequest = {
   backend: AppServerBackendKind;
   federationTarget?: FederationTarget;

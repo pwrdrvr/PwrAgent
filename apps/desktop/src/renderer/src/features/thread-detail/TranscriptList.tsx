@@ -97,6 +97,7 @@ import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThre
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
 import { PendingMcpInteraction } from "./PendingMcpInteraction";
+import { McpAppThread } from "./TranscriptMcpApp";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
@@ -172,7 +173,7 @@ type TranscriptListProps = {
     | "openTranscriptPdf"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
-  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;
+  > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -506,6 +507,12 @@ export function TranscriptList(props: TranscriptListProps) {
     () => pendingEntryLinkSource(props.threadLinkSource, localInstanceId),
     [localInstanceId, props.threadLinkSource],
   );
+  const appThread = useMemo(() => props.parentThreadId && props.parentThreadBackend === "codex" ? {
+    api: props.desktopApi,
+    owner: { backend: "codex" as const, threadId: props.parentThreadId,
+      ...(props.threadLinkSource ? { federationTarget: { scope: "remote" as const, instanceId: props.threadLinkSource.instanceId } } : {}),
+    },
+  } : undefined, [props.desktopApi, props.parentThreadId, props.parentThreadBackend, props.threadLinkSource]);
   const pendingAssistantPreview = usePendingMarkdownPreview(props.threadId, props.pendingAssistantMessage);
   const pendingPosition = usePendingMessagePosition(pendingAssistantPreview, props.parentThreadBackend, props.threadId);
   const skills = props.skills ?? EMPTY_SKILLS;
@@ -2137,7 +2144,9 @@ export function TranscriptList(props: TranscriptListProps) {
   return (
     <TranscriptPrContextProvider thread={props.prContextThread}>
       <ViewerQuestionDrafts.Provider value={questionDrafts}>
-        <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+        <McpAppThread.Provider value={appThread}>
+          <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+        </McpAppThread.Provider>
       </ViewerQuestionDrafts.Provider>
     </TranscriptPrContextProvider>
   );

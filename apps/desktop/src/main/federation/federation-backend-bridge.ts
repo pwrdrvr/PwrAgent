@@ -211,6 +211,9 @@ import type {
   EnsureDirectoryLaunchpadResponse,
   InterruptTurnRequest,
   InterruptTurnResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   ListModelSettingsRecentsRequest,
@@ -996,6 +999,7 @@ export function additionalFederationBackendCapabilities(
     || envelope.method === FEDERATION_BACKEND_METHODS.getSteerRequest) required.push("durable_steer_requests_v1");
   if (envelope.method === FEDERATION_BACKEND_METHODS.steerTurn
     && (envelope.params as Partial<SteerTurnRequest> | undefined)?.fallback) required.push("scheduled_actions");
+  if (envelope.method === FEDERATION_BACKEND_METHODS.callMcpAppTool) required.push("thread_detail");
   if (envelope.method === FEDERATION_BACKEND_METHODS.listSkills) {
     const backend = (envelope.params as AppServerListSkillsRequest | undefined)?.backend;
     if (backend === "acp:antigravity" || backend === "acp:grok") required.push("file_pull");
@@ -1257,6 +1261,8 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   describeThreadMcpConnections(
     request: DescribeThreadMcpConnectionsRequest,
   ): Promise<DescribeThreadMcpConnectionsResponse>;
+  readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse>;
+  callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown>;
   listThreadMcpServers(
     request: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse>;
@@ -2322,6 +2328,14 @@ export function registerFederationBackendHandlers(params: {
       await params.backend.describeThreadMcpConnections(
         envelope.params as DescribeThreadMcpConnectionsRequest,
       ),
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.readMcpApp,
+    async (envelope) => await params.backend.readMcpApp(envelope.params as ReadMcpAppRequest),
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.callMcpAppTool,
+    async (envelope) => await params.backend.callMcpAppTool(envelope.params as CallMcpAppToolRequest),
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.listThreadMcpServers,
@@ -3980,6 +3994,14 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       method: FEDERATION_BACKEND_METHODS.describeThreadMcpConnections,
       params: request,
     });
+  }
+
+  async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
+    return await this.rpc.request<ReadMcpAppResponse>({ method: FEDERATION_BACKEND_METHODS.readMcpApp, params: request });
+  }
+
+  async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
+    return await this.rpc.request<unknown>({ method: FEDERATION_BACKEND_METHODS.callMcpAppTool, params: request });
   }
 
   async listThreadMcpServers(
