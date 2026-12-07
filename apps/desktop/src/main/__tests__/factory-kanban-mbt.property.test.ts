@@ -77,7 +77,7 @@ interface WorldState {
 }
 
 const WORLD_POLICY: FactoryPolicy = {
-  source: { ref: "refs/remotes/origin/main", commitOid: HEADS[0], path: ".pwragent/factory.toml", found: true },
+  source: { ref: "refs/remotes/origin/main", commitOid: HEADS[0], path: ".pwragent/FACTORY.md", found: true },
   autopilot: { mode: "observe", dailySpendUsd: 60, maxConcurrentRuns: 4 },
   intake: { label: "factory", redMain: true },
   triage: { specNeededThreshold: 0.7, sensitiveForcesHuman: true },

@@ -27,7 +27,7 @@ const repository = {
 } as const;
 
 const CONTRIVED_POLICY: FactoryPolicy = {
-  source: { ref: "main", commitOid: revision.baseOid, path: ".pwragent/factory.toml", found: true },
+  source: { ref: "main", commitOid: revision.baseOid, path: ".pwragent/FACTORY.md", found: true },
   autopilot: { mode: "semi_auto", dailySpendUsd: 60, maxConcurrentRuns: 4 },
   intake: { linearTeam: "AST", label: "factory", redMain: false },
   triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },

@@ -91,7 +91,7 @@ export interface ReviewCoverageVerdictStore {
 export interface FactoryReviewCoverageRuntimePorts {
   /** Settings → Factory: "Require review strictly on the exact final commit". */
   operatorRequiresExactHead: () => boolean;
-  /** The default branch's `.pwragent/factory.toml` `[review] coverage` and always-human globs. */
+  /** The default branch's `.pwragent/FACTORY.md` `review.coverage` and always-human globs. */
   readRepositoryPolicy?: (projectDir: string) => Promise<{
     coverage?: FactoryReviewCoverageMode;
     alwaysHuman: readonly string[];

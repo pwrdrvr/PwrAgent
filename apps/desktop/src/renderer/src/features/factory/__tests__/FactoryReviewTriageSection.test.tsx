@@ -123,7 +123,7 @@ function makeTriageSnapshot(overrides: Partial<FactoryReviewTriageSnapshot> = {}
 
 function makePolicy(reviewOverrides: Partial<FactoryPolicy["review"]> = {}): FactoryPolicy {
   return {
-    source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/factory.toml", found: true },
+    source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: true },
     autopilot: { mode: "semi_auto", dailySpendUsd: 40, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: false },
     triage: { specNeededThreshold: 0.7, sensitiveForcesHuman: true },
@@ -310,7 +310,7 @@ describe("FactoryPolicyPanel Review policy explicit-save form", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Increase max Tier-2 agent batches" }));
     expect(within(card).getByText("Unsaved edits")).toBeInTheDocument();
     expect(saveBtn).toBeEnabled();
-    expect(within(card).getByText(/max_agent_batches = 3/)).toBeInTheDocument();
+    expect(within(card).getByText(/max_agent_batches: 3/)).toBeInTheDocument();
 
     // Unrelated snapshot refresh must NOT clobber unsaved edits (useSettingsDraft invariant)
     const refreshedSnapshot = makeProjectSnapshot(makePolicy());
@@ -323,13 +323,13 @@ describe("FactoryPolicyPanel Review policy explicit-save form", () => {
         onBack={() => {}}
       />,
     );
-    expect(within(card).getByText(/max_agent_batches = 3/)).toBeInTheDocument();
+    expect(within(card).getByText(/max_agent_batches: 3/)).toBeInTheDocument();
     expect(within(card).getByText("Unsaved edits")).toBeInTheDocument();
 
     // Change Tier-1 provider via PwrAgent Select combobox
     fireEvent.click(within(card).getByRole("combobox", { name: "Tier-1 provider" }));
     fireEvent.click(screen.getByRole("option", { name: /^Local Clef\b/i }));
-    expect(within(card).getByText(/tier1_provider = "local_clef"/)).toBeInTheDocument();
+    expect(within(card).getByText(/tier1_provider: local_clef/)).toBeInTheDocument();
 
     // Explicit Save invokes callback once even on rapid double-click, and discards draft after write
     fireEvent.click(saveBtn);
@@ -349,14 +349,14 @@ describe("FactoryPolicyPanel Review policy explicit-save form", () => {
     await waitFor(() => {
       expect(within(card).queryByText("Unsaved edits")).not.toBeInTheDocument();
     });
-    expect(within(card).getByText(/max_agent_batches = 2/)).toBeInTheDocument();
+    expect(within(card).getByText(/max_agent_batches: 2/)).toBeInTheDocument();
 
     // Edit again and verify Discard restores saved snapshot values
     fireEvent.click(within(card).getByRole("button", { name: "Increase max Tier-2 agent batches" }));
     expect(within(card).getByText("Unsaved edits")).toBeInTheDocument();
     fireEvent.click(discardBtn);
     expect(within(card).queryByText("Unsaved edits")).not.toBeInTheDocument();
-    expect(within(card).getByText(/max_agent_batches = 2/)).toBeInTheDocument();
+    expect(within(card).getByText(/max_agent_batches: 2/)).toBeInTheDocument();
   });
 
   it("prompts via useUnsavedSettingsGuard before leaving dirty Review policy edits", () => {

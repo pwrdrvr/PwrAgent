@@ -358,7 +358,8 @@ export function classifyUnitCategoryHeuristic(
   }
   if (
     lower.startsWith(".github/workflows/")
-    || lower === ".pwragent/factory.toml"
+    || lower === ".pwragent/factory.md"
+    || lower.startsWith(".pwragent/workflows/")
     || /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|dockerfile|tsconfig[^/]*\.json|oxlint[^/]*\.json|vite\.config\.[^/]+)$/.test(lower)
     || /(?:^|\/)(?:ci|build|scripts)\/.*\.(?:ya?ml|mjs|sh)$/.test(lower)
   ) {

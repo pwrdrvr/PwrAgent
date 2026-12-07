@@ -7,9 +7,19 @@ import {
 } from "@pwragent/owner-core/factory-autopilot-engine";
 import { collectIntakeItems } from "@pwragent/owner-core/factory-autopilot-triage";
 import { validateVerificationArtifacts } from "@pwragent/owner-core/factory-autopilot-execution";
-import { defaultFactoryPolicy, parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import {
+  defaultFactoryPolicy,
+  parseFactoryPolicy,
+  parseFactoryWorkflowMarkdown,
+  type ParsedFactoryPolicy,
+} from "@pwragent/owner-core/factory-policy";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import { factoryRunMatchesRepository } from "@pwragent/shared/factory-autopilot";
+import {
+  FACTORY_POLICY_PATH,
+  FACTORY_WORKFLOWS_DIR,
+  factoryRunMatchesRepository,
+  type FactoryRepoWorkflowDocument,
+} from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryAutopilotCommand,
   FactoryLocalProjectPolicy,
@@ -48,8 +58,10 @@ const DEFAULT_BRANCH_CANDIDATES = [
   "refs/heads/master",
 ] as const;
 
-const POLICY_PATH = ".pwragent/factory.toml" as const;
-const MISSING_COMMIT_PATH_PATTERN = /^fatal: path '[^']+' (?:does not exist in|exists on disk, but not in) /im;
+const POLICY_PATH = FACTORY_POLICY_PATH;
+const MAX_REPO_WORKFLOW_FILES = 32;
+const MAX_POLICY_BLOB_BYTES = 128 * 1024;
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 
 function gitEnv(): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
@@ -63,12 +75,19 @@ function gitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-async function git(cwd: string, args: string[], maxBuffer = 65_536, trim = true): Promise<string | undefined> {
+async function git(
+  cwd: string,
+  args: string[],
+  maxBuffer = 65_536,
+  trim = true,
+  input?: string,
+): Promise<string | undefined> {
   try {
     const result = await runGitCommand(cwd, args, {
       env: gitEnv(),
       timeout: 3_000,
       maxBuffer,
+      ...(input !== undefined ? { input } : {}),
     });
     return trim ? result.stdout.trim() : result.stdout;
   } catch (error) {
@@ -77,38 +96,109 @@ async function git(cwd: string, args: string[], maxBuffer = 65_536, trim = true)
   }
 }
 
-async function readCommitBlob(
-  cwd: string,
-  oid: string,
-  filePath: string,
-  maxBuffer = 131_072,
-): Promise<{ status: "found"; content: string } | { status: "missing" } | { status: "error" }> {
-  try {
-    const result = await runGitCommand(cwd, ["show", `${oid}:${filePath}`], {
-      env: gitEnv(),
-      timeout: 3_000,
-      maxBuffer,
-    });
-    return { status: "found", content: result.stdout };
-  } catch (error) {
-    if (isGitLaunchCircuitOpenError(error)) throw error;
-    const record = error && typeof error === "object" ? error as { code?: unknown; stderr?: unknown } : undefined;
-    const stderr = typeof record?.stderr === "string"
-      ? record.stderr
-      : Buffer.isBuffer(record?.stderr)
-        ? record.stderr.toString("utf8")
-        : "";
-    if (record?.code === 128 && MISSING_COMMIT_PATH_PATTERN.test(stderr)) {
-      return { status: "missing" };
+interface TreeBlobEntry {
+  path: string;
+  oid: string;
+  size: number;
+}
+
+function parseLsTreeEntries(output: string): TreeBlobEntry[] {
+  const entries: TreeBlobEntry[] = [];
+  for (const record of output.split("\0")) {
+    if (!record) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const header = record.slice(0, tabIdx);
+    const filePath = record.slice(tabIdx + 1);
+    const parts = header.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const [mode, type, oid, rawSize] = parts;
+    if (!mode || !REGULAR_FILE_MODES.has(mode) || type !== "blob" || !oid || !isGitObjectId(oid)) {
+      continue;
     }
-    return { status: "error" };
+    const size = Number(rawSize);
+    if (!Number.isSafeInteger(size) || size < 0) continue;
+    entries.push({ path: filePath, oid: oid.toLowerCase(), size });
   }
+  return entries;
+}
+
+async function readGitBlobsBatch(
+  projectDir: string,
+  entries: readonly TreeBlobEntry[],
+): Promise<Map<string, string>> {
+  const contents = new Map<string, string>();
+  if (entries.length === 0) return contents;
+
+  const uniqueOids = [...new Set(entries.map((entry) => entry.oid))];
+  const maxBuffer = (uniqueOids.length * MAX_POLICY_BLOB_BYTES) + 65_536;
+  const raw = await git(
+    projectDir,
+    ["cat-file", "--batch"],
+    maxBuffer,
+    false,
+    `${uniqueOids.join("\n")}\n`,
+  );
+
+  let framingOk = false;
+  if (raw !== undefined) {
+    const buf = Buffer.from(raw, "utf8");
+    let offset = 0;
+    framingOk = true;
+    for (const expectedOid of uniqueOids) {
+      const nlIdx = buf.indexOf(0x0a, offset);
+      if (nlIdx < 0) {
+        framingOk = false;
+        break;
+      }
+      const header = buf.subarray(offset, nlIdx).toString("utf8");
+      const [oid, type, rawSize] = header.split(" ");
+      const size = Number(rawSize);
+      if (
+        oid?.toLowerCase() !== expectedOid
+        || type !== "blob"
+        || !Number.isSafeInteger(size)
+        || size < 0
+      ) {
+        framingOk = false;
+        break;
+      }
+      const bodyStart = nlIdx + 1;
+      const bodyEnd = bodyStart + size;
+      if (bodyEnd >= buf.length || buf[bodyEnd] !== 0x0a) {
+        framingOk = false;
+        break;
+      }
+      contents.set(expectedOid, buf.subarray(bodyStart, bodyEnd).toString("utf8"));
+      offset = bodyEnd + 1;
+    }
+  }
+
+  if (!framingOk) {
+    for (const oid of uniqueOids) {
+      if (contents.has(oid)) continue;
+      const single = await git(projectDir, ["cat-file", "blob", oid], MAX_POLICY_BLOB_BYTES + 4_096, false);
+      if (single !== undefined) {
+        contents.set(oid, single);
+      }
+    }
+  }
+
+  return contents;
 }
 
 export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: FactoryLocalProjectPolicy): ParsedFactoryPolicy {
   const source = parsed.policy.source;
-  if (!local || /^0+$/.test(source.commitOid) || (source.found && source.rawToml === undefined)) return parsed;
-  return parseFactoryPolicy(source.rawToml, source, local);
+  if (!local || /^0+$/.test(source.commitOid) || (source.found && source.rawMarkdown === undefined)) return parsed;
+  const reparsed = parseFactoryPolicy(source.rawMarkdown, source, local);
+  if (parsed.policy.repoWorkflows && parsed.policy.repoWorkflows.length > 0) {
+    reparsed.policy.repoWorkflows = parsed.policy.repoWorkflows;
+  }
+  if (parsed.workflowWarnings && parsed.workflowWarnings.length > 0) {
+    reparsed.warnings.push(...parsed.workflowWarnings);
+    reparsed.workflowWarnings = [...parsed.workflowWarnings];
+  }
+  return reparsed;
 }
 
 export interface DefaultBranchPolicyReader {
@@ -116,9 +206,10 @@ export interface DefaultBranchPolicyReader {
 }
 
 /**
- * Reads `.pwragent/factory.toml` strictly from the repository's default branch
- * tip commit via `git show <oid>:.pwragent/factory.toml`. Never reads the
- * working tree or a pull request branch, so a PR cannot weaken its own policy.
+ * Reads `.pwragent/FACTORY.md` (and optional `.pwragent/workflows/*.md`)
+ * strictly from the repository's default branch tip commit via
+ * `git show <oid>:.pwragent/FACTORY.md`. Never reads the working tree or a
+ * pull request branch, so a PR cannot weaken its own policy.
  */
 export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader {
   const cache = new Map<string, { oid: string; ref: string; result: ParsedFactoryPolicy }>();
@@ -140,25 +231,101 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
     if (cached && cached.oid === resolved.oid && cached.ref === resolved.ref) {
       return cached.result;
     }
-    const blob = await readCommitBlob(projectDir, resolved.oid, POLICY_PATH, 131_072);
-    if (blob.status === "error" && await git(projectDir, ["ls-tree", "--name-only", resolved.oid, "--", POLICY_PATH]) !== "") {
+    const listed = await git(
+      projectDir,
+      [
+        "ls-tree",
+        "-r",
+        "-l",
+        "-z",
+        resolved.oid,
+        "--",
+        POLICY_PATH,
+        FACTORY_WORKFLOWS_DIR,
+      ],
+      65_536,
+      false,
+    );
+    if (listed === undefined) {
       throw new Error("Cannot verify the default branch Factory policy.");
     }
-    const rawToml = blob.status === "found" ? blob.content : undefined;
-    const result: ParsedFactoryPolicy = rawToml === undefined
-      ? {
+    const blobEntries = parseLsTreeEntries(listed);
+    const policyEntry = blobEntries.find((entry) => entry.path === POLICY_PATH);
+    const workflowEntries = blobEntries
+      .filter((entry) => entry.path.startsWith(`${FACTORY_WORKFLOWS_DIR}/`) && entry.path.toLowerCase().endsWith(".md"))
+      .sort((a, b) => a.path.localeCompare(b.path))
+      .slice(0, MAX_REPO_WORKFLOW_FILES);
+
+    const readableEntries: TreeBlobEntry[] = [];
+    if (policyEntry && policyEntry.size <= MAX_POLICY_BLOB_BYTES) {
+      readableEntries.push(policyEntry);
+    }
+    for (const entry of workflowEntries) {
+      if (entry.size <= MAX_POLICY_BLOB_BYTES) {
+        readableEntries.push(entry);
+      }
+    }
+    const blobsByOid = await readGitBlobsBatch(projectDir, readableEntries);
+
+    let result: ParsedFactoryPolicy;
+    if (!policyEntry) {
+      result = {
         policy: defaultFactoryPolicy({
           ref: resolved.ref,
           commitOid: resolved.oid,
           found: false,
         }),
         warnings: [],
+      };
+    } else if (policyEntry.size > MAX_POLICY_BLOB_BYTES) {
+      result = {
+        policy: defaultFactoryPolicy({
+          ref: resolved.ref,
+          commitOid: resolved.oid,
+          found: true,
+        }),
+        warnings: [`${POLICY_PATH} exceeds 128 KiB; falling back to observe defaults.`],
+      };
+    } else {
+      const rawMarkdown = blobsByOid.get(policyEntry.oid);
+      if (rawMarkdown === undefined) {
+        throw new Error("Cannot verify the default branch Factory policy.");
       }
-      : parseFactoryPolicy(rawToml, {
+      result = parseFactoryPolicy(rawMarkdown, {
         ref: resolved.ref,
         commitOid: resolved.oid,
         found: true,
       });
+    }
+
+    if (workflowEntries.length > 0) {
+      const repoWorkflows: FactoryRepoWorkflowDocument[] = [];
+      const workflowWarnings: string[] = [];
+      for (const workflowEntry of workflowEntries) {
+        if (workflowEntry.size > MAX_POLICY_BLOB_BYTES) {
+          workflowWarnings.push(`${workflowEntry.path} exceeds 128 KiB; skipping workflow document.`);
+          continue;
+        }
+        const rawWorkflow = blobsByOid.get(workflowEntry.oid);
+        if (rawWorkflow === undefined) {
+          workflowWarnings.push(`Could not read ${workflowEntry.path} from default branch.`);
+          continue;
+        }
+        const parsedWorkflow = parseFactoryWorkflowMarkdown(workflowEntry.path, rawWorkflow);
+        workflowWarnings.push(...parsedWorkflow.warnings);
+        if (parsedWorkflow.workflow) {
+          repoWorkflows.push(parsedWorkflow.workflow);
+        }
+      }
+      if (repoWorkflows.length > 0) {
+        result.policy.repoWorkflows = repoWorkflows;
+      }
+      if (workflowWarnings.length > 0) {
+        result.workflowWarnings = workflowWarnings;
+        result.warnings.push(...workflowWarnings);
+      }
+    }
+
     cache.set(projectDir, { oid: resolved.oid, ref: resolved.ref, result });
     return result;
   }

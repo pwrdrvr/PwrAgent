@@ -1593,7 +1593,7 @@ export type DesktopAppleSpeechStatus = {
  * readiness accept only a review of the exact head commit. Off, a settled
  * review still covers a head whose change since the review keeps coverage
  * (rebase, tests, docs, or follow-up fixes inside the reviewed files). A
- * repository's `.pwragent/factory.toml` `[review] coverage = "exact_head"`
+ * repository's `.pwragent/FACTORY.md` `review.coverage: exact_head`
  * is strict whatever this says.
  */
 export type DesktopFactorySettingsSnapshot = {

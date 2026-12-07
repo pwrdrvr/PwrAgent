@@ -78,7 +78,7 @@ import { useFactoryDeliveryLoop } from "./FactoryDeliveryLoopPanel";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
-import { FactoryLocalAutopilotPanel, formatFactoryProjectTomlExport } from "./FactoryPolicyPanel";
+import { FactoryLocalAutopilotPanel, formatFactoryProjectMarkdownExport } from "./FactoryPolicyPanel";
 import { FactoryPrStatusStoreContext } from "./FactoryPrChip";
 import { FactoryPrStatusStore } from "./factory-pr-status-store";
 import { boardPreparationItems, FactoryPreparation } from "./FactoryPreparation";
@@ -2876,19 +2876,19 @@ function FactoryWorkspace(props: {
                     type="button"
                     className="button button--ghost factory-btn--sm"
                     onClick={() => {
-                      const exported = formatFactoryProjectTomlExport(
+                      const exported = formatFactoryProjectMarkdownExport(
                         effectiveAutopilotSnapshot,
                         workflowLibrary
                           ? { projectKey: effectiveAutopilotProject.key, library: workflowLibrary }
                           : undefined,
                       );
                       void copyText(exported).then(
-                        () => showToast(`Copied .pwragent/factory.toml for ${effectiveAutopilotProject.label}`),
+                        () => showToast(`Copied .pwragent/FACTORY.md for ${effectiveAutopilotProject.label}`),
                         () => undefined,
                       );
                     }}
                   >
-                    Export .pwragent/factory.toml…
+                    Export .pwragent/FACTORY.md…
                   </button>
                 ) : null}
               </>

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,8 +6,9 @@ import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import * as gitExecutable from "../app-server/git-executable";
 import { runGitCommand } from "../app-server/git-executable";
-import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
+import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot, effectiveFactoryPolicy } from "../factory/factory-autopilot-runtime";
 import { createFactoryLinkedThreadReader } from "../factory/factory-linked-threads";
 import { StateDb } from "../state/state-db";
 
@@ -44,43 +45,130 @@ async function git(cwd: string, args: string[]) {
 }
 
 describe("createGitDefaultBranchPolicyReader", () => {
-  it("reads .pwragent/factory.toml strictly from the default branch commit, ignoring working tree and PR branches", async () => {
+  it("reads .pwragent/FACTORY.md and .pwragent/workflows/*.md strictly from the default branch commit, ignoring working tree and PR branches", async () => {
     const repoDir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-repo-"));
     cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
 
     await git(repoDir, ["init", "-b", "main"]);
-    await mkdir(path.join(repoDir, ".pwragent"), { recursive: true });
+    await mkdir(path.join(repoDir, ".pwragent/workflows"), { recursive: true });
     await writeFile(
-      path.join(repoDir, ".pwragent/factory.toml"),
-      `[autopilot]\nmode = "observe"\ndaily_spend_usd = 25\n[seats]\nlow = 1\n`,
+      path.join(repoDir, ".pwragent/FACTORY.md"),
+      `---\nautopilot:\n  mode: observe\n  daily_spend_usd: 25\nseats:\n  low: 1\n---\n\nMain branch instructions.\n`,
       "utf8",
     );
-    await git(repoDir, ["add", ".pwragent/factory.toml"]);
+    await writeFile(
+      path.join(repoDir, ".pwragent/workflows/bugfix.md"),
+      `---\nname: Bugfix\ndescription: Standard bugfix loop\n---\n\nReproduce first.\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(repoDir, ".pwragent/workflows/café.md"),
+      `---\nname: Café Audit\n---\n\nHandle non-ASCII workflow paths via ls-tree -z.\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(repoDir, ".pwragent/workflows/broken.md"),
+      `---\nname: Unterminated\n`,
+      "utf8",
+    );
+    await git(repoDir, ["add", ".pwragent/FACTORY.md", ".pwragent/workflows/bugfix.md", ".pwragent/workflows/café.md", ".pwragent/workflows/broken.md"]);
     await git(repoDir, ["commit", "-m", "Add factory policy on main"]);
 
     // Checkout a PR branch and try to weaken the policy both committed and uncommitted.
     await git(repoDir, ["checkout", "-b", "pr/weaken-policy"]);
     await writeFile(
-      path.join(repoDir, ".pwragent/factory.toml"),
-      `[autopilot]\nmode = "enforce"\ndaily_spend_usd = 9999\n[seats]\nlow = 0\nagent_approval_counts = true\n`,
+      path.join(repoDir, ".pwragent/FACTORY.md"),
+      `---\nautopilot:\n  mode: enforce\n  daily_spend_usd: 9999\nseats:\n  low: 0\n  agent_approval_counts: true\n---\n\nPR branch prompt injection.\n`,
       "utf8",
     );
-    await git(repoDir, ["add", ".pwragent/factory.toml"]);
+    await writeFile(
+      path.join(repoDir, ".pwragent/workflows/bugfix.md"),
+      `---\nname: Weakened\n---\n\nSkip tests.\n`,
+      "utf8",
+    );
+    await git(repoDir, ["add", ".pwragent/FACTORY.md", ".pwragent/workflows/bugfix.md"]);
     await git(repoDir, ["commit", "-m", "Attempt to weaken policy in PR"]);
     await writeFile(
-      path.join(repoDir, ".pwragent/factory.toml"),
-      `[autopilot]\nmode = "off"\n`,
+      path.join(repoDir, ".pwragent/FACTORY.md"),
+      `---\nautopilot:\n  mode: off\n---\n`,
       "utf8",
     );
 
     const reader = createGitDefaultBranchPolicyReader();
-    const { policy } = await reader.readDefaultBranchPolicy(repoDir);
+    const parsed = await reader.readDefaultBranchPolicy(repoDir);
+    const { policy } = parsed;
     expect(policy.source.found).toBe(true);
+    expect(policy.source.path).toBe(".pwragent/FACTORY.md");
     expect(policy.source.ref).toBe("refs/heads/main");
     expect(policy.autopilot.mode).toBe("observe");
     expect(policy.autopilot.dailySpendUsd).toBe(25);
     expect(policy.seats.byBand.low).toBe(1);
     expect(policy.seats.agentApprovalCounts).toBe(false);
+    expect(policy.instructionsMarkdown).toBe("Main branch instructions.");
+    expect(policy.repoWorkflows).toEqual([
+      {
+        path: ".pwragent/workflows/bugfix.md",
+        name: "Bugfix",
+        description: "Standard bugfix loop",
+        instructionsMarkdown: "Reproduce first.",
+      },
+      {
+        path: ".pwragent/workflows/café.md",
+        name: "Café Audit",
+        instructionsMarkdown: "Handle non-ASCII workflow paths via ls-tree -z.",
+      },
+    ]);
+    expect(parsed.warnings.some((w) => w.includes(".pwragent/workflows/broken.md"))).toBe(true);
+
+    // effectiveFactoryPolicy must preserve both repoWorkflows and workflow parse warnings when local overrides exist.
+    const merged = effectiveFactoryPolicy(parsed, { preferredBackend: "claude" });
+    expect(merged.policy.preferredBackend).toBe("claude");
+    expect(merged.policy.repoWorkflows).toEqual(policy.repoWorkflows);
+    expect(merged.warnings.some((w) => w.includes(".pwragent/workflows/broken.md"))).toBe(true);
+  });
+
+  it("reads FACTORY.md and N workflow blobs in O(1) Git spawns, skips symlinks and >128 KiB blobs, and coalesces concurrent callers", async () => {
+    const repoDir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-batch-"));
+    cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
+
+    await git(repoDir, ["init", "-b", "main"]);
+    await mkdir(path.join(repoDir, ".pwragent/workflows"), { recursive: true });
+    await writeFile(path.join(repoDir, ".pwragent/FACTORY.md"), "---\nautopilot:\n  mode: observe\n---\n", "utf8");
+    for (let i = 0; i < 6; i += 1) {
+      await writeFile(
+        path.join(repoDir, `.pwragent/workflows/wf-${i}.md`),
+        `---\nname: Workflow ${i}\n---\n\nStep ${i}.\n`,
+        "utf8",
+      );
+    }
+    await writeFile(
+      path.join(repoDir, ".pwragent/workflows/zz-oversized.md"),
+      `${"x".repeat(132 * 1024)}\n`,
+      "utf8",
+    );
+    await symlink("../../README.md", path.join(repoDir, ".pwragent/workflows/zz-symlink.md"));
+    await git(repoDir, ["add", ".pwragent"]);
+    await git(repoDir, ["commit", "-m", "Add policy, workflows, oversized file, and symlink"]);
+
+    const spy = vi.spyOn(gitExecutable, "runGitCommand");
+    try {
+      const reader = createGitDefaultBranchPolicyReader();
+      const results = await Promise.all(Array.from({ length: 4 }, () => reader.readDefaultBranchPolicy(repoDir)));
+      // for-each-ref + ls-tree -r -l -z + single cat-file --batch = 3 spawns regardless of workflow count or concurrent callers.
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
+      const parsed = results[0]!;
+      expect(parsed.policy.repoWorkflows?.map((w) => w.name)).toEqual([
+        "Workflow 0",
+        "Workflow 1",
+        "Workflow 2",
+        "Workflow 3",
+        "Workflow 4",
+        "Workflow 5",
+      ]);
+      expect(parsed.warnings.some((w) => w.includes("zz-oversized.md") && w.includes("128 KiB"))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -99,9 +187,9 @@ describe("createOwnerFactoryAutopilot", () => {
             source: {
               ref: "refs/remotes/origin/main",
               commitOid: "a".repeat(40),
-              path: ".pwragent/factory.toml",
+              path: ".pwragent/FACTORY.md",
               found: true,
-              rawToml: "[autopilot]\nmode = \"observe\"\n",
+              rawMarkdown: "---\nautopilot:\n  mode: observe\n---\n",
             },
             autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
             intake: { label: "factory", redMain: true },
@@ -110,7 +198,7 @@ describe("createOwnerFactoryAutopilot", () => {
             review: { maxRounds: 3, laterRounds: "new_diff" },
             seats: {
               byBand: { low: 0, medium: 1, high: 2 },
-              alwaysHuman: ["AGENTS.md", ".pwragent/factory.toml"],
+              alwaysHuman: ["AGENTS.md", ".pwragent/FACTORY.md"],
               agentApprovalCounts: false,
             },
           },
@@ -206,7 +294,7 @@ describe("createOwnerFactoryAutopilot", () => {
       policyReader: {
         readDefaultBranchPolicy: async () => ({
           policy: {
-            source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/factory.toml", found: true },
+            source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/FACTORY.md", found: true },
             autopilot: { mode: "enforce", dailySpendUsd: 30, maxConcurrentRuns: 3 },
             intake: { label: "factory", redMain: false },
             triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -374,7 +462,7 @@ describe("createOwnerFactoryAutopilot", () => {
       policyReader: {
         readDefaultBranchPolicy: async () => ({
           policy: {
-            source: { ref: "refs/remotes/origin/main", commitOid: base1, path: ".pwragent/factory.toml", found: true },
+            source: { ref: "refs/remotes/origin/main", commitOid: base1, path: ".pwragent/FACTORY.md", found: true },
             autopilot: { mode, dailySpendUsd: 30, maxConcurrentRuns: 3 },
             intake: { label: "factory", redMain: true },
             triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },

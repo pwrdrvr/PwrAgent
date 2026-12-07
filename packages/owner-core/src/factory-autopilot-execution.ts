@@ -76,7 +76,10 @@ export function buildBuilderBrief(run: Pick<FactoryRun, "referenceLabel" | "titl
   if (run.policy.verify.commands.length > 0) {
     lines.push(`Expected verification commands: ${run.policy.verify.commands.join(" && ")}.`);
   }
-  lines.push("Never weaken .pwragent/factory.toml, AGENTS.md, or CI workflows.");
+  if (run.policy.instructionsMarkdown?.trim()) {
+    lines.push("", "Repository Factory instructions (.pwragent/FACTORY.md):", run.policy.instructionsMarkdown.trim());
+  }
+  lines.push("Never weaken .pwragent/FACTORY.md, .pwragent/workflows/, AGENTS.md, or CI workflows.");
   return lines.join("\n");
 }
 
