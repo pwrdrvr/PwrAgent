@@ -3702,6 +3702,7 @@ export function ThreadView(props: ThreadViewProps) {
               linkedMessageId={props.linkedMessageId}
               linkedMessageRequestKey={props.linkedMessageRequestKey}
               pagination={visibleTranscriptPagination}
+              peerCapabilities={selectedThread?.federation?.capabilities}
               parentThreadId={selectedThread!.id}
               parentThreadBackend={selectedThread!.source}
               threadLinkSource={transcriptThreadLinkSource}

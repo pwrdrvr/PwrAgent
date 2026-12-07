@@ -315,6 +315,9 @@ import type {
   StopSubAgentResponse,
   ListCodexMcpServersRequest,
   ListCodexMcpServersResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   MaterializeDirectoryLaunchpadRequest,
@@ -1071,6 +1074,8 @@ import {
   AGENT_CHECK_THREAD_BRANCH_DRIFT_CHANNEL,
   AGENT_COMPACT_THREAD_CHANNEL,
   AGENT_CONTROL_THREAD_GOAL_CHANNEL,
+  AGENT_READ_MCP_APP_CHANNEL,
+  AGENT_CALL_MCP_APP_TOOL_CHANNEL,
   AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL,
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
@@ -3208,6 +3213,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(AGENT_CONTROL_THREAD_GOAL_CHANNEL, { threadId, confirmedObjective, action: "clear" }),
   cancelThreadGoalActivation: async (threadId: string) =>
     await ipcRenderer.invoke(AGENT_CONTROL_THREAD_GOAL_CHANNEL, { threadId, action: "cancel" }),
+  readMcpApp: async (request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> =>
+    await ipcRenderer.invoke(AGENT_READ_MCP_APP_CHANNEL, request),
+  callMcpAppTool: async (request: CallMcpAppToolRequest): Promise<unknown> =>
+    await ipcRenderer.invoke(AGENT_CALL_MCP_APP_TOOL_CHANNEL, request),
   listThreadMcpServers: async (
     request: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse> =>
