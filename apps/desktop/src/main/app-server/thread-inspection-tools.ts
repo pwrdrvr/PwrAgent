@@ -412,7 +412,7 @@ export class ThreadInspectionTools {
           ...(request.args.semanticMode
             ? { semanticMode: request.args.semanticMode }
             : {}),
-        });
+        }, undefined, { caller: "search_threads", callId: request.context.callId });
         const enriched = await this.enrichThreadSearchResults(response.results);
         const filtered =
           request.args.agentOnly === true

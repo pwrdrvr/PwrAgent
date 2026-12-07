@@ -127,7 +127,8 @@ marks a wait done. `cancel`, when the operator stops waiting, raises no card.
 
 "Rebase after PR #10 merges" and "continue after PRs #9, #10, and #11 all
 merge" are dependencies, even though those PRs are not attached to this
-thread. Find their owning local threads with `search_threads`; use
+thread. Find their owning local threads with `search_threads` and
+`contentMode: "metadata"`. Use
 `get_thread_status` if needed to confirm each attached PR. Do not assume a
 PR URL alone requires a polling monitor.
 

@@ -85,6 +85,7 @@ describe("Voice manager thread", () => {
       ]) {
         expect(written).toContain(tool);
       }
+      expect(written).toContain("search_threads and contentMode=metadata");
       // On a launchpad, the spoken request is the new thread's task.
       expect(written).toContain("read_operator_focus reports a launchpad");
       expect(written).toContain("including follow-ups");

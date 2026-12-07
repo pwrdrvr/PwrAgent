@@ -8,7 +8,7 @@ import type {
   ThreadSearchResult,
   ThreadSearchUnavailableScope,
 } from "@pwragent/shared/contracts/thread-search";
-import type { RegistryReadThreadRequest } from "../app-server/registry-host-ports";
+import type { RegistryReadThreadRequest, RegistryThreadSearchOrigin } from "../app-server/registry-host-ports";
 
 const DEFAULT_TRANSCRIPT_READ_LIMIT = 80;
 const MAX_TRANSCRIPT_CANDIDATES = 50;
@@ -18,17 +18,21 @@ export type ThreadContentSearchRequest = {
   candidates: ThreadSearchResult[];
   limit: number;
   signal?: AbortSignal;
+  searchOrigin?: RegistryThreadSearchOrigin;
 };
 
 export type ThreadContentSearchResponse = {
   results: ThreadSearchResult[];
   unavailableScopes: ThreadSearchUnavailableScope[];
+  candidateCount: number;
+  readsByBackend: Partial<Record<AppServerBackendKind, number>>;
 };
 
 export type ThreadTranscriptReader = (request: {
   backend: AppServerBackendKind;
   threadId: string;
   limit: number;
+  searchOrigin?: RegistryThreadSearchOrigin;
 }) => Promise<AppServerReadThreadResponse>;
 
 /**
@@ -39,8 +43,11 @@ export type ThreadTranscriptReader = (request: {
 export function registryTranscriptReader(
   readThread: (request: RegistryReadThreadRequest) => Promise<AppServerReadThreadResponse>,
 ): ThreadTranscriptReader {
-  return async ({ backend, threadId, limit }) =>
-    await readThread({ backend, threadId, limit, preserveAutomaticArchive: true });
+  return async ({ backend, threadId, limit, searchOrigin }) =>
+    await readThread({
+      backend, threadId, limit, preserveAutomaticArchive: true,
+      searchOrigin: searchOrigin ?? { caller: "thread-search" },
+    });
 }
 
 export class ProviderTranscriptThreadSearchAdapter {
@@ -51,12 +58,13 @@ export class ProviderTranscriptThreadSearchAdapter {
   ): Promise<ThreadContentSearchResponse> {
     const terms = tokenizeQuery(request.query);
     if (terms.length === 0 || request.candidates.length === 0) {
-      return { results: [], unavailableScopes: [] };
+      return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
     }
 
     const results: ThreadSearchResult[] = [];
     const unavailableScopes: ThreadSearchUnavailableScope[] = [];
     const candidates = request.candidates.slice(0, MAX_TRANSCRIPT_CANDIDATES);
+    const readsByBackend: ThreadContentSearchResponse["readsByBackend"] = {};
 
     for (const candidate of candidates) {
       request.signal?.throwIfAborted();
@@ -64,11 +72,15 @@ export class ProviderTranscriptThreadSearchAdapter {
         break;
       }
       try {
-        const response = await awaitThreadSearchRead(() => this.readThread({
-          backend: candidate.backend,
-          threadId: candidate.threadId,
-          limit: DEFAULT_TRANSCRIPT_READ_LIMIT,
-        }), request.signal);
+        const response = await awaitThreadSearchRead(() => {
+          readsByBackend[candidate.backend] = (readsByBackend[candidate.backend] ?? 0) + 1;
+          return this.readThread({
+            backend: candidate.backend,
+            threadId: candidate.threadId,
+            limit: DEFAULT_TRANSCRIPT_READ_LIMIT,
+            ...(request.searchOrigin ? { searchOrigin: request.searchOrigin } : {}),
+          });
+        }, request.signal);
         request.signal?.throwIfAborted();
         const snippet = findTranscriptSnippet(response, terms);
         if (!snippet) {
@@ -107,7 +119,7 @@ export class ProviderTranscriptThreadSearchAdapter {
       }
     }
 
-    return { results, unavailableScopes };
+    return { results, unavailableScopes, candidateCount: candidates.length, readsByBackend };
   }
 }
 

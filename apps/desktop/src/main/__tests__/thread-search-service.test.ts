@@ -9,6 +9,17 @@ import { ThreadSearchService } from "../thread-search/thread-search-service";
 import { ThreadSearchStore } from "../storage/thread-search-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
+const { searchLogInfo } = vi.hoisted(() => ({ searchLogInfo: vi.fn() }));
+vi.mock("../log", async (importOriginal) => {
+  const log = await importOriginal<typeof import("../log")>();
+  return {
+    ...log,
+    getMainLogger: (scope: string) => scope === "pwragent:thread-search"
+      ? { ...log.getMainLogger(scope), info: searchLogInfo }
+      : log.getMainLogger(scope),
+  };
+});
+
 let stateDb: StateDb;
 
 beforeEach(() => {
@@ -217,6 +228,41 @@ describe("ThreadSearchService", () => {
     expect(response.unavailableScopes).not.toContainEqual(
       expect.objectContaining({ scope: "provider_content", reason: "unsupported" }),
     );
+  });
+
+  it("finds a title without reading transcripts and keeps transcript-only matches opt-in for metadata callers", async () => {
+    const threads = [
+      threadSummary({ id: "title", title: "Orchard willow", updatedAt: 1000 }),
+      threadSummary({ id: "transcript", title: "Project notes", updatedAt: 2000 }),
+    ];
+    const read = vi.fn(async ({ threadId }: { threadId: string }) =>
+      readThreadResponse(threadId === "transcript" ? "Orchard willow" : "Different topic"));
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => threads,
+      new ProviderTranscriptThreadSearchAdapter(read));
+
+    const metadata = await service.search({ query: "orchard willow", contentMode: "metadata" },
+      undefined, { caller: "search_threads", callId: "title-lookup" });
+    expect(metadata.results.map(({ threadId }) => threadId)).toEqual(["title"]);
+    expect(metadata.searchedScopes).toEqual(["metadata", "projection"]);
+    expect(read).not.toHaveBeenCalled();
+    expect(searchLogInfo).toHaveBeenLastCalledWith("local thread search completed", {
+      callerReason: "search_threads", callId: "title-lookup", backend: "all", contentMode: "metadata",
+      durationMs: expect.any(Number), contentMs: expect.any(Number),
+      candidates: 0, transcriptReads: 0, readsByBackend: {}, providerErrors: 0, results: 1,
+    });
+
+    for (const contentMode of ["available", "required"] as const) {
+      read.mockClear();
+      const result = await service.search({ query: "orchard willow", contentMode },
+        undefined, { caller: "search_threads", callId: "content-lookup" });
+      expect(result.results.map(({ threadId }) => threadId)).toEqual(["transcript", "title"]);
+      expect(read.mock.calls.map(([{ threadId }]) => threadId)).toEqual(["title", "transcript"]);
+      expect(searchLogInfo).toHaveBeenLastCalledWith("local thread search completed", {
+        callerReason: "search_threads", callId: "content-lookup", backend: "all", contentMode,
+        durationMs: expect.any(Number), contentMs: expect.any(Number),
+        candidates: 2, transcriptReads: 2, readsByBackend: { codex: 2 }, providerErrors: 0, results: 2,
+      });
+    }
   });
 });
 

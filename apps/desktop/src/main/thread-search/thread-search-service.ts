@@ -19,6 +19,8 @@ import {
   normalizeThreadSearchSemanticMode,
 } from "@pwragent/shared/contracts/thread-search";
 import type { ThreadSearchStorage } from "@pwragent/owner-core/thread-search-storage";
+import type { RegistryThreadSearchOrigin } from "../app-server/registry-host-ports";
+import { getMainLogger } from "../log";
 import { awaitThreadSearchRead } from "./thread-search-cancellation";
 import type {
   ThreadContentSearchResponse,
@@ -26,6 +28,7 @@ import type {
 } from "./thread-search-provider-adapters";
 
 const CONTENT_SEARCH_CANDIDATE_LIMIT = 50;
+const threadSearchLog = getMainLogger("pwragent:thread-search");
 
 /** Available inventory, possibly partial; omissions never authorize durable deletion. */
 export type ThreadSearchThreadLister = (request: {
@@ -43,8 +46,10 @@ export class ThreadSearchService {
   async search(
     request: ThreadSearchRequest = {},
     signal?: AbortSignal,
+    searchOrigin?: RegistryThreadSearchOrigin,
   ): Promise<ThreadSearchResponse> {
     signal?.throwIfAborted();
+    const startedAt = performance.now();
     const filters = normalizeFilters(request.filters);
     const backend = filters.backend ?? "all";
     const contentMode = normalizeThreadSearchContentMode(request.contentMode);
@@ -89,6 +94,7 @@ export class ThreadSearchService {
         query,
       })
       .filter((result) => matchesFilters(result, filters));
+    const contentStartedAt = performance.now();
     const contentResults =
       contentMode === "metadata" || !this.contentAdapter
         ? emptyContentSearchResponse()
@@ -103,11 +109,27 @@ export class ThreadSearchService {
             limit,
             query,
             signal,
+            searchOrigin,
           });
     const results = mergeSearchResults(metadataResults, contentResults.results).slice(
       0,
       limit,
     );
+    if (searchOrigin) {
+      threadSearchLog.info("local thread search completed", {
+        callerReason: searchOrigin.caller,
+        callId: searchOrigin.callId,
+        backend,
+        contentMode,
+        durationMs: Math.round(performance.now() - startedAt),
+        contentMs: Math.round(performance.now() - contentStartedAt),
+        candidates: contentResults.candidateCount,
+        transcriptReads: Object.values(contentResults.readsByBackend).reduce<number>((sum, count) => sum + (count ?? 0), 0),
+        readsByBackend: contentResults.readsByBackend,
+        providerErrors: contentResults.unavailableScopes.length,
+        results: results.length,
+      });
+    }
 
     return {
       backend,
@@ -245,7 +267,7 @@ function mergeSearchResults(
 }
 
 function emptyContentSearchResponse(): ThreadContentSearchResponse {
-  return { results: [], unavailableScopes: [] };
+  return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
 }
 
 function matchesFilters(

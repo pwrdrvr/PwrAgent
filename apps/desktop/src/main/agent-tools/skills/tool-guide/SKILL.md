@@ -6,7 +6,8 @@ description: Use when choosing PwrAgent tools for threads, delegation, machines,
 # PwrAgent tool guide
 
 Use the advertised tool description and input schema for each call.
-Use search_threads to find a thread.
+Use search_threads with contentMode=metadata to find a thread by title, project, or recent activity.
+Set contentMode=available when the lookup depends on text inside a local transcript.
 Use get_thread_status for compact state.
 Use read_thread for transcript detail.
 To clean up old threads, worktrees, or disk space, call scan_thread_maintenance first.

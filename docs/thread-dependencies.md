@@ -115,7 +115,7 @@ attached PR. Follow `prAutomation.guidance` for Auto-fix PR coordination.
 Use `manage_thread_dependencies` (**Continue After…**) when work should resume
 after another local thread finishes, its CI passes, or its PR merges. Several
 prerequisite PRs belong in one registration with `mode: "all"`. Find their
-owning threads with `search_threads` and confirm their PRs with
+owning threads with `search_threads` and `contentMode: "metadata"`. Confirm their PRs with
 `get_thread_status`; they do not need to be attached to the waiting thread.
 
 For example, "after #9, #10, and #11 merge, rebase #12 and update its tests"
