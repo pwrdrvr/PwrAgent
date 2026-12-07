@@ -382,6 +382,8 @@ export const AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL = "agent:list-background-te
 export const AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL = "agent:terminate-background-terminal";
 export const AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL = "agent:approve-guardian-denied-action";
 export const AGENT_LIST_CODEX_HOOKS_CHANNEL = "agent:list-codex-hooks";
+export const AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL = "agent:read-token-miser-hook-consent";
+export const AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL = "agent:decide-token-miser-hook-consent";
 export const AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:stop-codex-environment-action";
 export const AGENT_SET_CODEX_THREAD_ENVIRONMENT_CHANNEL =

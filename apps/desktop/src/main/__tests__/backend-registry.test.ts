@@ -2442,14 +2442,14 @@ describe("DesktopBackendRegistry", () => {
         },
       },
     });
-    const ensureInstalled = vi.fn();
-    const ensurePluginSource = vi.fn();
     const resolveRuntime = vi.fn();
     const startBridge = vi.fn(async () => undefined);
     const closeBridge = vi.fn(async () => undefined);
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
     });
     const internals = registry as unknown as {
       prepareTokenMiserRuntime: () => Promise<void>;
@@ -2458,20 +2458,12 @@ describe("DesktopBackendRegistry", () => {
         start(): Promise<unknown>;
         close(): Promise<void>;
       };
-      tokenMiserPluginManager?: {
-        ensureInstalled: typeof ensureInstalled;
-        ensurePluginSource: typeof ensurePluginSource;
-      };
       resolveTokenMiserCodexRuntimeFn?: typeof resolveRuntime;
     };
     internals.tokenMiserStore = { flushAll: vi.fn(async () => {}) } as unknown as TokenMiserStore;
     internals.tokenMiserHookBridge = {
       start: startBridge,
       close: closeBridge,
-    };
-    internals.tokenMiserPluginManager = {
-      ensureInstalled,
-      ensurePluginSource,
     };
     internals.resolveTokenMiserCodexRuntimeFn = resolveRuntime;
 
@@ -2480,8 +2472,6 @@ describe("DesktopBackendRegistry", () => {
 
       expect(startBridge).toHaveBeenCalledOnce();
       expect(resolveRuntime).not.toHaveBeenCalled();
-      expect(ensureInstalled).not.toHaveBeenCalled();
-      expect(ensurePluginSource).not.toHaveBeenCalled();
     } finally {
       await registry.close();
     }
@@ -2519,12 +2509,12 @@ describe("DesktopBackendRegistry", () => {
         },
       },
     });
-    const ensureInstalled = vi.fn();
-    const ensurePluginSource = vi.fn();
     const resolveRuntime = vi.fn();
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
       resolveManagedTokenMiserActivationRequired: () => true,
     });
     const internals = registry as unknown as {
@@ -2535,20 +2525,12 @@ describe("DesktopBackendRegistry", () => {
         start(): Promise<unknown>;
         close(): Promise<void>;
       };
-      tokenMiserPluginManager?: {
-        ensureInstalled: typeof ensureInstalled;
-        ensurePluginSource: typeof ensurePluginSource;
-      };
       resolveTokenMiserCodexRuntimeFn?: typeof resolveRuntime;
     };
     internals.tokenMiserStore = { flushAll: vi.fn(async () => {}) } as unknown as TokenMiserStore;
     internals.tokenMiserHookBridge = {
       start: vi.fn(async () => undefined),
       close: vi.fn(async () => undefined),
-    };
-    internals.tokenMiserPluginManager = {
-      ensureInstalled,
-      ensurePluginSource,
     };
     internals.resolveTokenMiserCodexRuntimeFn = resolveRuntime;
 
@@ -2559,8 +2541,6 @@ describe("DesktopBackendRegistry", () => {
         "Running Codex runtime lacks the complete Token Miser activation and deferred-completion capability contract.",
       );
       expect(resolveRuntime).not.toHaveBeenCalled();
-      expect(ensureInstalled).not.toHaveBeenCalled();
-      expect(ensurePluginSource).not.toHaveBeenCalled();
     } finally {
       await registry.close();
     }

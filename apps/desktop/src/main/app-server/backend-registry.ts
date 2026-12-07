@@ -221,7 +221,7 @@ import { mergeCausalMessagingContext } from "./causal-messaging-context";
 import { rememberBoundedMap } from "../bounded-map";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -460,6 +460,8 @@ import {
   type ApproveGuardianDeniedActionResponse,
   type ListCodexHooksRequest,
   type ListCodexHooksResponse,
+  type CodexTokenMiserHookConsent,
+  type ReadCodexTokenMiserHookConsent,
   type SubmitServerRequestRequest,
   type SubmitServerRequestResponse,
   type TrustCodexProjectRequest,
@@ -668,7 +670,18 @@ import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-servi
 import {
   TokenMiserHookBridge,
 } from "../token-miser/token-miser-hook-bridge";
-import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
+import {
+  codexTokenMiserThreadHookConfig,
+  listLegacyCodexTokenMiserPlugins,
+} from "../token-miser/token-miser-codex-hooks";
+import {
+  approveTokenMiserHooks,
+  readTokenMiserHookInventory,
+  tokenMiserConsentFingerprint,
+  tokenMiserHooksApproved,
+  tokenMiserHooksNeedingConsent,
+  type TokenMiserHookPreference,
+} from "../token-miser/token-miser-hook-consent";
 import {
   TOKEN_MISER_ACTIVATION_FILENAME,
   type TokenMiserActivationStatus,
@@ -2287,7 +2300,6 @@ export class DesktopBackendRegistry {
   private tokenMiserCodeModeGroupingVersion?: number;
   private tokenMiserPostToolUseExactOutputVersion?: number;
   private tokenMiserRuntimePreparationFailure?: string;
-  private readonly tokenMiserPluginManager?: TokenMiserPluginManager;
   private tokenMiserStateDir?: string;
   private readonly resolveTokenMiserCodexRuntimeFn?: () => Promise<{
     codexCommand: string;
@@ -2392,7 +2404,6 @@ export class DesktopBackendRegistry {
     this.tokenMiserHookBridge = dependencies.tokenMiserHookBridge;
     this.tokenMiserCodeModeReducerDescriptorPath = dependencies.tokenMiserCodeModeReducerDescriptorPath;
     this.tokenMiserStateDir = dependencies.tokenMiserStateDir;
-    this.tokenMiserPluginManager = dependencies.tokenMiserPluginManager;
     this.acpWorktreeRepositoryResolver = dependencies.acpWorktreeRepositoryResolver;
     this.acpAvailableCommandsStore = dependencies.acpAvailableCommandsStore;
     this.acpAvailableCommandProbeBudgetMs = dependencies.acpAvailableCommandProbeBudgetMs;
@@ -2845,7 +2856,6 @@ export class DesktopBackendRegistry {
       get tokenMiserRuntimePreparationFailure() { return current().tokenMiserRuntimePreparationFailure; },
       set tokenMiserRuntimePreparationFailure(value) { current().tokenMiserRuntimePreparationFailure = value; },
       get tokenMiserServerCapabilities() { return current().tokenMiserServerCapabilities; },
-      get trustedTokenMiserPluginHookClients() { return current().trustedTokenMiserPluginHookClients; },
       get boundedCommandCapture() { return current().boundedCommandCapture; },
       get tokenMiserService() { return current().tokenMiserService; },
       get tokenMiserStore() { return current().tokenMiserStore; },
@@ -6525,12 +6535,12 @@ export class DesktopBackendRegistry {
     // could be followed by a fresh Codex child process and writes to a store
     // `close()` already finalized. `maybeRestartCodexForManagedRuntimeChange`
     // guards on `closed` for the same reason.
-    if (
-      this.closed
-      || (!this.resolveTokenMiserEnabledFn()
-        && !(process.platform !== "win32" && this.resolveTokenMiserBoundedCommands()))
-    ) return;
-    await this.prepareTokenMiserRuntime();
+    if (this.closed) return;
+    await this.disableLegacyTokenMiserPlugins();
+    if (this.resolveTokenMiserEnabledFn()
+        || (process.platform !== "win32" && this.resolveTokenMiserBoundedCommands())) {
+      await this.prepareTokenMiserRuntime();
+    }
   }
 
   scheduleTokenMiserLegacyCleanup(): void {
@@ -11367,6 +11377,7 @@ export class DesktopBackendRegistry {
       ? await this.buildSupportedCodexTokenMiserConfig({
           client,
           enabled: legacyTokenMiserEnabled,
+          automaticEnabled: tokenMiserEnabled,
         })
       : undefined;
     const pwrdrvrTokenMiser = client
@@ -11952,6 +11963,7 @@ export class DesktopBackendRegistry {
         const tokenMiserConfig = await this.buildSupportedCodexTokenMiserConfig({
           client,
           enabled: legacyTokenMiserEnabled,
+          automaticEnabled: tokenMiserEnabled,
         });
         try {
           const sourceRuntime = directoryKind === "workspace"
@@ -15191,6 +15203,7 @@ export class DesktopBackendRegistry {
             await this.buildSupportedCodexTokenMiserConfig({
               client,
               enabled: legacyTokenMiserEnabledForThread,
+              automaticEnabled: tokenMiserEnabledForThread,
             });
           const dynamicTools =
             await this.buildSupportedCodexDynamicToolsRefresh({
@@ -20775,183 +20788,247 @@ export class DesktopBackendRegistry {
   private async buildSupportedCodexTokenMiserConfig(params: {
     client: BackendClient;
     enabled: boolean;
+    automaticEnabled?: boolean;
   }): Promise<CodexThreadStartParams["config"] | undefined> {
-    if (
-      !params.enabled
-      || !this.tokenMiserCodeModeReducerDescriptorPath
-      || !(await this.supportsTokenMiserCodeModeReducer(params.client))
-    ) {
-      return undefined;
-    }
-    return buildCodexTokenMiserConfig(
-      this.tokenMiserCodeModeReducerDescriptorPath,
-    );
+    const legacySupported = params.enabled
+      && this.tokenMiserCodeModeReducerDescriptorPath
+      && await this.supportsTokenMiserCodeModeReducer(params.client);
+    const bridgeConfig = legacySupported && this.tokenMiserCodeModeReducerDescriptorPath
+      ? buildCodexTokenMiserConfig(this.tokenMiserCodeModeReducerDescriptorPath)
+      : undefined;
+    if (!this.tokenMiserHookBridge || process.platform === "win32") return bridgeConfig;
+
+    const automatic = params.automaticEnabled === true && this.resolveTokenMiserBoundedCommands();
+    const legacyFallback = Boolean(legacySupported)
+      && !hasManagedTokenMiserCapabilityContract(await this.readTokenMiserServerCapabilities(params.client));
+    const hooksEnabled = (automatic && !legacySupported) || legacyFallback;
+    // A retained thread may have opted in on its previous turn. Send the
+    // disabled state on resume when the preference or trust has changed.
+    if (!hooksEnabled && !this.codexClientsWithTokenMiserHooks.has(params.client)) return bridgeConfig;
+    const inventory = await this.inspectTokenMiserHooks(params.client);
+    const enablesHooks = hooksEnabled && inventory?.kind === "ready"
+      && (!automatic || inventory.hooks.some((hook) => hook.eventName === "preToolUse"))
+      && tokenMiserHooksApproved(inventory.hooks)
+      && !(await this.readTokenMiserHookPreference()).declined;
+    const hookConfig = inventory?.kind === "ready" || this.codexClientsWithTokenMiserHooks.has(params.client)
+      ? codexTokenMiserThreadHookConfig(enablesHooks)
+      : undefined;
+    return mergeCodexThreadConfigs(bridgeConfig, hookConfig);
   }
 
-  /**
-   * Bring the Codex-side gate up: the loopback bridge the hook talks to, and
-   * the plugin registration that makes Codex run the hook at all.
-   *
-   * Runs at boot, on every Codex turn start, and when the setting changes.
-   * It used to run only when a *new* thread was created, so an app that
-   * booted and resumed an existing thread had no bridge for that thread until
-   * something else happened to start one — five minutes of fail-open on the
-   * turn this was diagnosed from, nine large results ungated. Every call
-   * after the first is cheap: the bridge start and the plugin install are
-   * memoized, legacy cleanup runs at boot and managed runtime restart, and the activation record is
-   * written only when its state changes.
-   */
-  private async prepareTokenMiserRuntime(): Promise<void> {
-    if (
-      !this.tokenMiserStore
-      || !this.tokenMiserHookBridge
-      || !this.tokenMiserPluginManager
-    ) {
-      return;
+  private async disableLegacyTokenMiserPlugins(): Promise<void> {
+    if (!this.tokenMiserHookBridge || !this.resolveTokenMiserCodexRuntimeFn) return;
+    try {
+      const { codexCommand, codexEnv } = await this.resolveTokenMiserCodexRuntimeFn();
+      const ids = await listLegacyCodexTokenMiserPlugins({ command: codexCommand, env: codexEnv });
+      if (this.closed || !ids.length) return;
+      await this.codexClient.batchWriteConfig?.({
+        edits: [{
+          keyPath: "plugins",
+          value: Object.fromEntries(ids.map((id) => [id, { enabled: false }])),
+          mergeStrategy: "upsert",
+        }],
+        reloadUserConfig: true,
+      });
+    } catch (error) {
+      backendRegistryLog.debug("Could not retire legacy Token Miser registrations", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
+  }
+
+  private tokenMiserHookConsent?: { card: CodexTokenMiserHookConsent; inventoryFingerprint: string };
+  private tokenMiserHookPreference?: Promise<TokenMiserHookPreference>;
+
+  private readTokenMiserHookPreference(): Promise<TokenMiserHookPreference> {
+    const dir = this.tokenMiserStateDir;
+    return this.tokenMiserHookPreference ??= dir
+      ? readFile(path.join(dir, "codex-hook-preference.json"), "utf8")
+        .then((data): TokenMiserHookPreference => JSON.parse(data) ?? {})
+        .catch(() => ({}))
+      : Promise.resolve({});
+  }
+
+  private async saveTokenMiserHookPreference(preference: TokenMiserHookPreference): Promise<void> {
+    if (this.tokenMiserStateDir) {
+      const target = path.join(this.tokenMiserStateDir, "codex-hook-preference.json");
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      await mkdir(this.tokenMiserStateDir, { recursive: true, mode: 0o700 });
+      await writeFile(temporary, JSON.stringify(preference), { mode: 0o600 });
+      await rename(temporary, target);
+    }
+    this.tokenMiserHookPreference = Promise.resolve(preference);
+  }
+  private tokenMiserHookDecision?: Promise<CodexTokenMiserHookConsent | null>;
+  private readonly codexClientsWithTokenMiserHooks = new WeakSet<BackendClient>();
+  private readonly tokenMiserHookInspections = new WeakMap<
+    BackendClient, { generation?: number; pending: ReturnType<typeof readTokenMiserHookInventory> }
+  >();
+
+  private async inspectTokenMiserHooks(client: BackendClient) {
+    const generation = client.readAppServerGenerationStatus?.().current;
+    let inspection = this.tokenMiserHookInspections.get(client);
+    if (!inspection || inspection.generation !== generation) {
+      inspection = { generation, pending: readTokenMiserHookInventory(client) };
+      this.tokenMiserHookInspections.set(client, inspection);
+    }
+    try {
+      const inventory = await inspection.pending;
+      if (inventory.kind === "ready") this.codexClientsWithTokenMiserHooks.add(client);
+      return inventory;
+    } catch {
+      return undefined;
+    } finally {
+      if (this.tokenMiserHookInspections.get(client) === inspection) {
+        this.tokenMiserHookInspections.delete(client);
+      }
+    }
+  }
+
+  private tokenMiserHookConsentEnabled(): boolean {
+    return process.platform !== "win32" && Boolean(this.tokenMiserHookBridge)
+      && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn());
+  }
+
+  private async publishTokenMiserHookConsent(
+    inventory: Awaited<ReturnType<typeof readTokenMiserHookInventory>> | undefined,
+    options?: ReadCodexTokenMiserHookConsent,
+  ): Promise<CodexTokenMiserHookConsent | null> {
+    if (inventory?.kind !== "ready" || !this.tokenMiserHookConsentEnabled()) {
+      this.tokenMiserHookConsent = undefined;
+      return null;
+    }
+    const preference = await this.readTokenMiserHookPreference();
+    const pending = tokenMiserHooksNeedingConsent(inventory.hooks);
+    const optIn = preference.declined && options?.revealDeclined && tokenMiserHooksApproved(inventory.hooks);
+    if (!optIn && (!pending.length || (preference.declined && !options?.revealDeclined))) {
+      if (!options?.includeSettled) return null;
+      return {
+        id: "",
+        status: preference.declined ? "declined" : "approved",
+        hooks: inventory.hooks,
+      };
+    }
+    const hooks = optIn ? inventory.hooks : pending;
+    const inventoryFingerprint = tokenMiserConsentFingerprint(inventory.hooks);
+    const existing = this.tokenMiserHookConsent;
+    if (!existing || existing.inventoryFingerprint !== inventoryFingerprint
+        || tokenMiserConsentFingerprint(existing.card.hooks) !== tokenMiserConsentFingerprint(hooks)) {
+      this.tokenMiserHookConsent = {
+        inventoryFingerprint,
+        card: {
+          id: randomUUID(),
+          status: "needsApproval",
+          hooks,
+          previouslyApprovedCommands: preference.approvedCommands,
+        },
+      };
+    }
+    return this.tokenMiserHookConsent!.card;
+  }
+
+  async readCodexTokenMiserHookConsent(
+    options?: ReadCodexTokenMiserHookConsent,
+  ): Promise<CodexTokenMiserHookConsent | null> {
+    if (!this.tokenMiserHookConsentEnabled() || this.closed || this.isCodexBootstrapDeferredFn()) return null;
+    await this.codexRuntimeSupervisor.settleCodexRuntimeSwitch();
+    if (!this.tokenMiserHookConsentEnabled() || this.closed) return null;
+    // Managed reducer hooks already have their own policy and no user trust prompt.
+    if (this.resolveTokenMiserEnabledFn() && hasManagedTokenMiserCapabilityContract(
+      await this.readTokenMiserServerCapabilities(this.codexClient),
+    )) return null;
+    return await this.publishTokenMiserHookConsent(await this.inspectTokenMiserHooks(this.codexClient), options);
+  }
+
+  async decideCodexTokenMiserHookConsent(
+    id: string,
+    decision: "approve" | "continue",
+  ): Promise<CodexTokenMiserHookConsent | null> {
+    this.assertThreadOwnership();
+    if (this.closed || !this.tokenMiserHookConsentEnabled()) return null;
+    const previous = this.tokenMiserHookDecision;
+    const shown = this.tokenMiserHookConsent;
+    const nextDecision = (async () => {
+      // Each click has its own result. A decline received during an approval
+      // still applies to the profile after the trust write finishes.
+      await previous?.catch(() => undefined);
+      const available = () => this.tokenMiserHookConsentEnabled() && !this.closed;
+      if (!available()) return null;
+      if (shown?.card.id !== id) {
+        const current = await this.readCodexTokenMiserHookConsent({ revealDeclined: true });
+        if (!current && decision === "continue") {
+          throw new Error("The Token Miser request changed. Check the current hook approval before sending.");
+        }
+        return current;
+      }
+      if (decision === "continue") {
+        await this.saveTokenMiserHookPreference({ ...await this.readTokenMiserHookPreference(), declined: true });
+        this.tokenMiserHookConsent = undefined;
+        return null;
+      }
+      await this.codexRuntimeSupervisor.settleCodexRuntimeSwitch();
+      if (!available()) return null;
+      const inventory = await approveTokenMiserHooks(
+        this.codexClient,
+        shown.card.hooks,
+        available,
+        shown.inventoryFingerprint,
+      );
+      if (available() && inventory.kind === "ready" && tokenMiserHooksApproved(inventory.hooks)
+          && tokenMiserConsentFingerprint(inventory.hooks) === shown.inventoryFingerprint) {
+        await this.saveTokenMiserHookPreference({
+          approvedCommands: Object.fromEntries(inventory.hooks.map(({ key, command }) => [key, command ?? ""])),
+        });
+        await this.prepareTokenMiserRuntime();
+      } else if (inventory.kind !== "ready") {
+        throw new Error("Codex could not verify Token Miser hook approval.");
+      }
+      return await this.publishTokenMiserHookConsent(inventory, { revealDeclined: true });
+    })();
+    this.tokenMiserHookDecision = nextDecision;
+    try {
+      return await nextDecision;
+    } finally {
+      if (this.tokenMiserHookDecision === nextDecision) this.tokenMiserHookDecision = undefined;
+    }
+  }
+
+  /** Prepare the owner bridge, then inspect Codex trust without changing it. */
+  private async prepareTokenMiserRuntime(): Promise<void> {
+    if (!this.tokenMiserStore || !this.tokenMiserHookBridge) return;
     this.assertThreadOwnership();
     const legacyEnabled = this.resolveTokenMiserEnabledFn();
-    const automaticV2Enabled = process.platform !== "win32"
-      && this.resolveTokenMiserBoundedCommands();
-    const v2Only = !legacyEnabled && automaticV2Enabled;
+    const automaticV2Enabled = process.platform !== "win32" && this.resolveTokenMiserBoundedCommands();
+    if (!legacyEnabled && !automaticV2Enabled) return;
     try {
       await this.tokenMiserHookBridge.start();
-      const capabilities = v2Only
-        ? undefined
-        : await this.readTokenMiserServerCapabilities(this.codexClient);
-      const managedActivation = !v2Only
-        && hasManagedTokenMiserCapabilityContract(capabilities);
-      if (
-        !automaticV2Enabled
-        && this.resolveManagedTokenMiserActivationRequiredFn()
-        && !managedActivation
-      ) {
-        throw new Error(
-          TOKEN_MISER_MANAGED_CAPABILITY_REASON,
-        );
+      const capabilities = legacyEnabled
+        ? await this.readTokenMiserServerCapabilities(this.codexClient)
+        : undefined;
+      const managed = hasManagedTokenMiserCapabilityContract(capabilities);
+      if (!automaticV2Enabled && this.resolveManagedTokenMiserActivationRequiredFn() && !managed) {
+        throw new Error(TOKEN_MISER_MANAGED_CAPABILITY_REASON);
       }
-      const codexRuntime = managedActivation
-        ? undefined
-        : await this.resolveTokenMiserCodexRuntimeFn?.();
-      if (!managedActivation) {
-        if (codexRuntime) {
-          await this.tokenMiserPluginManager.ensureInstalled(codexRuntime);
-        } else {
-          await this.tokenMiserPluginManager.ensurePluginSource();
-        }
-        if (automaticV2Enabled) {
-          await this.ensureTokenMiserPluginHooksTrusted(this.codexClient);
-        }
-      }
+      const inventory = managed ? undefined : await this.inspectTokenMiserHooks(this.codexClient);
+      await this.publishTokenMiserHookConsent(inventory);
       this.tokenMiserRuntimePreparationFailure = undefined;
       await this.recordTokenMiserActivation(
-        automaticV2Enabled || this.tokenMiserReducerCapabilityState === "supported"
+        managed || (inventory?.kind === "ready" && tokenMiserHooksApproved(inventory.hooks))
           ? { state: "active" }
           : {
-              reason: this.tokenMiserReducerCapabilityState === "unsupported"
-                ? this.resolveManagedTokenMiserActivationRequiredFn()
-                  ? TOKEN_MISER_MANAGED_CAPABILITY_REASON
-                  : "Codex runtime lacks Token Miser reducer model-guidance v1."
-                : "Waiting for Codex to report Token Miser output reducer support.",
               state: "unavailable",
+              reason: inventory?.kind === "ready"
+                ? "Review the Token Miser hooks before using them in PwrAgent."
+                : "Token Miser hooks are unavailable in this Codex session.",
             },
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (this.tokenMiserRuntimePreparationFailure !== reason) {
+        backendRegistryLog.warn("Token Miser runtime preparation failed open", { error: reason });
+      }
       this.tokenMiserRuntimePreparationFailure = reason;
-      backendRegistryLog.warn("Token Miser runtime preparation failed open", {
-        error: reason,
-      });
-      // Failing open keeps the turn running, but it also makes an inert gate
-      // indistinguishable from one that had nothing to gate. Record it so the
-      // Settings screen can say the feature is on but not running.
       await this.recordTokenMiserActivation({ reason, state: "unavailable" });
-    }
-  }
-
-  private readonly trustedTokenMiserPluginHookClients = new WeakSet<BackendClient>();
-  private readonly tokenMiserPluginHookTrustPromises = new WeakMap<BackendClient, Promise<void>>();
-  private readonly tokenMiserPluginHookEmptyProbes = new WeakMap<BackendClient, number>();
-
-  private async ensureTokenMiserPluginHooksTrusted(
-    client: BackendClient,
-  ): Promise<void> {
-    const pluginId = this.tokenMiserPluginManager?.pluginId;
-    if (
-      !pluginId
-      || !client.listHooks
-      || !client.batchWriteConfig
-      || this.trustedTokenMiserPluginHookClients.has(client)
-    ) {
-      return;
-    }
-    const inFlight = this.tokenMiserPluginHookTrustPromises.get(client);
-    if (inFlight) {
-      await inFlight;
-      return;
-    }
-    const run = (async () => {
-      try {
-        const listed = await client.listHooks!();
-        if (!listed.supported) {
-          this.trustedTokenMiserPluginHookClients.add(client);
-          this.tokenMiserPluginHookEmptyProbes.delete(client);
-          return;
-        }
-        const editsByKey = new Map<string, string>();
-        let sawPluginHook = false;
-        for (const entry of listed.data) {
-          for (const hook of entry.hooks) {
-            if (hook.source === "plugin" && hook.pluginId === pluginId) {
-              sawPluginHook = true;
-              if (
-                hook.trustStatus !== "trusted"
-                && hook.trustStatus !== "managed"
-                && typeof hook.currentHash === "string"
-                && hook.currentHash.length > 0
-              ) {
-                editsByKey.set(hook.key, hook.currentHash);
-              }
-            }
-          }
-        }
-        if (editsByKey.size > 0) {
-          await client.batchWriteConfig!({
-            edits: [...editsByKey.entries()].map(([key, hash]) => ({
-              keyPath: `hooks.state.${JSON.stringify(key)}.trusted_hash`,
-              value: hash,
-              mergeStrategy: "replace",
-            })),
-          });
-        }
-        if (sawPluginHook) {
-          this.trustedTokenMiserPluginHookClients.add(client);
-          this.tokenMiserPluginHookEmptyProbes.delete(client);
-        } else {
-          // Allow one retry in case plugin discovery lagged behind install,
-          // then stop probing on every turn until the client is restarted.
-          const emptyCount = (this.tokenMiserPluginHookEmptyProbes.get(client) ?? 0) + 1;
-          if (emptyCount >= 2) {
-            this.trustedTokenMiserPluginHookClients.add(client);
-            this.tokenMiserPluginHookEmptyProbes.delete(client);
-          } else {
-            this.tokenMiserPluginHookEmptyProbes.set(client, emptyCount);
-          }
-        }
-      } catch (error) {
-        backendRegistryLog.warn("Could not trust Token Miser plugin hooks in Codex", {
-          error: error instanceof Error ? error.message : String(error),
-          pluginId,
-        });
-      }
-    })();
-    this.tokenMiserPluginHookTrustPromises.set(client, run);
-    try {
-      await run;
-    } finally {
-      if (this.tokenMiserPluginHookTrustPromises.get(client) === run) {
-        this.tokenMiserPluginHookTrustPromises.delete(client);
-      }
     }
   }
 

@@ -1,10 +1,7 @@
 import { promises as fs } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
-import type { ListCodexHooksResponse } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerNotification,
   AppServerPendingRequestNotification,
@@ -16,7 +13,6 @@ import {
   AutomaticCommandTokenMiser,
   buildAutomaticCommandWrapper,
 } from "../token-miser/automatic-command-reducer";
-import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
@@ -506,180 +502,6 @@ describe("Codex Token Miser v2 MBT lifecycle & scaling audit", () => {
         ),
         { numRuns: 10 },
       );
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "keeps plugin writes, listHooks, and batchWriteConfig O(1) under concurrent bursts and N sequential turns",
-    async () => {
-      const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-tm-scale-"));
-      tempDirs.push(stateDir);
-
-      let pluginCommandCount = 0;
-      const pluginManager = new TokenMiserPluginManager({
-        stateDir,
-        profileName: "scale",
-        executablePath: "/Applications/PwrAgent",
-        hookEntryPath: "/tmp/token-miser-hook.js",
-        platform: "darwin",
-        runCodexCommand: async () => {
-          pluginCommandCount += 1;
-          await new Promise((resolve) => setTimeout(resolve, 2));
-        },
-      });
-      const writeSourceSpy = vi.spyOn(
-        pluginManager as unknown as { writePluginSource(): Promise<unknown> },
-        "writePluginSource",
-      );
-
-      let listHooksCalls = 0;
-      let batchWriteCalls = 0;
-      const preKey = `${pluginManager.pluginId}:hooks/hooks.json:pre_tool_use:0:0`;
-      const codexClient = {
-        close: async () => {},
-        getInitializeResult: async () => ({ methods: [] }),
-        listThreads: async () => [],
-        onNotification: () => () => {},
-        onRequest: () => () => {},
-        listHooks: async (): Promise<ListCodexHooksResponse> => {
-          listHooksCalls += 1;
-          await new Promise((resolve) => setTimeout(resolve, 5));
-          return {
-            supported: true,
-            data: [{
-              cwd: stateDir,
-              warnings: [],
-              errors: [],
-              hooks: [{
-                key: preKey,
-                eventName: "preToolUse",
-                matcher: "Bash",
-                statusMessage: null,
-                sourcePath: "/tmp/hooks.json",
-                source: "plugin",
-                pluginId: pluginManager.pluginId,
-                enabled: true,
-                isManaged: false,
-                currentHash: "sha256:pre/sha256:bundle",
-                trustStatus: "untrusted",
-                handlerType: "command",
-                command: "echo pre",
-              }],
-            }],
-          };
-        },
-        batchWriteConfig: async () => {
-          batchWriteCalls += 1;
-          await new Promise((resolve) => setTimeout(resolve, 5));
-          return { status: "ok", version: "v1", filePath: "/tmp/config.toml" };
-        },
-      } as unknown as BackendClient;
-
-      const { store } = createInMemoryTokenMiserStore();
-      const registry = createDesktopBackendRegistry({
-        codexClient,
-        overlayStore: createOverlayStoreStub(),
-        tokenMiserStore: store,
-        resolveTokenMiserEnabled: () => false,
-        resolveTokenMiserBoundedCommands: () => true,
-      });
-      const internals = registry as unknown as {
-        tokenMiserHookBridge?: { start(): Promise<void>; close(): Promise<void> };
-        tokenMiserPluginManager?: TokenMiserPluginManager;
-        tokenMiserStateDir?: string;
-        resolveTokenMiserCodexRuntimeFn?: () => Promise<{ codexCommand: string; codexEnv: NodeJS.ProcessEnv }>;
-        prepareTokenMiserRuntime(): Promise<void>;
-      };
-      internals.tokenMiserHookBridge = { start: async () => {}, close: async () => {} };
-      internals.tokenMiserPluginManager = pluginManager;
-      internals.tokenMiserStateDir = stateDir;
-      internals.resolveTokenMiserCodexRuntimeFn = async () => ({
-        codexCommand: "/opt/homebrew/bin/codex",
-        codexEnv: { CODEX_HOME: path.join(stateDir, "codex-home") },
-      });
-
-      try {
-        // 1. Concurrent burst of 8 parallel prepareTokenMiserRuntime() calls must coalesce to 1.
-        await Promise.all(Array.from({ length: 8 }, () => internals.prepareTokenMiserRuntime()));
-        expect(pluginCommandCount).toBe(3);
-        expect(writeSourceSpy).toHaveBeenCalledTimes(1);
-        expect(listHooksCalls).toBe(1);
-        expect(batchWriteCalls).toBe(1);
-
-        // 2. Scaling probe across N = 40 sequential turns must do 0 extra writes/RPCs.
-        for (let i = 0; i < 40; i++) {
-          await internals.prepareTokenMiserRuntime();
-        }
-        expect(pluginCommandCount).toBe(3);
-        expect(writeSourceSpy).toHaveBeenCalledTimes(1);
-        expect(listHooksCalls).toBe(1);
-        expect(batchWriteCalls).toBe(1);
-      } finally {
-        await registry.close();
-      }
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "bounds listHooks probes across N sequential turns when Codex reports no matching plugin hooks",
-    async () => {
-      const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-tm-nohooks-"));
-      tempDirs.push(stateDir);
-
-      const pluginManager = new TokenMiserPluginManager({
-        stateDir,
-        profileName: "nohooks",
-        executablePath: "/Applications/PwrAgent",
-        hookEntryPath: "/tmp/token-miser-hook.js",
-        platform: "darwin",
-        runCodexCommand: async () => {},
-      });
-      let listHooksCalls = 0;
-      const codexClient = {
-        close: async () => {},
-        getInitializeResult: async () => ({ methods: [] }),
-        listThreads: async () => [],
-        onNotification: () => () => {},
-        onRequest: () => () => {},
-        listHooks: async (): Promise<ListCodexHooksResponse> => {
-          listHooksCalls += 1;
-          return { supported: true, data: [{ cwd: stateDir, warnings: [], errors: [], hooks: [] }] };
-        },
-        batchWriteConfig: async () => ({ status: "ok", version: "v1", filePath: "/tmp/config.toml" }),
-      } as unknown as BackendClient;
-
-      const { store } = createInMemoryTokenMiserStore();
-      const registry = createDesktopBackendRegistry({
-        codexClient,
-        overlayStore: createOverlayStoreStub(),
-        tokenMiserStore: store,
-        resolveTokenMiserEnabled: () => false,
-        resolveTokenMiserBoundedCommands: () => true,
-      });
-      const internals = registry as unknown as {
-        tokenMiserHookBridge?: { start(): Promise<void>; close(): Promise<void> };
-        tokenMiserPluginManager?: TokenMiserPluginManager;
-        tokenMiserStateDir?: string;
-        resolveTokenMiserCodexRuntimeFn?: () => Promise<{ codexCommand: string; codexEnv: NodeJS.ProcessEnv }>;
-        prepareTokenMiserRuntime(): Promise<void>;
-      };
-      internals.tokenMiserHookBridge = { start: async () => {}, close: async () => {} };
-      internals.tokenMiserPluginManager = pluginManager;
-      internals.tokenMiserStateDir = stateDir;
-      internals.resolveTokenMiserCodexRuntimeFn = async () => ({
-        codexCommand: "/opt/homebrew/bin/codex",
-        codexEnv: { CODEX_HOME: path.join(stateDir, "codex-home") },
-      });
-
-      try {
-        for (let i = 0; i < 40; i++) {
-          await internals.prepareTokenMiserRuntime();
-        }
-        // Bounded retries (<= 2) rather than O(N) listHooks RPCs on every turn.
-        expect(listHooksCalls).toBeLessThanOrEqual(2);
-      } finally {
-        await registry.close();
-      }
     },
   );
 

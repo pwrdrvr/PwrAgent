@@ -47,6 +47,7 @@ import {
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
 import {
   type AgentEvent,
+  type CodexTokenMiserHookConsent,
   type CompactThreadRequest,
   type StartReviewRequest,
   type ModelSettingsRecent,
@@ -58,7 +59,7 @@ import {
   type StartTurnResponse,
   type SteerTurnRequest,
 } from "@pwragent/shared/contracts/agent";
-import { type ComposerDraftRecoveryCandidate } from "@pwragent/shared/contracts/composer-drafts";
+import { type ComposerDraftRecoveryCandidate, type ComposerDraftSnapshotRecord } from "@pwragent/shared/contracts/composer-drafts";
 import {
   type CreateScheduledThreadActionRequest,
   type ScheduledThreadAction,
@@ -97,6 +98,7 @@ import {
 import { settleFakeTimers } from "../../../test/settle-fake-timers";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../native-picker-boundary";
 import { useComposerDraftStore } from "../useComposerDraftStore";
+import { useDurableComposerDraftStore } from "../useDurableComposerDraftStore";
 import { useNavigationLaunchpadConfiguration } from "../../../lib/useNavigationLaunchpadConfiguration";
 import { useThreadSkills } from "../../../lib/useThreadSkills";
 import { useThreadSessionState } from "../../../lib/useThreadSessionState";
@@ -794,6 +796,228 @@ function autoFixMenuItemDisabled(): string | null {
 }
 
 describe("Composer", () => {
+  it.each([
+    ["Approve and send", "approve"],
+    ["Send without Token Miser", "continue"],
+    ["Keep draft", null],
+  ] as const)("holds a local Codex draft until %s", async (label, decision) => {
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "hook-thread", turnId: "fixture-turn" }));
+    const decide = vi.fn(async () => null);
+    render(
+      <Composer
+        desktopApi={{
+          startTurn,
+          readCodexTokenMiserHookConsent: async () => ({
+            id: "request-1", status: "needsApproval", hooks: [{
+              key: "hook-key", source: "sessionFlags", sourcePath: "/<session-flags>/config.toml",
+              eventName: "preToolUse", matcher: "Bash", statusMessage: null,
+              enabled: false, isManaged: false, pluginId: null, handlerType: "command",
+              command: "fixture relay source", currentHash: "opaque", trustStatus: "untrusted",
+            }],
+          }),
+          decideCodexTokenMiserHookConsent: decide,
+        }}
+        disabled={false}
+        skills={[]}
+        thread={{ id: "hook-thread", title: "Fixture", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }}
+        tokenMiserCaptureEnabled
+        tokenMiserDefaultEnabled
+      />
+    );
+    const reply = screen.getByLabelText("Reply");
+    fireEvent.change(reply, { target: { value: "Run the fixture suite." } });
+    fireEvent.submit(reply.closest("form")!);
+    const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(startTurn).not.toHaveBeenCalled();
+    fireEvent.click(within(card).getByRole("button", { name: label }));
+    if (decision) {
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(decide).toHaveBeenCalledExactlyOnceWith("request-1", decision);
+    } else {
+      await waitFor(() => expect(card).not.toBeInTheDocument());
+      expect(decide).not.toHaveBeenCalled();
+      expect(startTurn).not.toHaveBeenCalled();
+      expect(screen.getByLabelText("Reply")).toHaveTextContent("Run the fixture suite.");
+    }
+  });
+
+  it("restores a held Codex send after switching threads without submitting it", async () => {
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "held-thread", turnId: "fixture-turn" }));
+    const read = vi.fn<NonNullable<DesktopApi["readCodexTokenMiserHookConsent"]>>(async () => ({
+      id: "consent-1", status: "needsApproval", hooks: [],
+    }));
+    const decide = vi.fn(async () => null);
+    const desktopApi = { startTurn, readCodexTokenMiserHookConsent: read, decideCodexTokenMiserHookConsent: decide };
+    const localDrafts = renderHook(useComposerDraftStore).result.current;
+    const subscribe = vi.fn(localDrafts.subscribeDraft!);
+    const draftStore = { ...localDrafts, subscribeDraft: subscribe };
+    const thread: NavigationThreadSummary = {
+      id: "held-thread", title: "Held", titleSource: "explicit", source: "codex",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const composer = (id: string, busy = false) => (
+      <Composer desktopApi={desktopApi} draftStore={draftStore} disabled={false} skills={[]} thread={{ ...thread, id }}
+        threadBusy={busy} tokenMiserCaptureEnabled tokenMiserDefaultEnabled />
+    );
+    const view = render(composer(thread.id));
+    const reply = screen.getByLabelText("Reply");
+    fireEvent.change(reply, { target: { value: "Run the fixture suite." } });
+    fireEvent.submit(reply.closest("form")!);
+    const firstCard = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(firstCard.closest(".composer__band")).toBeInTheDocument();
+    expect(read).toHaveBeenCalledOnce();
+    for (let update = 0; update < 8; update += 1) view.rerender(composer(thread.id));
+    expect(subscribe).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+    view.rerender(composer("unrelated-thread"));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Token Miser hook approval" })).not.toBeInTheDocument());
+    view.rerender(composer(thread.id));
+    const restored = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(subscribe).toHaveBeenCalledTimes(3);
+    expect(startTurn).not.toHaveBeenCalled();
+    view.rerender(composer(thread.id, true));
+    fireEvent.submit(screen.getByLabelText("Reply").closest("form")!);
+    expect(restored).toBeInTheDocument();
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
+    view.rerender(composer(thread.id));
+    fireEvent.click(within(restored).getByRole("button", { name: "Approve and send" }));
+    await waitFor(() => expect(startTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      threadId: thread.id, input: [{ type: "text", text: "Run the fixture suite." }],
+    })));
+  });
+
+  it.each([
+    "approved elsewhere", "new consent", "edited", "cleared", "review", "ready then changed", "ready then closed",
+  ])(
+    "restores a held send after reopening with %s",
+    async (result) => {
+      const records = new Map<string, ComposerDraftSnapshotRecord>();
+      let consent: CodexTokenMiserHookConsent | null = { id: "original", status: "needsApproval", hooks: [] };
+      let recheck: Promise<CodexTokenMiserHookConsent | null> | undefined;
+      const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "held-restore", turnId: "fixture-turn" }));
+      const startReview = vi.fn(async () => ({
+        backend: "codex" as const, threadId: "held-restore", reviewThreadId: "held-restore", turnId: "fixture-review",
+      }));
+      const decide = vi.fn(async () => null);
+      const desktopApi: DesktopApi = {
+        startTurn, startReview,
+        readCodexTokenMiserHookConsent: async () => recheck ?? consent,
+        decideCodexTokenMiserHookConsent: decide,
+        saveComposerDraft: async ({ draft }) => {
+          records.set(draft.scopeKey, structuredClone(draft));
+          return { draft };
+        },
+        listComposerDraftLatest: async () => ({ drafts: [...records.values()].map((draft) => structuredClone(draft)) }),
+        clearComposerDraft: async ({ scopeKey }) => {
+          records.delete(scopeKey);
+          return { scopeKey };
+        },
+      };
+      const thread: NavigationThreadSummary = {
+        id: "held-restore", title: "Held", titleSource: "explicit", source: "codex",
+        linkedDirectories: [], inbox: { inInbox: false },
+      };
+      function Window() {
+        const draftStore = useDurableComposerDraftStore(useComposerDraftStore(), desktopApi);
+        return <Composer desktopApi={desktopApi} draftStore={draftStore} disabled={false} skills={[]}
+          thread={thread} tokenMiserCaptureEnabled tokenMiserDefaultEnabled />;
+      }
+      const first = render(<Window />);
+      const reply = screen.getByLabelText("Reply");
+      fireEvent.change(reply, { target: { value: result === "review" ? "/review main" : "Run the retained draft." } });
+      fireEvent.submit(reply.closest("form")!);
+      await screen.findByRole("group", { name: "Token Miser hook approval" });
+      expect([...records.values()][0]?.tokenMiserSend?.kind).toBe(result === "review" ? "review" : "turn");
+      first.unmount();
+
+      consent = result === "approved elsewhere" || result === "ready then changed" || result === "ready then closed"
+        ? null : { id: "fresh", status: "needsApproval", hooks: [] };
+      const reopened = render(<Window />);
+      const card = await screen.findByRole("group", {
+        name: consent ? "Token Miser hook approval" : "Held Codex draft",
+      });
+      expect(startTurn).not.toHaveBeenCalled();
+      expect(startReview).not.toHaveBeenCalled();
+      if (result === "ready then changed") {
+        const send = await within(card).findByRole("button", { name: "Send draft" });
+        consent = { id: "changed-while-open", status: "needsApproval", hooks: [] };
+        fireEvent.click(send);
+        await screen.findByRole("button", { name: "Approve and send" });
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(decide).not.toHaveBeenCalled();
+        return;
+      }
+      if (result === "ready then closed") {
+        const send = await within(card).findByRole("button", { name: "Send draft" });
+        const finished = Promise.withResolvers<null>();
+        recheck = finished.promise;
+        fireEvent.click(send);
+        await within(card).findByText("Checking Token Miser hooks…");
+        reopened.unmount();
+        await act(async () => finished.resolve(null));
+        expect(startTurn).not.toHaveBeenCalled();
+        expect([...records.values()][0]?.tokenMiserSend).toEqual({ kind: "turn" });
+        return;
+      }
+      if (result === "edited" || result === "cleared") {
+        fireEvent.change(screen.getByLabelText("Reply"), { target: { value: result === "cleared" ? "" : "Send a different draft." } });
+        await waitFor(() => expect(card).not.toBeInTheDocument());
+        expect([...records.values()][0]?.tokenMiserSend).toBeUndefined();
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(decide).not.toHaveBeenCalled();
+        return;
+      }
+      fireEvent.click(await within(card).findByRole("button", { name: consent ? "Approve and send" : "Send draft" }));
+      if (result === "review") {
+        await waitFor(() => expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          threadId: thread.id, target: { type: "baseBranch", branch: "main" },
+        })));
+        expect(startTurn).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(startTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          threadId: thread.id, input: [{ type: "text", text: "Run the retained draft." }],
+        })));
+      }
+      if (consent) expect(decide).toHaveBeenCalledExactlyOnceWith("fresh", "approve");
+      else expect(decide).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["the thread switched", "the thread became busy"])("holds the draft when approval settles after %s", async (change) => {
+    const completion = Promise.withResolvers<null>();
+    let consent: CodexTokenMiserHookConsent | null = { id: "original", status: "needsApproval", hooks: [] };
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "held-race", turnId: "fixture-turn" }));
+    const decide = vi.fn(() => completion.promise);
+    const desktopApi = { startTurn, readCodexTokenMiserHookConsent: async () => consent, decideCodexTokenMiserHookConsent: decide };
+    const thread: NavigationThreadSummary = {
+      id: "held-race", title: "Held", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const composer = (id: string, busy = false) => <Composer desktopApi={desktopApi} disabled={false} skills={[]}
+      thread={{ ...thread, id }} threadBusy={busy} tokenMiserCaptureEnabled tokenMiserDefaultEnabled />;
+    const view = render(composer(thread.id));
+    const reply = screen.getByLabelText("Reply");
+    fireEvent.change(reply, { target: { value: "Run the retained draft." } });
+    fireEvent.submit(reply.closest("form")!);
+    const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    fireEvent.click(within(card).getByRole("button", { name: "Approve and send" }));
+    expect(decide).toHaveBeenCalledOnce();
+    consent = null;
+    if (change === "the thread switched") {
+      view.rerender(composer("other"));
+      view.rerender(composer(thread.id));
+    } else {
+      view.rerender(composer(thread.id, true));
+    }
+    await act(async () => completion.resolve(null));
+    const ready = await screen.findByRole("button", { name: "Send draft" });
+    expect(startTurn).not.toHaveBeenCalled();
+    view.rerender(composer(thread.id));
+    fireEvent.click(ready);
+    await waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
+  });
+
   it.each(["$", "/"])("checks skill freshness once per %s picker opening, across query and summary updates", (prefix) => {
     const refresh = vi.fn();
     const thread: NavigationThreadSummary = {
@@ -12265,7 +12489,7 @@ describe("Composer", () => {
     expect(chip).toBeDisabled();
   });
 
-  it("runs a review on a picked reviewer without touching the thread's settings", async () => {
+  it.each([false, true])("runs a review on a picked reviewer without changing thread settings (held: %s)", async (held) => {
     const startReview = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "thread-1",
@@ -12304,7 +12528,7 @@ describe("Composer", () => {
       };
     };
 
-    render(
+    const composer = (id: string) => (
       <Composer
         backends={[
           reviewerBackend("codex", "gpt-5.6-sol"),
@@ -12316,11 +12540,15 @@ describe("Composer", () => {
           recordModelSettingsRecent,
           setThreadModelSettings,
           startReview,
+          ...(held ? {
+            readCodexTokenMiserHookConsent: async () => ({ id: "reviewer-consent", status: "needsApproval" as const, hooks: [] }),
+            decideCodexTokenMiserHookConsent: async () => null,
+          } : {}),
         }}
         disabled={false}
         skills={[]}
         thread={{
-          id: "thread-1",
+          id,
           title: "Reviewer override",
           titleSource: "explicit",
           source: "codex",
@@ -12328,8 +12556,11 @@ describe("Composer", () => {
           linkedDirectories: [],
           inbox: { inInbox: false },
         }}
+        tokenMiserCaptureEnabled={held}
+        tokenMiserDefaultEnabled={held}
       />
     );
+    const window = render(composer("thread-1"));
 
     fireEvent.change(screen.getByLabelText("Reply"), {
       target: { value: "/review" },
@@ -12360,6 +12591,15 @@ describe("Composer", () => {
         within(reviewTarget).getByRole("button", { name: "Start review" })
       );
     });
+    if (held) {
+      await screen.findByRole("group", { name: "Token Miser hook approval" });
+      window.rerender(composer("other-thread"));
+      window.rerender(composer("thread-1"));
+      const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+      expect(startReview).not.toHaveBeenCalled();
+      fireEvent.click(within(card).getByRole("button", { name: "Approve and send" }));
+      await waitFor(() => expect(startReview).toHaveBeenCalledOnce());
+    }
 
     expect(startReview).toHaveBeenCalledWith(
       expect.objectContaining({

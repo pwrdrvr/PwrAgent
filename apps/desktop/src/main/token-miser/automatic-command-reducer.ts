@@ -619,8 +619,27 @@ type InFlightPostToolUse = {
   abortController: AbortController;
 };
 
+type AutomaticCommandPreparation = {
+  backend: AutomaticCommandBackend;
+  threadId: string;
+  turnId: string;
+  toolUseId: string;
+  toolName: string;
+  command: string;
+  isDaemon?: boolean;
+  runInBackground?: boolean;
+  tty?: boolean;
+};
+
+type PreparedAutomaticCommand = { wrappedCommand: string; originalCommand: string; slotId: string };
+
 export class AutomaticCommandTokenMiser {
   private readonly slots = new Map<string, ActiveSlot>();
+  private readonly preparing = new Map<string, {
+    turnId: string;
+    command: string;
+    result: Promise<PreparedAutomaticCommand | undefined>;
+  }>();
   private readonly inFlightPostToolUse = new Set<InFlightPostToolUse>();
   private readonly rememberedOriginalCommands = new Map<string, {
     backend: AutomaticCommandBackend;
@@ -675,17 +694,7 @@ export class AutomaticCommandTokenMiser {
     }
   }
 
-  async prepareCommand(params: {
-    backend: AutomaticCommandBackend;
-    threadId: string;
-    turnId: string;
-    toolUseId: string;
-    toolName: string;
-    command: string;
-    isDaemon?: boolean;
-    runInBackground?: boolean;
-    tty?: boolean;
-  }): Promise<{ wrappedCommand: string; originalCommand: string; slotId: string } | undefined> {
+  async prepareCommand(params: AutomaticCommandPreparation): Promise<PreparedAutomaticCommand | undefined> {
     if (this.closed || !params.threadId || !params.turnId || !params.toolUseId) {
       return undefined;
     }
@@ -703,10 +712,39 @@ export class AutomaticCommandTokenMiser {
     if (!await this.options.isEnabledForThread(params.backend, params.threadId).catch(() => false)) {
       return undefined;
     }
-    if (this.closed || this.slots.size >= MAX_ACTIVE_SLOTS) {
-      return undefined;
+    if (this.closed) return undefined;
+    const key = this.slotKey(params.backend, params.threadId, params.toolUseId);
+    const pending = this.preparing.get(key);
+    if (pending) {
+      return pending.turnId === params.turnId && pending.command === params.command ? await pending.result : undefined;
     }
+    const existing = this.slots.get(key);
+    // A long-running Codex command can outlive the bridge's recent replies.
+    // Its original wrapper still owns the output files and confirmation.
+    if (params.backend === "codex" && existing && !existing.closed
+        && existing.turnId === params.turnId && existing.originalCommand === params.command) {
+      const { slotId, originalCommand, wrappedCommand } = existing;
+      return { slotId, originalCommand, wrappedCommand };
+    }
+    if (this.slots.size + this.preparing.size >= MAX_ACTIVE_SLOTS) return undefined;
 
+    // The file opens yield. Reserve capacity before yielding so concurrent
+    // hooks see the same limit as hooks delivered one at a time.
+    const result = this.prepareSlot(key, params, eligibility.shellMode, existing);
+    this.preparing.set(key, { turnId: params.turnId, command: params.command, result });
+    try {
+      return await result;
+    } finally {
+      this.preparing.delete(key);
+    }
+  }
+
+  private async prepareSlot(
+    key: string,
+    params: AutomaticCommandPreparation,
+    shellMode: Extract<AutomaticCommandEligibility, { eligible: true }>["shellMode"],
+    existing?: ActiveSlot,
+  ): Promise<PreparedAutomaticCommand | undefined> {
     if (!this.sweep && Date.now() >= this.nextSweepAt) {
       this.sweep = removeAbandonedAutomaticSlots(this.slotTtlMs)
         .then(() => { this.nextSweepAt = Date.now() + this.slotTtlMs; })
@@ -714,11 +752,10 @@ export class AutomaticCommandTokenMiser {
         .finally(() => { this.sweep = undefined; });
     }
 
-    const key = this.slotKey(params.backend, params.threadId, params.toolUseId);
-    const existing = this.slots.get(key);
     if (existing) {
       await this.disposeSlot(key, existing, true);
     }
+    if (this.closed) return undefined;
 
     const slotId = randomUUID();
     const base = path.join(tmpdir(), `pwragent-tm-${process.pid}-${slotId}`);
@@ -727,22 +764,16 @@ export class AutomaticCommandTokenMiser {
     const respPath = `${base}.resp`;
     const readyPath = `${base}.ready`;
 
-    try {
-      const handles = await Promise.all([
-        open(outPath, "wx", 0o600),
-        open(donePath, "wx", 0o600),
-        open(respPath, "wx", 0o600),
-        open(readyPath, "wx", 0o600),
-      ]);
-      await Promise.all(handles.map((handle) => handle.close()));
-    } catch {
+    const handles = await Promise.allSettled([outPath, donePath, respPath, readyPath].map((file) => open(file, "wx", 0o600)));
+    const releases = await Promise.allSettled(handles.flatMap((handle) => handle.status === "fulfilled" ? [handle.value.close()] : []));
+    if (this.closed || handles.some(({ status }) => status === "rejected") || releases.some(({ status }) => status === "rejected")) {
       await cleanupSlotFiles({ outPath, donePath, respPath, readyPath });
       return undefined;
     }
 
     const wrappedCommand = buildAutomaticCommandWrapper({
       command: params.command,
-      shellMode: eligibility.shellMode,
+      shellMode,
       outPath,
       donePath,
       respPath,
@@ -1462,7 +1493,10 @@ export class AutomaticCommandTokenMiser {
       entry.abortController.abort();
     }
     const all = [...this.slots.entries()];
-    await Promise.all(all.map(([key, slot]) => this.disposeSlot(key, slot, true)));
+    await Promise.all([
+      ...all.map(([key, slot]) => this.disposeSlot(key, slot, true)),
+      ...[...this.preparing.values()].map(({ result }) => result.catch(() => undefined)),
+    ]);
     this.rememberedOriginalCommands.clear();
   }
 

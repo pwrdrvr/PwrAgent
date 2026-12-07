@@ -1,4 +1,6 @@
-import type { AppServerBackendKind, ThreadIdentifier } from "./normalized-app-server";
+import type { AppServerBackendKind, AppServerReviewTarget, ThreadIdentifier } from "./normalized-app-server";
+import type { ModelSettingsRecent, ReviewAfterAction, ReviewRunMode } from "./agent";
+import type { ClaudeCodeReviewLevel } from "../review-command";
 import type { FederationTarget } from "./federation";
 import type {
   NavigationLaunchpadFileAttachment,
@@ -54,6 +56,22 @@ export type ComposerDraftSkillToken = {
   prChipModifiers?: string[];
 };
 
+/** A viewer-local send waiting on Token Miser. Consent IDs and hashes are kept by the owner. */
+export type ComposerTokenMiserSend =
+  | { kind: "turn" }
+  | {
+    kind: "review";
+    command: {
+      cwd?: string;
+      displayText: string;
+      runMode?: ReviewRunMode;
+      afterReview?: ReviewAfterAction;
+      codeReviewLevel?: ClaudeCodeReviewLevel;
+      target: AppServerReviewTarget;
+      reviewer?: ModelSettingsRecent;
+    };
+  };
+
 export type ComposerDraftSnapshotRecord = {
   threadOwner?: ComposerThreadOwner;
   scopeKey: string;
@@ -63,6 +81,7 @@ export type ComposerDraftSnapshotRecord = {
   directoryKey?: string;
   directoryPath?: string;
   text: string;
+  tokenMiserSend?: ComposerTokenMiserSend;
   /** Legacy launchpad import; hydrate serialized mention Markdown once in the viewer. */
   textFormat?: "canonical-markdown";
   editorDocument?: ComposerDraftJsonValue;

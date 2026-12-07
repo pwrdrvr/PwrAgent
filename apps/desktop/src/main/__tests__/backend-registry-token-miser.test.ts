@@ -1134,7 +1134,6 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     Object.assign(registry, {
       tokenMiserStore, resolveTokenMiserEnabledFn: () => true,
       tokenMiserHookBridge: { start, close: async () => {} },
-      tokenMiserPluginManager: { ensurePluginSource: async () => {} },
     });
     await registry.prepareTokenMiserRuntimeAtStartup();
     expect(start).toHaveBeenCalledOnce();

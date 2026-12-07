@@ -122,6 +122,8 @@ import {
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
   AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
   AGENT_LIST_CODEX_HOOKS_CHANNEL,
+  AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+  AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
 } from "../shared/ipc";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
@@ -423,6 +425,8 @@ import type {
   ApproveGuardianDeniedActionRequest,
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
+  CodexTokenMiserHookConsent,
+  ReadCodexTokenMiserHookConsent,
   ListCodexHooksResponse,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -3586,6 +3590,15 @@ const desktopApi = Object.freeze({
     request: ApproveGuardianDeniedActionRequest,
   ): Promise<ApproveGuardianDeniedActionResponse> =>
     await ipcRenderer.invoke(AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL, request),
+  readCodexTokenMiserHookConsent: async (
+    options?: ReadCodexTokenMiserHookConsent,
+  ): Promise<CodexTokenMiserHookConsent | null> =>
+    await ipcRenderer.invoke(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL, options),
+  decideCodexTokenMiserHookConsent: async (
+    id: string,
+    decision: "approve" | "continue",
+  ): Promise<CodexTokenMiserHookConsent | null> =>
+    await ipcRenderer.invoke(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL, id, decision),
   listCodexHooks: async (
     request?: ListCodexHooksRequest,
   ): Promise<ListCodexHooksResponse> =>

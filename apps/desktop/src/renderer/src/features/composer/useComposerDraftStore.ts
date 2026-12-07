@@ -11,6 +11,7 @@ import type {
   ComposerDraftLifecycle,
   ComposerDraftRecoveryCandidate,
   ComposerThreadOwner,
+  ComposerTokenMiserSend,
   ListComposerDraftRecoveryCandidatesRequest,
 } from "@pwragent/shared/contracts/composer-drafts";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -36,6 +37,8 @@ export type ComposerDraftSnapshot = {
   /** Window-local provenance used to remove this draft when its rewind is undone. */
   rewoundPrompt?: boolean;
   draft: string;
+  /** null explicitly releases a held send without discarding its draft. */
+  tokenMiserSend?: ComposerTokenMiserSend | null;
   editorDocument?: JSONContent;
   imageAttachments: NavigationLaunchpadImageAttachment[];
   /** Path-only file references from drag-and-drop / the file picker. */
@@ -167,11 +170,40 @@ export function hasComposerDraftContent(
     return false;
   }
   return (
-    snapshot.draft.trim().length > 0
+    Boolean(snapshot.tokenMiserSend)
+    || snapshot.draft.trim().length > 0
     || snapshot.imageAttachments.length > 0
     || (snapshot.fileAttachments?.length ?? 0) > 0
     || snapshot.skillTokens.length > 0
   );
+}
+
+function sameComposerDraftValue(left: unknown, right: unknown): boolean {
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
+}
+
+export function sameComposerSendDraft(left: ComposerDraftSnapshot, right: ComposerDraftSnapshot): boolean {
+  return left.draft === right.draft
+    && sameComposerDraftValue(left.editorDocument, right.editorDocument)
+    && sameComposerDraftValue(left.skillTokens, right.skillTokens)
+    && sameComposerDraftValue(left.imageAttachments, right.imageAttachments)
+    && sameComposerDraftValue(left.fileAttachments ?? [], right.fileAttachments ?? []);
+}
+
+export function reconcileComposerTokenMiserSend(
+  before: ComposerDraftSnapshot | undefined,
+  after: ComposerDraftSnapshot,
+): ComposerDraftSnapshot {
+  if (after.tokenMiserSend !== null && before?.tokenMiserSend
+      && (!after.tokenMiserSend || before.tokenMiserSend === after.tokenMiserSend)
+      && sameComposerSendDraft(before, after)) {
+    return { ...after, tokenMiserSend: before.tokenMiserSend };
+  }
+  if (after.tokenMiserSend === null || (after.tokenMiserSend && before?.tokenMiserSend === after.tokenMiserSend)) {
+    const { tokenMiserSend: _released, ...draft } = after;
+    return draft;
+  }
+  return after;
 }
 
 export type ComposerDraftHydrationStatus = "memory-only" | "loading" | "ready" | "failed";
@@ -531,7 +563,8 @@ export function useComposerDraftStore(): ComposerDraftStore {
         notifyQueuedTurnChange();
       },
       set: (scopeKey, snapshot) => {
-        storeRef.current.set(scopeKey, tag(scopeKey, snapshot));
+        const next = reconcileComposerTokenMiserSend(storeRef.current.get(scopeKey), snapshot);
+        storeRef.current.set(scopeKey, tag(scopeKey, next));
         syncDraftPresence(scopeKey);
         notifyDraftChange(scopeKey);
       },

@@ -9174,6 +9174,7 @@ export class CodexAppServerClient {
    * because they had no rollout to reload from when the change arrived.
    */
   private readonly staleDeveloperInstructionThreads = new Set<string>();
+  private readonly hookStateUnloadWaiters = new Map<string, () => void>();
   private readonly pendingFirstTurnThreadResults = new Map<string, unknown>();
   private readonly pendingFirstTurnShellEnvironments = new Map<string, string | undefined>();
   private readonly helperThreadIds = new Set<string>();
@@ -9436,6 +9437,9 @@ export class CodexAppServerClient {
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
       const isThreadUnloadedNotice = method === "thread/closed"
         || (method === "thread/status/changed" && readThreadStatus(params) === "notLoaded");
+      if (helperThreadId && isThreadUnloadedNotice) {
+        this.hookStateUnloadWaiters.get(helperThreadId)?.();
+      }
       if (helperThreadId && this.helperThreadIds.has(helperThreadId)) {
         if (isThreadUnloadedNotice) {
           this.subscribedThreads.delete(helperThreadId);
@@ -12729,12 +12733,12 @@ export class CodexAppServerClient {
     }
   }
 
-  async listHooks(params?: { cwds?: string[] }): Promise<ListCodexHooksResponse> {
+  async listHooks(params?: { cwds?: string[]; threadId?: string }): Promise<ListCodexHooksResponse> {
     await this.ensureInitialized();
     try {
       const response = await this.connection.request(
         "hooks/list",
-        params?.cwds?.length ? { cwds: params.cwds } : {},
+        params?.threadId ? { threadId: params.threadId } : params?.cwds?.length ? { cwds: params.cwds } : {},
         this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       ) as CodexHooksListResponse;
       const entries = Array.isArray(response?.data) ? response.data : [];
@@ -13158,11 +13162,13 @@ export class CodexAppServerClient {
   }
 
   /** Drop this connection's subscription so the next resume loads the thread again. */
-  private async unsubscribeThreadForReload(threadId: string): Promise<void> {
+  private async unsubscribeThreadForReload(threadId: string, changed = "Agent instructions"): Promise<boolean> {
+    let willUnload = false;
     if (!this.threadUnsubscribeUnsupported) {
       try {
-        await this.connection.request("thread/unsubscribe", { threadId },
+        const reply = await this.connection.request("thread/unsubscribe", { threadId },
           this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+        willUnload = asRecord(reply)?.status === "unsubscribed";
       } catch (error) {
         if (!isMethodUnavailableError(error, "thread/unsubscribe")) throw error;
         this.threadUnsubscribeUnsupported = true;
@@ -13171,13 +13177,45 @@ export class CodexAppServerClient {
     if (this.threadUnsubscribeUnsupported) {
       // The resume that follows rejoins the loaded thread, and Codex ignores
       // its developer instructions.
-      this.host.logger.warn("thread/unsubscribe is unavailable; changed Agent instructions apply to this Codex thread only until its next compaction or reload", {
+      this.host.logger.warn(`thread/unsubscribe is unavailable; changes to ${changed} need a Codex session reload`, {
         threadId,
       });
-      return;
+      return false;
     }
     this.subscribedThreads.delete(threadId);
     this.noteThreadUnloaded(threadId);
+    return willUnload;
+  }
+
+  /** A subscribed stock Codex thread ignores config overrides on resume. */
+  private async reloadThreadForHookStateChange(
+    threadId: string,
+    config: CodexThreadResumeParams["config"],
+  ): Promise<boolean> {
+    const desired = asRecord(config?.["hooks.state"]);
+    if (!desired) return false;
+    const inventory = await this.listHooks({ threadId }).catch(() => undefined);
+    if (!inventory?.data.some((entry) => entry.hooks.some((hook) => {
+      const enabled = asRecord(desired[hook.key])?.enabled;
+      return typeof enabled === "boolean" && enabled !== hook.enabled;
+    }))) return false;
+
+    // Unsubscribe acknowledges before the server drops the loaded session. A
+    // resume in that gap is refused, so wait for the observed unload event.
+    let timer: NodeJS.Timeout | undefined;
+    const unloaded = new Promise<boolean>((resolve) => {
+      this.hookStateUnloadWaiters.set(threadId, () => resolve(true));
+      timer = setTimeout(() => resolve(false), 5000);
+    });
+    try {
+      if (await this.unsubscribeThreadForReload(threadId, "hook state") && !await unloaded) {
+        throw new Error("Codex is still reloading this thread's hook settings. Send again once the thread is idle.");
+      }
+    } finally {
+      clearTimeout(timer);
+      this.hookStateUnloadWaiters.delete(threadId);
+    }
+    return true;
   }
 
   async injectThreadItems(params: {
@@ -13585,8 +13623,12 @@ export class CodexAppServerClient {
         throw error;
       }
     }
+    // A fork already has a rollout and can reload even before its first reply.
+    const refreshHookState = !this.threadsAwaitingFirstTurn.has(params.threadId)
+      && !restoreFactoryConfig && reloadDeveloperInstructions === undefined
+      && await this.reloadThreadForHookStateChange(params.threadId, params.config);
     let resumeResult = pendingFirstTurnResult;
-    if (!pendingFirstTurnResult || refreshPendingFirstTurn) {
+    if (!pendingFirstTurnResult || refreshPendingFirstTurn || refreshHookState) {
       // Resume can replace the catalog or environment even if input
       // preparation or turn/start later fails. Drop proof before sending it.
       this.freshNativeVoiceThreads.delete(params.threadId);
@@ -14233,7 +14275,9 @@ export class CodexAppServerClient {
     const pendingFirstTurn = this.pendingFirstTurnThreadResults.has(
       params.threadId,
     );
-    if (!pendingFirstTurn || params.dynamicTools !== undefined) {
+    const refreshHookState = !this.threadsAwaitingFirstTurn.has(params.threadId)
+      && await this.reloadThreadForHookStateChange(params.threadId, params.config);
+    if (!pendingFirstTurn || params.dynamicTools !== undefined || refreshHookState) {
       const resume = requestWithFallbacks({
         client: connection,
         methods: ["thread/resume"],

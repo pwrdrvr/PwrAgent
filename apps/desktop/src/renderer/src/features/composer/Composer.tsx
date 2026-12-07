@@ -1,3 +1,4 @@
+import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
@@ -138,6 +139,7 @@ import {
   memo,
   type ReactNode,
   type ClipboardEvent,
+  type Dispatch,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type Ref,
@@ -495,6 +497,7 @@ import {
   createQueuedTurnId,
   getNextReleasableQueuedTurn,
   hasComposerDraftContent,
+  reconcileComposerTokenMiserSend,
   useComposerDraftStore,
   type ComposerDraftSnapshot,
   type ComposerDraftStore,
@@ -3433,6 +3436,98 @@ function useScopedComposerError<Meta = undefined>(scopeKey: string) {
   };
 }
 
+function useComposerAutocompleteEffects({
+  skillQuery, slashQuery, directoryQuery, directoryKey, threadId,
+  rawHashReferenceQuery, federatedHashSearchSettled, localHashSearchSettled, hashOptionCount,
+  draft, autocompleteKey, dismissedAutocompleteKey, setActiveSkillIndex, setSelectedSlashId,
+  setActiveDirectoryRefIndex, setColdHashAnchors, setDismissedAutocompleteKey,
+}: {
+  skillQuery: string | undefined;
+  slashQuery: string | undefined;
+  directoryQuery: string | undefined;
+  directoryKey: string | undefined;
+  threadId: string | undefined;
+  rawHashReferenceQuery: string | undefined;
+  federatedHashSearchSettled: boolean;
+  localHashSearchSettled: boolean;
+  hashOptionCount: number;
+  draft: string;
+  autocompleteKey: string | undefined;
+  dismissedAutocompleteKey: string | undefined;
+  setActiveSkillIndex: Dispatch<SetStateAction<number>>;
+  setSelectedSlashId: Dispatch<SetStateAction<string | undefined>>;
+  setActiveDirectoryRefIndex: Dispatch<SetStateAction<number>>;
+  setColdHashAnchors: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  setDismissedAutocompleteKey: Dispatch<SetStateAction<string | undefined>>;
+}): void {
+  useEffect(() => {
+    setActiveSkillIndex(0);
+  }, [skillQuery, directoryKey, threadId, setActiveSkillIndex]);
+
+  useEffect(() => {
+    setSelectedSlashId(undefined);
+  }, [slashQuery, directoryKey, threadId, setSelectedSlashId]);
+
+  useEffect(() => {
+    setActiveDirectoryRefIndex(0);
+  }, [directoryQuery, directoryKey, threadId, setActiveDirectoryRefIndex]);
+
+  // Retire a `#` that has run long with nothing to show. Matching is
+  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
+  // past the threshold is terminal for this anchor, not a lull — every
+  // longer query is a subset of one that already matched nothing.
+  useEffect(() => {
+    if (
+      rawHashReferenceQuery === undefined
+      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
+      // A slow peer must not retire a live anchor: "empty" only counts
+      // once the federated search has answered for this exact query,
+      // otherwise the anchor dies a beat before the remote rows land.
+      || !federatedHashSearchSettled
+      || !localHashSearchSettled
+      || hashOptionCount > 0
+    ) {
+      return;
+    }
+
+    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
+    setColdHashAnchors((current) =>
+      current.has(key) ? current : new Set(current).add(key),
+    );
+  }, [
+    federatedHashSearchSettled,
+    localHashSearchSettled,
+    hashOptionCount,
+    rawHashReferenceQuery,
+    setColdHashAnchors,
+  ]);
+
+  // Cold anchors belong to one composing session. Forget them when the
+  // draft empties (sent or cleared) or the composer switches threads, so
+  // a run that matched nothing an hour ago cannot suppress a `#` against
+  // a thread list that has moved on since.
+  useEffect(() => {
+    if (draft.trim().length > 0) {
+      return;
+    }
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [draft, setColdHashAnchors]);
+
+  useEffect(() => {
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [directoryKey, threadId, setColdHashAnchors]);
+
+  useEffect(() => {
+    if (!dismissedAutocompleteKey) {
+      return;
+    }
+
+    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
+      setDismissedAutocompleteKey(undefined);
+    }
+  }, [autocompleteKey, dismissedAutocompleteKey, setDismissedAutocompleteKey]);
+}
+
 function useComposerController(props: ComposerProps) {
   const configurationReadOnly = Boolean(props.thread) && props.threadConfigurationReady === false;
   const preview = configurationReadOnly ? props.threadConfigurationPreview : undefined;
@@ -5037,7 +5132,8 @@ function useComposerController(props: ComposerProps) {
 
     // Shared with the store's draft-presence tracking, so "the composer is
     // empty" and "this thread has no draft" can never diverge.
-    if (!hasComposerDraftContent(state)) {
+    const current = reconcileComposerTokenMiserSend(draftStore.get(scopeKey), state);
+    if (!hasComposerDraftContent(current)) {
       const previous = latestDraftSnapshotRef.current;
       if (
         previous.scopeKey === scopeKey &&
@@ -6901,7 +6997,7 @@ function useComposerController(props: ComposerProps) {
   useEffect(() => {
     return () => {
       const latest = latestDraftSnapshotRef.current;
-      if (hasReviewPlaceholderRef.current) {
+      if (hasReviewPlaceholderRef.current && draftStore.get(latest.scopeKey)?.tokenMiserSend?.kind !== "review") {
         discardReviewPlaceholder(latest.scopeKey, latest.snapshot);
         return;
       }
@@ -6971,7 +7067,7 @@ function useComposerController(props: ComposerProps) {
       }
       saveComposerDraftSnapshot(composerScopeKey, previousSnapshot);
       persistLaunchpadDraftSnapshot(composerScopeKey, previousSnapshot);
-    } else if (hasReviewPlaceholder) {
+    } else if (hasReviewPlaceholder && draftStore.get(previousScopeKey)?.tokenMiserSend?.kind !== "review") {
       discardReviewPlaceholder(previousScopeKey, previousSnapshot);
     } else {
       flushComposerDraftSnapshot(previousScopeKey, previousSnapshot);
@@ -7090,71 +7186,25 @@ function useComposerController(props: ComposerProps) {
     rewoundPromptShownRef.current = Boolean(saved.rewoundPrompt);
   }, [composerScopeKey, draftStore, draftStoreHydrationVersion]);
 
-  useEffect(() => {
-    setActiveSkillIndex(0);
-  }, [trigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setSelectedSlashId(undefined);
-  }, [slashTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setActiveDirectoryRefIndex(0);
-  }, [directoryRefTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  // Retire a `#` that has run long with nothing to show. Matching is
-  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
-  // past the threshold is terminal for this anchor, not a lull — every
-  // longer query is a subset of one that already matched nothing.
-  useEffect(() => {
-    if (
-      rawHashReferenceQuery === undefined
-      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
-      // A slow peer must not retire a live anchor: "empty" only counts
-      // once the federated search has answered for this exact query,
-      // otherwise the anchor dies a beat before the remote rows land.
-      || !federatedHashSearchSettled
-      || !localHashSearchSettled
-      || filteredHashReferenceOptions.length > 0
-    ) {
-      return;
-    }
-
-    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
-    setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
-    );
-  }, [
+  useComposerAutocompleteEffects({
+    skillQuery: trigger?.query,
+    slashQuery: slashTrigger?.query,
+    directoryQuery: directoryRefTrigger?.query,
+    directoryKey: props.launchpad?.directoryKey,
+    threadId: props.thread?.id,
+    rawHashReferenceQuery,
     federatedHashSearchSettled,
     localHashSearchSettled,
-    filteredHashReferenceOptions.length,
-    rawHashReferenceQuery,
-  ]);
-
-  // Cold anchors belong to one composing session. Forget them when the
-  // draft empties (sent or cleared) or the composer switches threads, so
-  // a run that matched nothing an hour ago cannot suppress a `#` against
-  // a thread list that has moved on since.
-  useEffect(() => {
-    if (draft.trim().length > 0) {
-      return;
-    }
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [draft]);
-
-  useEffect(() => {
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    if (!dismissedAutocompleteKey) {
-      return;
-    }
-
-    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
-      setDismissedAutocompleteKey(undefined);
-    }
-  }, [autocompleteKey, dismissedAutocompleteKey]);
+    hashOptionCount: filteredHashReferenceOptions.length,
+    draft,
+    autocompleteKey,
+    dismissedAutocompleteKey,
+    setActiveSkillIndex,
+    setSelectedSlashId,
+    setActiveDirectoryRefIndex,
+    setColdHashAnchors,
+    setDismissedAutocompleteKey,
+  });
 
   useEffect(() => {
     deletedSkillTokenHistoryRef.current = [];
@@ -7791,6 +7841,25 @@ function useComposerController(props: ComposerProps) {
     props.onUpdateLaunchpad,
   ]);
 
+  const { confirmSend: confirmTokenMiserSend, sendHeld: tokenMiserSendHeld, card: tokenMiserConsentCard } =
+    useTokenMiserComposerConsent(
+      props, composerScopeKey, filesystemFederationTarget, latestDraftSnapshotRef, draftStore, isLiveComposerScope,
+      (send, release) => {
+        if (props.disabled || props.composerCovered || shouldQueueThreadSubmit()
+            || props.launchpadMaterializing || sendingRef.current
+            || turnPayloadPreparationInFlightRef.current || sendPreparationRef.current) {
+          setSendError("Wait for the current work to finish before sending this draft.");
+          return;
+        }
+        if (!release()) return;
+        if (send.kind === "review") {
+          void submitReviewCommand(send.command, { tokenMiserDecisionMade: true });
+        } else {
+          void submitTurnRef.current("default", { tokenMiserDecisionMade: true });
+        }
+      },
+    );
+
   const submitReviewCommand = async (reviewCommand: {
     cwd?: string;
     displayText: string;
@@ -7802,7 +7871,9 @@ function useComposerController(props: ComposerProps) {
   }, options?: {
     queueClaimed?: boolean;
     queued?: QueuedTurnDraft;
+    tokenMiserDecisionMade?: boolean;
   }): Promise<void> => {
+    if (!options?.queued && !options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     const submissionKey = reviewSubmissionKey(reviewCommand);
     if (
       sendingRef.current &&
@@ -7852,6 +7923,41 @@ function useComposerController(props: ComposerProps) {
     }
 
     setSendError(undefined);
+    // Claude Code reviews its own thread, so it names no reviewer.
+    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
+    const reviewerResolved = Boolean(reviewCommand.reviewer || options?.tokenMiserDecisionMade);
+    const pickedReviewer = claudeCodeReview
+      ? undefined
+      : reviewerResolved ? reviewCommand.reviewer : reviewConfig?.reviewer;
+    // A thread whose provider cannot review sends the row's default reviewer;
+    // omitting it would ask the thread's own provider to review.
+    const submittedReviewer =
+      pickedReviewer
+      ?? (!reviewerResolved && reviewerSelection.fallback && reviewerSelection.backend
+        ? { backend: reviewerSelection.backend }
+        : undefined);
+    // Queued and held reviewers carry resolved values; only the live panel
+    // needs its chips resolved against the picked provider's catalog.
+    const submittedModel = reviewerResolved
+      ? reviewCommand.reviewer?.model
+      : reviewerSelection.model?.id;
+    const submittedReasoningEffort = reviewerResolved
+      ? reviewCommand.reviewer?.reasoningEffort
+      : reviewerSelection.reasoningEffort;
+    const hookDecision = options?.queued || options?.tokenMiserDecisionMade
+      ? undefined : confirmTokenMiserSend({
+        kind: "review",
+        command: {
+          ...reviewCommand,
+          reviewer: submittedReviewer ? {
+            ...submittedReviewer,
+            model: submittedModel,
+            reasoningEffort: submittedReasoningEffort,
+          } : undefined,
+        },
+      });
+    if (hookDecision && !await hookDecision) return;
+
     const submission = { key: submissionKey, scopeKey: composerScopeKey };
     inFlightReviewSubmissionRef.current = submission;
     const clearReviewSubmission = () => {
@@ -7920,30 +8026,6 @@ function useComposerController(props: ComposerProps) {
     const submittedSnapshot = latestDraftSnapshotRef.current.snapshot;
     const submittedReviewRequestId = reviewConfig?.reviewRequestId ?? props.reviewRequest?.id;
     const submittedReviewConfig = reviewConfig;
-    // A released queued review carries its own reviewer: the panel is long
-    // closed by then, so reviewConfig is empty and would silently downgrade the
-    // review to the thread's provider. Otherwise take the live panel state,
-    // captured before it clears below.
-    // Claude Code reviews its own thread, so it names no reviewer.
-    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
-    const pickedReviewer = claudeCodeReview
-      ? undefined
-      : reviewCommand.reviewer ?? reviewConfig?.reviewer;
-    // A thread whose provider cannot review sends the row's default reviewer;
-    // omitting it would ask the thread's own provider to review.
-    const submittedReviewer =
-      pickedReviewer
-      ?? (reviewerSelection.fallback && reviewerSelection.backend
-        ? { backend: reviewerSelection.backend }
-        : undefined);
-    // A queued reviewer already carries resolved values; only the live panel
-    // needs its chips resolved against the picked provider's catalog.
-    const submittedModel = reviewCommand.reviewer
-      ? reviewCommand.reviewer.model
-      : reviewerSelection.model?.id;
-    const submittedReasoningEffort = reviewCommand.reviewer
-      ? reviewCommand.reviewer.reasoningEffort
-      : reviewerSelection.reasoningEffort;
     if (!options?.queued) {
       resetComposerDraftAndState(submittedScopeKey);
       setReviewConfig(undefined);
@@ -10380,8 +10462,9 @@ function useComposerController(props: ComposerProps) {
 
   const submitTurn = async (
     mode: "default" | "steer" | "interrupt" = "default",
-    options?: { restoreComposerFocus?: boolean },
+    options?: { restoreComposerFocus?: boolean; tokenMiserDecisionMade?: boolean },
   ): Promise<void> => {
+    if (!options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     // A slash command is not a message: it runs as typed and leaves dictation
     // alone, so a transcript is never appended to the command.
     const submitsCommand = (inputRef.current?.value ?? draft).trimStart().startsWith("/");
@@ -10673,6 +10756,10 @@ function useComposerController(props: ComposerProps) {
       }
       return;
     }
+
+    if (props.disabled || !hasLiveComposerContent()) return;
+    const hookDecision = options?.tokenMiserDecisionMade ? undefined : confirmTokenMiserSend({ kind: "turn" });
+    if (hookDecision && !await hookDecision) return;
 
     // Unarmed schedule ("send now" on an edited scheduled message) — clear the
     // pending time so the toggle doesn't reappear after the immediate send.
@@ -14567,6 +14654,8 @@ function useComposerController(props: ComposerProps) {
         error={dictation.error}
         onLevel={dictation.onLevel}
       />
+
+      {tokenMiserConsentCard}
 
       {/* Last in the band, nearest the input it describes. Hidden once the
           launchpad is submitted: the starting thread is no longer a draft

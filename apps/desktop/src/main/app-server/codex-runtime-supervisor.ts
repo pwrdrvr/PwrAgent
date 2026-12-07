@@ -142,7 +142,6 @@ export interface CodexRuntimeSupervisorHost extends Pick<RegistryHostPorts,
   tokenMiserReducerCapabilityState?: "supported" | "unsupported";
   tokenMiserRuntimePreparationFailure?: string;
   readonly tokenMiserServerCapabilities: WeakMap<BackendClient, Promise<CodexServerCapabilities | undefined>>;
-  readonly trustedTokenMiserPluginHookClients: WeakSet<BackendClient>;
 }
 
 type PendingCodexTurnResponse = {
@@ -1332,7 +1331,6 @@ export class CodexRuntimeSupervisor {
       // Clear the breaker; the next request starts the selected Codex.
       codex.resetAppServerRestarts?.("Codex runtime changed");
       this.host().tokenMiserServerCapabilities.delete(codex);
-      this.host().trustedTokenMiserPluginHookClients.delete(codex);
       this.host().tokenMiserReducerCapabilityState = undefined;
       this.host().tokenMiserCodeModeGroupingVersion = undefined;
       this.host().tokenMiserPostToolUseExactOutputVersion = undefined;
@@ -1387,6 +1385,12 @@ export class CodexRuntimeSupervisor {
         error: error instanceof Error ? error.message : String(error),
       });
     });
+  }
+
+  /** Consent describes the selection that will take the next Codex turn. */
+  async settleCodexRuntimeSwitch(): Promise<void> {
+    while (this.codexRuntimeRestartPromise) await this.codexRuntimeRestartPromise;
+    if (this.codexRuntimeRestartPending) await this.maybeRestartCodexForManagedRuntimeChange();
   }
 
   /** A successful turn may leave commands, but cannot leave an MCP/search call running. */

@@ -21,10 +21,11 @@ import type {
   ListComposerDraftRecoveryCandidatesRequest,
 } from "@pwragent/shared/contracts/composer-drafts";
 import type { DesktopApi } from "../../lib/desktop-api";
-import type {
-  ComposerDraftSnapshot,
-  ComposerDraftHydrationStatus,
-  ComposerDraftStore,
+import {
+  sameComposerSendDraft,
+  type ComposerDraftSnapshot,
+  type ComposerDraftHydrationStatus,
+  type ComposerDraftStore,
 } from "./useComposerDraftStore";
 
 /**
@@ -50,7 +51,8 @@ type SaveComposerDraft = NonNullable<DesktopApi["saveComposerDraft"]>;
 type PendingDraftSave = {
   saveComposerDraft: SaveComposerDraft;
   snapshot: ComposerDraftSnapshot;
-  timer: number;
+  timer?: number;
+  draftEdited?: boolean;
 };
 
 type LocalRecoveryCandidate = ComposerDraftRecoveryCandidate & {
@@ -119,13 +121,15 @@ export function useDurableComposerDraftStore(
         createdAtRef,
       );
       persistedHashRef.current.set(scopeKey, record.contentHash);
-      if (shouldRecordHistory(pending.snapshot, "unsent")) {
-        rememberLocalRecoveryCandidate(record);
+      const recordHistory = pending.draftEdited !== false && shouldRecordHistory(pending.snapshot, "unsent");
+      if (recordHistory) {
+        const { tokenMiserSend: _heldSend, ...history } = record;
+        rememberLocalRecoveryCandidate(history);
       }
       void pending
         .saveComposerDraft({
           draft: record,
-          recordHistory: shouldRecordHistory(pending.snapshot, "unsent"),
+          recordHistory,
         })
         .catch((error) => {
           console.warn("Failed to save composer draft", error);
@@ -171,7 +175,7 @@ export function useDurableComposerDraftStore(
         let hydratedAny = false;
         for (const draft of response.drafts) {
           if (!baseStore.get(draft.scopeKey)) {
-            baseStore.set(draft.scopeKey, snapshotFromDraftRecord(draft));
+            baseStore.set(draft.scopeKey, snapshotFromDraftRecord(draft, true));
             createdAtRef.current.set(draft.scopeKey, draft.createdAt);
             persistedHashRef.current.set(draft.scopeKey, draft.contentHash);
             hydratedAny = true;
@@ -295,12 +299,23 @@ export function useDurableComposerDraftStore(
       set: (scopeKey, snapshot) => {
         const threadOwner = snapshot.threadOwner ?? baseStore.getScopeOwner?.(scopeKey);
         if (threadOwner) snapshot = { ...snapshot, threadOwner };
+        const previous = baseStore.get(scopeKey);
         baseStore.set(scopeKey, snapshot);
+        snapshot = baseStore.get(scopeKey) ?? snapshot;
         if (!desktopApi?.saveComposerDraft) {
           return;
         }
 
         const existingPending = pendingSavesRef.current.get(scopeKey);
+        if (previous?.tokenMiserSend !== snapshot.tokenMiserSend) {
+          flushPendingSave(scopeKey, {
+            saveComposerDraft: desktopApi.saveComposerDraft,
+            snapshot,
+            timer: existingPending?.timer,
+            draftEdited: Boolean(existingPending || !previous || !sameComposerSendDraft(previous, snapshot)),
+          });
+          return;
+        }
         if (existingPending) {
           // A write is already scheduled. Take the newer snapshot but LEAVE
           // the timer alone — resetting it here is what would turn this back
@@ -350,12 +365,14 @@ export function useDurableComposerDraftStore(
 
 export function snapshotFromDraftRecord(
   record: ComposerDraftSnapshotRecord,
+  restoreHeldSend = false,
 ): ComposerDraftSnapshot {
   const legacy = record.textFormat === "canonical-markdown"
     ? hydrateComposerDraft(record.text, [], undefined, undefined) : undefined;
   return {
     ...(record.threadOwner ? { threadOwner: record.threadOwner } : {}),
     draft: legacy?.draft ?? record.text,
+    ...(restoreHeldSend && record.tokenMiserSend ? { tokenMiserSend: record.tokenMiserSend } : {}),
     editorDocument: record.editorDocument as JSONContent | undefined,
     imageAttachments: record.imageAttachments,
     fileAttachments: record.fileAttachments,
@@ -383,6 +400,7 @@ function buildDraftRecord(
     threadId: scope.threadId,
     directoryKey: scope.directoryKey,
     text: snapshot.draft,
+    ...(status === "unsent" && snapshot.tokenMiserSend ? { tokenMiserSend: snapshot.tokenMiserSend } : {}),
     editorDocument: snapshot.editorDocument as ComposerDraftJsonValue | undefined,
     skillTokens: snapshot.skillTokens,
     imageAttachments: snapshot.imageAttachments,

@@ -117,6 +117,40 @@ describe("provider-cap-aware TokenMiserStore accounting", () => {
 });
 
 describe.skipIf(process.platform === "win32")("automatic command Token Miser end-to-end execution", () => {
+  it("keeps the original wrapper when a Codex capture is prepared again before completion", async () => {
+    const store = new TestTokenMiserStore(await makeTempDir("tm-repeat-codex-"));
+    const reducer = new AutomaticCommandTokenMiser({ store, isEnabledForThread: async () => true });
+    cleanups.push(() => reducer.close());
+    const request = {
+      backend: "codex" as const, threadId: "thread", turnId: "turn", toolUseId: "call",
+      toolName: "Bash", command: "printf 'fixture\\n'",
+    };
+    const first = await reducer.prepareCommand(request);
+    expect(first).toBeDefined();
+    const repeated = await reducer.prepareCommand({ ...request });
+    expect(repeated).toEqual(first);
+    expect(reducer.activeSlotCount).toBe(1);
+  });
+
+  it("reserves capture slots before concurrent Codex hooks open their files", async () => {
+    const store = new TestTokenMiserStore(await makeTempDir("tm-codex-burst-"));
+    const reducer = new AutomaticCommandTokenMiser({ store, isEnabledForThread: async () => true });
+    cleanups.push(() => reducer.close());
+    const request = {
+      backend: "codex" as const, threadId: "thread", turnId: "turn", toolName: "Bash", command: "printf 'fixture\\n'",
+    };
+    const opening = Promise.all(Array.from({ length: 40 }, (_, index) =>
+      reducer.prepareCommand({ ...request, toolUseId: `call-${index}` })));
+    const duplicate = reducer.prepareCommand({ ...request, toolUseId: "call-0" });
+    const burst = await opening;
+    expect(burst.filter(Boolean)).toHaveLength(32);
+    expect(reducer.activeSlotCount).toBe(32);
+    expect(await duplicate).toEqual(burst[0]);
+    await reducer.discardToolCall("codex", "thread", "call-0");
+    expect(await reducer.prepareCommand({ ...request, toolUseId: "spare" })).toBeDefined();
+    expect(reducer.activeSlotCount).toBe(32);
+  });
+
   it("keeps small output on the zero-IPC fast path with zero stored rows", async () => {
     const dir = await makeTempDir("tm-fast-");
     const store = new TestTokenMiserStore(dir);

@@ -224,6 +224,7 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   buildSupportedCodexTokenMiserConfig(params: {
     client: BackendClient;
     enabled: boolean;
+    automaticEnabled?: boolean;
   }): Promise<CodexThreadStartParams["config"] | undefined>;
   buildSupportedPwrdrvrTokenMiserActivation(params: {
     client: BackendClient;
@@ -1013,6 +1014,7 @@ export class ManagedReviewService {
           await this.host().buildSupportedCodexTokenMiserConfig({
             client,
             enabled: legacyTokenMiserEnabled,
+            automaticEnabled: codexTokenMiserEnabled,
           });
         const dynamicTools =
           await this.host().buildSupportedCodexDynamicToolsRefresh({
@@ -1334,6 +1336,7 @@ export class ManagedReviewService {
     const tokenMiserConfig = await this.host().buildSupportedCodexTokenMiserConfig({
       client,
       enabled: params.tokenMiserEnabled,
+      automaticEnabled: params.codexTokenMiserEnabled,
     });
     const pwrdrvrTokenMiser =
       await this.host().buildSupportedPwrdrvrTokenMiserActivation({
