@@ -127,10 +127,12 @@ marks a wait done. `cancel`, when the operator stops waiting, raises no card.
 
 "Rebase after PR #10 merges" and "continue after PRs #9, #10, and #11 all
 merge" are dependencies, even though those PRs are not attached to this
-thread. Find their owning local threads with `search_threads` and
-`contentMode: "metadata"`. Use
-`get_thread_status` if needed to confirm each attached PR. Do not assume a
-PR URL alone requires a polling monitor.
+thread. Start with `search_threads` and `contentMode: "metadata"` to find
+candidate local threads. Use `get_thread_status` to confirm which thread has
+each PR attached. For any PR whose owner is still unconfirmed, search again with
+`contentMode: "available"` to find references in local transcripts, then verify
+the attachment with `get_thread_status` before registering the wait. Do not
+assume a PR URL alone requires a polling monitor.
 
 Create a durable dependency for the prerequisite milestone. Give `continuation`
 enough context to stand alone after compaction: identify the target PR or branch
