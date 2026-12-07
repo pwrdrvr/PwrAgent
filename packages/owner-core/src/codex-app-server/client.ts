@@ -11121,7 +11121,10 @@ export class CodexAppServerClient {
    * notification on this connection. Existing readers keep their ownership;
    * callers after the fence cannot join the affected inventory's pre-mutation read.
    */
-  invalidateThreadListings(notification?: AppServerNotification, scope: "active" | "all" = "all"): void {
+  invalidateThreadListings(
+    notification?: AppServerNotification,
+    scope: "active" | "all" | { addedActiveThreadIds: readonly string[] } = "all",
+  ): void {
     if (notification) {
       if (this.threadListingInvalidations.has(notification)) return;
       this.threadListingInvalidations.add(notification);
@@ -11140,9 +11143,15 @@ export class CodexAppServerClient {
       "thread/started", "thread/status/changed", "navigation/thread/seen", "thread/pin/added", "thread/pin/removed",
       "thread/pin/reordered"].includes(notification.method)) {
       this.archivedThreadListingGeneration += 1;
-      // A pre-mutation observation can neither decorate active rows nor
-      // satisfy freshness after the archive generation advances.
+      const unfiltered = this.archivedThreadMetadataByFilter.get("");
       this.archivedThreadMetadataByFilter.clear();
+      // A newly observed active ID could be a restore. Fence pending walks,
+      // but keep fresh, complete unfiltered display metadata when none of the
+      // added IDs could pick up an older archived row from it.
+      if (typeof scope === "object" && unfiltered && this.isArchivedThreadMetadataFresh(unfiltered.refreshedAt)
+        && !scope.addedActiveThreadIds.some((id) => unfiltered.rows.has(id))) {
+        this.archivedThreadMetadataByFilter.set("", unfiltered);
+      }
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
     }

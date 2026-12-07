@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { ProviderThreadSnapshot } from "@pwragent/owner-core/provider-thread-snapshot-storage";
 import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { disposeDesktopAppServerService, initializeDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import { readLocalNavigationDirectoryIndex } from "../app-server/navigation-directory-index";
 import { loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
@@ -11,6 +12,7 @@ import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-per
 import { StateDb } from "../state/state-db";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
+import { listLocalTodoOwnerThreads } from "../thread-todos/thread-todo-operations";
 import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
@@ -59,7 +61,7 @@ async function startupFixture(options: { binding?: boolean; activePages?: number
     protocol: 2, consumer: "main-sidebar", backend, query: { kind: "lens", lens: "inbox" },
   }, { requesterInstanceId: "fixture-viewer" });
   let refresh: Promise<void> | undefined;
-  return { registry, overlay, snapshots, transport, pages, publish, bindings, store, getBindings, sidebar,
+  return { client, registry, overlay, snapshots, transport, pages, publish, bindings, store, getBindings, sidebar,
     start() { return refresh = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup")); },
     async close() {
       transport.releaseListings();
@@ -323,6 +325,51 @@ it.each(["completed", "in flight"] as const)("shares a sidebar archive walk acro
     await flushAsync();
     expect(f.pages).toEqual({ active: 1, worker: 1, archive: 2 });
   } finally { await f.close(); }
+});
+
+it.each(["new", "restored"] as const)("refreshes a warm local sidebar after observing a %s active ID", async (kind) => {
+  const f = await startupFixture();
+  const service = initializeDesktopAppServerService();
+  const display = () => service.getNavigationQueryWirePage({
+    protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" },
+  });
+  let appeared = false;
+  f.transport.listReply = ({ archived, cursor, sourceKinds }) => {
+    if (sourceKinds?.includes("subAgentThreadSpawn")) return { result: { data: [], nextCursor: null } };
+    if (archived) {
+      f.pages.archive++;
+      const id = kind === "restored" && !appeared && cursor ? "appeared" : `archive-${cursor ?? "1"}`;
+      return { result: { data: [{ id, name: "Old archive name", source: "cli", updatedAt: 3 }],
+        nextCursor: cursor ? null : "2" } };
+    }
+    const ids = appeared ? ["live", "appeared"] : ["live"];
+    return { result: { data: ids.map(id => ({ id, name: id, source: "cli", updatedAt: 2 })), nextCursor: null } };
+  };
+  try {
+    f.transport.holdNextListing(false);
+    const startup = f.start();
+    await f.transport.whenListing(false);
+    expect((await display()).coverage.state).toBe("checking");
+    f.transport.releaseListings(false);
+    await waitForCondition(() => f.pages.archive === 2);
+    await flushAsync();
+    f.publish.resolve();
+    await startup;
+    appeared = true;
+    expect((await listLocalTodoOwnerThreads()).map(row => row.id).sort()).toEqual(["appeared", "live"]);
+    await vi.waitFor(async () => expect((await display()).coverage.state).toBe("complete"));
+    await flushAsync();
+    await flushAsync();
+    // A fresh inventory can still decorate existing active rows. The only
+    // new ID must not pick up a stale title from the archive.
+    expect(f.pages.archive).toBe(kind === "new" ? 2 : 4);
+    expect((await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false }))
+      .find(row => row.id === "appeared")?.title).toBe("appeared");
+  } finally {
+    await service.close();
+    disposeDesktopAppServerService();
+    await f.close();
+  }
 });
 
 it("preserves the first display request after the owner reads its directory index", async () => {
