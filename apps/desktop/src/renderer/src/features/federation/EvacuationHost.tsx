@@ -3,6 +3,7 @@ import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { CloseIcon, ExpandIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import { flyBetween } from "../../lib/fly-between";
 import { isEditableTarget } from "../../lib/keyboard-accel";
 import { keydownMatchesAction } from "../../lib/keybindings-store";
@@ -26,15 +27,21 @@ type EvacuationApi = Pick<DesktopApi,
   | "onOpenEvacuation" | "onThreadEvacuationUpdated" | "readThreadEvacuation" | "startThreadEvacuation"
   | "cancelThreadEvacuation" | "retryFailedThreadEvacuation" | "quitApp">;
 
-/** The threads a window can move: its own, live, and not already moved. */
+/**
+ * The threads a window can move: its own, live, and not already moved.
+ * Explicitly selected settled threads (from a sidebar bulk selection) stay included.
+ */
 export function buildEvacuationCandidates(
   threads: readonly NavigationThreadSummary[],
   projectFor: (thread: NavigationThreadSummary) => ProjectIdentity | undefined,
   queuedMessageThreadKeys?: Readonly<Record<string, ThreadQueuedMessageState>>,
+  includedThreadKeys?: readonly string[],
 ): EvacuationCandidate[] {
+  const included = includedThreadKeys?.length ? new Set(includedThreadKeys) : undefined;
   return threads
     .filter((thread) => !thread.federation && !thread.codexNativeSubAgent && !thread.archivedAt
-      && !thread.settledAt && !thread.lock?.continuation)
+      && !thread.lock?.continuation
+      && (!thread.settledAt || Boolean(included?.has(threadSummaryIdentityKey(thread)))))
     .map((thread): EvacuationCandidate => {
       const key = threadSummaryIdentityKey(thread);
       const project = projectFor(thread);
@@ -74,27 +81,29 @@ export function EvacuationHost(props: {
   showThread: (link: Pick<ResolvedThreadLink, "backend" | "threadId" | "instanceId" | "instanceLabel">) => void;
 }) {
   const { desktopApi } = props;
+  const isFederationViewer = isFederationViewerWindow();
   const ui = useEvacuationUi();
   const { request, snapshot } = ui;
   const [start, setStart] = useState<{ starting?: boolean; error?: string }>({});
   useEffect(() => {
-    if (!desktopApi?.onOpenEvacuation) return;
+    if (isFederationViewer || !desktopApi?.onOpenEvacuation) return;
     return desktopApi.onOpenEvacuation((next) => {
       setStart({});
       openEvacuation(next);
     });
-  }, [desktopApi]);
+  }, [desktopApi, isFederationViewer]);
   useEffect(() => {
-    if (!desktopApi?.onThreadEvacuationUpdated) return;
+    if (isFederationViewer || !desktopApi?.onThreadEvacuationUpdated) return;
     return desktopApi.onThreadEvacuationUpdated((next) => updateEvacuationUi((current) => ({
       ...current,
       snapshot: next,
       // A minimised run that will quit comes back up for its countdown.
       ...(current.view === "toast" && next.phase !== "running" && next.quitWhenDone ? { view: "dialog" as const } : {}),
     })));
-  }, [desktopApi]);
-  // The shortcut opens the dialog anywhere in the window, as the menu item does.
+  }, [desktopApi, isFederationViewer]);
+  // The shortcut opens the dialog anywhere in a main window, as the menu item does.
   useEffect(() => {
+    if (isFederationViewer) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.defaultPrevented || event.repeat || event.isComposing) return;
       if (threadHotkeyFocusContext(event) === "blocked") return;
@@ -105,8 +114,11 @@ export function EvacuationHost(props: {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-  const open = ui.view === "dialog";
+  }, [isFederationViewer]);
+  const open = !isFederationViewer && ui.view === "dialog";
+  useEffect(() => {
+    setStart({});
+  }, [open, request]);
   useEffect(() => {
     // Only a fresh open asks: a run this window already holds is followed by
     // its updates, and a late answer must never replace a newer one.
@@ -114,22 +126,27 @@ export function EvacuationHost(props: {
     let cancelled = false;
     void desktopApi.readThreadEvacuation().then((current) => {
       // Only a live run replaces the picker; a finished run stays dismissed after Close.
-      if (!cancelled && current?.phase === "running") updateEvacuationUi((state) => ({ ...state, snapshot: current }));
+      if (!cancelled && current?.phase === "running") {
+        updateEvacuationUi((state) => (state.snapshot ? state : { ...state, snapshot: current }));
+      }
     }).catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, [desktopApi, open]);
   const candidates = useMemo(
-    () => (open ? buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys) : []),
-    [open, props.projectFor, props.queuedMessageThreadKeys, props.threads],
+    () => (open ? buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys, request?.threadKeys) : []),
+    [open, props.projectFor, props.queuedMessageThreadKeys, props.threads, request?.threadKeys],
   );
   if (!open || !request) return null;
-  const close = (): void => updateEvacuationUi((current) => ({
-    view: current.snapshot?.phase === "running" ? "toast" : "closed",
-    // A finished run is done with; a running one stays as its toast.
-    ...(current.snapshot?.phase === "running" ? { snapshot: current.snapshot, request: current.request } : {}),
-  }));
+  const close = (): void => {
+    setStart({});
+    updateEvacuationUi((current) => ({
+      view: current.snapshot?.phase === "running" ? "toast" : "closed",
+      // A finished run is done with; a running one stays as its toast.
+      ...(current.snapshot?.phase === "running" ? { snapshot: current.snapshot, request: current.request } : {}),
+    }));
+  };
   return (
     <EvacuateDialog
       candidates={candidates}
@@ -205,16 +222,17 @@ function evacuationToastCopy(snapshot: NonNullable<EvacuationUiState["snapshot"]
  * button cancels what has not moved; once it ends, it dismisses the card.
  */
 export function EvacuationToast(props: { desktopApi: Pick<DesktopApi, "cancelThreadEvacuation"> | undefined }) {
+  const isFederationViewer = isFederationViewerWindow();
   const ui = useEvacuationUi();
   const cardRef = useRef<HTMLElement>(null);
-  const flyFrom = ui.view === "toast" ? ui.flyFrom : undefined;
+  const flyFrom = !isFederationViewer && ui.view === "toast" ? ui.flyFrom : undefined;
   useLayoutEffect(() => {
     if (!flyFrom || !cardRef.current) return;
     flyBetween(flyFrom, cardRef.current);
     updateEvacuationUi((current) => ({ ...current, flyFrom: undefined }));
   }, [flyFrom]);
   const snapshot = ui.snapshot;
-  if (ui.view !== "toast" || !snapshot) return null;
+  if (isFederationViewer || ui.view !== "toast" || !snapshot) return null;
   const { eyebrow, title } = evacuationToastCopy(snapshot);
   const aggregate = evacuationAggregate(snapshot);
   const running = snapshot.phase === "running";

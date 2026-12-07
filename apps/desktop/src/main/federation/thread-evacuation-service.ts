@@ -176,7 +176,7 @@ export class ThreadEvacuationService {
     this.publish(run);
   }
 
-  /** Runs the failed threads again, keeping summaries they already wrote. */
+  /** Runs the failed threads again, refreshing summaries before re-acquiring move holds. */
   retryFailed(evacuationId: string): ThreadEvacuationSnapshot {
     const run = this.current(evacuationId);
     if (run.snapshot.phase === "running") throw new Error("Wait for the current threads to finish.");
@@ -188,6 +188,9 @@ export class ThreadEvacuationService {
       entry.controller = new AbortController();
       entry.state.handoffId = this.newId();
       entry.state.status = "queued";
+      // Once the move hold was released on failure, the thread could run more turns;
+      // refresh the summary so retry drains any active turn and captures new work.
+      delete entry.summary;
       delete entry.state.error;
       delete entry.state.progress;
     }
@@ -210,6 +213,7 @@ export class ThreadEvacuationService {
         await this.moveOne(run, entry, summaries, transfers);
       } catch (error) {
         this.releaseHold(entry);
+        delete entry.summary;
         if (entry.state.status !== "cancelled") {
           const aborted = entry.controller.signal.aborted
             || (error instanceof Error && error.name === "AbortError");

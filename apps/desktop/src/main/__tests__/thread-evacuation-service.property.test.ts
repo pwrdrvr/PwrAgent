@@ -126,7 +126,7 @@ describe("ThreadEvacuationService", () => {
     expect(snapshot.phase).toBe("cancelled");
   });
 
-  it("retries only failed threads, keeping summaries already written", async () => {
+  it("retries only failed threads, refreshing summaries after releasing their move holds", async () => {
     const plans = [
       { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: false },
       { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: true },
@@ -141,7 +141,7 @@ describe("ThreadEvacuationService", () => {
     const second = await settled();
     expect(second.phase).toBe("done");
     expect(second.threads[1]!.handoffId).not.toBe(failedHandoff);
-    expect(deps.summarize).toHaveBeenCalledTimes(2);
+    expect(deps.summarize).toHaveBeenCalledTimes(3);
     expect(deps.send).toHaveBeenCalledTimes(3);
   });
 
@@ -416,5 +416,60 @@ describe("ThreadEvacuationService", () => {
         expect([...held]).toEqual([]);
       },
     ), { numRuns: 60 });
+  });
+
+  it("refreshes the summary and re-acquires the hold on retryFailed after a failed transfer", async () => {
+    const held = new Set<string>();
+    let summaryVersion = 0;
+    let attempt = 0;
+    const sentSummaries: string[] = [];
+    const heldAtSummarize: boolean[] = [];
+    const heldAtSend: boolean[] = [];
+    const service = new ThreadEvacuationService({
+      newId: (() => {
+        let n = 0;
+        return () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+      })(),
+      now: () => 1,
+      onUpdate: () => {},
+      hold: ({ threadId }) => {
+        held.add(threadId);
+        return () => {
+          held.delete(threadId);
+        };
+      },
+      summarize: async ({ threadId }) => {
+        heldAtSummarize.push(held.has(threadId));
+        summaryVersion += 1;
+        return { summary: `summary-v${summaryVersion}`, source: "agent", warnings: [] };
+      },
+      send: async (request, options) => {
+        attempt += 1;
+        heldAtSend.push(held.has(request.sourceThreadId));
+        sentSummaries.push(options.summary!.summary);
+        if (attempt === 1) throw new Error("network blip");
+        return {
+          handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+          backend: "codex", threadId: "moved-t0", directoryPath: "/w",
+          sourceArchived: false, sourceLocked: true, warnings: [],
+        };
+      },
+    });
+    const { evacuationId } = service.start({
+      targetInstanceId: "pwr_studio", targetLabel: "Studio", quitWhenDone: false,
+      defaults: { summaryMode: "agent" },
+      threads: [{ backend: "codex", threadId: "t0" }],
+    });
+    for (let index = 0; index < 30 && service.snapshot()?.phase === "running"; index += 1) await Promise.resolve();
+    expect(service.snapshot()?.phase).toBe("partial");
+    expect([...held]).toEqual([]);
+
+    service.retryFailed(evacuationId);
+    for (let index = 0; index < 30 && service.snapshot()?.phase === "running"; index += 1) await Promise.resolve();
+    expect(service.snapshot()?.phase).toBe("done");
+    expect([...held]).toEqual([]);
+    expect(heldAtSummarize).toEqual([false, false]);
+    expect(heldAtSend).toEqual([true, true]);
+    expect(sentSummaries).toEqual(["summary-v1", "summary-v2"]);
   });
 });

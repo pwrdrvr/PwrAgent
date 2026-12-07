@@ -248,4 +248,25 @@ describe("continuation handoff backend", () => {
     await expect(backend.lockMovedThread({ backend: "codex", threadId: "t", continuation })).resolves.toBeUndefined();
     expect(registry.setThreadLock).toHaveBeenCalledTimes(1);
   });
+
+  it("bounds Stop Now on Wait even when interruptTurn fails and the turn stays occupied", async () => {
+    const { backend, registry } = harness({ running: true });
+    const stopNow = new EventTarget();
+    let waitedMs = 0;
+    const defaultWait = registry.waitForThreadTurnsToEnd.getMockImplementation()!;
+    registry.interruptTurn.mockRejectedValueOnce(new Error("backend refused interrupt"));
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (thread: unknown, timeoutMs: number) => {
+      waitedMs += timeoutMs;
+      if (waitedMs === 5_000) stopNow.dispatchEvent(new Event("stop-now"));
+      return await defaultWait(thread, timeoutMs);
+    });
+    const { result, states } = summarize(backend, { runningPolicy: "wait", stopNow });
+    const value = await result;
+    expect(registry.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(registry.startTurn).not.toHaveBeenCalled();
+    expect(value).toMatchObject({ source: "digest", warnings: ["Stopped the running turn and sent a transcript digest."] });
+    expect(states).toEqual(["wait", "digest"]);
+    // 5s initial wait + at most 15s HANDOFF_STOP_GRACE_MS (never an unbounded loop).
+    expect(waitedMs).toBeLessThanOrEqual(25_000);
+  });
 });
