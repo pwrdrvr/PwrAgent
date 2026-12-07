@@ -6,7 +6,7 @@ import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
 import { buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
-import { useSettledAutoFold } from "./useSettledAutoFold";
+import { settledSectionOf, useSettledAutoFold } from "./useSettledAutoFold";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
@@ -895,7 +895,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     settledSection: (key) => {
       const divider = sectionDivider(projectHeaders.current.get(key)?.closest(".directory-row"), "settled");
       if (!divider || sectionDividerExpanded(divider) !== "true") return null;
-      return { divider, first: divider.nextElementSibling, last: divider.parentElement?.lastElementChild ?? null };
+      return settledSectionOf(divider);
     },
     ...(props.openArchiveSettledMenuDirectoryKey !== undefined
       ? { engagedKey: props.openArchiveSettledMenuDirectoryKey }

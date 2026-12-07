@@ -115,6 +115,30 @@ it("folds an open Settled section the user has left out of view, saved like a cl
   }
 });
 
+it("keeps an open Settled section whose rows are in view (Chromium search)", () => {
+  // The real markup puts the divider in its own list item. Reading the rows
+  // as the divider's next sibling found none, so an open section folded
+  // after two minutes while the user was reading it.
+  vi.useFakeTimers();
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const box = (top: number, height: number) => ({ top, bottom: top + height, left: 0, right: 100, width: 100, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    if (this.classList.contains("directory-list")) return box(0, 1_000);
+    if (this.classList.contains("directory-row__header")) return box(0, 24);
+    if (this.matches('.directory-row__thread-divider[data-section="settled"]')) return box(40, 24);
+    return box(100, 20);
+  });
+  try {
+    const { onSetDirectorySettledCollapsed } = renderProject({ settled: 2, settledCollapsed: false });
+    act(() => {
+      vi.advanceTimersByTime(SETTLED_AUTO_FOLD_MS * 3);
+    });
+    expect(onSetDirectorySettledCollapsed).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
 it("keeps Settled reachable while Unpinned is folded", () => {
   const { order } = renderProject({ settled: 2, settledCollapsed: false, directoryThreadsCollapsed: true });
   expect(order()).toEqual(["thread 1", "[unpinned]", "[settled]", "thread 4", "thread 5"]);

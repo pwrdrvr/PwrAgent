@@ -19,7 +19,7 @@ export interface SettledAutoFoldSample {
   key: string;
   /** Any Settled row (not the divider, which sticks) intersects the list's viewport. */
   inView: boolean;
-  /** Focus is inside the section, or its menu is open. */
+  /** Focus or the selected thread is inside the section, or its menu is open. */
   engaged: boolean;
 }
 

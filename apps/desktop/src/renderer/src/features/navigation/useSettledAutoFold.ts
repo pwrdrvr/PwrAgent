@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { topDockReserve } from "./selected-thread-dock-reserve";
 import {
   SETTLED_AUTO_FOLD_SAMPLE_MS,
   SETTLED_AUTO_FOLD_SCROLL_QUIET_MS,
@@ -10,10 +11,20 @@ import {
 export interface SettledSectionElements {
   /** The section's divider. It sticks, so its box says nothing about the rows. */
   divider: HTMLElement;
-  /** The first element after the divider, or null when no row is drawn yet. */
+  /** The first element after the divider's list item, or null when no row is drawn yet. */
   first: Element | null;
   /** The last element of the project's thread list: Settled is its last section. */
   last: Element | null;
+}
+
+/**
+ * The open Settled section a divider heads. The divider sits in its own list
+ * item; the rows are that item's later siblings, through the end of the
+ * project's thread list.
+ */
+export function settledSectionOf(divider: HTMLElement): SettledSectionElements {
+  const item = divider.closest(".directory-row__threads-slot") ?? divider;
+  return { divider, first: item.nextElementSibling, last: item.parentElement?.lastElementChild ?? null };
 }
 
 interface PendingFold {
@@ -64,6 +75,9 @@ export function useSettledAutoFold(params: {
       const now = Date.now();
       const listRect = list.getBoundingClientRect();
       const active = list.ownerDocument.activeElement;
+      // Folding moves the selected row into the folded section's slot, and
+      // a selected row reveals itself when it mounts: the list would scroll.
+      const selected = [...list.querySelectorAll('[aria-current="true"]')];
       const sections = new Map<string, SettledSectionElements>();
       const samples: SettledAutoFoldSample[] = [];
       for (const key of current.openKeys) {
@@ -72,8 +86,10 @@ export function useSettledAutoFold(params: {
         sections.set(key, section);
         samples.push({
           key,
-          inView: sectionInView(section, listRect),
-          engaged: key === current.engagedKey || sectionHolds(section, active),
+          inView: sectionInView(section, list, listRect),
+          engaged: key === current.engagedKey
+            || sectionHolds(section, active)
+            || selected.some((element) => sectionHolds(section, element)),
         });
       }
       // A fold that never rendered must not leave anchoring off.
@@ -85,8 +101,8 @@ export function useSettledAutoFold(params: {
       aloneSince.current = step.aloneSince;
       for (const key of step.fold) {
         const section = sections.get(key)!;
-        const bottom = (section.last ?? section.divider).getBoundingClientRect().bottom;
-        const anchor = bottom <= visibleTop(section, listRect)
+        const bottom = rowsExtent(section)?.bottom ?? section.divider.getBoundingClientRect().bottom;
+        const anchor = bottom <= visibleTop(section, list, listRect)
           ? unstuckSiblingAfter(section.divider.closest(".directory-row"))
           : null;
         if (anchor) {
@@ -151,26 +167,67 @@ function unstuckSiblingAfter(row: Element | null): HTMLElement | null {
 }
 
 /**
- * Where the section's rows can first be seen. Every row lies below the
- * divider, so one stuck at the top (under the project header) hides the rows
+ * Where the section's rows can first be seen. The selected thread's dock
+ * and a project header always cover the top of the list (a project's own
+ * header sticks to the bottom of its row as the row scrolls out). Every row
+ * lies below the divider, so one stuck under the header hides the rows
  * scrolled beneath it, and one stuck at the bottom means none is in view.
  */
-function visibleTop(section: SettledSectionElements, listRect: DOMRect): number {
-  return Math.max(listRect.top, section.divider.getBoundingClientRect().bottom);
+function visibleTop(section: SettledSectionElements, list: HTMLElement, listRect: DOMRect): number {
+  const header = section.divider.closest(".directory-row")
+    ?.querySelector(":scope > .directory-row__header")
+    ?.getBoundingClientRect().height ?? 0;
+  return Math.max(listRect.top + topDockReserve(list) + header, section.divider.getBoundingClientRect().bottom);
 }
 
-function sectionInView(section: SettledSectionElements, listRect: DOMRect): boolean {
-  if (!section.first) return false;
-  const top = section.first.getBoundingClientRect().top;
-  const bottom = (section.last ?? section.first).getBoundingClientRect().bottom;
-  return bottom > visibleTop(section, listRect) && top < listRect.bottom;
+/**
+ * An element's box, or its children's for a `display: contents` list item,
+ * which has none of its own.
+ */
+function boxOf(element: Element): { top: number; bottom: number } | null {
+  const own = element.getBoundingClientRect();
+  if (own.height > 0) return { top: own.top, bottom: own.bottom };
+  if (getComputedStyle(element).display !== "contents") return null;
+  let box: { top: number; bottom: number } | null = null;
+  for (const child of element.children) {
+    const inner = boxOf(child);
+    if (!inner) continue;
+    box = box ? { top: Math.min(box.top, inner.top), bottom: Math.max(box.bottom, inner.bottom) } : inner;
+  }
+  return box;
 }
 
-/** Focus on the divider or on anything drawn after it in the section. */
+/** The span of the section's rows, from the first box drawn to the last. */
+function rowsExtent(section: SettledSectionElements): { top: number; bottom: number } | null {
+  const { first, last } = section;
+  if (!first || !last) return null;
+  let top: number | undefined;
+  for (let element: Element | null = first; element; element = element.nextElementSibling) {
+    top = boxOf(element)?.top;
+    if (top !== undefined || element === last) break;
+  }
+  let bottom: number | undefined;
+  for (let element: Element | null = last; element; element = element.previousElementSibling) {
+    bottom = boxOf(element)?.bottom;
+    if (bottom !== undefined || element === first) break;
+  }
+  return top !== undefined && bottom !== undefined ? { top, bottom } : null;
+}
+
+function sectionInView(section: SettledSectionElements, list: HTMLElement, listRect: DOMRect): boolean {
+  const extent = rowsExtent(section);
+  return extent !== null && extent.bottom > visibleTop(section, list, listRect) && extent.top < listRect.bottom;
+}
+
+/** Focus on the divider or on anything from the first row through the last. */
 function sectionHolds(section: SettledSectionElements, active: Element | null): boolean {
   if (!active) return false;
   if (section.divider.contains(active)) return true;
-  const container = section.divider.parentElement;
-  return Boolean(container?.contains(active))
-    && Boolean(section.divider.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const { first, last } = section;
+  if (!first || !last) return false;
+  const afterFirst = first === active || first.contains(active)
+    || Boolean(first.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const beforeLast = last === active || last.contains(active)
+    || Boolean(last.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING);
+  return afterFirst && beforeLast;
 }
