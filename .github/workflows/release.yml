@@ -319,6 +319,9 @@ jobs:
           node-version: "^24.22.1"
           cache-electron: "true"
 
+      - name: Install Rust targets for the universal MCP stdio relay
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       - name: Prepare release stage
         env:
           RELEASE_TAG: ${{ github.ref_name }}

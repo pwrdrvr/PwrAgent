@@ -1194,7 +1194,7 @@ describe("DesktopBackendRegistry", () => {
   it("publishes settled Codex MCP calls to the voice action stream", async () => {
     const codexClient = voiceClient();
     const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock(),
-      resolveCodexAgentToolsMcp: () => true, threadTitleGenerationService: null });
+      threadTitleGenerationService: null });
     const mcp = new McpClient({ name: "voice-fixture", version: "1.0.0" });
     try {
       const { threadId } = await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd });

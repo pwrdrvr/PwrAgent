@@ -2483,6 +2483,7 @@ export class AcpAgentClient {
           },
         });
       } catch (error) {
+        mcpRegistration.releaseSessionRegistration?.();
         await this.options.transport.request("session/close", { sessionId }, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)
           .catch((closeError: unknown) => acpClientLog.warn("Could not close an unbound Antigravity session", {
             sessionId, error: closeError instanceof Error ? closeError.message : String(closeError),
