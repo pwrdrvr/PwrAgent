@@ -66,6 +66,8 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   enrichArchiveCleanupThreads: "primary",
   enrichThreadDirectories: "primary",
   listSkills: "primary",
+  readMcpApp: "thread",
+  callMcpAppTool: "thread",
   listMcpServers: "thread",
   reloadMcpConfig: "all",
   startMcpServerOAuthLogin: "thread",

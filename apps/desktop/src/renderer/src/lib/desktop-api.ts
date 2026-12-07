@@ -286,6 +286,9 @@ import type {
   LatestCodexConfigWarningResponse,
   ListCodexMcpServersRequest,
   ListCodexMcpServersResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   ReloadCodexMcpServersResponse,
@@ -1557,6 +1560,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   compactThread?: (
     request: CompactThreadRequest
   ) => Promise<CompactThreadResponse>;
+  readMcpApp?: (request: ReadMcpAppRequest) => Promise<ReadMcpAppResponse>;
+  callMcpAppTool?: (request: CallMcpAppToolRequest) => Promise<unknown>;
   listThreadMcpServers?: (
     request: ListThreadMcpServersRequest,
   ) => Promise<ListThreadMcpServersResponse>;

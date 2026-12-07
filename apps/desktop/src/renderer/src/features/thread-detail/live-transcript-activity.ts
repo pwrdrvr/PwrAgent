@@ -1,4 +1,5 @@
 import { canHaveCommandActions, firstReplayDetailId } from "../../lib/activity-detail-match";
+import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { isThreadOutputFile, mergeOutputFiles } from "./thread-output-files";
 import {
@@ -836,6 +837,7 @@ export function buildLiveToolDetails(
           : itemType === "dynamictoolcall" && !usesDedicatedArtifactRow
             ? buildLiveDynamicToolCommandDetail(item, toolName, elapsedMs)
         : undefined;
+  const mcpAppResourceUri = codexMcpAppResourceUri(item);
   const browserUse =
     itemType === "mcptoolcall"
       ? extractCodexBrowserUseDetail(item)
@@ -876,6 +878,7 @@ export function buildLiveToolDetails(
       ...(outputFiles?.length ? { outputFiles } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(commandDetail ? { command: commandDetail } : {}),
+      ...(mcpAppResourceUri ? { mcpAppResourceUri } : {}),
       ...(browserUse ? { browserUse } : {}),
       status,
     },
