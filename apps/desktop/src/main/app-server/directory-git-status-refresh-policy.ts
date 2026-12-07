@@ -1,8 +1,9 @@
-import type { NavigationDirectorySummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectoryGitStatus, NavigationDirectorySummary } from "@pwragent/shared/contracts/navigation";
 
 type DirectoryGitStatusCacheEntryLike = {
   directoryUpdatedAt?: number;
   fetchedAt: number;
+  gitStatus?: Pick<NavigationDirectoryGitStatus, "syncState">;
 };
 
 /**
@@ -22,7 +23,10 @@ export function isFreshDirectoryGitStatusCacheEntry(
   entry: DirectoryGitStatusCacheEntryLike,
   now = Date.now(),
 ): boolean {
-  return now - entry.fetchedAt < DIRECTORY_GIT_STATUS_CACHE_MAX_AGE_MS;
+  const maxAge = entry.gitStatus?.syncState === "status-unavailable"
+    ? DIRECTORY_GIT_STATUS_FORCE_COALESCE_WINDOW_MS
+    : DIRECTORY_GIT_STATUS_CACHE_MAX_AGE_MS;
+  return now - entry.fetchedAt < maxAge;
 }
 
 export function selectStaleDirectoryGitStatusKeys(params: {

@@ -1765,6 +1765,39 @@ it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mou
   expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(1);
 });
 
+it("retries an inconclusive sidebar checkout proof on the next demand after the backoff", async () => {
+  const { registry } = createSource();
+  const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 1,
+    url: "https://github.com/fixture/project/pull/1", state: "passing", linkedDirectoryPaths: ["/fixture"] };
+  let validations = 0;
+  registry.canonicalizeNavigationPullRequests = async (rows, demand, checkout) => {
+    if (checkout === false) return rows;
+    if (++validations === 1) {
+      demand?.onInconclusive?.();
+      return rows;
+    }
+    return [];
+  };
+  const now = Date.now();
+  using clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const page = navigationPullRequestProjection({ kind: "directory", registry, backgroundValidation: true });
+  const read = () => page.verify([[pr]]);
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await read();
+  await settle();
+  expect(await read()).toEqual([[pr]]);
+  clock.mockReturnValue(now + 2_999);
+  expect(await read()).toEqual([[pr]]);
+  await settle();
+  expect(validations).toBe(1);
+
+  clock.mockReturnValue(now + 3_000);
+  await read();
+  await settle();
+  expect(await read()).toEqual([[]]);
+  expect(validations).toBe(2);
+});
+
 it.each([0, 1])("notifies both rows when row %i revalidates a shared checkout verdict", async (initiator) => {
   const { registry } = createSource();
   const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 1,

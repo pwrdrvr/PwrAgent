@@ -325,6 +325,7 @@ type SidebarPrCache = {
 };
 const sidebarPrValidations = new WeakMap<DesktopBackendRegistry, SidebarPrCache>();
 const SIDEBAR_PR_VALIDATION_REUSE_MS = 60_000;
+const SIDEBAR_PR_VALIDATION_RETRY_MS = 3_000;
 const MAX_SIDEBAR_PR_VALIDATIONS = 256;
 
 const MAX_SIDEBAR_PR_STATUSES = 1024;
@@ -468,7 +469,12 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
   if (stillCached && !entry.pending && entry.epoch === epoch) {
     entry.pending = true;
     setImmediate(() => {
-      const demand = { priority: () => PR_METADATA_PRIORITY.background, signal: AbortSignal.timeout(30_000) };
+      let inconclusive = false;
+      const demand = {
+        priority: () => PR_METADATA_PRIORITY.background,
+        signal: AbortSignal.timeout(30_000),
+        onInconclusive: () => { inconclusive = true; },
+      };
       void (async () => {
         const rows = canonical ?? await registry.canonicalizeNavigationPullRequests(prs, demand, false);
         const binding = JSON.stringify(bindings ?? rows.map(checkoutBinding));
@@ -477,8 +483,9 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
         const verified = proof ? rows.filter((pr) => proof.admitted.has(checkoutBinding(pr)))
           : await registry.canonicalizeNavigationPullRequests(rows, demand);
         if (entry.epoch !== epoch) { publishSidebarEnrichment(registry, entry.dependentRows ?? undefined); return; }
-        entry.expiresAt = proof?.expiresAt ?? Date.now() + SIDEBAR_PR_VALIDATION_REUSE_MS;
-        if (!proof) {
+        entry.expiresAt = proof?.expiresAt ?? Date.now() + (inconclusive
+          ? SIDEBAR_PR_VALIDATION_RETRY_MS : SIDEBAR_PR_VALIDATION_REUSE_MS);
+        if (!proof && !inconclusive) {
           if (!cache.checkouts.has(binding) && cache.checkouts.size >= MAX_SIDEBAR_PR_VALIDATIONS) {
             cache.checkouts.delete(cache.checkouts.keys().next().value!);
           }

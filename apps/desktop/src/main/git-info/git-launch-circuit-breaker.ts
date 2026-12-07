@@ -416,6 +416,18 @@ export class GitLaunchCircuitBreaker {
     }
   }
 
+  /** Read-only metadata queues before the hard circuit. Background work leaves
+   * capacity for selected reads and other callers. Count all actual starts. */
+  metadataReadDelayMs(selected = false): number {
+    const now = this.now();
+    this.maybeCloseExpired(now);
+    if (this.openUntil > now) return Math.ceil(this.openUntil - now);
+    this.prune(now);
+    const limit = selected ? this.maxLaunches : Math.max(1, Math.floor(this.maxLaunches * 3 / 4));
+    if (this.activeLaunchCount() < limit) return 0;
+    return Math.max(1, Math.ceil(this.launches[this.launches.length - limit]!.at + this.windowMs - now));
+  }
+
   /**
    * Admit a Git subprocess launch right before spawning. Records the launch in
    * the rolling window or trips the circuit breaker open and throws

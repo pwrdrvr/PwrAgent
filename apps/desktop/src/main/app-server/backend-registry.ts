@@ -8736,7 +8736,7 @@ export class DesktopBackendRegistry {
   });
 
   async readSelectedWorkspaceGitStatus(path: string): Promise<NavigationDirectoryGitStatus | undefined> {
-    return this.gitDirectoryService.readDirectoryStatus({ path });
+    return this.gitDirectoryService.readDirectoryStatus({ path }, { selected: true });
   }
 
   /**
@@ -19917,6 +19917,7 @@ export class DesktopBackendRegistry {
 
   close(): Promise<void> {
     this.shutdownRequested = true;
+    this.gitDirectoryService.closeStatusReads();
     this.codexProviderCatalogRetry.close();
     this.threadDirectoryService.cancelLaunchpadCreations();
     this.clearRestartGateTimers();

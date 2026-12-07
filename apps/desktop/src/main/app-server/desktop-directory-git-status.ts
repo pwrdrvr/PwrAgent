@@ -63,7 +63,7 @@ export class DesktopDirectoryGitStatus {
     string,
     DirectoryGitStatusCacheEntry
   >();
-  private directoryGitStatusCacheLoaded = false;
+  private directoryGitStatusCacheLoad?: Promise<void>;
   private automaticDirectoryGitStatusRefreshesStarted = 0;
   private readonly pendingDirectoryGitStatusRefreshes = new Map<string, Promise<void>>();
   private readonly pendingDirectoryGitStatusKeys = new Set<string>();
@@ -126,14 +126,21 @@ export class DesktopDirectoryGitStatus {
   }
 
   async loadDirectoryGitStatusCache(): Promise<void> {
-    if (this.directoryGitStatusCacheLoaded) {
-      return;
-    }
-    this.directoryGitStatusCacheLoaded = true;
-
-    const entries = await this.ports.getOverlayStore().readDirectoryGitStatusCache();
-    for (const entry of Object.values(entries)) {
-      this.directoryGitStatusByKey.set(entry.directoryKey, entry);
+    const load = this.directoryGitStatusCacheLoad ??= Promise.resolve().then(async () => {
+      const entries = await this.ports.getOverlayStore().readDirectoryGitStatusCache();
+      if (this.directoryGitStatusCacheLoad !== load) return;
+      for (const entry of Object.values(entries)) {
+        // A live sample can finish while SQLite is loading the persisted rows.
+        if (!this.directoryGitStatusByKey.has(entry.directoryKey)) {
+          this.directoryGitStatusByKey.set(entry.directoryKey, entry);
+        }
+      }
+    });
+    try {
+      await load;
+    } catch (error) {
+      if (this.directoryGitStatusCacheLoad === load) this.directoryGitStatusCacheLoad = undefined;
+      throw error;
     }
   }
 
@@ -143,9 +150,7 @@ export class DesktopDirectoryGitStatus {
     force?: boolean;
     requestKey: string;
   }): number {
-    const directories = this.selectDirectoryGitStatusRefreshCandidates(params).filter(
-      (directory) => !this.pendingDirectoryGitStatusKeys.has(directory.key),
-    );
+    const directories = this.selectDirectoryGitStatusRefreshCandidates(params);
     if (directories.length === 0) {
       return 0;
     }
@@ -200,7 +205,7 @@ export class DesktopDirectoryGitStatus {
     force?: boolean;
   }): DirectoryGitRefreshTarget[] {
     const candidates = params.directories.filter((directory) => {
-      if (!directory.path?.trim()) {
+      if (!directory.path?.trim() || this.pendingDirectoryGitStatusKeys.has(directory.key)) {
         return false;
       }
       const cached = this.directoryGitStatusByKey.get(directory.key);
@@ -273,7 +278,7 @@ export class DesktopDirectoryGitStatus {
     };
 
     try {
-      for await (const entry of this.ports.readDirectoryStatusEntries([statusDirectory])) {
+      for await (const entry of this.ports.readDirectoryStatusEntries([statusDirectory], { selected: true })) {
         const fetchedAt = Date.now();
         // Non-Git workspaces have no status; the reader reports actual probe
         // failures as status-unavailable. An explicit source path is used for
@@ -428,7 +433,7 @@ export class DesktopDirectoryGitStatus {
     this.pendingDirectoryGitStatusRefreshes.clear();
     this.pendingDirectoryGitStatusKeys.clear();
     this.directoryGitStatusByKey.clear();
-    this.directoryGitStatusCacheLoaded = false;
+    this.directoryGitStatusCacheLoad = undefined;
     this.automaticDirectoryGitStatusRefreshesStarted = 0;
   }
 }

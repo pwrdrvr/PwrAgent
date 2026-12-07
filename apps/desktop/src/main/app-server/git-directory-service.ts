@@ -137,13 +137,9 @@ function emptyUnlessGitCircuitOpen(error: unknown): string {
   return "";
 }
 
-function gitSyncProbeFallback(error: unknown) {
-  return isGitLaunchCircuitOpenError(error) ? error : "";
-}
-
 const DIRECTORY_GIT_EXECUTABLE_CHANGED = new Error("Git executable changed before the directory status read");
 
-async function readBundledDirectoryHead(cwd: string, env = process.env) {
+async function readBundledDirectoryHead(cwd: string, env: NodeJS.ProcessEnv, metadataRead: { signal: AbortSignal; selected: () => boolean }) {
   const preference = gitCommandPreference(env);
   if (preference ? !isPackagedBundledGit(preference) : getSelectedManagedGit()) return undefined;
   const bundled = bundledGitExecutable();
@@ -154,6 +150,7 @@ async function readBundledDirectoryHead(cwd: string, env = process.env) {
     ], {
       env,
       purpose: "directory-status",
+      metadataRead,
       beforeSpawn(executable) {
         if (executable !== bundled) throw DIRECTORY_GIT_EXECUTABLE_CHANGED;
       },
@@ -1042,6 +1039,7 @@ type GitDirectoryServiceOptions = {
 
 export class GitDirectoryService {
   private readonly statusCache: GitReadCache<NavigationDirectoryGitStatus | undefined>;
+  private readonly directoryStatusLifetime = new AbortController();
   private readonly branchInventoryCache = new Map<string, CachedBranchInventory>();
   private readonly commonGitDirByCwd = new Map<string, string>();
   // Git worktree commands update the shared common Git directory. Git for
@@ -1122,6 +1120,7 @@ export class GitDirectoryService {
     directory: Pick<NavigationDirectorySummary, "path">,
     request: GitReadRequest = {},
   ): Promise<NavigationDirectoryGitStatus | undefined> {
+    this.directoryStatusLifetime.signal.throwIfAborted();
     const cwd = directory.path?.trim() ? path.resolve(directory.path.trim()) : undefined;
     if (!cwd) {
       return undefined;
@@ -1129,14 +1128,28 @@ export class GitDirectoryService {
 
     return this.statusCache.read(cwd, async ({ userRefresh }) => {
       try {
-        return await this.loadDirectoryStatus(cwd, userRefresh);
+        const status = await this.loadDirectoryStatus(cwd, userRefresh, request.selected === true);
+        this.directoryStatusLifetime.signal.throwIfAborted();
+        return status;
       } catch (error) {
+        this.directoryStatusLifetime.signal.throwIfAborted();
         return {
           syncState: "status-unavailable",
           statusUnavailableReason: error instanceof Error ? error.message : String(error),
         };
       }
     }, request);
+  }
+
+  closeStatusReads(): void {
+    this.directoryStatusLifetime.abort();
+  }
+
+  private statusGitRunner(selected: boolean): GitCommandRunner {
+    if (this.runGitCommand !== defaultRunGit) return this.runGitCommand;
+    const metadataRead = { signal: this.directoryStatusLifetime.signal, selected: () => selected };
+    return async (cwd, args, env) =>
+      (await runGitCommand(cwd, args, { env, purpose: "directory-status", metadataRead })).stdout.trim();
   }
 
   invalidateDirectoryStatus(directoryPath?: string): void {
@@ -1157,10 +1170,13 @@ export class GitDirectoryService {
   private async loadDirectoryStatus(
     cwd: string,
     userRefresh: boolean,
+    selected: boolean,
   ): Promise<NavigationDirectoryGitStatus | undefined> {
-    const runGit = this.runGitCommand;
+    const runGit = this.statusGitRunner(selected);
     const gitEnv = this.gitEnv;
-    const observation = runGit === defaultRunGit ? await readBundledDirectoryHead(cwd, gitEnv) : undefined;
+    const observation = this.runGitCommand === defaultRunGit
+      ? await readBundledDirectoryHead(cwd, gitEnv ?? process.env,
+        { signal: this.directoryStatusLifetime.signal, selected: () => selected }) : undefined;
     if (observation === null) return undefined;
     const repoRoot = observation?.repoRoot ?? await readGitRoot(cwd, runGit, gitEnv);
     if (!repoRoot) {
@@ -1185,7 +1201,7 @@ export class GitDirectoryService {
       rawRemoteUrls,
     ] = await Promise.all([
       head?.branch ?? runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"], gitEnv).catch(emptyUnlessGitCircuitOpen),
-      this.readBranchInventory({ commonGitDir, repoRoot, userRefresh }),
+      this.readBranchInventory({ commonGitDir, repoRoot, userRefresh, runGit }),
       runGit(
         repoRoot,
         [
@@ -1294,30 +1310,36 @@ export class GitDirectoryService {
     };
     if (!currentBranch) return { ...directoryStatus, syncState: "untracked" };
 
-    const upstreamBranch = await runGit(
-      repoRoot,
-      ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-      gitEnv,
-    ).catch(gitSyncProbeFallback);
-    if (typeof upstreamBranch !== "string") {
-      return { ...directoryStatus, syncState: "status-unavailable", statusUnavailableReason: upstreamBranch.message };
+    let upstreamBranch: string;
+    try {
+      upstreamBranch = await runGit(repoRoot,
+        ["rev-parse", "--verify", "--quiet", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], gitEnv);
+    } catch (error) {
+      const result = error as { code?: number; status?: number; signal?: string; killed?: boolean; stdout?: string; stderr?: string };
+      // Quiet verification exits 1 without output when there is no upstream ref.
+      if ((result?.code ?? result?.status) === 1 && !result?.killed && !result?.signal
+        && result?.stdout === "" && result.stderr === "") {
+        return { ...directoryStatus, syncState: "untracked" };
+      }
+      return { ...directoryStatus, syncState: "status-unavailable",
+        statusUnavailableReason: error instanceof Error ? error.message : String(error) };
     }
     if (!upstreamBranch) return { ...directoryStatus, syncState: "untracked" };
 
     const trackedStatus = { ...directoryStatus, upstreamBranch };
-    const counts = await runGit(
-      cwd,
-      ["rev-list", "--left-right", "--count", `HEAD...${upstreamBranch}`],
-      gitEnv,
-    ).catch(gitSyncProbeFallback);
-    if (typeof counts !== "string") {
-      return { ...trackedStatus, syncState: "status-unavailable", statusUnavailableReason: counts.message };
+    let counts: string;
+    try {
+      counts = await runGit(cwd, ["rev-list", "--left-right", "--count", `HEAD...${upstreamBranch}`], gitEnv);
+    } catch (error) {
+      return { ...trackedStatus, syncState: "status-unavailable",
+        statusUnavailableReason: error instanceof Error ? error.message : String(error) };
     }
-    const [aheadValue, behindValue] = counts
-      .split(/\s+/)
-      .map((value) => Number.parseInt(value, 10));
-    const ahead = Number.isFinite(aheadValue) ? aheadValue : 0;
-    const behind = Number.isFinite(behindValue) ? behindValue : 0;
+    const match = /^(\d+)[ \t]+(\d+)$/.exec(counts.trim());
+    const ahead = Number(match?.[1]);
+    const behind = Number(match?.[2]);
+    if (!Number.isSafeInteger(ahead) || !Number.isSafeInteger(behind)) {
+      return { ...trackedStatus, syncState: "status-unavailable", statusUnavailableReason: "Git returned an incomplete ahead/behind count." };
+    }
     const syncState =
       ahead > 0 && behind > 0
         ? "diverged"
@@ -1339,6 +1361,7 @@ export class GitDirectoryService {
     commonGitDir: string;
     repoRoot: string;
     userRefresh: boolean;
+    runGit: GitCommandRunner;
   }): Promise<BranchInventory> {
     const cached = this.branchInventoryCache.get(params.commonGitDir);
     const now = Date.now();
@@ -1350,7 +1373,7 @@ export class GitDirectoryService {
       return cached.inventory;
     }
 
-    const inFlight = this.loadBranchInventory(params.repoRoot)
+    const inFlight = this.loadBranchInventory(params.repoRoot, params.runGit)
       .then((inventory) => {
         this.branchInventoryCache.set(params.commonGitDir, {
           expiresAt: Date.now() + this.cacheTtlMs,
@@ -1381,8 +1404,7 @@ export class GitDirectoryService {
     return await inFlight;
   }
 
-  private async loadBranchInventory(repoRoot: string): Promise<BranchInventory> {
-    const runGit = this.runGitCommand;
+  private async loadBranchInventory(repoRoot: string, runGit: GitCommandRunner): Promise<BranchInventory> {
     const gitEnv = this.gitEnv;
     const [
       branchesOutput,

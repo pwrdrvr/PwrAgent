@@ -1,5 +1,6 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import os from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
 import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
@@ -44,20 +45,45 @@ type GitCommandOptions = {
   sidebarObservation?: SidebarCheckoutObservation;
   checkDemand?: () => void;
   checkoutWaitChanged?: (waiting: boolean) => void;
+  metadataRead?: { signal?: AbortSignal; selected?: () => boolean; requeue?: boolean };
+  onAdmitted?: () => void;
 };
+
+export const GIT_METADATA_CAPACITY_CHANGED = Symbol("Git metadata capacity changed");
 
 export async function runGitCommand(
   cwd: string, args: string[], options: GitCommandOptions = {}, schedule?: ScheduleGit,
 ): Promise<GitOutput> {
-  gitLaunchCircuitBreaker.throwIfOpen({
+  if (!options.metadataRead) gitLaunchCircuitBreaker.throwIfOpen({
     cwd,
     args,
     purpose: options.purpose,
     stackCheckoutSource: options.stackCheckoutSource,
   });
-  const launch = (started?: () => void) => {
+  const launch = async (started?: () => void) => {
     const run = () => launchGitCommand(cwd, args, options, started);
-    return schedule ? schedule(run) : run();
+    if (options.metadataRead?.requeue) return await run();
+    for (;;) {
+      // Scheduled PR metadata waits in its own priority queue. A capacity
+      // change during executable resolution returns its process slot first.
+      if (options.metadataRead && !schedule) {
+        const delay = gitLaunchCircuitBreaker.metadataReadDelayMs(options.metadataRead.selected?.());
+        if (delay) {
+          try {
+            await sleep(delay, undefined, { signal: options.metadataRead.signal });
+          } catch (error) {
+            options.metadataRead.signal?.throwIfAborted();
+            throw error;
+          }
+          continue;
+        }
+      }
+      try {
+        return await (schedule ? schedule(run) : run());
+      } catch (error) {
+        if (error !== GIT_METADATA_CAPACITY_CHANGED) throw error;
+      }
+    }
   };
   if (options.purpose === "stack-checkout" && options.stackCheckoutSource === "sidebar") {
     return await sidebarCheckoutLaunchBudget.run(
@@ -74,11 +100,19 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
   });
   options.signal?.throwIfAborted();
   const git = await resolveGitExecutable(options.env ?? process.env);
+  options.metadataRead?.signal?.throwIfAborted();
+  if (options.metadataRead && gitLaunchCircuitBreaker.metadataReadDelayMs(options.metadataRead.selected?.())) {
+    throw GIT_METADATA_CAPACITY_CHANGED;
+  }
   // Admission must survive the executable resolver's asynchronous boundary.
   const admission = options.beforeSpawn?.(git, env);
   if (admission) await admission;
   options.checkDemand?.();
   options.signal?.throwIfAborted();
+  options.metadataRead?.signal?.throwIfAborted();
+  if (options.metadataRead && gitLaunchCircuitBreaker.metadataReadDelayMs(options.metadataRead.selected?.())) {
+    throw GIT_METADATA_CAPACITY_CHANGED;
+  }
   gitLaunchCircuitBreaker.admit({
     cwd,
     args,
@@ -108,6 +142,7 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
   const finishDiagnostic = gitSubprocessDiagnostics.startGit(cwd, args, options.purpose, options.stackCheckoutSource);
   let failed = true;
   try {
+    options.onAdmitted?.();
     if (options.ownProcessTree) {
       const result = await runOwnedTextCommand({
         jobName: "Git",

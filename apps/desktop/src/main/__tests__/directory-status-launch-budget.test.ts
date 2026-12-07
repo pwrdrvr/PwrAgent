@@ -118,6 +118,41 @@ it.skipIf(process.platform === "win32").each([
   expect(breaker.status().windowLaunches).toBeGreaterThan(0);
 });
 
+it.skipIf(process.platform === "win32").each(["timeout", "incomplete output"])(
+  "keeps sync unknown when the commit comparison ends with %s", async (failure) => {
+    const directory = await trackedWorktree();
+    const service = new GitDirectoryService({
+      runGit: async (cwd, args, env) => {
+        if (!args.includes("--left-right")) return await runBundledGit(cwd, args, env);
+        if (failure === "timeout") throw Object.assign(new Error("fixture timed out"), { killed: true });
+        return "1";
+      },
+    });
+    const result = await service.readDirectoryStatus(directory);
+    expect(result).toMatchObject({ currentBranch: "topic", upstreamBranch: "origin/main", syncState: "status-unavailable" });
+    expect(result?.ahead).toBeUndefined();
+    expect(result?.behind).toBeUndefined();
+  },
+);
+
+it.skipIf(process.platform === "win32")("distinguishes a failed upstream read from a checkout without an upstream", async () => {
+  const directory = await trackedWorktree();
+  const service = new GitDirectoryService({
+    cacheTtlMs: 0,
+    runGit: async (cwd, args, env) => {
+      if (args.includes("@{upstream}")) throw Object.assign(new Error("upstream timed out"), { killed: true });
+      return await runBundledGit(cwd, args, env);
+    },
+  });
+  await expect(service.readDirectoryStatus(directory)).resolves.toMatchObject({
+    currentBranch: "topic", syncState: "status-unavailable", statusUnavailableReason: "upstream timed out",
+  });
+  await runBundledGit(directory.path, ["branch", "--unset-upstream"]);
+  await expect(new GitDirectoryService().readDirectoryStatus(directory)).resolves.toMatchObject({
+    currentBranch: "topic", syncState: "untracked",
+  });
+});
+
 it.skipIf(process.platform === "win32").each([
   { pathKind: "worktree", checkoutPath: "directory\n/checkout", adminPath: "admin" },
   { pathKind: "Git directory", checkoutPath: "checkout", adminPath: "admin\ntrue" },

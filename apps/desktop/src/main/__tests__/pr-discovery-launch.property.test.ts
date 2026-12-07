@@ -29,7 +29,9 @@ async function expectQueuedProbePerCheckout(groupSizes: number[]): Promise<void>
       await finishRemotes.promise;
       return { stdout: remotes.join("\n"), stderr: "" };
     }
-    if (args[0] === "symbolic-ref") throw new Error("Remote HEAD is absent");
+    if (args[0] === "symbolic-ref") {
+      throw Object.assign(new Error("Remote HEAD is absent"), { code: 1, stdout: "", stderr: "" });
+    }
     return { stdout: args[2] === "refs/heads/main" ? "refs/heads/main\n" : "", stderr: "" };
   });
   const lookups = Promise.all(requests.map(resolvePrLookupBranches));
