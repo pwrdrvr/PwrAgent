@@ -74,10 +74,12 @@ export function createProjectForgeLinksStore(options: {
       const entry = entries.get(directoryKey);
       if (entry?.pending) return;
       if (entry && now() - entry.requestedAt < PROJECT_FORGE_LINKS_REFRESH_MS) return;
+      // Stamped before the call: the window runs from when the card asked.
+      const requestedAt = now();
       const request = options.read(directoryKey);
       if (!request) return;
       const current: Entry = entry ?? { requestedAt: 0, pending: false };
-      current.requestedAt = now();
+      current.requestedAt = requestedAt;
       current.pending = true;
       entries.set(directoryKey, current);
       void request.then(

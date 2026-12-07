@@ -269,12 +269,16 @@ export function createProjectForgeLinksReader(ports: ProjectForgeLinksPorts): Pr
     if (entry?.links && now() - entry.checkedAt < PROJECT_FORGE_LINKS_MIN_INTERVAL_MS) {
       return Promise.resolve(entry.links);
     }
+    // The interval runs from when a lookup starts. Dating it from when Git
+    // and the forge answered would stretch the renderer's own 30 s window,
+    // so a card asking again after 30 s got the cache for a further 30 s.
+    const startedAt = now();
     const pending = lookup(cwd, entry !== undefined).then(
       (links) => links,
       // An unreadable checkout keeps what it last showed.
       () => entry?.links ?? [],
     ).then((links) => {
-      remember(projects, cwd, { links, checkedAt: now() }, MAX_CACHED_PROJECTS);
+      remember(projects, cwd, { links, checkedAt: startedAt }, MAX_CACHED_PROJECTS);
       return links;
     });
     remember(projects, cwd, { links: entry?.links, checkedAt: entry?.checkedAt ?? 0, pending }, MAX_CACHED_PROJECTS);

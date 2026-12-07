@@ -57,13 +57,13 @@ it("links a fork and its upstream, and opens the one clicked", async () => {
   expect(onDone).toHaveBeenCalled();
 });
 
-it("reads nothing where the window cannot open forge links", async () => {
+it("reads nothing in a window that fronts another machine", async () => {
   const read = vi.fn(async () => response);
   (window as Window & { pwragent?: unknown }).pwragent = { readProjectForgeLinks: read };
   render(
     <ProjectHeaderCard
       directory={{ ...directory, key: "directory:/other" } as NavigationDirectoryView}
-      options={options()}
+      options={options({ remoteMachineLabel: "Build Box" })}
       onDone={vi.fn()}
     />,
   );

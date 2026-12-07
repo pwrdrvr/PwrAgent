@@ -54,6 +54,25 @@ describe("project forge links store", () => {
     expect(h.reads()).toBe(2);
   });
 
+  it("sends one request per project however often cards open in a window", async () => {
+    // Scaling audit: a sweep across projects costs one IPC each, not one per hover.
+    let reads = 0;
+    let now = 0;
+    const store = createProjectForgeLinksStore({
+      now: () => now,
+      read: async () => {
+        reads++;
+        return { status: "ready", links: [fork] };
+      },
+    });
+    for (let hover = 0; hover < 40; hover++) {
+      store.refresh(`p${hover % 8}`);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      now += 100;
+    }
+    expect(reads).toBe(8);
+  });
+
   it("changes the card only when the links change", async () => {
     const h = harness();
     h.answers.push({ status: "ready", links: [fork] }, { status: "ready", links: [{ ...fork }] });

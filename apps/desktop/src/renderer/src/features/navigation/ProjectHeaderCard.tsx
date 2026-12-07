@@ -12,6 +12,7 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import type { ProjectForgeLink } from "@pwragent/shared/contracts/project-forge-links";
 import { CopyIcon, FolderIcon, GitHubIcon, GitLabIcon, NewThreadIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
+import { openExternalUrl } from "../../lib/open-external-url";
 import {
   type BridgedHoverCard,
   cardIsBesideSidebar,
@@ -44,9 +45,9 @@ export type ProjectHeaderCardOptions = {
   revealLabel?: string;
   onReveal?: (path: string, label: string) => void;
   /**
-   * Opens a forge page. Present only where this window can read the
-   * project's own checkout; the card then links its repository and, for a
-   * fork, its upstream.
+   * Opens a forge page; the OS browser by default. The card links the
+   * project's repository and, for a fork, its upstream, except in a window
+   * that fronts another machine, whose checkout and remotes are not here.
    */
   onOpenForgeLink?: (url: string) => void;
   onStartLocal: (directory: NavigationDirectoryView) => void;
@@ -256,9 +257,10 @@ export function ProjectHeaderCard(props: {
     : { peers: [], more: false };
   const showMore = more && Boolean(options.onOtherMachines);
   const canReveal = Boolean(path && options.revealLabel && options.onReveal);
-  const forgeLinks = useProjectForgeLinks(
-    path && options.onOpenForgeLink ? directory.key : undefined,
-  );
+  const openForgeLink = options.remoteMachineLabel
+    ? undefined
+    : options.onOpenForgeLink ?? openExternalUrl;
+  const forgeLinks = useProjectForgeLinks(path && openForgeLink ? directory.key : undefined);
   // Links that arrive or change after the card is up change its height.
   const shownForgeLinks = useRef(forgeLinks);
   const onContentResizeRef = useRef(props.onContentResize);
@@ -335,12 +337,12 @@ export function ProjectHeaderCard(props: {
           </button>
         </div>
       ) : null}
-      {forgeLinks && forgeLinks.length > 0 && options.onOpenForgeLink ? (
+      {forgeLinks && forgeLinks.length > 0 && openForgeLink ? (
         <ProjectForgeLinks
           links={forgeLinks}
           onOpen={(url) => {
             onDone();
-            options.onOpenForgeLink?.(url);
+            openForgeLink(url);
           }}
         />
       ) : null}

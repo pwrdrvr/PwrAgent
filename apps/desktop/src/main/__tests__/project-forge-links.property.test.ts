@@ -292,6 +292,18 @@ describe("createProjectForgeLinksReader", () => {
     expect(reads).toBe(3);
   });
 
+  it("asks the forge once per repository however many worktrees share it", async () => {
+    // Scaling audit: forge reads stay at one per repository as worktrees grow.
+    const shared = [remote("origin", "alice/app"), remote("upstream", "acme/app"), remote("bob", "bob/app")];
+    const counts = { git: 0, forge: 0 };
+    const read = createProjectForgeLinksReader({
+      readRemotes: async () => { counts.git++; return shared; },
+      readRepository: async (repository) => { counts.forge++; return { full_name: `${repository.owner}/${repository.repo}` }; },
+    });
+    await Promise.all(Array.from({ length: 8 }, (_, index) => read(`/worktree-${index}`)));
+    expect(counts).toEqual({ git: 8, forge: 3 });
+  });
+
   it("asks the forge about a bounded number of remotes, origin and upstream first", async () => {
     const many = ["fork", "a", "b", "c", "upstream", "origin"].map((name, index) => remote(name, `owner${index}/app`));
     const asked: string[] = [];
