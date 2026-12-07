@@ -10896,7 +10896,7 @@ function useComposerController(props: ComposerProps) {
    * the same hydration a restored draft uses, so a `$skill` saved in one
    * worktree finds the same skill in another by name. Nothing is sent.
    */
-  const applySavedPrompt = (body: string): void => {
+  const applySavedPrompt = (body: string, hasFields: boolean): void => {
     if (!inputRef.current) return;
     const selectionStart = Math.min(inputRef.current.selectionStart ?? draft.length, draft.length);
     const selectionEnd = Math.min(inputRef.current.selectionEnd ?? selectionStart, draft.length);
@@ -10913,9 +10913,10 @@ function useComposerController(props: ComposerProps) {
     const canonicalNext = `${body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
     const hydrated = hydrateComposerDraft(canonicalNext, props.skills, threadLinks, pullRequestLinks);
     const caret = hydrated.draft.length - after.length;
-    // The prompt's first {{field}} is selected, so typing fills it in.
-    const field = firstPromptField(hydrated.draft, 0, caret);
-    if (field) slashPicker.fields.begin();
+    // A saved prompt's first {{field}} is selected, so typing fills it in.
+    // A recent message is what was sent; its braces are text.
+    const field = hasFields ? firstPromptField(hydrated.draft, 0, caret) : undefined;
+    slashPicker.fields.picked(field !== undefined);
     pendingProgrammaticComposerChangeRef.current = {
       expectedDraft: hydrated.draft,
       expectedSkillTokensSignature: getComposerSkillTokensSignature(hydrated.skillTokens),
@@ -10947,7 +10948,7 @@ function useComposerController(props: ComposerProps) {
     }
 
     if (command.promptBody !== undefined) {
-      applySavedPrompt(command.promptBody);
+      applySavedPrompt(command.promptBody, command.savedPrompt !== undefined);
       return;
     }
 
