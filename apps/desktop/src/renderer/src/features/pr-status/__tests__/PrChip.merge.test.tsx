@@ -12,6 +12,9 @@ import type {
   ThreadDependency,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { ThreadLinkProvider } from "../../../lib/thread-links";
+import { AppNoticeToast, type AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
+import { ThreadChip } from "../../thread-detail/ThreadChip";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { PrChip } from "../PrChip";
 import { PullRequestMergeProvider, useThreadPullRequestMerge, type PullRequestMergeService } from "../pull-request-merge-context";
@@ -385,10 +388,14 @@ describe("PullRequestMergeProvider", () => {
     expect(showNotice.mock.lastCall?.[0].threadLink).toMatchObject({ threadId: "thread-a", instanceId: "peer-a" });
   });
 
-  it("names an off-page peer thread in the merge notice from its PR card", async () => {
+  it.each([
+    { title: "Release checklist", titleSource: "explicit", expected: "Release checklist" },
+    { title: "Prepare release notes", titleSource: "derived", expected: "Prepare release notes" },
+    { title: THREAD.threadId, titleSource: "fallback", expected: "Old checklist" },
+  ] as const)("resolves the $titleSource merge title with an off-page chip still mounted", async ({ title, titleSource, expected }) => {
     const owner = { scope: "remote", instanceId: "peer-a" } as const;
     const thread: NavigationThreadSummary = {
-      source: THREAD.backend, id: THREAD.threadId, title: "Release checklist", titleSource: "explicit",
+      source: THREAD.backend, id: THREAD.threadId, title, titleSource,
       linkedDirectories: [], inbox: { inInbox: true },
       federation: {
         ref: { ...THREAD, target: owner }, instanceLabel: "Build Mac",
@@ -396,26 +403,61 @@ describe("PullRequestMergeProvider", () => {
       },
     };
     const desktopApi = api();
-    const showNotice = vi.fn();
+    const showNotice = vi.fn<(notice: AppNoticeToastNotice) => void>();
+    const copyText = vi.fn(async () => undefined);
+    const onOpen = vi.fn();
+    const retained = { ...THREAD, instanceId: owner.instanceId, title: "Old checklist" };
     function Card() {
       const merge = useThreadPullRequestMerge(thread);
-      return <PrChip pr={pr()} showRepoPrefix={false} onOpen={vi.fn()} cardActions {...(merge ? { merge } : {})} />;
+      return <PrChip pr={pr()} showRepoPrefix={false} onOpen={onOpen} cardActions {...(merge ? { merge } : {})} />;
     }
-    render(
-      <PullRequestMergeProvider desktopApi={desktopApi as unknown as DesktopApi} showNotice={showNotice}>
-        <Card />
-      </PullRequestMergeProvider>,
-    );
+    function view(rows: NavigationThreadSummary[], notice?: AppNoticeToastNotice) {
+      return (
+        <ThreadLinkProvider threads={rows} onShowThread={onOpen}>
+          <ThreadChip link={retained} onOpen={onOpen} />
+          <PullRequestMergeProvider desktopApi={desktopApi as unknown as DesktopApi} showNotice={showNotice}>
+            <Card />
+          </PullRequestMergeProvider>
+          {notice && <AppNoticeToast notice={notice} desktopApi={{ copyText }} onOpenThread={onOpen} onDismiss={vi.fn()} />}
+        </ThreadLinkProvider>
+      );
+    }
+    const { rerender } = render(view([{ ...thread, title: retained.title }]));
+    rerender(view([]));
+    expect(screen.getByRole("button", { name: "Open thread Old checklist" })).toBeInTheDocument();
     const card = await openCard();
     fireEvent.click(within(card).getByText("Squash merge"));
     await act(async () => { fireEvent.click(within(card).getByText("Squash merge")); });
     expect(desktopApi.mergeThreadPullRequest).toHaveBeenCalledWith({
       ...THREAD, federationTarget: owner, url: pr().url, method: "squash", rememberMethod: false,
     });
-    expect(showNotice.mock.lastCall?.[0].threadLink).toEqual({
+    const notice = showNotice.mock.lastCall![0];
+    expect(notice.threadLink).toMatchObject({
       ...THREAD, title: thread.title, titleSource: thread.titleSource,
       instanceId: owner.instanceId, instanceLabel: "Build Mac",
     });
+    rerender(view([], notice));
+    const toast = within(screen.getByRole("status"));
+    fireEvent.click(toast.getByRole("button", { name: "Copy notice" }));
+    expect(copyText).toHaveBeenCalledWith(expect.stringContaining(`Thread: ${expected}\n`));
+    expect(toast.getByRole("button", { name: `Open thread ${expected}` })).toBeInTheDocument();
+  });
+
+  it("uses the latest thread label when confirming an already open merge card", async () => {
+    const merge = vi.fn<PullRequestMergeService["merge"]>(async () => true);
+    const service = { api: api() as unknown as DesktopApi, merge };
+    const target = { ...THREAD, federationTarget: { scope: "remote", instanceId: "peer-a" } } as const;
+    const original = { title: "First draft", titleSource: "derived", instanceLabel: "Build Mac" } as const;
+    const renamed = { title: "Release checklist", titleSource: "explicit", instanceLabel: "Release Mac" } as const;
+    function view(threadLink: typeof original | typeof renamed) {
+      return <PrChip pr={pr()} showRepoPrefix={false} onOpen={vi.fn()} cardActions merge={{ thread: target, threadLink, service }} />;
+    }
+    const { rerender } = render(view(original));
+    const card = await openCard();
+    fireEvent.click(within(card).getByText("Squash merge"));
+    rerender(view(renamed));
+    await act(async () => { fireEvent.click(within(card).getByText("Squash merge")); });
+    expect(merge).toHaveBeenCalledWith(expect.objectContaining({ threadLink: renamed }));
   });
 
   it("gives a window without the merge API no service", () => {

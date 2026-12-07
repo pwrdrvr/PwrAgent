@@ -15,7 +15,7 @@ import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 export type PullRequestMergeSubject = {
   thread: ThreadPullRequestMergeTarget;
   /** Display metadata captured with the PR, for a thread outside the loaded navigation rows. */
-  threadLink?: Pick<ResolvedThreadLink, "title" | "titleSource" | "instanceLabel"> | undefined;
+  threadLink?: Pick<ResolvedThreadLink, "title" | "titleSource" | "titleOrigin" | "instanceLabel"> | undefined;
 };
 
 export type PrCardMerge = PullRequestMergeSubject & { service: PullRequestMergeService };
@@ -94,6 +94,8 @@ export function useThreadPullRequestMerge(
         threadLink: {
           title: title ?? id,
           ...(titleSource ? { titleSource } : {}),
+          ...(title?.trim() && (titleSource === "explicit" || titleSource === "derived")
+            ? { titleOrigin: "owner" as const } : {}),
           ...(instanceLabel ? { instanceLabel } : {}),
         },
         service,
