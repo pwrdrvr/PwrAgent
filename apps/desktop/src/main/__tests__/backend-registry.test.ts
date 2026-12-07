@@ -1,6 +1,7 @@
 import {
   jeepStickerPageFixture,
   desktopNotificationServiceMock,
+  mainLoggerMock,
   requestShowThreadMock,
   pwragentDynamicTools,
   expectPwragentDynamicTools,
@@ -9481,6 +9482,41 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.lastStartThreadParams).not.toHaveProperty("worktreeBase");
 
     await registry.close();
+  });
+
+  it("does not log a worktree prepared by the launchpad as a local start", async () => {
+    const directoryPath = "/repo/app";
+    const directoryKey = `directory:${directoryPath}`;
+    const worktreePath = "/repo/app/.worktrees/child/app";
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}),
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: {
+        prepareLaunchpadWorkspace: vi.fn(async () => ({
+          cwd: worktreePath, repositoryPath: directoryPath, workMode: "worktree",
+        })),
+        recordCodexWorktreeOwnerThread: vi.fn(async () => {}),
+      } as never,
+    });
+    mainLoggerMock.info.mockClear();
+    try {
+      const created = await registry.materializeDirectoryLaunchpad({
+        directoryKey,
+        launchpad: {
+          directoryKey, directoryKind: "directory", directoryLabel: "app", directoryPath,
+          backend: "codex", executionMode: "default", prompt: "", workMode: "worktree",
+          createdAt: 1_000, updatedAt: 2_000,
+        },
+      });
+      expect(created.linkedDirectory).toMatchObject({
+        kind: "worktree", worktreePath: expectedDir(worktreePath),
+      });
+      const startLog = mainLoggerMock.info.mock.calls.find(([message]) => message === "startThread");
+      expect(startLog?.[1]).toMatchObject({ cwd: worktreePath });
+      expect(startLog?.[1]).not.toHaveProperty("resolvedWorkMode");
+    } finally {
+      await registry.close();
+    }
   });
 
   it("cancels a pending startup when close requests shutdown", async () => {

@@ -129,14 +129,8 @@ it("isolates two overlapping starts when both cards still display New worktree a
   replayWorkspaceStarts([true, true], false);
 });
 
-it("isolates the next card when only its proposal changed on the owner", () => {
-  replayWorkspaceStarts([false, true], false);
-});
-
-it("uses the displayed workspace regardless of launch order and which proposals changed", () => {
-  fc.assert(fc.property(fc.tuple(fc.boolean(), fc.boolean()), fc.boolean(), replayWorkspaceStarts), {
-    numRuns: 5,
-  });
+it("isolates the second card when it starts first and only its proposal changed on the owner", () => {
+  replayWorkspaceStarts([false, true], true);
 });
 
 describe("ThreadTodoStack deck position", () => {

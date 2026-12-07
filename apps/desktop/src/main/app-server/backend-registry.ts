@@ -11413,7 +11413,7 @@ export class DesktopBackendRegistry {
       cwd,
       ...(params.pendingStart ? { startId: params.pendingStart.startId } : {}),
       requestedWorkMode: workMode ?? null,
-      resolvedWorkMode: effectiveWorkMode ?? "local",
+      ...(effectiveWorkMode !== undefined ? { resolvedWorkMode: effectiveWorkMode } : {}),
       executionMode,
       model: modelSettings.model ?? null,
       reasoningEffort: modelSettings.reasoningEffort ?? null,
