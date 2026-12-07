@@ -4,6 +4,7 @@ import {
   isWorktreeBackedDeliveryLoopAction,
   type FactoryDeliveryLoopStore,
 } from "@pwragent/owner-core/factory-delivery-loop";
+import type { FactoryWorkItemDagStore } from "@pwragent/owner-core/factory-work-item-dag";
 import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
@@ -33,6 +34,10 @@ import {
   type FactoryGitHubAuthorAssociation,
 } from "@pwragent/shared/factory-delivery-loop";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
+import {
+  projectDagReadinessOntoIssues,
+  syncMutatedDeliveryLoopIssuesToDag,
+} from "./factory-work-item-dag-hydration";
 
 const GITHUB_LOGIN_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
 
@@ -81,6 +86,8 @@ export interface FactoryDeliveryLoopSyncResult {
   warnings?: string[];
   /** True when the Linear sync returned the complete active issue set (not truncated or failed). */
   fullLinearSync?: boolean;
+  /** Ordered ready-front node IDs hydrated from the work-item DAG. */
+  readyFrontIds?: string[];
 }
 
 export interface FactoryDeliveryLoopDispatchResult {
@@ -166,6 +173,7 @@ export interface FactoryDeliveryLoopLivePorts {
 
 export interface FactoryDeliveryLoopRuntimeOptions {
   store?: FactoryDeliveryLoopStore;
+  dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
   syncProjectIssues?: (input: {
@@ -173,6 +181,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
     config: FactoryDeliveryLoopConfig;
     persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
     signal: AbortSignal;
+    persistToDag?: boolean;
   }) => Promise<FactoryDeliveryLoopSyncResult>;
   ports?: FactoryDeliveryLoopLivePorts;
   schedulerPollIntervalMs?: number;
@@ -619,6 +628,19 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
         ? { previousStateBeforeEscalation: parseState(input.previousStateBeforeEscalation, `${prefix}.previousStateBeforeEscalation`) }
         : {}),
       ...(untrustedComments ? { untrustedComments } : {}),
+      ...(typeof input.dagBlocked === "boolean" ? { dagBlocked: input.dagBlocked } : {}),
+      ...(input.dagBlockedReason !== undefined
+        ? { dagBlockedReason: requireText(input.dagBlockedReason, `${prefix}.dagBlockedReason`, 512) }
+        : {}),
+      ...(Array.isArray(input.dagBlockerKeys)
+        ? {
+          dagBlockerKeys: input.dagBlockerKeys.map((key, kIdx) =>
+            requireText(key, `${prefix}.dagBlockerKeys[${kIdx}]`, 128)),
+        }
+        : {}),
+      ...(input.parentId !== undefined ? { parentId: requireText(input.parentId, `${prefix}.parentId`, 256) } : {}),
+      ...(input.parentKey !== undefined ? { parentKey: requireText(input.parentKey, `${prefix}.parentKey`, 128) } : {}),
+      ...(input.claimedBy !== undefined ? { claimedBy: requireText(input.claimedBy, `${prefix}.claimedBy`, 256) } : {}),
     };
   });
 }
@@ -928,6 +950,12 @@ function applyPlannedActionToIssue(
     attempts: planned.nextAttempts,
     ...(previousStateBeforeEscalation ? { previousStateBeforeEscalation } : {}),
     ...(issue.untrustedComments ? { untrustedComments: issue.untrustedComments } : {}),
+    ...(issue.dagBlocked !== undefined ? { dagBlocked: issue.dagBlocked } : {}),
+    ...(issue.dagBlockedReason !== undefined ? { dagBlockedReason: issue.dagBlockedReason } : {}),
+    ...(issue.dagBlockerKeys !== undefined ? { dagBlockerKeys: issue.dagBlockerKeys } : {}),
+    ...(issue.parentId !== undefined ? { parentId: issue.parentId } : {}),
+    ...(issue.parentKey !== undefined ? { parentKey: issue.parentKey } : {}),
+    ...(issue.claimedBy !== undefined ? { claimedBy: issue.claimedBy } : {}),
   };
 }
 
@@ -935,6 +963,7 @@ export function createFactoryDeliveryLoopRuntime(
   options: FactoryDeliveryLoopRuntimeOptions,
 ): FactoryDeliveryLoopRuntime {
   const store = options.store ?? createFactoryDeliveryLoopStorage();
+  const dagStore = options.dagStore;
   const now = options.now ?? Date.now;
   const liveExecutionAvailable = hasLiveExecutionPorts(options.ports);
   const pollIntervalMs = Math.max(100, options.schedulerPollIntervalMs ?? DEFAULT_SCHEDULER_POLL_INTERVAL_MS);
@@ -946,6 +975,19 @@ export function createFactoryDeliveryLoopRuntime(
   let schedulerTimer: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
   let abortController = new AbortController();
+
+  // Event-driven unblocking: invalidate cached project projections whenever the
+  // persisted work-item DAG unblocks or cascades downstream dependents.
+  const unsubscribeDag = dagStore?.subscribe((event) => {
+    if (
+      event.unblockedNodeIds.length > 0
+      || event.cascadedNodes.length > 0
+      || event.newlyBlockedNodeIds.length > 0
+    ) {
+      lastTickByProject.delete(event.projectKey);
+      lastSyncedIssuesByProject.delete(event.projectKey);
+    }
+  });
 
   async function resolveConfig(projectKey: string, linearTeamKeyHint?: string): Promise<{
     config: FactoryDeliveryLoopConfig;
@@ -981,14 +1023,30 @@ export function createFactoryDeliveryLoopRuntime(
     linearConnected: boolean,
     issues: FactoryDeliveryLoopIssueInput[],
     tick?: FactoryDeliveryLoopTickResult,
+    readyFrontIdsOverride?: string[],
   ): FactoryDeliveryLoopSnapshot {
+    let enrichedIssues = issues;
+    let readyFrontIds = readyFrontIdsOverride;
+    if (dagStore && readyFrontIds === undefined) {
+      const dagSnapshot = dagStore.getSnapshot(projectKey);
+      if (dagSnapshot.nodes.length > 0) {
+        const projected = projectDagReadinessOntoIssues({
+          issues,
+          nodes: dagSnapshot.nodes,
+          edges: dagSnapshot.edges,
+        });
+        enrichedIssues = projected.issues;
+        readyFrontIds = dagSnapshot.readyFrontIds;
+      }
+    }
     return {
       projectKey,
       linearConnected,
       liveExecutionAvailable,
       config,
-      issues,
+      issues: enrichedIssues,
       ...(tick ? { lastTick: tick } : {}),
+      ...(readyFrontIds ? { readyFrontIds } : {}),
     };
   }
 
@@ -1005,19 +1063,26 @@ export function createFactoryDeliveryLoopRuntime(
     let syncWarnings: string[] = [];
     let hydratedFromSync = false;
     let fullLinearSync = false;
+    let syncedReadyFrontIds: string[] | undefined;
     if (input.issues) {
       currentIssues = [...input.issues];
     } else if (options.syncProjectIssues) {
+      const willBeLive = input.dryRunOverride !== true
+        && initialResolved.config.enrolled
+        && initialResolved.config.mode === "live"
+        && liveExecutionAvailable;
       const synced = await options.syncProjectIssues({
         projectKey: input.projectKey,
         config: initialResolved.config,
         persistedIssues: persistedIssues ?? [],
         signal: runSignal,
+        persistToDag: willBeLive,
       });
       currentIssues = [...synced.issues];
       syncWarnings = synced.warnings ? [...synced.warnings] : [];
       hydratedFromSync = true;
       fullLinearSync = synced.fullLinearSync === true;
+      syncedReadyFrontIds = synced.readyFrontIds;
     } else {
       currentIssues = persistedIssues ?? [];
     }
@@ -1064,7 +1129,7 @@ export function createFactoryDeliveryLoopRuntime(
         lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
       }
       return {
-        snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick),
+        snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick, syncedReadyFrontIds),
         tick,
       };
     }
@@ -1310,6 +1375,14 @@ export function createFactoryDeliveryLoopRuntime(
       if (mutatedIssues.length > 0) {
         // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
         store.saveIssuesBatch(input.projectKey, mutatedIssues);
+        if (dagStore) {
+          syncMutatedDeliveryLoopIssuesToDag({
+            projectKey: input.projectKey,
+            dagStore,
+            issues: mutatedIssues,
+            now: evaluatedAt,
+          });
+        }
       }
       if (portsCompletedCleanly && hydratedFromSync && fullLinearSync && syncWarnings.length === 0) {
         store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
@@ -1402,6 +1475,7 @@ export function createFactoryDeliveryLoopRuntime(
       clearInterval(schedulerTimer);
       schedulerTimer = undefined;
     }
+    unsubscribeDag?.();
     abortController.abort();
   }
 
@@ -1568,7 +1642,16 @@ export function createFactoryDeliveryLoopRuntime(
           updatedAt: existing?.updatedAt ?? updatedAt,
         };
         if (!existing || JSON.stringify(upserted) !== JSON.stringify(existing)) {
-          store.saveIssuesBatch(cmd.projectKey, [{ ...upserted, updatedAt }]);
+          const persisted = { ...upserted, updatedAt };
+          store.saveIssuesBatch(cmd.projectKey, [persisted]);
+          if (dagStore) {
+            syncMutatedDeliveryLoopIssuesToDag({
+              projectKey: cmd.projectKey,
+              dagStore,
+              issues: [persisted],
+              now: updatedAt,
+            });
+          }
           lastSyncedIssuesByProject.delete(cmd.projectKey);
         }
         break;
@@ -1591,7 +1674,16 @@ export function createFactoryDeliveryLoopRuntime(
           updatedAt: existing.updatedAt,
         };
         if (JSON.stringify(updated) !== JSON.stringify(existing)) {
-          store.saveIssuesBatch(cmd.projectKey, [{ ...updated, updatedAt }]);
+          const persisted = { ...updated, updatedAt };
+          store.saveIssuesBatch(cmd.projectKey, [persisted]);
+          if (dagStore) {
+            syncMutatedDeliveryLoopIssuesToDag({
+              projectKey: cmd.projectKey,
+              dagStore,
+              issues: [persisted],
+              now: updatedAt,
+            });
+          }
           lastSyncedIssuesByProject.delete(cmd.projectKey);
         }
         break;

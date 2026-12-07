@@ -14,6 +14,8 @@ import {
 } from "./factory/factory-delivery-loop-runtime";
 import { createFactoryDeliveryLoopLinearClient } from "./factory/factory-delivery-loop-linear";
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
+import { createFactoryWorkItemDagGithubClient } from "./factory/factory-work-item-dag-github";
+import { createFactoryWorkItemDagStorage } from "./storage/factory-admission-storage";
 import {
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
@@ -2013,33 +2015,41 @@ wireOwnerRendererEvents();
 
   if (bootMode === "active-profile") registry.scheduleTokenMiserLegacyCleanup();
 
+  const factoryWorkItemDag = factoryOperator ? createFactoryWorkItemDagStorage() : undefined;
+
   const factoryDeliveryLoop = factoryOperator ? (() => {
     const linearClient = createFactoryDeliveryLoopLinearClient({
       listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
       openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),
     });
+    const resolveGithubRepository = async (projectKey: string) => {
+      const projectDir = projectDirFromKey(projectKey);
+      if (!projectDir) return undefined;
+      const origin = await resolveGitHubRepoForDirectory(projectDir);
+      if (!origin) return undefined;
+      const forgeHosts = getForgeHostRegistry();
+      if (
+        forgeHosts.resolveHostKind(origin.host) !== "github"
+        || !forgeHosts.isHostEnabled("github", origin.host)
+      ) {
+        return undefined;
+      }
+      return {
+        provider: "github" as const,
+        host: origin.host,
+        owner: origin.owner,
+        repo: origin.repo,
+      };
+    };
     const githubClient = createFactoryDeliveryLoopGithubClient({
       requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
       isGithubEnabled: () => settings.isForgeEnabled("github"),
-      resolveRepository: async (projectKey) => {
-        const projectDir = projectDirFromKey(projectKey);
-        if (!projectDir) return undefined;
-        const origin = await resolveGitHubRepoForDirectory(projectDir);
-        if (!origin) return undefined;
-        const forgeHosts = getForgeHostRegistry();
-        if (
-          forgeHosts.resolveHostKind(origin.host) !== "github"
-          || !forgeHosts.isHostEnabled("github", origin.host)
-        ) {
-          return undefined;
-        }
-        return {
-          provider: "github",
-          host: origin.host,
-          owner: origin.owner,
-          repo: origin.repo,
-        };
-      },
+      resolveRepository: resolveGithubRepository,
+    });
+    const githubIssuesClient = createFactoryWorkItemDagGithubClient({
+      requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+      isGithubEnabled: () => settings.isForgeEnabled("github"),
+      resolveRepository: resolveGithubRepository,
     });
     const resolveDeliveryLoopHostLabel = (): string | undefined => {
       const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
@@ -2049,6 +2059,8 @@ wireOwnerRendererEvents();
     const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
       linearClient,
       githubClient,
+      githubIssuesClient,
+      dagStore: factoryWorkItemDag,
       listLocalWorkItems: async ({ projectKey, persistedIssues }) => {
         const todos = getThreadTodoService().list({ status: "all" });
         return hydrateLocalTodosAsDeliveryLoopItems({
@@ -2180,6 +2192,7 @@ wireOwnerRendererEvents();
       },
     });
     const runtime = createFactoryDeliveryLoopRuntime({
+      dagStore: factoryWorkItemDag,
       leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
       readLinearTeamKey: factoryAutopilot
         ? async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy.intake.linearTeam
@@ -2214,6 +2227,7 @@ wireOwnerRendererEvents();
     factoryStanding: factoryCommands?.factoryStanding,
     factoryAutopilot,
     factoryDeliveryLoop,
+    factoryWorkItemDag,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch) => {
       if (!isRunning()) return;

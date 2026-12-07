@@ -1,6 +1,7 @@
 import {
   isWorktreeBackedDeliveryLoopAction,
 } from "@pwragent/owner-core/factory-delivery-loop";
+import type { FactoryWorkItemDagStore } from "@pwragent/owner-core/factory-work-item-dag";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   threadTodoBlockingItems,
@@ -33,6 +34,14 @@ import type {
   FactoryDeliveryLoopLivePorts,
   FactoryDeliveryLoopSyncResult,
 } from "./factory-delivery-loop-runtime";
+import type {
+  FactoryWorkItemDagGithubClient,
+  HydratedGithubIssue,
+} from "./factory-work-item-dag-github";
+import {
+  convertGithubIssuesToDeliveryLoopItems,
+  hydrateDeliveryLoopGraphToDag,
+} from "./factory-work-item-dag-hydration";
 
 const DIRECTORY_PREFIX = "directory:";
 
@@ -458,6 +467,8 @@ export function observeThreadAsDeliveryLoopTaskStatus(
 export interface FactoryDeliveryLoopOwnerWiringDeps {
   linearClient?: FactoryDeliveryLoopLinearClient;
   githubClient: FactoryDeliveryLoopGithubClient;
+  githubIssuesClient?: FactoryWorkItemDagGithubClient;
+  dagStore?: FactoryWorkItemDagStore;
   listLocalWorkItems?: (input: {
     projectKey: string;
     persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
@@ -519,6 +530,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     config: FactoryDeliveryLoopConfig;
     persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
     signal: AbortSignal;
+    persistToDag?: boolean;
   }) => Promise<FactoryDeliveryLoopSyncResult>;
   ports: FactoryDeliveryLoopLivePorts;
 } {
@@ -529,6 +541,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     config: FactoryDeliveryLoopConfig;
     persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
     signal: AbortSignal;
+    persistToDag?: boolean;
   }): Promise<FactoryDeliveryLoopSyncResult> {
     const warnings: string[] = [];
     if (input.signal.aborted) {
@@ -603,10 +616,33 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       }
     }
 
+    let githubIssues: HydratedGithubIssue[] = [];
+    let githubIssuesSucceeded = false;
+    if (deps.githubIssuesClient) {
+      try {
+        githubIssues = await deps.githubIssuesClient.fetchIssuesWithRelations({
+          projectKey: input.projectKey,
+          signal: input.signal,
+        });
+        githubIssuesSucceeded = true;
+      } catch (error) {
+        if (input.signal.aborted) throw error;
+        warnings.push(`GitHub issue relation hydration failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (input.signal.aborted) {
+        const abortError = new Error("Factory delivery loop sync aborted.");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+    }
+
     const hasPersistedLocal = input.persistedIssues.some(
       (issue) => issue.source === "local_todo" || issue.source === "local_brief",
     );
-    const hasAnyToHydrate = linearSyncSucceeded || localWorkItems.length > 0 || hasPersistedLocal;
+    const hasAnyToHydrate = linearSyncSucceeded
+      || localWorkItems.length > 0
+      || hasPersistedLocal
+      || githubIssues.length > 0;
     if (!hasAnyToHydrate) {
       return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
     }
@@ -669,20 +705,69 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       }
     }
 
-    const issues = mergeHydratedDeliveryLoopIssues({
+    const syncNow = now();
+    const mergedBase = mergeHydratedDeliveryLoopIssues({
       linearIssues,
       localWorkItems,
       pullRequests,
       persistedIssues: input.persistedIssues,
       taskStatuses,
       ...(teamStatuses ? { teamStatuses } : {}),
-      now: now(),
+      now: syncNow,
     });
 
+    const mergedWithGithub = githubIssues.length > 0
+      ? (() => {
+        const existingIds = new Set(mergedBase.map((item) => item.id));
+        const ghItems = convertGithubIssuesToDeliveryLoopItems({
+          githubIssues,
+          persistedIssues: input.persistedIssues,
+          now: syncNow,
+        }).filter((item) => !existingIds.has(item.id));
+        return [...mergedBase, ...ghItems];
+      })()
+      : mergedBase;
+
+    const fullLinearSync = linearSyncSucceeded && linearIssues.length < MAX_LINEAR_ISSUES_PER_TEAM;
+    const shouldHydrateDag = Boolean(
+      deps.dagStore
+      || githubIssues.length > 0
+      || linearIssues.some((issue) => Boolean(issue.parent || (issue.blocks && issue.blocks.length > 0))),
+    );
+    if (!shouldHydrateDag) {
+      return {
+        issues: mergedWithGithub,
+        warnings,
+        fullLinearSync,
+      };
+    }
+
+    const shouldPersistToDag = Boolean(
+      deps.dagStore
+      && input.persistToDag === true
+      && warnings.length === 0,
+    );
+    const dagHydrated = hydrateDeliveryLoopGraphToDag({
+      projectKey: input.projectKey,
+      dagStore: deps.dagStore,
+      persist: shouldPersistToDag,
+      linearIssues,
+      linearFullSync: fullLinearSync,
+      githubIssues,
+      githubFullSync: githubIssuesSucceeded,
+      localWorkItems,
+      mergedIssues: mergedWithGithub,
+      now: syncNow,
+    });
+    if (dagHydrated.cycleWarnings.length > 0) {
+      warnings.push(...dagHydrated.cycleWarnings);
+    }
+
     return {
-      issues,
+      issues: dagHydrated.issues,
       warnings,
-      fullLinearSync: linearSyncSucceeded && linearIssues.length < MAX_LINEAR_ISSUES_PER_TEAM,
+      fullLinearSync,
+      readyFrontIds: dagHydrated.readyFrontIds,
     };
   }
 

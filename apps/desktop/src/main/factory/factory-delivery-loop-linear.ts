@@ -31,6 +31,14 @@ export interface HydratedLinearIssue {
   branchName?: string;
   updatedAt: number;
   blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
+  /** Optional parent issue ref hydrated from Linear `parent` / `parentId` for `parent-child` DAG edges. */
+  parent?: FactoryDeliveryLoopBlockingIssueRef;
+  /** Optional inverse `blocks` refs hydrated from Linear `relations.blocks`. */
+  blocks?: FactoryDeliveryLoopBlockingIssueRef[];
+  /** Optional Linear priority value (1 urgent, 2 high, 3 medium, 4 low, 0 none). */
+  priority?: number;
+  /** Optional Linear web URL. */
+  url?: string;
   /** False when relation hydration failed or was deferred for this issue on this sync. */
   relationsHydrated?: boolean;
 }
@@ -454,6 +462,84 @@ function extractBlockedByEntries(rec: Record<string, unknown>): ExtractedBlocked
   return entries;
 }
 
+function extractParentEntry(rec: Record<string, unknown>): ExtractedBlockedByEntry | undefined {
+  const parentObj = asRecord(rec.parent);
+  if (parentObj) {
+    const explicitKey = nonEmptyString(parentObj.identifier) ?? nonEmptyString(parentObj.key);
+    const rawId = nonEmptyString(parentObj.id) ?? nonEmptyString(parentObj.issueId);
+    const uuid = nonEmptyString(parentObj.uuid);
+    const id = explicitKey ? (rawId ?? uuid) : (uuid ?? rawId);
+    const key = explicitKey ?? rawId;
+    if (id && key) {
+      const stateInfo = extractStateInfo(parentObj.state ?? parentObj.status, parentObj.statusType);
+      const hasInlineState = Boolean(stateInfo.name || stateInfo.type);
+      const state = hasInlineState
+        ? mapLinearStateToDeliveryLoopState(stateInfo.name, stateInfo.type)
+        : "todo";
+      return { ref: { id, key, state }, hasInlineState };
+    }
+  }
+  const parentId = nonEmptyString(rec.parentId);
+  if (parentId) {
+    return { ref: { id: parentId, key: parentId, state: "todo" }, hasInlineState: false };
+  }
+  return undefined;
+}
+
+function extractBlocksEntries(rec: Record<string, unknown>): ExtractedBlockedByEntry[] {
+  const entries: ExtractedBlockedByEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushRef = (candidate: unknown) => {
+    const node = asRecord(candidate);
+    if (!node) return;
+    const explicitKey = nonEmptyString(node.identifier) ?? nonEmptyString(node.key);
+    const rawId = nonEmptyString(node.id) ?? nonEmptyString(node.issueId);
+    const uuid = nonEmptyString(node.uuid);
+    const id = explicitKey ? (rawId ?? uuid) : (uuid ?? rawId);
+    const key = explicitKey ?? rawId;
+    if (!id || !key) return;
+    const dedupeKey = key.toLowerCase();
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    const stateInfo = extractStateInfo(node.state ?? node.status, node.statusType);
+    const hasInlineState = Boolean(stateInfo.name || stateInfo.type);
+    const state = hasInlineState
+      ? mapLinearStateToDeliveryLoopState(stateInfo.name, stateInfo.type)
+      : "todo";
+    entries.push({ ref: { id, key, state }, hasInlineState });
+  };
+
+  const relationsRecord = asRecord(rec.relations);
+  if (relationsRecord && relationsRecord.blocks !== undefined) {
+    for (const entry of unwrapArray(relationsRecord.blocks, ["nodes", "items"])) {
+      pushRef(entry);
+    }
+  }
+
+  for (const rel of unwrapArray(rec.relations, ["nodes", "items"])) {
+    const relRec = asRecord(rel);
+    if (!relRec) continue;
+    const type = normalizeStateToken(nonEmptyString(relRec.type) ?? "");
+    if (type === "blocks") {
+      pushRef(relRec.relatedIssue ?? relRec.issue);
+    }
+  }
+
+  return entries;
+}
+
+function extractLinearPriority(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 4) {
+    return raw;
+  }
+  const rec = asRecord(raw);
+  if (rec && typeof rec.value === "number" && Number.isInteger(rec.value) && rec.value >= 0 && rec.value <= 4) {
+    return rec.value;
+  }
+  return undefined;
+}
+
 export function extractBlockedByRefs(rec: Record<string, unknown>): FactoryDeliveryLoopBlockingIssueRef[] {
   return extractBlockedByEntries(rec).map((entry) => entry.ref);
 }
@@ -522,6 +608,10 @@ export function parseLinearIssuesPayload(raw: unknown): HydratedLinearIssue[] {
       : undefined;
     const branchName = nonEmptyString(rec.gitBranchName) ?? nonEmptyString(rec.branchName);
     const updatedAt = parseTimestampMs(rec.updatedAt ?? rec.createdAt);
+    const parentEntry = extractParentEntry(rec);
+    const blocksEntries = extractBlocksEntries(rec);
+    const priority = extractLinearPriority(rec.priority);
+    const url = nonEmptyString(rec.url);
 
     parsed.push({
       id,
@@ -533,6 +623,10 @@ export function parseLinearIssuesPayload(raw: unknown): HydratedLinearIssue[] {
       ...(branchName ? { branchName } : {}),
       updatedAt,
       blockedBy: extractBlockedByRefs(rec),
+      ...(parentEntry ? { parent: parentEntry.ref } : {}),
+      ...(blocksEntries.length > 0 ? { blocks: blocksEntries.map((entry) => entry.ref) } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(url ? { url } : {}),
     });
   }
 
@@ -545,10 +639,21 @@ export function parseLinearIssuesPayload(raw: unknown): HydratedLinearIssue[] {
     }
     for (let i = 0; i < parsed.length; i += 1) {
       const issue = parsed[i]!;
-      if (issue.blockedBy.length > 0) {
+      const reconciledBlockedBy = issue.blockedBy.length > 0
+        ? reconcileBlockedByWithIssues(issue.blockedBy, byId, byKeyLower)
+        : issue.blockedBy;
+      const reconciledParent = issue.parent
+        ? reconcileBlockedByWithIssues([issue.parent], byId, byKeyLower)[0]
+        : undefined;
+      const reconciledBlocks = issue.blocks && issue.blocks.length > 0
+        ? reconcileBlockedByWithIssues(issue.blocks, byId, byKeyLower)
+        : issue.blocks;
+      if (issue.blockedBy.length > 0 || issue.parent || (issue.blocks && issue.blocks.length > 0)) {
         parsed[i] = {
           ...issue,
-          blockedBy: reconcileBlockedByWithIssues(issue.blockedBy, byId, byKeyLower),
+          blockedBy: reconciledBlockedBy,
+          ...(reconciledParent ? { parent: reconciledParent } : {}),
+          ...(reconciledBlocks ? { blocks: reconciledBlocks } : {}),
         };
       }
     }
@@ -605,6 +710,8 @@ export function createFactoryDeliveryLoopLinearClient(
     updatedAt: number;
     fetchedAt: number;
     entries: ExtractedBlockedByEntry[];
+    blocksEntries?: ExtractedBlockedByEntry[];
+    parentEntry?: ExtractedBlockedByEntry;
   }>();
   const externalBlockerStateCache = new Map<string, {
     fetchedAt: number;
@@ -617,9 +724,17 @@ export function createFactoryDeliveryLoopLinearClient(
     issueId: string,
     updatedAt: number,
     entries: ExtractedBlockedByEntry[],
+    blocksEntries?: ExtractedBlockedByEntry[],
+    parentEntry?: ExtractedBlockedByEntry,
   ): void {
     relationCache.delete(issueId);
-    relationCache.set(issueId, { updatedAt, fetchedAt: now(), entries });
+    relationCache.set(issueId, {
+      updatedAt,
+      fetchedAt: now(),
+      entries,
+      ...(blocksEntries && blocksEntries.length > 0 ? { blocksEntries } : {}),
+      ...(parentEntry ? { parentEntry } : {}),
+    });
     while (relationCache.size > MAX_RELATION_CACHE_ENTRIES) {
       const oldest = relationCache.keys().next().value;
       if (oldest === undefined) break;
@@ -775,6 +890,24 @@ export function createFactoryDeliveryLoopLinearClient(
 
     const hydrated = [...issues];
     const entriesByIssueIdx = new Map<number, ExtractedBlockedByEntry[]>();
+    const blocksByIssueIdx = new Map<number, ExtractedBlockedByEntry[]>();
+    const parentByIssueIdx = new Map<number, ExtractedBlockedByEntry>();
+
+    for (let i = 0; i < issues.length; i += 1) {
+      const issue = issues[i]!;
+      if (issue.parent) {
+        parentByIssueIdx.set(i, {
+          ref: issue.parent,
+          hasInlineState: byId.has(issue.parent.id) || byKeyLower.has(issue.parent.key.toLowerCase()),
+        });
+      }
+      if (issue.blocks && issue.blocks.length > 0) {
+        blocksByIssueIdx.set(i, issue.blocks.map((ref) => ({
+          ref,
+          hasInlineState: byId.has(ref.id) || byKeyLower.has(ref.key.toLowerCase()),
+        })));
+      }
+    }
 
     if (inlineRelationsPresent && getIssueTool) {
       const rawEntries = unwrapArray(rawListPayload, ["issues", "nodes", "data", "items", "results"]);
@@ -798,6 +931,14 @@ export function createFactoryDeliveryLoopLinearClient(
         const extracted = extractBlockedByEntries(rec);
         if (extracted.length > 0) {
           entriesByIssueIdx.set(idx, extracted);
+        }
+        const extractedBlocks = extractBlocksEntries(rec);
+        if (extractedBlocks.length > 0) {
+          blocksByIssueIdx.set(idx, extractedBlocks);
+        }
+        const extractedParent = extractParentEntry(rec);
+        if (extractedParent) {
+          parentByIssueIdx.set(idx, extractedParent);
         }
       }
     }
@@ -832,6 +973,12 @@ export function createFactoryDeliveryLoopLinearClient(
           && currentNow - cached.fetchedAt < STATUS_CACHE_TTL_MS
         ) {
           entriesByIssueIdx.set(idx, cached.entries);
+          if (cached.blocksEntries && cached.blocksEntries.length > 0) {
+            blocksByIssueIdx.set(idx, cached.blocksEntries);
+          }
+          if (cached.parentEntry) {
+            parentByIssueIdx.set(idx, cached.parentEntry);
+          }
         } else {
           uncachedCandidateIndices.push(idx);
         }
@@ -845,6 +992,12 @@ export function createFactoryDeliveryLoopLinearClient(
           const staleCached = relationCache.get(issue.id);
           if (staleCached) {
             entriesByIssueIdx.set(idx, staleCached.entries);
+            if (staleCached.blocksEntries && staleCached.blocksEntries.length > 0) {
+              blocksByIssueIdx.set(idx, staleCached.blocksEntries);
+            }
+            if (staleCached.parentEntry) {
+              parentByIssueIdx.set(idx, staleCached.parentEntry);
+            }
           } else {
             hydrated[idx] = { ...issue, relationsHydrated: false };
           }
@@ -870,7 +1023,7 @@ export function createFactoryDeliveryLoopLinearClient(
         if (!useIncludeRelationsFallback) {
           try {
             const rawDetail = extractMcpToolJson(
-              await session.callTool(getIssueTool, { id: issue.key, fields: ["id", "relations"] }),
+              await session.callTool(getIssueTool, { id: issue.key, fields: ["id", "relations", "parentId"] }),
             );
             const candidate = asRecord(rawDetail);
             if (candidate && hasRelationKeys(candidate)) {
@@ -909,6 +1062,12 @@ export function createFactoryDeliveryLoopLinearClient(
           // with [] and emit a sync warning so live mode pauses dispatch.
           if (cached) {
             entriesByIssueIdx.set(idx, cached.entries);
+            if (cached.blocksEntries && cached.blocksEntries.length > 0) {
+              blocksByIssueIdx.set(idx, cached.blocksEntries);
+            }
+            if (cached.parentEntry) {
+              parentByIssueIdx.set(idx, cached.parentEntry);
+            }
           } else {
             hydrated[idx] = { ...issue, relationsHydrated: false };
           }
@@ -920,14 +1079,22 @@ export function createFactoryDeliveryLoopLinearClient(
         }
 
         const extracted = extractBlockedByEntries(detailRec);
-        rememberRelations(issue.id, issue.updatedAt, extracted);
+        const extractedBlocks = extractBlocksEntries(detailRec);
+        const extractedParent = extractParentEntry(detailRec) ?? parentByIssueIdx.get(idx);
+        rememberRelations(issue.id, issue.updatedAt, extracted, extractedBlocks, extractedParent);
         entriesByIssueIdx.set(idx, extracted);
+        if (extractedBlocks.length > 0) {
+          blocksByIssueIdx.set(idx, extractedBlocks);
+        }
+        if (extractedParent) {
+          parentByIssueIdx.set(idx, extractedParent);
+        }
       }
     }
 
-    // Collect compact blockers that lacked inline state and were absent from the
+    // Collect compact blockers and parents that lacked inline state and were absent from the
     // list_issues page (e.g., archived, completed outside top-100, or another project/team).
-    if (getIssueTool && entriesByIssueIdx.size > 0) {
+    if (getIssueTool && (entriesByIssueIdx.size > 0 || parentByIssueIdx.size > 0)) {
       const unresolvedExternalRefs: FactoryDeliveryLoopBlockingIssueRef[] = [];
       for (const entries of entriesByIssueIdx.values()) {
         for (const entry of entries) {
@@ -935,6 +1102,11 @@ export function createFactoryDeliveryLoopLinearClient(
           if (byId.has(entry.ref.id) || byKeyLower.has(entry.ref.key.toLowerCase())) continue;
           unresolvedExternalRefs.push(entry.ref);
         }
+      }
+      for (const parentEntry of parentByIssueIdx.values()) {
+        if (parentEntry.hasInlineState) continue;
+        if (byId.has(parentEntry.ref.id) || byKeyLower.has(parentEntry.ref.key.toLowerCase())) continue;
+        unresolvedExternalRefs.push(parentEntry.ref);
       }
       if (unresolvedExternalRefs.length > 0) {
         await resolveExternalBlockerStates(
@@ -949,15 +1121,35 @@ export function createFactoryDeliveryLoopLinearClient(
       }
     }
 
-    for (const [idx, entries] of entriesByIssueIdx) {
+    const updatedIndices = new Set<number>([
+      ...entriesByIssueIdx.keys(),
+      ...blocksByIssueIdx.keys(),
+      ...parentByIssueIdx.keys(),
+    ]);
+    for (const idx of updatedIndices) {
       const issue = hydrated[idx]!;
+      const entries = entriesByIssueIdx.get(idx);
+      const blocksEntries = blocksByIssueIdx.get(idx);
+      const parentEntry = parentByIssueIdx.get(idx);
+      const reconciledParent = parentEntry
+        ? reconcileBlockedByWithIssues([parentEntry.ref], byId, byKeyLower)[0]
+        : issue.parent;
+      const reconciledBlocks = blocksEntries
+        ? reconcileBlockedByWithIssues(blocksEntries.map((entry) => entry.ref), byId, byKeyLower)
+        : issue.blocks;
       hydrated[idx] = {
         ...issue,
-        blockedBy: reconcileBlockedByWithIssues(
-          entries.map((entry) => entry.ref),
-          byId,
-          byKeyLower,
-        ),
+        ...(entries
+          ? {
+            blockedBy: reconcileBlockedByWithIssues(
+              entries.map((entry) => entry.ref),
+              byId,
+              byKeyLower,
+            ),
+          }
+          : {}),
+        ...(reconciledParent ? { parent: reconciledParent } : {}),
+        ...(reconciledBlocks && reconciledBlocks.length > 0 ? { blocks: reconciledBlocks } : {}),
       };
     }
 

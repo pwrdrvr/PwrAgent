@@ -886,8 +886,39 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     return !isTerminalState(effectiveState);
   });
 
+  const getEffectiveBlockedInfo = (issue: FactoryDeliveryLoopIssueInput): {
+    isBlocked: boolean;
+    blockedByKeys: string[];
+    reasonForCycleOrBlocker: (cycleDetected?: string[]) => string;
+  } => {
+    const openBlockers = getOpenBlockers(issue);
+    const keySet = new Set<string>(openBlockers.map((b) => b.key));
+    if (issue.dagBlocked === true) {
+      for (const key of issue.dagBlockerKeys ?? []) {
+        keySet.add(key);
+      }
+    }
+    const blockedByKeys = [...keySet];
+    const isBlocked = openBlockers.length > 0 || issue.dagBlocked === true;
+    return {
+      isBlocked,
+      blockedByKeys,
+      reasonForCycleOrBlocker: (cycleDetected?: string[]) => {
+        if (cycleDetected) {
+          return `Blocking cycle detected: ${cycleDetected.join(" → ")}.`;
+        }
+        if (openBlockers.length > 0) {
+          const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
+          return `blocks: ${blockerSummary}.`;
+        }
+        return issue.dagBlockedReason ?? "Blocked by work-item DAG dependencies.";
+      },
+    };
+  };
+
   if (!config.enrolled) {
     for (const issue of issues) {
+      const blockedInfo = getEffectiveBlockedInfo(issue);
       actions.push({
         issueId: issue.id,
         issueKey: issue.key,
@@ -901,7 +932,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         disarmAutoMerge: false,
         nextAttempts: cloneAttempts(issue.attempts),
         quotedUntrustedComments: issue.untrustedComments ? [...issue.untrustedComments] : [],
-        blockedByKeys: getOpenBlockers(issue).map((b) => b.key),
+        blockedByKeys: blockedInfo.blockedByKeys,
       });
     }
     return {
@@ -930,8 +961,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
   const precomputedChecks = { ignored: ignoredChecks, required: requiredChecks, requiredOriginalNames };
 
   for (const issue of issues) {
-    const openBlockers = getOpenBlockers(issue);
-    const blockedByKeys = openBlockers.map((b) => b.key);
+    const blockedInfo = getEffectiveBlockedInfo(issue);
+    const blockedByKeys = blockedInfo.blockedByKeys;
+    const isBlocked = blockedInfo.isBlocked;
     const cycleDetected = cycleByKey.get(issue.key);
 
     // 1. Classify the latest failed/cancelled/superseded task idempotently.
@@ -1091,11 +1123,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       disarmReason?: string;
       briefActionSummary?: string;
     }): FactoryDeliveryLoopPlannedAction => {
-      if (openBlockers.length > 0) {
-        const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
-        const reason = cycleDetected
-          ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
-          : `blocks: ${blockerSummary}.`;
+      if (isBlocked) {
+        const reason = blockedInfo.reasonForCycleOrBlocker(cycleDetected);
         return finalize({
           action: "hold",
           nextState: issue.state,
@@ -1305,11 +1334,11 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
 
     // Precedence 4: One live task fence per issue (interrupt if blocked or stuck).
     if (issue.liveTask && issue.liveTask.status === "running") {
-      if (openBlockers.length > 0 && issue.liveTask.category !== "preflight") {
-        const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
+      if (isBlocked && issue.liveTask.category !== "preflight") {
+        const blockerDetail = blockedInfo.reasonForCycleOrBlocker(cycleDetected);
         const reason = cycleDetected
           ? `Blocking cycle detected (${cycleDetected.join(" → ")}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`
-          : `Blocked by ${blockerSummary}; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
+          : `Blocked (${blockerDetail}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
         actions.push(finalize({
           action: "cancel_task",
           nextState: issue.state,
@@ -1330,11 +1359,11 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         ));
       } else {
         const hostNote = issue.liveTask.hostLabel ? ` on ${issue.liveTask.hostLabel}` : "";
-        const blockedDisarm = openBlockers.length > 0
+        const blockedDisarm = isBlocked
           ? buildOpenPrDisarm(
             cycleDetected
               ? `Disarmed auto-merge while blocked by cycle (${cycleDetected.join(" → ")}).`
-              : `Disarmed auto-merge while blocked (${openBlockers.map((b) => `${b.key} (${b.state})`).join(", ")}).`,
+              : `Disarmed auto-merge while blocked (${blockedInfo.reasonForCycleOrBlocker()}).`,
           )
           : {};
         actions.push(finalize({
@@ -1372,11 +1401,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
 
     // Precedence 5.5: Open blockers never permit an open PR to remain auto-merge-armed
     // in any active state (todo, in_progress, pending_ci, review, or approved).
-    if (openBlockers.length > 0 && issue.pr?.state === "open" && issue.pr.autoMergeArmed) {
-      const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
-      const reason = cycleDetected
-        ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
-        : `blocks: ${blockerSummary}.`;
+    if (isBlocked && issue.pr?.state === "open" && issue.pr.autoMergeArmed) {
+      const reason = blockedInfo.reasonForCycleOrBlocker(cycleDetected);
       actions.push(finalize({
         action: "hold",
         nextState: issue.state,
@@ -1412,11 +1438,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
 
     // Precedence 7: State machine transitions.
     if (issue.state === "todo") {
-      if (openBlockers.length > 0) {
-        const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
-        const reason = cycleDetected
-          ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
-          : `blocks: ${blockerSummary}.`;
+      if (isBlocked) {
+        const reason = blockedInfo.reasonForCycleOrBlocker(cycleDetected);
         actions.push(finalize({
           action: "hold",
           nextState: "todo",
@@ -1447,11 +1470,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }));
         continue;
       }
-      if (openBlockers.length > 0) {
-        const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
-        const reason = cycleDetected
-          ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
-          : `blocks: ${blockerSummary}.`;
+      if (isBlocked) {
+        const reason = blockedInfo.reasonForCycleOrBlocker(cycleDetected);
         actions.push(finalize({
           action: "hold",
           nextState: "in_progress",
@@ -1783,11 +1803,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     }
 
     // issue.state === "approved"
-    if (openBlockers.length > 0) {
-      const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
-      const reason = cycleDetected
-        ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
-        : `blocks: ${blockerSummary}.`;
+    if (isBlocked) {
+      const reason = blockedInfo.reasonForCycleOrBlocker(cycleDetected);
       const disarm = pr.autoMergeArmed;
       actions.push(finalize({
         action: "hold",

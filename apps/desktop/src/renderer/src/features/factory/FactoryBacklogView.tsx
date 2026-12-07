@@ -397,7 +397,13 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               ?? blocker.state;
             return !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(effectiveState);
           });
-          const ready = !firstBlocker;
+          const dagBlocked = issue.dagBlocked === true;
+          const ready = !dagBlocked && !firstBlocker;
+          const dependencyLabel = dagBlocked
+            ? (issue.dagBlockedReason ?? (issue.dagBlockerKeys?.[0] ? `Waiting on ${issue.dagBlockerKeys[0]}` : "Blocked"))
+            : firstBlocker
+              ? `Waiting on ${firstBlocker.key}`
+              : "Ready";
           list.push({
             id: `loop:${issue.id}`,
             origin,
@@ -411,9 +417,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             title: issue.title,
             ageMs: issue.updatedAt,
             ready,
-            dependencyLabel: firstBlocker
-              ? `Waiting on ${firstBlocker.key}`
-              : "Ready",
+            dependencyLabel,
             stopLine: `New worktree · ${loopProjectLabel ?? "Project"} · Stops at Human Review`,
             issue,
           });

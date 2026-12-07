@@ -352,6 +352,18 @@ export interface FactoryDeliveryLoopIssueInput {
   attempts: FactoryDeliveryLoopIssueAttempts;
   previousStateBeforeEscalation?: FactoryDeliveryLoopState;
   untrustedComments?: FactoryDeliveryLoopQuotedComment[];
+  /** Precomputed persisted DAG blocked state (includes transitive parent-child and waits-for gates). */
+  dagBlocked?: boolean;
+  /** Concise human-readable reason from the persisted DAG fixpoint when `dagBlocked` is true. */
+  dagBlockedReason?: string;
+  /** Display keys of effective blockers from the persisted DAG fixpoint. */
+  dagBlockerKeys?: string[];
+  /** Parent work-item ID when linked by a `parent-child` edge in the DAG. */
+  parentId?: string;
+  /** Parent work-item display key when linked by a `parent-child` edge in the DAG. */
+  parentKey?: string;
+  /** Active claimant ID when claimed via atomic `ClaimNext`. */
+  claimedBy?: string;
 }
 
 export type FactoryDeliveryLoopActionKind =
@@ -434,6 +446,8 @@ export interface FactoryDeliveryLoopSnapshot {
   config: FactoryDeliveryLoopConfig;
   issues: FactoryDeliveryLoopIssueInput[];
   lastTick?: FactoryDeliveryLoopTickResult;
+  /** Ordered node IDs currently on the persisted work-item DAG ready front. */
+  readyFrontIds?: string[];
 }
 
 export type FactoryDeliveryLoopCommand =
