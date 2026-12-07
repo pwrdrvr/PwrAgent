@@ -67,7 +67,7 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
     return value.includes("\uFFFD");
   }
 
-  async function probe<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  async function probe<T>(read: (signal: AbortSignal, heartbeat: () => void) => Promise<T>): Promise<T> {
     const result = await runPrMetadataFileProbe(read, demand);
     if (result === undefined) throw new Error("Stack checkout hint is inconclusive");
     return result;
@@ -83,13 +83,16 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
     return pending;
   }
 
-  async function readMarker(directory: string, signal: AbortSignal): Promise<{ commonDir?: string } | null> {
+  async function readMarker(directory: string, signal: AbortSignal, heartbeat: () => void): Promise<{ commonDir?: string } | null> {
     // Git can reject an invalid .git directory and discover a repository at
     // the directory itself, including one with an explicit worktree.
-    if (await status(path.join(directory, "HEAD"))) return null;
+    const headEntry = await status(path.join(directory, "HEAD"));
+    heartbeat();
+    if (headEntry) return null;
     signal.throwIfAborted();
     const marker = path.join(directory, ".git");
     const dotGit = await status(marker);
+    heartbeat();
     if (!dotGit) return {};
 
     let admin = marker;
@@ -97,25 +100,31 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
       if (!dotGit.isFile()) return null;
       signal.throwIfAborted();
       const gitdir = parseGitDirPointer(await readBoundedGitPointer(marker));
+      heartbeat();
       if (!gitdir || possiblyLossyPath(gitdir)) return null;
       admin = gitPointerTarget(directory, gitdir);
     }
     signal.throwIfAborted();
     const resolvedAdmin = await realpath(admin);
+    heartbeat();
     if (possiblyLossyPath(resolvedAdmin)) return null;
     const commonFile = path.join(resolvedAdmin, "commondir");
     signal.throwIfAborted();
-    if (!await status(commonFile)) return { commonDir: resolvedAdmin };
+    const commonStatus = await status(commonFile);
+    heartbeat();
+    if (!commonStatus) return { commonDir: resolvedAdmin };
     signal.throwIfAborted();
     const common = parseGitPathPointer(await readBoundedGitPointer(commonFile));
+    heartbeat();
     if (!common || possiblyLossyPath(common)) return null;
     signal.throwIfAborted();
     const commonDir = common === "../.." ? path.dirname(path.dirname(resolvedAdmin)) : await realpath(gitPointerTarget(admin, common));
+    heartbeat();
     return possiblyLossyPath(commonDir) ? null : { commonDir };
   }
 
   async function inspect(directory: string): Promise<readonly string[] | undefined> {
-    const marker = await probe((signal) => readMarker(directory, signal));
+    const marker = await probe((signal, heartbeat) => readMarker(directory, signal, heartbeat));
     if (!marker) return undefined;
     const parent = path.dirname(directory);
     // Finish this directory's budgeted probe before requesting an ancestor.
@@ -127,19 +136,23 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
     if ((requiresGitDiscovery && !installedGitVersion && !usePackagedRecoveryHints) || !path.isAbsolute(cwd)) return undefined;
     try {
       let missing = false;
-      const directory = await probe(async (signal) => {
+      const directory = await probe(async (signal, heartbeat) => {
         const info = await lstat(cwd).catch((error: NodeJS.ErrnoException) => {
           missing = error.code === "ENOENT";
           if (!missing && error.code !== "ENOTDIR") throw error;
           return null;
         });
+        heartbeat();
         if (!info || (!info.isDirectory() && !info.isSymbolicLink())) return null;
         signal.throwIfAborted();
         const resolved = await realpath(cwd);
+        heartbeat();
         if (possiblyLossyPath(resolved)) throw new Error("Unrecognized checkout path");
         if (info.isDirectory()) return resolved;
         signal.throwIfAborted();
-        return (await status(resolved))?.isDirectory() ? resolved : null;
+        const resolvedInfo = await status(resolved);
+        heartbeat();
+        return resolvedInfo?.isDirectory() ? resolved : null;
       });
       const possible = directory ? await find(directory) : [];
       demand.signal?.throwIfAborted();
@@ -196,16 +209,18 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
       const env = process.env;
       if (!gitEnvironmentVersion()) return undefined;
       const runtime = getSelectedManagedGit();
-      return await runPrMetadataFileProbe(async (signal) => {
-        const observed = await observeInventoryCheckout(cwd, undefined, signal);
+      return await runPrMetadataFileProbe(async (signal, heartbeat) => {
+        const observed = await observeInventoryCheckout(cwd, undefined, signal, undefined, heartbeat);
         if (!observed?.repository || !observed.checkoutRoot || !observed.commonDirectory || !observed.gitDirectory) return undefined;
         signal.throwIfAborted();
         const commonDir = observed.dotGitDirectory ? await realpath(observed.commonDirectory) : observed.commonDirectory;
+        if (observed.dotGitDirectory) heartbeat();
         // Git can skip a nested .git directory when either discovery
         // directory is no longer searchable, even if HEAD is unchanged.
         for (const name of ["objects", "refs"]) {
           signal.throwIfAborted();
           await access(path.join(commonDir, name), constants.X_OK);
+          heartbeat();
         }
         return {
           root: observed.checkoutRoot,
