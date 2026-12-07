@@ -236,6 +236,12 @@ fn nonblocking(fd: RawFd) -> io::Result<()> {
     status(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })
 }
 
+fn socket_poll_event(sock: RawFd, read: bool, write: bool) -> libc::pollfd {
+    let events = if read { libc::POLLIN } else { 0 } | if write { libc::POLLOUT } else { 0 };
+    // poll reports a hangup even with no requested events.
+    libc::pollfd { fd: if events == 0 { -1 } else { sock }, events, revents: 0 }
+}
+
 pub fn relay(path: &Path, greeting: &[u8]) -> io::Result<()> {
     use libc::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, STDIN_FILENO as INPUT, STDOUT_FILENO as OUTPUT};
     let mut stream = connect(path)?;
@@ -244,10 +250,11 @@ pub fn relay(path: &Path, greeting: &[u8]) -> io::Result<()> {
     for fd in [sock, INPUT, OUTPUT] { nonblocking(fd)?; }
     let event = |fd, events| libc::pollfd { fd, events, revents: 0 };
     let (mut up, mut down) = (Buffer::new(), Buffer::new());
+    let mut hung_up = false;
     loop {
         let mut events = [
-            event(if up.empty() { INPUT } else { -1 }, POLLIN),
-            event(sock, if down.empty() { POLLIN } else { 0 } | if up.empty() { 0 } else { POLLOUT }),
+            event(if up.empty() && !hung_up { INPUT } else { -1 }, POLLIN),
+            socket_poll_event(sock, down.empty(), !up.empty() && !hung_up),
             event(if down.empty() { -1 } else { OUTPUT }, POLLOUT),
         ];
         // SAFETY: poll receives a writable array of exactly three entries.
@@ -256,9 +263,12 @@ pub fn relay(path: &Path, greeting: &[u8]) -> io::Result<()> {
             continue;
         }
         let [input, socket, output] = events.map(|entry| entry.revents);
+        // Drain the peer's final response before observing EOF. After a
+        // hangup, pending bytes to the peer must not keep its fd in poll.
+        hung_up |= socket & POLLHUP != 0;
         if output & POLLOUT != 0 { down.write(OUTPUT)?; }
-        if socket & POLLOUT != 0 { up.write(sock)?; }
-        if input & (POLLIN | POLLHUP) != 0 && up.empty() && !up.read(INPUT)? { return Ok(()); }
+        if !hung_up && socket & POLLOUT != 0 { up.write(sock)?; }
+        if !hung_up && input & (POLLIN | POLLHUP) != 0 && up.empty() && !up.read(INPUT)? { return Ok(()); }
         if socket & (POLLIN | POLLHUP) != 0 && down.empty() && !down.read(sock)? { return Ok(()); }
         if (input | socket | output) & (POLLERR | POLLNVAL) != 0 || output & POLLHUP != 0 {
             return Ok(());
@@ -268,11 +278,26 @@ pub fn relay(path: &Path, greeting: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::connect;
+    use super::{connect, socket_poll_event};
     use std::{
         fs,
-        os::unix::{fs::{symlink, DirBuilderExt as _, PermissionsExt as _}, net::UnixListener},
+        os::{
+            fd::AsRawFd as _,
+            unix::{fs::{symlink, DirBuilderExt as _, PermissionsExt as _}, net::{UnixListener, UnixStream}},
+        },
     };
+
+    #[test]
+    fn a_closed_peer_cannot_wake_poll_while_only_stdout_can_progress() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let mut blocked = socket_poll_event(socket.as_raw_fd(), false, false);
+        // SAFETY: both calls pass one writable pollfd and do not block.
+        assert_eq!(unsafe { libc::poll(&mut blocked, 1, 0) }, 0);
+        let mut readable = socket_poll_event(socket.as_raw_fd(), true, false);
+        assert_eq!(unsafe { libc::poll(&mut readable, 1, 0) }, 1);
+        assert_ne!(readable.revents & (libc::POLLIN | libc::POLLHUP), 0);
+    }
 
     #[test]
     fn only_connects_to_the_private_socket_at_the_verified_path() {

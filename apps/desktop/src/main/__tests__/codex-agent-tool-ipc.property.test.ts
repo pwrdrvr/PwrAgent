@@ -8,11 +8,39 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { supportsMcpStdioRelayTests } from "../../../scripts/mcp-stdio-relay-test-fixture.mjs";
 import { AgentToolMcpServer, type CodexAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
-import { bindCodexAgentToolRuntime } from "../agent-tools/codex-agent-tool-ipc";
+import { bindCodexAgentToolRuntime, CodexAgentToolIpc } from "../agent-tools/codex-agent-tool-ipc";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
 import { buildCodexAgentToolsMcpConfig } from "../app-server/codex-thread-config";
 
 const supported = supportsMcpStdioRelayTests();
+
+it.skipIf(!supported)("releases a retired process from dormant grants and reuses them on resume", async () => {
+  const executable = inject("nativeHelperFixtures").mcpStdio!;
+  const ipc = new CodexAgentToolIpc(async () => {}, () => executable);
+  const retired = fixtureLauncher();
+  const replacement = fixtureLauncher();
+  const owned = (child: typeof retired.child) => ({
+    child, isCurrent: () => child.exitCode === null && child.signalCode === null,
+  });
+  try {
+    for (const grant of ["dormant", "resumed"]) {
+      await ipc.configuration(grant);
+      await ipc.bindRuntime(grant, owned(retired.child));
+    }
+    await ipc.bindRuntime("resumed", owned(replacement.child));
+    const stopped = once(retired.child, "exit");
+    retired.child.kill();
+    await stopped;
+    expect(ipc["grants"].get("dormant")).toEqual({});
+    expect(ipc["grants"].get("resumed")?.runtime?.process.child).toBe(replacement.child);
+    await ipc.bindRuntime("dormant", owned(replacement.child));
+    expect(ipc["grants"].get("dormant")?.runtime?.process.child).toBe(replacement.child);
+  } finally {
+    await ipc.close();
+    retired.child.kill();
+    replacement.child.kill();
+  }
+});
 
 it.skipIf(!supported)("uses the native socket and preserves owner dispatch across a fork and runtime replacement", async () => {
   const executable = inject("nativeHelperFixtures").mcpStdio!;

@@ -1,3 +1,4 @@
+import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -23,6 +24,9 @@ import { deliverRendererAgentEvent, forgetRendererAgentEvents, startRendererPlan
 import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
 import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
+import * as claudeExecutable from "../claude/claude-executable";
+import * as claudeModels from "../claude/claude-models";
+import * as claudeSdk from "../claude/claude-sdk";
 import { CLAUDE_SELF_STARTED_TURN_HELD_REASON } from "../claude/claude-self-started-turns";
 import {
   CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
@@ -510,6 +514,45 @@ describe("Claude SDK backend", () => {
       expect(setMcpServers).not.toHaveBeenCalled();
     } finally {
       await f.backend.close();
+    }
+  });
+
+  it.skipIf(process.platform !== "darwin")("falls back to HTTP when Claude never answers the native MCP status request", async () => {
+    const status = Promise.withResolvers<Awaited<ReturnType<Query["mcpServerStatus"]>>>();
+    const mcpServerStatus = vi.fn(() => status.promise);
+    const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} });
+    const f = await fixture(undefined, { mcpServerStatus, setMcpServers });
+    const macho = vi.spyOn(claudeExecutable, "isClaudeMachOExecutable").mockResolvedValue(true);
+    const sdk = vi.spyOn(claudeSdk, "loadClaudeAgentSdk").mockResolvedValue({
+      query: f.run,
+    } as unknown as Awaited<ReturnType<typeof claudeSdk.loadClaudeAgentSdk>>);
+    const harness = vi.spyOn(claudeModels, "claudeHarnessOptions").mockImplementation((_command, _env, owner) => {
+      owner?.spawned(new ChildProcess());
+      return {};
+    });
+    const backend = f.openBackend({ ...f.backendOptions, query: undefined, mcpStartupTimeoutMs: 25 });
+    const revoke = vi.fn();
+    const server = { name: "pwragent", type: "stdio" as const, command: "/fixture/relay",
+      args: ["--codex-stdio", "/fixture/socket"] as [string, string], env: {} };
+    const mcpServers = { pwragent: { type: "http" as const, url: "http://127.0.0.1:9/mcp" } };
+    let starting: ReturnType<typeof backend.startTurn> | undefined;
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      starting = backend.startTurn({ threadId, input: [{ type: "text", text: "Continue" }], mcpServers,
+        registerOwnedMcp: async () => ({ server, bindThread: vi.fn(), revoke }) });
+      void starting.catch(() => {});
+      await vi.waitFor(() => expect(setMcpServers).toHaveBeenLastCalledWith(mcpServers));
+      await starting;
+      expect(setMcpServers.mock.calls).toEqual([[{ pwragent: server }], [mcpServers]]);
+      expect(mcpServerStatus).toHaveBeenCalledOnce();
+      expect(revoke).toHaveBeenCalledOnce();
+    } finally {
+      status.resolve([]);
+      await starting?.catch(() => {});
+      await backend.close();
+      harness.mockRestore();
+      sdk.mockRestore();
+      macho.mockRestore();
     }
   });
 

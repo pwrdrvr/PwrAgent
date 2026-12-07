@@ -61,8 +61,9 @@ HTTP or stdio-to-HTTP paths.
 The Rust crate records the PwrGit and PwrDisk MIT notices and the locked
 dependency notices. Desktop release preparation builds each target before
 signing. Outpost installs build the target from the packed Rust sources and
-lockfile. Outpost can still install without Cargo and use its existing HTTP
-and Dynamic Tools paths. A requested native configuration requires the relay.
+lockfile. Outpost can still install when the optional Rust build fails and use
+its existing HTTP and Dynamic Tools paths. Release validation and a requested
+native configuration require the relay.
 
 ## Claude and ACP launch support
 

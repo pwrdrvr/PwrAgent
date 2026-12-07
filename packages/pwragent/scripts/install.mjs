@@ -21,8 +21,7 @@ if (workerData?.kind === "pwragent-native-helper") {
     buildMcpStdioRelay({ outputRoot: root, packaged: true,
       destination: path.join(root, "resources/mcp-stdio-relay/pwragent-mcp-stdio-relay") });
   } catch (error) {
-    if (error.cause?.code !== "ENOENT") throw error;
-    console.warn("Cargo is unavailable. Native MCP stdio requires a Rust toolchain at Outpost install time.");
+    console.warn(`Optional native MCP stdio relay could not be built: ${error.message}`);
   }
 } else {
   const { stageRuntime } = await import("./stage-runtime.mjs");

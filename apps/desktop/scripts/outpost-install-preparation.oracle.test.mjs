@@ -8,7 +8,7 @@ import { runNativeFixtureCommand } from "../src/test-setup/native-helper-fixture
 // This is a coordination model around the actual installer and actual Worker
 // lifecycle. Native output and all real Git probes have separate runtime oracles.
 it("starts both preparations and joins the remaining owner when either one fails", async ({ signal, onTestFinished }) => {
-  for (const failure of ["none", "native", "git"]) {
+  for (const failure of ["none", "native", "git", "stdio"]) {
     const root = mkdtempSync(join(tmpdir(), "outpost-preparation-model-"));
     const scripts = join(root, "scripts");
     mkdirSync(scripts);
@@ -50,7 +50,10 @@ it("starts both preparations and joins the remaining owner when either one fails
       }
     `);
     writeFileSync(join(scripts, "build-mcp-stdio-relay.mjs"), shared + `
-      export function buildMcpStdioRelay() { mark("stdio.ended"); }
+      export function buildMcpStdioRelay() {
+        mark("stdio.ended");
+        if (failure === "stdio") throw new Error("modeled incompatible Rust toolchain");
+      }
     `);
     writeFileSync(join(scripts, "stage-runtime.mjs"), shared + `
       import { setTimeout } from "node:timers/promises";
@@ -97,8 +100,10 @@ it("starts both preparations and joins the remaining owner when either one fails
     writeFileSync(gitGate, "");
     const result = await outcome;
     signal.throwIfAborted();
-    expect(result.ok).toBe(failure === "none");
-    if (failure !== "none") expect(result.error.message).toContain(failure === "native" ? "modeled native failure" : "modeled Git failure");
+    expect(result.ok).toBe(failure === "none" || failure === "stdio");
+    if (failure === "native" || failure === "git") {
+      expect(result.error.message).toContain(failure === "native" ? "modeled native failure" : "modeled Git failure");
+    }
     expect(existsSync(join(root, "native.ended"))).toBe(true);
     expect(existsSync(join(root, "stdio.ended"))).toBe(failure !== "native");
     expect(existsSync(join(root, "git.ended"))).toBe(true);

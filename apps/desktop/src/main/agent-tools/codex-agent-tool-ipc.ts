@@ -27,6 +27,7 @@ export type CodexAgentToolStdioConfig = {
 export type OwnedCodexProcess = { child: ChildProcess; isCurrent: () => boolean };
 type RegisteredRuntime = { process: OwnedCodexProcess; identity: string; sockets: Set<Socket> };
 type Registration = { runtime?: RegisteredRuntime; binding?: { child: ChildProcess } };
+type ChildRegistrations = { grants: Set<Registration>; onExit: () => void };
 
 // The thread config crosses the Codex client adapter before reaching the
 // selected App Server generation. Find the issuing owner by its run endpoint.
@@ -56,6 +57,7 @@ export function matchesCodexRelayAncestry(root: string, ancestry: readonly strin
 export class CodexAgentToolIpc {
   private readonly sockets = new Set<Socket>();
   private readonly grants = new Map<string, Registration>();
+  private readonly childRegistrations = new Map<ChildProcess, ChildRegistrations>();
   private readonly server = createServer({ pauseOnConnect: true }, (socket) => this.accept(socket));
   private pending = 0;
   private directory?: string;
@@ -89,8 +91,15 @@ export class CodexAgentToolIpc {
     if (!registration || !owned.isCurrent() || !owned.child.pid) {
       throw new Error("PwrAgent MCP registration or its owned Codex runtime has ended.");
     }
-    const binding = registration.binding?.child === owned.child ? registration.binding : { child: owned.child };
-    registration.binding = binding;
+    const previousBinding = registration.binding;
+    const binding = previousBinding?.child === owned.child ? previousBinding : { child: owned.child };
+    if (binding !== previousBinding) {
+      registration.binding = binding;
+      this.trackChild(owned.child, registration);
+      if (previousBinding && previousBinding.child !== registration.runtime?.process.child) {
+        this.untrackChild(previousBinding.child, registration);
+      }
+    }
     let probe = rootProbes.get(owned.child);
     if (!probe) {
       probe = runProbe(this.executable(), ["--codex-root", String(owned.child.pid)], {
@@ -114,18 +123,60 @@ export class CodexAgentToolIpc {
     }
     const previous = registration.runtime;
     if (previous?.process.child === owned.child) return;
-    for (const socket of previous?.sockets ?? []) socket.destroy();
+    if (previous) {
+      for (const socket of previous.sockets) socket.destroy();
+      this.untrackChild(previous.process.child, registration);
+    }
     registration.runtime = { process: owned, identity, sockets: new Set() };
   }
 
+  private trackChild(child: ChildProcess, registration: Registration): void {
+    let tracked = this.childRegistrations.get(child);
+    if (!tracked) {
+      const grants = new Set<Registration>();
+      const onExit = () => {
+        this.childRegistrations.delete(child);
+        for (const grant of grants) {
+          if (grant.binding?.child === child) delete grant.binding;
+          if (grant.runtime?.process.child === child) {
+            for (const socket of grant.runtime.sockets) socket.destroy();
+            delete grant.runtime;
+          }
+        }
+      };
+      child.once("exit", onExit);
+      tracked = { grants, onExit };
+      this.childRegistrations.set(child, tracked);
+    }
+    tracked.grants.add(registration);
+  }
+
+  private untrackChild(child: ChildProcess, registration: Registration): void {
+    const tracked = this.childRegistrations.get(child);
+    if (!tracked) return;
+    tracked.grants.delete(registration);
+    if (tracked.grants.size === 0) {
+      child.off("exit", tracked.onExit);
+      this.childRegistrations.delete(child);
+    }
+  }
+
   revoke(token: string): void {
-    for (const socket of this.grants.get(token)?.runtime?.sockets ?? []) socket.destroy();
+    const registration = this.grants.get(token);
+    if (!registration) return;
     this.grants.delete(token);
+    if (registration.binding) this.untrackChild(registration.binding.child, registration);
+    if (registration.runtime) {
+      this.untrackChild(registration.runtime.process.child, registration);
+      for (const socket of registration.runtime.sockets) socket.destroy();
+    }
   }
 
   async close(): Promise<void> {
     this.closed = true;
     this.grants.clear();
+    for (const [child, { onExit }] of this.childRegistrations) child.off("exit", onExit);
+    this.childRegistrations.clear();
     await this.starting?.catch(() => undefined);
     if (this.endpoint) listeners.delete(this.endpoint);
     for (const socket of this.sockets) socket.destroy();

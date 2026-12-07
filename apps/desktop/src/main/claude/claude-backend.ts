@@ -351,6 +351,7 @@ async function configureClaudeStartupMcp(
   initialize: boolean,
   signal: AbortSignal,
   timeoutMs: number,
+  verifyOwnedConnection = false,
 ): Promise<void> {
   const timer = new AbortController();
   const waitSignal = AbortSignal.any([signal, timer.signal]);
@@ -371,6 +372,11 @@ async function configureClaudeStartupMcp(
           if (Object.keys(result.errors).length > 0) {
             throw new Error("Claude Code refused one or more MCP servers. Check the connections and try again.");
           }
+        }
+        if (verifyOwnedConnection) {
+          waitSignal.throwIfAborted();
+          const status = (await query.mcpServerStatus()).find(({ name }) => name === PWRAGENT_TOOL_NAMESPACE);
+          if (status?.status !== "connected") throw new Error("Claude did not connect the native PwrAgent MCP server.");
         }
       })(),
       delay(timeoutMs, undefined, { signal: waitSignal, ref: false }).then(() => {
@@ -1973,9 +1979,7 @@ export class ClaudeBackend {
             try {
               await configureClaudeStartupMcp(current.query, {
                 ...config.mcpServers, [PWRAGENT_TOOL_NAMESPACE]: registration.server,
-              }, false, controller.signal, mcpTimeout);
-              const status = (await current.query.mcpServerStatus()).find(({ name }) => name === PWRAGENT_TOOL_NAMESPACE);
-              if (status?.status !== "connected") throw new Error("Claude did not connect the native PwrAgent MCP server.");
+              }, false, controller.signal, mcpTimeout, true);
               current.ownedMcp = registration;
               current.onClosed.push(registration.revoke);
             } catch {
