@@ -1,11 +1,11 @@
-import type { PrSummary, ThreadPullRequestMergeTarget } from "@pwragent/shared/contracts/navigation";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import type { TooltipKeep } from "../../lib/useViewportTooltip";
 import { copyText } from "../../lib/copy-text";
 import { PrCardMergeControl } from "./PrCardMergeControl";
-import type { PullRequestMergeService } from "./pull-request-merge-context";
+import type { PrCardMerge } from "./pull-request-merge-context";
 
-export type PrCardMerge = { thread: ThreadPullRequestMergeTarget; service: PullRequestMergeService };
+export type { PrCardMerge } from "./pull-request-merge-context";
 
 export function PrCardActions(props: {
   pr: PrSummary;
@@ -48,8 +48,7 @@ export function PrCardActions(props: {
     <PrCardMergeControl
       key={pr.url}
       pr={pr}
-      thread={merge.thread}
-      service={merge.service}
+      {...merge}
       {...(props.stack ? { stack: props.stack } : {})}
       trailing={buttons}
       onLayoutChange={props.onLayoutChange}

@@ -17,6 +17,24 @@ const MAX_ROWS = 256;
 const MISSING_TTL_MS = 15_000;
 const FACTS_TTL_MS = 30_000;
 
+// A merge can outlive the row it started from. Compare owner observations
+// against that capture even when a later lookup reuses a previously cached row.
+let titleGeneration = 0;
+const observedTitles = new WeakMap<{ title: string }, number>();
+
+export function captureThreadTitleGeneration(): number {
+  return ++titleGeneration;
+}
+
+export function threadTitleGeneration(value: { title: string } | undefined): number {
+  return value ? observedTitles.get(value) ?? 0 : 0;
+}
+
+export function observeThreadTitle<T extends { title: string }>(value: T, generation = titleGeneration): T {
+  observedTitles.set(value, generation);
+  return value;
+}
+
 function rowKey(target: Target, owner: FederationRemoteTarget | undefined): string {
   return JSON.stringify([owner?.instanceId ?? null, target.backend, target.threadId]);
 }
@@ -60,7 +78,7 @@ export function observeThreadLinkRows(
     const key = rowKey({ backend: thread.source, threadId: thread.id }, owner);
     // Do not duplicate the entire navigation inventory for transcript links.
     if (!active?.has(key) && !details?.has(key)) continue;
-    const entry = { expiresAt: Date.now() + FACTS_TTL_MS, promise: Promise.resolve(thread) };
+    const entry = { expiresAt: Date.now() + FACTS_TTL_MS, promise: Promise.resolve(observeThreadTitle(thread)) };
     if (active?.has(key)) active.set(key, entry);
     if (details?.has(key)) details.set(key, entry);
   }
@@ -129,7 +147,7 @@ export function readThreadLinkRow(
       if (!row && (!page.complete || page.coverage.state !== "complete")) {
         throw new Error("The thread's owner has not finished resolving its navigation rows.");
       }
-      return row;
+      return row && observeThreadTitle(row);
     } catch (error) {
       if (owner) {
         try {

@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type RefObject } from "react";
-import type { PrSummary, ThreadPullRequestMergeTarget } from "@pwragent/shared/contracts/navigation";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import {
   THREAD_TODO_MERGE_METHOD_LABELS,
   type ThreadTodoMergeMethod,
@@ -16,7 +16,7 @@ import {
   pullRequestMergeQuestion,
   pullRequestStackMergePlan,
 } from "./PrCardMergeControl";
-import type { PullRequestMergeService } from "./pull-request-merge-context";
+import type { PrCardMerge } from "./pull-request-merge-context";
 import { usePullRequestMergeOffer } from "./usePullRequestMergeOffer";
 
 /**
@@ -25,10 +25,8 @@ import { usePullRequestMergeOffer } from "./usePullRequestMergeOffer";
  * button runs; choosing another one makes it the project's, as the card's
  * method list does. The result arrives as a toast, as the card's does.
  */
-export function MergePullRequestDialog(props: {
+export function MergePullRequestDialog(props: PrCardMerge & {
   pr: PrSummary;
-  thread: ThreadPullRequestMergeTarget;
-  service: PullRequestMergeService;
   /** The PR's stack membership: a GitHub stack's merge can land layers below it. */
   stack?: CompactStackMembership;
   onClose: () => void;
@@ -64,7 +62,7 @@ export function MergePullRequestDialog(props: {
     if (running) return;
     setRunning(true);
     void service.merge({
-      thread: props.thread,
+      thread: props.thread, threadLink: props.threadLink,
       pr,
       method: method ?? "squash",
       rememberMethod: offer.kind === "merge" && method !== offer.method,
