@@ -16,6 +16,8 @@ import {
   createFactoryDeliveryLoopGithubClient,
   mergeHydratedDeliveryLoopIssues,
   parseDeliveryLoopPullRequests,
+  type FactoryDeliveryLoopGithubClient,
+  type ObservedDeliveryLoopTaskStatus,
 } from "../factory/factory-delivery-loop-github";
 import {
   createFactoryDeliveryLoopLinearClient,
@@ -24,6 +26,7 @@ import {
   parseLinearIssuesPayload,
   resolveLinearTargetState,
   selectLinearMcpConnectionIds,
+  type FactoryDeliveryLoopLinearClient,
   type HydratedLinearIssue,
 } from "../factory/factory-delivery-loop-linear";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
@@ -31,10 +34,14 @@ import {
   buildDeliveryLoopDispatchPrompt,
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
+  extractFencedCodeBlocks,
   hydrateLocalTodosAsDeliveryLoopItems,
+  observeOperatorReplyOnThread,
   observeThreadAsDeliveryLoopTaskStatus,
   parseAssistantReviewerVerdict,
+  parseAssistantRunDisposition,
 } from "../factory/factory-delivery-loop-wiring";
+import { createDeliveryLoopIntakeTriager } from "../factory/factory-autopilot-intake";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
@@ -1625,5 +1632,324 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(rateLimitedCalls).toBe(1);
     expect(rlSync.warnings?.length).toBeGreaterThan(0);
     expect(rlSync.issues[0]?.relationsHydrated).toBe(false);
+  });
+
+  it("parses structured run dispositions in linear O(L) time and guards reused-thread observation against stale turns", () => {
+    // 1. Multiple fenced blocks: last valid disposition wins.
+    const multi = [
+      "Debug snippet:",
+      "```json",
+      '{"foo": "bar"}',
+      "```",
+      "Final outcome:",
+      "```json",
+      '{"disposition": "no_change_needed", "summary": "Already fixed in commit abc123", "evidence": "Unit test passes on main"}',
+      "```",
+    ].join("\n");
+    expect(parseAssistantRunDisposition(multi)).toEqual({
+      disposition: "no_change_needed",
+      summary: "Already fixed in commit abc123",
+      evidence: "Unit test passes on main",
+    });
+
+    // 2. Whole-message plain JSON fallback without fences.
+    expect(parseAssistantRunDisposition('{"disposition":"deferred","summary":"Wait","resumeCondition":"After v2"}')).toEqual({
+      disposition: "deferred",
+      summary: "Wait",
+      resumeCondition: "After v2",
+    });
+
+    // 3. Scaling check: adversarial unclosed triple backticks stay strictly linear (no regex backtracking cliff).
+    for (const count of [500, 1000, 2000]) {
+      const adversarial = `${"```unclosed\n".repeat(count)}\n\`\`\`json\n{"disposition":"duplicate","summary":"Dup","duplicateOf":"PWR-10"}\n\`\`\``;
+      const blocks = extractFencedCodeBlocks(adversarial);
+      expect(blocks.length).toBeGreaterThanOrEqual(1);
+      expect(parseAssistantRunDisposition(adversarial)).toEqual({
+        disposition: "duplicate",
+        summary: "Dup",
+        duplicateOf: "PWR-10",
+      });
+    }
+
+    // 4. Reused thread guard: stale assistant message matching previousAssistantMessageId fails instead of re-emitting Turn 1's disposition.
+    const staleReused = observeThreadAsDeliveryLoopTaskStatus(
+      "wt-reused-disp",
+      {
+        backend: "codex",
+        fetchedAt: 5000,
+        threadId: "wt-reused-disp",
+        threadStatus: "idle",
+        replay: {
+          entries: [],
+          messages: [
+            { id: "m-u1", role: "user", text: "Turn 1" },
+            {
+              id: "m-a1",
+              role: "assistant",
+              text: '```json\n{"disposition":"blocked_needs_input","summary":"Need choice","question":"A or B?"}\n```',
+            },
+          ],
+          lastAssistantMessage: '{"disposition":"blocked_needs_input"}',
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      } as AppServerReadThreadResponse,
+      { previousAssistantMessageId: "m-a1" },
+    );
+    expect(staleReused.status).toBe("failed");
+
+    // 5. New assistant message ID parses cleanly and reports its message ID.
+    const freshReused = observeThreadAsDeliveryLoopTaskStatus(
+      "wt-reused-disp",
+      {
+        backend: "codex",
+        fetchedAt: 6000,
+        threadId: "wt-reused-disp",
+        threadStatus: "idle",
+        replay: {
+          entries: [],
+          messages: [
+            { id: "m-u1", role: "user", text: "Turn 1" },
+            { id: "m-a1", role: "assistant", text: "Turn 1 reply" },
+            { id: "m-u2", role: "user", text: "Use option B" },
+            {
+              id: "m-a2",
+              role: "assistant",
+              text: '```json\n{"disposition":"no_change_needed","summary":"Option B already active","evidence":"Verified config.ts"}\n```',
+            },
+          ],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      } as AppServerReadThreadResponse,
+      { previousAssistantMessageId: "m-a1" },
+    );
+    expect(freshReused.status).toBe("completed");
+    expect(freshReused.assistantMessageId).toBe("m-a2");
+    expect(freshReused.rawDisposition).toEqual({
+      disposition: "no_change_needed",
+      summary: "Option B already active",
+      evidence: "Verified config.ts",
+    });
+
+    // 6. Operator reply observer ignores automation turns and detects human replies after sinceMs.
+    const autoOnlyReply = observeOperatorReplyOnThread({
+      backend: "codex",
+      fetchedAt: 7000,
+      threadId: "wt-reused-disp",
+      replay: {
+        entries: [],
+        messages: [
+          { id: "m-u3", role: "user", text: "Automated prompt", origin: { kind: "automation" }, createdAt: 7000 },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse, 5000);
+    expect(autoOnlyReply).toBeUndefined();
+
+    const humanReply = observeOperatorReplyOnThread({
+      backend: "codex",
+      fetchedAt: 8000,
+      threadId: "wt-reused-disp",
+      replay: {
+        entries: [],
+        messages: [
+          { id: "m-a1", role: "assistant", text: "A or B?", createdAt: 5000 },
+          { id: "m-u4", role: "user", text: "Use option B", createdAt: 8000 },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse, 5000);
+    expect(humanReply).toEqual({ at: 8000, text: "Use option B" });
+  });
+
+  it("wires Jev intake triage before builder dispatch, writes labels/states in code, and settles structured builder dispositions end to end", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-dl-pwr299-e2e-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    let clock = 1_790_060_000_000;
+    const projectKey = "directory:/example/pwr299";
+    const appliedLabels: Array<{ issueKey: string; label?: string; duplicateOf?: string }> = [];
+    const transitions: Array<{ issueKey: string; nextState: string }> = [];
+    const comments: Array<{ issueKey: string; body: string }> = [];
+    const dispatchedBuilders: string[] = [];
+    const cleanedUpThreads: string[] = [];
+
+    const linearIssues: HydratedLinearIssue[] = [
+      { id: "u-dup", key: "PWR-901", title: "Fix retry jitter backoff bug", description: "Same as PWR-900", state: "todo", labels: [], updatedAt: clock, blockedBy: [] },
+      { id: "u-ans", key: "PWR-902", title: "How do I enable dry-run mode?", description: "Question about docs", state: "todo", labels: [], updatedAt: clock, blockedBy: [] },
+      { id: "u-spec", key: "PWR-903", title: "Redesign scheduler fairness", description: "Needs spec", state: "todo", labels: [], updatedAt: clock, blockedBy: [] },
+      { id: "u-ready", key: "PWR-904", title: "Trim whitespace on branch name", description: "Simple fix", state: "todo", labels: [], updatedAt: clock, blockedBy: [] },
+      { id: "u-canon", key: "PWR-900", title: "Fix retry jitter backoff bug", description: "Canonical issue", state: "done", labels: [], updatedAt: clock, blockedBy: [] },
+    ];
+
+    const triager = createDeliveryLoopIntakeTriager({
+      askJev: async (req) => {
+        if (req.state.reference === "PWR-901") {
+          return {
+            route: { choice: "duplicate" },
+            kind: { choice: "bug" },
+            sensitive: { choice: "none" },
+            spec_needed: { value: 0.1 },
+            answer_only: { value: 0.05 },
+            duplicate_of: { choice: "PWR-900" },
+          };
+        }
+        if (req.state.reference === "PWR-902") {
+          return {
+            route: { choice: "agent-ready" },
+            kind: { choice: "question" },
+            sensitive: { choice: "none" },
+            spec_needed: { value: 0.1 },
+            answer_only: { value: 0.92 },
+          };
+        }
+        if (req.state.reference === "PWR-903") {
+          return {
+            route: { choice: "agent-ready" },
+            kind: { choice: "feature" },
+            sensitive: { choice: "none" },
+            spec_needed: { value: 0.88 },
+            answer_only: { value: 0.05 },
+          };
+        }
+        return {
+          route: { choice: "agent-ready" },
+          kind: { choice: "bug" },
+          sensitive: { choice: "none" },
+          spec_needed: { value: 0.15 },
+          answer_only: { value: 0.02 },
+        };
+      },
+      now: () => ++clock,
+    });
+
+    const linearClient: FactoryDeliveryLoopLinearClient = {
+      hasLinearConnection: async () => true,
+      fetchTeamIssues: async () => linearIssues.map((i) => ({ ...i })),
+      transitionIssueState: async ({ issueId, issueKey, nextState }) => {
+        transitions.push({ issueKey, nextState });
+        const target = linearIssues.find((i) => i.id === issueId);
+        if (target) target.state = nextState;
+      },
+      postIssueComment: async ({ issueKey, body }) => {
+        comments.push({ issueKey, body });
+      },
+      applyIssueLabel: async ({ issueKey, label, duplicateOf }) => {
+        appliedLabels.push({ issueKey, label, duplicateOf });
+      },
+    };
+
+    const githubClient: FactoryDeliveryLoopGithubClient = {
+      fetchPullRequests: async () => [],
+      disarmAutoMerge: async () => undefined,
+      armAutoMerge: async () => undefined,
+    };
+
+    let taskStatusOverride: ObservedDeliveryLoopTaskStatus | undefined;
+    let operatorReplyOverride: { at: number; text?: string } | undefined;
+
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient,
+      githubClient,
+      triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
+        await triager.triageIssue({ issue, existingIssues, specNeededThreshold }),
+      dispatchThread: async ({ issue, prompt }) => {
+        dispatchedBuilders.push(`${issue.key}:${prompt.includes("Operator reply:") ? "resumed" : "initial"}`);
+        return { threadId: `wt-${issue.key}`, worktreePath: `/tmp/wt/${issue.key}` };
+      },
+      cleanupThreadWorktree: async ({ threadId }) => {
+        cleanedUpThreads.push(threadId);
+      },
+      readTaskStatus: async () => taskStatusOverride,
+      checkOperatorReply: async () => operatorReplyOverride,
+      now: () => ++clock,
+    });
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: new SqliteFactoryDeliveryLoopStore(db),
+      leaseHeld: () => true,
+      syncProjectIssues: wiring.syncProjectIssues,
+      ports: wiring.ports,
+      now: () => ++clock,
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_intake_triage", projectKey, enabled: true, specNeededThreshold: 0.7 });
+    await runtime.command({ action: "update_caps", projectKey, caps: { perTick: { preflight: 10, implement: 5 } } });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    // Tick 1: Jev triages PWR-901 (duplicate), PWR-902 (answer_only), PWR-903 (spec_needed), PWR-904 (agent_ready).
+    // ZERO builder worktrees spun up on tick 1!
+    const tick1 = await runtime.evaluateTick({ projectKey });
+    expect(dispatchedBuilders).toEqual([]);
+    expect(appliedLabels).toEqual([
+      { issueKey: "PWR-901", label: "duplicate", duplicateOf: "PWR-900" },
+      { issueKey: "PWR-902", label: "answer-only", duplicateOf: undefined },
+      { issueKey: "PWR-903", label: "spec-needed", duplicateOf: undefined },
+      { issueKey: "PWR-904", label: "agent-ready", duplicateOf: undefined },
+    ]);
+    expect(tick1.snapshot.issues.find((i) => i.key === "PWR-901")?.state).toBe("duplicate");
+    expect(tick1.snapshot.issues.find((i) => i.key === "PWR-902")?.state).toBe("requires_human");
+    expect(tick1.snapshot.issues.find((i) => i.key === "PWR-903")?.state).toBe("input_required");
+    expect(tick1.snapshot.issues.find((i) => i.key === "PWR-904")?.state).toBe("todo");
+
+    // Tick 2: ONLY agent-ready PWR-904 spins up a builder worktree (PWR-900 is already in_progress so skip it by marking it done).
+    linearIssues.find((i) => i.key === "PWR-900")!.state = "done";
+    const tick2 = await runtime.evaluateTick({ projectKey });
+    expect(dispatchedBuilders).toEqual(["PWR-904:initial"]);
+    expect(tick2.snapshot.issues.find((i) => i.key === "PWR-904")?.state).toBe("in_progress");
+
+    // Tick 3: PWR-904 builder finishes with blocked_needs_input -> settles to input_required on turn 1 with ZERO retries!
+    taskStatusOverride = {
+      taskId: "wt-PWR-904",
+      status: "completed",
+      assistantMessageId: "msg-1",
+      rawDisposition: {
+        disposition: "blocked_needs_input",
+        summary: "Unclear edge case",
+        question: "Should trailing slashes also be stripped?",
+      },
+    };
+    const tick3 = await runtime.evaluateTick({ projectKey });
+    expect(tick3.snapshot.issues.find((i) => i.key === "PWR-904")?.state).toBe("input_required");
+    expect(dispatchedBuilders).toEqual(["PWR-904:initial"]);
+    expect(cleanedUpThreads).toEqual([]);
+
+    // Tick 4: Idle tick while in input_required -> zero retries!
+    taskStatusOverride = undefined;
+    const tick4 = await runtime.evaluateTick({ projectKey });
+    expect(tick4.snapshot.issues.find((i) => i.key === "PWR-904")?.state).toBe("input_required");
+    expect(dispatchedBuilders).toEqual(["PWR-904:initial"]);
+
+    // Tick 5: Operator replies on owning thread -> unblocks input_required -> todo!
+    operatorReplyOverride = { at: clock + 500, text: "Yes, strip trailing slashes too." };
+    const tick5 = await runtime.evaluateTick({ projectKey });
+    expect(tick5.snapshot.issues.find((i) => i.key === "PWR-904")?.state).toBe("todo");
+
+    // Tick 6: Resumes same owning thread with operator reply text!
+    operatorReplyOverride = undefined;
+    const tick6 = await runtime.evaluateTick({ projectKey });
+    expect(dispatchedBuilders).toEqual(["PWR-904:initial", "PWR-904:resumed"]);
+    expect(tick6.snapshot.issues.find((i) => i.key === "PWR-904")?.liveTask?.previousAssistantMessageId).toBe("msg-1");
+
+    // Tick 7: Builder concludes no_change_needed -> settles to done on turn 1, cleans up worktree, posts evidence comment!
+    taskStatusOverride = {
+      taskId: "wt-PWR-904",
+      status: "completed",
+      assistantMessageId: "msg-2",
+      rawDisposition: {
+        disposition: "no_change_needed",
+        summary: "Already handled in normalizeBranch()",
+        evidence: "Verified normalizeBranch strips whitespace and trailing slashes",
+      },
+    };
+    const tick7 = await runtime.evaluateTick({ projectKey });
+    expect(tick7.snapshot.issues.find((i) => i.key === "PWR-904")?.state).toBe("done");
+    expect(cleanedUpThreads).toEqual(["wt-PWR-904"]);
+    expect(comments.some((c) => c.issueKey === "PWR-904" && c.body.includes("No change needed"))).toBe(true);
+    expect(transitions.some((t) => t.issueKey === "PWR-904" && t.nextState === "done")).toBe(true);
   });
 });

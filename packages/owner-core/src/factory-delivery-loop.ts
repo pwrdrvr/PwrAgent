@@ -1,7 +1,9 @@
 import {
+  computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   TRUSTED_AUTHOR_ASSOCIATIONS,
+  validateDeliveryLoopRunDisposition,
   type FactoryDeliveryLoopActionKind,
   type FactoryDeliveryLoopAttemptCategory,
   type FactoryDeliveryLoopAutoMergeDisarm,
@@ -11,6 +13,7 @@ import {
   type FactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopFailureClass,
   type FactoryDeliveryLoopFailureEvent,
+  type FactoryDeliveryLoopIntakeTriageOutcome,
   type FactoryDeliveryLoopIssueAttempts,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopLiveTask,
@@ -18,6 +21,7 @@ import {
   type FactoryDeliveryLoopPlannedAction,
   type FactoryDeliveryLoopPullRequest,
   type FactoryDeliveryLoopQuotedComment,
+  type FactoryDeliveryLoopRunDisposition,
   type FactoryDeliveryLoopState,
   type FactoryDeliveryLoopTickResult,
   type FactoryGitHubAuthorAssociation,
@@ -276,6 +280,86 @@ export function deliveryLoopTaskClassificationId(
   task: Pick<FactoryDeliveryLoopLiveTask, "taskId" | "runId" | "startedAt">,
 ): string {
   return task.runId ?? `${task.taskId}@${task.startedAt}`;
+}
+
+export type ExtractedTaskDispositionResult =
+  | { kind: "none" }
+  | { kind: "valid"; disposition: FactoryDeliveryLoopRunDisposition }
+  | { kind: "invalid"; errors: string[] };
+
+function extractRawDispositionCandidate(task: FactoryDeliveryLoopLiveTask): unknown {
+  if (task.disposition !== undefined) return task.disposition;
+  if (task.output && typeof task.output === "object" && !Array.isArray(task.output)) {
+    const rec = task.output as Record<string, unknown>;
+    if (rec.disposition !== undefined) {
+      return rec;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts and owner-validates a structured finished-run disposition from a
+ * completed builder/fixer task. Enforces PR existence for `pr_opened` and
+ * non-self-referential targets for `duplicate`.
+ */
+export function extractAndValidateTaskDisposition(input: {
+  task: FactoryDeliveryLoopLiveTask | undefined;
+  issue: Pick<FactoryDeliveryLoopIssueInput, "id" | "key" | "title" | "description" | "updatedAt" | "pr">;
+  now: number;
+}): ExtractedTaskDispositionResult {
+  const { task, issue, now } = input;
+  if (!task || task.status !== "completed") return { kind: "none" };
+  if (task.role !== "builder" && task.role !== "fixer") return { kind: "none" };
+
+  const raw = extractRawDispositionCandidate(task);
+  if (raw === undefined) return { kind: "none" };
+
+  const validated = validateDeliveryLoopRunDisposition(raw, {
+    issueId: issue.id,
+    issueKey: issue.key,
+  });
+  if (!validated.ok) {
+    return { kind: "invalid", errors: validated.errors };
+  }
+
+  const taskClassificationId = deliveryLoopTaskClassificationId(task);
+  const contentFingerprint = computeDeliveryLoopContentFingerprint(issue.title, issue.description);
+  const recordedAt = validated.value.recordedAt ?? task.lastUpdatedAt ?? now;
+
+  if (validated.value.disposition === "pr_opened") {
+    if (!issue.pr || (issue.pr.state !== "open" && issue.pr.state !== "merged")) {
+      return {
+        kind: "invalid",
+        errors: ["Builder reported pr_opened but no matching pull request was observed on GitHub."],
+      };
+    }
+    return {
+      kind: "valid",
+      disposition: {
+        ...validated.value,
+        prNumber: issue.pr.number,
+        prUrl: issue.pr.url,
+        branch: issue.pr.headBranch,
+        headSha: issue.pr.headOid,
+        taskClassificationId,
+        recordedAt,
+        issueUpdatedAtWhenRecorded: validated.value.issueUpdatedAtWhenRecorded ?? issue.updatedAt,
+        issueContentFingerprint: validated.value.issueContentFingerprint ?? contentFingerprint,
+      },
+    };
+  }
+
+  return {
+    kind: "valid",
+    disposition: {
+      ...validated.value,
+      taskClassificationId,
+      recordedAt,
+      issueUpdatedAtWhenRecorded: validated.value.issueUpdatedAtWhenRecorded ?? issue.updatedAt,
+      issueContentFingerprint: validated.value.issueContentFingerprint ?? contentFingerprint,
+    },
+  };
 }
 
 export function applyCompletedTaskClassification(
@@ -786,6 +870,8 @@ function actionDisplayLabel(action: FactoryDeliveryLoopActionKind, deferred: boo
       return { label: "Hold", dryRunLabel: "Hold" };
     case "cancel_task":
       return { label: "Cancel task", dryRunLabel: "Would cancel task" };
+    case "dispatch_triage":
+      return { label: "Dispatch intake triage", dryRunLabel: "Would dispatch intake triage" };
     case "dispatch_preflight":
       return { label: "Dispatch pre-flight", dryRunLabel: "Would dispatch pre-flight" };
     case "dispatch_implement":
@@ -819,6 +905,7 @@ function tickBucketForAction(
       return "fix";
     case "dispatch_review":
       return "reviewer";
+    case "dispatch_triage":
     case "dispatch_preflight":
       return "preflight";
     default:
@@ -850,6 +937,481 @@ export interface FactoryDeliveryLoopStore {
    * Performs zero SQLite commits when no rows need removal.
    */
   pruneIssuesNotIn?(projectKey: string, keepIssueIds: readonly string[]): number;
+}
+
+interface DeliveryLoopDecisionDraft {
+  action: FactoryDeliveryLoopActionKind;
+  nextState: FactoryDeliveryLoopState;
+  reason: string;
+  disarmAutoMerge?: boolean;
+  autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
+  cancelTask?: FactoryDeliveryLoopCancelTaskIntent;
+  cleanupWorktreeThreadId?: string;
+  dispatchCategory?: FactoryDeliveryLoopAttemptCategory | "preflight";
+  sanitizedPromptBrief?: string;
+  recordedDisposition?: FactoryDeliveryLoopRunDisposition;
+  clearBlockedDisposition?: boolean;
+  duplicateOf?: string;
+  triageLabelToApply?: string;
+  triageOutcome?: FactoryDeliveryLoopIntakeTriageOutcome;
+}
+
+function buildOpenPrDisarmFields(
+  issue: FactoryDeliveryLoopIssueInput,
+  now: number,
+  reason: string,
+): {
+  disarmAutoMerge?: boolean;
+  autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
+} {
+  if (issue.pr?.state !== "open" || !issue.pr.autoMergeArmed) return {};
+  return {
+    disarmAutoMerge: true,
+    autoMergeDisarmed: {
+      prNumber: issue.pr.number,
+      previousHeadOid: issue.agentReviewedHeadOid,
+      currentHeadOid: issue.pr.headOid,
+      reason,
+      disarmedAt: now,
+    },
+  };
+}
+
+function applyFreshCompletedTaskDisposition(params: {
+  issue: FactoryDeliveryLoopIssueInput;
+  nextAttempts: FactoryDeliveryLoopIssueAttempts;
+  now: number;
+  failureClassification?: FactoryDeliveryLoopFailureEvent;
+  refundApplied?: { category: FactoryDeliveryLoopAttemptCategory; reason: string };
+}): {
+  freshDisposition?: FactoryDeliveryLoopRunDisposition;
+  invalidDispositionReason?: string;
+  failureClassification?: FactoryDeliveryLoopFailureEvent;
+  refundApplied?: { category: FactoryDeliveryLoopAttemptCategory; reason: string };
+} {
+  const { issue, nextAttempts, now } = params;
+  let failureClassification = params.failureClassification;
+  let refundApplied = params.refundApplied;
+  const completedTask = issue.lastCompletedTask;
+  const completedTaskClassId = completedTask
+    ? deliveryLoopTaskClassificationId(completedTask)
+    : undefined;
+  const completedTaskAlreadyProcessed = Boolean(
+    completedTaskClassId
+    && (
+      nextAttempts.lastClassifiedTaskId === completedTaskClassId
+      || issue.lastDisposition?.taskClassificationId === completedTaskClassId
+    ),
+  );
+  if (!completedTask || completedTask.status !== "completed" || completedTaskAlreadyProcessed) {
+    return { failureClassification, refundApplied };
+  }
+
+  const extracted = extractAndValidateTaskDisposition({ task: completedTask, issue, now });
+  if (extracted.kind === "valid") {
+    const freshDisposition = extracted.disposition;
+    nextAttempts.lastClassifiedTaskId = completedTaskClassId;
+    if (freshDisposition.disposition === "escalated" && completedTask.category !== "preflight") {
+      const escClass: FactoryDeliveryLoopFailureClass = freshDisposition.failureClass ?? "functional";
+      const category = completedTask.category;
+      const durationMs = Math.max(0, (completedTask.lastUpdatedAt || now) - completedTask.startedAt);
+      const event: FactoryDeliveryLoopFailureEvent = {
+        at: completedTask.lastUpdatedAt || now,
+        taskId: completedTask.taskId,
+        category,
+        classification: escClass,
+        reason: freshDisposition.summary,
+        durationMs,
+      };
+      if (escClass === "infra") {
+        let didRefund = false;
+        const currentCat = getCategoryCount(nextAttempts, category);
+        if (category !== "reviewer_boot" && currentCat > 0) {
+          setCategoryCount(nextAttempts, category, currentCat - 1);
+          didRefund = true;
+        }
+        if (nextAttempts.total > 0) {
+          nextAttempts.total -= 1;
+          didRefund = true;
+        }
+        nextAttempts.infra += 1;
+        if (didRefund) {
+          nextAttempts.refundedTotal += 1;
+          nextAttempts.refundedBy[category] = (nextAttempts.refundedBy[category] ?? 0) + 1;
+          event.refundedCategory = category;
+          refundApplied = { category, reason: freshDisposition.summary };
+        }
+      }
+      nextAttempts.failureLog = [...nextAttempts.failureLog, event].slice(-MAX_FAILURE_LOG_ENTRIES);
+      failureClassification = event;
+    }
+    return { freshDisposition, failureClassification, refundApplied };
+  }
+
+  if (extracted.kind === "invalid" && completedTask.category !== "preflight") {
+    const invalidDispositionReason = `Invalid structured run disposition: ${extracted.errors.join(" ")}`;
+    nextAttempts.lastClassifiedTaskId = completedTaskClassId;
+    const durationMs = Math.max(0, (completedTask.lastUpdatedAt || now) - completedTask.startedAt);
+    const event: FactoryDeliveryLoopFailureEvent = {
+      at: completedTask.lastUpdatedAt || now,
+      taskId: completedTask.taskId,
+      category: completedTask.category,
+      classification: "functional",
+      reason: invalidDispositionReason,
+      durationMs,
+    };
+    nextAttempts.failureLog = [...nextAttempts.failureLog, event].slice(-MAX_FAILURE_LOG_ENTRIES);
+    failureClassification = event;
+    return { invalidDispositionReason, failureClassification, refundApplied };
+  }
+
+  return { failureClassification, refundApplied };
+}
+
+function buildPausedDispositionDecision(params: {
+  issue: FactoryDeliveryLoopIssueInput;
+  now: number;
+  openBlockers: readonly FactoryDeliveryLoopIssueInput["blockedBy"][number][];
+  issueStateById: ReadonlyMap<string, FactoryDeliveryLoopState>;
+}): DeliveryLoopDecisionDraft | undefined {
+  const { issue, now, openBlockers, issueStateById } = params;
+  if (issue.state === "input_required") {
+    const inputDisarm = buildOpenPrDisarmFields(issue, now, "Disarmed auto-merge while awaiting operator input.");
+    if (issue.liveTask && issue.liveTask.status === "running") {
+      const reason = `Issue moved to Input Required; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
+      return {
+        action: "cancel_task",
+        nextState: "input_required",
+        reason,
+        ...inputDisarm,
+        cancelTask: {
+          taskId: issue.liveTask.taskId,
+          classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
+          role: issue.liveTask.role,
+          category: issue.liveTask.category,
+          reason,
+          cleanupWorktree: false,
+        },
+      };
+    }
+    const disp = issue.lastDisposition;
+    const hasOperatorReply = Boolean(
+      issue.operatorReplyAt !== undefined
+      && (disp?.recordedAt === undefined || issue.operatorReplyAt > disp.recordedAt),
+    );
+    const currentFingerprint = computeDeliveryLoopContentFingerprint(issue.title, issue.description);
+    const contentChanged = Boolean(
+      disp?.issueContentFingerprint && disp.issueContentFingerprint !== currentFingerprint,
+    );
+    if (hasOperatorReply || contentChanged) {
+      return {
+        action: "transition_state",
+        nextState: "todo",
+        reason: hasOperatorReply
+          ? "Operator replied; resuming from Input Required to Todo."
+          : "Issue details updated; resuming from Input Required to Todo.",
+        ...inputDisarm,
+        clearBlockedDisposition: true,
+      };
+    }
+    return {
+      action: "hold",
+      nextState: "input_required",
+      reason: disp?.question
+        ? `Blocked awaiting operator input: ${disp.question}`
+        : "Blocked awaiting operator input; automatic re-dispatch halted.",
+      ...inputDisarm,
+    };
+  }
+
+  if (issue.state === "deferred") {
+    const deferredDisarm = buildOpenPrDisarmFields(issue, now, "Disarmed auto-merge while issue is deferred.");
+    if (issue.liveTask && issue.liveTask.status === "running") {
+      const reason = `Issue deferred; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}) while preserving worktree.`;
+      return {
+        action: "cancel_task",
+        nextState: "deferred",
+        reason,
+        ...deferredDisarm,
+        cancelTask: {
+          taskId: issue.liveTask.taskId,
+          classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
+          role: issue.liveTask.role,
+          category: issue.liveTask.category,
+          reason,
+          cleanupWorktree: false,
+        },
+      };
+    }
+    const disp = issue.lastDisposition;
+    return {
+      action: "hold",
+      nextState: "deferred",
+      reason: disp?.resumeCondition
+        ? `Deferred (${disp.resumeCondition}); worktree preserved until resumed.`
+        : "Deferred; worktree preserved until resumed.",
+      ...deferredDisarm,
+    };
+  }
+
+  if (issue.state === "waiting_on_subtasks") {
+    const splitDisarm = buildOpenPrDisarmFields(issue, now, "Disarmed auto-merge while parent waits on subtasks.");
+    if (issue.liveTask && issue.liveTask.status === "running") {
+      const reason = `Parent paused on subtasks; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
+      return {
+        action: "cancel_task",
+        nextState: "waiting_on_subtasks",
+        reason,
+        ...splitDisarm,
+        cancelTask: {
+          taskId: issue.liveTask.taskId,
+          classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
+          role: issue.liveTask.role,
+          category: issue.liveTask.category,
+          reason,
+          cleanupWorktree: false,
+        },
+      };
+    }
+    const disp = issue.lastDisposition;
+    const createdChildIds = (disp?.subtasks ?? [])
+      .map((sub) => sub.createdIssueId)
+      .filter((id): id is string => Boolean(id));
+    const hasTrackedChildren = createdChildIds.length > 0 || issue.blockedBy.length > 0;
+    const allCreatedChildrenTerminal = createdChildIds.every((childId) => {
+      const state = issueStateById.get(childId)
+        ?? issue.blockedBy.find((b) => b.id === childId)?.state;
+      return state !== undefined && isTerminalState(state);
+    });
+    if (hasTrackedChildren && openBlockers.length === 0 && allCreatedChildrenTerminal) {
+      return {
+        action: "transition_state",
+        nextState: "todo",
+        reason: "All child subtasks settled; resuming parent work item to Todo.",
+        ...splitDisarm,
+        clearBlockedDisposition: true,
+      };
+    }
+    const pendingDetail = openBlockers.length > 0
+      ? `waiting on ${openBlockers.map((b) => `${b.key} (${b.state})`).join(", ")}`
+      : `${disp?.subtasks?.length ?? 0} proposed subtask(s) awaiting completion`;
+    return {
+      action: "hold",
+      nextState: "waiting_on_subtasks",
+      reason: `Paused on subtasks (${pendingDetail}); automatic re-dispatch halted.`,
+      ...splitDisarm,
+    };
+  }
+
+  return undefined;
+}
+
+function buildFreshRunDispositionDecision(params: {
+  issue: FactoryDeliveryLoopIssueInput;
+  freshDisposition: FactoryDeliveryLoopRunDisposition;
+  now: number;
+}): {
+  escalate?: { reason: string; recordedDisposition: FactoryDeliveryLoopRunDisposition };
+  finalize?: DeliveryLoopDecisionDraft;
+} {
+  const { issue, freshDisposition, now } = params;
+  switch (freshDisposition.disposition) {
+    case "no_change_needed": {
+      if (issue.pr?.state === "open") {
+        return {
+          escalate: {
+            reason: `Builder reported no_change_needed while open PR #${issue.pr.number} still exists; escalating to Requires human.`,
+            recordedDisposition: freshDisposition,
+          },
+        };
+      }
+      return {
+        finalize: {
+          action: "transition_state",
+          nextState: "done",
+          reason: `No change needed: ${freshDisposition.summary} (evidence: ${freshDisposition.evidence}).`,
+          recordedDisposition: freshDisposition,
+          ...(issue.owningThreadId && !issue.worktreeCleanedUpAt
+            ? { cleanupWorktreeThreadId: issue.owningThreadId }
+            : {}),
+        },
+      };
+    }
+    case "duplicate": {
+      const dupTarget = freshDisposition.duplicateOf!;
+      return {
+        finalize: {
+          action: "transition_state",
+          nextState: "duplicate",
+          reason: `Duplicate of ${dupTarget}: ${freshDisposition.summary}`,
+          ...buildOpenPrDisarmFields(issue, now, `Disarmed auto-merge because work item is a duplicate of ${dupTarget}.`),
+          recordedDisposition: freshDisposition,
+          duplicateOf: dupTarget,
+          triageLabelToApply: "duplicate",
+          ...(issue.owningThreadId && !issue.worktreeCleanedUpAt
+            ? { cleanupWorktreeThreadId: issue.owningThreadId }
+            : {}),
+        },
+      };
+    }
+    case "blocked_needs_input": {
+      return {
+        finalize: {
+          action: "transition_state",
+          nextState: "input_required",
+          reason: `Blocked (input required): ${freshDisposition.question}`,
+          ...buildOpenPrDisarmFields(issue, now, "Disarmed auto-merge while awaiting operator input."),
+          recordedDisposition: freshDisposition,
+        },
+      };
+    }
+    case "deferred": {
+      return {
+        finalize: {
+          action: "transition_state",
+          nextState: "deferred",
+          reason: `Deferred (${freshDisposition.resumeCondition}): ${freshDisposition.summary}`,
+          ...buildOpenPrDisarmFields(issue, now, "Disarmed auto-merge because work item was deferred."),
+          recordedDisposition: freshDisposition,
+        },
+      };
+    }
+    case "split_into_subtasks": {
+      const count = freshDisposition.subtasks?.length ?? 0;
+      return {
+        finalize: {
+          action: "transition_state",
+          nextState: "waiting_on_subtasks",
+          reason: `Split into ${count} subtask(s): ${freshDisposition.summary}`,
+          ...buildOpenPrDisarmFields(issue, now, "Disarmed auto-merge while work item is split into subtasks."),
+          recordedDisposition: freshDisposition,
+        },
+      };
+    }
+    case "escalated": {
+      const escClass = freshDisposition.failureClass ?? "functional";
+      return {
+        escalate: {
+          reason: `Worker escalated (${escClass}): ${freshDisposition.summary}`,
+          recordedDisposition: freshDisposition,
+        },
+      };
+    }
+    case "pr_opened":
+    default:
+      return {};
+  }
+}
+
+function evaluateTodoIntakeTriageGate(params: {
+  issue: FactoryDeliveryLoopIssueInput;
+  config: FactoryDeliveryLoopConfig;
+  now: number;
+}): {
+  decision?: DeliveryLoopDecisionDraft;
+  pendingTriageLabel?: string;
+  pendingTriageOutcome?: FactoryDeliveryLoopIntakeTriageOutcome;
+} {
+  const { issue, config, now } = params;
+  const currentFingerprint = computeDeliveryLoopContentFingerprint(issue.title, issue.description);
+  const operatorRepliedAfterTriage = Boolean(
+    issue.operatorReplyAt !== undefined
+    && (!issue.intakeTriage || issue.operatorReplyAt > issue.intakeTriage.triagedAt),
+  );
+  const triageMatchesContent = Boolean(
+    issue.intakeTriage
+    && !operatorRepliedAfterTriage
+    && (
+      !issue.intakeTriage.contentFingerprint
+      || issue.intakeTriage.contentFingerprint === currentFingerprint
+    ),
+  );
+
+  if (triageMatchesContent && issue.intakeTriage) {
+    const triage = issue.intakeTriage;
+    if (triage.outcome === "duplicate" && triage.duplicateOf) {
+      return {
+        decision: {
+          action: "transition_state",
+          nextState: "duplicate",
+          reason: triage.reason,
+          duplicateOf: triage.duplicateOf,
+          triageLabelToApply: triage.labelApplied ? undefined : "duplicate",
+          triageOutcome: "duplicate",
+          recordedDisposition: {
+            disposition: "duplicate",
+            summary: triage.reason,
+            duplicateOf: triage.duplicateOf,
+            recordedAt: triage.triagedAt || now,
+            issueUpdatedAtWhenRecorded: issue.updatedAt,
+            issueContentFingerprint: currentFingerprint,
+          },
+        },
+      };
+    }
+    if (triage.outcome === "answer_only") {
+      return {
+        decision: {
+          action: "transition_state",
+          nextState: "requires_human",
+          reason: triage.reason,
+          triageLabelToApply: triage.labelApplied ? undefined : "answer-only",
+          triageOutcome: "answer_only",
+        },
+      };
+    }
+    if (triage.outcome === "spec_needed") {
+      return {
+        decision: {
+          action: "transition_state",
+          nextState: "input_required",
+          reason: triage.reason,
+          triageLabelToApply: triage.labelApplied ? undefined : "spec-needed",
+          triageOutcome: "spec_needed",
+          recordedDisposition: {
+            disposition: "blocked_needs_input",
+            summary: triage.reason,
+            question: "Specification or clarification is required before implementation.",
+            recordedAt: triage.triagedAt || now,
+            issueUpdatedAtWhenRecorded: issue.updatedAt,
+            issueContentFingerprint: currentFingerprint,
+          },
+        },
+      };
+    }
+    if (triage.outcome === "needs_human") {
+      return {
+        decision: {
+          action: "transition_state",
+          nextState: "requires_human",
+          reason: triage.reason,
+          triageLabelToApply: triage.labelApplied ? undefined : "needs-human",
+          triageOutcome: "needs_human",
+        },
+      };
+    }
+    return {
+      pendingTriageLabel: triage.labelApplied ? undefined : "agent-ready",
+      pendingTriageOutcome: "agent_ready",
+    };
+  }
+
+  if (
+    config.intakeTriageEnabled === true
+    && !operatorRepliedAfterTriage
+    && !issue.pr
+    && !issue.owningThreadId
+  ) {
+    return {
+      decision: {
+        action: "dispatch_triage",
+        nextState: "todo",
+        reason: "Running Jev intake triage before spinning up a builder worktree.",
+      },
+    };
+  }
+
+  return {};
 }
 
 /**
@@ -937,8 +1499,24 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     // 1. Classify the latest failed/cancelled/superseded task idempotently.
     const classified = applyCompletedTaskClassification(issue.attempts, issue.lastCompletedTask, now);
     let nextAttempts = classified.nextAttempts;
-    const failureClassification = classified.event;
-    const refundApplied = classified.refundApplied;
+    let failureClassification = classified.event;
+    let refundApplied = classified.refundApplied;
+
+    // 1b. Owner-validate any fresh structured finished-run disposition from the
+    // latest completed builder/fixer turn (deduplicated by taskClassificationId).
+    const dispositionEval = applyFreshCompletedTaskDisposition({
+      issue,
+      nextAttempts,
+      now,
+      failureClassification,
+      refundApplied,
+    });
+    const freshDisposition = dispositionEval.freshDisposition;
+    const invalidDispositionReason = dispositionEval.invalidDispositionReason;
+    failureClassification = dispositionEval.failureClassification;
+    refundApplied = dispositionEval.refundApplied;
+    const pendingRecordedDisposition: FactoryDeliveryLoopRunDisposition | undefined =
+      freshDisposition?.disposition === "pr_opened" ? freshDisposition : undefined;
 
     const evaluatedReviews = issue.pr
       ? evaluateTrustedReviewsAndThreads(issue.pr, config, allowedLogins)
@@ -948,17 +1526,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       ...(evaluatedReviews?.quotedUntrustedComments ?? []),
     ];
 
-    const finalize = (decision: {
-      action: FactoryDeliveryLoopActionKind;
-      nextState: FactoryDeliveryLoopState;
-      reason: string;
-      disarmAutoMerge?: boolean;
-      autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
-      cancelTask?: FactoryDeliveryLoopCancelTaskIntent;
-      cleanupWorktreeThreadId?: string;
-      dispatchCategory?: FactoryDeliveryLoopAttemptCategory | "preflight";
-      sanitizedPromptBrief?: string;
-    }): FactoryDeliveryLoopPlannedAction => {
+    const finalize = (decision: DeliveryLoopDecisionDraft): FactoryDeliveryLoopPlannedAction => {
       let action = decision.action;
       let nextState = decision.nextState;
       let reason = decision.reason;
@@ -968,6 +1536,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       const cancelTask = decision.cancelTask;
       const cleanupWorktreeThreadId = decision.cleanupWorktreeThreadId;
       const dispatchCategory = decision.dispatchCategory;
+      const recordedDisposition = decision.recordedDisposition ?? pendingRecordedDisposition;
       let notifyEscalation: boolean | undefined;
 
       // Enforce per-tick dispatch caps.
@@ -1041,27 +1610,20 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         ...(cycleDetected ? { cycleDetected } : {}),
         ...(dispatchCategory && !deferredByTickCap ? { dispatchCategory } : {}),
         ...(notifyEscalation !== undefined ? { notifyEscalation } : {}),
+        ...(recordedDisposition ? { recordedDisposition } : {}),
+        ...(decision.clearBlockedDisposition ? { clearBlockedDisposition: true } : {}),
+        ...(decision.duplicateOf ? { duplicateOf: decision.duplicateOf } : {}),
+        ...(decision.triageLabelToApply && !deferredByTickCap ? { triageLabelToApply: decision.triageLabelToApply } : {}),
+        ...(decision.triageOutcome ? { triageOutcome: decision.triageOutcome } : {}),
       };
     };
 
-    const buildOpenPrDisarm = (reason: string): {
-      disarmAutoMerge?: boolean;
-      autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
-    } => {
-      if (issue.pr?.state !== "open" || !issue.pr.autoMergeArmed) return {};
-      return {
-        disarmAutoMerge: true,
-        autoMergeDisarmed: {
-          prNumber: issue.pr.number,
-          previousHeadOid: issue.agentReviewedHeadOid,
-          currentHeadOid: issue.pr.headOid,
-          reason,
-          disarmedAt: now,
-        },
-      };
-    };
+    const buildOpenPrDisarm = (reason: string) => buildOpenPrDisarmFields(issue, now, reason);
 
-    const escalate = (reason: string) => {
+    const escalate = (
+      reason: string,
+      extra?: { recordedDisposition?: FactoryDeliveryLoopRunDisposition },
+    ) => {
       const disarmFields = buildOpenPrDisarm(`Disarmed auto-merge on escalation to Requires human (${reason}).`);
       const runningTask = issue.liveTask?.status === "running" ? issue.liveTask : undefined;
       return finalize({
@@ -1069,6 +1631,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         nextState: "requires_human",
         reason,
         ...disarmFields,
+        ...(extra?.recordedDisposition ? { recordedDisposition: extra.recordedDisposition } : {}),
         ...(runningTask ? {
           cancelTask: {
             taskId: runningTask.taskId,
@@ -1090,6 +1653,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       disarmIfArmed?: boolean;
       disarmReason?: string;
       briefActionSummary?: string;
+      triageLabelToApply?: string;
+      triageOutcome?: FactoryDeliveryLoopIntakeTriageOutcome;
     }): FactoryDeliveryLoopPlannedAction => {
       if (openBlockers.length > 0) {
         const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
@@ -1153,6 +1718,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         autoMergeDisarmed: disarmInfo,
         dispatchCategory: params.category,
         sanitizedPromptBrief: brief,
+        ...(params.triageLabelToApply ? { triageLabelToApply: params.triageLabelToApply } : {}),
+        ...(params.triageOutcome ? { triageOutcome: params.triageOutcome } : {}),
       });
     };
 
@@ -1230,6 +1797,20 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         reason: "Escalated to Requires human; ignored until moved back.",
         ...requiresHumanDisarm,
       }));
+      continue;
+    }
+
+    // Precedence 1.5: Structured paused/blocked disposition states
+    // (`input_required`, `deferred`, `waiting_on_subtasks`). Halts automatic
+    // retries while preserving worktree/revision until resumed or children settle.
+    const pausedDecision = buildPausedDispositionDecision({
+      issue,
+      now,
+      openBlockers,
+      issueStateById,
+    });
+    if (pausedDecision) {
+      actions.push(finalize(pausedDecision));
       continue;
     }
 
@@ -1347,6 +1928,27 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       continue;
     }
 
+    // Precedence 4.5: Settle fresh owner-validated structured finished-run
+    // dispositions on the first turn with zero blind re-dispatch.
+    if (freshDisposition && freshDisposition.disposition !== "pr_opened") {
+      const dispositionDecision = buildFreshRunDispositionDecision({
+        issue,
+        freshDisposition,
+        now,
+      });
+      if (dispositionDecision.escalate) {
+        actions.push(escalate(
+          dispositionDecision.escalate.reason,
+          { recordedDisposition: dispositionDecision.escalate.recordedDisposition },
+        ));
+        continue;
+      }
+      if (dispositionDecision.finalize) {
+        actions.push(finalize(dispositionDecision.finalize));
+        continue;
+      }
+    }
+
     // Precedence 5: Merged PR past Todo.
     // Linear issues wait for Linear's GitHub integration to set Done; local work items
     // have no external GitHub integration so the delivery loop marks them Done and cleans up.
@@ -1424,6 +2026,17 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }));
         continue;
       }
+
+      // Intake triage gate: route non-code outcomes (`answer_only`, `duplicate`,
+      // `spec_needed`, `needs_human`) before spinning up a builder worktree.
+      const triageGate = evaluateTodoIntakeTriageGate({ issue, config, now });
+      if (triageGate.decision) {
+        actions.push(finalize(triageGate.decision));
+        continue;
+      }
+      const pendingTriageLabel = triageGate.pendingTriageLabel;
+      const pendingTriageOutcome = triageGate.pendingTriageOutcome;
+
       if (config.requireExplicitBranchName && !issue.branchName?.trim()) {
         actions.push(escalate("Missing Linear branchName; escalating to Requires human."));
         continue;
@@ -1434,6 +2047,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         nextState: "in_progress",
         reason: `Released to Todo; no blockers; implement ${nextAttempts.implement}/${config.caps.implement}.`,
         briefActionSummary: `Implement ${issue.key} on branch ${issue.branchName?.trim() || `factory/${issue.key.toLowerCase()}`}.`,
+        ...(pendingTriageLabel ? { triageLabelToApply: pendingTriageLabel } : {}),
+        ...(pendingTriageOutcome ? { triageOutcome: pendingTriageOutcome } : {}),
       }));
       continue;
     }
@@ -1459,11 +2074,14 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }));
         continue;
       }
+      const retryCause = invalidDispositionReason
+        ? `${invalidDispositionReason}; re-dispatching builder (${nextAttempts.implement}/${config.caps.implement}).`
+        : `No PR found and no live task; re-dispatching builder (${nextAttempts.implement}/${config.caps.implement}).`;
       actions.push(maybeDispatchWithCaps({
         action: "dispatch_implement",
         category: "implement",
         nextState: "in_progress",
-        reason: `No PR found and no live task; re-dispatching builder (${nextAttempts.implement}/${config.caps.implement}).`,
+        reason: retryCause,
         briefActionSummary: `Resume implementation of ${issue.key} and open a pull request.`,
       }));
       continue;

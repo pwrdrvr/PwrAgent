@@ -5,10 +5,13 @@ import {
   type FactoryDeliveryLoopStore,
 } from "@pwragent/owner-core/factory-delivery-loop";
 import {
+  computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
+  FACTORY_DELIVERY_LOOP_INTAKE_TRIAGE_OUTCOMES,
   FACTORY_DELIVERY_LOOP_ISSUE_SOURCES,
   FACTORY_DELIVERY_LOOP_STATES,
+  validateDeliveryLoopRunDisposition,
   type FactoryDeliveryLoopActionKind,
   type FactoryDeliveryLoopAttemptCategory,
   type FactoryDeliveryLoopBlockingIssueRef,
@@ -16,6 +19,8 @@ import {
   type FactoryDeliveryLoopCheckRun,
   type FactoryDeliveryLoopCommand,
   type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopIntakeTriageOutcome,
+  type FactoryDeliveryLoopIntakeTriageRecord,
   type FactoryDeliveryLoopIssueAttempts,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopIssueSource,
@@ -26,12 +31,15 @@ import {
   type FactoryDeliveryLoopPlannedAction,
   type FactoryDeliveryLoopPreflightStatus,
   type FactoryDeliveryLoopPullRequest,
+  type FactoryDeliveryLoopRunDisposition,
   type FactoryDeliveryLoopSnapshot,
   type FactoryDeliveryLoopState,
+  type FactoryDeliveryLoopSubtaskProposal,
   type FactoryDeliveryLoopTaskRole,
   type FactoryDeliveryLoopTickResult,
   type FactoryGitHubAuthorAssociation,
 } from "@pwragent/shared/factory-delivery-loop";
+import type { DeliveryLoopIntakeTriageResult } from "./factory-autopilot-intake";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
 
 const GITHUB_LOGIN_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
@@ -73,6 +81,19 @@ const VALID_TASK_CATEGORIES = new Set<string>([
   "preflight",
 ]);
 const VALID_TASK_STATUSES = new Set<string>(["running", "completed", "failed", "cancelled", "superseded"]);
+const VALID_TRIAGE_OUTCOMES = new Set<string>(FACTORY_DELIVERY_LOOP_INTAKE_TRIAGE_OUTCOMES);
+const VALID_TRIAGE_ROUTES = new Set<string>(["agent-ready", "needs-human", "unclear", "duplicate"]);
+const VALID_TRIAGE_KINDS = new Set<string>(["question", "bug", "feature", "chore"]);
+const VALID_TRIAGE_SENSITIVE = new Set<string>([
+  "none",
+  "auth",
+  "permissions",
+  "payments",
+  "pii",
+  "migration",
+  "infra",
+  "secrets",
+]);
 const MAX_TICK_ISSUES = 500;
 const DEFAULT_SCHEDULER_POLL_INTERVAL_MS = 15_000;
 
@@ -162,6 +183,38 @@ export interface FactoryDeliveryLoopLivePorts {
     sourceTodoId?: string;
     reason: string;
   }) => Promise<void>;
+  /** Posts a non-escalation status comment (e.g. no_change_needed evidence, input_required question, triage note). */
+  postIssueComment?: (input: {
+    projectKey: string;
+    issueId: string;
+    issueKey: string;
+    source?: FactoryDeliveryLoopIssueSource;
+    sourceTodoId?: string;
+    body: string;
+  }) => Promise<void>;
+  /** Code-owned tracker label / duplicate link write (never invoked directly by the model). */
+  applyIssueLabel?: (input: {
+    projectKey: string;
+    issueId: string;
+    issueKey: string;
+    source?: FactoryDeliveryLoopIssueSource;
+    sourceTodoId?: string;
+    label?: string;
+    duplicateOf?: string;
+  }) => Promise<void>;
+  /** Jev / System One intake triage invoked before spinning up a builder worktree. */
+  triageIssue?: (input: {
+    projectKey: string;
+    issue: FactoryDeliveryLoopIssueInput;
+    existingIssues: readonly FactoryDeliveryLoopIssueInput[];
+    specNeededThreshold?: number;
+  }) => Promise<DeliveryLoopIntakeTriageResult>;
+  /** Optional hook to materialize proposed subtasks as tracked child blockers. */
+  createSubtasks?: (input: {
+    projectKey: string;
+    parentIssue: FactoryDeliveryLoopIssueInput;
+    subtasks: readonly FactoryDeliveryLoopSubtaskProposal[];
+  }) => Promise<FactoryDeliveryLoopBlockingIssueRef[]>;
 }
 
 export interface FactoryDeliveryLoopRuntimeOptions {
@@ -373,6 +426,58 @@ function parseLiveTask(raw: unknown, field: string): FactoryDeliveryLoopLiveTask
     ...(input.failureReason !== undefined ? { failureReason: requireText(input.failureReason, `${field}.failureReason`, 2048) } : {}),
     ...(typeof input.madeProgress === "boolean" ? { madeProgress: input.madeProgress } : {}),
     ...(input.output !== undefined ? { output: input.output } : {}),
+    ...(input.assistantMessageId !== undefined
+      ? { assistantMessageId: requireText(input.assistantMessageId, `${field}.assistantMessageId`, 256) }
+      : {}),
+    ...(input.previousAssistantMessageId !== undefined
+      ? { previousAssistantMessageId: requireText(input.previousAssistantMessageId, `${field}.previousAssistantMessageId`, 256) }
+      : {}),
+    ...(input.disposition !== undefined
+      ? { disposition: parseRunDisposition(input.disposition, `${field}.disposition`) }
+      : {}),
+  };
+}
+
+function parseRunDisposition(raw: unknown, field: string): FactoryDeliveryLoopRunDisposition {
+  const validated = validateDeliveryLoopRunDisposition(raw);
+  if (!validated.ok) {
+    throw new Error(`Invalid Factory delivery loop ${field}: ${validated.errors.join(" ")}`);
+  }
+  return validated.value;
+}
+
+function parseIntakeTriageRecord(raw: unknown, field: string): FactoryDeliveryLoopIntakeTriageRecord {
+  const rec = asRecord(raw);
+  if (typeof rec.outcome !== "string" || !VALID_TRIAGE_OUTCOMES.has(rec.outcome)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.outcome.`);
+  }
+  if (typeof rec.route !== "string" || !VALID_TRIAGE_ROUTES.has(rec.route)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.route.`);
+  }
+  if (typeof rec.kind !== "string" || !VALID_TRIAGE_KINDS.has(rec.kind)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.kind.`);
+  }
+  if (typeof rec.sensitive !== "string" || !VALID_TRIAGE_SENSITIVE.has(rec.sensitive)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.sensitive.`);
+  }
+  if (typeof rec.overriddenBySensitive !== "boolean") {
+    throw new Error(`Invalid Factory delivery loop ${field}.overriddenBySensitive.`);
+  }
+  return {
+    outcome: rec.outcome as FactoryDeliveryLoopIntakeTriageOutcome,
+    route: rec.route as FactoryDeliveryLoopIntakeTriageRecord["route"],
+    kind: rec.kind as FactoryDeliveryLoopIntakeTriageRecord["kind"],
+    sensitive: rec.sensitive as FactoryDeliveryLoopIntakeTriageRecord["sensitive"],
+    specNeeded: parseFiniteNumber(rec.specNeeded, `${field}.specNeeded`),
+    ...(rec.answerOnly !== undefined ? { answerOnly: parseFiniteNumber(rec.answerOnly, `${field}.answerOnly`) } : {}),
+    ...(rec.duplicateOf !== undefined ? { duplicateOf: requireText(rec.duplicateOf, `${field}.duplicateOf`, 256) } : {}),
+    overriddenBySensitive: rec.overriddenBySensitive,
+    ...(rec.labelApplied !== undefined ? { labelApplied: requireText(rec.labelApplied, `${field}.labelApplied`, 64) } : {}),
+    reason: requireText(rec.reason, `${field}.reason`, 1024),
+    triagedAt: parseFiniteNumber(rec.triagedAt, `${field}.triagedAt`),
+    ...(rec.contentFingerprint !== undefined
+      ? { contentFingerprint: requireText(rec.contentFingerprint, `${field}.contentFingerprint`, 64) }
+      : {}),
   };
 }
 
@@ -619,6 +724,18 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
         ? { previousStateBeforeEscalation: parseState(input.previousStateBeforeEscalation, `${prefix}.previousStateBeforeEscalation`) }
         : {}),
       ...(untrustedComments ? { untrustedComments } : {}),
+      ...(input.lastDisposition !== undefined
+        ? { lastDisposition: parseRunDisposition(input.lastDisposition, `${prefix}.lastDisposition`) }
+        : {}),
+      ...(input.intakeTriage !== undefined
+        ? { intakeTriage: parseIntakeTriageRecord(input.intakeTriage, `${prefix}.intakeTriage`) }
+        : {}),
+      ...(input.operatorReplyAt !== undefined
+        ? { operatorReplyAt: parseFiniteNumber(input.operatorReplyAt, `${prefix}.operatorReplyAt`) }
+        : {}),
+      ...(input.operatorReplyText !== undefined
+        ? { operatorReplyText: requireText(input.operatorReplyText, `${prefix}.operatorReplyText`, 2048) }
+        : {}),
     };
   });
 }
@@ -722,6 +839,32 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
         throw new Error("set_preflight requires a boolean 'enabled' field.");
       }
       return { action: "set_preflight", projectKey, enabled: input.enabled };
+    case "set_intake_triage": {
+      if (typeof input.enabled !== "boolean") {
+        throw new Error("set_intake_triage requires a boolean 'enabled' field.");
+      }
+      let specNeededThreshold: number | undefined;
+      if (input.specNeededThreshold !== undefined) {
+        const val = parseFiniteNumber(input.specNeededThreshold, "specNeededThreshold");
+        if (val < 0 || val > 1) {
+          throw new Error("set_intake_triage 'specNeededThreshold' must be between 0 and 1.");
+        }
+        specNeededThreshold = val;
+      }
+      return {
+        action: "set_intake_triage",
+        projectKey,
+        enabled: input.enabled,
+        ...(specNeededThreshold !== undefined ? { specNeededThreshold } : {}),
+      };
+    }
+    case "record_operator_reply":
+      return {
+        action: "record_operator_reply",
+        projectKey,
+        issueId: requireText(input.issueId, "issueId", 256),
+        ...(input.replyText !== undefined ? { replyText: requireText(input.replyText, "replyText", 2048) } : {}),
+      };
     case "update_caps":
       return { action: "update_caps", projectKey, caps: parseCapsPatch(input.caps) };
     case "add_owner_login":
@@ -801,8 +944,74 @@ function hasLiveExecutionPorts(ports?: FactoryDeliveryLoopLivePorts): boolean {
       || ports.cancelTask
       || ports.cleanupWorktree
       || ports.transitionIssueState
-      || ports.postEscalationComment),
+      || ports.postEscalationComment
+      || ports.postIssueComment
+      || ports.applyIssueLabel
+      || ports.triageIssue),
   );
+}
+
+function formatDispositionCommentBody(
+  issueKey: string,
+  disposition: FactoryDeliveryLoopRunDisposition,
+): string {
+  switch (disposition.disposition) {
+    case "no_change_needed":
+      return [
+        `**Factory Delivery Loop settled ${issueKey}: No change needed**`,
+        "",
+        `Summary: ${disposition.summary}`,
+        ...(disposition.evidence ? [`Evidence: ${disposition.evidence}`] : []),
+      ].join("\n");
+    case "duplicate":
+      return [
+        `**Factory Delivery Loop marked ${issueKey} as Duplicate**`,
+        "",
+        `Canonical reference: ${disposition.duplicateOf ?? "unspecified"}`,
+        `Summary: ${disposition.summary}`,
+      ].join("\n");
+    case "blocked_needs_input":
+      return [
+        `**Factory Delivery Loop paused ${issueKey}: Input Required**`,
+        "",
+        `Question / missing prerequisite: ${disposition.question ?? disposition.summary}`,
+        "",
+        "Reply or update the issue details/workflow state to resume automated delivery.",
+      ].join("\n");
+    case "deferred":
+      return [
+        `**Factory Delivery Loop deferred ${issueKey}**`,
+        "",
+        `Summary: ${disposition.summary}`,
+        `Resume condition: ${disposition.resumeCondition ?? "Resume when ready"}`,
+      ].join("\n");
+    case "split_into_subtasks":
+      return [
+        `**Factory Delivery Loop split ${issueKey} into subtasks**`,
+        "",
+        `Summary: ${disposition.summary}`,
+        "",
+        ...(disposition.subtasks ?? []).map((sub, idx) =>
+          `${idx + 1}. ${sub.key ? `${sub.key}: ` : ""}${sub.title}${sub.createdIssueId ? ` (${sub.createdIssueId})` : ""}`),
+      ].join("\n");
+    case "escalated":
+      return `**Factory Delivery Loop escalated ${issueKey}** (${disposition.failureClass ?? "functional"}): ${disposition.summary}`;
+    case "pr_opened":
+      return `**Factory Delivery Loop opened PR for ${issueKey}**: ${disposition.summary}`;
+  }
+}
+
+function formatTriageCommentBody(
+  issueKey: string,
+  triage: FactoryDeliveryLoopIntakeTriageRecord,
+): string {
+  return [
+    `**Factory Intake Triage routed ${issueKey} → ${triage.outcome}**`,
+    "",
+    `Reason: ${triage.reason}`,
+    ...(triage.duplicateOf ? [`Duplicate of: ${triage.duplicateOf}`] : []),
+    ...(triage.labelApplied ? [`Label applied: \`${triage.labelApplied}\``] : []),
+  ].join("\n");
 }
 
 function applyPlannedActionToIssue(
@@ -811,11 +1020,25 @@ function applyPlannedActionToIssue(
   now: number,
   dispatchMeta?: FactoryDeliveryLoopDispatchResult,
   dispatchSeq = 0,
+  extras?: {
+    triageResult?: {
+      record: FactoryDeliveryLoopIntakeTriageRecord;
+      nextState: FactoryDeliveryLoopState;
+      disposition?: FactoryDeliveryLoopRunDisposition;
+      labelApplied?: string;
+    };
+    labelApplied?: string;
+    createdSubtasks?: FactoryDeliveryLoopBlockingIssueRef[];
+  },
 ): FactoryDeliveryLoopIssueInput {
   let preflightStatus = issue.preflightStatus;
   if (planned.action === "dispatch_preflight") {
     preflightStatus = "running";
   }
+
+  const nextState: FactoryDeliveryLoopState = extras?.triageResult
+    ? extras.triageResult.nextState
+    : planned.nextState;
 
   const nextPr = issue.pr
     ? {
@@ -833,7 +1056,7 @@ function applyPlannedActionToIssue(
 
   const previousStateBeforeEscalation = planned.action === "escalate"
     ? issue.state
-    : planned.nextState !== "requires_human"
+    : nextState !== "requires_human"
       ? undefined
       : issue.previousStateBeforeEscalation;
 
@@ -841,6 +1064,11 @@ function applyPlannedActionToIssue(
   const cancelledRunningTask = Boolean(planned.cancelTask);
   const dispatchedTaskId = liveTaskSpec
     ? (dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${now}`)
+    : undefined;
+  const priorAssistantMessageId = liveTaskSpec
+    && dispatchedTaskId
+    && issue.lastCompletedTask?.taskId === dispatchedTaskId
+    ? issue.lastCompletedTask.assistantMessageId
     : undefined;
   const nextLiveTask: FactoryDeliveryLoopLiveTask | undefined = liveTaskSpec && dispatchedTaskId
     ? {
@@ -853,6 +1081,7 @@ function applyPlannedActionToIssue(
       status: "running",
       ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
       ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
+      ...(priorAssistantMessageId ? { previousAssistantMessageId: priorAssistantMessageId } : {}),
     }
     : (cancelledRunningTask || planned.action === "escalate")
       ? undefined
@@ -886,7 +1115,65 @@ function applyPlannedActionToIssue(
       ? undefined
       : issue.worktreeCleanedUpAt;
 
-  const changed = planned.nextState !== issue.state
+  let nextLastDisposition: FactoryDeliveryLoopRunDisposition | undefined = issue.lastDisposition;
+  if (extras?.triageResult?.disposition) {
+    nextLastDisposition = extras.triageResult.disposition;
+  } else if (planned.recordedDisposition) {
+    if (
+      planned.recordedDisposition.disposition === "split_into_subtasks"
+      && planned.recordedDisposition.subtasks
+      && extras?.createdSubtasks
+      && extras.createdSubtasks.length > 0
+    ) {
+      nextLastDisposition = {
+        ...planned.recordedDisposition,
+        subtasks: planned.recordedDisposition.subtasks.map((sub, idx) => ({
+          ...sub,
+          ...(extras.createdSubtasks?.[idx]?.id ? { createdIssueId: extras.createdSubtasks[idx]!.id } : {}),
+          ...(extras.createdSubtasks?.[idx]?.key && !sub.key ? { key: extras.createdSubtasks[idx]!.key } : {}),
+        })),
+      };
+    } else {
+      nextLastDisposition = planned.recordedDisposition;
+    }
+  } else if (planned.clearBlockedDisposition) {
+    nextLastDisposition = undefined;
+  }
+
+  let nextIntakeTriage: FactoryDeliveryLoopIntakeTriageRecord | undefined = issue.intakeTriage;
+  if (extras?.triageResult) {
+    nextIntakeTriage = {
+      ...extras.triageResult.record,
+      ...(extras.triageResult.labelApplied ? { labelApplied: extras.triageResult.labelApplied } : {}),
+    };
+  } else if (extras?.labelApplied && issue.intakeTriage && !issue.intakeTriage.labelApplied) {
+    nextIntakeTriage = {
+      ...issue.intakeTriage,
+      labelApplied: extras.labelApplied,
+    };
+  }
+
+  let nextBlockedBy = issue.blockedBy;
+  if (extras?.createdSubtasks && extras.createdSubtasks.length > 0) {
+    const existingIds = new Set(issue.blockedBy.map((b) => b.id));
+    const added = extras.createdSubtasks.filter((child) => !existingIds.has(child.id));
+    if (added.length > 0) {
+      nextBlockedBy = [...issue.blockedBy, ...added];
+    }
+  }
+
+  let nextLabels = issue.labels;
+  const labelForLocal = extras?.triageResult?.labelApplied ?? extras?.labelApplied;
+  if (labelForLocal && isLocalDeliveryLoopIssue(issue)) {
+    const lower = labelForLocal.toLowerCase();
+    if (!issue.labels.some((entry) => entry.trim().toLowerCase() === lower)) {
+      nextLabels = [...issue.labels, labelForLocal];
+    }
+  }
+
+  const nextOperatorReplyText = isWorktreeDispatch ? undefined : issue.operatorReplyText;
+
+  const changed = nextState !== issue.state
     || preflightStatus !== issue.preflightStatus
     || planned.disarmAutoMerge
     || planned.action === "arm_auto_merge"
@@ -897,7 +1184,12 @@ function applyPlannedActionToIssue(
     || JSON.stringify(nextLastCompletedTask) !== JSON.stringify(issue.lastCompletedTask)
     || nextOwningThreadId !== issue.owningThreadId
     || nextOwningWorktreePath !== issue.owningWorktreePath
-    || nextWorktreeCleanedUpAt !== issue.worktreeCleanedUpAt;
+    || nextWorktreeCleanedUpAt !== issue.worktreeCleanedUpAt
+    || JSON.stringify(nextLastDisposition) !== JSON.stringify(issue.lastDisposition)
+    || JSON.stringify(nextIntakeTriage) !== JSON.stringify(issue.intakeTriage)
+    || nextBlockedBy !== issue.blockedBy
+    || nextLabels !== issue.labels
+    || nextOperatorReplyText !== issue.operatorReplyText;
 
   if (!changed) return issue;
 
@@ -909,12 +1201,12 @@ function applyPlannedActionToIssue(
     ...(issue.source !== undefined ? { source: issue.source } : {}),
     ...(issue.sourceTodoId !== undefined ? { sourceTodoId: issue.sourceTodoId } : {}),
     ...(issue.sourceThreadUrl !== undefined ? { sourceThreadUrl: issue.sourceThreadUrl } : {}),
-    state: planned.nextState,
-    labels: issue.labels,
+    state: nextState,
+    labels: nextLabels,
     ...(issue.branchName !== undefined ? { branchName: issue.branchName } : {}),
     ...(issue.releasedAt !== undefined ? { releasedAt: issue.releasedAt } : {}),
     updatedAt: now,
-    blockedBy: issue.blockedBy,
+    blockedBy: nextBlockedBy,
     preflightStatus,
     ...(nextPr ? { pr: nextPr } : {}),
     ...(nextOwningThreadId ? { owningThreadId: nextOwningThreadId } : {}),
@@ -928,6 +1220,10 @@ function applyPlannedActionToIssue(
     attempts: planned.nextAttempts,
     ...(previousStateBeforeEscalation ? { previousStateBeforeEscalation } : {}),
     ...(issue.untrustedComments ? { untrustedComments: issue.untrustedComments } : {}),
+    ...(nextLastDisposition ? { lastDisposition: nextLastDisposition } : {}),
+    ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
+    ...(issue.operatorReplyAt !== undefined ? { operatorReplyAt: issue.operatorReplyAt } : {}),
+    ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
   };
 }
 
@@ -1116,6 +1412,7 @@ export function createFactoryDeliveryLoopRuntime(
           continue;
         }
         let dispatchMeta: FactoryDeliveryLoopDispatchResult | undefined;
+        let triageExtras: Parameters<typeof applyPlannedActionToIssue>[5];
         let interruptSucceeded = false;
         let disarmSucceeded = false;
         let dispatchSucceeded = false;
@@ -1192,55 +1489,207 @@ export function createFactoryDeliveryLoopRuntime(
               disarmSucceeded = true;
             }
 
-            const isDispatchAction = planned.action.startsWith("dispatch_") && !planned.deferredByTickCap;
-            if (isDispatchAction && ports.dispatchTask) {
-              // Dispatch BEFORE transitioning tracker state so a busy owning thread
-              // or provider error never pollutes Linear state without a running turn.
-              const result = await ports.dispatchTask({
-                projectKey: input.projectKey,
-                action: planned,
-                issue,
-              });
-              if (result && typeof result === "object") {
-                dispatchMeta = result;
+            // Jev / System One intake triage runs BEFORE spinning up a builder worktree.
+            // Owner code writes labels and workflow states; the model never mutates trackers.
+            if (planned.action === "dispatch_triage" && !planned.deferredByTickCap) {
+              if (!ports.triageIssue) {
+                throw new Error("Factory intake triage is enabled but no Jev / System One triage provider is wired.");
               }
-              dispatchSucceeded = true;
-            }
+              const triaged = await ports.triageIssue({
+                projectKey: input.projectKey,
+                issue,
+                existingIssues: currentIssues,
+                specNeededThreshold: config.specNeededThreshold,
+              });
+              const { decision, record } = triaged;
+              let appliedLabel: string | undefined;
+              if (ports.applyIssueLabel) {
+                await ports.applyIssueLabel({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  label: decision.label,
+                  ...(decision.duplicateOf ? { duplicateOf: decision.duplicateOf } : {}),
+                });
+                appliedLabel = decision.label;
+              } else if (isLocalDeliveryLoopIssue(issue)) {
+                appliedLabel = decision.label;
+              }
 
-            if (planned.nextState !== planned.state && ports.transitionIssueState) {
-              await ports.transitionIssueState({
-                projectKey: input.projectKey,
-                issueId: issue.id,
-                issueKey: issue.key,
-                ...(issue.source ? { source: issue.source } : {}),
-                ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
-                previousState: planned.state,
-                nextState: planned.nextState,
-                reason: planned.reason,
-              });
-              transitionSucceeded = true;
-            }
+              const targetState = decision.targetDeliveryState;
+              if (targetState !== issue.state && ports.transitionIssueState) {
+                await ports.transitionIssueState({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
+                  previousState: issue.state,
+                  nextState: targetState,
+                  reason: decision.reason,
+                });
+                transitionSucceeded = true;
+              }
 
-            if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
-              await ports.armAutoMerge({
-                projectKey: input.projectKey,
-                prNumber: issue.pr.number,
-                headOid: issue.pr.headOid,
-              });
-            } else if (
-              planned.action === "escalate"
-              && planned.notifyEscalation !== false
-              && ports.postEscalationComment
-            ) {
-              await ports.postEscalationComment({
-                projectKey: input.projectKey,
-                issueId: issue.id,
-                issueKey: issue.key,
-                ...(issue.source ? { source: issue.source } : {}),
-                ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                reason: planned.reason,
-              });
+              if (!decision.dispatchBuilder && ports.postIssueComment) {
+                await ports.postIssueComment({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  body: formatTriageCommentBody(issue.key, {
+                    ...record,
+                    ...(appliedLabel ? { labelApplied: appliedLabel } : {}),
+                  }),
+                });
+              }
+
+              const contentFingerprint = computeDeliveryLoopContentFingerprint(issue.title, issue.description);
+              let triageDisposition: FactoryDeliveryLoopRunDisposition | undefined;
+              if (decision.outcome === "duplicate" && decision.duplicateOf) {
+                triageDisposition = {
+                  disposition: "duplicate",
+                  summary: decision.reason,
+                  duplicateOf: decision.duplicateOf,
+                  recordedAt: record.triagedAt || evaluatedAt,
+                  issueUpdatedAtWhenRecorded: issue.updatedAt,
+                  issueContentFingerprint: contentFingerprint,
+                };
+              } else if (decision.outcome === "spec_needed") {
+                triageDisposition = {
+                  disposition: "blocked_needs_input",
+                  summary: decision.reason,
+                  question: "Specification or clarification is required before implementation.",
+                  recordedAt: record.triagedAt || evaluatedAt,
+                  issueUpdatedAtWhenRecorded: issue.updatedAt,
+                  issueContentFingerprint: contentFingerprint,
+                };
+              }
+
+              triageExtras = {
+                triageResult: {
+                  record,
+                  nextState: targetState,
+                  ...(triageDisposition ? { disposition: triageDisposition } : {}),
+                  ...(appliedLabel ? { labelApplied: appliedLabel } : {}),
+                },
+              };
+            } else {
+              const isDispatchAction = planned.action.startsWith("dispatch_") && !planned.deferredByTickCap;
+              if (isDispatchAction && ports.dispatchTask) {
+                // Dispatch BEFORE transitioning tracker state so a busy owning thread
+                // or provider error never pollutes Linear state without a running turn.
+                const result = await ports.dispatchTask({
+                  projectKey: input.projectKey,
+                  action: planned,
+                  issue,
+                });
+                if (result && typeof result === "object") {
+                  dispatchMeta = result;
+                }
+                dispatchSucceeded = true;
+              }
+
+              let labelApplied: string | undefined;
+              if ((planned.triageLabelToApply || planned.duplicateOf) && ports.applyIssueLabel) {
+                await ports.applyIssueLabel({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  ...(planned.triageLabelToApply ? { label: planned.triageLabelToApply } : {}),
+                  ...(planned.duplicateOf ? { duplicateOf: planned.duplicateOf } : {}),
+                });
+                labelApplied = planned.triageLabelToApply;
+              } else if (planned.triageLabelToApply && isLocalDeliveryLoopIssue(issue)) {
+                labelApplied = planned.triageLabelToApply;
+              }
+
+              let createdSubtasks: FactoryDeliveryLoopBlockingIssueRef[] | undefined;
+              if (
+                planned.recordedDisposition?.disposition === "split_into_subtasks"
+                && planned.recordedDisposition.subtasks
+                && planned.recordedDisposition.subtasks.length > 0
+                && ports.createSubtasks
+              ) {
+                createdSubtasks = await ports.createSubtasks({
+                  projectKey: input.projectKey,
+                  parentIssue: issue,
+                  subtasks: planned.recordedDisposition.subtasks,
+                });
+              }
+
+              if (planned.nextState !== planned.state && ports.transitionIssueState) {
+                await ports.transitionIssueState({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
+                  previousState: planned.state,
+                  nextState: planned.nextState,
+                  reason: planned.reason,
+                });
+                transitionSucceeded = true;
+              }
+
+              if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
+                await ports.armAutoMerge({
+                  projectKey: input.projectKey,
+                  prNumber: issue.pr.number,
+                  headOid: issue.pr.headOid,
+                });
+              } else if (
+                planned.action === "escalate"
+                && planned.notifyEscalation !== false
+                && ports.postEscalationComment
+              ) {
+                await ports.postEscalationComment({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  reason: planned.reason,
+                });
+              } else if (
+                planned.action === "transition_state"
+                && planned.recordedDisposition
+                && planned.recordedDisposition.disposition !== "pr_opened"
+                && ports.postIssueComment
+              ) {
+                const enrichedDisp = createdSubtasks && planned.recordedDisposition.subtasks
+                  ? {
+                    ...planned.recordedDisposition,
+                    subtasks: planned.recordedDisposition.subtasks.map((sub, idx) => ({
+                      ...sub,
+                      ...(createdSubtasks?.[idx]?.id ? { createdIssueId: createdSubtasks[idx]!.id } : {}),
+                      ...(createdSubtasks?.[idx]?.key && !sub.key ? { key: createdSubtasks[idx]!.key } : {}),
+                    })),
+                  }
+                  : planned.recordedDisposition;
+                await ports.postIssueComment({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  body: formatDispositionCommentBody(issue.key, enrichedDisp),
+                });
+              }
+
+              if (labelApplied || (createdSubtasks && createdSubtasks.length > 0)) {
+                triageExtras = {
+                  ...(labelApplied ? { labelApplied } : {}),
+                  ...(createdSubtasks && createdSubtasks.length > 0 ? { createdSubtasks } : {}),
+                };
+              }
             }
           } catch (error) {
             issuePortError = error;
@@ -1299,7 +1748,7 @@ export function createFactoryDeliveryLoopRuntime(
         const nextDispatchSeq = !planned.deferredByTickCap && liveTaskSpecForAction(planned.action)
           ? ++dispatchRunSeq
           : 0;
-        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq);
+        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, triageExtras);
         const changed = applied !== issue
           || (hydratedFromSync && persistedById.get(applied.id) !== JSON.stringify(applied));
         if (changed) mutatedIssues.push(applied);
@@ -1479,6 +1928,31 @@ export function createFactoryDeliveryLoopRuntime(
       case "set_preflight":
         nextConfig = { ...current, preflightEnabled: cmd.enabled, updatedAt };
         break;
+      case "set_intake_triage":
+        nextConfig = {
+          ...current,
+          intakeTriageEnabled: cmd.enabled,
+          ...(cmd.specNeededThreshold !== undefined ? { specNeededThreshold: cmd.specNeededThreshold } : {}),
+          updatedAt,
+        };
+        break;
+      case "record_operator_reply": {
+        const existingList = store.listIssues(cmd.projectKey);
+        const existing = existingList.find((entry) => entry.id === cmd.issueId);
+        if (!existing) {
+          throw new Error(`Factory delivery loop item '${cmd.issueId}' was not found for project '${cmd.projectKey}'.`);
+        }
+        const replyAt = Math.max(updatedAt, (existing.lastDisposition?.recordedAt ?? 0) + 1);
+        const updated: FactoryDeliveryLoopIssueInput = {
+          ...existing,
+          operatorReplyAt: replyAt,
+          ...(cmd.replyText ? { operatorReplyText: cmd.replyText } : {}),
+          updatedAt: replyAt,
+        };
+        store.saveIssuesBatch(cmd.projectKey, [updated]);
+        lastSyncedIssuesByProject.delete(cmd.projectKey);
+        break;
+      }
       case "update_caps":
         nextConfig = {
           ...current,
@@ -1584,10 +2058,29 @@ export function createFactoryDeliveryLoopRuntime(
             `Factory delivery loop item '${cmd.issueId}' belongs to an external tracker (${existing.source ?? "linear"}) and cannot be transitioned as a local work item.`,
           );
         }
+        const movedOutOfPaused = (
+          existing.state === "requires_human"
+          || existing.state === "input_required"
+          || existing.state === "deferred"
+          || existing.state === "waiting_on_subtasks"
+          || existing.state === "duplicate"
+        ) && (cmd.nextState === "todo" || cmd.nextState === "in_progress");
+        const nextIntakeTriage = movedOutOfPaused && existing.intakeTriage && existing.intakeTriage.outcome !== "agent_ready"
+          ? {
+            ...existing.intakeTriage,
+            outcome: "agent_ready" as const,
+            route: "agent-ready" as const,
+            reason: "Operator moved local item back to active delivery; prior triage gate overridden.",
+            contentFingerprint: computeDeliveryLoopContentFingerprint(existing.title, existing.description),
+            triagedAt: updatedAt,
+          }
+          : existing.intakeTriage;
+        const { lastDisposition: _clearedDisp, ...restExisting } = existing;
         const updated: FactoryDeliveryLoopIssueInput = {
-          ...existing,
+          ...(movedOutOfPaused ? restExisting : existing),
           state: cmd.nextState,
           ...(cmd.blockedBy !== undefined ? { blockedBy: cmd.blockedBy } : {}),
+          ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
           updatedAt: existing.updatedAt,
         };
         if (JSON.stringify(updated) !== JSON.stringify(existing)) {
@@ -1598,7 +2091,11 @@ export function createFactoryDeliveryLoopRuntime(
       }
     }
 
-    if (cmd.action !== "upsert_local_item" && cmd.action !== "transition_local_item") {
+    if (
+      cmd.action !== "upsert_local_item"
+      && cmd.action !== "transition_local_item"
+      && cmd.action !== "record_operator_reply"
+    ) {
       store.saveConfig(nextConfig);
     }
     if (cmd.action === "enroll" || cmd.action === "set_enrolled" || cmd.action === "set_mode") {

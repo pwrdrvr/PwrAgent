@@ -1,4 +1,5 @@
 {
+  "factory-delivery-loop-dispositions-idle": {"commits": 1, "note": "One batched commit to settle five structured dispositions (no_change_needed, duplicate, blocked_needs_input, deferred, split_into_subtasks); zero commits across 10 subsequent idle live ticks.", "observedWalBytes": 24720, "rowsChanged": 5, "statements": 5},
   "grok-wire-model-catalog": {"commits": 1, "note": "One changed model menu and 31 duplicate Grok pushes. Session setup excluded.", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
   "factory-delivery-loop-local-item-commands": {"commits": 2, "note": "One commit each for local-item upsert and state transition; zero commits for unchanged repeats and zero unintended default config writes.", "observedWalBytes": 20632, "rowsChanged": 2, "statements": 2},
   "factory-workflow-run-lifecycle": {"commits": 4, "note": "Four commits across start, pass, gate resume, and hold; zero commits on reads and duplicate no-op upserts.", "observedWalBytes": 20632, "rowsChanged": 4, "statements": 4},

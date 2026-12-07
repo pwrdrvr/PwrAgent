@@ -1,8 +1,14 @@
-import { createPullRequestMatcher } from "@pwragent/owner-core/factory-delivery-loop";
 import {
+  createPullRequestMatcher,
+  deliveryLoopTaskClassificationId,
+  extractAndValidateTaskDisposition,
+} from "@pwragent/owner-core/factory-delivery-loop";
+import {
+  computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
   type FactoryDeliveryLoopBlockingIssueRef,
   type FactoryDeliveryLoopCheckRun,
+  type FactoryDeliveryLoopIntakeTriageRecord,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopLiveTask,
   type FactoryDeliveryLoopPreflightStatus,
@@ -162,6 +168,10 @@ export interface ObservedDeliveryLoopTaskStatus {
   failureReason?: string;
   madeProgress?: boolean;
   output?: unknown;
+  /** Assistant message ID observed at completion (guards reused threads from re-reading prior-turn output). */
+  assistantMessageId?: string;
+  /** Raw parsed disposition object from the assistant's final message, before owner validation. */
+  rawDisposition?: Record<string, unknown>;
 }
 
 export interface FactoryDeliveryLoopGithubClientOptions {
@@ -472,6 +482,13 @@ export interface HydratedLocalWorkItem {
 
 function reconcileTaskSnapshot(params: {
   prev?: FactoryDeliveryLoopIssueInput;
+  issueIdentity: {
+    id: string;
+    key: string;
+    title: string;
+    description?: string;
+    updatedAt: number;
+  };
   matchedPr?: FactoryDeliveryLoopPullRequest;
   taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
   now: number;
@@ -483,7 +500,7 @@ function reconcileTaskSnapshot(params: {
   agentReviewedHeadOid?: string;
   agentReviewVerdict?: "approve" | "request_changes";
 } {
-  const { prev, matchedPr, taskStatuses, now } = params;
+  const { prev, issueIdentity, matchedPr, taskStatuses, now } = params;
   let liveTask: FactoryDeliveryLoopLiveTask | undefined = prev?.liveTask;
   let lastCompletedTask: FactoryDeliveryLoopLiveTask | undefined = prev?.lastCompletedTask;
   let preflightStatus: FactoryDeliveryLoopPreflightStatus = prev?.preflightStatus
@@ -515,6 +532,7 @@ function reconcileTaskSnapshot(params: {
           ...(observed.failureReason ? { failureReason: observed.failureReason } : {}),
           madeProgress: observed.madeProgress ?? (observed.status === "completed" ? prProgressed : false),
           ...(observed.output !== undefined ? { output: observed.output } : {}),
+          ...(observed.assistantMessageId ? { assistantMessageId: observed.assistantMessageId } : {}),
         };
 
         if (finished.category === "preflight") {
@@ -540,6 +558,63 @@ function reconcileTaskSnapshot(params: {
               agentReviewVerdict = verdict;
             }
           }
+        } else if (
+          (finished.role === "builder" || finished.role === "fixer")
+          && finished.status === "completed"
+        ) {
+          const candidateTask: FactoryDeliveryLoopLiveTask = observed.rawDisposition !== undefined
+            ? { ...finished, output: observed.rawDisposition }
+            : finished;
+          const extracted = extractAndValidateTaskDisposition({
+            task: candidateTask,
+            issue: {
+              ...issueIdentity,
+              ...(matchedPr ? { pr: matchedPr } : {}),
+            },
+            now: finished.lastUpdatedAt || now,
+          });
+          if (extracted.kind === "valid") {
+            finished = {
+              ...finished,
+              disposition: extracted.disposition,
+              madeProgress: true,
+            };
+          } else if (extracted.kind === "invalid") {
+            // Malformed or owner-rejected disposition (e.g. pr_opened with no observed PR
+            // or self-duplicate) fails functionally so it consumes the attempt budget
+            // instead of refunding as an infra crash.
+            finished = {
+              ...finished,
+              status: "failed",
+              failureReason: `Invalid structured run disposition: ${extracted.errors.join(" ")}`,
+              madeProgress: true,
+            };
+          } else if (
+            finished.role === "builder"
+            && matchedPr
+            && (matchedPr.state === "open" || matchedPr.state === "merged")
+          ) {
+            // Owner truth wins when a builder opened a real PR without emitting a JSON block.
+            finished = {
+              ...finished,
+              disposition: {
+                disposition: "pr_opened",
+                summary: `Pull request #${matchedPr.number} observed on GitHub.`,
+                prNumber: matchedPr.number,
+                prUrl: matchedPr.url,
+                branch: matchedPr.headBranch,
+                headSha: matchedPr.headOid,
+                taskClassificationId: deliveryLoopTaskClassificationId(finished),
+                recordedAt: finished.lastUpdatedAt || now,
+                issueUpdatedAtWhenRecorded: issueIdentity.updatedAt,
+                issueContentFingerprint: computeDeliveryLoopContentFingerprint(
+                  issueIdentity.title,
+                  issueIdentity.description,
+                ),
+              },
+              madeProgress: true,
+            };
+          }
         }
 
         lastCompletedTask = finished;
@@ -557,12 +632,46 @@ function reconcileTaskSnapshot(params: {
   };
 }
 
+function resolvePreservedIntakeTriage(params: {
+  prev?: FactoryDeliveryLoopIssueInput;
+  resolvedState: FactoryDeliveryLoopState;
+  title: string;
+  description?: string;
+  now: number;
+}): FactoryDeliveryLoopIntakeTriageRecord | undefined {
+  const prevTriage = params.prev?.intakeTriage;
+  if (!prevTriage) return undefined;
+  const movedOutOfPausedToActive = Boolean(
+    params.prev
+    && (
+      params.prev.state === "requires_human"
+      || params.prev.state === "input_required"
+      || params.prev.state === "deferred"
+      || params.prev.state === "duplicate"
+    )
+    && (params.resolvedState === "todo" || params.resolvedState === "in_progress")
+    && prevTriage.outcome !== "agent_ready",
+  );
+  if (movedOutOfPausedToActive) {
+    return {
+      ...prevTriage,
+      outcome: "agent_ready",
+      route: "agent-ready",
+      reason: "Operator moved work item back to active delivery; prior triage gate overridden.",
+      contentFingerprint: computeDeliveryLoopContentFingerprint(params.title, params.description),
+      triagedAt: params.now,
+    };
+  }
+  return prevTriage;
+}
+
 export function mergeHydratedDeliveryLoopIssues(input: {
   linearIssues: readonly HydratedLinearIssue[];
   localWorkItems?: readonly HydratedLocalWorkItem[];
   pullRequests: readonly FactoryDeliveryLoopPullRequest[];
   persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
   taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
+  operatorReplies?: ReadonlyMap<string, { at: number; text?: string }>;
   teamStatuses?: readonly LinearWorkflowStatus[];
   now: number;
 }): FactoryDeliveryLoopIssueInput[] {
@@ -583,14 +692,21 @@ export function mergeHydratedDeliveryLoopIssues(input: {
 
     const reconciled = reconcileTaskSnapshot({
       prev,
+      issueIdentity: {
+        id: linear.id,
+        key: linear.key,
+        title: linear.title,
+        description: linear.description,
+        updatedAt: linear.updatedAt || prev?.updatedAt || input.now,
+      },
       matchedPr,
       taskStatuses: input.taskStatuses,
       now: input.now,
     });
 
     // Preserve local delivery-loop sub-states (e.g. pending_ci, applying_feedback,
-    // external_review_required, approved) when Linear only has coarse fallback
-    // workflow buckets (In Progress / In Review) and lacks a dedicated status.
+    // external_review_required, approved, input_required, deferred, waiting_on_subtasks)
+    // when Linear only has coarse fallback workflow buckets and lacks a dedicated status.
     const preserveFallbackSubstate = Boolean(
       prev
       && isLinearFallbackCoarseState(prev.state, linear.state)
@@ -601,12 +717,25 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ),
     );
     const resolvedState = preserveFallbackSubstate && prev ? prev.state : linear.state;
+    const operatorReply = input.operatorReplies?.get(linear.id);
+    const nextOperatorReplyAt = operatorReply
+      ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
+      : prev?.operatorReplyAt;
+    const nextOperatorReplyText = operatorReply?.text ?? prev?.operatorReplyText;
+    const nextIntakeTriage = resolvePreservedIntakeTriage({
+      prev,
+      resolvedState,
+      title: linear.title,
+      description: linear.description,
+      now: input.now,
+    });
 
     // Keep updatedAt deterministic for zero-commit idle ticks without redundant
     // JSON serialization on new issues or when timestamps already advanced.
     const linearUpdatedAt = linear.updatedAt || prev?.updatedAt || input.now;
     const updatedAt = prev
       ? (linearUpdatedAt > prev.updatedAt
+        || nextOperatorReplyAt !== prev.operatorReplyAt
         || (reconciled.liveTask !== prev.liveTask
           && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
         || (reconciled.lastCompletedTask !== prev.lastCompletedTask
@@ -644,6 +773,10 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
       ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
       ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
+      ...(prev?.lastDisposition ? { lastDisposition: prev.lastDisposition } : {}),
+      ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
+      ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
+      ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
     });
   }
 
@@ -656,6 +789,13 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     });
     const reconciled = reconcileTaskSnapshot({
       prev,
+      issueIdentity: {
+        id: local.id,
+        key: local.key,
+        title: local.title,
+        description: local.description,
+        updatedAt: local.updatedAt || prev?.updatedAt || input.now,
+      },
       matchedPr,
       taskStatuses: input.taskStatuses,
       now: input.now,
@@ -665,10 +805,23 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     const resolvedState = local.forceStateOverride
       ? local.state
       : (prev ? prev.state : local.state);
+    const operatorReply = input.operatorReplies?.get(local.id);
+    const nextOperatorReplyAt = operatorReply
+      ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
+      : prev?.operatorReplyAt;
+    const nextOperatorReplyText = operatorReply?.text ?? prev?.operatorReplyText;
+    const nextIntakeTriage = resolvePreservedIntakeTriage({
+      prev,
+      resolvedState,
+      title: local.title,
+      description: local.description,
+      now: input.now,
+    });
     const localUpdatedAt = local.updatedAt || prev?.updatedAt || input.now;
     const updatedAt = prev
       ? (localUpdatedAt > prev.updatedAt
         || resolvedState !== prev.state
+        || nextOperatorReplyAt !== prev.operatorReplyAt
         || (reconciled.liveTask !== prev.liveTask
           && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
         || (reconciled.lastCompletedTask !== prev.lastCompletedTask
@@ -706,6 +859,10 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
       ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
       ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
+      ...(prev?.lastDisposition ? { lastDisposition: prev.lastDisposition } : {}),
+      ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
+      ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
+      ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
     });
   }
 
@@ -721,13 +878,27 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     });
     const reconciled = reconcileTaskSnapshot({
       prev,
+      issueIdentity: {
+        id: prev.id,
+        key: prev.key,
+        title: prev.title,
+        description: prev.description,
+        updatedAt: prev.updatedAt,
+      },
       matchedPr,
       taskStatuses: input.taskStatuses,
       now: input.now,
       defaultPreflightStatus: prev.preflightStatus,
     });
-    const changed = (reconciled.liveTask !== prev.liveTask
-      && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
+    const operatorReply = input.operatorReplies?.get(prev.id);
+    const nextOperatorReplyAt = operatorReply
+      ? Math.max(operatorReply.at, prev.operatorReplyAt ?? 0)
+      : prev.operatorReplyAt;
+    const nextOperatorReplyText = operatorReply?.text ?? prev.operatorReplyText;
+    const changed = nextOperatorReplyAt !== prev.operatorReplyAt
+      || nextOperatorReplyText !== prev.operatorReplyText
+      || (reconciled.liveTask !== prev.liveTask
+        && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
       || (reconciled.lastCompletedTask !== prev.lastCompletedTask
         && JSON.stringify(reconciled.lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
       || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr));
@@ -746,6 +917,8 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(reconciled.lastCompletedTask ? { lastCompletedTask: reconciled.lastCompletedTask } : {}),
       ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
       ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
+      ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
+      ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
     });
   }
 

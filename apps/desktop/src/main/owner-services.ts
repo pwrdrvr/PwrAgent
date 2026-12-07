@@ -18,9 +18,18 @@ import {
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
   hydrateLocalTodosAsDeliveryLoopItems,
+  observeOperatorReplyOnThread,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
+import {
+  createDeliveryLoopIntakeTriager,
+  createSystemOneJevTriageClient,
+} from "./factory/factory-autopilot-intake";
+import {
+  isDecisionProviderEnabled,
+  readSystemOneTarget,
+} from "./openai-decisions/decision-provider-targets";
 import { resolveGitHubRepoForDirectory } from "./pr-status/git-remote";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import {
@@ -2046,9 +2055,28 @@ wireOwnerRendererEvents();
       return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
         || owner?.machineId;
     };
+    const deliveryLoopTriager = createDeliveryLoopIntakeTriager({
+      askJev: createSystemOneJevTriageClient(async () => {
+        if (isDecisionProviderEnabled(settings, "local")) {
+          const localTarget = await readSystemOneTarget(settings, "local");
+          if (localTarget) return localTarget;
+        }
+        if (isDecisionProviderEnabled(settings, "jev")) {
+          const jevTarget = await readSystemOneTarget(settings, "jev");
+          if (jevTarget) return jevTarget;
+        }
+        return undefined;
+      }),
+    });
     const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
       linearClient,
       githubClient,
+      triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
+        await deliveryLoopTriager.triageIssue({
+          issue,
+          existingIssues,
+          specNeededThreshold,
+        }),
       listLocalWorkItems: async ({ projectKey, persistedIssues }) => {
         const todos = getThreadTodoService().list({ status: "all" });
         return hydrateLocalTodosAsDeliveryLoopItems({
@@ -2161,7 +2189,7 @@ wireOwnerRendererEvents();
           // Ignore already-resolved or missing to-do cards.
         }
       },
-      readTaskStatus: async (taskId) => {
+      readTaskStatus: async (taskId, options) => {
         const ref = parseThreadUrl(taskId);
         const backend = ref?.backend ?? "codex";
         const threadId = ref?.threadId ?? taskId;
@@ -2176,7 +2204,24 @@ wireOwnerRendererEvents();
           countsAsActivity: false,
           preserveAutomaticArchive: true,
         });
-        return observeThreadAsDeliveryLoopTaskStatus(taskId, response);
+        return observeThreadAsDeliveryLoopTaskStatus(taskId, response, options);
+      },
+      checkOperatorReply: async ({ threadId: taskRef, sinceMs }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        // O(1) in-memory timestamp check avoids transcript replay on idle input_required threads.
+        const summary = registry.getCachedThreadSummary({ backend, threadId });
+        if (summary && typeof summary.updatedAt === "number" && summary.updatedAt <= sinceMs) {
+          return undefined;
+        }
+        const response = await registry.readThread({
+          backend,
+          threadId,
+          countsAsActivity: false,
+          preserveAutomaticArchive: true,
+        });
+        return observeOperatorReplyOnThread(response, sinceMs);
       },
     });
     const runtime = createFactoryDeliveryLoopRuntime({

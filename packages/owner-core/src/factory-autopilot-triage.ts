@@ -6,6 +6,11 @@ import type {
   FactoryTriageRoute,
   FactoryTriageSensitiveArea,
 } from "@pwragent/shared/factory-autopilot";
+import type {
+  FactoryDeliveryLoopIntakeTriageOutcome,
+  FactoryDeliveryLoopIntakeTriageRecord,
+  FactoryDeliveryLoopState,
+} from "@pwragent/shared/factory-delivery-loop";
 
 export const TRIAGE_ROUTES: readonly FactoryTriageRoute[] = [
   "agent-ready",
@@ -162,13 +167,13 @@ export function findDuplicateCandidates(
 ): DuplicateCandidateSummary[] {
   const limit = Math.min(20, Math.max(1, options?.limit ?? 8));
   const minScore = options?.minScore ?? 0.2;
-  const targetTokens = tokenize(`${target.title} ${target.body}`);
+  const targetTokens = tokenize(`${target.title.slice(0, 512)} ${target.body.slice(0, 4096)}`);
   if (targetTokens.size === 0) return [];
 
   const scored: DuplicateCandidateSummary[] = [];
   for (const candidate of existingIssues) {
     if (candidate.id === target.id) continue;
-    const candTokens = tokenize(`${candidate.title} ${candidate.body ?? ""}`);
+    const candTokens = tokenize(`${candidate.title.slice(0, 512)} ${(candidate.body ?? "").slice(0, 4096)}`);
     if (candTokens.size === 0) continue;
     let overlap = 0;
     for (const token of targetTokens) {
@@ -348,4 +353,144 @@ function isOneOf<T extends string>(value: string | undefined, allowed: readonly 
 function clampProbability(value: number | undefined, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.round(Math.max(0, Math.min(1, value)) * 10_000) / 10_000;
+}
+
+export const DEFAULT_INTAKE_SPEC_NEEDED_THRESHOLD = 0.7;
+export const DEFAULT_INTAKE_ANSWER_ONLY_THRESHOLD = 0.7;
+
+export type FactoryIntakeTriageLabel =
+  | "agent-ready"
+  | "answer-only"
+  | "duplicate"
+  | "spec-needed"
+  | "needs-human";
+
+export interface FactoryIntakeTriageDecision {
+  outcome: FactoryDeliveryLoopIntakeTriageOutcome;
+  /** Code-owned label written to the tracker (never mutated directly by the model). */
+  label: FactoryIntakeTriageLabel;
+  /** Target delivery-loop workflow state written by owner code. */
+  targetDeliveryState: Extract<
+    FactoryDeliveryLoopState,
+    "todo" | "duplicate" | "input_required" | "requires_human"
+  >;
+  /** True only when the item is cleared to spin up a builder worktree. */
+  dispatchBuilder: boolean;
+  /** Validated canonical duplicate target chosen from deterministic candidates, when applicable. */
+  duplicateOf?: string;
+  reason: string;
+  triage: FactoryTriageResult;
+}
+
+/**
+ * Maps a validated `FactoryTriageResult` into an owner-enforced intake routing
+ * decision so non-code items (`answer_only`, `duplicate`, `spec_needed`, and
+ * `needs-human`) settle before spinning up a builder worktree.
+ */
+export function classifyIntakeTriageDecision(
+  result: FactoryTriageResult,
+  options?: {
+    specNeededThreshold?: number;
+    answerOnlyThreshold?: number;
+  },
+): FactoryIntakeTriageDecision {
+  const specThreshold = options?.specNeededThreshold ?? DEFAULT_INTAKE_SPEC_NEEDED_THRESHOLD;
+  const answerThreshold = options?.answerOnlyThreshold ?? DEFAULT_INTAKE_ANSWER_ONLY_THRESHOLD;
+
+  if (result.overriddenBySensitive) {
+    return {
+      outcome: "needs_human",
+      label: "needs-human",
+      targetDeliveryState: "requires_human",
+      dispatchBuilder: false,
+      reason: `Intake triage forced needs-human for sensitive domain '${result.sensitive}'.`,
+      triage: result,
+    };
+  }
+
+  if (result.route === "duplicate" && result.duplicateOf !== "none") {
+    return {
+      outcome: "duplicate",
+      label: "duplicate",
+      targetDeliveryState: "duplicate",
+      dispatchBuilder: false,
+      duplicateOf: result.duplicateOf,
+      reason: `Intake triage identified duplicate of ${result.duplicateOf}.`,
+      triage: result,
+    };
+  }
+
+  if (
+    result.kind === "question"
+    || (result.answerOnly !== undefined && result.answerOnly >= answerThreshold)
+  ) {
+    return {
+      outcome: "answer_only",
+      label: "answer-only",
+      targetDeliveryState: "requires_human",
+      dispatchBuilder: false,
+      reason: result.kind === "question"
+        ? "Intake triage classified issue as answer-only question; skipping builder worktree."
+        : `Intake triage scored answer_only=${result.answerOnly!.toFixed(2)} >= ${answerThreshold.toFixed(2)}; skipping builder worktree.`,
+      triage: result,
+    };
+  }
+
+  if (result.route === "unclear" || result.specNeeded >= specThreshold) {
+    return {
+      outcome: "spec_needed",
+      label: "spec-needed",
+      targetDeliveryState: "input_required",
+      dispatchBuilder: false,
+      reason: result.route === "unclear"
+        ? "Intake triage marked issue unclear; specification/clarification needed before building."
+        : `Intake triage scored spec_needed=${result.specNeeded.toFixed(2)} >= ${specThreshold.toFixed(2)}; specification needed before building.`,
+      triage: result,
+    };
+  }
+
+  if (result.route === "needs-human" || result.route === "duplicate") {
+    return {
+      outcome: "needs_human",
+      label: "needs-human",
+      targetDeliveryState: "requires_human",
+      dispatchBuilder: false,
+      reason: result.route === "duplicate"
+        ? "Intake triage selected duplicate without a valid candidate; routing to needs-human."
+        : "Intake triage routed issue to needs-human before builder dispatch.",
+      triage: result,
+    };
+  }
+
+  return {
+    outcome: "agent_ready",
+    label: "agent-ready",
+    targetDeliveryState: "todo",
+    dispatchBuilder: true,
+    reason: `Intake triage approved agent-ready (${result.kind}, spec_needed=${result.specNeeded.toFixed(2)}).`,
+    triage: result,
+  };
+}
+
+export function toDeliveryLoopIntakeTriageRecord(
+  decision: FactoryIntakeTriageDecision,
+  options?: {
+    labelApplied?: string;
+    contentFingerprint?: string;
+  },
+): FactoryDeliveryLoopIntakeTriageRecord {
+  return {
+    outcome: decision.outcome,
+    route: decision.triage.route,
+    kind: decision.triage.kind,
+    sensitive: decision.triage.sensitive,
+    specNeeded: decision.triage.specNeeded,
+    ...(decision.triage.answerOnly !== undefined ? { answerOnly: decision.triage.answerOnly } : {}),
+    ...(decision.duplicateOf ? { duplicateOf: decision.duplicateOf } : {}),
+    overriddenBySensitive: decision.triage.overriddenBySensitive,
+    ...(options?.labelApplied ? { labelApplied: options.labelApplied } : {}),
+    reason: decision.reason,
+    triagedAt: decision.triage.triagedAt,
+    ...(options?.contentFingerprint ? { contentFingerprint: options.contentFingerprint } : {}),
+  };
 }

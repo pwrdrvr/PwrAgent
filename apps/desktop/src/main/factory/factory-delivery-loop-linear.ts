@@ -82,6 +82,14 @@ export interface FactoryDeliveryLoopLinearClient {
     body: string;
     signal: AbortSignal;
   }): Promise<void>;
+  /** Code-owned tracker label / canonical duplicate link write (never invoked by the model). */
+  applyIssueLabel?(input: {
+    issueId: string;
+    issueKey: string;
+    label?: string;
+    duplicateOf?: string;
+    signal: AbortSignal;
+  }): Promise<void>;
 }
 
 const TRANSIENT_LINEAR_ERROR_RE = /\b(?:401|403|408|429|500|502|503|504|rate[\s-]?limit|too\s+many\s+requests|timeout|timed\s*out|etimedout|econnreset|econnrefused|unauthorized|forbidden)\b/i;
@@ -150,6 +158,19 @@ export function mapLinearStateToDeliveryLoopState(
     case "completed":
     case "merged":
       return "done";
+    case "input required":
+    case "needs input":
+    case "awaiting input":
+    case "waiting for input":
+      return "input_required";
+    case "deferred":
+    case "parked":
+    case "on hold":
+    case "paused":
+      return "deferred";
+    case "waiting on subtasks":
+    case "split into subtasks":
+      return "waiting_on_subtasks";
     case "requires human":
     case "needs human":
     case "blocked":
@@ -205,6 +226,12 @@ export function mapDeliveryLoopStateToLinearName(state: FactoryDeliveryLoopState
       return "Approved";
     case "done":
       return "Done";
+    case "input_required":
+      return "Input Required";
+    case "deferred":
+      return "Deferred";
+    case "waiting_on_subtasks":
+      return "Waiting on Subtasks";
     case "requires_human":
       return "Requires Human";
     case "canceled":
@@ -223,6 +250,9 @@ const STATE_FALLBACK_ALIASES: Record<FactoryDeliveryLoopState, readonly string[]
   external_review_required: ["external review required", "external review", "in review"],
   applying_feedback: ["applying feedback", "in progress"],
   approved: ["approved", "ready to merge", "in review"],
+  input_required: ["input required", "needs input", "requires human", "needs human", "blocked"],
+  deferred: ["deferred", "parked", "on hold", "backlog"],
+  waiting_on_subtasks: ["waiting on subtasks", "backlog"],
   done: ["done", "completed"],
   requires_human: ["requires human", "needs human", "blocked"],
   canceled: ["canceled", "cancelled"],
@@ -234,6 +264,9 @@ const LINEAR_FALLBACK_COARSE_BUCKETS: Partial<Record<FactoryDeliveryLoopState, F
   applying_feedback: "in_progress",
   external_review_required: "ready_for_owner_review",
   approved: "ready_for_owner_review",
+  input_required: "requires_human",
+  deferred: "backlog",
+  waiting_on_subtasks: "backlog",
   duplicate: "canceled",
 };
 
@@ -811,7 +844,7 @@ export function createFactoryDeliveryLoopLinearClient(
         if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") {
           continue;
         }
-        if (issue.state === "backlog" || issue.state === "requires_human") {
+        if (issue.state === "backlog" || issue.state === "requires_human" || issue.state === "deferred" || issue.state === "input_required") {
           secondaryCandidates.push(i);
         } else {
           activeCandidates.push(i);
@@ -1148,6 +1181,26 @@ export function createFactoryDeliveryLoopLinearClient(
           issueId: issueId || issueKey,
           body,
         });
+        extractMcpToolJson(result);
+      });
+    },
+
+    async applyIssueLabel({ issueId, issueKey, label, duplicateOf, signal }): Promise<void> {
+      if (!label && !duplicateOf) return;
+      await withLinearSession(signal, async (session, toolNames) => {
+        const updateTool = findMatchingTool(toolNames, [
+          "save_issue",
+          "update_issue",
+        ]);
+        if (!updateTool) {
+          throw new Error("Connected Linear MCP server does not expose an issue update tool.");
+        }
+        const args: Record<string, unknown> = {
+          id: issueId || issueKey,
+          ...(label ? { addLabels: [label] } : {}),
+          ...(duplicateOf ? { duplicateOf } : {}),
+        };
+        const result = await session.callTool(updateTool, args);
         extractMcpToolJson(result);
       });
     },
