@@ -21,6 +21,13 @@ function createMemoryStore(): FactoryDeliveryLoopStore & {
   return {
     configs,
     readConfig: (projectKey) => configs.get(projectKey),
+    updateConfig: (projectKey, update) => {
+      const current = configs.get(projectKey);
+      const config = update(current);
+      if (config === current) return { config, changed: false };
+      configs.set(projectKey, config);
+      return { config, changed: true };
+    },
     saveConfig: (config) => {
       configs.set(config.projectKey, config);
       return true;
