@@ -9,7 +9,7 @@ import type {
 import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurableTurnStart } from "@pwragent/shared/contracts/durable-turn-requests";
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
-import { isGrokWakePrompt } from "../acp/grok-native-turn";
+import { GrokTurnTargetChanged, isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
 import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
@@ -775,6 +775,7 @@ import {
 import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
+  ThreadTurnQueueDispatchBusy,
   ThreadTurnQueueDispatchDeferred,
   QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
@@ -8246,7 +8247,8 @@ export class DesktopBackendRegistry {
         worktreeRoot,
       });
     }
-    await this.emit({
+    let startPublication: Promise<void> | undefined;
+    const publishStarted = () => startPublication ??= this.emit({
       backend: params.backend,
       notification: {
         method: "turn/started",
@@ -8262,11 +8264,16 @@ export class DesktopBackendRegistry {
       },
     });
 
+    // Grok can start its own turn while the operator prompt is being prepared.
+    // Publish the operator start at dispatch, when the client owns the turn.
+    const grok = params.backend === "acp:grok";
+    if (!grok) await publishStarted();
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
       result = await client.startPrompt({
         sessionId: params.threadId,
+        ...(grok ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
         promptContent: promptPayload.promptContent,
         parts: promptPayload.parts,
@@ -8278,6 +8285,13 @@ export class DesktopBackendRegistry {
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
       });
     } catch (error) {
+      if (error instanceof ThreadTurnQueueDispatchBusy) {
+        if (params.managedReviewLedger) {
+          this.managedReviewService.candidateLedger.retireToolTurn({ ...params, turnId: syntheticStartedTurnId });
+        }
+        throw error;
+      }
+      if (grok) await publishStarted();
       await this.emit({
         backend: params.backend,
         notification: {
@@ -15978,8 +15992,10 @@ export class DesktopBackendRegistry {
             steered.disposition === "queued" ? "queued" : "steered",
         };
       } catch (error) {
-        if (error instanceof ActiveTurnControlPreconditionError) {
-          return failure(error.code, error.message, {
+        if (error instanceof ActiveTurnControlPreconditionError || error instanceof GrokTurnTargetChanged) {
+          const code = error instanceof ActiveTurnControlPreconditionError ? error.code
+            : error.activeTurnId ? "stale_target" : "no_active_turn";
+          return failure(code, error.message, {
             ...(error.activeTurnId
               ? { activeTurnId: error.activeTurnId }
               : {}),

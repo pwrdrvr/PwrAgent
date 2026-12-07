@@ -1,4 +1,4 @@
-import { isGrokWakePrompt } from "./grok-native-turn.js";
+import { isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { createHash } from "node:crypto";
 import type { AcpSessionNormalizer } from "@pwrdrvr/agent-acp";
 import {
@@ -1202,7 +1202,8 @@ export class AcpSessionReplayNormalizer {
       // identity on historical assistant chunks, including folded messages.
       const id = kind === "turn_started" ? update.update.turnId : meta?.promptId;
       if (isGrokWakePrompt(id) && id !== this.currentTurnId
-        && (kind === "turn_started" || kind === "agent_message_chunk" || kind === "agent_thought_chunk")) {
+        && (kind === "turn_started" || kind === "agent_message_chunk" || kind === "agent_thought_chunk"
+          || kind === "tool_call" || kind === "tool_call_update")) {
         this.beginTurn(id, createdAt);
       }
     }
@@ -1365,10 +1366,16 @@ export class AcpSessionReplayNormalizer {
       // session/prompt request resolves. The client defers the live idle
       // transition until prompt resolution so queued work cannot overlap.
       if (!update.deferTurnCompletion) {
+        const reason = update.update.stopReason ?? update.update.stop_reason;
+        const promptId = update.update.prompt_id;
+        if (this.options.grok && isGrokWakePrompt(promptId) && isGrokWakeFailure(reason)) {
+          return this.recordTurnFailed({ sessionId: update.sessionId, turnId: promptId,
+            receivedAt: createdAt, error: `Grok native turn ended with ${reason}` });
+        }
         this.recordTurnFinished(
           undefined,
           createdAt,
-          (update.update.stopReason ?? update.update.stop_reason) === "cancelled" ? "interrupted" : "completed",
+          reason === "cancelled" ? "interrupted" : "completed",
         );
       }
     } else if (readAcpTopicTitle(update.update)) {

@@ -12,6 +12,10 @@ import {
   discoverCodexBackendForTest,
 } from "./helpers/backend-registry-fixture";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { buildTokenUsageActivityEntry } from "@pwragent/shared/thread-usage-display";
+import { AcpSessionStore } from "../storage/acp-session-store";
+import { AcpAgentClient } from "../acp/acp-client";
+import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { getOwnerHostServices } from "../owner-host";
 import { createPwrAgentAppManagementHandler } from "../agent-tools/pwragent-app-management-service";
@@ -57,6 +61,14 @@ import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thr
 import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { type PwrAgentFederatedThreadMessageRequest } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
+
+function grokWakeAgent() {
+  const backend = "acp:grok" as const;
+  const agent = { ...createKimiAgentRecord(backend), name: "Grok", registryId: "grok", version: "1.0.104",
+      launchDescriptor: { backendId: backend, registryId: "grok", distributionKind: "local" as const,
+        command: "grok", args: ["agent", "stdio"], env: {} } };
+  return { backend, agent };
+}
 
 describe("DesktopBackendRegistry", () => {
   it.each([
@@ -255,11 +267,8 @@ describe("DesktopBackendRegistry", () => {
     ), { numRuns: 12, examples: [["acp:gemini", 1, ["review"]]] });
   });
 
-  it.each(["announced", "running"])("holds an operator send through an %s Grok wake and ignores native queue entries", async (stage) => {
-    const backend = "acp:grok" as const;
-    const agent = { ...createKimiAgentRecord(backend), name: "Grok", registryId: "grok", version: "1.0.104",
-      launchDescriptor: { backendId: backend, registryId: "grok", distributionKind: "local" as const,
-        command: "grok", args: ["agent", "stdio"], env: {} } };
+  it.each(["announced", "running", "during dispatch", "during queued dispatch"])("holds an operator send through a Grok wake (%s) and ignores native queue entries", async (stage) => {
+    const { backend, agent } = grokWakeAgent();
     const prompt = Promise.withResolvers<unknown>();
     const transport = new FakeAcpAgentTransport({ "session/prompt": prompt.promise });
     const registry = createDesktopBackendRegistry({
@@ -267,17 +276,39 @@ describe("DesktopBackendRegistry", () => {
       acpAgentStore: createAcpAgentStoreMock([agent]), acpSessionStore: createAcpSessionStoreMock([]),
       threadTitleGenerationService: null, createAcpTransport: () => transport,
     });
+    const lifecycle: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "turn/started" || notification.method === "turn/failed") lifecycle.push(notification.method);
+    });
     try {
       const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
       const id = "subagent-completed-worker";
       const wire = { sessionId: "session-1", runningPromptId: id, entries: [{ id: "grok-only", kind: "prompt" }] };
-      transport.emitSessionUpdate("session-1", {
+      const draining = stage === "during queued dispatch";
+      const collision = draining || stage === "during dispatch";
+      const collided = Promise.withResolvers<void>();
+      if (draining) transport.emitNotification("_x.ai/queue/changed", { ...wire, runningPromptId: "task-completed-prior" });
+      if (collision) {
+        const resume = AcpBackendAdapter.prototype.resumeSession;
+        vi.spyOn(AcpBackendAdapter.prototype, "resumeSession").mockImplementationOnce(async function (this: AcpBackendAdapter, ...args) {
+          const result = await resume.apply(this, args);
+          transport.emitNotification("_x.ai/queue/changed", wire);
+          collided.resolve();
+          return result;
+        });
+      } else transport.emitSessionUpdate("session-1", {
         sessionUpdate: "subagent_finished", subagent_id: "worker", status: "completed", will_wake: true,
       });
       if (stage === "running") transport.emitNotification("_x.ai/queue/changed", wire);
       const queued = await registry.submitTurn({ backend, threadId, origin: "manual", delivery: "new_turn",
         queueEntryId: "operator", input: [{ type: "text", text: "Next question" }] });
       expect(queued.status).toBe("queued");
+      if (draining) {
+        transport.emitSessionUpdate("session-1", {
+          sessionUpdate: "turn_completed", prompt_id: "task-completed-prior", stop_reason: "end_turn",
+        });
+        await collided.promise;
+      }
       transport.emitNotification("_x.ai/queue/changed", wire);
       expect(registry.getActiveTurnForThread({ backend, threadId })?.turnId).toBe(id);
       transport.emitNotification("_x.ai/queue/changed", { sessionId: "session-1", entries: [] });
@@ -289,8 +320,98 @@ describe("DesktopBackendRegistry", () => {
       expect(transport.requests.map(r => r.method)).not.toContain("_x.ai/interject");
       prompt.resolve({ stopReason: "cancelled" });
       await vi.waitFor(() => expect(registry.getActiveTurnForThread({ backend, threadId })).toBeUndefined());
+      expect(lifecycle).toEqual(Array(draining ? 3 : 2).fill("turn/started"));
     } finally {
       prompt.resolve({ stopReason: "cancelled" });
+      await registry.close();
+    }
+  });
+
+  it("budgets the persisted ledger and activity for a viewed Grok wake", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const fixture = createTempStateDb("grok-viewed-wake-");
+    const db = StateDb.open(fixture.dbPath);
+    const overlayStore = new SqliteOverlayStore(db);
+    const { backend, agent } = grokWakeAgent();
+    const transport = new FakeAcpAgentTransport();
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore,
+      acpAgentStore: createAcpAgentStoreMock([agent]), acpSessionStore: new AcpSessionStore(db),
+      threadTitleGenerationService: null, createAcpTransport: () => transport,
+    });
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const id = "task-completed-work";
+      const frames = (await readFile(path.join(import.meta.dirname, "fixtures/grok-native-wakes/background.jsonl"), "utf8"))
+        .trim().split("\n").map(line => JSON.parse(line) as { method: string; params?: Record<string, unknown> });
+      const start = frames.findIndex(f => f.params?.runningPromptId === id);
+      const load = frames.findIndex(f => f.method === "session/load");
+      expect(start).toBeGreaterThan(0);
+      expect(load).toBeGreaterThan(start);
+      const completed = Promise.withResolvers<void>();
+      let finalUsage: unknown;
+      registry.onEvent(({ notification }) => {
+        if (notification.method === "thread/tokenUsage/updated" && notification.params.turnId === id) {
+          finalUsage = notification.params.tokenUsage;
+        }
+        if (notification.method === "turn/completed" && notification.params.turnId === id) completed.resolve();
+      });
+      await overlayStore.moveLegacyThreadUsageActivities();
+      const { writes } = await measureSqliteWrites(async () => {
+        for (const frame of frames.slice(start, load)) transport.emitNotification(frame.method, frame.params!);
+        await completed.promise;
+        await registryModules(registry).threadUsageLedger.flushLiveThreadUsageLines();
+        // The viewed thread submits this activity through the desktop API on completion.
+        // The renderer ownership test independently checks the number and content of those submissions.
+        const activity = buildTokenUsageActivityEntry({ id: `live-turn-usage-${id}`, summaryPrefix: "Turn usage",
+          tokenUsage: finalUsage, turn: { id, status: "completed" } });
+        expect(activity?.summary).toContain("18,944 cached");
+        expect(await overlayStore.persistThreadUsageActivity({ backend, threadId, activity: activity! }))
+          .toMatchObject({ persisted: true });
+      });
+      expect((await overlayStore.readThreadPricing({ backend, threadId })).lines)
+        .toMatchObject([{ turnId: id, totalTokens: 19264 }]);
+      expect((await overlayStore.readThreadUsageActivities({ backend, threadIds: [threadId] }))[threadId])
+        .toMatchObject([{ id: `live-turn-usage-${id}` }]);
+      expectSqliteWriteBudget({ budgetFile: "grok-native-wake-write-budgets.json", scenario: "viewed-wake-with-usage", writes,
+        note: "Captured native wake through the owner, including ACP metadata, the flushed usage ledger and one viewed-thread activity." });
+    } finally {
+      await registry.close();
+      db.close();
+      removeTempStateDbDir(fixture.tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([false, true])("returns a structured stop result when the wake ends inside stop admission (replacement %s)", async (replaced) => {
+    const { backend, agent } = grokWakeAgent();
+    const transport = new FakeAcpAgentTransport();
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([agent]), acpSessionStore: createAcpSessionStoreMock([]),
+      threadTitleGenerationService: null, createAcpTransport: () => transport,
+    });
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const id = "task-completed-late-stop";
+      transport.emitNotification("_x.ai/queue/changed", { sessionId: "session-1", runningPromptId: id });
+      const newer = "task-completed-successor";
+      const cancel = AcpAgentClient.prototype.cancelSession;
+      vi.spyOn(AcpAgentClient.prototype, "cancelSession").mockImplementationOnce(function (this: AcpAgentClient, ...args) {
+        transport.emitSessionUpdate("session-1", { sessionUpdate: "turn_completed", prompt_id: id, stop_reason: "end_turn" });
+        if (replaced) transport.emitNotification("_x.ai/queue/changed", { sessionId: "session-1", runningPromptId: newer });
+        return cancel.apply(this, args);
+      });
+      await expect(registry.controlActiveTurn({ backend, threadId, requestId: "late-stop", operation: "stop", expectedTurnId: id }))
+        .resolves.toMatchObject({ ok: false, error: { expectedTurnId: id,
+          ...(replaced ? { code: "stale_target", activeTurnId: newer } : { code: "no_active_turn" }),
+        } });
+      expect(transport.notifications.some(n => n.method === "session/cancel")).toBe(false);
+      if (replaced) {
+        transport.emitSessionUpdate("session-1", { sessionUpdate: "turn_completed", prompt_id: newer, stop_reason: "end_turn" });
+      }
+      await vi.waitFor(() => expect(registry.getActiveTurnForThread({ backend, threadId })).toBeUndefined());
+    } finally {
       await registry.close();
     }
   });

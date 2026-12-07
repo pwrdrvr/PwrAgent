@@ -102,7 +102,10 @@ capture worktree.
 The ACP session metadata budget is two SQLite commits per completed wake
 (24,720 observed WAL bytes) and three when the connection drops mid-wake
 (37,080 bytes). Ten completed wakes per day at that measured cost produce
-about 0.25 MB of WAL. Repeated chunks add no commits.
+about 0.25 MB of WAL. Repeated chunks add no commits. The separate budget for
+a viewed wake includes the owner lifecycle, the flushed usage ledger and the
+persisted transcript usage activity. It measures six commits and 148,320 WAL
+bytes for one wake, or about 1.48 MB for ten such wakes per day.
 
 ### Shell execution and worktree PATH
 

@@ -1,4 +1,5 @@
-import { GrokSessionPrompts, isGrokWakePrompt } from "./grok-native-turn.js";
+import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
+import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
@@ -469,7 +470,7 @@ type AcpActiveTurn = {
   grokPromptId?: string;
   grokWakeEvents?: Set<string>;
   pendingGrokSteers?: number;
-  grokTerminalDeferred?: boolean;
+  grokTerminalDeferred?: { reason: unknown };
   deferredGrokUpdates?: Array<Record<string, unknown>>;
   assistantText: string;
   lastAssistantMessageItemId?: string;
@@ -2073,7 +2074,7 @@ export class AcpAgentClient {
       );
       const target = this.activeTurns.get(params.sessionId);
       if (target?.grokTerminalDeferred || (params.expectedTurnId && params.expectedTurnId !== target?.turnId)) {
-        throw new Error("The Grok turn finished before steering was accepted");
+        throw new GrokTurnTargetChanged("steering was accepted", target?.grokTerminalDeferred ? undefined : target?.turnId);
       }
       if (target?.grokWakeEvents) {
         wakeTarget = target;
@@ -2170,7 +2171,8 @@ export class AcpAgentClient {
       if (!wakeTarget?.pendingGrokSteers) return;
       wakeTarget.pendingGrokSteers--;
       if (!wakeTarget.pendingGrokSteers && wakeTarget.grokTerminalDeferred) {
-        wakeTarget.grokTerminalDeferred = false;
+        if (this.activeTurns.get(params.sessionId) !== wakeTarget) return;
+        this.finishGrokWake(params.sessionId, wakeTarget, wakeTarget.grokTerminalDeferred.reason);
         this.drainDeferredGrokUpdates(wakeTarget);
       }
     });
@@ -3027,6 +3029,7 @@ export class AcpAgentClient {
   startPrompt(params: {
     sessionId: string;
     prompt: string;
+    publishStarted?: () => Promise<void>;
     promptContent?: AcpPromptContentBlock[];
     parts?: AppServerThreadMessagePart[];
     turnId?: string;
@@ -3078,6 +3081,9 @@ export class AcpAgentClient {
       readAgentMemory: params.readAgentMemory,
       isCompactCommand,
       onDispatch: () => {
+        if (activeTurn.deferredGrokUpdates?.length || this.grokPrompts.get(params.sessionId)?.awaited.size) {
+          throw new ThreadTurnQueueDispatchBusy("A native Grok turn won admission during prompt preparation.");
+        }
         observeQuota = this.options.observePromptQuota?.(params.sessionId);
         const receivedAt = this.now();
         this.normalizerFor(params.sessionId).recordUserPrompt({
@@ -3100,7 +3106,10 @@ export class AcpAgentClient {
         if (!needsWorkspaceContext) this.markSessionHasConversationHistory(params.sessionId, receivedAt);
         dispatched = true;
         activeTurn.promptDispatched = true;
-        acceptance.resolve({ sessionId: params.sessionId, turnId });
+        const accepted = { sessionId: params.sessionId, turnId };
+        acceptance.resolve(params.publishStarted
+          ? this.enqueueSessionNotification(params.sessionId, params.publishStarted).then(() => accepted)
+          : accepted);
       },
     });
     this.observeActiveTurnPrompt({
@@ -3240,6 +3249,7 @@ export class AcpAgentClient {
           this.resolveReadyTransfers();
           this.touchSession(sessionId);
           this.updateSessionStatus(sessionId, "idle");
+          this.drainDeferredGrokUpdates(activeTurn);
           params.rejectPreDispatch?.(error);
           return;
         }
@@ -3274,7 +3284,7 @@ export class AcpAgentClient {
               )
             : undefined
         );
-        return this.enqueueSessionNotification(sessionId, () =>
+        const delivery = this.enqueueSessionNotification(sessionId, () =>
           this.options.onPromptError?.({
             ...(finished.completedAssistantMessage
               ? { completedAssistantMessage: finished.completedAssistantMessage }
@@ -3289,21 +3299,23 @@ export class AcpAgentClient {
             ...(errorUsage ? { usage: errorUsage } : {}),
           }),
         );
-      }).finally(() => this.drainDeferredGrokUpdates(activeTurn));
+        this.drainDeferredGrokUpdates(activeTurn);
+        await delivery;
+      });
   }
 
-  private drainDeferredGrokUpdates(turn: AcpActiveTurn): void {
+  private drainDeferredGrokUpdates(turn: AcpActiveTurn, duringTeardown = false): void {
     const updates = turn.deferredGrokUpdates;
     if (!updates) return;
     turn.deferredGrokUpdates = undefined;
-    if (this.disposed || this.disconnected) return;
+    if (!duringTeardown && (this.disposed || this.disconnected)) return;
     for (const params of updates) this.applySessionUpdate(params);
   }
 
   async cancelSession(sessionId: string, expectedTurnId?: string): Promise<void> {
     const target = this.activeTurns.get(sessionId);
     if (target?.grokTerminalDeferred || (expectedTurnId && target?.turnId !== expectedTurnId)) {
-      throw new Error("The Grok turn finished before cancellation");
+      throw new GrokTurnTargetChanged("cancellation", target?.grokTerminalDeferred ? undefined : target?.turnId);
     }
     await this.withOperation(
       async () => await this.cancelSessionOperation(sessionId),
@@ -4144,15 +4156,18 @@ export class AcpAgentClient {
         }
       }
     }
+    const wakeTerminal = activeTurn?.grokWakeEvents && !fromSessionLoad && updateKind === "turn_completed"
+      && update.prompt_id === activeTurn.turnId;
+    if (wakeTerminal) activeTurn.grokTerminalDeferred = { reason: update.stop_reason };
     void this.notifySessionUpdate(event);
-    if (activeTurn?.grokWakeEvents && !fromSessionLoad && updateKind === "turn_completed"
-      && update.prompt_id === activeTurn.turnId) {
+    if (wakeTerminal && !activeTurn.pendingGrokSteers && this.activeTurns.get(sessionId) === activeTurn) {
       this.finishGrokWake(sessionId, activeTurn, update.stop_reason);
+      this.drainDeferredGrokUpdates(activeTurn);
     }
   }
 
   private grokSessionPrompts(sessionId: string): GrokSessionPrompts | undefined {
-    if (!this.ownsSession(sessionId) || this.disposed || this.disconnected) return undefined;
+    if (!this.ownsSession(sessionId)) return undefined;
     let state = this.grokPrompts.get(sessionId);
     if (!state) {
       state = new GrokSessionPrompts();
@@ -4186,11 +4201,9 @@ export class AcpAgentClient {
       return running;
     }
     if (id && state.settled.has(id)) return true;
-    if (turn?.grokWakeEvents && (turn.grokTerminalDeferred
-      || (turn.pendingGrokSteers && kind === "turn_completed" && id === turn.turnId))) {
+    if (turn?.grokTerminalDeferred) {
       // Keep the accepted interjection on its original turn. A single read
       // can include its reply, this terminal and the next wake's first chunks.
-      turn.grokTerminalDeferred = true;
       (turn.deferredGrokUpdates ??= []).push(params);
       return true;
     }
@@ -4266,7 +4279,7 @@ export class AcpAgentClient {
     const cancelled = reason === "cancelled";
     const completedAt = this.now();
     const finished = this.finishTrackedTurn(sessionId, completedAt, { status: cancelled ? "interrupted" : "completed" });
-    if (error || reason === "error" || reason === "failed" || reason === "rate_limit") {
+    if (error || isGrokWakeFailure(reason)) {
       const failure = error ?? new Error(`Grok native turn ended with ${reason}`);
       this.recordPromptFailure(sessionId, turn.turnId, failure);
       void this.enqueueSessionNotification(sessionId, () => this.options.onPromptError?.({
@@ -4281,13 +4294,21 @@ export class AcpAgentClient {
   }
 
   private failGrokWakes(message: string): void {
+    // A completed wake can have a successor already buffered behind a steer.
+    // Settle received terminals in wire order, then fail any unfinished turn.
+    for (const [sessionId, turn] of this.activeTurns) {
+      if (!turn.grokWakeEvents) continue;
+      if (turn.grokTerminalDeferred) {
+        this.finishGrokWake(sessionId, turn, turn.grokTerminalDeferred.reason);
+        this.drainDeferredGrokUpdates(turn, true);
+      } else {
+        this.finishGrokWake(sessionId, turn, undefined, new Error(message));
+      }
+    }
     for (const [sessionId, state] of this.grokPrompts) {
       if (!state.awaited.size) continue;
       state.awaited.clear();
       this.options.onGrokWakePending?.(sessionId, false);
-    }
-    for (const [sessionId, turn] of this.activeTurns) {
-      if (turn.grokWakeEvents) this.finishGrokWake(sessionId, turn, undefined, new Error(message));
     }
   }
 
@@ -6149,7 +6170,10 @@ export class AcpAgentClient {
   }
 
   private startTrackedTurn(sessionId: string, turnId: string): AcpActiveTurn {
-    if (this.activeTurns.has(sessionId) || (!isGrokWakePrompt(turnId) && this.grokPrompts.get(sessionId)?.awaited.size)) {
+    if (!isGrokWakePrompt(turnId) && (this.activeTurns.get(sessionId)?.grokWakeEvents || this.grokPrompts.get(sessionId)?.awaited.size)) {
+      throw new ThreadTurnQueueDispatchBusy("A native Grok turn is already active or awaiting dispatch.");
+    }
+    if (this.activeTurns.has(sessionId)) {
       throw new Error("A turn is already active for this ACP session.");
     }
     const activeTurn: AcpActiveTurn = {

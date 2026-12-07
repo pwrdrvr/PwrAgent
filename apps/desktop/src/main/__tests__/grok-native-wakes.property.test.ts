@@ -4,6 +4,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { AcpAgentClient, AcpSessionTransferBusyError } from "../acp/acp-client";
+import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
@@ -148,6 +149,109 @@ it("keeps an accepted operator interjection on its wake when the terminal shares
     await t.client.dispose();
     db.close();
   }
+});
+
+it("yields an unsent operator prompt when the native wake arrives during client preflight", async () => {
+  const db = openInMemoryStateDb();
+  const t = await wakeSession(db);
+  const memory = Promise.withResolvers<string>();
+  try {
+    const started = vi.fn();
+    const operator = t.client.startPrompt({ sessionId: t.sessionId, prompt: "continue",
+      readAgentMemory: () => memory.promise, publishStarted: started });
+    const id = "task-completed-preflight";
+    t.queue(id);
+    t.chunk(id, 1);
+    memory.resolve("memory");
+    await expect(operator).rejects.toThrow("won admission");
+    expect(started).not.toHaveBeenCalled();
+    expect(t.transport.requests.filter(r => r.method === "session/prompt")).toHaveLength(0);
+    t.end(id, "end_turn");
+    expect(t.client.readReplay(t.sessionId).entries.filter(e => e.type === "message"))
+      .toMatchObject([{ text: "x", turn: { id, status: "completed" } }]);
+  } finally {
+    memory.resolve("memory");
+    await t.client.dispose();
+    db.close();
+  }
+});
+
+it("keeps the buffered prefix while the operator failure notification is pending", async () => {
+  const db = openInMemoryStateDb();
+  const t = await wakeSession(db);
+  const delivered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  try {
+    t.errors.mockImplementationOnce(() => { delivered.resolve(); return release.promise; });
+    const prompt = Promise.withResolvers<unknown>();
+    vi.spyOn(t.transport, "request").mockReturnValueOnce(prompt.promise);
+    await t.client.startPrompt({ sessionId: t.sessionId, prompt: "launch" });
+    const id = "task-completed-prefix";
+    t.queue(id);
+    t.chunk(id, 1);
+    prompt.reject(new Error("provider error"));
+    await delivered.promise;
+    t.chunk(id, 2);
+    t.end(id, "end_turn");
+    release.resolve();
+    expect(t.client.readReplay(t.sessionId).entries.filter(e => e.type === "message" && e.turn?.id === id))
+      .toMatchObject([{ text: "xx", turn: { status: "completed" } }]);
+  } finally {
+    release.resolve();
+    await t.client.dispose();
+    db.close();
+  }
+});
+
+it.each([["cancelled", "interrupted"], ["end_turn", "completed"]])(
+  "preserves a received %s terminal when the pending steer disconnects", async (reason, status) => {
+    const db = openInMemoryStateDb();
+    const t = await wakeSession(db);
+    try {
+      const id = "task-completed-steer";
+      t.queue(id);
+      t.chunk(id, 1);
+      const reply = Promise.withResolvers<unknown>();
+      vi.spyOn(t.transport, "request").mockReturnValueOnce(reply.promise);
+      const steer = t.client.steerSession({ sessionId: t.sessionId, expectedTurnId: id,
+        text: "more", content: [], interjectionId: "operator" });
+      t.end(id, reason);
+      const second = "subagent-completed-before-disconnect";
+      t.queue(second);
+      t.chunk(second, 2);
+      t.end(second, "end_turn");
+      t.transport.disconnect?.();
+      reply.reject(new Error("transport closed"));
+      await expect(steer).rejects.toThrow("transport closed");
+      expect(t.client.readReplay(t.sessionId).entries.filter(e => e.type === "message")).toMatchObject([
+        { text: "x", turn: { id, status } },
+        { text: "x", turn: { id: second, status: "completed" } },
+      ]);
+      expect(t.errors).not.toHaveBeenCalled();
+    } finally {
+      await t.client.dispose();
+      db.close();
+    }
+  },
+);
+
+it.each(["error", "failed", "rate_limit"])("restores a partial answer when a replayed wake ends with %s", (reason) => {
+  const normalizer = new AcpSessionReplayNormalizer({ grok: true });
+  const id = "task-completed-replay";
+  const apply = (update: Record<string, unknown>) => normalizer.apply({ sessionId: "parent", update });
+  apply({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" }, _meta: { promptId: id } });
+  const replay = apply({ sessionUpdate: "turn_completed", prompt_id: id, stop_reason: reason });
+  expect(replay.entries.filter(e => e.type === "message")).toMatchObject([{ text: "partial", turn: { id, status: "failed" } }]);
+});
+
+it("restores the wake identity before its first replayed tool call", () => {
+  const normalizer = new AcpSessionReplayNormalizer({ grok: true });
+  const id = "subagent-completed-tool";
+  const apply = (update: Record<string, unknown>) => normalizer.apply({ sessionId: "parent", update });
+  apply({ sessionUpdate: "tool_call", toolCallId: "first", title: "Read file", kind: "read", status: "in_progress", _meta: { promptId: id } });
+  apply({ sessionUpdate: "tool_call_update", toolCallId: "first", status: "completed", _meta: { promptId: id } });
+  const replay = apply({ sessionUpdate: "turn_completed", prompt_id: id, stop_reason: "end_turn" });
+  expect(replay.entries.filter(e => e.type === "activity")).toMatchObject([{ turn: { id, status: "completed" } }]);
 });
 
 it("keeps a scheduled session resident until deletion and the announced parent wake settle", async () => {

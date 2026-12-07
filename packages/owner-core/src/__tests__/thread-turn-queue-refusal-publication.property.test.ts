@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { ThreadTurnQueue } from "../thread-turn-queue";
+import { ThreadTurnQueue, ThreadTurnQueueDispatchBusy } from "../thread-turn-queue";
 
 const THREAD = { backend: "codex" as const, threadId: "refused-publication" };
 const drain = async () => await new Promise<void>(resolve => setImmediate(resolve));
@@ -146,3 +146,46 @@ it("earlier hold observers own cancellation, release and replacement before bloc
     } finally { queue.close(); }
   }));
 });
+
+it.each(["submit", "steer", "drain", "if-idle"] as const)(
+  "preserves an independent hold when a native turn wins %s admission", async (mode) => {
+    let enterDispatch!: () => void;
+    let releaseDispatch!: () => void;
+    const entered = new Promise<void>(resolve => { enterDispatch = resolve; });
+    const resume = new Promise<void>(resolve => { releaseDispatch = resolve; });
+    let active = mode === "drain";
+    const queue = new ThreadTurnQueue({
+      isThreadActive: () => active,
+      startTurn: async () => {
+        enterDispatch();
+        await resume;
+        throw new ThreadTurnQueueDispatchBusy("Provider started another turn");
+      },
+    });
+    const entry = { ...THREAD, id: "message", origin: "manual" as const, input: [] };
+    try {
+      if (mode === "drain") await queue.submit(entry);
+      active = false;
+      const attempt = mode === "drain" ? queue.releaseThread(THREAD)
+        : mode === "submit" ? queue.submit(entry)
+        : mode === "steer" ? queue.submitSteer(entry)
+        : queue.submitIfIdle(entry);
+      await entered;
+      active = true;
+      await queue.submitHeld({ ...entry, id: "locked" }, "operator lock");
+      releaseDispatch();
+      const result = await attempt;
+      if (mode === "if-idle") {
+        expect(result).toEqual({ status: "busy" });
+        expect(queue.getQueuedEntries(THREAD).map(e => e.id)).toEqual(["locked"]);
+      } else {
+        expect(queue.getQueuedEntries(THREAD).map(e => [e.id, e.holdReason])).toEqual([
+          ["message", "operator lock"], ["locked", "operator lock"],
+        ]);
+      }
+    } finally {
+      releaseDispatch();
+      queue.close();
+    }
+  },
+);
