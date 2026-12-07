@@ -6,6 +6,7 @@ import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
 import { buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
+import { useSettledAutoFold } from "./useSettledAutoFold";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
@@ -880,6 +881,30 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const setDirectoryThreadsCollapsed = props.onSetDirectoryThreadsCollapsed;
   const setDirectorySettledCollapsed = props.onSetDirectorySettledCollapsed;
   const setDirectorySnoozedCollapsed = props.onSetDirectorySnoozedCollapsed;
+  // Settled takes no work, so an open section the user has scrolled away
+  // from folds itself after a while, saved like a click on its divider.
+  const openSettledKeys = useMemo(
+    () => visibleDirectories
+      .filter((directory) => directory.settledCollapsed === false)
+      .map((directory) => directory.key),
+    [visibleDirectories],
+  );
+  useSettledAutoFold({
+    listRef: directoryListRef,
+    openKeys: openSettledKeys,
+    settledSection: (key) => {
+      const divider = sectionDivider(projectHeaders.current.get(key)?.closest(".directory-row"), "settled");
+      if (!divider || sectionDividerExpanded(divider) !== "true") return null;
+      return { divider, first: divider.nextElementSibling, last: divider.parentElement?.lastElementChild ?? null };
+    },
+    ...(props.openArchiveSettledMenuDirectoryKey !== undefined
+      ? { engagedKey: props.openArchiveSettledMenuDirectoryKey }
+      : {}),
+    fold: (key) => {
+      const directory = visibleDirectories.find((candidate) => candidate.key === key);
+      if (directory) void setDirectorySettledCollapsed?.(directory, true);
+    },
+  });
   // Rows this lens is still waiting on. A reveal opens the selected row's
   // directory and re-anchors its root range, which puts reads in flight for
   // pages that were never demanded while it was closed. Those pages land in a

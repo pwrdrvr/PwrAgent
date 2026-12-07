@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildThreadIdentityKey, type NavigationQueryPage, type NavigationQueryRequest, type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
@@ -9,6 +9,7 @@ import { createNavigationPageState, navigationThreadSelectionKey } from "../../.
 import type { NavigationWindowResource } from "../../../lib/navigation-window-queries";
 import { FixtureDirectoriesList as DirectoriesList } from "../../../test/navigation-presentation-fixture";
 import { buildLargeDirectoryFixture } from "./fixtures/directory-performance";
+import { SETTLED_AUTO_FOLD_MS, SETTLED_AUTO_FOLD_SAMPLE_MS } from "../settled-auto-fold";
 
 /**
  * A project draws pins, then Unpinned, then Settled. Settled shows only while
@@ -93,6 +94,25 @@ it("lists settled roots once the section is opened, and folds it on its own key"
   fireEvent.click(within(list).getByRole("button", { name: "Hide settled threads for Project 1" }));
   expect(onSetDirectorySettledCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: expect.any(String) }), true);
   expect(onSetDirectoryThreadsCollapsed).not.toHaveBeenCalled();
+});
+
+it("folds an open Settled section the user has left out of view, saved like a click", () => {
+  vi.useFakeTimers();
+  try {
+    // jsdom lays nothing out, so the section's rows are never in view.
+    const { onSetDirectorySettledCollapsed } = renderProject({ settled: 2, settledCollapsed: false });
+    act(() => {
+      vi.advanceTimersByTime(SETTLED_AUTO_FOLD_MS);
+    });
+    expect(onSetDirectorySettledCollapsed).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(SETTLED_AUTO_FOLD_SAMPLE_MS);
+    });
+    expect(onSetDirectorySettledCollapsed).toHaveBeenCalledTimes(1);
+    expect(onSetDirectorySettledCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: expect.any(String) }), true);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("keeps Settled reachable while Unpinned is folded", () => {
