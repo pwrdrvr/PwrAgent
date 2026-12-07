@@ -12,8 +12,10 @@ afterEach(cleanup);
 
 // The rules, for every message shape the transcript draws:
 // - a message shows its time exactly once;
-// - a message you typed shows no visible label, and keeps its time out of
-//   any header: tucked into its text, or with its floating controls;
+// - a message you typed shows no visible label;
+// - on your side (typed here or delivered from anywhere else), the time sits
+//   first in the row under the bubble with rewind and copy, never in a
+//   header or the text;
 // - rewind and copy on your side never sit in a header, where they would set
 //   its height;
 // - a message from anywhere else keeps a visible provenance label;
@@ -102,12 +104,11 @@ function check(input: Shape) {
     expect({ input, times: times.length }).toEqual({ input, times: input.timed ? 1 : 0 });
     if (yours) {
       expect({ input, visibleRoles }).toEqual({ input, visibleRoles: [] });
-      expect({ input, timeInHeader: container.querySelector(".transcript-message__header time") !== null })
-        .toEqual({ input, timeInHeader: false });
     }
-    if (yours && input.timed) {
-      expect({ input, placed: times[0]?.closest(".transcript-message__tuck, .transcript-message__controls") !== null })
-        .toEqual({ input, placed: true });
+    if (input.role === "user" && input.timed) {
+      const time = times[0];
+      expect({ input, timeLeadsRow: time?.parentElement?.matches(".transcript-message__controls") === true && time.previousElementSibling === null })
+        .toEqual({ input, timeLeadsRow: true });
     }
     if (input.role === "user") {
       expect({ input, buttonsInHeader: container.querySelector(".transcript-message__header button") !== null })

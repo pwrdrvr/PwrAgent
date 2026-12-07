@@ -1804,3 +1804,58 @@ for (const useWindow of [false, true]) {
     await expect(copy).toHaveCSS("opacity", "1");
   });
 }
+
+// Your side's time sits in the row under the bubble, first, with rewind and
+// copy, and the whole row shows only on hover, as an answer's row does.
+// Before, the time was tucked into the bubble's last line and always shown.
+for (const useWindow of [false, true]) {
+  test(`your row shows its time, rewind and copy together on hover${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    const image = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>').toString("base64")}`;
+    await page.evaluate(({ useWindow, table, image }) => {
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "typed", role: "user", text: "Ship it once CI is green.", createdAt: 1_000_000 },
+        { type: "message", id: "reply", role: "assistant", phase: "final", text: "Will do.", createdAt: 1_060_000 },
+        {
+          type: "message",
+          id: "shot",
+          role: "user",
+          text: `Here is the matrix.\n\n${table}\n\nWhich one?`,
+          parts: [
+            { type: "text", text: `Here is the matrix.\n\n${table}\n\nWhich one?` },
+            { type: "image", url: image, alt: "Matrix screenshot" },
+          ],
+          createdAt: 1_120_000,
+        },
+      ], { height: 700, useWindow });
+    }, { useWindow, table: SPLIT_TABLE, image });
+
+    // A message you typed: no time in the bubble; the row leads with it.
+    const bubble = page.locator('[data-entry-id="typed"] article.transcript-message--user');
+    const row = bubble.locator(":scope > .transcript-message__controls");
+    await expect(bubble.locator(".transcript-message__text time")).toHaveCount(0);
+    await expect(row.locator(":scope > *").first()).toHaveJSProperty("tagName", "TIME");
+    await page.mouse.move(1_500, 1_500);
+    await expect(row.locator("time")).toHaveCSS("opacity", "0");
+    await expect(row.getByRole("button", { name: "Copy message" })).toHaveCSS("opacity", "0");
+    await bubble.hover();
+    await expect(row.locator("time")).toHaveCSS("opacity", "1");
+    await expect(row.getByRole("button", { name: "Copy message" })).toHaveCSS("opacity", "1");
+    const bubbleBox = (await bubble.boundingBox())!;
+    const timeBox = (await row.locator("time").boundingBox())!;
+    expect(timeBox.y, "the time sits under the bubble").toBeGreaterThanOrEqual(bubbleBox.y + bubbleBox.height);
+
+    // Images above a text split around a wide table: the row sits under the
+    // last text segment, and hovering the first shows it.
+    const segments = page.locator('[data-entry-id="shot"] article.transcript-message');
+    await expect(segments).toHaveCount(3);
+    await expect(segments.first().locator(".transcript-message__controls")).toHaveCount(0);
+    const lastRow = segments.last().locator(":scope > .transcript-message__controls");
+    await expect(lastRow.locator("time")).toHaveCount(1);
+    await page.mouse.move(1_500, 1_500);
+    await segments.first().scrollIntoViewIfNeeded();
+    await segments.first().hover({ position: { x: 30, y: 8 } });
+    await expect(lastRow.locator("time")).toHaveCSS("opacity", "1");
+    await expect(lastRow.getByRole("button", { name: "Copy message" })).toHaveCSS("opacity", "1");
+  });
+}

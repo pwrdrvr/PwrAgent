@@ -11,12 +11,11 @@ import { TranscriptWorkPhaseGroup } from "../TranscriptWorkPhaseGroup";
 
 afterEach(cleanup);
 
-// The rules: a message you typed shows no label and tucks its time into its
-// last line; rewind and copy sit in a row under its bubble. A message from
-// anywhere else keeps its provenance label and time in the bubble's header,
-// and its rewind and copy move to the same row under the bubble. An answer
+// The rules: a message you typed shows no label. Every message on your side
+// has one row under its bubble, its time then rewind and copy; a message from
+// anywhere else keeps its provenance label in the bubble's header. An answer
 // shows no "Assistant" label; its copy and time sit in a row under its last
-// line, reachable on hover or focus.
+// line. Both rows show on hover or focus.
 
 const turn = { id: "turn-1", status: "in_progress" as const };
 const createdAt = Date.parse("2026-12-02T09:24:00Z");
@@ -122,29 +121,27 @@ describe("answers", () => {
 });
 
 describe("your messages", () => {
-  it("show no label, tuck the time into the bubble, and put rewind and copy in the row under it", () => {
+  it("show no label, and put the time, rewind and copy in the row under the bubble", () => {
     const { container } = renderMessage({});
     const bubble = container.querySelector("article.transcript-message--user")!;
 
     expect(bubble.querySelector(".transcript-message__header")).toBeNull();
     expect(bubble.querySelector(".transcript-message__role--hidden")?.textContent).toBe("You");
-    const tuck = bubble.querySelector<HTMLElement>(".transcript-message__tuck")!;
-    const time = tuck.querySelector(":scope > time.transcript-message__time--tucked")!;
-    expect(time.textContent).toBe(formatTranscriptTime(createdAt));
-    expect(time.getAttribute("data-tooltip")).toBe(formatTranscriptTimeTooltip(createdAt));
-    // The reserved space at the end of the last line carries the same label.
-    expect(tuck.style.getPropertyValue("--transcript-tucked-time")).toBe(JSON.stringify(formatTranscriptTime(createdAt)));
-    // The label is not part of the message text, so copy and find skip it.
-    expect(tuck.querySelector(".transcript-message__text")?.textContent).toBe("Yes");
+    // The time is not part of the message text, so copy and find skip it.
+    expect(bubble.querySelector(".transcript-message__text")?.textContent).toBe("Yes");
     const controls = bubble.querySelector(":scope > .transcript-message__controls")!;
-    expect([...controls.children].map((child) => child.getAttribute("aria-label"))).toEqual([
+    expect([...controls.children].map((child) => child.getAttribute("aria-label") ?? child.tagName)).toEqual([
+      "TIME",
       "Rewind to before this message",
       "Copy message",
     ]);
+    const time = controls.querySelector(":scope > time.transcript-message__time")!;
+    expect(time.textContent).toBe(formatTranscriptTime(createdAt));
+    expect(time.getAttribute("data-tooltip")).toBe(formatTranscriptTimeTooltip(createdAt));
     expect(bubble.querySelectorAll("time")).toHaveLength(1);
   });
 
-  it("keep the time in the row under the bubble when there is no text to tuck it into", () => {
+  it("keep the time in the row under the bubble when the message has no text", () => {
     const { container } = renderMessage({
       text: "",
       parts: [{ type: "image", url: "data:image/png;base64,QQ==" }],
@@ -156,7 +153,7 @@ describe("your messages", () => {
 });
 
 describe("messages you did not type here", () => {
-  it("keep their provenance and time in one header row, and put rewind and copy under the bubble", () => {
+  it("keep their provenance in the header, and put the time, rewind and copy under the bubble", () => {
     const { container } = renderMessage({
       origin: {
         kind: "messaging",
@@ -172,8 +169,9 @@ describe("messages you did not type here", () => {
 
     expect(header.querySelector(".transcript-message__role")?.textContent).toBe("Messaging");
     expect(header.querySelector(".transcript-message__messaging-origin")).not.toBeNull();
-    expect(header.querySelector(".transcript-message__header-actions > time")).not.toBeNull();
+    expect(header.querySelector("time")).toBeNull();
     expect(header.querySelector("button")).toBeNull();
+    expect(bubble.querySelector(":scope > .transcript-message__controls > time")).not.toBeNull();
     expect(bubble.querySelector(":scope > .transcript-message__controls [aria-label='Copy message']")).not.toBeNull();
   });
 });
@@ -199,21 +197,5 @@ describe("transcript times", () => {
     });
     expect(time.textContent).toBe(formatTranscriptTime(sent, Date.now()));
     expect(time.textContent).toMatch(/^Yesterday /);
-  });
-
-  it("relabel a tucked time and the space it reserves together", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date(2026, 11, 4, 23, 58));
-    const sent = new Date(2026, 11, 4, 8, 51).getTime();
-    const { container } = renderMessage({ createdAt: sent });
-    const tuck = container.querySelector<HTMLElement>(".transcript-message__tuck")!;
-
-    act(() => {
-      vi.advanceTimersByTime(3 * 60_000);
-    });
-    const label = formatTranscriptTime(sent, Date.now());
-    expect(label).toMatch(/^Yesterday /);
-    expect(tuck.querySelector("time")?.textContent).toBe(label);
-    expect(tuck.style.getPropertyValue("--transcript-tucked-time")).toBe(JSON.stringify(label));
   });
 });

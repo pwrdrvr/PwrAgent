@@ -833,10 +833,6 @@ describe("Tangerine Terminal theme contract", () => {
       // from `fixedShape.factRows`, so the card keeps room for every row its
       // kind can show. Layout, not theme.
       "app-notice-fact-rows",
-      // A tucked message time's label — set inline on its bubble by
-      // `TranscriptTuckedTime`, so the last line reserves the label's width.
-      // Content, not theme.
-      "transcript-tucked-time",
       // Automations table sticky stack — defined on `.automations-table`, not
       // `:root`. Column-header height, and the measured row height its run
       // lines offset themselves by; both are layout, not theme.
