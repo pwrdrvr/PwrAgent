@@ -467,6 +467,7 @@ type AcpCompactPromptUsage = {
 };
 
 type AcpActiveTurn = {
+  conversationHistoryConfirmed?: boolean;
   grokPromptId?: string;
   grokWakeEvents?: Set<string>;
   pendingGrokSteers?: number;
@@ -494,6 +495,7 @@ type AcpActiveTurn = {
 };
 
 type AcpSessionLoadState = {
+  conversationHistoryConfirmed?: boolean;
   grokReplayEvents?: Set<string>;
   lastTimestampedTranscriptAt?: number;
   /** Updates the agent sent while the load was in flight, for its timing log. */
@@ -3898,7 +3900,7 @@ export class AcpAgentClient {
     const isExplicitSessionReplay = isAcpSessionReplayUpdate(update);
     const fromSessionLoad = loadState !== undefined || isExplicitSessionReplay;
     const updateKind = readUpdateKind(update);
-    if (this.dialect.id === "grok" && this.routeGrokPromptUpdate(sessionId, params, update, updateKind, fromSessionLoad)) return;
+    if (this.dialect.id === "grok" && this.routeGrokPromptUpdate(sessionId, params, update, updateKind, fromSessionLoad, loadState)) return;
     const activeTurn = fromSessionLoad && this.dialect.id === "grok" ? undefined : this.activeTurns.get(sessionId);
     if (!fromSessionLoad && (
       updateKind === "agent_message_chunk"
@@ -4028,11 +4030,13 @@ export class AcpAgentClient {
       activityAt,
       { touchActivity: !fromSessionLoad },
     );
-    if (isConversationHistoryUpdate(update)
+    const historyScope = loadState ?? activeTurn;
+    if (!historyScope?.conversationHistoryConfirmed && isConversationHistoryUpdate(update)
       && !(updateKind === "user_message_chunk" && isAcpUserBoilerplateMessage(readUpdateText(update)))) {
-      this.markSessionHasConversationHistory(sessionId, activityAt, {
+      const confirmed = this.markSessionHasConversationHistory(sessionId, activityAt, {
         touchActivity: !fromSessionLoad,
       });
+      if (historyScope) historyScope.conversationHistoryConfirmed = confirmed;
     }
     // Historical terminal references belong to provider replay and the rollout
     // overlay. They must never change another turn's live terminal bindings.
@@ -4178,7 +4182,7 @@ export class AcpAgentClient {
 
   private routeGrokPromptUpdate(
     sessionId: string, params: Record<string, unknown>, update: Record<string, unknown>,
-    kind: string | undefined, replay: boolean,
+    kind: string | undefined, replay: boolean, load: AcpSessionLoadState | undefined,
   ): boolean {
     const running = kind === "grok_running_prompt";
     const meta = asRecord(update._meta);
@@ -4190,7 +4194,7 @@ export class AcpAgentClient {
     if (replay) {
       // A real load has its own normalizer. An explicitly replayed late frame
       // outside that load must never append text to a live turn.
-      const load = this.loadingSessions.get(this.protocolSessionIdFor(sessionId));
+      this.options.assertSessionOwner?.(sessionId);
       if (!load && (turn || (id && state.settled.has(id)))) return true;
       if (load && isGrokWakePrompt(id) && kind === "turn_completed") state.settled.add(id);
       if (load && typeof meta?.eventId === "string") {
@@ -5511,11 +5515,10 @@ export class AcpAgentClient {
     sessionId: string,
     receivedAt: number,
     options: AcpSessionMetadataUpdateOptions = {},
-  ): void {
+  ): boolean {
     const metadata = this.options.store.getSession(this.options.backendId, sessionId);
-    if (!metadata || metadata.hasConversationHistory) {
-      return;
-    }
+    if (!metadata) return false;
+    if (metadata.hasConversationHistory) return true;
     this.options.store.upsertSession({
       ...metadata,
       hasConversationHistory: true,
@@ -5524,6 +5527,7 @@ export class AcpAgentClient {
           ? metadata.updatedAt
           : Math.max(metadata.updatedAt, receivedAt),
     });
+    return true;
   }
 
   private updateSessionAvailableCommands(
@@ -6500,10 +6504,13 @@ export class AcpAgentClient {
     receivedAt: number,
     update: Record<string, unknown>,
   ): void {
-    const metadata = this.options.store.getSession(this.options.backendId, sessionId);
-    const protocolSessionId = metadata
-      ? protocolSessionIdForMetadata(metadata)
-      : this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
+    if (!this.options.rolloutStore) return;
+    // A bound Grok session already carries its native replay identity.
+    const boundSessionId = this.agentSessionIdsByAppSessionId.get(sessionId);
+    const metadata = this.dialect.id === "grok" && boundSessionId !== undefined
+      ? undefined
+      : this.options.store.getSession(this.options.backendId, sessionId);
+    const protocolSessionId = metadata ? protocolSessionIdForMetadata(metadata) : boundSessionId ?? sessionId;
     const verifiedReplay = this.sessionLoadReplays.get(protocolSessionId);
     if (
       this.options.backendId === "acp:antigravity"
@@ -6544,7 +6551,7 @@ export class AcpAgentClient {
         return;
       }
     }
-    this.options.rolloutStore?.appendUpdate({
+    this.options.rolloutStore.appendUpdate({
       backendId: this.options.backendId,
       sessionId,
       receivedAt,

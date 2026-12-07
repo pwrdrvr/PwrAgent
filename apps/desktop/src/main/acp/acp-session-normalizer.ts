@@ -682,7 +682,7 @@ export class AcpSessionReplayNormalizer {
   private readonly messageIndexes = new Map<string, number>();
   private readonly entryIndexes = new Map<string, number>();
   private readonly typedEntryIndexes = new Map<string, number>();
-  private readonly turnEntryIndexes = new Map<string, number[]>();
+  private readonly turnEntryIndexes = new Map<string, Set<number>>();
   private lastUserMessageIndex?: number;
   private lastAssistantMessageIndex?: number;
   private status: AppServerThreadStatus = "idle";
@@ -2327,8 +2327,7 @@ export class AcpSessionReplayNormalizer {
     if (activeAssistantIndex !== undefined) {
       // A mid-response thought that begins after assistant text already opened
       // belongs to that same response without splitting or trailing the answer.
-      this.entries.splice(activeAssistantIndex, 0, created);
-      this.rebuildEntryIndexes();
+      this.insertEntry(activeAssistantIndex, created);
     } else {
       this.appendEntry(created);
     }
@@ -2620,9 +2619,7 @@ export class AcpSessionReplayNormalizer {
       this.entryIndexes.delete(id);
       this.typedEntryIndexes.delete(`${entry.type}:${id}`);
       const turnIndexes = entry.turn?.id ? this.turnEntryIndexes.get(entry.turn.id) : undefined;
-      if (turnIndexes && turnIndexes[turnIndexes.length - 1] === index) {
-        turnIndexes.pop();
-      }
+      turnIndexes?.delete(index);
       return;
     }
     this.entries = this.entries.filter((candidate) => candidate.id !== id);
@@ -3224,18 +3221,33 @@ export class AcpSessionReplayNormalizer {
     this.entries[index] = entryWithTurn;
     if (previousType !== entryWithTurn.type) {
       this.rebuildEntryIndexes();
-    } else if (entryWithTurn.turn?.id && entryWithTurn.turn.id !== previousTurnId) {
-      this.indexTurnEntry(entryWithTurn.turn.id, index);
+    } else if (entryWithTurn.turn?.id !== previousTurnId) {
+      if (previousTurnId) this.turnEntryIndexes.get(previousTurnId)?.delete(index);
+      if (entryWithTurn.turn?.id) this.indexTurnEntry(entryWithTurn.turn.id, index);
     }
   }
 
   private indexTurnEntry(turnId: string, index: number): void {
     const turnIndexes = this.turnEntryIndexes.get(turnId);
     if (turnIndexes) {
-      turnIndexes.push(index);
+      turnIndexes.add(index);
     } else {
-      this.turnEntryIndexes.set(turnId, [index]);
+      this.turnEntryIndexes.set(turnId, new Set([index]));
     }
+  }
+
+  private insertEntry(index: number, entry: AppServerThreadEntry): void {
+    // Keep first matches in the unchanged prefix. Re-index only the inserted
+    // row and those displaced by the splice, in their new transcript order.
+    for (let i = index; i < this.entries.length; i++) {
+      const displaced = this.entries[i]!;
+      if (this.entryIndexes.get(displaced.id) === i) this.entryIndexes.delete(displaced.id);
+      const key = `${displaced.type}:${displaced.id}`;
+      if (this.typedEntryIndexes.get(key) === i) this.typedEntryIndexes.delete(key);
+      if (displaced.turn) this.turnEntryIndexes.get(displaced.turn.id)?.delete(i);
+    }
+    this.entries.splice(index, 0, entry);
+    for (let i = index; i < this.entries.length; i++) this.indexEntry(this.entries[i]!, i);
   }
 
   private appendEntry(entry: AppServerThreadEntry): void {
@@ -3392,7 +3404,7 @@ export class AcpSessionReplayNormalizer {
     completedAt: number,
   ): void {
     const indexes = this.turnEntryIndexes.get(turnId);
-    if (!indexes || indexes.length === 0) {
+    if (!indexes || indexes.size === 0) {
       return;
     }
     for (const index of indexes) {

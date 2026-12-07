@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { AcpAgentClient, AcpSessionTransferBusyError } from "../acp/acp-client";
+import { AcpAgentClient, AcpSessionTransferBusyError, type AcpAgentClientOptions } from "../acp/acp-client";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -23,13 +23,13 @@ class WakeTransport extends FakeAcpAgentTransport {
   }
 }
 
-async function wakeSession(db: StateDb) {
+async function wakeSession(db: StateDb, rolloutStore?: AcpAgentClientOptions["rolloutStore"]) {
   const transport = new WakeTransport({ "_x.ai/interject": { status: "queued" } });
   const starts = vi.fn();
   const updates = vi.fn();
   const errors = vi.fn();
   const store = new AcpSessionStore(db);
-  const client = new AcpAgentClient({ backendId, store, transport, onSessionUpdate: updates,
+  const client = new AcpAgentClient({ backendId, store, transport, rolloutStore, onSessionUpdate: updates,
     onNativeTurnStarted: starts, onPromptError: errors, supportsTurnSteering: true });
   await client.initialize();
   const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
@@ -318,6 +318,97 @@ it.each(["scheduled", "background"])("restores the captured %s wake from a cold 
     expect(reader.hasActiveTurns()).toBe(false);
   } finally {
     await reader.dispose();
+    db.close();
+  }
+});
+
+it("streams a Grok wake without decoding session metadata for each chunk", async () => {
+  const db = openInMemoryStateDb();
+  const appendUpdate = vi.fn();
+  const t = await wakeSession(db, { appendUpdate, readUpdates: () => [] });
+  try {
+    const reads = vi.spyOn(t.store, "getSession");
+    const id = "task-completed-stream";
+    t.queue(id);
+    t.chunk(id, 0);
+    reads.mockClear();
+    appendUpdate.mockClear();
+    const count = 16;
+    for (let i = 1; i <= count; i++) {
+      t.chunk(id, i);
+      t.chunk(id, i);
+    }
+    expect(appendUpdate).toHaveBeenCalledTimes(count);
+    expect(t.client.readReplay(t.sessionId).lastAssistantMessage).toBe("x".repeat(1 + count));
+    expect(reads).not.toHaveBeenCalled();
+  } finally {
+    await t.client.dispose();
+    db.close();
+  }
+});
+
+it("replays prompt-tagged chunks without decoding session metadata for each frame", async () => {
+  const db = openInMemoryStateDb();
+  const t = await wakeSession(db);
+  const metadata = t.store.getSession(backendId, t.sessionId)!;
+  await t.client.dispose();
+  const transport = new FakeAcpAgentTransport({ initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  const starts = vi.fn();
+  const reader = new AcpAgentClient({ backendId, store: t.store, transport, onNativeTurnStarted: starts });
+  try {
+    const count = 16;
+    const reads = vi.spyOn(t.store, "getSession");
+    const request = transport.request.bind(transport);
+    let streamReads = -1;
+    transport.request = async (method, params) => {
+      if (method === "session/load") {
+        const chunk = (index: number) => transport.emitSessionUpdate(t.sessionId, {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x" },
+        }, { promptId: "task-completed-replay", eventId: "chunk-" + index, isReplay: true });
+        chunk(0);
+        reads.mockClear();
+        for (let i = 1; i <= count; i++) {
+          chunk(i);
+          chunk(i);
+        }
+        streamReads = reads.mock.calls.length;
+      }
+      return await request(method, params);
+    };
+    await reader.initialize();
+    const replay = await reader.loadSession(metadata);
+    expect(replay.lastAssistantMessage).toBe("x".repeat(1 + count));
+    expect(starts).not.toHaveBeenCalled();
+    expect(streamReads).toBe(0);
+  } finally {
+    await reader.dispose();
+    db.close();
+  }
+});
+
+it("indexes only new or displaced rows when reasoning starts after the wake answer", async () => {
+  const db = openInMemoryStateDb();
+  const t = await wakeSession(db);
+  const indexes = vi.spyOn(AcpSessionReplayNormalizer.prototype as unknown as {
+    indexEntry(entry: { id: string }, index: number): void;
+  }, "indexEntry");
+  try {
+    const turns = 16;
+    for (let i = 0; i < turns; i++) {
+      const id = "subagent-completed-" + i;
+      t.queue(id);
+      t.chunk(id, i);
+      t.transport.emitSessionUpdate(t.sessionId, { sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "thinking" } }, { promptId: id, eventId: "thought-" + i });
+      t.end(id, "end_turn");
+    }
+    expect(t.client.readReplay(t.sessionId).entries.map(e => [e.type, e.turn?.id, e.turn?.status]))
+      .toEqual(Array.from({ length: turns }, (_, i) => ["reasoning", "message"].map(type =>
+        [type, "subagent-completed-" + i, "completed"])).flat());
+    expect(indexes.mock.calls.length).toBeLessThanOrEqual(turns * 3);
+  } finally {
+    indexes.mockRestore();
+    await t.client.dispose();
     db.close();
   }
 });
