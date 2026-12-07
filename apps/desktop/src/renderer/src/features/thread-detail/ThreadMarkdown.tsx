@@ -1766,7 +1766,7 @@ function MarkdownDocumentModal(props: {
                   title="Open in detached files window"
                   onClick={() => {
                     const context = props.fileViewerContext ??
-                      fallbackFileViewerContext(props.target.path);
+                      fallbackFileViewerContext(props.target.path, props.directoryPaths);
                     void props.desktopApi
                       ?.openMarkdownFileViewer?.({
                         context,
@@ -2444,12 +2444,16 @@ function openFileInEditorLabel(fileLabel: string, editorName: string): string {
   return `${openFileInEditorTitle(editorName)}: ${fileLabel}`;
 }
 
-function fallbackFileViewerContext(filePath: string): MarkdownFileViewerContext {
+function fallbackFileViewerContext(
+  filePath: string,
+  directoryPaths?: readonly string[],
+): MarkdownFileViewerContext {
   const directory = filePath.slice(0, Math.max(0, filePath.lastIndexOf("/"))) || filePath;
   return {
     key: `files:${directory}`,
     title: "Files",
     projectPath: directory,
+    ...(directoryPaths?.length ? { directoryPaths: [...directoryPaths] } : {}),
   };
 }
 

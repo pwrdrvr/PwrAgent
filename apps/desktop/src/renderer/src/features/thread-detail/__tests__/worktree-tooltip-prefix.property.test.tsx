@@ -494,4 +494,78 @@ describe("worktree tooltip prefix stripping", () => {
       relativePath,
     );
   });
+
+  it("does not tildify remote ChangedFilesSection tooltips with the local viewer homeDir", () => {
+    setWindowHomeDir(HOME_DIR);
+    const remoteWorktree = "/Users/remote-owner/.pwragent/worktrees/mx1y7knl/PwrAgnt";
+    const remoteOutsideMatchingLocalHome = `${HOME_DIR}/remote-only/secret.ts`;
+
+    const { container } = render(
+      <LiveWorkRail
+        changedFilesEntry={{
+          type: "activity",
+          id: "changed-remote-1",
+          summary: "Changed 2 files",
+          details: [
+            {
+              id: "changed-remote-1:inside",
+              kind: "write",
+              label: "TranscriptList.tsx",
+              path: `${remoteWorktree}/src/TranscriptList.tsx`,
+            },
+            {
+              id: "changed-remote-1:outside",
+              kind: "write",
+              label: "secret.ts",
+              path: remoteOutsideMatchingLocalHome,
+            },
+          ],
+        }}
+        directoryPaths={[remoteWorktree]}
+        fileViewerContext={{
+          key: "remote:thread-1",
+          title: "Files",
+          federationTarget: { scope: "remote", instanceId: "owner-box" },
+        }}
+        pinned={false}
+      />,
+    );
+
+    const titles = [...container.querySelectorAll(".live-work-rail__file-path")].map((el) =>
+      el.getAttribute("title"),
+    );
+    expect(titles).toEqual(["src/TranscriptList.tsx", remoteOutsideMatchingLocalHome]);
+  });
+
+  it("preserves directoryPaths in fallbackFileViewerContext when popping out a detached Files window", async () => {
+    const worktreeRoot = `${HOME_DIR}/.pwragent/worktrees/mx1y7knl/PwrAgnt`;
+    const fullPath = `${worktreeRoot}/docs/plan.md`;
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+
+    render(
+      <ThreadMarkdown
+        desktopApi={{
+          openMarkdownFileViewer,
+          readMarkdownFile: vi.fn(async () => ({ path: fullPath, content: "# Plan" })),
+        }}
+        directoryPaths={[worktreeRoot, `${HOME_DIR}/pwrdrvr/PwrAgnt`]}
+        text={`Read [plan.md](file://${fullPath}).`}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "plan.md" }));
+    await screen.findByRole("heading", { name: "Plan" });
+    fireEvent.click(screen.getByRole("button", { name: "Open in detached files window" }));
+
+    await waitFor(() =>
+      expect(openMarkdownFileViewer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          context: expect.objectContaining({
+            projectPath: `${worktreeRoot}/docs`,
+            directoryPaths: [worktreeRoot, `${HOME_DIR}/pwrdrvr/PwrAgnt`],
+          }),
+        }),
+      ),
+    );
+  });
 });

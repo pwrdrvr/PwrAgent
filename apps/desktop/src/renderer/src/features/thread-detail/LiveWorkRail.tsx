@@ -178,6 +178,7 @@ export function LiveWorkRail(props: LiveWorkRailProps) {
                   : undefined
             }
             entry={props.changedFilesEntry}
+            isRemote={props.fileViewerContext?.federationTarget?.scope === "remote"}
           />
         ) : null}
       </div>
@@ -188,9 +189,11 @@ export function LiveWorkRail(props: LiveWorkRailProps) {
 function ChangedFilesSection(props: {
   directoryPaths?: readonly string[];
   entry: AppServerThreadActivityEntry;
+  isRemote?: boolean;
 }) {
   // No inner `aria-label` — the rail-level complementary landmark
   // already names the surface with the section summary.
+  const homeDir = props.isRemote ? undefined : getHomeDir();
   return (
     <section className="live-work-rail__section">
       <ul className="live-work-rail__file-list live-work-rail__file-list--static">
@@ -203,7 +206,7 @@ function ChangedFilesSection(props: {
               className="live-work-rail__file-path"
               title={
                 detail.path
-                  ? formatThreadFilePath(detail.path, props.directoryPaths, getHomeDir())
+                  ? formatThreadFilePath(detail.path, props.directoryPaths, homeDir)
                   : undefined
               }
             >
