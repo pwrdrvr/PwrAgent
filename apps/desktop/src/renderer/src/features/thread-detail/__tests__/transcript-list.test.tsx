@@ -1156,6 +1156,19 @@ describe("TranscriptList", () => {
     expect(screen.getByText(/Do not poll this dependency/)).toBeInTheDocument();
   });
 
+  it("reports an unverified checkout without claiming that the grant was lost", () => {
+    const text = [
+      "PwrAgent resumed this thread because a prerequisite failed.",
+      '- "Resource checkout" is granted: The authority could not verify a current checkout grant.',
+      "Dependency abc (mode all, outcome failure); prerequisites: codex: (resource_checkout).",
+    ].join("\n");
+    render(<TranscriptList
+      entries={[{ type: "message", id: "unverified", role: "user", text, origin: { kind: "pwragent", dependencyId: "abc" } }]}
+      loading={false} loadingMore={false} onLoadOlder={async () => undefined}
+    />);
+    expect(screen.getByRole("button", { name: "Checkout verification failed" })).toBeVisible();
+  });
+
   it("opens the exact checkout from a replayed continuation without expanding the prompt or rereading the catalog for each click", async () => {
     const snapshot = buildPreviewSnapshot(1);
     const resource = snapshot.resources[1]!;
@@ -1179,6 +1192,9 @@ describe("TranscriptList", () => {
     fireEvent.click(chip);
     const details = screen.getByRole("dialog");
     expect(within(details).getByText("bench-2")).toBeVisible();
+    for (const [label, value] of [["allocation id", "a1"], ["request key", "bench-2"], ["resource id", resource.resourceId]]) {
+      expect(within(details).getByRole("button", { name: `Copy ${label}` })).toHaveAttribute("data-tooltip", value);
+    }
     expect(screen.getByRole("button", { name: "Checkout granted" })).toHaveAttribute("aria-expanded", "false");
     fireEvent.keyDown(details, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();

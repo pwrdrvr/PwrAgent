@@ -179,18 +179,25 @@ export function ResourcesScreen(props: {
     setQuery("");
     setSelectedId(focus.resourceId);
   }, [focus, focusPending]);
-  useEffect(() => {
-    if (!appliedFocus) return;
-    const row = [...listPaneRef.current?.querySelectorAll<HTMLElement>("[data-resource-id]") ?? []]
-      .find((element) => element.dataset.resourceId === appliedFocus.resourceId);
-    row?.scrollIntoView?.({ block: "nearest" });
-  }, [appliedFocus]);
   // Only a visible row can be inspected: once a filter, scope or search hides
   // the selection, the inspector follows the first row still shown.
   const missingFocus = selectedId && appliedFocus?.resourceId === selectedId
     && !presented.some((item) => item.resource.resourceId === selectedId) ? selectedId : undefined;
   const selected = missingFocus ? undefined : ordered.find((item) => item.resource.resourceId === selectedId)
     ?? ordered[0];
+
+  const scrollTarget = selectedId === appliedFocus?.resourceId && selected?.resource.resourceId === selectedId
+    ? appliedFocus : undefined;
+  const scrolledFocus = useRef<ResourceFocusRequest>(undefined);
+  useEffect(() => {
+    if (!scrollTarget || scrolledFocus.current === scrollTarget) return;
+    const row = [...listPaneRef.current?.querySelectorAll<HTMLElement>("[data-resource-id]") ?? []]
+      .find((element) => element.dataset.resourceId === scrollTarget.resourceId);
+    if (row) {
+      row.scrollIntoView?.({ block: "nearest" });
+      scrolledFocus.current = scrollTarget;
+    }
+  }, [scrollTarget]);
 
   // Dialogs show their own failures, so only success reaches the screen.
   const submit = useCallback(

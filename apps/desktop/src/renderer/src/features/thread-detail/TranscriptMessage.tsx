@@ -504,7 +504,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
         ? { label: failed ? "Not started:" : "Next:", text: dependencyPrompt.plan }
         : undefined,
       sourceThreadLink,
-      summary: dependencyPrompt.resourceCheckout ? failed ? "Checkout lost" : "Checkout granted" : dependencyPrompt.summary,
+      summary: dependencyPrompt.resourceCheckout ? failed ? "Checkout verification failed" : "Checkout granted" : dependencyPrompt.summary,
       resourceChip: dependencyPrompt.resourceCheckout ? <TranscriptResourceChip
         threadId={props.parentThreadId}
         backend={props.parentThreadBackend}

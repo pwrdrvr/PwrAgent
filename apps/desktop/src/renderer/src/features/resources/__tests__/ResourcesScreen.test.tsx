@@ -457,6 +457,25 @@ describe("createDesktopResourceCheckoutsSource", () => {
 });
 
 describe("ResourcesScreen focus", () => {
+  it.each([false, true])("scrolls once on first appearance only if the focus is still selected (moved away: %s)", async (moveAway) => {
+    const base = buildPreviewSnapshot(NOW);
+    const focus = { resourceId: "res-gpu", nonce: 1 };
+    const { source, publish } = liveSource({ ...base, resources: base.resources.filter((r) => r.resourceId !== focus.resourceId) });
+    const scrolled: Array<string | undefined> = [];
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function () { scrolled.push(this.dataset.resourceId); };
+    try {
+      render(<ResourcesScreen source={source} focus={focus} onOpenThread={() => undefined} />);
+      await act(async () => {});
+      if (moveAway) selectRow("bench serial rig");
+      await publish({ ...base, revision: base.revision + 1 });
+      await publish({ ...base, revision: base.revision + 2 });
+      expect(scrolled).toEqual(moveAway ? [] : [focus.resourceId]);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
   it("names a missing resource instead of showing an unrelated checkout", async () => {
     const { source } = liveSource(buildPreviewSnapshot(NOW));
     render(<ResourcesScreen source={source} focus={{ resourceId: "retired-bench", nonce: 1 }} onOpenThread={() => undefined} />);

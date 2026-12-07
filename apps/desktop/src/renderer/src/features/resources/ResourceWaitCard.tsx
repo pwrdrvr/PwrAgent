@@ -18,46 +18,61 @@ export type ResourceCheckoutsRead = () => Promise<ResourceCheckoutsSnapshot>;
 
 export type ResourceSnapshotState =
   | { status: "idle" | "loading" }
-  | { status: "ready"; snapshot: ResourceCheckoutsSnapshot }
+  | { status: "ready"; snapshot: ResourceCheckoutsSnapshot; readRevision: number; failedRevision?: number }
   | { status: "error" };
 
+const IDLE: ResourceSnapshotState = { status: "idle" };
+
 /**
- * This profile's checkout snapshot while `enabled`, re-read on a slow tick.
- * A failed re-read keeps the last snapshot rather than blanking the card.
+ * A new notification advances revision. Notifications arriving during a read
+ * share one follow-up read, so the older response never confirms a newer grant.
+ * A timer tick can simply join a pending read.
  */
-export function useResourceCheckoutsSnapshot(read: ResourceCheckoutsRead | undefined, enabled: boolean, poll = true): ResourceSnapshotState {
-  const [state, setState] = useState<ResourceSnapshotState>({ status: "idle" });
-  const refresh = useRef<(() => void) | undefined>(undefined);
+export function useResourceCheckoutsSnapshot(
+  read: ResourceCheckoutsRead | undefined, enabled: boolean, poll = true, revision = 0,
+): ResourceSnapshotState {
+  const [state, setState] = useState<ResourceSnapshotState>(IDLE);
+  const refresh = useRef<((revision?: number) => void) | undefined>(undefined);
   const lastRead = useRef(0);
   const active = Boolean(read) && enabled;
   useEffect(() => {
     if (!active || !read) return;
     let cancelled = false;
     let pending = false;
-    const load = (): void => {
+    let requested = 0;
+    const load = (next = requested): void => {
+      requested = next;
       if (pending) return;
       pending = true;
       lastRead.current = performance.now();
       void read().then(
-        (snapshot) => { if (!cancelled) setState({ status: "ready", snapshot }); },
-        () => { if (!cancelled) setState((current) => current.status === "ready" ? current : { status: "error" }); },
-      ).finally(() => { pending = false; });
+        (snapshot) => { if (!cancelled) setState({ status: "ready", snapshot, readRevision: next }); },
+        () => {
+          if (!cancelled) setState((current) => {
+            if (current.status !== "ready") return { status: "error" };
+            return current.failedRevision === next ? current : { ...current, failedRevision: next };
+          });
+        },
+      ).finally(() => {
+        pending = false;
+        if (!cancelled && requested !== next) load(requested);
+      });
     };
     refresh.current = load;
     setState({ status: "loading" });
-    load();
     return () => {
       cancelled = true;
       refresh.current = undefined;
     };
   }, [active, read]);
+  useEffect(() => { refresh.current?.(revision); }, [active, read, revision]);
   useEffect(() => {
     if (!active || !poll) return;
     if (performance.now() - lastRead.current >= RESOURCE_WAIT_REFRESH_MS) refresh.current?.();
     const timer = window.setInterval(() => refresh.current?.(), RESOURCE_WAIT_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [active, poll]);
-  return active ? state : { status: "idle" };
+  return active ? state : IDLE;
 }
 
 /** A resource checkout condition's resource id, when the condition is one. */

@@ -57,7 +57,7 @@
   font: 12px/1.45 var(--font-sans);
   text-align: left;
 }
-/* An informational popup with no controls receives focus itself. */
+/* Initial focus introduces the dialog before its individual controls. */
 .transcript-resource-popover:focus { outline: none; }
 .transcript-resource-popover__head { padding: 12px 14px 10px; }
 .transcript-resource-popover__name { margin: 0; font-size: 13px; font-weight: 650; line-height: 1.35; }
@@ -67,7 +67,7 @@
   display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px;
   color: var(--text-muted); font-size: 10.5px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase;
 }
-.transcript-resource-popover__aside { letter-spacing: 0; text-transform: none; font-weight: 500; color: var(--text-subtle); }
+.transcript-resource-popover__aside { letter-spacing: 0; text-transform: none; font-weight: 500; }
 .transcript-resource-popover__state { display: flex; align-items: center; gap: 7px; font-weight: 600; }
 .transcript-resource-popover__state small { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
 .transcript-resource-popover__sub { margin: 3px 0 0 15px; color: var(--text-secondary); }

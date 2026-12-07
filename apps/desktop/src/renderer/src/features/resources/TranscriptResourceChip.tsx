@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TranscriptResourceCheckout } from "@pwragent/shared/contracts/thread-system-messages";
@@ -102,9 +102,18 @@ function liveGrant(params: {
     ? candidate : undefined;
   const mine = same ?? params.threadAllocation;
   if (mine?.lastKnown) return { kind: "unavailable", label };
-  if (mine?.state === "draining") return { kind: "releasing", allocation: mine };
-  if (mine?.state === "recovery_required") return { kind: "recovery", allocation: mine };
-  if (mine) return { kind: "held", allocation: mine, again: !same, observedAt: params.observedAt };
+  if (mine) {
+    switch (mine.state) {
+      case "draining":
+        if (same) return { kind: "releasing", allocation: same };
+        break;
+      case "recovery_required":
+        if (same) return { kind: "recovery", allocation: same };
+        break;
+      default:
+        return { kind: "held", allocation: mine, again: !same, observedAt: params.observedAt };
+    }
+  }
   return { kind: "ended", label, available: condition === "available", queued: resource.queue.length };
 }
 
@@ -138,7 +147,7 @@ export function TranscriptResourceChip(props: ChipProps) {
   // checkout API is a different state and says so.
   const remote = props.ownerLabel !== undefined;
   const readable = Boolean(props.api?.readResourceCheckouts);
-  const state = useTranscriptResourceSnapshot(checkout.resourceId, open, remote || !readable);
+  const state = useTranscriptResourceSnapshot(checkout, open, remote || !readable);
   const snapshot = state.status === "ready" ? state.snapshot : undefined;
   const live = liveGrant({
     checkout,
@@ -152,34 +161,24 @@ export function TranscriptResourceChip(props: ChipProps) {
     authority: state.authority,
   });
   const name = resourceName(checkout, state.resource, snapshot?.viewer.instanceLabel);
-  const mark = markOf(live, failed);
+  const staleAt = state.status === "ready" && state.failedRevision !== undefined ? state.snapshot.observedAt : undefined;
+  const mark = staleAt !== undefined && !failed ? "unknown" : markOf(live, failed);
   const close = useCallback(() => setOpen(false), []);
   const dismiss = useCallback(() => { setOpen(false); trigger.current?.focus(); }, []);
-  useDismissableLayer({ open, surfaceRef: surface, triggerRef: trigger, onDismiss: dismiss });
+  useDismissableLayer({ open, surfaceRef: surface, triggerRef: trigger, onDismiss: dismiss, tabThrough: true });
   useDismissOnOutsidePointer(open, surface, dismiss, trigger);
   const position = useTodoFactMenuPlacement({ open, triggerRef: trigger, menuRef: surface, width: 340, boundarySelector: ".transcript-list" });
   useLayoutEffect(() => {
-    if (open) (surface.current?.querySelector("button") ?? surface.current)?.focus({ preventScroll: true });
+    // Introduce the labelled details before Tab reaches the first copy button.
+    if (open) surface.current?.focus({ preventScroll: true });
   }, [open]);
   const isId = name === checkout.resourceId;
 
-  // Non-modal: Tab out of either end closes it and hands focus back to the chip.
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "Tab" || !surface.current) return;
-    const controls = [...surface.current.querySelectorAll<HTMLElement>("button:not([disabled]), [href]")];
-    const leaving = event.shiftKey
-      ? document.activeElement === surface.current || document.activeElement === controls[0]
-      : controls.length === 0 || document.activeElement === controls.at(-1);
-    if (!leaving) return;
-    event.preventDefault();
-    dismiss();
-  };
-
   return <>
-    <button type="button" ref={trigger} className="transcript-resource-chip"
+    <button type="button" ref={trigger} className="transcript-resource-chip tooltip-target"
       // Visible text leads the name (label in name); the state follows it.
       aria-label={`${name}, resource ${MARK_WORDS[mark]}`}
-      title={isId ? name : undefined}
+      data-tooltip={isId ? name : undefined}
       aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
       onClick={() => setOpen(!open)}>
       <span aria-hidden="true" className={`trc-mark trc-mark--${mark}`} />
@@ -190,11 +189,11 @@ export function TranscriptResourceChip(props: ChipProps) {
     </button>
     {open ? createPortal(
       <div ref={surface} id={id} role="dialog" aria-labelledby={`${id}-name`} tabIndex={-1}
-        className="transcript-resource-popover" style={position} onKeyDown={onKeyDown}
+        className="transcript-resource-popover" style={position}
         onBlur={(event) => {
           if (event.relatedTarget && event.relatedTarget !== trigger.current && !surface.current?.contains(event.relatedTarget)) close();
         }}>
-        <CheckoutDetails {...props} name={name} live={live} resource={state.resource} headingId={`${id}-name`} onOpened={dismiss} />
+        <CheckoutDetails {...props} name={name} live={live} staleAt={staleAt} resource={state.resource} headingId={`${id}-name`} onOpened={dismiss} />
       </div>, document.body,
     ) : null}
   </>;
@@ -211,7 +210,7 @@ function CheckoutFact({ label, value, onCopied }: { label: string; value: string
     <dt>{label}</dt>
     <dd>
       <span className="transcript-resource-popover__value" title={value}>{middle(value, 28)}</span>
-      <button className="transcript-resource-popover__copy" type="button" data-copied={copied}
+      <button className="transcript-resource-popover__copy tooltip-target" data-tooltip={value} type="button" data-copied={copied}
         aria-label={`Copy ${label.toLowerCase()}`}
         onClick={() => void copyText(value).then(
           () => { setCopied(true); onCopied(`Copied ${label.toLowerCase()}`); },
@@ -276,10 +275,11 @@ function LiveState({ live, resource, failed }: { live: LiveGrant; resource?: Res
   }
 }
 
-function CheckoutDetails({ checkout, name, failed, recordedAt, api, ownerLabel, live, resource, headingId, onOpened }: ChipProps & {
+function CheckoutDetails({ checkout, name, failed, recordedAt, api, ownerLabel, live, staleAt, resource, headingId, onOpened }: ChipProps & {
   name: string;
   live: LiveGrant;
   resource?: ResourceDomain;
+  staleAt?: number;
   headingId: string;
   onOpened: () => void;
 }) {
@@ -306,7 +306,10 @@ function CheckoutDetails({ checkout, name, failed, recordedAt, api, ownerLabel, 
       {kind ? <div className="transcript-resource-popover__kind">{kind}</div> : null}
     </div>
     <div className="transcript-resource-popover__section">
-      <div className="transcript-resource-popover__kicker">Now</div>
+      <div className="transcript-resource-popover__kicker">
+        {staleAt === undefined ? "Now" : `Last confirmed · ${formatTranscriptTime(staleAt)}`}
+      </div>
+      {staleAt !== undefined ? <p className="transcript-resource-popover__note">Couldn’t refresh checkout status.</p> : null}
       <LiveState live={live} resource={resource} failed={failed} />
     </div>
     <div className="transcript-resource-popover__section">

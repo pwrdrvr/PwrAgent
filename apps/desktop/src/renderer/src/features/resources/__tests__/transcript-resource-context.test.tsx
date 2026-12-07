@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildPreviewSnapshot } from "../preview/resource-checkouts-preview";
@@ -14,7 +15,7 @@ it("shares one indexed snapshot and one open-popover refresh across all mounted 
   resource.allocations = [{ ...allocation, get allocationId() { return readId(); } }];
   const read = vi.fn(async () => snapshot);
   function Chip({ open }: { open: boolean }) {
-    const observed = useTranscriptResourceSnapshot(resource.resourceId, open, false);
+    const observed = useTranscriptResourceSnapshot({ resourceId: resource.resourceId }, open, false);
     return <span>{observed.grants?.byId.get("recorded-1") && observed.resource?.displayName}</span>;
   }
   function thread(open: boolean) {
@@ -40,4 +41,23 @@ it("shares one indexed snapshot and one open-popover refresh across all mounted 
   view.rerender(thread(false));
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
   expect(read).toHaveBeenCalledTimes(3);
+});
+
+it("keeps memoized remote chips idle while the transcript streams", () => {
+  const read = vi.fn();
+  const renders = vi.fn();
+  const RemoteChip = memo(function RemoteChip() {
+    renders(useTranscriptResourceSnapshot({ resourceId: "peer-cpu" }, false, true).status);
+    return null;
+  });
+  function thread(text: string) {
+    return <TranscriptResourceProvider read={read}>
+      {Array.from({ length: 32 }, (_, i) => <RemoteChip key={i} />)}{text}
+    </TranscriptResourceProvider>;
+  }
+  const view = render(thread(""));
+  renders.mockClear();
+  for (const text of ["a", "ab", "abc"]) view.rerender(thread(text));
+  expect(renders).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
 });
