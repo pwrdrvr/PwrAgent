@@ -167,12 +167,20 @@ function buildCodexOnlyBinDir(parentDir) {
   return binDir;
 }
 
-function countWorktrees(repoDir) {
-  const raw = execFileSync("git", ["worktree", "list", "--porcelain"], {
+function countWorktrees(repoDir, fixtureRoot) {
+  const raw = execFileSync("git", ["worktree", "list", "--porcelain", "-z"], {
     cwd: repoDir,
     encoding: "utf8",
   });
-  return raw.split("\n").filter((line) => line.startsWith("worktree ")).length;
+  const entries = raw.split("\0").filter((field) => field.startsWith("worktree "));
+  if (fixtureRoot) {
+    const prefix = fs.realpathSync(fixtureRoot) + path.sep;
+    for (const entry of entries) {
+      const checkout = fs.realpathSync(entry.slice("worktree ".length));
+      if (!checkout.startsWith(prefix)) throw new Error(`Worktree outside benchmark fixture: ${checkout}`);
+    }
+  }
+  return entries.length;
 }
 
 // Both apps use a real Enter keydown and the first animation frame with the
@@ -402,6 +410,14 @@ async function runT3CodeNoProvider(t3Binary) {
 
 async function runPwrAgentReadyProvider() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bench-pwragent-ready-"));
+  try {
+    return await benchmarkPwrAgentReadyProvider(tmpRoot);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+async function benchmarkPwrAgentReadyProvider(tmpRoot) {
   const repoDir = createContrivedRepo(tmpRoot);
   const pwragentHome = path.join(tmpRoot, ".pwragent");
   const userDataDir = path.join(tmpRoot, "userdata");
@@ -467,6 +483,13 @@ async function runPwrAgentReadyProvider() {
     await page.getByRole("textbox", { name: "New thread" }).waitFor({ state: "visible", timeout: 20_000 });
     const workspaceReadyMs = Math.round(performance.now() - tGrad);
 
+    // Keep the live Codex login while the disposable profile owns both checkouts.
+    const storage = await page.evaluate(async () => {
+      const { snapshot } = await window.pwragent.writeSettingsConfig({ patch: { worktrees: { storage: "in-repo" } } });
+      return snapshot.worktrees.storage.value;
+    });
+    if (storage !== "in-repo") throw new Error("Could not isolate benchmark worktrees");
+
     const tAddRepo = performance.now();
     await page.evaluate(async (folder) => await window.pwragent.registerDirectoryFromDisk({ path: folder }), repoDir);
     const addRepoMs = Math.round(performance.now() - tAddRepo);
@@ -508,7 +531,7 @@ async function runPwrAgentReadyProvider() {
     const t2EndToEndMs = Math.round(performance.now() - t2SendStart);
     const t2Phases = await readSendPhases(app);
 
-    const worktreeCount = countWorktrees(repoDir);
+    const worktreeCount = countWorktrees(repoDir, tmpRoot);
     if (worktreeCount !== 2) throw new Error(`Expected two worktrees, found ${worktreeCount}`);
 
     const tr1 = performance.now();
@@ -566,7 +589,6 @@ async function runPwrAgentReadyProvider() {
     };
   } finally {
     await app?.close();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }
 

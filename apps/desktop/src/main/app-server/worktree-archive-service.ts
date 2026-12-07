@@ -1,6 +1,7 @@
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
+import { constants, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstat, mkdtemp, mkdir, open, readFile, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -155,27 +156,44 @@ export class SnapshotLimitExceededError extends Error {
 
 /** The repository a linked worktree's `.git` file points at, when that
  * repository is gone. A main checkout (a `.git` directory) is never orphaned. */
-export async function missingWorktreeRepository(worktreePath: string): Promise<string | undefined> {
-  let pointer: string;
+export async function missingWorktreeRepository(worktreePath: string): Promise<{ repositoryPath: string; gitDirectory: string } | undefined> {
+  const file = await open(path.join(worktreePath, ".git"), constants.O_RDONLY | constants.O_NONBLOCK).catch(() => undefined);
+  if (!file) return undefined;
+  let target: string | undefined;
   try {
-    pointer = await readFile(path.join(worktreePath, ".git"), "utf8");
+    const info = await file.stat();
+    if (!info.isFile() || info.size > 64 * 1024) return undefined;
+    const buffer = Buffer.alloc(info.size + 1);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    if (bytesRead !== info.size) return undefined;
+    if (!isUtf8(buffer.subarray(0, bytesRead))) return undefined;
+    target = /^gitdir: ([^\r\n\0]+)[\r\n]*$/.exec(buffer.toString("utf8", 0, bytesRead))?.[1];
   } catch {
     return undefined;
+  } finally {
+    await file.close();
   }
-  const match = /^gitdir:\s*(.+)$/m.exec(pointer);
-  if (!match) return undefined;
-  const gitDirectory = path.resolve(worktreePath, match[1]!.trim());
+  if (!target) return undefined;
+  const pointerPath = path.isAbsolute(target) ? target : worktreePath + path.sep + target;
+  // Ignore "." when finding the worktrees parent. Preserve the root and
+  // let stat traverse symlinks before "..", as Git does.
+  const root = path.parse(pointerPath).root;
+  const components = pointerPath.slice(root.length).replaceAll("/", path.sep).split(path.sep);
+  const gitDirectory = root + components.filter((component) => component !== ".").join(path.sep);
   // A linked worktree's gitdir is <common git dir>/worktrees/<name>. A pruned
   // entry under a live repository is not this case and still fails loudly.
-  const commonDirectory = path.basename(path.dirname(gitDirectory)) === "worktrees"
-    ? path.dirname(path.dirname(gitDirectory))
-    : gitDirectory;
+  const registrations = path.dirname(gitDirectory);
+  // A missing nonstandard target may be an alias to a live registration.
+  // Only the linked-worktree layout identifies a separate common directory.
+  if (path.basename(registrations) !== "worktrees" || path.basename(gitDirectory) === "..") return undefined;
+  const commonDirectory = path.dirname(registrations);
   try {
     await stat(commonDirectory);
     return undefined;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
+    const repository = path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
+    return { repositoryPath: repository.replaceAll("/", path.sep), gitDirectory };
   }
 }
 
@@ -465,7 +483,7 @@ export class WorktreeArchiveService {
     // A checkout whose repository is gone cannot be snapshotted or removed
     // through Git. Report it as kept, never as a failure.
     const missingRepository = await missingWorktreeRepository(worktreePath);
-    if (missingRepository) throw new MissingArchiveRepositoryError(params.worktreePath, missingRepository);
+    if (missingRepository) throw new MissingArchiveRepositoryError(params.worktreePath, missingRepository.repositoryPath);
     let repositoryAnchor = worktreePath;
     if (params.repositoryPath) {
       try {

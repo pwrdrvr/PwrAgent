@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -881,7 +881,7 @@ describe("ThreadMaintenanceService.apply", () => {
     expect(vi.mocked(deps.archiveFamily).mock.calls[1]![1]).toEqual({ preserveWorktrees: false, snapshotLimitBytes: 1_100 });
   });
 
-  it("moves only a still-orphaned, managed checkout to the Trash and keeps unselected ones", async () => {
+  it("moves a reviewed orphan once for a duplicate selection and keeps unselected checkouts", async () => {
     const root = await tempRoot();
     const makeOrphan = async (name: string) => {
       const checkout = path.join(root, "worktrees", name, "kiln");
@@ -900,16 +900,54 @@ describe("ThreadMaintenanceService.apply", () => {
     });
     const scan = await service.scan();
     expect(scan.checkouts.items.find((item) => item.worktreePath === selected)?.space?.allocatedBytes).toBe(1234);
+    const readSelectedPath = vi.fn(() => selected);
+    const selection = { get worktreePath() { return readSelectedPath(); } };
     const run = await service.apply({
       scanId: scan.scanId, archive: [], removeCheckouts: [],
-      trashCheckouts: [{ worktreePath: selected }], removeEmptyFolders: false,
+      trashCheckouts: [selection, selection], removeEmptyFolders: false,
     });
+    // Each selection is read for its progress row and dispatch, independently of inventory size.
+    expect(readSelectedPath.mock.calls.length).toBeLessThanOrEqual(4);
     expect(deps.trashItem).toHaveBeenCalledWith(selected);
+    expect(deps.trashItem).toHaveBeenCalledTimes(1);
     expect(run.steps.find((step) => step.step === "checkouts")).toEqual(expect.objectContaining({ step: "checkouts", done: 1 }));
     expect(run.steps.find((step) => step.step === "checkouts")?.allocatedBytesRemoved).toBeUndefined();
-    expect(run.items).toEqual([expect.objectContaining({ action: "trashCheckout", status: "done", path: selected })]);
+    expect(run.items).toEqual([
+      expect.objectContaining({ action: "trashCheckout", status: "done", path: selected }),
+      expect.objectContaining({ action: "trashCheckout", status: "kept", path: selected, reason: "Duplicate selection" }),
+    ]);
     expect(run.items![0]!.allocatedBytesRemoved).toBeUndefined();
-    expect(run.problems).toEqual([expect.objectContaining({ kind: "kept", path: unselected, reason: "Repository no longer exists" })]);
+    expect(run.problems).toEqual([
+      expect.objectContaining({ kind: "kept", path: selected, reason: "Duplicate selection" }),
+      expect.objectContaining({ kind: "kept", path: unselected, reason: "Repository no longer exists" }),
+    ]);
+  });
+
+  it.each(["replace directory", "change repository", "change registration"])("requires a new orphan review after %s", async (change) => {
+    const root = await tempRoot();
+    const checkout = path.join(root, "worktrees", "one", "project");
+    const marker = path.join(checkout, ".git");
+    const pointer = (name: string, registration = "project") => `gitdir: ${path.join(root, name, ".git", "worktrees", registration)}\n`;
+    await mkdir(checkout, { recursive: true });
+    await writeFile(marker, pointer("gone"));
+    const { service, deps } = harness([], {
+      auditArchivedCheckouts: async () => ({
+        candidates: [{ backend: "codex", threadId: "one", worktreePath: checkout }], kept: {}, emptyFolders: 0,
+      }),
+    });
+    const scan = await service.scan();
+    expect(scan.checkouts.items[0]?.kind).toBe("repositoryGone");
+    if (change === "replace directory") {
+      await rename(checkout, path.join(root, "original"));
+      await mkdir(checkout);
+      await writeFile(marker, pointer("gone"));
+    } else {
+      await writeFile(marker, change === "change repository" ? pointer("also-gone") : pointer("gone", "other-registration"));
+    }
+    const run = await service.apply({ scanId: scan.scanId, archive: [], removeCheckouts: [],
+      trashCheckouts: [{ worktreePath: checkout }], removeEmptyFolders: false });
+    expect(deps.trashItem).not.toHaveBeenCalled();
+    expect(run.items).toEqual([expect.objectContaining({ status: "kept", path: checkout })]);
   });
 
   it("reports checkouts a stop skipped as kept instead of dropping them", async () => {
@@ -1032,6 +1070,9 @@ describe("hibernate idle checkouts", () => {
         await new Promise<void>((resolve) => { release = resolve; });
         return true;
       } }) });
+    // Count item arrays prepared for publication while the IPC timer coalesces revisions.
+    const publisher = service as unknown as { publish(snapshot: Pick<ThreadMaintenanceRun, "items">): void };
+    const publications = vi.spyOn(publisher, "publish");
     try {
       const scan = await service.scan({ steps: ["hibernate"] });
       const run = service.start({ scanId: scan.scanId, archive: [], removeCheckouts: [], trashCheckouts: [], removeEmptyFolders: false,
@@ -1045,6 +1086,9 @@ describe("hibernate idle checkouts", () => {
       expect(published[1]?.items?.[0]?.stage).toBe("removing");
       release();
       await run.done;
+      const itemArrays = publications.mock.calls.map(([snapshot]) => snapshot.items).filter(Boolean);
+      expect(new Set(itemArrays).size).toBe(1);
+      expect(published[1]?.items?.[0]).toMatchObject({ status: "running", stage: "removing" });
       expect(published.at(-1)?.running).toBe(false);
       expect(published.at(-1)?.items?.[0]?.status).toBe("done");
       expect(vi.getTimerCount()).toBe(0);
