@@ -530,6 +530,7 @@ import { SavePromptHost, TranscriptSavePromptContext } from "../saved-prompts/Sa
 import { SlashPickerEmptyTab, SlashPickerTabs } from "./SlashPickerTabs";
 import { SLASH_PICKER_LISTBOX_LABELS, slashPickerKeyAction } from "./slash-picker-tabs";
 import { useSlashPickerSources } from "./useSlashPickerSources";
+import { firstPromptField } from "./prompt-fields";
 import {
   ComposerDictationButton,
   ComposerDictationFeedback,
@@ -6353,6 +6354,7 @@ function useComposerController(props: ComposerProps) {
     selectedSlashId,
     props,
     filesystemFederationTarget?.scope === "remote",
+    draft,
   );
   const filteredSlashCommands = slashPicker.options;
   const selectedSlashIndex = slashPicker.selectedIndex;
@@ -10911,6 +10913,9 @@ function useComposerController(props: ComposerProps) {
     const canonicalNext = `${body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
     const hydrated = hydrateComposerDraft(canonicalNext, props.skills, threadLinks, pullRequestLinks);
     const caret = hydrated.draft.length - after.length;
+    // The prompt's first {{field}} is selected, so typing fills it in.
+    const field = firstPromptField(hydrated.draft, 0, caret);
+    if (field) slashPicker.fields.begin();
     pendingProgrammaticComposerChangeRef.current = {
       expectedDraft: hydrated.draft,
       expectedSkillTokensSignature: getComposerSkillTokensSignature(hydrated.skillTokens),
@@ -10932,7 +10937,7 @@ function useComposerController(props: ComposerProps) {
     requestAnimationFrame(() => {
       if (inputRef.current?.value !== hydrated.draft) return;
       inputRef.current.focus();
-      inputRef.current.setSelectionRange(caret, caret);
+      inputRef.current.setSelectionRange(field?.start ?? caret, field?.end ?? caret);
     });
   };
 
@@ -13539,6 +13544,9 @@ function useComposerController(props: ComposerProps) {
           return;
         }
       }
+
+      // A picked prompt's {{fields}}: Tab and Shift+Tab move between them.
+      if (!autocompleteKind && inputRef.current && slashPicker.fields.claimKey(event, inputRef.current)) return;
 
       // An open autocomplete keeps Enter and Escape for its own options.
       if (

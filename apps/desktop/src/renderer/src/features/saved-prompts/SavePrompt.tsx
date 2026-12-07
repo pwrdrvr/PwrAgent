@@ -239,6 +239,7 @@ export function SavePromptDialog(props: {
             <span>Prompt</span>
             <textarea
               id={bodyId}
+              aria-describedby={`${bodyId}-hint`}
               className="settings-input save-prompt-dialog__body"
               disabled={busy}
               rows={6}
@@ -246,6 +247,9 @@ export function SavePromptDialog(props: {
               onChange={(event) => setBody(event.target.value)}
             />
           </label>
+          <p className="save-prompt-dialog__hint" id={`${bodyId}-hint`}>
+            Write {"{{name}}"} for a field to fill in. Picking the prompt selects the first; Tab moves to the next.
+          </p>
           {error ? <p className="settings-row__error" role="alert">{error}</p> : null}
           <div className="settings-confirm-dialog__actions">
             <button className="button button--secondary" disabled={busy} type="button" onClick={props.onClose}>Cancel</button>

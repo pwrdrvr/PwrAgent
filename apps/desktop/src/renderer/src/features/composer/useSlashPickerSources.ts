@@ -13,6 +13,7 @@ import {
 import { resolveSlashPickerTab, type SlashPickerTab } from "./slash-picker-tabs";
 import { filterRecentSentMessages } from "./recent-sent-messages";
 import { useRecentSentMessages } from "./useRecentSentMessages";
+import { usePromptFieldSession } from "./usePromptFieldSession";
 import { useSavedPrompts } from "./useSavedPrompts";
 
 /**
@@ -35,7 +36,10 @@ export function useSlashPickerSources(
   },
   /** A remote thread's checkout is on the peer, so its repository prompts are not read here. */
   remote: boolean,
+  /** The draft, which ends a picked prompt's `{{field}}` session once no field is left. */
+  draft: string,
 ) {
+  const fields = usePromptFieldSession(draft);
   const [chosenTab, setChosenTab] = useState<SlashPickerTab>();
   const open = query !== undefined;
   useEffect(() => {
@@ -82,6 +86,8 @@ export function useSlashPickerSources(
     /** The highlighted row: the selected one, else the first. */
     activeIndex: Math.max(0, selectedIndex),
     counts,
+    /** A picked prompt's `{{fields}}`: Tab and Shift+Tab move between them. */
+    fields,
     /** Rows on every tab, which keeps the picker open. */
     availableCount: counts.commands + counts.prompts + counts.recent,
     /** Rows on the open tab. */

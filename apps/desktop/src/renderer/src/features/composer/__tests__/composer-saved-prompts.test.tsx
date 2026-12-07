@@ -215,6 +215,31 @@ describe("saved prompts on the / picker", () => {
     expect(saveSavedPrompt).toHaveBeenCalledWith(expect.objectContaining({ body }));
   });
 
+  it("selects a picked prompt's first {{field}}, and Tab steps through the rest before leaving", async () => {
+    const body = "Review {{branch}} against {{base}}.";
+    const { reply } = renderComposer([prompt("compare", body)]);
+    await type(reply, "/compare");
+    await waitFor(() => expect(screen.getByRole("option", { name: /\/compare/ })).toBeInTheDocument());
+    await press(reply, "Enter");
+    const input = reply as HTMLTextAreaElement;
+    const selected = () => input.value.slice(input.selectionStart, input.selectionEnd);
+    await waitFor(() => expect(selected()).toBe("{{branch}}"));
+
+    // Typing over the field fills it; Tab then selects the next one.
+    await type(reply, "Review main against {{base}}.");
+    input.setSelectionRange("Review main".length, "Review main".length);
+    let claimed = !fireEvent.keyDown(reply, { key: "Tab" });
+    expect(claimed).toBe(true);
+    expect(selected()).toBe("{{base}}");
+
+    // Shift+Tab finds no field before main, so it keeps its usual meaning.
+    claimed = !fireEvent.keyDown(reply, { key: "Tab", shiftKey: true });
+    expect(claimed).toBe(false);
+    // So does Tab once the fields are finished, even with one left.
+    input.setSelectionRange(0, 0);
+    expect(!fireEvent.keyDown(reply, { key: "Tab" })).toBe(false);
+  });
+
   it("keeps Enter from sending the bare / on an empty Prompts tab", async () => {
     const { listSavedPrompts, reply, startTurn } = renderComposer([]);
     await type(reply, "/");
