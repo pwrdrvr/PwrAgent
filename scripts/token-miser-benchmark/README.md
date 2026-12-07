@@ -157,6 +157,14 @@ The reader keeps one page of line previews and the byte offset and line number o
 
 Code Mode matching still checks the complete owner-issued raw or JSON-quoted text, its thread and retention generation. The group lookup keeps the historical newest-record check for a live native cell ID. Current short handles take the direct lookup. A separate managed Codex retrieval probe read 8, 16 and 32 exact 1,024-byte pages and counted one source UTF-8 encoding per output in all nine runs. Deterministic regressions cover the warm capture read, receipt lookup, insertion, shell parse and stale-group budgets. These counters measure local owner work. The harness inference measurements are in the preceding benchmarks.
 
+## File outline experiment
+
+From the repository root, run `node scripts/token-miser-benchmark/file-map.mjs FILE` in the agent's native shell. The prototype uses the installed TypeScript navigation tree for a single JS, JSX, TS or TSX file. Each row gives an inclusive line range, a declaration kind, and a qualified name. Use the harness's ordinary ranged read to open an interesting body.
+
+Pass `--query claimNext` to filter by a case-insensitive substring of the qualified name. Pages are capped at 4 KiB. Use the returned `--offset` with the same file and query for the next page. If the digest changes between reads, refresh the map. The root view includes top-level declarations and nested callables. Imports and ordinary local variables are omitted. This is a developer CLI experiment.
+
+[One-shot file outline evaluation](file-outline-eval.md) records the prompt selection, pinned revisions, answer grading, cost and replay procedure.
+
 ## Reproduction
 
 From the repository root, run the following for each of `agy`, `codex` and `claude`. Supply the managed executable as the final argument for a second Codex run. Use locally installed, authenticated harnesses. The script creates fresh repositories and writes private protocol evidence in the ignored desktop captures directory. Only synthetic commands should be used with this benchmark.
