@@ -1,3 +1,4 @@
+import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
   formatProviderConcurrencyWaitLabel,
@@ -14679,6 +14680,9 @@ function useComposerController(props: ComposerProps) {
               <FileCodeIcon size={13} aria-hidden="true" />
               <span className="composer__file-attachment-label">
                 {attachment.label}
+                {backendKind === "codex" && codexAudioAttachmentLabel(
+                  attachment.label, attachment.originalInput?.mimeType, selectedModelOption?.supportsAudio,
+                )}
               </span>
               <button
                 aria-label={`Remove ${attachment.label}`}

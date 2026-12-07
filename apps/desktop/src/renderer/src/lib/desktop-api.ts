@@ -318,6 +318,7 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
   OpenTranscriptPdfRequest,
@@ -2388,6 +2389,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   renderComposerPdfPreview?: (
     request: RenderComposerPdfPreviewRequest,
   ) => Promise<RenderComposerPdfPreviewResponse>;
+  readTranscriptAudio?: (request: ReadTranscriptAudioRequest) => Promise<string>;
   /** Render page one of a PDF the owner retained when it was sent. */
   renderTranscriptPdfCover?: (
     request: RenderTranscriptPdfCoverRequest,

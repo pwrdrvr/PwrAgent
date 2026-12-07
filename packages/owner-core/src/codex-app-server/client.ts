@@ -1,3 +1,4 @@
+import { codexAudioFilePart, isAudioAttachment } from "@pwragent/shared/codex-audio";
 import { isAgentMemoryContext, stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
 import type {
@@ -64,7 +65,7 @@ import {
   subAgentActivitySummaryParts,
   subAgentTargetLabel,
 } from "@pwragent/shared/subagent-activity";
-import { formatCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
+import { formatCodexProviderModelId, parseCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
 import {
   isLegacyPwrSnapMediaUrl,
@@ -3153,6 +3154,9 @@ function extractStructuredMessageParts(value: unknown): AppServerThreadMessagePa
     }
     return text ? [{ type: "text", text }] : [];
   }
+
+  const audio = codexAudioFilePart(record);
+  if (audio) return [audio];
 
   const imagePart = buildImagePartFromUrl(
     pickString(record, [
@@ -6878,6 +6882,7 @@ function extractModelOptions(value: unknown): BackendModelOption[] {
           "supportsSteering",
           "supports_steering",
         ]),
+        ...(Array.isArray(inputModalities) && inputModalities.includes("audio") ? { supportsAudio: true } : {}),
         // Prefer explicit capabilities, including a text-only modality list.
         // Older servers without either retain the known Spark exclusion.
         supportsImage:
@@ -7042,7 +7047,7 @@ function parseConsumedCodexModelListResponse(
     }
 
     const unsupportedModalities = [...new Set(entry.inputModalities.filter(
-      (modality) => modality !== "text" && modality !== "image",
+      (modality) => modality !== "text" && modality !== "image" && modality !== "audio",
     ))];
     if (unsupportedModalities.length > 0) {
       logger.warn("model/list ignored unsupported input modalities", {
@@ -7091,6 +7096,7 @@ function extractGeneratedModelOptions(
         supportsFast:
           serviceTierIds.includes("priority")
           || additionalSpeedTiers.includes("fast"),
+        ...(model.inputModalities.includes("audio") ? { supportsAudio: true } : {}),
         supportsImage: model.inputModalities.includes("image"),
       },
     ];
@@ -8267,6 +8273,7 @@ function toCodexUserInput(
 
 /** Exported for its round-trip property test. */
 export async function prepareCodexUserInput(params: {
+  supportsAudio?: boolean;
   input: AppServerTurnInputItem[];
   onInputTextPrepared?: (text: string | undefined) => void;
 }): Promise<CodexUserInput[]> {
@@ -8274,6 +8281,17 @@ export async function prepareCodexUserInput(params: {
   const fileReferences: string[] = [];
 
   for (const input of params.input) {
+    if (params.supportsAudio && (input.type === "file" || input.type === "localFile")
+      && isAudioAttachment(input.name ?? (input.type === "localFile" ? input.path : ""), input.mimeType)) {
+      // Only the owner names a retained path on the app-server connection.
+      if (input.type === "file" && /^audio\/[a-z0-9.+-]+$/iu.test(input.mimeType)) {
+        prepared.push({ type: "audio", url: `data:${input.mimeType};base64,${input.data}` });
+      } else {
+        const audioPath = input.type === "localFile" ? input.path : await persistCodexFileInput(input);
+        prepared.push({ type: "localAudio", path: audioPath });
+      }
+      continue;
+    }
     if (input.type === "localFile") {
       const name = input.name?.trim() || path.basename(input.path);
       fileReferences.push(
@@ -11960,6 +11978,14 @@ export class CodexAppServerClient {
     return resolution;
   }
 
+  private async supportsTurnAudio(input: AppServerTurnInputItem[], model: string | undefined): Promise<boolean> {
+    if (!model || !input.some((item) => (item.type === "file" || item.type === "localFile")
+      && isAudioAttachment(item.name ?? (item.type === "localFile" ? item.path : ""), item.mimeType))) return false;
+    const catalog = this.helperModelsRead ? this.availableHelperModels : await this.listModels().catch(() => []);
+    const upstreamModel = parseCodexProviderModelId(model).model;
+    return catalog.some((entry) => entry.id === upstreamModel && entry.supportsAudio === true);
+  }
+
   async listModels(
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<BackendModelOption[]> {
@@ -13331,6 +13357,7 @@ export class CodexAppServerClient {
     }
 
     const codexInput = await prepareCodexUserInput({
+      supportsAudio: await this.supportsTurnAudio(params.input, params.model ?? extractStringProperty(resumeResult, "model")),
       input: params.input,
       onInputTextPrepared: params.onInputTextPrepared,
     });
@@ -14347,7 +14374,7 @@ export class CodexAppServerClient {
       ? (method, submit) => method === "turn/steer" ? admit(submit) : submit()
       : undefined);
 
-    await requestWithFallbacks({
+    const resumeResult = await requestWithFallbacks({
       client: connection,
       methods: ["thread/resume"],
       payloads: buildThreadResumePayloads(
@@ -14360,6 +14387,7 @@ export class CodexAppServerClient {
     }).catch(() => undefined);
 
     const codexInput = await prepareCodexUserInput({
+      supportsAudio: await this.supportsTurnAudio(params.input, extractStringProperty(resumeResult, "model")),
       input: params.input,
       onInputTextPrepared: params.onInputTextPrepared,
     });

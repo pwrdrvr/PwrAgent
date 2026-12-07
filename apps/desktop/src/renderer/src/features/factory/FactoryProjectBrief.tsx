@@ -335,6 +335,8 @@ export function FactoryProjectBrief({
             executionMode={effectiveSettings?.executionMode}
             modelSettings={modelSettings}
             imagesSupported={imagesSupported}
+            codexAudioSupported={effectiveSettings?.backend === "codex"
+              ? Boolean(catalog && factoryBriefModelOption(effectiveSettings, catalog)?.supportsAudio) : undefined}
             imagesUnsupportedLabel={imagesUnsupportedLabel}
             fetchLinearPastedImages={api.fetchLinearPastedImages}
             getPathForFile={api.getPathForFile}

@@ -92,6 +92,7 @@ export type CodexProviderCatalogModel = {
   defaultReasoningEffort?: string;
   /** From `input_modalities`; absent when the endpoint did not say. */
   supportsImage?: boolean;
+  supportsAudio?: boolean;
   /** Active serving limit declared by the endpoint; absent when unknown. Never training capacity. */
   contextWindow?: number;
   /** Enabled only by a complete discovery test or explicit configuration. */
@@ -416,7 +417,9 @@ function validateProviderModelMetadata(value: unknown, label: string): CodexProv
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${label}.modelMetadata needs model objects.`);
     const model = entry as Record<string, unknown>;
     const parsed = parseCodexProviderCatalogModel({
-      id: model.id, display_name: model.label, input_modalities: model.supportsImage === undefined ? undefined : model.supportsImage ? ["text", "image"] : ["text"],
+      id: model.id, display_name: model.label,
+      input_modalities: model.supportsImage === undefined && model.supportsAudio !== true ? undefined
+        : ["text", ...(model.supportsImage ? ["image"] : []), ...(model.supportsAudio ? ["audio"] : [])],
       context_window: model.contextWindow, supported_reasoning_efforts: model.reasoningEfforts, default_reasoning_effort: model.defaultReasoningEffort,
     });
     if (!parsed || seen.has(parsed.id)) throw new Error(`${label}.modelMetadata needs distinct valid model ids.`);
@@ -424,6 +427,7 @@ function validateProviderModelMetadata(value: unknown, label: string): CodexProv
     if (model.supportsSearchTool !== undefined && typeof model.supportsSearchTool !== "boolean") throw new Error(`${label}.modelMetadata search support must be a boolean.`);
     if (model.supportsPortableDiscovery !== undefined && typeof model.supportsPortableDiscovery !== "boolean") throw new Error(`${label}.modelMetadata portable discovery support must be a boolean.`);
     if (model.supportsImage !== undefined && typeof model.supportsImage !== "boolean") throw new Error(`${label}.modelMetadata image support must be a boolean.`);
+    if (model.supportsAudio !== undefined && typeof model.supportsAudio !== "boolean") throw new Error(`${label}.modelMetadata audio support must be a boolean.`);
     seen.add(parsed.id);
     return { ...parsed, ...(model.supportsSearchTool === undefined ? {} : { supportsSearchTool: model.supportsSearchTool as boolean }),
       ...(model.supportsPortableDiscovery === undefined ? {} : { supportsPortableDiscovery: model.supportsPortableDiscovery as boolean }) };
@@ -750,6 +754,7 @@ export function parseCodexProviderCatalogModel(entry: unknown): CodexProviderCat
     ...(efforts.length ? { reasoningEfforts: efforts } : {}),
     ...(defaultEffort && efforts.includes(defaultEffort) ? { defaultReasoningEffort: defaultEffort } : {}),
     ...(modalities ? { supportsImage: modalities.includes("image") } : {}),
+    ...(modalities?.includes("audio") ? { supportsAudio: true } : {}),
     ...(contextWindow === undefined ? {} : { contextWindow }),
   };
 }

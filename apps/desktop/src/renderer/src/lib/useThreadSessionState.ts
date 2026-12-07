@@ -1,3 +1,4 @@
+import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { recordTranscriptPrefix } from "./transcript-append";
 import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
@@ -6869,6 +6870,8 @@ export function messageContentFromUserItem(item: Record<string, unknown>): {
           ? undefined
           : { type: "text", text: record.text };
       }
+      const audio = codexAudioFilePart(record);
+      if (audio) return audio;
       if (record.type === "mention") {
         return codexMentionFilePart(record, fileReferenceMimeTypes);
       }

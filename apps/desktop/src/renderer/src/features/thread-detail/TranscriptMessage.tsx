@@ -91,6 +91,7 @@ type TranscriptMessageProps = {
     | "readMarkdownFile"
     | "readThread"
     | "openTranscriptPdf"
+    | "readTranscriptAudio"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
@@ -1466,6 +1467,7 @@ function renderMessageSegment(params: {
     | "openPath"
     | "readMarkdownFile"
     | "openTranscriptPdf"
+    | "readTranscriptAudio"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
