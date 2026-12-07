@@ -1,3 +1,4 @@
+import { TranscriptResourceProvider } from "../resources/transcript-resource-context";
 import {
   useCallback,
   useEffect,
@@ -165,6 +166,8 @@ type TranscriptListProps = {
     DesktopApi,
     | "copyText"
     | "copyRichText"
+    | "openResourceCheckoutsWindow"
+    | "readResourceCheckouts"
     | "openApplication"
     | "openMarkdownFileViewer"
     | "openPath"
@@ -2151,7 +2154,9 @@ export function TranscriptList(props: TranscriptListProps) {
     <TranscriptPrContextProvider thread={props.prContextThread}>
       <ViewerQuestionDrafts.Provider value={questionDrafts}>
         <McpAppThread.Provider value={appThread}>
-          <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+          <TranscriptResourceProvider read={props.desktopApi?.readResourceCheckouts} entries={props.entries} threadScope={threadScope}>
+            <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+          </TranscriptResourceProvider>
         </McpAppThread.Provider>
       </ViewerQuestionDrafts.Provider>
     </TranscriptPrContextProvider>

@@ -41,6 +41,7 @@ export type ResolvedThreadLink = {
 };
 
 export type ThreadLinkSource = {
+  instanceLabel?: string;
   backend: AppServerBackendKind;
   instanceId: FederationInstanceId;
   /**

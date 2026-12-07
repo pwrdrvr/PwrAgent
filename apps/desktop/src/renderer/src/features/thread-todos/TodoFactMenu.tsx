@@ -14,31 +14,43 @@ export function useTodoFactMenuPlacement(params: {
   triggerRef: RefObject<HTMLElement | null>;
   menuRef: RefObject<HTMLElement | null>;
   width: number;
-}): { left: number; top: number; maxHeight?: number } {
-  const { open, triggerRef, menuRef, width } = params;
-  const [position, setPosition] = useState<{ left: number; top: number; maxHeight?: number }>({ left: 0, top: 0 });
+  /** Clip a portaled panel to its owning pane. Defaults to the window. */
+  boundarySelector?: string;
+}): { left: number; top: number; maxHeight?: number; maxWidth?: number } {
+  const { open, triggerRef, menuRef, width, boundarySelector } = params;
+  const [position, setPosition] = useState<{ left: number; top: number; maxHeight?: number; maxWidth?: number }>({ left: 0, top: 0 });
   const place = useCallback(() => {
     const trigger = triggerRef.current?.getBoundingClientRect();
     const menu = menuRef.current;
     if (!trigger || !menu) return;
     const facts = triggerRef.current?.closest(".thread-todo-card__facts, .todo-dispatch-chips")?.getBoundingClientRect();
-    const next = placeTodoModelMenu({
-      trigger,
-      alignLeft: facts?.left,
+    const rect = boundarySelector ? triggerRef.current?.closest(boundarySelector)?.getBoundingClientRect() : undefined;
+    const pane = rect?.width && rect.height ? rect : undefined;
+    const left = Math.max(0, pane?.left ?? 0);
+    const top = Math.max(0, pane?.top ?? 0);
+    const viewportWidth = Math.max(0, Math.min(window.innerWidth, pane?.right ?? window.innerWidth) - left);
+    const viewportHeight = Math.max(0, Math.min(window.innerHeight, pane?.bottom ?? window.innerHeight) - top);
+    const maxWidth = pane ? Math.max(0, viewportWidth - 16) : undefined;
+    const placed = placeTodoModelMenu({
+      trigger: { left: trigger.left - left, top: trigger.top - top, bottom: trigger.bottom - top },
+      alignLeft: facts ? facts.left - left : undefined,
       menuHeight: menu.scrollHeight + menu.offsetHeight - menu.clientHeight,
-      menuWidth: menu.offsetWidth || width,
-      viewportHeight: window.innerHeight,
-      viewportWidth: window.innerWidth,
+      menuWidth: Math.min(menu.offsetWidth || width, maxWidth ?? Infinity),
+      viewportHeight,
+      viewportWidth,
     });
-    setPosition((current) => current.left === next.left && current.top === next.top && current.maxHeight === next.maxHeight
+    const next = { ...placed, left: placed.left + left, top: placed.top + top, maxWidth };
+    setPosition((current) => current.maxWidth === next.maxWidth && current.left === next.left && current.top === next.top && current.maxHeight === next.maxHeight
       ? current : next);
-  }, [menuRef, triggerRef, width]);
+  }, [menuRef, triggerRef, width, boundarySelector]);
   useLayoutEffect(() => { if (open) place(); });
   useLayoutEffect(() => {
     if (!open) return;
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(place);
     if (triggerRef.current) observer?.observe(triggerRef.current);
     if (menuRef.current) observer?.observe(menuRef.current);
+    const pane = boundarySelector ? triggerRef.current?.closest(boundarySelector) : undefined;
+    if (pane) observer?.observe(pane);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
@@ -46,7 +58,7 @@ export function useTodoFactMenuPlacement(params: {
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, place, triggerRef, menuRef]);
+  }, [open, place, triggerRef, menuRef, boundarySelector]);
   return position;
 }
 

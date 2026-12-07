@@ -70,10 +70,62 @@ export const THREAD_DEPENDENCY_PROMPT_PLAN_LEAD =
 export const THREAD_DEPENDENCY_PROMPT_UNSTARTED_PLAN_LEAD =
   "The work planned for success, not to start now:";
 
+const RESOURCE_VERIFICATION = "Before using the resource, verify the current grant with resource_checkout_status for resource ";
+const REQUEST_KEY_SEPARATOR = " and request key ";
+
+export function buildResourceCheckoutVerification(checkout: { resourceId: string; requestKey: string }): string {
+  return `${RESOURCE_VERIFICATION}${JSON.stringify(checkout.resourceId)}${REQUEST_KEY_SEPARATOR}${JSON.stringify(checkout.requestKey)}.`;
+}
+
+export type TranscriptResourceCheckout = {
+  resourceId?: string;
+  requestKey?: string;
+  name: string;
+  detail: string;
+  allocation?: { id: string; generation: number; epoch: number };
+};
+
+function parseResourceCheckout(lines: string[], evidence: string[]): TranscriptResourceCheckout | undefined {
+  // The owner appends this pair AFTER the free-form continuation. A plan
+  // can itself quote another grant, including its entire verification line.
+  if (evidence.length !== 1) return undefined;
+  let end = lines.length - 1;
+  while (end > 0 && !lines[end]?.trim()) end--;
+  const footer = lines[end];
+  if (footer?.startsWith("Dependency ") && !footer.endsWith(" (resource_checkout).")) return undefined;
+  const grant = /^("(?:[^"\\]|\\.)*") is granted: (.*)$/.exec(evidence[0]!);
+  if (!grant) return undefined;
+  // Only the owner's final instruction can identify a resource. When it
+  // is missing, the evidence still identifies an older checkout message.
+  const verification = lines[end - 1];
+  const fields = footer?.endsWith(" (resource_checkout).") && verification?.startsWith(RESOURCE_VERIFICATION)
+    ? /^("(?:[^"\\]|\\.)*") and request key ("(?:[^"\\]|\\.)*")\.$/.exec(verification.slice(RESOURCE_VERIFICATION.length))
+    : undefined;
+  try {
+    const resourceId: string | undefined = fields ? JSON.parse(fields[1]!) : undefined;
+    const requestKey: string | undefined = fields ? JSON.parse(fields[2]!) : undefined;
+    const identified = resourceId && resourceId.length <= 160 && requestKey && requestKey.length <= 160;
+    const name = JSON.parse(grant[1]!) as string;
+    const detail = grant[2]!;
+    const allocation = /^Allocation ([^,]+), generation (\d+), authority epoch (\d+)\.(?: |$)/.exec(detail);
+    return {
+      ...(identified ? { resourceId, requestKey } : {}),
+      detail,
+      name: name && name !== "Resource checkout" ? name : identified ? resourceId : "Resource checkout",
+      ...(allocation ? { allocation: {
+        id: allocation[1]!, generation: Number(allocation[2]), epoch: Number(allocation[3]),
+      } } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export type ThreadDependencyPromptSummary = {
   outcome: "success" | "failure";
   /** `"Foundation" passes CI`, or a count when several prerequisites are listed. */
   summary: string;
+  resourceCheckout?: TranscriptResourceCheckout;
   /** First line of the registered continuation, when there is one. */
   plan?: string;
 };
@@ -81,7 +133,7 @@ export type ThreadDependencyPromptSummary = {
 export function summarizeThreadDependencyPrompt(
   text: string,
 ): ThreadDependencyPromptSummary | undefined {
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   const intro = lines[0] ?? "";
   if (!intro.startsWith(THREAD_DEPENDENCY_PROMPT_INTRO)) return undefined;
   const reason = intro.slice(THREAD_DEPENDENCY_PROMPT_INTRO.length);
@@ -97,8 +149,10 @@ export function summarizeThreadDependencyPrompt(
     : THREAD_DEPENDENCY_PROMPT_UNSTARTED_PLAN_LEAD;
   const planIndex = lines.indexOf(planLead);
   const plan = planIndex >= 0 ? lines[planIndex + 1]?.trim() : undefined;
+  const resourceCheckout = parseResourceCheckout(lines, evidence);
   return {
     outcome,
+    ...(resourceCheckout ? { resourceCheckout } : {}),
     summary: dependencySummary(outcome, evidence, reason.startsWith(THREAD_DEPENDENCY_PROMPT_ANY_MET)),
     ...(plan ? { plan } : {}),
   };

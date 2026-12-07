@@ -77,7 +77,7 @@ function scrollsByKeyboard(el: HTMLElement): boolean {
  * `scrollers: false` is for initial focus, which belongs on a control even
  * when a scroller comes first.
  */
-function tabEdges(
+export function tabEdges(
   root: HTMLElement | null,
   { scrollers = true }: { scrollers?: boolean } = {},
 ): HTMLElement[] {

@@ -29,8 +29,11 @@ work.
 ## Entry points and gating
 
 **View → Resources** appears once the owner serves resource checkouts; a
-waiting thread's context rail and the Continue After dialog also open it
-through `openResourceCheckoutsWindow`. The popout reads through these optional
+waiting thread's context rail, the Continue After dialog, and a transcript
+checkout chip can open it on a specific resource through
+`openResourceCheckoutsWindow({ resourceId })`. The transcript shares one catalog read across checkout chips and refreshes
+while a popover is open. The recorded allocation and request identity come
+from the saved continuation. The popout reads through these optional
 `DesktopApi` methods (`lib/desktop-api.ts`):
 
 ```ts

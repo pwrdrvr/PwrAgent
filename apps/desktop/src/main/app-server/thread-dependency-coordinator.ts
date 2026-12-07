@@ -40,6 +40,7 @@ import {
   threadDependencyTodoKey,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import {
+  buildResourceCheckoutVerification,
   THREAD_DEPENDENCY_PROMPT_ANY_MET,
   THREAD_DEPENDENCY_PROMPT_FAILED,
   THREAD_DEPENDENCY_PROMPT_INTRO,
@@ -1437,7 +1438,9 @@ export function buildDependencyPrompt(item: ThreadDependency): string {
       : THREAD_DEPENDENCY_PROMPT_FAILED}.`,
     ...item.evidence.flatMap((entry) => {
       const label = threadDependencyConditionName(entry.condition);
-      const name = label ? `"${label}"` : `Thread ${entry.condition.threadId}`;
+      const name = entry.condition.resourceCheckout
+        ? JSON.stringify(entry.condition.title?.trim() || entry.condition.resourceCheckout.resourceId)
+        : label ? `"${label}"` : `Thread ${entry.condition.threadId}`;
       return [
         `- ${name} ${threadDependencyConditionPhrase(entry.condition)}: ${entry.reason}${entry.prUrl ? `; PR: ${entry.prUrl}` : ""}${entry.headSha ? `; observed head: ${entry.headSha}` : ""}${entry.condition.ciRun ? `; run: ${entry.condition.ciRun.url}` : ""}`,
         ...entry.ciRun && entry.state !== "waiting" ? describeCiRunObservation(entry.ciRun) : [],
@@ -1454,7 +1457,7 @@ export function buildDependencyPrompt(item: ThreadDependency): string {
         ...item.continuation ? ["", THREAD_DEPENDENCY_PROMPT_UNSTARTED_PLAN_LEAD, item.continuation] : []],
     "Do not poll this dependency or start a Job Monitor for it.",
     ...item.conditions.flatMap(({ resourceCheckout }) => resourceCheckout
-      ? [`Before using the resource, verify the current grant with resource_checkout_status for resource ${JSON.stringify(resourceCheckout.resourceId)} and request key ${JSON.stringify(resourceCheckout.requestKey)}.`]
+      ? [buildResourceCheckoutVerification(resourceCheckout)]
       : []),
     ...item.conditions.some((condition) => condition.localFile)
       ? ["The marker is only a signal to inspect the watcher. Verify its actual result before reporting a conclusion."]

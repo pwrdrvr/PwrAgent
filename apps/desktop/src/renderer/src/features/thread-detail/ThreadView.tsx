@@ -1308,6 +1308,13 @@ function findTranscriptTurnEntryIndex(
 
 const NO_THREAD_TODOS: ThreadTodo[] = [];
 
+function useTranscriptLinkSource(thread: NavigationThreadSummary | undefined, target: FederationTarget | undefined, ownerLabel?: string) {
+  const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
+  const instanceLabel = thread?.federation?.instanceLabel ?? ownerLabel;
+  const backend = thread?.source;
+  return useMemo(() => backend && instanceId ? { backend, instanceId, instanceLabel } : undefined, [backend, instanceId, instanceLabel]);
+}
+
 export function ThreadView(props: ThreadViewProps) {
   const incrementalMarkdownRenderer = useIncrementalMarkdownRenderer();
   const [launchpadMachineSlot, setLaunchpadMachineSlot] = useState<HTMLSpanElement | null>(null);
@@ -1520,10 +1527,6 @@ export function ThreadView(props: ThreadViewProps) {
           ?? NO_THREAD_TODOS,
       }
     : undefined;
-  const transcriptThreadLinkInstanceId =
-    transcriptThreadLinkTarget && isRemoteFederationTarget(transcriptThreadLinkTarget)
-      ? transcriptThreadLinkTarget.instanceId
-      : undefined;
   const launchedTodos = useThreadLaunchedTodos({
     desktopApi: props.desktopApi,
     thread: selectedThread
@@ -1537,16 +1540,7 @@ export function ThreadView(props: ThreadViewProps) {
       : undefined,
     threadKey: threadTodoKey,
   });
-  const transcriptThreadLinkBackend = selectedThread?.source;
-  const transcriptThreadLinkSource = useMemo(
-    () => transcriptThreadLinkBackend && transcriptThreadLinkInstanceId
-      ? {
-          backend: transcriptThreadLinkBackend,
-          instanceId: transcriptThreadLinkInstanceId,
-        }
-      : undefined,
-    [transcriptThreadLinkBackend, transcriptThreadLinkInstanceId],
-  );
+  const transcriptThreadLinkSource = useTranscriptLinkSource(selectedThread, transcriptThreadLinkTarget, props.activeFederationOwnerLabel);
   const celestialIcons = useCelestialIcons({ desktopApi: props.desktopApi });
   // Owning instance's identity mark: remote threads show their instance's
   // icon, local threads (and the local viewer) show the local icon.
