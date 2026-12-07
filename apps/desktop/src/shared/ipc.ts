@@ -415,12 +415,15 @@ export const MCP_CONNECTION_LIST_CHANNEL = "mcp-connection:list";
 export const MCP_CONNECTIONS_CHANGED_EVENT_CHANNEL = "mcp-connections:changed";
 export const MCP_CONNECTION_CREATE_CHANNEL = "mcp-connection:create";
 export const MCP_CONNECTION_AUTHORIZE_CHANNEL = "mcp-connection:authorize";
+export const MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL =
+  "mcp-connection:submit-authorize-callback";
 export const MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL =
   "mcp-connection:cancel-authorize";
 export const MCP_CONNECTION_DISCONNECT_CHANNEL = "mcp-connection:disconnect";
 export const MCP_CONNECTION_REMOVE_CHANNEL = "mcp-connection:remove";
 export const MCP_CONNECTION_UPDATE_CHANNEL = "mcp-connection:update";
 export const MCP_CONNECTION_PROBE_CHANNEL = "mcp-connection:probe";
+export const MCP_CONNECTION_RESOLVE_ICONS_CHANNEL = "mcp-connection:resolve-icons";
 export const MCP_CONNECTION_TEST_STDIO_CHANNEL = "mcp-connection:test-stdio";
 export const MCP_CONNECTION_GITHUB_INSPECT_CHANNEL = "mcp-connection:github-inspect";
 export const MCP_CONNECTION_GITHUB_TEST_CHANNEL = "mcp-connection:github-test";

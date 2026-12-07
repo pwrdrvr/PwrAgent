@@ -24098,6 +24098,397 @@ button.stack-display__thread,
   text-transform: uppercase;
 }
 
+/* Remote MCP HTTP headers, custom OAuth client, sign-in paste-back, and server icon badges. */
+.settings-mcp-local__ref {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 6px;
+  min-height: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-mcp-local__ref > span,
+.settings-mcp-local__flag > span {
+  flex: 1 1 0;
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.settings-mcp-local__ref code {
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  font-size: 11px;
+}
+
+.settings-mcp-local__ref .settings-secret__mark {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.settings-mcp-local__ref.is-set .settings-secret__mark {
+  color: var(--status-ok);
+}
+
+.settings-mcp-local__ref.is-default {
+  color: var(--text-secondary);
+}
+
+.settings-mcp-local__ref.is-missing {
+  color: var(--status-warning-text);
+}
+
+.settings-mcp-local__flag {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--status-warning-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-mcp-local__flag--err {
+  color: var(--danger-text);
+}
+
+.settings-mcp-local__env.is-flagged > .settings-input:nth-child(2) {
+  border-color: var(--status-warning);
+}
+
+.settings-mcp-local__where--gateway {
+  margin-top: 2px;
+}
+
+.settings-mcp-disclosure {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-mcp-disclosure__chevron {
+  display: inline-block;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(-45deg);
+}
+
+.settings-mcp-disclosure[aria-expanded="true"] .settings-mcp-disclosure__chevron {
+  transform: rotate(45deg);
+}
+
+.settings-mcp-disclosure__meta {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.settings-mcp-oauth {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-oauth.is-collapsed {
+  padding-bottom: 10px;
+}
+
+.settings-mcp-oauth.is-revealed {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.settings-mcp-oauth__why {
+  max-width: 76ch;
+  margin: 0 0 8px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-mcp-oauth__redirect {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.settings-mcp-oauth__redirect code {
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.settings-mcp-oauth__trust {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-mcp-oauth__trust svg {
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.settings-mcp-probe--warn {
+  color: var(--status-warning-text);
+}
+
+.settings-mcp-probe--info {
+  color: var(--text-secondary);
+}
+
+.settings-mcp-probe__kind {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 16px;
+  text-transform: uppercase;
+  vertical-align: 1px;
+  opacity: 0.9;
+}
+
+.settings-mcp-signin {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 2px 40px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-signin__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.settings-mcp-signin__status {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-mcp-signin__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-mcp-signin__paste {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-mcp-signin__paste-label {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.settings-mcp-signin__paste-row {
+  display: flex;
+  gap: 8px;
+}
+
+.settings-mcp-signin__paste-row .settings-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.settings-mcp-signin__paste-row .settings-input[aria-invalid="true"] {
+  border-color: var(--danger-border, var(--danger-text));
+}
+
+.settings-mcp-signin__hint {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.settings-mcp-signin__error {
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-icon {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  box-sizing: border-box;
+  align-self: center;
+}
+
+.settings-mcp-icon > img,
+.settings-mcp-icon > svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.settings-mcp-icon--inverse {
+  border-color: transparent;
+  background: var(--text-primary);
+}
+
+.settings-mcp-icon--opaque > img,
+.settings-mcp-icon--opaque > svg {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.settings-mcp-icon__mono {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.settings-mcp-icon--lg {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+.settings-mcp-icon--lg > img,
+.settings-mcp-icon--lg > svg {
+  width: 18px;
+  height: 18px;
+}
+
+.settings-mcp-icon--lg.settings-mcp-icon--opaque > img,
+.settings-mcp-icon--lg.settings-mcp-icon--opaque > svg {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+.settings-mcp-icon--lg .settings-mcp-icon__mono {
+  font-size: 12px;
+}
+
+.settings-mcp-icon--xl {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+}
+
+.settings-mcp-icon--xl > img,
+.settings-mcp-icon--xl > svg {
+  width: 30px;
+  height: 30px;
+}
+
+.settings-mcp-icon__pip {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--bg-panel-elevated);
+  border-radius: 999px;
+  background: var(--text-subtle);
+}
+
+.settings-mcp-row[data-health="ready"] .settings-mcp-icon__pip {
+  background: var(--status-ok);
+}
+
+.settings-mcp-row[data-health="needsSignIn"] .settings-mcp-icon__pip {
+  background: var(--status-warning);
+}
+
+.settings-mcp-row[data-health="failed"] .settings-mcp-icon__pip {
+  background: var(--status-error);
+}
+
+.settings-mcp-row--icons .settings-mcp-row__toggle {
+  align-items: center;
+}
+
+.settings-mcp-row--icons .settings-mcp-row__error,
+.settings-mcp-row--icons > .settings-mcp-row__state {
+  margin-left: 40px;
+}
+
+.settings-mcp-import__row-top--icon {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+}
+
+.settings-mcp-import__row-top--icon > .settings-mcp-icon {
+  align-self: start;
+}
+
+.settings-mcp-import__field-chip--env {
+  border-style: dashed;
+}
+
+.settings-mcp-import__field-chip--env span {
+  color: var(--text-secondary);
+}
+
 /*
  * The plugin store: known servers as tiles, then GitHub's form or the
  * custom-server form on their own page of the same dialog.

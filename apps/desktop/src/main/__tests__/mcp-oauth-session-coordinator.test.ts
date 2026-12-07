@@ -903,4 +903,136 @@ describe("McpOAuthSessionCoordinator", () => {
     });
     expect(coordinator.state).toBe("ready");
   });
+
+  it("retains rotated refresh tokens in memory when vault.write transiently fails and flushes on recovery", async () => {
+    const { vault, writes } = createVault({
+      resourceUrl: "https://mcp.example.com/mcp",
+      clientInformation: { client_id: "pwragent-client" },
+      tokens: {
+        access_token: "expired-access",
+        refresh_token: "old-refresh-token",
+        token_type: "bearer",
+      },
+    });
+    let failWrites = true;
+    const originalWrite = vault.write.bind(vault);
+    vault.write = vi.fn(async (id, value) => {
+      if (failWrites) {
+        throw new Error("Keychain temporarily locked");
+      }
+      await originalWrite(id, value);
+    });
+
+    const coordinator = new McpOAuthSessionCoordinator({
+      authFn: refreshAuth(async (provider) => {
+        await provider.saveTokens?.({
+          access_token: "rotated-access",
+          refresh_token: "rotated-refresh-token",
+          token_type: "bearer",
+        });
+        return "AUTHORIZED";
+      }),
+      connectionId: "example",
+      fetchFn: vi.fn(async (_input, init) =>
+        new Headers(init?.headers).get("authorization") === "Bearer rotated-access"
+          ? new Response("ok", { status: 200 })
+          : new Response("expired", { status: 401 })),
+      serverUrl: new URL("https://mcp.example.com/mcp"),
+      vault,
+    });
+
+    // First call surfaces the transient keychain write failure (never silently treats
+    // an unpersisted write as durable), while retaining the rotated refresh grant in memory.
+    await expect(
+      coordinator.authorizedFetch()("https://mcp.example.com/mcp"),
+    ).rejects.toThrow("Keychain temporarily locked");
+    expect(coordinator.state).toBe("temporarily_unavailable");
+    expect(writes).toHaveLength(0);
+
+    // Once keychain recovers, the next call flushes the rotated tokens durably and succeeds
+    // without forcing reauthorization.
+    failWrites = false;
+    const recovered = await coordinator.authorizedFetch()("https://mcp.example.com/mcp");
+    expect(recovered.status).toBe(200);
+    expect(coordinator.state).toBe("ready");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.tokens?.refresh_token).toBe("rotated-refresh-token");
+
+    // Explicit disconnect clears any unsaved credential as well.
+    await coordinator.disconnect();
+    await expect(coordinator.configured()).resolves.toBe(false);
+  });
+
+  it("uses pre-registered OAuth client credentials without persisting client_secret into the token vault and enforces issuer pinning", async () => {
+    const googleDiscovery = {
+      authorizationServerUrl: "https://accounts.google.com",
+      authorizationServerMetadata: {
+        issuer: "https://accounts.google.com",
+        authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+        token_endpoint: "https://oauth2.googleapis.com/token",
+        response_types_supported: ["code"],
+      },
+    };
+    const { vault, writes } = createVault({
+      resourceUrl: "https://mcp.example.com/mcp",
+      discoveryState: googleDiscovery,
+    });
+    let seenClientInfo: unknown;
+    let authCalls = 0;
+    const authFn = vi.fn(async (provider: OAuthClientProvider) => {
+      authCalls += 1;
+      seenClientInfo = await provider.clientInformation();
+      if (authCalls % 2 === 1) return "REDIRECT" as const;
+      await provider.saveTokens?.({
+        access_token: "google-access",
+        refresh_token: "google-refresh",
+        token_type: "bearer",
+      });
+      return "AUTHORIZED" as const;
+    }) as unknown as typeof auth;
+
+    // Unpinned third-party issuer with clientSecret must be rejected before redirecting.
+    const unpinned = new McpOAuthSessionCoordinator({
+      authFn,
+      connectionId: "google-unpinned",
+      serverUrl: new URL("https://mcp.example.com/mcp"),
+      oauthClient: {
+        clientId: "google-cid",
+        clientSecret: "google-csecret",
+      },
+      vault,
+    });
+    await expect(
+      unpinned.authorize({
+        redirectUrl: new URL("http://127.0.0.1:4042/oauth/callback"),
+        onRedirect: vi.fn(async () => undefined),
+        waitForCode: vi.fn(async () => "code"),
+      }),
+    ).rejects.toThrow(/Pin its OAuth issuer/i);
+
+    // Pinned issuer + tokenEndpoint succeeds, and token vault does not duplicate client_secret.
+    const pinned = new McpOAuthSessionCoordinator({
+      authFn,
+      connectionId: "google-pinned",
+      serverUrl: new URL("https://mcp.example.com/mcp"),
+      oauthClient: {
+        clientId: "google-cid",
+        clientSecret: "google-csecret",
+        issuer: "https://accounts.google.com",
+        tokenEndpoint: "https://oauth2.googleapis.com/token",
+      },
+      vault,
+    });
+    await pinned.authorize({
+      redirectUrl: new URL("http://127.0.0.1:4043/oauth/callback"),
+      onRedirect: vi.fn(async () => undefined),
+      waitForCode: vi.fn(async () => "code"),
+    });
+    expect(seenClientInfo).toEqual({
+      client_id: "google-cid",
+      client_secret: "google-csecret",
+    });
+    expect(writes.at(-1)?.clientInformation).toBeUndefined();
+    expect(writes.at(-1)?.tokens?.access_token).toBe("google-access");
+  });
 });

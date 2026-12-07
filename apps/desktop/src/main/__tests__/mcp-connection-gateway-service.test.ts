@@ -6,6 +6,8 @@ import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
+import { McpRemoteSecretVault } from "../mcp-connections/mcp-remote-secret-vault";
+import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connections";
 import { pwrSuiteInstall, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import * as appState from "../state/app-state";
@@ -1574,5 +1576,139 @@ describe("McpConnectionGatewayService", () => {
     ).rejects.toThrow("Invalid MCP connection tool approval request.");
     expect(registry.get(connection.id)?.toolApproval).toBe("prompt");
     expect(closeConnectionSessions).not.toHaveBeenCalled();
+  });
+
+  it("stores remote secret headers in McpRemoteSecretVault and strips remote auth metadata for federation peers", async () => {
+    let storedBlob: string | undefined;
+    const remoteSecrets = new McpRemoteSecretVault({
+      settings: {
+        resolveMcpRemoteConnectionSecrets: async () => storedBlob,
+        saveMcpRemoteConnectionSecrets: async (value) => { storedBlob = value; },
+        clearMcpRemoteConnectionSecrets: async () => { storedBlob = undefined; },
+      },
+    });
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      sandboxer: sandboxerStub(),
+      registry,
+      settings: createSettings(),
+      remoteSecrets,
+      leaseManager: null,
+    });
+    services.push(service);
+
+    const created = await service.createConnection({
+      displayName: "Acme API",
+      serverUrl: "https://mcp.acme.example/mcp",
+      authMode: "none",
+      headers: [
+        { name: "Authorization", value: "Bearer top-secret-key", secret: true },
+        { name: "X-Tenant", value: "${TENANT:-default}", secret: false },
+      ],
+    });
+    expect(created).toMatchObject({
+      authMode: "none",
+      configured: true,
+      state: "ready",
+      headers: [
+        { name: "X-Tenant", secret: false, value: "${TENANT:-default}" },
+        { name: "Authorization", secret: true },
+      ],
+    });
+    expect(JSON.stringify(created)).not.toContain("top-secret-key");
+    const vaultEntry = await remoteSecrets.read(created.id);
+    expect(vaultEntry.headers?.Authorization).toBe("Bearer top-secret-key");
+
+    // Federation peer projection strips headers, oauthClient, and pendingAuthorization.
+    const peerCopy = mcpConnectionsForPeer([
+      {
+        ...created,
+        oauthClient: { clientId: "cid", hasClientSecret: true },
+        pendingAuthorization: {
+          authorizationUrl: "https://auth.example/authorize",
+          redirectUrl: "http://127.0.0.1:4000/oauth/callback",
+          startedAt: 1,
+        },
+      },
+    ]);
+    expect(peerCopy[0]?.headers).toBeUndefined();
+    expect(peerCopy[0]?.oauthClient).toBeUndefined();
+    expect(peerCopy[0]?.pendingAuthorization).toBeUndefined();
+
+    // Removing the connection cleans up the remote secret vault slot.
+    await service.removeConnection(created.id);
+    expect(storedBlob).toBeUndefined();
+  });
+
+  it("completes an in-flight OAuth authorization via paste-back callback without aborting on typos", async () => {
+    const registry = temporaryRegistry();
+    const connection = registry.create({
+      displayName: "Remote OAuth",
+      serverUrl: "https://mcp.remote.example/mcp",
+    });
+    const openExternal = vi.fn(async () => undefined);
+    const service = new McpConnectionGatewayService({
+      sandboxer: sandboxerStub(),
+      registry,
+      settings: createSettings(),
+      openExternal,
+      leaseManager: null,
+    });
+    services.push(service);
+
+    let capturedState = "";
+    let capturedRedirect!: URL;
+    let receivedCode: string | undefined;
+    let authorized = false;
+    const stubCoordinator = {
+      abandonAuthorization: vi.fn(),
+      configured: async () => authorized,
+      state: "ready" as const,
+      authorize: async (params: {
+        redirectUrl: URL;
+        state?: string;
+        onRedirect: (url: URL) => Promise<void>;
+        waitForCode: () => Promise<string>;
+      }) => {
+        capturedState = params.state ?? "";
+        capturedRedirect = params.redirectUrl;
+        await params.onRedirect(new URL(`https://auth.remote.example/authorize?state=${capturedState}`));
+        receivedCode = await params.waitForCode();
+        authorized = true;
+      },
+    };
+    Object.assign(service, { coordinatorFor: () => stubCoordinator });
+
+    // Start without opening local browser (headless / remote paste-back path).
+    const inFlight = service.authorizeConnection(connection.id, { openBrowser: false });
+    await vi.waitFor(() => expect(capturedState).not.toBe(""));
+    expect(openExternal).not.toHaveBeenCalled();
+
+    // Status exposes pendingAuthorization for Open sign-in page / Copy link.
+    const listDuring = await service.listConnections();
+    const pendingRow = listDuring.find((item) => item.id === connection.id);
+    expect(pendingRow?.pendingAuthorization?.authorizationUrl).toContain("auth.remote.example/authorize");
+    expect(pendingRow?.pendingAuthorization?.redirectUrl).toBe(capturedRedirect.href);
+
+    // A bad paste throws a validation error WITHOUT killing the pending attempt.
+    await expect(
+      service.submitAuthorizationCallback({
+        connectionId: connection.id,
+        callbackUrl: `${capturedRedirect.href}?code=xyz&state=wrong-state`,
+      }),
+    ).rejects.toThrow(/doesn't match/i);
+
+    // Pasting the valid callback URL completes both submitAuthorizationCallback and authorizeConnection.
+    const validCallback = `${capturedRedirect.href}?code=good-code-42&state=${capturedState}`;
+    const [submittedStatus, authorizeStatus] = await Promise.all([
+      service.submitAuthorizationCallback({
+        connectionId: connection.id,
+        callbackUrl: validCallback,
+      }),
+      inFlight,
+    ]);
+    expect(receivedCode).toBe("good-code-42");
+    expect(submittedStatus.configured).toBe(true);
+    expect(authorizeStatus.configured).toBe(true);
   });
 });

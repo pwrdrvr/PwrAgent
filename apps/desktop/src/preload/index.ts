@@ -417,6 +417,10 @@ import type {
   AuthorizeMcpConnectionRequest,
   CancelMcpConnectionAuthorizationRequest,
   AuthorizeMcpConnectionResponse,
+  SubmitMcpAuthorizationCallbackRequest,
+  SubmitMcpAuthorizationCallbackResponse,
+  ResolveMcpConnectionIconsRequest,
+  ResolveMcpConnectionIconsResponse,
   CreateMcpConnectionRequest,
   CreateMcpConnectionResponse,
   UpdateMcpConnectionRequest,
@@ -1323,6 +1327,7 @@ import {
   MCP_CONNECTION_SET_BOAT_CLEANUP_ON_PR_CLOSE_CHANNEL,
   MCP_CONNECTION_SET_BOAT_SANDBOX_POLICY_CHANNEL,
   MCP_CONNECTION_AUTHORIZE_CHANNEL,
+  MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL,
   MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL,
   MCP_CONNECTION_CREATE_CHANNEL,
   MCP_CONNECTION_DISCONNECT_CHANNEL,
@@ -1344,6 +1349,7 @@ import {
   MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL,
   MCP_CONNECTION_UPDATE_CHANNEL,
   MCP_CONNECTION_PROBE_CHANNEL,
+  MCP_CONNECTION_RESOLVE_ICONS_CHANNEL,
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
@@ -1754,6 +1760,10 @@ const desktopApi = Object.freeze({
     request: AuthorizeMcpConnectionRequest,
   ): Promise<AuthorizeMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_AUTHORIZE_CHANNEL, request),
+  submitMcpAuthorizationCallback: async (
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ): Promise<SubmitMcpAuthorizationCallbackResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL, request),
   cancelMcpConnectionAuthorization: async (
     request: CancelMcpConnectionAuthorizationRequest,
   ): Promise<MutateMcpConnectionResponse> =>
@@ -1774,6 +1784,10 @@ const desktopApi = Object.freeze({
     request: ProbeMcpConnectionRequest,
   ): Promise<ProbeMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_PROBE_CHANNEL, request),
+  resolveMcpConnectionIcons: async (
+    request: ResolveMcpConnectionIconsRequest = {},
+  ): Promise<ResolveMcpConnectionIconsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_RESOLVE_ICONS_CHANNEL, request),
   testMcpStdioConnection: async (
     request: TestMcpStdioConnectionRequest,
   ): Promise<TestMcpStdioConnectionResponse> =>

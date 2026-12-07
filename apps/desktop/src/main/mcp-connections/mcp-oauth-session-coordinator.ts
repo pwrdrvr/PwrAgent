@@ -18,6 +18,18 @@ import {
   McpCredentialVault,
   type McpOAuthCredential,
 } from "./mcp-credential-vault";
+import {
+  applyProviderAuthorizationParams,
+  isConfiguredIssuerAllowed,
+  isTokenEndpointTrusted,
+} from "./mcp-oauth-client-policy";
+
+export type McpConfiguredOAuthClient = {
+  clientId: string;
+  clientSecret?: string;
+  issuer?: string;
+  tokenEndpoint?: string;
+};
 
 export class McpReauthorizationRequiredError extends Error {
   constructor(message = "This MCP connection needs to be reauthorized.") {
@@ -30,6 +42,7 @@ export type McpOAuthSessionCoordinatorOptions = {
   connectionId: string;
   serverUrl: URL;
   scope?: string;
+  oauthClient?: McpConfiguredOAuthClient;
   vault?: McpCredentialVault;
   fetchFn?: FetchLike;
   authFn?: typeof auth;
@@ -50,6 +63,7 @@ export class McpOAuthSessionCoordinator {
   private readonly connectionId: string;
   private readonly serverUrl: URL;
   private readonly scope?: string;
+  private readonly oauthClient?: McpConfiguredOAuthClient;
   private readonly vault: McpCredentialVault;
   private readonly fetchFn: FetchLike;
   private readonly authFn: typeof auth;
@@ -57,6 +71,13 @@ export class McpOAuthSessionCoordinator {
   private readonly onCredentialRejected?: () => Promise<void>;
   private readonly onStateChange?: McpOAuthSessionCoordinatorOptions["onStateChange"];
   private credential?: McpOAuthCredential;
+  /**
+   * Rotated refresh grant held in memory when a vault write transiently fails
+   * after the upstream issuer has already retired the old refresh token.
+   * Flushed best-effort on subsequent reads so a transient keychain error
+   * never forces a sign-out.
+   */
+  private unsavedCredential?: { credential: McpOAuthCredential; epoch: number };
   private loaded = false;
   private generation = 0;
   /**
@@ -95,6 +116,7 @@ export class McpOAuthSessionCoordinator {
     this.connectionId = options.connectionId;
     this.serverUrl = options.serverUrl;
     this.scope = options.scope;
+    this.oauthClient = options.oauthClient;
     this.vault = options.vault ?? new McpCredentialVault();
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.authFn = options.authFn
@@ -204,12 +226,21 @@ export class McpOAuthSessionCoordinator {
         throw new Error(detail, { cause: error });
       }
     }
+    if (this.oauthClient) {
+      this.assertDiscoveryTrustedForConfiguredClient(working.discoveryState);
+    }
     const authorizationScope = this.authorizationScope(working);
     const provider = new CoordinatedOAuthProvider({
       callbackUrl: params.redirectUrl,
       credential: working,
+      configuredClient: this.oauthClient,
       authorizationState:
         params.state ?? randomBytes(24).toString("base64url"),
+      onDiscoveryState: (state) => {
+        if (this.oauthClient) {
+          this.assertDiscoveryTrustedForConfiguredClient(state);
+        }
+      },
       onRedirect: async (url) => {
         assertCurrent();
         await params.onRedirect(url);
@@ -272,6 +303,7 @@ export class McpOAuthSessionCoordinator {
   }
 
   async disconnect(): Promise<void> {
+    this.unsavedCredential = undefined;
     await this.vault.delete(this.connectionId);
     this.credential = undefined;
     this.loaded = true;
@@ -356,6 +388,7 @@ export class McpOAuthSessionCoordinator {
     ) {
       return false;
     }
+    this.unsavedCredential = undefined;
     this.credential = undefined;
     this.generation += 1;
     this.revocationEpoch += 1;
@@ -406,6 +439,9 @@ export class McpOAuthSessionCoordinator {
         "The MCP authorization did not include a refresh token.",
       );
     }
+    if (this.oauthClient) {
+      this.assertDiscoveryTrustedForConfiguredClient(current.discoveryState);
+    }
     this.setState("refreshing");
     const epoch = this.revocationEpoch;
     const provider = new CoordinatedOAuthProvider({
@@ -413,13 +449,14 @@ export class McpOAuthSessionCoordinator {
         current.redirectUrl ?? "http://127.0.0.1/oauth/callback",
       ),
       credential: current,
+      configuredClient: this.oauthClient,
       authorizationState: randomBytes(24).toString("base64url"),
       onRedirect: async () => {
         throw new McpReauthorizationRequiredError();
       },
       onCommit: async (credential) => {
         discovery.remaining();
-        await this.commitCredential(credential, epoch);
+        await this.commitCredential(credential, epoch, { allowInMemoryFallback: true });
       },
       retainRefreshToken: true,
     });
@@ -514,13 +551,43 @@ export class McpOAuthSessionCoordinator {
   }
 
   private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return;
+    if (this.loaded) {
+      await this.flushUnsavedCredential();
+      return;
+    }
     if (!this.loadPromise) {
       this.loadPromise = this.loadNow().finally(() => {
         this.loadPromise = undefined;
       });
     }
     await this.loadPromise;
+  }
+
+  private async flushUnsavedCredential(): Promise<void> {
+    const pending = this.unsavedCredential;
+    if (!pending) return;
+    if (pending.epoch !== this.revocationEpoch) {
+      this.unsavedCredential = undefined;
+      return;
+    }
+    try {
+      await this.vault.write(this.connectionId, pending.credential);
+    } catch {
+      return;
+    }
+    if (pending.epoch !== this.revocationEpoch) {
+      await this.vault.delete(this.connectionId).catch(() => undefined);
+      this.unsavedCredential = undefined;
+      return;
+    }
+    if (this.unsavedCredential === pending) {
+      this.unsavedCredential = undefined;
+      this.credential = structuredClone(pending.credential);
+      this.generation += 1;
+      if (this.runtimeState === "temporarily_unavailable" && this.credential.tokens?.access_token) {
+        this.setState("ready");
+      }
+    }
   }
 
   private async loadNow(): Promise<void> {
@@ -538,9 +605,30 @@ export class McpOAuthSessionCoordinator {
   private async commitCredential(
     credential: McpOAuthCredential,
     expectedEpoch: number,
+    options: { allowInMemoryFallback?: boolean } = {},
   ): Promise<void> {
     if (this.revocationEpoch !== expectedEpoch) return;
-    await this.vault.write(this.connectionId, credential);
+    try {
+      await this.vault.write(this.connectionId, credential);
+    } catch (error) {
+      // When a refresh rotated the refresh token, the upstream issuer has
+      // already retired the previous one. Keep the rotated grant in memory
+      // for best-effort flush once durable storage recovers, while still
+      // surfacing the storage error so callers never treat an unpersisted
+      // write as durable.
+      if (
+        options.allowInMemoryFallback
+        && this.revocationEpoch === expectedEpoch
+        && credential.tokens?.refresh_token
+        && credential.tokens.refresh_token !== this.credential?.tokens?.refresh_token
+      ) {
+        this.unsavedCredential = {
+          credential: structuredClone(credential),
+          epoch: expectedEpoch,
+        };
+      }
+      throw error;
+    }
     if (this.revocationEpoch !== expectedEpoch) {
       // The revocation landed while this write was in flight. Undo it: for a
       // removed connection the coordinator is already gone from the map, so
@@ -550,8 +638,34 @@ export class McpOAuthSessionCoordinator {
       await this.vault.delete(this.connectionId).catch(() => undefined);
       return;
     }
+    this.unsavedCredential = undefined;
     this.credential = structuredClone(credential);
     this.generation += 1;
+  }
+
+  private assertDiscoveryTrustedForConfiguredClient(
+    discovery: OAuthDiscoveryState | undefined,
+  ): void {
+    const client = this.oauthClient;
+    if (!client) return;
+    const hasSecret = Boolean(client.clientSecret);
+    const metadata = discovery?.authorizationServerMetadata;
+    const issuer = metadata?.issuer ?? discovery?.authorizationServerUrl;
+    if (issuer && !isConfiguredIssuerAllowed(this.serverUrl.href, client, issuer, hasSecret)) {
+      throw new Error(
+        "This server redirects OAuth sign-in to a different origin than its URL. Pin its OAuth issuer in Custom OAuth client settings before sending a client secret.",
+      );
+    }
+    const tokenEndpoint = metadata?.token_endpoint;
+    if (
+      issuer
+      && tokenEndpoint
+      && !isTokenEndpointTrusted(client, issuer, tokenEndpoint, hasSecret)
+    ) {
+      throw new Error(
+        "This server's OAuth token endpoint is on a different origin than its issuer. Pin its OAuth token endpoint in Custom OAuth client settings before sending a client secret.",
+      );
+    }
   }
 
   private authorizationScope(credential: McpOAuthCredential): string | undefined {
@@ -584,7 +698,9 @@ export class McpOAuthSessionCoordinator {
 type CoordinatedOAuthProviderOptions = {
   callbackUrl: URL;
   credential: McpOAuthCredential;
+  configuredClient?: McpConfiguredOAuthClient;
   authorizationState: string;
+  onDiscoveryState?: (state: OAuthDiscoveryState) => void;
   onRedirect: (url: URL) => Promise<void>;
   onCommit: (credential: McpOAuthCredential) => Promise<void>;
   retainRefreshToken: boolean;
@@ -616,12 +732,25 @@ class CoordinatedOAuthProvider implements OAuthClientProvider {
   }
 
   clientInformation(): OAuthClientInformationMixed | undefined {
+    const configured = this.options.configuredClient;
+    if (configured) {
+      return {
+        client_id: configured.clientId,
+        ...(configured.clientSecret ? { client_secret: configured.clientSecret } : {}),
+      };
+    }
     return this.credential.clientInformation;
   }
 
   async saveClientInformation(
     clientInformation: OAuthClientInformationMixed,
   ): Promise<void> {
+    if (this.options.configuredClient) {
+      // Keep the configured client secret solely in `McpRemoteSecretVault`.
+      this.credential.clientInformation = { client_id: this.options.configuredClient.clientId };
+      await this.persistIfAuthorized();
+      return;
+    }
     this.credential.clientInformation = clientInformation;
     await this.persistIfAuthorized();
   }
@@ -645,7 +774,7 @@ class CoordinatedOAuthProvider implements OAuthClientProvider {
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
-    await this.options.onRedirect(authorizationUrl);
+    await this.options.onRedirect(applyProviderAuthorizationParams(authorizationUrl));
   }
 
   async saveCodeVerifier(codeVerifier: string): Promise<void> {
@@ -661,6 +790,7 @@ class CoordinatedOAuthProvider implements OAuthClientProvider {
   }
 
   async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
+    this.options.onDiscoveryState?.(state);
     this.credential.discoveryState = state;
     await this.persistIfAuthorized();
   }

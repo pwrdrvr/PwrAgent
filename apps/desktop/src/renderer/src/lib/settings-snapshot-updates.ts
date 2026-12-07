@@ -148,6 +148,7 @@ function secretSnapshotPath(
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "mcpStdioConnectionSecrets":
+    case "mcpRemoteConnectionSecrets":
     case "codexModelProviderKeys":
       return undefined;
   }

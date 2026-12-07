@@ -386,26 +386,25 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     const dialog = screen.getByRole("dialog", { name: "Custom server" });
     const pasteBox = within(dialog).getByLabelText("Quick paste");
 
-    // Single remote paste with static HTTP header must NOT say "routed to encrypted vault"
+    // Single remote paste with static HTTP secret header routes secret to encrypted vault
     pasteInto(pasteBox, "https://mcp.example.com/mcp\nAuthorization: Bearer static-tok-123456");
-    expect(within(dialog).getByRole("status")).not.toHaveTextContent(/routed to encrypted vault/i);
-    expect(within(dialog).getByRole("status")).toHaveTextContent(/do not send static HTTP headers/i);
+    expect(within(dialog).getByRole("status")).toHaveTextContent(/1 header.*1 secret field routed to encrypted vault/i);
 
-    // Multi-server paste: warned remote server is unchecked and renders its warning; ready server is selected
+    // Multi-server paste: placeholder remote server is unchecked; ready stdio server is selected
     fireEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
     pasteInto(
       pasteBox,
       JSON.stringify({
         mcpServers: {
           fetch: { command: "uvx", args: ["mcp-server-fetch"] },
-          authed: { url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer tok-123456" } },
+          authed: { url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer YOUR_API_KEY" } },
         },
       }),
     );
 
     const multiRegion = within(dialog).getByRole("region", { name: "Parsed MCP servers" });
-    expect(within(multiRegion).getByText(/do not send static HTTP headers/i)).toBeInTheDocument();
-    expect(within(multiRegion).queryByText(/secret · vault/i)).not.toBeInTheDocument();
+    expect(within(multiRegion).getByText("Placeholder value")).toBeInTheDocument();
+    expect(within(multiRegion).getByText(/1 secret · vault/i)).toBeInTheDocument();
     expect(within(multiRegion).getByRole("button", { name: "Add selected (1)" })).toBeInTheDocument();
 
     // While batch add is in flight, dialog Close button is disabled via connectionPending

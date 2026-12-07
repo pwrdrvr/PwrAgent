@@ -17,6 +17,7 @@ import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { PluginsSettings as PluginsSettingsComponent } from "../PluginsSettings";
+import { hasFlaggedRemoteHeaders, inspectRemoteHeaderRow } from "../RemoteConnectionFields";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 
@@ -2387,5 +2388,50 @@ describe("PluginsSettings GitHub connection", () => {
       github: expect.objectContaining({ account: "token", token: "ghp_pasted" }),
     });
     expect(desktopApi.createMcpConnection).not.toHaveBeenCalled();
+  });
+});
+
+describe("inspectRemoteHeaderRow", () => {
+  it("recognizes valid ${ENV_VAR} header references without flagging them as doc placeholders", () => {
+    const rows = [
+      { key: "h1", name: "X-Tenant", value: "${ACME_TENANT:-default}", secret: false, stored: false },
+      { key: "h2", name: "Authorization", value: "Bearer ${ACME_API_KEY}", secret: false, stored: false },
+      { key: "h3", name: "X-Org", value: "${env:ACME_ORG}", secret: false, stored: false },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_TENANT",
+      defaultValue: "default",
+    });
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_API_KEY",
+    });
+    expect(inspectRemoteHeaderRow(rows[2]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_ORG",
+    });
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(false);
+  });
+
+  it("still flags doc placeholder tokens and placeholder env var names", () => {
+    const rows = [
+      { key: "p1", name: "Authorization", value: "Bearer ${YOUR_API_KEY}", secret: true, stored: false },
+      { key: "p2", name: "X-Tenant", value: "${ACME_TENANT:-<YOUR_TENANT>}", secret: false, stored: false },
+      { key: "p3", name: "X-Api-Key", value: "<YOUR_TOKEN>", secret: true, stored: false },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: true,
+    });
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: false,
+    });
+    expect(inspectRemoteHeaderRow(rows[2]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: false,
+    });
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(true);
   });
 });

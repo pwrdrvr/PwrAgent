@@ -15,10 +15,13 @@ import {
   type SandboxerTransport,
   isBuiltInMcpConnectionId,
   isMcpConnectionToolApproval,
+  isValidMcpHttpHeaderName,
   MCP_STDIO_ENV_NAME_PATTERN,
   type McpConnectionProjectToolApproval,
   type McpConnectionRecord,
   type McpConnectionToolApproval,
+  type McpHttpHeaderEntry,
+  type McpOAuthClientConfig,
   type McpStdioLaunch,
   upsertMcpConnectionProjectToolApproval,
 } from "@pwragent/shared/contracts/mcp-connections";
@@ -543,6 +546,9 @@ export class McpConnectionRegistry {
   create(input: {
     displayName: string;
     serverUrl: string;
+    authMode?: "oauth" | "none";
+    headers?: McpHttpHeaderEntry[];
+    oauthClient?: McpOAuthClientConfig;
   }): McpConnectionRecord {
     const displayName = normalizeDisplayName(input.displayName);
     const serverUrl = normalizeMcpServerUrl(input.serverUrl);
@@ -567,12 +573,20 @@ export class McpConnectionRegistry {
     }
     const id = this.uniqueId(displayName, current);
     const now = this.now();
+    const ipc = isMcpIpcUrl(serverUrl);
+    const authMode = ipc ? "none" : (input.authMode ?? "oauth");
+    const headers = !ipc && input.headers?.length ? cloneHttpHeaders(input.headers) : undefined;
+    const oauthClient = !ipc && authMode === "oauth" && input.oauthClient
+      ? cloneOAuthClient(input.oauthClient)
+      : undefined;
     const connection: McpConnectionRecord = {
       id,
       displayName,
       serverUrl,
-      authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
+      authMode,
       kind: "remote",
+      ...(headers ? { headers } : {}),
+      ...(oauthClient ? { oauthClient } : {}),
       enabled: true,
       selectForNewThreads: false,
       toolApproval: "auto",
@@ -596,9 +610,19 @@ export class McpConnectionRegistry {
     connectionId: string;
     displayName?: string;
     serverUrl?: string;
+    authMode?: "oauth" | "none";
+    headers?: McpHttpHeaderEntry[];
+    oauthClient?: McpOAuthClientConfig | null;
     launch?: McpStdioLaunch;
     github?: GithubMcpSettings;
-  }): { connection: McpConnectionRecord; serverUrlChanged: boolean; launchChanged: boolean } {
+  }): {
+    connection: McpConnectionRecord;
+    serverUrlChanged: boolean;
+    launchChanged: boolean;
+    headersChanged?: boolean;
+    oauthClientChanged?: boolean;
+    authModeChanged?: boolean;
+  } {
     if (isBuiltInMcpConnectionId(input.connectionId)) {
       throw new Error("Built-in MCP connections cannot be edited.");
     }
@@ -665,17 +689,61 @@ export class McpConnectionRegistry {
         ? target.serverUrl
         : normalizeMcpServerUrl(input.serverUrl);
     const serverUrlChanged = serverUrl !== target.serverUrl;
-    const autoReauthorize = !serverUrlChanged && !isMcpIpcUrl(serverUrl)
+    const ipc = isMcpIpcUrl(serverUrl);
+    const nextAuthMode: "oauth" | "none" = ipc
+      ? "none"
+      : input.authMode !== undefined
+        ? input.authMode
+        : target.authMode === "none" && !isMcpIpcUrl(target.serverUrl)
+          ? "none"
+          : "oauth";
+    const authModeChanged = nextAuthMode !== target.authMode;
+    const nextHeaders = ipc
+      ? undefined
+      : input.headers !== undefined
+        ? (input.headers.length > 0 ? cloneHttpHeaders(input.headers) : undefined)
+        : target.headers;
+    const headersChanged = JSON.stringify(nextHeaders ?? []) !== JSON.stringify(target.headers ?? []);
+    const nextOAuthClient = ipc || nextAuthMode !== "oauth"
+      ? undefined
+      : input.oauthClient === null
+        ? undefined
+        : input.oauthClient !== undefined
+          ? cloneOAuthClient(input.oauthClient)
+          : target.oauthClient;
+    const oauthClientChanged = JSON.stringify(nextOAuthClient ?? null) !== JSON.stringify(target.oauthClient ?? null);
+    const autoReauthorize = !serverUrlChanged && !ipc && nextAuthMode === "oauth"
       && (input.autoReauthorize ?? target.autoReauthorize) === true;
-    if (displayName === target.displayName && !serverUrlChanged && autoReauthorize === Boolean(target.autoReauthorize)) {
-      return { connection: target, serverUrlChanged: false, launchChanged: false };
+    if (
+      displayName === target.displayName
+      && !serverUrlChanged
+      && !authModeChanged
+      && !headersChanged
+      && !oauthClientChanged
+      && autoReauthorize === Boolean(target.autoReauthorize)
+    ) {
+      return {
+        connection: target,
+        serverUrlChanged: false,
+        launchChanged: false,
+        headersChanged: false,
+        oauthClientChanged: false,
+        authModeChanged: false,
+      };
     }
+    const {
+      headers: _oldHeaders,
+      oauthClient: _oldOAuthClient,
+      ...restTarget
+    } = target;
     const updated: McpConnectionRecord = {
-      ...target,
+      ...restTarget,
       autoReauthorize,
       displayName,
       serverUrl,
-      authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
+      authMode: nextAuthMode,
+      ...(nextHeaders ? { headers: nextHeaders } : {}),
+      ...(nextOAuthClient ? { oauthClient: nextOAuthClient } : {}),
       updatedAt: this.now(),
     };
     this.writeStoredConnections(
@@ -683,7 +751,14 @@ export class McpConnectionRegistry {
         connection.id === input.connectionId ? updated : connection,
       ),
     );
-    return { connection: updated, serverUrlChanged, launchChanged: false };
+    return {
+      connection: updated,
+      serverUrlChanged,
+      launchChanged: false,
+      headersChanged,
+      oauthClientChanged,
+      authModeChanged,
+    };
   }
 
   remove(connectionId: string): boolean {
@@ -782,6 +857,20 @@ export class McpConnectionRegistry {
       if (next.kind === "github") {
         if (!next.github?.command) delete merged.command;
         if (!next.github?.readOnly) delete merged.read_only;
+      }
+      if (next.kind === "remote") {
+        if (!next.headers?.some((entry) => !entry.secret)) delete merged.headers;
+        if (!next.headers?.some((entry) => entry.secret)) delete merged.secret_headers;
+        if (!next.oauthClient) {
+          delete merged.oauth_client_id;
+          delete merged.oauth_client_secret;
+          delete merged.oauth_issuer;
+          delete merged.oauth_token_endpoint;
+        } else {
+          if (!next.oauthClient.hasClientSecret) delete merged.oauth_client_secret;
+          if (!next.oauthClient.issuer) delete merged.oauth_issuer;
+          if (!next.oauthClient.tokenEndpoint) delete merged.oauth_token_endpoint;
+        }
       }
       rows.push(merged);
     }
@@ -1133,12 +1222,21 @@ function connectionToRow(
 ): Record<string, TomlEditScalar | string[]> {
   if (connection.kind === "stdio") return stdioConnectionToRow(connection);
   if (connection.kind === "github") return githubConnectionToRow(connection);
+  const plainHeaders = (connection.headers ?? []).filter((entry) => !entry.secret);
+  const secretHeaders = (connection.headers ?? []).filter((entry) => entry.secret);
+  const oauth = connection.oauthClient;
   return {
     id: connection.id,
     display_name: connection.displayName,
     server_url: connection.serverUrl,
     ...(connection.autoReauthorize ? { auto_reauthorize_url: connection.serverUrl } : {}),
     auth_mode: connection.authMode,
+    ...(plainHeaders.length ? { headers: plainHeaders.map((entry) => `${entry.name}=${entry.value ?? ""}`) } : {}),
+    ...(secretHeaders.length ? { secret_headers: secretHeaders.map((entry) => entry.name) } : {}),
+    ...(oauth ? { oauth_client_id: oauth.clientId } : {}),
+    ...(oauth?.hasClientSecret ? { oauth_client_secret: true } : {}),
+    ...(oauth?.issuer ? { oauth_issuer: oauth.issuer } : {}),
+    ...(oauth?.tokenEndpoint ? { oauth_token_endpoint: oauth.tokenEndpoint } : {}),
     enabled: connection.enabled,
     ...(connection.selectForNewThreads ? { select_for_new_threads: true } : {}),
     ...(readToolApproval(connection.toolApproval) === "auto"
@@ -1200,13 +1298,24 @@ function connectionFromRow(
     return undefined;
   }
   try {
+    const normalizedUrl = normalizeMcpServerUrl(serverUrl);
+    const ipc = isMcpIpcUrl(normalizedUrl);
+    const authMode: "oauth" | "none" = ipc
+      ? "none"
+      : row.auth_mode === "none"
+        ? "none"
+        : "oauth";
+    const headers = ipc ? undefined : remoteHeadersFromRow(row);
+    const oauthClient = ipc || authMode !== "oauth" ? undefined : remoteOAuthClientFromRow(row);
     return {
       id,
       displayName,
-      serverUrl: normalizeMcpServerUrl(serverUrl),
-      ...(row.auto_reauthorize_url === normalizeMcpServerUrl(serverUrl) && !isMcpIpcUrl(serverUrl) ? { autoReauthorize: true } : {}),
-      authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
+      serverUrl: normalizedUrl,
+      ...(row.auto_reauthorize_url === normalizedUrl && !ipc && authMode === "oauth" ? { autoReauthorize: true } : {}),
+      authMode,
       kind: "remote",
+      ...(headers?.length ? { headers } : {}),
+      ...(oauthClient ? { oauthClient } : {}),
       enabled: row.enabled !== false,
       // Opt-in: a row written before this key existed, or by hand without it,
       // must not start handing a server to every new thread.
@@ -1218,6 +1327,73 @@ function connectionFromRow(
   } catch {
     return undefined;
   }
+}
+
+function cloneHttpHeaders(headers: readonly McpHttpHeaderEntry[]): McpHttpHeaderEntry[] {
+  return [
+    ...headers
+      .filter((entry) => !entry.secret)
+      .map((entry) => ({ name: entry.name, secret: false as const, value: entry.value ?? "" })),
+    ...headers
+      .filter((entry) => entry.secret)
+      .map((entry) => ({ name: entry.name, secret: true as const })),
+  ];
+}
+
+function cloneOAuthClient(oauth: McpOAuthClientConfig): McpOAuthClientConfig {
+  return {
+    clientId: oauth.clientId,
+    ...(oauth.hasClientSecret ? { hasClientSecret: true } : {}),
+    ...(oauth.issuer ? { issuer: oauth.issuer } : {}),
+    ...(oauth.tokenEndpoint ? { tokenEndpoint: oauth.tokenEndpoint } : {}),
+  };
+}
+
+function remoteHeadersFromRow(row: StoredConnectionRow): McpHttpHeaderEntry[] | undefined {
+  const entries: McpHttpHeaderEntry[] = [];
+  const seen = new Set<string>();
+  const plain = row.headers === undefined ? [] : row.headers;
+  if (Array.isArray(plain)) {
+    for (const raw of plain) {
+      if (typeof raw !== "string") continue;
+      const equals = raw.indexOf("=");
+      if (equals <= 0) continue;
+      const name = raw.slice(0, equals).trim();
+      const lower = name.toLowerCase();
+      if (!isValidMcpHttpHeaderName(name) || seen.has(lower)) continue;
+      seen.add(lower);
+      entries.push({ name, secret: false, value: raw.slice(equals + 1) });
+    }
+  }
+  const secret = row.secret_headers === undefined ? [] : row.secret_headers;
+  if (Array.isArray(secret)) {
+    for (const raw of secret) {
+      if (typeof raw !== "string") continue;
+      const name = raw.trim();
+      const lower = name.toLowerCase();
+      if (!isValidMcpHttpHeaderName(name) || seen.has(lower)) continue;
+      seen.add(lower);
+      entries.push({ name, secret: true });
+    }
+  }
+  return entries.length > 0 ? entries : undefined;
+}
+
+function remoteOAuthClientFromRow(row: StoredConnectionRow): McpOAuthClientConfig | undefined {
+  const clientId = typeof row.oauth_client_id === "string" ? row.oauth_client_id.trim() : "";
+  if (!clientId) return undefined;
+  const issuer = typeof row.oauth_issuer === "string" && row.oauth_issuer.trim()
+    ? row.oauth_issuer.trim()
+    : undefined;
+  const tokenEndpoint = typeof row.oauth_token_endpoint === "string" && row.oauth_token_endpoint.trim()
+    ? row.oauth_token_endpoint.trim()
+    : undefined;
+  return {
+    clientId,
+    ...(row.oauth_client_secret === true ? { hasClientSecret: true } : {}),
+    ...(issuer ? { issuer } : {}),
+    ...(tokenEndpoint ? { tokenEndpoint } : {}),
+  };
 }
 
 /** Additive mode key: absence preserves profiles with saved local preferences.
