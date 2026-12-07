@@ -3,7 +3,8 @@ import type {
   FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
   FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
 } from "@pwragent/shared/factory-proof";
-import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { subscribeToAgentEventFrames, subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
 import type {
   UndoThreadPlacementRequest,
   UndoThreadPlacementResponse,
@@ -279,11 +280,7 @@ import {
   isDesktopTextSize,
 } from "@pwragent/shared/contracts/settings";
 import { normalizeNavigationResumeState } from "@pwragent/shared/navigation-resume-state";
-import {
-  createEventSubscriptionMultiplexer,
-} from "./event-subscription-multiplexer";
 import type {
-  AgentEvent,
   ApplyThreadModelMigrationRequest,
   ApplyThreadModelMigrationResponse,
   ReadQueuedTurnRequest,
@@ -1055,6 +1052,7 @@ import {
   AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL,
   AGENT_APPLY_THREAD_MODEL_MIGRATION_CHANNEL,
   AGENT_EVENT_CHANNEL,
+  AGENT_PLAN_STREAM_CHANNEL,
   AGENT_FORK_THREAD_CHANNEL,
   AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL,
   APPEARANCE_CHANGED_EVENT_CHANNEL,
@@ -1663,13 +1661,20 @@ recordStartupProfileRendererEvent("preload-start", {
 
 const isDevelopment = process.env.NODE_ENV !== "production";
 
-const subscribeToAgentEvent = createEventSubscriptionMultiplexer<AgentEvent>(
+const subscribeToAgentEvent = subscribeToDecodedAgentEvents(
   (callback) => {
-    const listener = (_event: Electron.IpcRendererEvent, payload: AgentEvent) =>
-      deliverFileChangeDeltaParts(payload, callback);
+    const generation = crypto.randomUUID();
+    const listener = (_event: Electron.IpcRendererEvent, frame: PlanStreamFrame, sourceGeneration?: string) => {
+      if (sourceGeneration !== undefined && sourceGeneration !== generation) return;
+      callback(frame);
+    };
     ipcRenderer.on(AGENT_EVENT_CHANNEL, listener);
+    void ipcRenderer.invoke(AGENT_PLAN_STREAM_CHANNEL, generation, true)
+      .catch((error) => recordPreloadLog("warn", "Could not enable compact plan delivery", String(error)));
     return () => {
       ipcRenderer.off(AGENT_EVENT_CHANNEL, listener);
+      void ipcRenderer.invoke(AGENT_PLAN_STREAM_CHANNEL, generation, false)
+        .catch((error) => recordPreloadLog("warn", "Could not close compact plan delivery", String(error)));
     };
   },
 );
@@ -4200,6 +4205,7 @@ const desktopApi = Object.freeze({
   getWindowPointerSnapshot: async (): Promise<WindowPointerSnapshot> =>
     await ipcRenderer.invoke(WINDOW_POINTER_SNAPSHOT_CHANNEL),
   onAgentEvent: subscribeToAgentEvent,
+  onAgentEventFrame: subscribeToAgentEventFrames(subscribeToAgentEvent),
   onPrAutoDispatchBudgetChanged: (
     callback: (status: PrAutoDispatchBudgetStatus) => void,
   ): (() => void) => {

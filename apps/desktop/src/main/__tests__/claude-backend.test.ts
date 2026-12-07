@@ -15,6 +15,11 @@ import {
   CLAUDE_SESSION_STILL_PRESENT_MESSAGE, ClaudeBackend, ClaudeTurnActiveError,
   type ClaudeBackendOptions,
 } from "../claude/claude-backend";
+import type { WebContents } from "electron";
+import { subscribeToAgentEventFrames, subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { FederationAccountingStream } from "../federation/federation-event-stream";
+import { deliverRendererAgentEvent, forgetRendererAgentEvents, startRendererPlanStream } from "../shell/renderer-agent-event-delivery";
 import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
 import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
@@ -4923,12 +4928,14 @@ describe("Claude permission bridge", () => {
     });
     await expect(handler("AskUserQuestion", { questions: [{
       question: "Colors?", header: "Colors", multiSelect: true,
-      options: [{ label: "Blue", description: "" }, { label: "Green", description: "" }],
+      options: [{ label: "Blue", description: "", preview: "x".repeat(5000) }, { label: "Green", description: "" }],
     }] }, { signal: new AbortController().signal, toolUseID: "question", requestId: "sdk-request" }))
       .resolves.toMatchObject({ behavior: "allow", updatedInput: { answers: { "Colors?": "Blue, Green" } } });
     expect(request.mock.lastCall![0]).toMatchObject({
       method: "item/tool/requestUserInput",
-      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true }] },
+      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true, options: [
+        { label: "Blue", preview: "x".repeat(4095) + "…" }, { label: "Green" },
+      ] }] },
     });
   });
 });
@@ -5236,6 +5243,173 @@ describe("Claude transcript fidelity", () => {
       "diff --git a/a.ts b/a.ts", "--- a/a.ts", "+++ b/a.ts",
       "@@ -1,1 +1,1 @@", "-x", "+y", "@@ -1,1 +1,1 @@", "-y", "+z",
     ].join("\n"));
+  });
+
+  it("publishes the CLI's successful task results in order, live and on replay", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield call("create", "TaskCreate", { subject: "Proposed name" });
+      yield answer("create", "Acknowledged", { task: { id: "7", subject: "Saved name" } });
+      yield call("failed", "TaskUpdate", { taskId: "7", status: "completed" });
+      yield answer("failed", "Task not found", { success: false, taskId: "7", updatedFields: [] });
+      yield call("update", "TaskUpdate", { taskId: "other", status: "completed" });
+      yield answer("update", "Acknowledged", {
+        success: true, taskId: "7", updatedFields: ["status"], statusChange: { from: "pending", to: "in_progress" },
+      });
+      yield call("missing", "TaskList", {});
+      yield answer("missing", "#9 [completed] Never parse display text");
+      yield call("wrong-shape", "TaskList", {});
+      yield answer("wrong-shape", "Listed", { tasks: [{ id: "3", subject: "Invalid", status: "failed" }] });
+      yield call("rejected", "TaskList", {});
+      yield { type: "user", parent_tool_use_id: null, tool_use_result: { tasks: [] },
+        message: { content: [{ type: "tool_result", tool_use_id: "rejected", is_error: true, content: "Rejected" }] } } as SDKMessage;
+      yield call("list", "TaskList", {});
+      yield answer("list", "Listed", { tasks: [{ id: "3", subject: "Actual list", status: "completed", blockedBy: [] }] });
+      yield call("delete", "TaskUpdate", {});
+      yield answer("delete", "Updated", {
+        success: true, taskId: "3", updatedFields: ["deleted"], statusChange: { from: "completed", to: "deleted" },
+      });
+      yield call("new", "TaskCreate", {});
+      yield answer("new", "Created", { task: { id: "9", subject: "Temporary" } });
+      yield call("clear", "TaskList", {});
+      yield answer("clear", "No tasks", { tasks: [] });
+      yield call("confirm", "TaskList", {});
+      yield answer("confirm", "Still empty", { tasks: [] });
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const plans = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? [notification.params.plan] : []);
+    expect(plans).toEqual([
+      { steps: [{ step: "Saved name", status: "pending" }] },
+      { steps: [{ step: "Saved name", status: "in_progress" }] },
+      { steps: [{ step: "Actual list", status: "completed" }] },
+      { steps: [] },
+      { steps: [{ step: "Temporary", status: "pending" }] },
+      { steps: [] },
+    ]);
+    expect((await f.backend.readThread(threadId)).entries.filter((entry) => entry.type === "plan"))
+      .toMatchObject([{ steps: [] }]);
+  });
+
+  it("bounds cumulative checklist bytes through replay, Federation, IPC and the context bridge", async () => {
+    const count = 40;
+    const stringify = JSON.stringify;
+    let serializedSteps = 0;
+    const serialization = vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+      if (value?.type === "plan" && Array.isArray(value.steps)) serializedSteps += value.steps.length;
+      return stringify(value, ...args);
+    });
+    onTestFinished(() => serialization.mockRestore());
+    const f = await fixture(async function* () {
+      yield init;
+      for (let i = 0; i < count; i++) {
+        yield call(`call-${i}`, "TaskCreate", {});
+        yield answer(`call-${i}`, "Created", { task: { id: String(i), subject: `Task ${i}` } });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const lines = (await readFile(path.join(f.root, `${threadId}.jsonl`), "utf8")).trimEnd().split("\n");
+    const bytes = lines.filter((line) => JSON.parse(line).id === `plan:${turnId}`)
+      .reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+    expect(bytes).toBeLessThan(300 * count);
+    expect(serializedSteps).toBeLessThanOrEqual(count);
+    const steps = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? (notification.params.plan as { steps: object[] }).steps : []);
+    expect(new Set(steps).size).toBe(count);
+    const sender = new FederationAccountingStream();
+    const receiver = new FederationAccountingStream();
+    let wireBytes = 0;
+    let ipcBytes = 0;
+    let bridgeBytes = 0;
+    let sequence = 0;
+    let deliver!: (frame: PlanStreamFrame) => void;
+    const preload = subscribeToDecodedAgentEvents((listener) => {
+      deliver = listener;
+      return () => undefined;
+    });
+    const frames = subscribeToAgentEventFrames(preload);
+    const renderer = subscribeToDecodedAgentEvents((listener) => frames((frame) => {
+      const serialized = JSON.stringify(frame);
+      bridgeBytes += Buffer.byteLength(serialized);
+      listener(JSON.parse(serialized));
+    }));
+    let rendered: AgentEvent | undefined;
+    const unsubscribe = renderer((event) => { rendered = event; });
+    const contents = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      send: (_channel: string, frame: PlanStreamFrame, generation: string) => {
+        expect(generation).toBe("document");
+        ipcBytes += Buffer.byteLength(JSON.stringify([frame, generation]));
+        deliver(structuredClone(frame));
+      },
+    }) as unknown as WebContents;
+    startRendererPlanStream(contents, "document");
+    onTestFinished(() => { unsubscribe(); forgetRendererAgentEvents(contents); });
+    for (const event of f.events.filter(({ notification }) => notification.method === "turn/plan/updated")) {
+      const wire = JSON.stringify(sender.encode(event, { epoch: "tasks", sequence: ++sequence }, true));
+      wireBytes += Buffer.byteLength(wire);
+      const remote = receiver.decode(JSON.parse(wire));
+      expect(remote).toEqual(event);
+      deliverRendererAgentEvent(contents, remote!, true);
+      expect(rendered).toEqual(event);
+    }
+    expect(sequence).toBe(count);
+    expect(wireBytes).toBeLessThan(500 * count);
+    expect(ipcBytes).toBeLessThan(500 * count);
+    expect(bridgeBytes).toBeLessThan(500 * count);
+    const cold = new ClaudeSessionStore(f.root);
+    expect((await cold.entries(threadId)).find((entry) => entry.type === "plan")?.steps)
+      .toEqual(Array.from({ length: count }, (_, i) => ({ step: `Task ${i}`, status: "pending" })));
+  });
+
+  it("resumes checklist IDs from saved history when the next CLI only acknowledges a status", async () => {
+    const f = await fixture(async function* (options) {
+      yield init;
+      if (!options.resume) {
+        yield call("first", "TaskCreate", {});
+        yield answer("first", "Created", { task: { id: "1", subject: "Cross-turn sample" } });
+      } else {
+        yield call("later", "TaskUpdate", {});
+        yield answer("later", "Updated", {
+          success: true, taskId: "1", updatedFields: ["status"], statusChange: { from: "pending", to: "completed" },
+        });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const input = [{ type: "text" as const, text: "Track tasks" }];
+    await f.backend.startTurn({ threadId, input });
+    await f.waitForTurn();
+    await f.backend.close();
+    const reopened = f.openBackend({ ...f.backendOptions, store: new ClaudeSessionStore(f.root) });
+    await reopened.startTurn({ threadId, input });
+    await f.waitForTurn();
+    const plans = (await reopened.readThread(threadId)).entries.filter((entry) => entry.type === "plan");
+    expect(plans.map(({ steps }) => steps)).toEqual([
+      [{ step: "Cross-turn sample", status: "pending" }],
+      [{ step: "Cross-turn sample", status: "completed" }],
+    ]);
+  });
+
+  it("forwards a CLI URL completion with its server-scoped identity", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield { type: "system", subtype: "elicitation_complete", mcp_server_name: "deploy",
+        elicitation_id: "same-id", session_id: init.session_id, uuid: "90f40395-fd0a-4acb-9204-8006b15b73ae" } as SDKMessage;
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Finish sign-in" }] });
+    await f.waitForTurn();
+    expect(f.events.map(({ notification }) => notification)).toContainEqual({
+      method: "mcpServer/elicitation/complete", params: { threadId, serverName: "deploy", elicitationId: "same-id" },
+    });
   });
 
   it("keeps an emptied TodoWrite list as a tool row rather than an empty plan", async () => {

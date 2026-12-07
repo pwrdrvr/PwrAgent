@@ -6,6 +6,7 @@ import type {
   AppServerThreadReviewEntry,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { ClaudeChecklist, isClaudeChecklistPlan, type ClaudeChecklistDelta, type ClaudeChecklistDeltaRecord, type ClaudeChecklistPlan } from "./claude-checklist";
 import { continuesClaudeActivityGroup } from "./claude-activity";
 
 export type ClaudeTruncationRecord = {
@@ -31,10 +32,36 @@ export type ClaudeTurnEndRecord = {
   createdAt: number;
 };
 
-export type ClaudeHistoryLine = AppServerThreadEntry | ClaudeTruncationRecord | ClaudeTruncationUndoRecord | ClaudeTurnEndRecord;
+export type ClaudeHistoryLine = AppServerThreadEntry | ClaudeChecklistDeltaRecord | ClaudeTruncationRecord | ClaudeTruncationUndoRecord | ClaudeTurnEndRecord;
 
 type PageRequest = Pick<AppServerReadThreadRequest, "before" | "includeTurns" | "limit">;
 type RawPage = { entries: AppServerThreadEntry[]; hasOlderEntries: boolean; unresolvedCursor?: boolean };
+
+/** Fold deltas by task ID. Only materialize the full row when a reader requests it. */
+class ReplayChecklist {
+  private tasks?: ClaudeChecklist;
+  private changed = false;
+
+  constructor(private plan: ClaudeChecklistPlan) {}
+
+  get listId(): string {
+    return this.plan.claudeChecklist.listId;
+  }
+
+  apply(change: ClaudeChecklistDelta): void {
+    this.tasks ??= new ClaudeChecklist(this.plan);
+    this.tasks.applyDelta(change);
+    this.changed = true;
+  }
+
+  read(): ClaudeChecklistPlan {
+    if (this.changed && this.tasks) {
+      this.plan = { ...this.plan, ...this.tasks.plan(this.listId) };
+      this.changed = false;
+    }
+    return this.plan;
+  }
+}
 
 /** Indexed view of the PwrAgent transcript, in first-observed entry order. */
 export class ClaudeTranscriptHistory {
@@ -46,6 +73,9 @@ export class ClaudeTranscriptHistory {
   private readonly reviews = new Map<string, AppServerThreadReviewEntry>();
   private readonly pendingReviewIds = new Set<string>();
   private readonly unfinishedReviewsByTurn = new Map<string, Set<string>>();
+  // A TodoWrite can replace the visible plan while native tasks still exist.
+  private readonly checklistByPlan = new Map<string, ReplayChecklist>();
+  private readonly checklistByList = new Map<string, ReplayChecklist>();
   private latestReview: AppServerThreadReviewEntry | undefined;
 
   apply(lines: readonly ClaudeHistoryLine[]): void {
@@ -58,6 +88,10 @@ export class ClaudeTranscriptHistory {
     let reindexTurns = false;
     for (const line of lines) {
       if (line.type === "pwragent_truncation_undo") continue;
+      if (line.type === "pwragent_checklist_delta") {
+        this.checklistByPlan.get(line.id)?.apply(line.change);
+        continue;
+      }
       if (line.type === "pwragent_turn_end") {
         this.turnEnds.set(line.turnId, {
           id: line.turnId, status: line.status,
@@ -74,14 +108,20 @@ export class ClaudeTranscriptHistory {
         if (undone.has(line.id)) continue;
         const start = this.positionById.get(line.beforeEntryId);
         if (start === undefined) continue;
+        let removedChecklist = false;
         while (this.rows.length > start) {
           const entry = this.rows.pop()!;
           this.positionById.delete(entry.id);
+          if (this.checklistByPlan.delete(entry.id)) removedChecklist = true;
           this.removeReview(entry.id);
           const turnId = entry.turn?.id;
           if (turnId && this.firstByTurn.get(turnId) === this.rows.length) {
             this.firstByTurn.delete(turnId);
           }
+        }
+        if (removedChecklist) {
+          this.checklistByList.clear();
+          for (const plan of this.checklistByPlan.values()) this.checklistByList.set(plan.listId, plan);
         }
         if (this.firstUnbound >= start) this.firstUnbound = Infinity;
         continue;
@@ -94,6 +134,11 @@ export class ClaudeTranscriptHistory {
       } else {
         reindexTurns ||= this.rows[index]?.turn?.id !== line.turn?.id;
         this.rows[index] = line;
+      }
+      if (isClaudeChecklistPlan(line)) {
+        const checklist = new ReplayChecklist(line);
+        this.checklistByPlan.set(line.id, checklist);
+        this.checklistByList.set(checklist.listId, checklist);
       }
       this.removeReview(line.id);
       if (line.type === "review") {
@@ -145,8 +190,15 @@ export class ClaudeTranscriptHistory {
     return turn ? { ...row, turn } : row;
   }
 
+  private readRow(row: AppServerThreadEntry): AppServerThreadEntry {
+    if (isClaudeChecklistPlan(row)) {
+      row = this.checklistByPlan.get(row.id)?.read() ?? row;
+    }
+    return this.settle(row);
+  }
+
   entries(): AppServerThreadEntry[] {
-    return this.rows.map((row) => this.settle(row));
+    return this.rows.map((row) => this.readRow(row));
   }
 
   /** O(1) lookup of one settled entry by id (used by targeted reasoning hydration). */
@@ -154,7 +206,11 @@ export class ClaudeTranscriptHistory {
     const index = this.positionById.get(id);
     if (index === undefined) return undefined;
     const row = this.rows[index];
-    return row ? this.settle(row) : undefined;
+    return row ? this.readRow(row) : undefined;
+  }
+
+  checklist(taskListId: string): ClaudeChecklistPlan | undefined {
+    return this.checklistByList.get(taskListId)?.read();
   }
 
   lastReview(excludeId: string): AppServerThreadReviewEntry | undefined {
@@ -210,7 +266,7 @@ export class ClaudeTranscriptHistory {
     const rowAt = (index: number): AppServerThreadEntry => {
       if (index >= this.rows.length) return extra[index - this.rows.length]!;
       const row = this.rows[index]!;
-      return live.get(row.id) ?? this.settle(row);
+      return live.get(row.id) ?? this.readRow(row);
     };
 
     const end = request.before === undefined

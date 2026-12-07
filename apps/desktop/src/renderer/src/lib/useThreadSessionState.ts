@@ -17,6 +17,8 @@ import {
   type ThreadAutoCompactionStatus,
   type ThreadHydrationState,
   type ThreadLiveLifecycleVersion,
+  type PendingRequestResolution,
+  resolvesHydratedRequest,
   type ThreadPendingInteractionState,
 } from "./thread-session-transitions";
 import { useCodexBackgroundTerminals, type BackgroundTerminalView } from "./useCodexBackgroundTerminals";
@@ -64,7 +66,7 @@ import {
   hasReasoningEntryText,
   type CodexReasoningDeltaNotification,
 } from "@pwragent/shared/codex-protocol-items";
-import { normalizeMcpElicitationMode } from "@pwragent/shared/mcp-elicitation-purpose";
+import { matchesMcpElicitationCompletion, normalizeMcpElicitationMode } from "@pwragent/shared/mcp-elicitation-purpose";
 import type { MessagingChannelKind, MessagingConversationKind } from "@pwragent/shared/contracts/messaging";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
@@ -7461,6 +7463,15 @@ export function useThreadSessionState(params: {
     sessionCache.remove(evicted, selectedThreadKeyRef.current);
   }, [retainedRemoteKeysJson, sessionCache]);
 
+  const recordRequestResolution = useCallback((key: string, resolution: PendingRequestResolution) => {
+    const hydration = hydrationsRef.current.get(key);
+    if (hydration?.phase === "loading") (hydration.attempt.resolutions ??= []).push(resolution);
+    const cached = conditionalReadsRef.current.get(key);
+    if (cached && resolvesHydratedRequest(resolution, cached.pendingRequest)) {
+      conditionalReadsRef.current.set(key, { ...cached, pendingRequest: undefined });
+    }
+  }, []);
+
   const updateSession = useCallback(
     (
       targetThreadKey: string,
@@ -7680,7 +7691,7 @@ export function useThreadSessionState(params: {
           throw new Error("Thread owner returned an unchanged page without a matching cached revision.");
         }
         const readRoundTripMs = Math.round(performance.now() - hydrationStartedAt);
-        const response = normalizeResponseImageBoundaryText(fetchedResponse.unchanged
+        let response = normalizeResponseImageBoundaryText(fetchedResponse.unchanged
           ? {
               ...previousResponse!,
               fetchedAt: fetchedResponse.fetchedAt,
@@ -7697,6 +7708,9 @@ export function useThreadSessionState(params: {
         if (!isCurrentHydration(hydrationsRef.current.get(targetThreadKey), attempt)) {
           return;
         }
+        const requestResolvedDuringRead = attempt.resolutions?.some((resolution) =>
+          resolvesHydratedRequest(resolution, response.pendingRequest));
+        if (requestResolvedDuringRead) response = { ...response, pendingRequest: undefined };
         if (response.replayRevision) {
           conditionalReadsRef.current.set(targetThreadKey, response);
         }
@@ -7720,7 +7734,7 @@ export function useThreadSessionState(params: {
               ? applyBufferedStreamingDeltas(rawCurrent, bufferedDeltas)
               : rawCurrent,
           );
-          const lifecycleChangedDuringRead = hydrationLifecycleChanged(
+          const lifecycleChangedDuringRead = requestResolvedDuringRead || hydrationLifecycleChanged(
             attempt,
             liveLifecycleVersionsRef.current.get(targetThreadKey),
             readResponseThreadStatus(response) === "active",
@@ -8800,16 +8814,22 @@ export function useThreadSessionState(params: {
         }
       }
 
-      if (event.notification.method === "thread/status/changed"
+      if (event.notification.method === "serverRequest/resolved" && typeof event.notification.params.requestId === "string") {
+        recordRequestResolution(targetThreadKey, { requestId: event.notification.params.requestId });
+      } else if (event.notification.method === "mcpServer/elicitation/complete" && typeof event.notification.params.elicitationId === "string") {
+        recordRequestResolution(targetThreadKey, {
+          elicitationId: event.notification.params.elicitationId,
+          ...(typeof event.notification.params.serverName === "string" ? { serverName: event.notification.params.serverName } : {}),
+          ...(typeof event.notification.params.requestId === "string" ? { requestId: event.notification.params.requestId } : {}),
+        });
+      } else if (event.notification.method === "thread/status/changed"
         || event.notification.method === "turn/started"
         || event.notification.method === "turn/completed"
         || event.notification.method === "turn/failed"
         || event.notification.method === "turn/cancelled"
         || isApprovalRequestNotification(event.notification)
         || isRequestUserInputNotification(event.notification)
-        || isMcpElicitationNotification(event.notification)
-        || event.notification.method === "serverRequest/resolved"
-        || event.notification.method === "mcpServer/elicitation/complete") {
+        || isMcpElicitationNotification(event.notification)) {
         const previous = liveLifecycleVersionsRef.current.get(targetThreadKey);
         liveLifecycleVersionsRef.current.set(targetThreadKey, {
           revision: (previous?.revision ?? 0) + 1,
@@ -9705,14 +9725,10 @@ export function useThreadSessionState(params: {
         }
 
         if (event.notification.method === "mcpServer/elicitation/complete") {
-          const { elicitationId, requestId } = event.notification.params;
-          const pendingMcpResolved = Boolean(
-            current.pendingMcpInteraction
-            && (
-              current.pendingMcpInteraction.url?.elicitationId === elicitationId
-              || (requestId !== undefined && current.pendingMcpInteraction.requestId === requestId)
-            ),
-          );
+          const pending = current.pendingMcpInteraction;
+          const pendingMcpResolved = pending?.mode === "url" && matchesMcpElicitationCompletion({
+            serverName: pending.serverName, requestId: pending.requestId, elicitationId: pending.url?.elicitationId,
+          }, event.notification.params);
           if (!pendingMcpResolved) {
             return current;
           }
@@ -10868,6 +10884,7 @@ export function useThreadSessionState(params: {
     });
   }, [
     desktopApi,
+    recordRequestResolution,
     schedulePendingDeltaFlush,
     sessionCache,
     takeBufferedStreamingDeltas,
@@ -11401,11 +11418,7 @@ export function useThreadSessionState(params: {
       // The owner acknowledged the response. A peer without event
       // subscriptions may never send serverRequest/resolved, so fence reads
       // that started before this acknowledgment here as well.
-      const previous = liveLifecycleVersionsRef.current.get(threadKey);
-      liveLifecycleVersionsRef.current.set(threadKey, {
-        revision: (previous?.revision ?? 0) + 1,
-        turnRevision: (previous?.turnRevision ?? 0) + 1,
-      });
+      recordRequestResolution(threadKey, { requestId });
       updateSession(threadKey, (current) => ({
         ...current,
         lastTouchedAt: Date.now(),
@@ -11429,7 +11442,7 @@ export function useThreadSessionState(params: {
             : current.pendingStatusText,
       }));
     },
-    [threadKey, updateSession]
+    [recordRequestResolution, threadKey, updateSession]
   );
 
   const updatePendingUserInput = useCallback(

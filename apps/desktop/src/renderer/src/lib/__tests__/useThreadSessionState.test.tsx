@@ -14586,6 +14586,36 @@ describe("useThreadSessionState", () => {
     }
   });
 
+  it.each(["same", "different"])("restores an in-flight URL request according to the completing server: %s", async (server) => {
+    let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+    const deferred = Promise.withResolvers<AppServerReadThreadResponse>();
+    const readThread = vi.fn(() => deferred.promise);
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; }, readThread,
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitFor(() => expect(readThread).toHaveBeenCalled());
+    act(() => {
+      emit({ backend: "codex", notification: { method: "serverRequest/resolved", params: {
+        threadId: "thread-1", requestId: "unrelated",
+      } } });
+      emit({ backend: "codex", notification: { method: "mcpServer/elicitation/complete", params: {
+        threadId: "thread-1", serverName: server, elicitationId: "link",
+      } } });
+    });
+    await act(async () => deferred.resolve({
+      ...readThreadResponse({ entries: [], hasPreviousPage: false }), threadStatus: "active",
+      pendingRequest: { method: "mcpServer/elicitation/request", params: {
+        threadId: "thread-1", turnId: "t", requestId: "r1", serverName: "same",
+        mode: "url", message: "Sign in", url: "https://example.test/", elicitationId: "link",
+      } },
+    }));
+    await waitForThreadHydration(result);
+    expect(result.current.pendingMcpInteraction?.requestId).toBe(server === "same" ? undefined : "r1");
+  });
+
   it("clears a pending URL elicitation when mcpServer/elicitation/complete arrives and preserves cost on contextWindow updates", async () => {
     let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
     const empty = readThreadResponse({ entries: [], hasPreviousPage: false });
@@ -14620,6 +14650,15 @@ describe("useThreadSessionState", () => {
       },
     }));
     expect(result.current.pendingMcpInteraction?.url?.elicitationId).toBe("elicit-oauth-1");
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/complete",
+        params: { threadId: "thread-acp-1", serverName: "another", elicitationId: "elicit-oauth-1" },
+      },
+    }));
+    expect(result.current.pendingMcpInteraction?.requestId).toBe("req-99");
 
     act(() => emit({
       backend: "acp:kimi",

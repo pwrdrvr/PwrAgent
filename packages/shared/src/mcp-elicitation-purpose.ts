@@ -57,3 +57,16 @@ function isMcpToolApprovalMeta(serverName: string, meta: Record<string, unknown>
     || ((serverName === "browser" || serverName === "browser-use")
       && typeof meta?.origin === "string" && meta.origin.trim().length > 0);
 }
+
+type ElicitationIdentity = {
+  serverName?: unknown;
+  elicitationId?: unknown;
+  requestId?: unknown;
+};
+
+/** A server owns its URL elicitation IDs. Older unscoped notifications also use the request ID. */
+export function matchesMcpElicitationCompletion(pending: ElicitationIdentity, complete: ElicitationIdentity): boolean {
+  const sameElicitation = typeof complete.elicitationId === "string" && pending.elicitationId === complete.elicitationId;
+  if (complete.serverName !== undefined) return pending.serverName === complete.serverName && sameElicitation;
+  return sameElicitation || (typeof complete.requestId === "string" && pending.requestId === complete.requestId);
+}
