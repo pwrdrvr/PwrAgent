@@ -20,6 +20,7 @@ import {
 import type {
   AppServerBackendKind,
   ThreadCompactionRecord,
+  ThreadDisplayData,
   ThreadTokenMiserAccounting,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -88,7 +89,7 @@ type PricingPanelProps = {
    */
   ownerBackends?: BackendSummary[];
   thread?: PricingGateSource["thread"];
-  display?: ThreadPricingDisplay;
+  display?: ThreadDisplayData["pricingPage"];
   onLoadMore?: () => void;
   loading?: boolean;
   activeTurnId?: string;
@@ -221,6 +222,9 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
     desktopApi: props.desktopApi,
     thread: id !== undefined && source !== undefined ? { id, source, federation, updatedAt: snapshotVersion } : undefined,
   }), [props.desktopApi, id, source, federation, snapshotVersion]);
+  const nativeUsage = useThreadDisplayResource({
+    ...gateSource, resource: props.display?.nativeUsageDeferred ? "native-usage" : undefined,
+  });
 
   return (
     <section className="context-panel__section">
@@ -253,6 +257,7 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
                 <RailStatusChip tone="warning">Partial</RailStatusChip>
               ) : null}
             </div>
+            <NativeUsageRow micros={nativeUsage.error ? undefined : nativeUsage.data?.pricing.nativeUsageUsdMicros ?? model.nativeUsageUsdMicros} />
             <div className="rail-summary-card__caption">
               {summary.pricedUsageLineCount.toLocaleString()} priced ·{" "}
               {summary.unpricedUsageLineCount.toLocaleString()} unpriced ·{" "}
@@ -431,6 +436,12 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
   );
 }, equalPricingData);
 
+function NativeUsageRow({ micros }: { micros?: number }) {
+  return micros === undefined ? null : (
+    <RailSummaryRow label="Provider-reported native usage" value={formatExactUsd(micros / 1_000_000)} />
+  );
+}
+
 function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay["fallbackEstimate"]> }) {
   const { model, tokens, totalCostMicros } = props.estimate;
   const groups = props.estimate.groupEstimates;
@@ -449,6 +460,7 @@ function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay
           {totalCostMicros === undefined ? rate ? "Usage cost unavailable" : "Price unavailable" : `${formatTokenUsageMicrosAsUsd(totalCostMicros)}${unpricedGroups > 0 ? "+" : ""} estimated`}
         </span>
       </div>
+      <NativeUsageRow micros={props.estimate.nativeUsageUsdMicros} />
       {groups?.map((group, index) => (
         <RailSummaryRow
           key={index}
@@ -471,9 +483,9 @@ function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay
       {rate ? (
         <div className="rail-summary-card__section">
           <span className="rail-summary-card__section-title">{rate.displayName} · per 1M tokens</span>
-          <RailSummaryRow label="Uncached input rate" value={formatUnitRate(rate.inputUsdPerMillion)} />
-          <RailSummaryRow label="Cached input rate" value={formatUnitRate(rate.cachedInputUsdPerMillion)} />
-          <RailSummaryRow label="Output rate" value={formatUnitRate(rate.outputUsdPerMillion)} />
+          <RailSummaryRow label="Uncached input rate" value={formatExactUsd(rate.inputUsdPerMillion)} />
+          <RailSummaryRow label="Cached input rate" value={formatExactUsd(rate.cachedInputUsdPerMillion)} />
+          <RailSummaryRow label="Output rate" value={formatExactUsd(rate.outputUsdPerMillion)} />
           <p className="context-empty">List rates are known; a total cost requires token usage.</p>
         </div>
       ) : null}
@@ -488,7 +500,7 @@ function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay
         {groups
           ? "Estimate uses each recorded model and speed at today's list prices."
           : props.estimate.pricingSource === "provider"
-          ? "Codex estimated this usage from its recorded model and speed groups."
+          ? "Codex reported a credit estimate for this thread."
           : props.estimate.localModel
           ? "Estimate assumes all tokens used the current model, declared local with zero token cost."
           : "Estimate assumes all tokens used the current model at today's list prices."}
@@ -1640,8 +1652,8 @@ function PricingUsageActions(props: {
 
 
 
-function formatUnitRate(usdPerMillion: number): string {
-  return usdPerMillion.toLocaleString("en-US", {
+function formatExactUsd(usd: number): string {
+  return usd.toLocaleString("en-US", {
     style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 12,
   });
 }

@@ -692,8 +692,10 @@ export function buildThreadPricingDisplay(params: {
   const offset = page ? 0 : params.offset ?? 0;
   // Earlier rows still claim their compactions when reading a later page.
   for (const line of pageLines.slice(0, offset)) selectRowCompactions(compactionsByRow, line, claimedCompactionTurns);
+  const nativeUsageUsdMicros = params.pricing?.snapshot?.nativeUsageUsdMicros;
   return {
     summary,
+    ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),
     ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
     fallbackEstimate: !summary && allDisplayLines.length === 0 && params.pricing?.snapshot
       ? buildThreadPricingSnapshotEstimate(params.pricing.snapshot)
