@@ -897,7 +897,7 @@ This is enforced by package boundaries (`pnpm lint:boundaries`) and reinforced i
 
 ## Canonical command catalog
 
-The channel-neutral command surface — `resume`, `new`, `status`, `detach`, `monitor`, `help` — is defined in a single catalog at [`apps/desktop/src/main/messaging/core/messaging-command-catalog.ts`](../apps/desktop/src/main/messaging/core/messaging-command-catalog.ts).
+The channel-neutral command surface — `resume`, `new`, `status`, `detach`, `monitor`, `p` (send a saved prompt), `help` and the rest — is defined in a single catalog at [`apps/desktop/src/main/messaging/core/messaging-command-catalog.ts`](../apps/desktop/src/main/messaging/core/messaging-command-catalog.ts).
 
 Four things consume the catalog:
 

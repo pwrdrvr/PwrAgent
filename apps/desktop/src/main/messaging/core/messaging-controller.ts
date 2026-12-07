@@ -1169,6 +1169,7 @@ export class MessagingController {
 
   private commandHost(): MessagingCommandHost {
     return this.commandHostPorts ??= {
+      readSavedPromptProject: (binding) => this.readSavedPromptProject(binding),
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       handleStatusCallback: (...args) => this.callbackHandlers.handleStatusCallback(...args),
@@ -4964,6 +4965,14 @@ export class MessagingController {
   }
   private async readExactNavigationThread(request: Omit<NavigationSelectedDetailRequest, "protocol">): Promise<NavigationThreadSummary | undefined> {
     return (await this.readExactNavigationContext(request)).thread;
+  }
+
+  private async readSavedPromptProject(binding: MessagingBindingRecord): Promise<string | undefined> {
+    const target = federationTargetForBinding(binding);
+    const context = await this.readExactNavigationContext({ ref: { backend: binding.backend, threadId: binding.threadId,
+      ...(target?.scope === "remote" ? { ownerInstanceId: target.instanceId } : {}) },
+      federationTarget: target });
+    return context.thread?.linkedDirectories[0]?.path || undefined;
   }
 
   private async readBoundWorkspaceContext(binding: MessagingBindingRecord): Promise<MessagingThreadContext> {

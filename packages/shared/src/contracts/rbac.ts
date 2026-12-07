@@ -661,6 +661,8 @@ const COMMAND_VERB_PERMISSIONS: Record<string, MessagingPermissionId> = {
   todos: "thread.status.view",
   continue: "message.reply",
   review: "message.reply",
+  // `/p` sends a saved prompt to the bound thread as a message.
+  p: "message.reply",
   detach: "thread.detach",
   monitor: "thread.monitor",
 };

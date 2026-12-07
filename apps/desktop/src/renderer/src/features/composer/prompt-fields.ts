@@ -5,24 +5,12 @@
  * left in that direction, the key does what it always does (Tab leaves the
  * composer), and the fields are finished: Tab never traps focus.
  */
-export type PromptField = {
-  start: number;
-  end: number;
-  name: string;
-};
+import { savedPromptFields, type SavedPromptField } from "@pwragent/shared/saved-prompts";
 
-/** `{{` then a name on one line without braces, then `}}`. */
-const FIELD = /\{\{([^{}\n]{1,80})\}\}/g;
+export type PromptField = SavedPromptField;
 
-export function promptFields(text: string): PromptField[] {
-  const fields: PromptField[] = [];
-  for (const match of text.matchAll(FIELD)) {
-    const name = match[1]!.trim();
-    if (!name) continue;
-    fields.push({ start: match.index, end: match.index + match[0].length, name });
-  }
-  return fields;
-}
+/** `{{` then a name on one line without braces, then `}}`; shared with messaging `/p`. */
+export const promptFields = savedPromptFields;
 
 /** The first field in `[from, to)`, to select after inserting a prompt there. */
 export function firstPromptField(text: string, from: number, to: number): PromptField | undefined {

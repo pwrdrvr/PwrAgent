@@ -288,3 +288,57 @@ export function rankSavedPrompts(prompts: readonly SavedPrompt[], query: string)
       || left.prompt.filePath.localeCompare(right.prompt.filePath))
     .map(({ prompt }) => prompt);
 }
+
+export type SavedPromptField = { start: number; end: number; name: string };
+
+/**
+ * The `{{name}}` fields in a prompt's text: `{{`, a name on one line with
+ * no braces, then `}}`. The composer selects them in turn; a surface that
+ * cannot edit text first (a messaging `/p`) refuses a prompt that has them.
+ */
+export function savedPromptFields(text: string): SavedPromptField[] {
+  const fields: SavedPromptField[] = [];
+  for (const match of text.matchAll(/\{\{([^{}\n]{1,80})\}\}/g)) {
+    const name = match[1]!.trim();
+    if (name) fields.push({ start: match.index, end: match.index + match[0].length, name });
+  }
+  return fields;
+}
+
+export type SavedPromptCommandResult =
+  | { kind: "expanded"; prompt: SavedPrompt; text: string }
+  /** No name given: the names on offer, in picker order. */
+  | { kind: "list"; names: string[] }
+  | { kind: "not-found"; name: string; suggestions: string[] }
+  | { kind: "has-fields"; prompt: SavedPrompt; fields: string[] };
+
+/** Names listed when `/p` gets no name or an unknown one. */
+export const SAVED_PROMPT_COMMAND_NAME_LIMIT = 20;
+
+/**
+ * `/p <name> [extra text]` on a surface without the composer: the prompt
+ * the name picks among those offered here (a project's own before every
+ * project's before the repository's, as in the picker), its text with the
+ * extra text after it, as the composer would put a prompt before what
+ * follows it. The name may carry a leading `/` and any case.
+ */
+export function resolveSavedPromptCommand(
+  prompts: readonly SavedPrompt[],
+  rawName: string | undefined,
+  extra: string,
+): SavedPromptCommandResult {
+  const name = toSavedPromptName((rawName ?? "").replace(/^\/+/, ""));
+  const ranked = rankSavedPrompts(prompts, name);
+  const unique = (list: readonly SavedPrompt[]) =>
+    [...new Set(list.map((prompt) => prompt.name))].slice(0, SAVED_PROMPT_COMMAND_NAME_LIMIT);
+  if (!name) return { kind: "list", names: unique(ranked) };
+  const prompt = ranked[0]?.name === name ? ranked[0] : undefined;
+  // Nothing like the name: offer every name instead.
+  if (!prompt) return { kind: "not-found", name, suggestions: unique(ranked.length ? ranked : rankSavedPrompts(prompts, "")) };
+  const fields = savedPromptFields(prompt.body);
+  if (fields.length) {
+    return { kind: "has-fields", prompt, fields: [...new Set(fields.map((field) => field.name))] };
+  }
+  const after = extra.trim();
+  return { kind: "expanded", prompt, text: after ? `${prompt.body} ${after}` : prompt.body };
+}

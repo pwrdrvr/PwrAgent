@@ -48,7 +48,7 @@ describe("official Slack app manifest", () => {
           (command) => `/${DEFAULT_SLACK_SLASH_COMMAND_PREFIX}${command.verb}`,
         ),
       );
-    expect(manifest.features.slash_commands).toHaveLength(11);
+    expect(manifest.features.slash_commands).toHaveLength(12);
     expect(manifest.features.slash_commands.every(
       (command) => command.usage_hint === undefined,
     )).toBe(true);
