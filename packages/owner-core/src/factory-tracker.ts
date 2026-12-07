@@ -169,7 +169,7 @@ export function resolveEnabledTrackers(input: {
   const repoSelection = normalizeEnabledTrackers(input.policy?.intake.trackers);
   const preferred: readonly FactoryTrackerKind[] = localSelection !== undefined
     ? localSelection
-    : repoSelection !== undefined && repoSelection.length > 0
+    : repoSelection !== undefined
       ? repoSelection
       : FACTORY_TRACKER_KINDS;
 

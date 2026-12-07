@@ -3,11 +3,14 @@ import { describe, expect, it, vi } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import {
   createCompositeFactoryTracker,
+  resolveEnabledTrackers,
   type FactoryTracker,
   type FactoryTrackerWorkItem,
 } from "@pwragent/owner-core/factory-tracker";
 import {
+  createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopIssueSource,
   type FactoryDeliveryLoopState,
   type FactoryTrackerKind,
@@ -17,9 +20,13 @@ import {
   type FactoryAutopilotMode,
 } from "@pwragent/shared/factory-autopilot";
 import {
+  buildRedMainTrackerItems,
   createGithubFactoryTracker,
+  githubRedMainNodeId,
   MAX_GITHUB_FETCH_BY_IDS,
+  parseGithubIssueNumber,
 } from "../factory/factory-tracker-github";
+import { mergeHydratedDeliveryLoopIssues } from "../factory/factory-delivery-loop-github";
 import { buildTrackerDagGraph } from "../factory/factory-work-item-dag-hydration";
 
 const MODE_RANK: Record<FactoryAutopilotMode, number> = {
@@ -421,5 +428,214 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
       expect(graph.nodes).toHaveLength(n);
       expect(graph.edges).toHaveLength(n - 1);
     }
+  });
+
+  it("preserves explicit empty profile-local enabledTrackers=[] without falling back to all trackers", () => {
+    const parsed = parseFactoryPolicy(
+      "---\nintake:\n  trackers: [local, github, linear]\n---\n",
+      { ref: "refs/remotes/origin/main", commitOid: "c".repeat(40), found: true },
+      { enabledTrackers: [] },
+    );
+    expect(parsed.policy.intake.trackers).toEqual([]);
+    expect(resolveEnabledTrackers({ policy: parsed.policy })).toEqual([]);
+  });
+
+  it("never misattributes cross-repo GitHub issue IDs to defaultRepo in fetchByIds or mutations", async () => {
+    const requestGithub = vi.fn(async () => ({ data: { repository: {} } }));
+    const tracker = createGithubFactoryTracker({
+      requestGithub: requestGithub as never,
+      resolveRepository: async () => ({
+        provider: "github",
+        host: "github.com",
+        owner: "northwind",
+        repo: "aster",
+      }),
+      isGithubEnabled: () => true,
+    });
+
+    expect(parseGithubIssueNumber("github:issue:other-org/other-repo#42", "other-org/other-repo#42", "northwind/aster")).toBeUndefined();
+    expect(parseGithubIssueNumber("github:issue:NORTHWIND/ASTER#42", "#42", "northwind/aster")).toBe(42);
+
+    const fetched = await tracker.fetchByIds({
+      projectKey: "directory:/repo",
+      ids: ["github:issue:other-org/other-repo#42"],
+      signal: new AbortController().signal,
+    });
+    expect(fetched.items).toEqual([]);
+    expect(requestGithub).not.toHaveBeenCalled();
+
+    await tracker.transitionState({
+      projectKey: "directory:/repo",
+      issueId: "github:issue:other-org/other-repo#42",
+      issueKey: "other-org/other-repo#42",
+      source: "github",
+      previousState: "in_progress",
+      nextState: "done",
+      reason: "done",
+      signal: new AbortController().signal,
+    });
+    await tracker.postComment({
+      projectKey: "directory:/repo",
+      issueId: "github:issue:other-org/other-repo#42",
+      issueKey: "other-org/other-repo#42",
+      source: "github",
+      body: "update",
+      signal: new AbortController().signal,
+    });
+    await tracker.applyLabel({
+      projectKey: "directory:/repo",
+      issueId: "github:issue:other-org/other-repo#42",
+      issueKey: "other-org/other-repo#42",
+      source: "github",
+      label: "agent-ready",
+      signal: new AbortController().signal,
+    });
+    expect(requestGithub).not.toHaveBeenCalled();
+  });
+
+  it("keeps red-main workflow IDs stable across consecutive failures, preserves cancelled/aged-out active items, and resets on recurrence after recovery", () => {
+    const workflowId = githubRedMainNodeId("org/repo", "desktop-ci");
+    const activePersisted: FactoryDeliveryLoopIssueInput = {
+      id: workflowId,
+      key: "CI-100",
+      title: "Red main: desktop-ci",
+      source: "github",
+      kind: "red_main",
+      state: "in_progress",
+      labels: ["factory", "red-main"],
+      updatedAt: 1000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      owningThreadId: "pwragent://thread/red-builder?backend=codex",
+      owningWorktreePath: "/tmp/wt-red-100",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      redMain: {
+        repository: "org/repo",
+        workflowName: "desktop-ci",
+        runId: "100",
+        branch: "main",
+      },
+    };
+    const legacyPersisted: FactoryDeliveryLoopIssueInput = {
+      ...activePersisted,
+      id: "github:red_main:org/repo:desktop-ci:99",
+      key: "CI-99",
+      owningThreadId: "pwragent://thread/legacy-builder?backend=codex",
+      redMain: { repository: "org/repo", workflowName: "desktop-ci", runId: "99", branch: "main" },
+    };
+
+    // 1. Consecutive failure on run 101 reuses workflowId (preserving in_progress + owningThreadId)
+    //    and cancels legacy run-scoped item cleanly instead of silently evicting it.
+    const consecutive = buildRedMainTrackerItems({
+      repository: "org/repo",
+      runs: [{
+        id: "101",
+        workflowKey: "desktop-ci",
+        workflowName: "desktop-ci",
+        branch: "main",
+        status: "completed",
+        conclusion: "failure",
+        url: "https://github.com/org/repo/actions/runs/101",
+        updatedAt: 2000,
+      }],
+      persistedIssues: [activePersisted, legacyPersisted],
+      releaseLabel: "factory",
+    });
+    const currentItem = consecutive.find((i) => i.id === workflowId)!;
+    const legacyCanceled = consecutive.find((i) => i.id === legacyPersisted.id)!;
+    expect(currentItem.redMain?.runId).toBe("101");
+    expect(legacyCanceled.state).toBe("canceled");
+    expect(legacyCanceled.forceStateOverride).toBe(true);
+
+    const mergedConsecutive = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [],
+      githubWorkItems: consecutive.map((item) => ({
+        id: item.id,
+        key: item.key,
+        title: item.title,
+        description: item.description,
+        kind: item.kind === "red_main" ? "red_main" : "issue",
+        externalUrl: item.url,
+        redMain: item.redMain,
+        state: item.state,
+        forceStateOverride: item.forceStateOverride,
+        labels: [...item.labels],
+        updatedAt: item.updatedAt,
+        blockedBy: [],
+      })),
+      githubFullSync: true,
+      pullRequests: [],
+      persistedIssues: [activePersisted, legacyPersisted],
+      now: 2500,
+    });
+    const mergedActive = mergedConsecutive.find((i) => i.id === workflowId)!;
+    expect(mergedActive.state).toBe("in_progress");
+    expect(mergedActive.owningThreadId).toBe("pwragent://thread/red-builder?backend=codex");
+    expect(mergedActive.owningWorktreePath).toBe("/tmp/wt-red-100");
+    expect(mergedActive.redMain?.runId).toBe("101");
+    expect(mergedConsecutive.find((i) => i.id === legacyPersisted.id)?.state).toBe("canceled");
+
+    // 2. Cancelled or aged-out runs never silently evict active red-main items.
+    const preserved = buildRedMainTrackerItems({
+      repository: "org/repo",
+      runs: [{
+        id: "102",
+        workflowKey: "desktop-ci",
+        workflowName: "desktop-ci",
+        branch: "main",
+        status: "completed",
+        conclusion: "cancelled",
+        updatedAt: 3000,
+      }],
+      persistedIssues: [activePersisted],
+      releaseLabel: "factory",
+    });
+    expect(preserved.map((i) => i.id)).toEqual([workflowId]);
+    expect(preserved[0]!.state).toBe("in_progress");
+
+    // 3. Recurrence on run 200 after prior recovery (`done`) starts fresh without stale attempts/thread.
+    const donePersisted: FactoryDeliveryLoopIssueInput = {
+      ...activePersisted,
+      state: "done",
+      owningThreadId: "pwragent://thread/old-builder?backend=codex",
+      owningWorktreePath: "/tmp/wt-old",
+    };
+    const recurred = buildRedMainTrackerItems({
+      repository: "org/repo",
+      runs: [{
+        id: "200",
+        workflowKey: "desktop-ci",
+        workflowName: "desktop-ci",
+        branch: "main",
+        status: "completed",
+        conclusion: "failure",
+        updatedAt: 4000,
+      }],
+      persistedIssues: [donePersisted],
+      releaseLabel: "factory",
+    });
+    const mergedRecurred = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [],
+      githubWorkItems: recurred.map((item) => ({
+        id: item.id,
+        key: item.key,
+        title: item.title,
+        kind: item.kind === "red_main" ? "red_main" : "issue",
+        redMain: item.redMain,
+        state: item.state,
+        labels: [...item.labels],
+        updatedAt: item.updatedAt,
+        blockedBy: [],
+      })),
+      githubFullSync: true,
+      pullRequests: [],
+      persistedIssues: [donePersisted],
+      now: 4500,
+    });
+    const freshItem = mergedRecurred.find((i) => i.id === workflowId)!;
+    expect(freshItem.state).toBe("todo");
+    expect(freshItem.attempts.total).toBe(0);
+    expect(freshItem.owningThreadId).toBeUndefined();
+    expect(freshItem.redMain?.runId).toBe("200");
   });
 });

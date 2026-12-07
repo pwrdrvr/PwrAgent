@@ -754,6 +754,7 @@ function applyOperatorReplyAssistantWatermark(
 
 export function mergeHydratedDeliveryLoopIssues(input: {
   linearIssues: readonly HydratedLinearIssue[];
+  linearFullSync?: boolean;
   localWorkItems?: readonly HydratedLocalWorkItem[];
   githubWorkItems?: readonly HydratedGithubWorkItem[];
   githubFullSync?: boolean;
@@ -1030,44 +1031,53 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     const resolvedState = gh.forceStateOverride
       ? gh.state
       : (prev && !prevIsTerminal ? prev.state : gh.state);
+    const redMainRecurred = prevIsTerminal
+      && gh.kind === "red_main"
+      && resolvedState !== "done"
+      && resolvedState !== "canceled"
+      && resolvedState !== "duplicate"
+      && Boolean(gh.redMain?.runId && gh.redMain.runId !== prev?.redMain?.runId);
+    const effectivePrev = redMainRecurred ? undefined : prev;
     const operatorReply = input.operatorReplies?.get(gh.id);
     const nextOperatorReplyAt = operatorReply
-      ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
-      : prev?.operatorReplyAt;
-    const nextOperatorReplyText = operatorReply?.text ?? prev?.operatorReplyText;
-    const nextLastCompletedTask = applyOperatorReplyAssistantWatermark(
-      reconciled.lastCompletedTask,
-      prev?.owningThreadId,
-      operatorReply,
-    );
+      ? Math.max(operatorReply.at, effectivePrev?.operatorReplyAt ?? 0)
+      : effectivePrev?.operatorReplyAt;
+    const nextOperatorReplyText = operatorReply?.text ?? effectivePrev?.operatorReplyText;
+    const nextLastCompletedTask = redMainRecurred
+      ? undefined
+      : applyOperatorReplyAssistantWatermark(
+        reconciled.lastCompletedTask,
+        effectivePrev?.owningThreadId,
+        operatorReply,
+      );
     const nextIntakeTriage = resolvePreservedIntakeTriage({
-      prev,
+      prev: effectivePrev,
       resolvedState,
       title: gh.title,
       description: gh.description,
       now: input.now,
     });
-    const nextLastDisposition = movedOutOfPausedToActive(prev, resolvedState)
+    const nextLastDisposition = redMainRecurred || movedOutOfPausedToActive(effectivePrev, resolvedState)
       ? undefined
-      : prev?.lastDisposition;
+      : effectivePrev?.lastDisposition;
     const nextBlockedBy = mergePreservedSubtaskBlockers({
-      prev,
+      prev: effectivePrev,
       resolvedState,
       incomingBlockedBy: gh.blockedBy,
       knownStateById,
     });
     const ghUpdatedAt = gh.updatedAt || prev?.updatedAt || input.now;
-    const updatedAt = prev
-      ? (ghUpdatedAt > prev.updatedAt
-        || resolvedState !== prev.state
-        || nextOperatorReplyAt !== prev.operatorReplyAt
-        || (reconciled.liveTask !== prev.liveTask
-          && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
-        || (nextLastCompletedTask !== prev.lastCompletedTask
-          && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
-        || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
-        ? Math.max(ghUpdatedAt, prev.updatedAt)
-        : prev.updatedAt)
+    const updatedAt = effectivePrev
+      ? (ghUpdatedAt > effectivePrev.updatedAt
+        || resolvedState !== effectivePrev.state
+        || nextOperatorReplyAt !== effectivePrev.operatorReplyAt
+        || (reconciled.liveTask !== effectivePrev.liveTask
+          && JSON.stringify(reconciled.liveTask) !== JSON.stringify(effectivePrev.liveTask))
+        || (nextLastCompletedTask !== effectivePrev.lastCompletedTask
+          && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(effectivePrev.lastCompletedTask))
+        || (matchedPr !== effectivePrev.pr && JSON.stringify(matchedPr) !== JSON.stringify(effectivePrev.pr))
+        ? Math.max(ghUpdatedAt, effectivePrev.updatedAt)
+        : effectivePrev.updatedAt)
       : ghUpdatedAt;
 
     emittedIds.add(gh.id);
@@ -1077,30 +1087,30 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       title: gh.title,
       ...(gh.description ? { description: gh.description } : {}),
       source: "github",
-      ...(gh.kind ? { kind: gh.kind } : prev?.kind ? { kind: prev.kind } : {}),
-      ...(gh.externalUrl ? { externalUrl: gh.externalUrl } : prev?.externalUrl ? { externalUrl: prev.externalUrl } : {}),
-      ...(gh.redMain ? { redMain: gh.redMain } : prev?.redMain ? { redMain: prev.redMain } : {}),
+      ...(gh.kind ? { kind: gh.kind } : effectivePrev?.kind ? { kind: effectivePrev.kind } : {}),
+      ...(gh.externalUrl ? { externalUrl: gh.externalUrl } : effectivePrev?.externalUrl ? { externalUrl: effectivePrev.externalUrl } : {}),
+      ...(gh.redMain ? { redMain: gh.redMain } : effectivePrev?.redMain ? { redMain: effectivePrev.redMain } : {}),
       state: resolvedState,
       labels: gh.labels,
-      ...(prev?.branchName ? { branchName: prev.branchName } : {}),
-      ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
+      ...(effectivePrev?.branchName ? { branchName: effectivePrev.branchName } : {}),
+      ...(effectivePrev?.releasedAt !== undefined ? { releasedAt: effectivePrev.releasedAt } : {}),
       updatedAt,
       blockedBy: nextBlockedBy,
-      ...(gh.parentId ? { parentId: gh.parentId } : prev?.parentId ? { parentId: prev.parentId } : {}),
-      ...(gh.parentKey ? { parentKey: gh.parentKey } : prev?.parentKey ? { parentKey: prev.parentKey } : {}),
-      preflightStatus: reconciled.preflightStatus,
+      ...(gh.parentId ? { parentId: gh.parentId } : effectivePrev?.parentId ? { parentId: effectivePrev.parentId } : {}),
+      ...(gh.parentKey ? { parentKey: gh.parentKey } : effectivePrev?.parentKey ? { parentKey: effectivePrev.parentKey } : {}),
+      preflightStatus: redMainRecurred ? "skipped" : reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
-      ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
-      ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
-      ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
-      ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
+      ...(effectivePrev?.owningThreadId ? { owningThreadId: effectivePrev.owningThreadId } : {}),
+      ...(effectivePrev?.owningWorktreePath ? { owningWorktreePath: effectivePrev.owningWorktreePath } : {}),
+      ...(effectivePrev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: effectivePrev.worktreeCleanedUpAt } : {}),
+      ...(!redMainRecurred && reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
-      ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
-      ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
-      ...(prev?.autoMergeDisarmed ? { autoMergeDisarmed: prev.autoMergeDisarmed } : {}),
-      attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
-      ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
-      ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
+      ...(!redMainRecurred && reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
+      ...(!redMainRecurred && reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
+      ...(effectivePrev?.autoMergeDisarmed ? { autoMergeDisarmed: effectivePrev.autoMergeDisarmed } : {}),
+      attempts: effectivePrev?.attempts ?? createEmptyDeliveryLoopAttempts(),
+      ...(effectivePrev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: effectivePrev.previousStateBeforeEscalation } : {}),
+      ...(effectivePrev?.untrustedComments ? { untrustedComments: effectivePrev.untrustedComments } : {}),
       ...(nextLastDisposition ? { lastDisposition: nextLastDisposition } : {}),
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
@@ -1115,7 +1125,9 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     if (emittedIds.has(prev.id)) continue;
     const isPreservedLocal = prev.source === "local_todo" || prev.source === "local_brief";
     const isPreservedGithub = prev.source === "github" && input.githubFullSync !== true;
-    if (!isPreservedLocal && !isPreservedGithub) continue;
+    const isPreservedLinear = (prev.source === undefined || prev.source === "linear")
+      && input.linearFullSync === false;
+    if (!isPreservedLocal && !isPreservedGithub && !isPreservedLinear) continue;
     const matchedPr = matchPr({
       key: prev.key,
       branchName: prev.branchName,

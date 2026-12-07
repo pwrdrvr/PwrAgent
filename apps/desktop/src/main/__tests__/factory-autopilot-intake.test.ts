@@ -12,6 +12,10 @@ import {
   createGitDefaultBranchPolicyReader,
   effectiveFactoryPolicy,
 } from "../factory/factory-autopilot-runtime";
+import {
+  createFactoryDeliveryLoopLinearClient,
+  createLinearFactoryTracker,
+} from "../factory/factory-delivery-loop-linear";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryDeliveryLoopOwnerWiring } from "../factory/factory-delivery-loop-wiring";
 import { createDeliveryLoopIntakeTriager } from "../factory/factory-intake-triage";
@@ -467,5 +471,180 @@ describe("Unified multi-tracker intake -> Jev triage -> DAG -> delivery-loop pip
     }
     expect(seenCandidateIds[0]).toEqual(expected.map((c) => c.id));
     expect(seenCandidateIds[0]).not.toContain(existing[0]!.key);
+  });
+
+  it("handles disabled/disconnected Linear with repo linear_team, local redMainEnabled=false override, and repo intake.label -> releaseLabel", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-review-fixes-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const projectKey = `directory:${dir}`;
+    let actionsRunsRequested = 0;
+    const requestGithub = vi.fn(async (
+      _repo: ForgeRepository,
+      input: { path?: string; graphql?: boolean; body?: unknown },
+    ) => {
+      if (input.path?.includes("/actions/runs")) {
+        actionsRunsRequested += 1;
+        return { workflow_runs: [] };
+      }
+      if (input.graphql) {
+        return {
+          data: {
+            repository: {
+              openIssues: {
+                pageInfo: { hasNextPage: false },
+                nodes: [{
+                  id: "I_gh77",
+                  number: 77,
+                  title: "Keep GitHub intake alive without Linear",
+                  body: "",
+                  url: "https://github.com/northwind/aster/issues/77",
+                  state: "OPEN",
+                  stateReason: null,
+                  updatedAt: "2026-12-07T09:00:00Z",
+                  labels: { nodes: [{ name: "ship-it" }] },
+                  parent: null,
+                  subIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                }],
+              },
+              closedIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          },
+        };
+      }
+      return {};
+    });
+
+    const disconnectedLinearClient = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [],
+      openSession: async () => {
+        throw new Error("Should not open Linear session when disconnected");
+      },
+    });
+    const linearTracker = createLinearFactoryTracker(disconnectedLinearClient);
+    const localTracker = createLocalFactoryTracker({
+      listTodos: () => [{
+        id: "todo-keep",
+        backend: "codex",
+        threadId: "t-1",
+        kind: "handoff",
+        title: "Keep local to-do alive",
+        status: "open",
+        createdAt: 1_790_000_000_000,
+        updatedAt: 1_790_000_000_000,
+        sourceProject: { key: projectKey, label: "Aster", path: dir },
+        items: [],
+        action: { type: "start_thread", prompt: "Do work", workMode: "worktree" },
+      }],
+    });
+    const githubTracker = createGithubFactoryTracker({
+      requestGithub: requestGithub as never,
+      resolveRepository: async () => ({
+        provider: "github",
+        host: "github.com",
+        owner: "northwind",
+        repo: "aster",
+      }),
+      isGithubEnabled: () => true,
+      now: () => 1_790_000_010_000,
+    });
+
+    const repoPolicy = parseFactoryPolicy(
+      [
+        "---",
+        "intake:",
+        "  linear_team: PWR",
+        "  label: ship-it",
+        "  red_main: true",
+        "---",
+      ].join("\n"),
+      { ref: "refs/remotes/origin/main", commitOid: "d".repeat(40), found: true },
+    );
+
+    const loopStore = new SqliteFactoryDeliveryLoopStore(db);
+    const dagStore = new SqliteFactoryWorkItemDagStore(db);
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      trackers: { local: localTracker, github: githubTracker, linear: linearTracker },
+      githubClient: {
+        fetchPullRequests: async () => [],
+        armAutoMerge: async () => {},
+        disarmAutoMerge: async () => {},
+      },
+      dispatchThread: async () => ({ threadId: "pwragent://thread/noop?backend=codex", reused: false }),
+      dagStore,
+      now: () => 1_790_000_010_000,
+    });
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: loopStore,
+      dagStore,
+      leaseHeld: () => true,
+      readRepoPolicy: async () => repoPolicy,
+      checkTrackerAvailability: wiring.checkTrackerAvailability,
+      syncProjectIssues: wiring.syncProjectIssues,
+      ports: wiring.ports,
+      now: () => 1_790_000_010_000,
+    });
+
+    // Finding #5 + #2: repo intake.label maps to config.releaseLabel, and disconnected Linear
+    // with repo intake.linear_team does NOT abort local or GitHub sync.
+    const snapDisconnected = await runtime.command({ action: "snapshot", projectKey, refresh: true });
+    expect(snapDisconnected.config.releaseLabel).toBe("ship-it");
+    expect(snapDisconnected.linearConnected).toBe(false);
+    expect(snapDisconnected.issues.map((i) => i.key)).toEqual(expect.arrayContaining(["#77"]));
+    expect(snapDisconnected.issues.some((i) => i.source === "local_todo")).toBe(true);
+    expect(actionsRunsRequested).toBe(1);
+
+    // Finding #1 + #4: explicitly disabling Linear and setting local redMainEnabled=false
+    // overrides repo intake.red_main=true and keeps Local + GitHub sync working cleanly.
+    await runtime.command({
+      action: "set_trackers",
+      projectKey,
+      enabledTrackers: ["local", "github"],
+      redMainEnabled: false,
+    });
+    actionsRunsRequested = 0;
+    const snapLocalOverride = await runtime.command({ action: "snapshot", projectKey, refresh: true });
+    expect(snapLocalOverride.config.redMainEnabled).toBe(false);
+    expect(actionsRunsRequested).toBe(0);
+    expect(snapLocalOverride.issues.map((i) => i.key)).toEqual(expect.arrayContaining(["#77"]));
+    expect(snapLocalOverride.issues.some((i) => i.source === "local_todo")).toBe(true);
+  });
+
+  it("rethrows AbortError from Linear fetchIssuesByIds instead of swallowing it into warnings", async () => {
+    const controller = new AbortController();
+    const client = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [{
+        id: "linear-1",
+        displayName: "Linear",
+        serverUrl: "https://mcp.linear.app/mcp",
+        enabled: true,
+        configured: true,
+        state: "ready",
+        authMode: "oauth",
+        transport: "streamable_http",
+        toolApproval: "read_only_auto",
+        createdAt: 1,
+        updatedAt: 1,
+      } as never],
+      openSession: async () => ({
+        listToolNames: async () => ["get_issue"],
+        callTool: async () => {
+          const err = new Error("aborted during get_issue");
+          err.name = "AbortError";
+          controller.abort();
+          throw err;
+        },
+        close: async () => {},
+      }),
+    });
+
+    await expect(
+      client.fetchIssuesByIds!({ ids: ["PWR-1"], signal: controller.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
   });
 });

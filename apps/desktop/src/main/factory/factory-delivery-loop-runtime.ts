@@ -1550,7 +1550,7 @@ export function createFactoryDeliveryLoopRuntime(
       ?? policy?.intake.linearTeam
       ?? await options.readLinearTeamKey?.(projectKey);
     const effectiveTeamKey = stored?.linearTeamKey ?? policyTeamKey;
-    const policyTrackers = policy?.intake.trackers
+    const policyTrackers = policy?.intake.trackers !== undefined
       ? normalizeEnabledTrackers(policy.intake.trackers)
       : undefined;
     // Security boundary: repo-committed .pwragent/FACTORY.md may supply shared
@@ -1560,7 +1560,7 @@ export function createFactoryDeliveryLoopRuntime(
       ? {
         ...stored,
         ...(effectiveTeamKey ? { linearTeamKey: effectiveTeamKey } : {}),
-        ...(stored.enabledTrackers === undefined && policyTrackers
+        ...(stored.enabledTrackers === undefined && policyTrackers !== undefined
           ? { enabledTrackers: policyTrackers }
           : {}),
         ...(stored.redMainEnabled === undefined && policy?.intake.redMain !== undefined
@@ -1575,8 +1575,8 @@ export function createFactoryDeliveryLoopRuntime(
           linearTeamKey: effectiveTeamKey,
           now: 0,
         }),
-        ...(policy?.intake.label ? { label: policy.intake.label } : {}),
-        ...(policyTrackers ? { enabledTrackers: policyTrackers } : {}),
+        ...(policy?.intake.label ? { releaseLabel: policy.intake.label } : {}),
+        ...(policyTrackers !== undefined ? { enabledTrackers: policyTrackers } : {}),
         ...(policy?.intake.redMain !== undefined ? { redMainEnabled: policy.intake.redMain } : {}),
         ...(policy?.triage.specNeededThreshold !== undefined
           ? { specNeededThreshold: policy.triage.specNeededThreshold }

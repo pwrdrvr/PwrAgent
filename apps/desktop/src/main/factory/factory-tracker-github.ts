@@ -97,22 +97,48 @@ function extractGraphqlErrors(raw: unknown): string[] {
 export function githubRedMainNodeId(
   repoNameWithOwner: string,
   workflowName: string,
-  runId: string,
 ): string {
   const normalizedRepo = repoNameWithOwner.trim().toLowerCase();
   const normalizedWorkflow = workflowName.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-  return `github:red_main:${normalizedRepo}:${normalizedWorkflow}:${runId.trim()}`;
+  return `github:red_main:${normalizedRepo}:${normalizedWorkflow}`;
 }
 
-export function parseGithubIssueNumber(issueId: string, issueKey?: string): number | undefined {
+export function parseGithubIssueNumber(
+  issueId: string,
+  issueKey?: string,
+  expectedRepo?: string,
+): number | undefined {
   if (issueId.startsWith("github:red_main:")) return undefined;
+  const scopedId = issueId.match(/^github:issue:([^/#]+\/[^/#]+)#(\d+)$/i);
+  if (scopedId?.[1] && scopedId?.[2]) {
+    if (expectedRepo && scopedId[1].trim().toLowerCase() !== expectedRepo.trim().toLowerCase()) {
+      return undefined;
+    }
+    const parsed = Number.parseInt(scopedId[2], 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+    return undefined;
+  }
   const fromId = issueId.match(/#(\d+)$/);
   if (fromId?.[1]) {
+    const repoPrefix = issueId.slice(0, fromId.index).trim();
+    if (expectedRepo && repoPrefix.includes("/") && repoPrefix.toLowerCase() !== expectedRepo.trim().toLowerCase()) {
+      return undefined;
+    }
     const parsed = Number.parseInt(fromId[1], 10);
     if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
   }
   if (issueKey) {
-    const fromKey = issueKey.trim().match(/^#?(\d+)$/) ?? issueKey.trim().match(/#(\d+)$/);
+    const trimmedKey = issueKey.trim();
+    const scopedKey = trimmedKey.match(/^([^/#]+\/[^/#]+)#(\d+)$/i);
+    if (scopedKey?.[1] && scopedKey?.[2]) {
+      if (expectedRepo && scopedKey[1].trim().toLowerCase() !== expectedRepo.trim().toLowerCase()) {
+        return undefined;
+      }
+      const parsed = Number.parseInt(scopedKey[2], 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+      return undefined;
+    }
+    const fromKey = trimmedKey.match(/^#?(\d+)$/);
     if (fromKey?.[1]) {
       const parsed = Number.parseInt(fromKey[1], 10);
       if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
@@ -237,9 +263,11 @@ export function buildRedMainTrackerItems(input: {
   const emittedIds = new Set<string>();
   const labels = [...new Set([input.releaseLabel.trim(), "red-main"].filter(Boolean))];
 
+  const failedWorkflows = new Set<string>();
   for (const [workflowLower, latest] of latestCompletedByWorkflow) {
     if (RED_MAIN_FAILED_CONCLUSIONS.has(latest.conclusion ?? "")) {
-      const id = githubRedMainNodeId(input.repository, latest.workflowName, latest.id);
+      failedWorkflows.add(workflowLower);
+      const id = githubRedMainNodeId(input.repository, latest.workflowName);
       emittedIds.add(id);
       const shaText = latest.headSha ? ` at \`${latest.headSha.slice(0, 12)}\`` : "";
       const urlText = latest.url ? `\nRun URL: ${latest.url}` : "";
@@ -293,6 +321,38 @@ export function buildRedMainTrackerItems(input: {
         });
       }
     }
+  }
+
+  // Never silently evict active persisted red-main items when githubFullSync is true:
+  // - Legacy run-scoped persisted items superseded by a newer workflow-scoped failing item
+  //   are transitioned to `canceled` (forceStateOverride) so the loop cancels turns and
+  //   cleans up their worktrees cleanly.
+  // - Items whose latest workflow run was cancelled or aged past the 20-run API window
+  //   are preserved in place so active builders/worktrees are never orphaned.
+  for (const persisted of input.persistedIssues) {
+    if (persisted.source !== "github" || persisted.kind !== "red_main") continue;
+    if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(persisted.state)) continue;
+    if (emittedIds.has(persisted.id)) continue;
+    emittedIds.add(persisted.id);
+    const persistedWorkflow = persisted.redMain?.workflowName.trim().toLowerCase();
+    const supersededByNewerRun = Boolean(persistedWorkflow && failedWorkflows.has(persistedWorkflow));
+    items.push({
+      id: persisted.id,
+      key: persisted.key,
+      title: persisted.title,
+      ...(persisted.description ? { description: persisted.description } : {}),
+      source: "github",
+      kind: "red_main",
+      state: supersededByNewerRun ? "canceled" : persisted.state,
+      ...(supersededByNewerRun ? { forceStateOverride: true } : {}),
+      labels: [...persisted.labels],
+      ...(persisted.externalUrl ? { url: persisted.externalUrl } : {}),
+      priority: 1,
+      updatedAt: persisted.updatedAt,
+      blockedBy: [],
+      preflightStatus: persisted.preflightStatus,
+      ...(persisted.redMain ? { redMain: persisted.redMain } : {}),
+    });
   }
 
   return items;
@@ -555,7 +615,7 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
         return normalized;
       });
 
-      const redMainEnabled = Boolean(input.config.redMainEnabled || input.policy?.intake.redMain);
+      const redMainEnabled = input.config.redMainEnabled ?? Boolean(input.policy?.intake.redMain);
       let redMainComplete = true;
       if (redMainEnabled) {
         const repo = await requireRepo(input.projectKey);
@@ -582,6 +642,29 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
             redMainComplete = false;
             warnings.push(`GitHub red-main intake failed: ${error instanceof Error ? error.message : String(error)}`);
           }
+        }
+      } else {
+        // Preserve active persisted red-main items even when redMainEnabled is turned off
+        // so an in-flight builder/worktree is never silently evicted by githubFullSync.
+        for (const persisted of input.persistedIssues) {
+          if (persisted.source !== "github" || persisted.kind !== "red_main") continue;
+          if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(persisted.state)) continue;
+          items.push({
+            id: persisted.id,
+            key: persisted.key,
+            title: persisted.title,
+            ...(persisted.description ? { description: persisted.description } : {}),
+            source: "github",
+            kind: "red_main",
+            state: persisted.state,
+            labels: [...persisted.labels],
+            ...(persisted.externalUrl ? { url: persisted.externalUrl } : {}),
+            priority: 1,
+            updatedAt: persisted.updatedAt,
+            blockedBy: [],
+            preflightStatus: persisted.preflightStatus,
+            ...(persisted.redMain ? { redMain: persisted.redMain } : {}),
+          });
         }
       }
 
@@ -617,7 +700,7 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
           }
           continue;
         }
-        const num = parseGithubIssueNumber(trimmed, trimmed);
+        const num = parseGithubIssueNumber(trimmed, trimmed, defaultRepo);
         if (!num) continue;
         const canonicalId = githubIssueDagNodeId(defaultRepo, num);
         const cachedCanonical = issueCache.get(canonicalId);
@@ -718,7 +801,10 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
     },
 
     async transitionState(input): Promise<void> {
-      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey);
+      const repo = await requireRepo(input.projectKey);
+      if (!repo) return;
+      const defaultRepo = `${repo.owner}/${repo.repo}`;
+      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey, defaultRepo);
       if (!issueNumber) return;
 
       const prevTerminal = input.previousState !== undefined
@@ -727,9 +813,6 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
       // GitHub Issues only supports open/closed states; avoid noisy REST writes
       // for intermediate delivery-loop sub-states (todo, in_progress, pending_ci, etc.).
       if (!nextTerminal && !prevTerminal) return;
-
-      const repo = await requireRepo(input.projectKey);
-      if (!repo) return;
 
       const body = nextTerminal
         ? {
@@ -753,10 +836,11 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
     },
 
     async postComment(input): Promise<void> {
-      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey);
-      if (!issueNumber || !input.body.trim()) return;
+      if (!input.body.trim()) return;
       const repo = await requireRepo(input.projectKey);
       if (!repo) return;
+      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey, `${repo.owner}/${repo.repo}`);
+      if (!issueNumber) return;
       await options.requestGithub(
         repo,
         {
@@ -769,10 +853,11 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
     },
 
     async applyLabel(input): Promise<void> {
-      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey);
-      if (!issueNumber || !input.label?.trim()) return;
+      if (!input.label?.trim()) return;
       const repo = await requireRepo(input.projectKey);
       if (!repo) return;
+      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey, `${repo.owner}/${repo.repo}`);
+      if (!issueNumber) return;
       await options.requestGithub(
         repo,
         {

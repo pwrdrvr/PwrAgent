@@ -152,11 +152,9 @@ export function parseFactoryPolicy(
   if (local?.dailySpendUsd !== undefined) base.autopilot.dailySpendUsd = local.dailySpendUsd;
   if (local?.maxConcurrentRuns !== undefined) base.autopilot.maxConcurrentRuns = local.maxConcurrentRuns;
   if (local?.linearTeam) base.intake.linearTeam = local.linearTeam;
-  if (local?.enabledTrackers) {
+  if (local?.enabledTrackers !== undefined) {
     const normalizedLocalTrackers = local.enabledTrackers.filter((entry) => VALID_INTAKE_TRACKERS.has(entry));
-    if (normalizedLocalTrackers.length > 0) {
-      base.intake.trackers = [...new Set(normalizedLocalTrackers)];
-    }
+    base.intake.trackers = [...new Set(normalizedLocalTrackers)];
   }
   if (local?.reviewPolicy) {
     const { requiredReviewers, ...review } = local.reviewPolicy;
@@ -282,7 +280,7 @@ export function parseFactoryPolicy(
             warnings.push(`intake.trackers entry '${entry}' is not recognized (expected local, github, or linear).`);
           }
         }
-        if (validTrackers.length > 0 && !local?.enabledTrackers) {
+        if (validTrackers.length > 0 && local?.enabledTrackers === undefined) {
           base.intake.trackers = validTrackers;
         }
       } else {

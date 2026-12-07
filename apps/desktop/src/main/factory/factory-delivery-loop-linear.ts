@@ -1383,6 +1383,9 @@ export function createFactoryDeliveryLoopLinearClient(
               warnings.push(`Linear fetchByIds returned no issue record for ${id}.`);
             }
           } catch (error) {
+            if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+              throw error;
+            }
             warnings.push(`Linear fetchByIds failed for ${id}: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
@@ -1521,6 +1524,9 @@ export function createLinearFactoryTracker(
       if (!teamKey) {
         return { items: [], complete: false, warnings: [] };
       }
+      if (!(await client.hasLinearConnection())) {
+        return { items: [], complete: false, warnings: [] };
+      }
       if (client.fetchTeamSyncData) {
         const syncData = await client.fetchTeamSyncData({
           teamKey,
@@ -1560,6 +1566,9 @@ export function createLinearFactoryTracker(
     },
 
     async fetchByIds(input: FactoryTrackerFetchByIdsInput): Promise<FactoryTrackerFetchResult> {
+      if (!(await client.hasLinearConnection())) {
+        return { items: [], complete: false, warnings: [] };
+      }
       if (client.fetchIssuesByIds) {
         const res = await client.fetchIssuesByIds({
           ids: input.ids,

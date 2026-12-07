@@ -3,6 +3,7 @@ import {
 } from "@pwragent/owner-core/factory-delivery-loop";
 import {
   createCompositeFactoryTracker,
+  resolveEnabledTrackers,
   type CompositeFactoryTracker,
   type FactoryTracker,
   type FactoryTrackerWorkItem,
@@ -889,7 +890,16 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const githubTrackerItems = fetched.itemsByKind.github;
     const localTrackerItems = fetched.itemsByKind.local;
 
-    const linearRequested = Boolean(input.config.linearTeamKey && compositeTracker.adapters.linear);
+    const enabledTrackers = resolveEnabledTrackers({
+      config: input.config,
+      policy: input.policy,
+    });
+    const linearTeamKey = input.config.linearTeamKey ?? input.policy?.intake.linearTeam;
+    const linearRequested = Boolean(
+      enabledTrackers.includes("linear")
+      && linearTeamKey
+      && compositeTracker.adapters.linear,
+    );
     const linearFailedHard = linearRequested && !fetched.succeededByKind.linear;
     if (linearFailedHard) {
       return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
@@ -902,6 +912,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       : undefined;
     const teamStatuses = fetched.linearWorkflowStatuses;
     const linearSyncSucceeded = linearRequested && fetched.succeededByKind.linear;
+    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear;
     const githubFullSync = fetched.completeByKind.github;
 
     const hasPersistedLocal = input.persistedIssues.some(
@@ -910,11 +921,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const hasPersistedGithub = input.persistedIssues.some(
       (issue) => issue.source === "github",
     );
+    const hasPersistedLinear = input.persistedIssues.some(
+      (issue) => issue.source === undefined || issue.source === "linear",
+    );
     const hasAnyToHydrate = linearSyncSucceeded
       || localWorkItems.length > 0
       || hasPersistedLocal
       || githubTrackerItems.length > 0
-      || hasPersistedGithub;
+      || hasPersistedGithub
+      || hasPersistedLinear;
     if (!hasAnyToHydrate) {
       return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
     }
@@ -949,7 +964,8 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       for (const persisted of input.persistedIssues) {
         const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
         const isPersistedGithub = persisted.source === "github" && !githubFullSync;
-        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub) continue;
+        const isPersistedLinear = (persisted.source === undefined || persisted.source === "linear") && !fullLinearSync;
+        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub && !isPersistedLinear) continue;
         const liveTask = persisted.liveTask;
         if (!liveTask || liveTask.status !== "running") continue;
         if (input.signal.aborted) {
@@ -989,7 +1005,8 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         if (persisted.state !== "input_required" || !persisted.owningThreadId) continue;
         const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
         const isPersistedGithub = persisted.source === "github" && !githubFullSync;
-        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub) continue;
+        const isPersistedLinear = (persisted.source === undefined || persisted.source === "linear") && !fullLinearSync;
+        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub && !isPersistedLinear) continue;
         if (input.signal.aborted) {
           const abortError = new Error("Factory delivery loop sync aborted.");
           abortError.name = "AbortError";
@@ -1022,6 +1039,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const syncNow = now();
     const mergedIssues = mergeHydratedDeliveryLoopIssues({
       linearIssues,
+      linearFullSync: fullLinearSync,
       localWorkItems,
       ...(githubWorkItems ? { githubWorkItems } : {}),
       githubFullSync,
@@ -1033,7 +1051,6 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       now: syncNow,
     });
 
-    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear;
     const shouldHydrateDag = Boolean(
       deps.dagStore
       || githubTrackerItems.length > 0
