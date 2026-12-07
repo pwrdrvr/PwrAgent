@@ -38,7 +38,7 @@ import {
   codexMentionFilePart,
   isCodexFileReferencePreamble,
 } from "@pwragent/shared/attached-file-references";
-import { presentCodexAgentMessage, withAnswerText } from "./answer-display";
+import { readAnswerDisplay, withAnswerText } from "./answer-display";
 import { normalizeAutoReviewNotification } from "./auto-review";
 import { isBlockedCapturedShellEnvironmentKey } from "../agent-setup-variables";
 import { rememberBoundedMap } from "../bounded-map";
@@ -238,7 +238,7 @@ import {
   isPwrAgentInlineReviewPrompt,
   normalizeReviewDisplayText,
 } from "@pwragent/shared/review-command";
-import { normalizeReviewOutputRecord, reviewFieldsFromItem, reviewOutputFromItem } from "@pwragent/shared/review-output";
+import { normalizeReviewOutputRecord, parsePlainReview, reviewFieldsFromItem, reviewOutputFromItem } from "@pwragent/shared/review-output";
 import {
   extractCodexBrowserUseDetail,
   formatCodexBrowserUseDetailLabel,
@@ -2168,10 +2168,76 @@ function extractConfigWarningMetadata(
   };
 }
 
+function hasTypedAnswerDecision(value: unknown): boolean {
+  const item = asRecord(value);
+  return item?.type === "agentMessage" && item.moderation != null;
+}
+
+function isUnkeyedAssistantMirror(item: Record<string, unknown>): boolean {
+  if (item.type === "agentMessage") return false;
+  const role = normalizeConversationRole(pickString(item, ["role", "author", "speaker", "source", "type"]));
+  return role === "assistant" && !pickString(item, ["id", "messageId", "message_id", "itemId", "item_id"]);
+}
+
+/** Resolve copies against the authoritative answers in this turn, independent of item order. */
+function reconcileTurnAnswerCopies(items: unknown[]): unknown[] {
+  if (!items.some(hasTypedAnswerDecision)) return items;
+  const mirrorsRemoved = items.filter((value) => {
+    const item = asRecord(value);
+    if (!item) return true;
+    const message = item.type === "event_msg" || item.type === "response_item" ? asRecord(item.payload) : item;
+    return !message || !isUnkeyedAssistantMirror(message);
+  });
+  if (!mirrorsRemoved.some((value) => {
+    const item = asRecord(value);
+    return item && normalizeReviewEventItem(item)?.event === "exitedreviewmode";
+  })) return mirrorsRemoved;
+
+  // A review artifact can carry the answer, just its summary, or both plain
+  // and structured copies. A restriction wins when two source texts coincide.
+  const decisions = new Map<string, { text: string; restricted: boolean }>();
+  for (const value of mirrorsRemoved) {
+    const item = asRecord(value);
+    if (item?.type !== "agentMessage" || item.moderation == null) continue;
+    const { moderation, ...ordinary } = item;
+    const decision = readAnswerDisplay(moderation);
+    if (!decision) continue;
+    const body = buildMessageContent(ordinary).text;
+    const shown = "replacement" in decision
+      ? { text: decision.replacement, restricted: true }
+      : { text: [body, decision.annotation].filter(Boolean).join("\n\n"), restricted: false };
+    for (const text of new Set([item.text, body, parsePlainReview(body).explanation])) {
+      if (typeof text !== "string" || !text.trim()) continue;
+      const key = normalizeSuppressionText(text);
+      if (shown.restricted || !decisions.has(key)) decisions.set(key, shown);
+    }
+  }
+  if (!decisions.size) return mirrorsRemoved;
+  return mirrorsRemoved.map((value) => {
+    const item = asRecord(value);
+    const review = item && normalizeReviewEventItem(item);
+    if (!item || review?.event !== "exitedreviewmode") return value;
+    const rawText = pickRawString(review.item, ["review", "text"]) ?? "";
+    const fields = reviewFieldsFromItem(review.item, rawText);
+    const matches = [rawText, fields.review, fields.output?.overall_explanation].map((text) =>
+      text ? decisions.get(normalizeSuppressionText(text)) : undefined);
+    const shown = matches.find((match) => match?.restricted) ?? matches.find((match) => match !== undefined);
+    if (shown === undefined) return value;
+    return {
+      ...withAnswerText(item, shown.text),
+      type: "exitedReviewMode",
+      id: pickString(item, ["id", "itemId", "item_id"]) ?? pickString(review.item, ["id", "itemId", "item_id"]),
+      review: shown.text,
+      ...(!shown.restricted && fields.output ? { reviewOutput: fields.output } : {}),
+      ...(!shown.restricted && fields.couldNotRun ? { data: { couldNotRun: fields.couldNotRun } } : {}),
+    };
+  });
+}
+
 function projectNotificationTurn(turn: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(turn.items)) return turn;
   let hasDisplayDecision = false;
-  const items = turn.items.map((value) => {
+  const items = reconcileTurnAnswerCopies(turn.items).map((value) => {
     const item = asRecord(value);
     if (!item) return value;
     const presented = presentCodexAgentMessage(item);
@@ -3269,6 +3335,31 @@ function withoutAgentMemoryInput(item: Record<string, unknown>): Record<string, 
   return result;
 }
 
+function presentCodexAgentMessage(item: Record<string, unknown>): Record<string, unknown> {
+  if (item.type !== "agentMessage" || item.moderation == null) return item;
+  const { moderation, ...ordinary } = item;
+  const decision = readAnswerDisplay(moderation);
+  if (!decision) return ordinary;
+  if ("replacement" in decision) return withAnswerText(item, decision.replacement);
+
+  // Preserve attachments and the provider's part shapes. A structured body
+  // takes precedence over top-level text in exactly the same way on replay.
+  const structuredText = messagePartsText(structuredMessageParts(ordinary));
+  const body = structuredText ?? collectLegacyMessageText(ordinary);
+  const text = [body, decision.annotation].filter(Boolean).join("\n\n");
+  if (ordinary.content == null && ordinary.parts == null) return { ...ordinary, text };
+  const parts = Array.isArray(ordinary.parts) ? ordinary.parts : ordinary.parts == null ? [] : [ordinary.parts];
+  return { ...ordinary, text, parts: [...parts, { type: "text", text: structuredText ? decision.annotation : text }] };
+}
+
+function structuredMessageParts(record: Record<string, unknown>): AppServerThreadMessagePart[] {
+  return [...extractStructuredMessageParts(record.content), ...extractStructuredMessageParts(record.parts)];
+}
+
+function messagePartsText(parts: AppServerThreadMessagePart[]): string | undefined {
+  return dedupeJoinedText(parts.flatMap((part) => part.type === "text" ? [part.text] : []));
+}
+
 /** The text and parts a replay message gets from one raw message item. */
 export function buildMessageContent(item: Record<string, unknown>): {
   parts?: AppServerThreadMessagePart[];
@@ -3276,8 +3367,7 @@ export function buildMessageContent(item: Record<string, unknown>): {
 } {
   const { item: record, mimeTypes } = withoutCodexFileReferencePreamble(withoutAgentMemoryInput(presentCodexAgentMessage(item)));
   const structuredParts = [
-    ...extractStructuredMessageParts(record.content),
-    ...extractStructuredMessageParts(record.parts),
+    ...structuredMessageParts(record),
     ...extractDirectImageParts(record)
   ].map((part) => {
     const mimeType = part.type === "file" && !part.mimeType && part.path
@@ -3287,10 +3377,7 @@ export function buildMessageContent(item: Record<string, unknown>): {
   });
 
   if (structuredParts.length > 0) {
-    const text =
-      dedupeJoinedText(
-        structuredParts.flatMap((part) => (part.type === "text" ? [part.text] : []))
-      ) ?? collectLegacyMessageText(record);
+    const text = messagePartsText(structuredParts) ?? collectLegacyMessageText(record);
     const parts =
       structuredParts.some((part) => part.type === "text") || !text
         ? structuredParts
@@ -3438,9 +3525,12 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
     "time",
   ];
 
-  const visit = (node: unknown, inheritedCreatedAt?: number, nativeReviewTurn = false): void => {
+  const visit = (
+    node: unknown, inheritedCreatedAt?: number, nativeReviewTurn = false,
+    hasTypedAnswers = displayedAnswers.size > 0,
+  ): void => {
     if (Array.isArray(node)) {
-      node.forEach((entry) => visit(entry, inheritedCreatedAt, nativeReviewTurn));
+      node.forEach((entry) => visit(entry, inheritedCreatedAt, nativeReviewTurn, hasTypedAnswers));
       return;
     }
 
@@ -3450,6 +3540,7 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
     // id before visiting their parts; equal replacement text is not identity.
     const role = normalizeConversationRole(pickString(raw, ["role", "author", "speaker", "source", "type"]));
     const messageId = role ? pickString(raw, ["id", "messageId", "message_id", "itemId", "item_id"]) : undefined;
+    if (hasTypedAnswers && role === "assistant" && !messageId && raw.type !== "agentMessage") return;
     const answer = role === "assistant" && messageId ? displayedAnswers.get(messageId) : undefined;
     if (answer && messageId && (raw.moderation == null || emittedAnswers.has(messageId))) return;
     const record = answer ?? presentCodexAgentMessage(raw);
@@ -3459,6 +3550,11 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
     const createdAt = recordCreatedAt ?? inheritedCreatedAt;
 
     const items = Array.isArray(record.items) ? record.items : [];
+    // A legacy-only turn still owns its messages when another turn on the page
+    // carries a typed decision. Unscoped mirrors cannot override a typed page.
+    const childHasTypedAnswers = Array.isArray(record.items)
+      ? items.some(hasTypedAnswerDecision)
+      : hasTypedAnswers;
     const recordRootTurnId = pickString(record, ["rootTurnId", "root_turn_id"]);
     const isReviewTurn =
       nativeReviewTurn
@@ -3506,7 +3602,7 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
       "response",
       "result"
     ]) {
-      visit(record[key], createdAt, isReviewTurn);
+      visit(record[key], createdAt, isReviewTurn, childHasTypedAnswers);
     }
   };
 
@@ -6186,7 +6282,7 @@ function extractThreadEntries(
       pickNumber(turn, ["startedAt", "createdAt", "timestamp", "time"])
     );
     const rawItems = Array.isArray(turn.items)
-      ? turn.items
+      ? reconcileTurnAnswerCopies(turn.items)
           .map((entry) => asRecord(entry))
           .filter((entry): entry is Record<string, unknown> => entry !== null)
           .map(presentCodexAgentMessage)
