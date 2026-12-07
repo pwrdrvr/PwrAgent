@@ -461,6 +461,22 @@ export function extractReviewerVerdictFromOutput(output: unknown): "approve" | "
   return undefined;
 }
 
+export interface HydratedGithubWorkItem {
+  id: string;
+  key: string;
+  title: string;
+  description?: string;
+  /** Initial state if not yet tracked, or terminal state override when closed externally. */
+  state: FactoryDeliveryLoopState;
+  /** When true, overrides persisted state (e.g. GitHub issue closed). */
+  forceStateOverride?: boolean;
+  labels: string[];
+  updatedAt: number;
+  blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
+  parentId?: string;
+  parentKey?: string;
+}
+
 export interface HydratedLocalWorkItem {
   id: string;
   key: string;
@@ -735,6 +751,8 @@ function applyOperatorReplyAssistantWatermark(
 export function mergeHydratedDeliveryLoopIssues(input: {
   linearIssues: readonly HydratedLinearIssue[];
   localWorkItems?: readonly HydratedLocalWorkItem[];
+  githubWorkItems?: readonly HydratedGithubWorkItem[];
+  githubFullSync?: boolean;
   pullRequests: readonly FactoryDeliveryLoopPullRequest[];
   persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
   taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
@@ -754,6 +772,14 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     if (!knownStateById.has(local.id)) {
       const prev = persistedById.get(local.id);
       knownStateById.set(local.id, local.forceStateOverride ? local.state : (prev ? prev.state : local.state));
+    }
+  }
+  for (const gh of input.githubWorkItems ?? []) {
+    if (!knownStateById.has(gh.id)) {
+      const prev = persistedById.get(gh.id);
+      const prevIsTerminal = prev !== undefined
+        && (prev.state === "done" || prev.state === "canceled" || prev.state === "duplicate");
+      knownStateById.set(gh.id, gh.forceStateOverride ? gh.state : (prev && !prevIsTerminal ? prev.state : gh.state));
     }
   }
   const matchPr = createPullRequestMatcher(input.pullRequests);
@@ -972,12 +998,116 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     });
   }
 
+  for (const gh of input.githubWorkItems ?? []) {
+    if (emittedIds.has(gh.id)) continue;
+    const prev = persistedById.get(gh.id);
+    const matchedPr = matchPr({
+      key: gh.key,
+      branchName: prev?.branchName,
+    });
+    const reconciled = reconcileTaskSnapshot({
+      prev,
+      issueIdentity: {
+        id: gh.id,
+        key: gh.key,
+        title: gh.title,
+        description: gh.description,
+        updatedAt: gh.updatedAt || prev?.updatedAt || input.now,
+      },
+      matchedPr,
+      taskStatuses: input.taskStatuses,
+      now: input.now,
+      defaultPreflightStatus: "skipped",
+    });
+
+    const prevIsTerminal = prev !== undefined
+      && (prev.state === "done" || prev.state === "canceled" || prev.state === "duplicate");
+    const resolvedState = gh.forceStateOverride
+      ? gh.state
+      : (prev && !prevIsTerminal ? prev.state : gh.state);
+    const operatorReply = input.operatorReplies?.get(gh.id);
+    const nextOperatorReplyAt = operatorReply
+      ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
+      : prev?.operatorReplyAt;
+    const nextOperatorReplyText = operatorReply?.text ?? prev?.operatorReplyText;
+    const nextLastCompletedTask = applyOperatorReplyAssistantWatermark(
+      reconciled.lastCompletedTask,
+      prev?.owningThreadId,
+      operatorReply,
+    );
+    const nextIntakeTriage = resolvePreservedIntakeTriage({
+      prev,
+      resolvedState,
+      title: gh.title,
+      description: gh.description,
+      now: input.now,
+    });
+    const nextLastDisposition = movedOutOfPausedToActive(prev, resolvedState)
+      ? undefined
+      : prev?.lastDisposition;
+    const nextBlockedBy = mergePreservedSubtaskBlockers({
+      prev,
+      resolvedState,
+      incomingBlockedBy: gh.blockedBy,
+      knownStateById,
+    });
+    const ghUpdatedAt = gh.updatedAt || prev?.updatedAt || input.now;
+    const updatedAt = prev
+      ? (ghUpdatedAt > prev.updatedAt
+        || resolvedState !== prev.state
+        || nextOperatorReplyAt !== prev.operatorReplyAt
+        || (reconciled.liveTask !== prev.liveTask
+          && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
+        || (nextLastCompletedTask !== prev.lastCompletedTask
+          && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+        || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
+        ? Math.max(ghUpdatedAt, prev.updatedAt)
+        : prev.updatedAt)
+      : ghUpdatedAt;
+
+    emittedIds.add(gh.id);
+    merged.push({
+      id: gh.id,
+      key: gh.key,
+      title: gh.title,
+      ...(gh.description ? { description: gh.description } : {}),
+      source: "github",
+      state: resolvedState,
+      labels: gh.labels,
+      ...(prev?.branchName ? { branchName: prev.branchName } : {}),
+      ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
+      updatedAt,
+      blockedBy: nextBlockedBy,
+      ...(gh.parentId ? { parentId: gh.parentId } : prev?.parentId ? { parentId: prev.parentId } : {}),
+      ...(gh.parentKey ? { parentKey: gh.parentKey } : prev?.parentKey ? { parentKey: prev.parentKey } : {}),
+      preflightStatus: reconciled.preflightStatus,
+      ...(matchedPr ? { pr: matchedPr } : {}),
+      ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
+      ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
+      ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
+      ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
+      ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
+      ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
+      ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
+      ...(prev?.autoMergeDisarmed ? { autoMergeDisarmed: prev.autoMergeDisarmed } : {}),
+      attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
+      ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
+      ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
+      ...(nextLastDisposition ? { lastDisposition: nextLastDisposition } : {}),
+      ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
+      ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
+      ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+    });
+  }
+
   // Always preserve persisted local work items (e.g. local briefs or locally
-  // enrolled items) and hydrate their PR and liveTask status even when Linear
-  // sync is disabled or does not know about them.
+  // enrolled items) and persisted GitHub issues not covered by a complete sync,
+  // hydrating their PR and liveTask status even when Linear sync is disabled.
   for (const prev of input.persistedIssues) {
     if (emittedIds.has(prev.id)) continue;
-    if (prev.source !== "local_todo" && prev.source !== "local_brief") continue;
+    const isPreservedLocal = prev.source === "local_todo" || prev.source === "local_brief";
+    const isPreservedGithub = prev.source === "github" && input.githubFullSync !== true;
+    if (!isPreservedLocal && !isPreservedGithub) continue;
     const matchedPr = matchPr({
       key: prev.key,
       branchName: prev.branchName,
