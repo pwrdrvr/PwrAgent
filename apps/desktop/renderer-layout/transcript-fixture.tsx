@@ -91,6 +91,7 @@ let transcript = defaultTranscript;
 let threadId: string | undefined;
 let panelHeight = 240;
 let useWindow = false;
+let rewind: { disabledReason?: string; messageIds: ReadonlySet<string> } | undefined;
 let savedViewport: ThreadViewportState | undefined;
 function saveViewport(viewport?: ThreadViewportState) {
   savedViewport = viewport;
@@ -120,6 +121,7 @@ function WindowedTranscriptList({
       threadId={currentThreadId}
       onViewportChange={saveViewport}
       parentThreadBackend="codex"
+      rewind={rewind && { ...rewind, onOpen: () => undefined }}
       onOpenImage={(image) => {
         const gallery = collectThreadImageGallery(state.entries);
         const items = gallery.length > 0 ? gallery : [image];
@@ -148,6 +150,7 @@ function draw() {
             threadId={threadId}
             onViewportChange={saveViewport}
             parentThreadBackend="codex"
+            rewind={rewind && { ...rewind, onOpen: () => undefined }}
             onOpenImage={(image) => {
               const gallery = collectThreadImageGallery(transcript.entries);
               const items = gallery.length > 0 ? gallery : [image];
@@ -213,6 +216,7 @@ const transcriptLayout = {
     pending = undefined;
     panelHeight = 240;
     useWindow = false;
+    rewind = undefined;
     threadId = identified ? "codex:fixture" : undefined;
     const entries = fixtureEntries[contents];
     transcript = { ...defaultTranscript, entries, prependAnchorId: entries[0]!.id };
@@ -225,6 +229,8 @@ const transcriptLayout = {
       activeTurnId?: string;
       activeTurnStartedAt?: number;
       pendingStatusText?: string;
+      /** Messages that offer Rewind, and why it is unavailable if it is. */
+      rewind?: { disabledReason?: string; messageIds: string[] };
       theme?: "dark" | "light";
       useWindow?: boolean;
     } = {},
@@ -233,6 +239,10 @@ const transcriptLayout = {
     findOpen = false;
     pending = undefined;
     useWindow = Boolean(options.useWindow);
+    rewind = options.rewind && {
+      disabledReason: options.rewind.disabledReason,
+      messageIds: new Set(options.rewind.messageIds),
+    };
     if (options.theme) {
       document.documentElement.dataset.theme = options.theme;
     } else {
