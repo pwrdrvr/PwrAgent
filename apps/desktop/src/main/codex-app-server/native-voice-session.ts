@@ -2,7 +2,7 @@ import { cameraCueText, type VoiceCameraCue } from "../../shared/native-voice-ca
 import type { NativeVoiceEvent, NativeVoiceStart, NativeVoiceTarget, NativeVoiceText } from "../../shared/native-voice";
 import { getMainLogger } from "../log";
 import { describeNativeVoiceAction, type NativeVoiceBackend, type NativeVoiceNotification } from "./native-voice-protocol";
-import { cameraStatusText, NATIVE_VOICE_PROMPTS, typedMessageParts } from "./native-voice-prompts";
+import { cameraStatusText, DIRECTOR_BACKEND_INSTRUCTIONS, NATIVE_VOICE_PROMPTS, typedMessageParts } from "./native-voice-prompts";
 
 export { NATIVE_VOICE_PROMPTS } from "./native-voice-prompts";
 
@@ -69,6 +69,8 @@ export class NativeVoiceSessionManager {
         outputModality: "audio",
         transport: { type: "webrtc", sdp: session.request.sdp },
         clientManagedHandoffs: false,
+        // The Voice manager's progress messages can be spoken as a second acknowledgment.
+        ...(mode === "director" ? { realtimeStartInstructions: DIRECTOR_BACKEND_INSTRUCTIONS } : {}),
         flushTranscriptTailOnSessionEnd: false,
         prompt: NATIVE_VOICE_PROMPTS[mode],
         // Codex's startup context summarizes the thread's recent turns. The
