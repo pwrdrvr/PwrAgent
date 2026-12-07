@@ -36,6 +36,7 @@ export type TranscriptLaunchedTodoProps = {
     | "readMarkdownFile"
     | "readThread"
   >;
+  directoryPaths?: readonly string[];
   fileViewerContext?: MarkdownFileViewerContext;
   skills?: AppServerSkillSummary[];
   threadLinkSource?: ThreadLinkSource;
@@ -262,6 +263,7 @@ export const TranscriptLaunchedTodo = memo(function TranscriptLaunchedTodo(
               <ThreadMarkdown
                 applications={props.applications}
                 desktopApi={props.desktopApi}
+                directoryPaths={props.directoryPaths}
                 fileViewerContext={props.fileViewerContext}
                 skills={props.skills}
                 text={presentation.prompt}

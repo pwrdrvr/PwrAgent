@@ -369,6 +369,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               applications={props.applications}
               className="transcript-review__body"
               desktopApi={props.desktopApi}
+              directoryPaths={props.directoryPaths}
               fileViewerContext={props.fileViewerContext}
               text={body}
               threadLinkSource={props.threadLinkSource}
@@ -481,6 +482,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                   applications={props.applications}
                   className="transcript-review__finding-body"
                   desktopApi={props.desktopApi}
+                  directoryPaths={props.directoryPaths}
                   fileViewerContext={props.fileViewerContext}
                   text={finding.body}
                   threadLinkSource={props.threadLinkSource}

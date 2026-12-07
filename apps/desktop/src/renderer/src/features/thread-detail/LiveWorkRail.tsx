@@ -3,9 +3,14 @@ import type {
   AppServerThreadActivityEntry,
   AppServerThreadPlanEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
+import type {
+  DesktopApplicationsSnapshot,
+  MarkdownFileViewerContext,
+} from "@pwragent/shared/contracts/settings";
+import { formatThreadFilePath } from "@pwragent/shared/path-display";
 import type { EditGroupCommitState } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { getHomeDir } from "../../lib/tildify-path";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { TranscriptPlan } from "./TranscriptPlan";
 import {
@@ -28,6 +33,7 @@ export type LiveWorkRailProps = {
    */
   changedFilesEntry?: AppServerThreadActivityEntry;
   desktopApi?: DesktopApi;
+  directoryPaths?: readonly string[];
   /**
    * Accumulated edited-file groups (newest first) from
    * `collectEditedFileGroups`: the live turn's cumulative diff plus
@@ -39,6 +45,7 @@ export type LiveWorkRailProps = {
   editedFileCommitStates?: Record<string, EditGroupCommitState>;
   /** Absolute worktree root, for repo-relative paths on expanded file rows. */
   editedFilesWorktreeRoot?: string;
+  fileViewerContext?: MarkdownFileViewerContext;
   /** Open an edited file (absolute path) in the editor / OS default. */
   onOpenEditedFile?: (absolutePath: string) => void;
   /** Scroll the transcript to a group's turn position (timestamp click). */
@@ -141,6 +148,8 @@ export function LiveWorkRail(props: LiveWorkRailProps) {
             entry={props.planEntry}
             applications={props.applications}
             desktopApi={props.desktopApi}
+            directoryPaths={props.directoryPaths}
+            fileViewerContext={props.fileViewerContext}
           />
         ) : null}
 
@@ -160,7 +169,16 @@ export function LiveWorkRail(props: LiveWorkRailProps) {
         ) : null}
 
         {props.changedFilesEntry ? (
-          <ChangedFilesSection entry={props.changedFilesEntry} />
+          <ChangedFilesSection
+            directoryPaths={
+              props.directoryPaths?.length
+                ? props.directoryPaths
+                : props.editedFilesWorktreeRoot
+                  ? [props.editedFilesWorktreeRoot]
+                  : undefined
+            }
+            entry={props.changedFilesEntry}
+          />
         ) : null}
       </div>
     </aside>
@@ -168,6 +186,7 @@ export function LiveWorkRail(props: LiveWorkRailProps) {
 }
 
 function ChangedFilesSection(props: {
+  directoryPaths?: readonly string[];
   entry: AppServerThreadActivityEntry;
 }) {
   // No inner `aria-label` — the rail-level complementary landmark
@@ -180,7 +199,14 @@ function ChangedFilesSection(props: {
             key={editedFileKey(detail)}
             className="live-work-rail__file-row live-work-rail__file-row--static"
           >
-            <span className="live-work-rail__file-path" title={detail.path}>
+            <span
+              className="live-work-rail__file-path"
+              title={
+                detail.path
+                  ? formatThreadFilePath(detail.path, props.directoryPaths, getHomeDir())
+                  : undefined
+              }
+            >
               {detail.label}
             </span>
           </li>

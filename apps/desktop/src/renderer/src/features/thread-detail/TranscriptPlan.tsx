@@ -14,6 +14,7 @@ type TranscriptPlanProps = {
     DesktopApi,
     "openApplication" | "openMarkdownFileViewer" | "readMarkdownFile"
   >;
+  directoryPaths?: readonly string[];
   entry: AppServerThreadPlanEntry;
   fileViewerContext?: MarkdownFileViewerContext;
   threadLinkSource?: ThreadLinkSource;
@@ -77,6 +78,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
           applications={props.applications}
           className="transcript-plan__markdown"
           desktopApi={props.desktopApi}
+          directoryPaths={props.directoryPaths}
           fileViewerContext={props.fileViewerContext}
           text={props.entry.markdown}
           threadLinkSource={props.threadLinkSource}

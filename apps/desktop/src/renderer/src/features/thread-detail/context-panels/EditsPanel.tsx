@@ -895,7 +895,7 @@ function UnpublishedCommitFileRow(props: {
       >
         <span className="live-work-rail__chevron" aria-hidden="true" />
         <span className="live-work-rail__file-label">
-          <span className="live-work-rail__file-path" title={props.file.path}>
+          <span className="live-work-rail__file-path" title={props.file.repoPath}>
             {basename(props.file.repoPath)}
           </span>
         </span>
@@ -1094,7 +1094,7 @@ function OtherChangeRow(props: {
       >
         <span className="live-work-rail__chevron" aria-hidden="true" />
         <span className="live-work-rail__file-label">
-          <span className="live-work-rail__file-path" title={props.change.path}>
+          <span className="live-work-rail__file-path" title={props.change.repoPath}>
             {label}
           </span>
         </span>

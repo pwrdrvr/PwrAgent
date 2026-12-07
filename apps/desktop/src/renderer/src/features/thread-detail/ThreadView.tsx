@@ -1,3 +1,4 @@
+import { threadDirectoryPaths } from "@pwragent/shared/path-display";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
@@ -1974,6 +1975,10 @@ export function ThreadView(props: ThreadViewProps) {
     selectedThreadKey,
     transcriptTurnPageRequestPending,
   ]);
+  const selectedThreadDirectoryPaths = useMemo(
+    () => (selectedThread ? threadDirectoryPaths(selectedThread) : []),
+    [selectedThread],
+  );
   const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
     if (!selectedThread || !selectedThreadKey) {
       return undefined;
@@ -1993,8 +1998,11 @@ export function ThreadView(props: ThreadViewProps) {
         ? { federationTarget: selectedThread.federation.ref.target }
         : {}),
       ...(projectPath ? { projectPath } : {}),
+      ...(selectedThreadDirectoryPaths.length > 0
+        ? { directoryPaths: selectedThreadDirectoryPaths }
+        : {}),
     };
-  }, [selectedThread, selectedThreadKey]);
+  }, [selectedThread, selectedThreadDirectoryPaths, selectedThreadKey]);
   const selectedThreadTerminalOpen = selectedThreadKey
     ? terminals.isPanelOpen(selectedThreadKey)
     : false;
@@ -3706,7 +3714,7 @@ export function ThreadView(props: ThreadViewProps) {
               activeTurnId={props.activeTurnId}
               activeTurnStartedAt={props.activeTurnStartedAt}
               applications={props.applications}
-              directoryPaths={threadDirectoryPaths(selectedThread!)}
+              directoryPaths={selectedThreadDirectoryPaths}
               desktopApi={props.desktopApi}
               error={props.transcriptError}
               fileViewerContext={fileViewerContext}
@@ -3783,6 +3791,8 @@ export function ThreadView(props: ThreadViewProps) {
             applications={props.applications}
             changedFilesEntry={liveWorkRailChangedFilesEntry}
             desktopApi={props.desktopApi}
+            directoryPaths={selectedThreadDirectoryPaths}
+            fileViewerContext={fileViewerContext}
             editedFileGroups={
               editedFilesDock === "above" ? editedFileGroups : undefined
             }
@@ -4260,17 +4270,6 @@ export function ThreadView(props: ThreadViewProps) {
   }
 
   return renderThreadLayout();
-}
-
-function threadDirectoryPaths(thread: NavigationThreadSummary): string[] {
-  const linkedDirectoryPaths = thread.linkedDirectories.flatMap((directory) => {
-    const paths = [directory.path];
-    if (directory.worktreePath && directory.worktreePath !== directory.path) {
-      paths.push(directory.worktreePath);
-    }
-    return paths;
-  });
-  return thread.projectKey ? [thread.projectKey, ...linkedDirectoryPaths] : linkedDirectoryPaths;
 }
 
 // Pure header projection shared by the thread, launchpad and setup views.

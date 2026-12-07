@@ -124,6 +124,7 @@ export const PendingApprovalCard = memo(function PendingApprovalCard(
           applications={props.applications}
           className="transcript-request__prompt"
           desktopApi={props.desktopApi}
+          directoryPaths={props.directoryPaths}
           text={model.prose}
           threadLinkSource={props.threadLinkSource}
         />
