@@ -288,4 +288,265 @@ describe("factory-delivery-loop-runtime", () => {
     const removed = await runtime.command({ action: "remove_owner_login", projectKey, login: "rivera-ops" });
     expect(removed.config.ownerLogins).toEqual([]);
   });
+
+  it("interrupts active tasks mid-run on terminal/backlog/requires_human/stuck transitions and cleans up terminal worktrees idempotently", async () => {
+    const store = createMemoryStore();
+    let clock = 1_790_000_000_000;
+    const interruptCalls: Array<{ issueKey: string; taskId: string; cleanupWorktree: boolean }> = [];
+    const cleanupCalls: Array<{ issueKey: string; threadId: string }> = [];
+    let failInterrupt = false;
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      ports: {
+        interruptTask: async (input) => {
+          if (failInterrupt) throw new Error("Provider interrupt failed");
+          interruptCalls.push({
+            issueKey: input.issueKey,
+            taskId: input.taskId,
+            cleanupWorktree: input.cleanupWorktree,
+          });
+        },
+        cleanupWorktree: async (input) => {
+          cleanupCalls.push({ issueKey: input.issueKey, threadId: input.threadId });
+        },
+        dispatchTask: async ({ issue }) => ({
+          taskId: `thread-${issue.id}`,
+          owningThreadId: `thread-${issue.id}`,
+          owningWorktreePath: `/tmp/wt/${issue.id}`,
+        }),
+        transitionIssueState: async () => undefined,
+      },
+      now: () => clock,
+    });
+
+    const projectKey = "directory:/example/local-only";
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    // Seed two active running items: one moved to Canceled (terminal -> interrupt + cleanup),
+    // one moved to Backlog (paused -> interrupt only, worktree preserved).
+    const canceledRunning: FactoryDeliveryLoopIssueInput = {
+      id: "loc-1",
+      key: "LOCAL-1",
+      title: "Canceled mid-run",
+      source: "local_brief",
+      state: "canceled",
+      labels: [],
+      updatedAt: clock,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      owningThreadId: "thread-loc-1",
+      owningWorktreePath: "/tmp/wt/loc-1",
+      liveTask: {
+        taskId: "thread-loc-1",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 60_000,
+        lastUpdatedAt: clock - 10_000,
+        status: "running",
+      },
+      attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const backlogRunning: FactoryDeliveryLoopIssueInput = {
+      id: "loc-2",
+      key: "LOCAL-2",
+      title: "Moved back to Backlog mid-run",
+      source: "local_brief",
+      state: "backlog",
+      labels: [],
+      updatedAt: clock,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      owningThreadId: "thread-loc-2",
+      owningWorktreePath: "/tmp/wt/loc-2",
+      liveTask: {
+        taskId: "thread-loc-2",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 60_000,
+        lastUpdatedAt: clock - 10_000,
+        status: "running",
+      },
+      attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    store.saveIssuesBatch(projectKey, [canceledRunning, backlogRunning]);
+
+    // Dry run never interrupts or cleans up.
+    const dryRes = await runtime.evaluateTick({ projectKey, dryRunOverride: true });
+    expect(dryRes.tick.actions.map((a) => a.action)).toEqual(["cancel_task", "cancel_task"]);
+    expect(interruptCalls).toHaveLength(0);
+    expect(cleanupCalls).toHaveLength(0);
+
+    // Failed interrupt does not clear liveTask in SQLite.
+    failInterrupt = true;
+    await expect(runtime.evaluateTick({ projectKey })).rejects.toThrow("Provider interrupt failed");
+    expect(store.listIssues(projectKey).find((i) => i.id === "loc-1")?.liveTask?.status).toBe("running");
+
+    // Live tick interrupts both, cleans up ONLY the terminal worktree, and preserves Backlog worktree.
+    failInterrupt = false;
+    clock += 1000;
+    const liveRes = await runtime.evaluateTick({ projectKey });
+    expect(interruptCalls).toEqual([
+      { issueKey: "LOCAL-1", taskId: "thread-loc-1", cleanupWorktree: true },
+      { issueKey: "LOCAL-2", taskId: "thread-loc-2", cleanupWorktree: false },
+    ]);
+    expect(cleanupCalls).toEqual([{ issueKey: "LOCAL-1", threadId: "thread-loc-1" }]);
+
+    const after1 = liveRes.snapshot.issues.find((i) => i.id === "loc-1")!;
+    const after2 = liveRes.snapshot.issues.find((i) => i.id === "loc-2")!;
+    expect(after1.liveTask).toBeUndefined();
+    expect(after1.owningThreadId).toBeUndefined();
+    expect(after1.worktreeCleanedUpAt).toBe(clock);
+    expect(after2.liveTask).toBeUndefined();
+    expect(after2.owningThreadId).toBe("thread-loc-2");
+    expect(after2.worktreeCleanedUpAt).toBeUndefined();
+
+    // Subsequent tick is completely idempotent (0 interrupts, 0 cleanups).
+    clock += 1000;
+    await runtime.evaluateTick({ projectKey });
+    expect(interruptCalls).toHaveLength(2);
+    expect(cleanupCalls).toHaveLength(1);
+  });
+
+  it("enrolls, dispatches, reuses owning thread/worktree across fix cycles, and lands local work items with zero Linear connection", async () => {
+    const store = createMemoryStore();
+    let clock = 1_790_000_000_000;
+    const dispatchLog: Array<{ action: string; reuseOwningThreadId?: string; owningThreadId?: string }> = [];
+    const cleanupLog: string[] = [];
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      ports: {
+        dispatchTask: async ({ action, issue }) => {
+          dispatchLog.push({
+            action: action.action,
+            reuseOwningThreadId: action.reuseOwningThreadId,
+            owningThreadId: issue.owningThreadId,
+          });
+          if (action.action === "dispatch_review") {
+            return { taskId: `reviewer-${clock}` };
+          }
+          const threadId = action.reuseOwningThreadId ?? issue.owningThreadId ?? "thread-local-wt-1";
+          return {
+            taskId: threadId,
+            owningThreadId: threadId,
+            owningWorktreePath: "/tmp/wt/local-brief-1",
+            reusedOwningThread: Boolean(action.reuseOwningThreadId),
+          };
+        },
+        cleanupWorktree: async ({ threadId }) => {
+          cleanupLog.push(threadId);
+        },
+        transitionIssueState: async () => undefined,
+      },
+      now: () => ++clock,
+    });
+
+    const projectKey = "directory:/example/no-linear";
+    // Enroll without any linearTeamKey.
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    // Upsert a local work item into Backlog, then release it to Todo.
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: {
+        id: "brief-1",
+        key: "LOCAL-1",
+        title: "Ship local-first delivery loop",
+        source: "local_brief",
+        state: "backlog",
+      },
+    });
+    const backlogTick = await runtime.evaluateTick({ projectKey });
+    expect(backlogTick.tick.actions[0]?.action).toBe("wait");
+
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "brief-1",
+      nextState: "todo",
+    });
+
+    // Tick 1: Dispatches implement and binds owningThreadId.
+    const implTick = await runtime.evaluateTick({ projectKey });
+    expect(implTick.tick.actions[0]?.action).toBe("dispatch_implement");
+    expect(implTick.snapshot.issues[0]?.owningThreadId).toBe("thread-local-wt-1");
+    expect(implTick.snapshot.issues[0]?.owningWorktreePath).toBe("/tmp/wt/local-brief-1");
+
+    // Simulate PR opened with failing CI and builder idle.
+    const head1 = "a".repeat(40);
+    store.saveIssuesBatch(projectKey, [{
+      ...implTick.snapshot.issues[0]!,
+      state: "pending_ci",
+      liveTask: undefined,
+      pr: {
+        number: 77,
+        url: "https://github.com/example/no-linear/pull/77",
+        title: "LOCAL-1 Ship local-first delivery loop",
+        state: "open",
+        headBranch: "factory/local-1",
+        headOid: head1,
+        mergeableState: "clean",
+        autoMergeArmed: false,
+        checks: [{ name: "unit", status: "completed", conclusion: "failure", isRequired: true }],
+        reviews: [],
+        reviewThreads: [],
+      },
+    }]);
+
+    // Tick 2: CI fix MUST reuse owningThreadId (not create a second worktree).
+    const ciFixTick = await runtime.evaluateTick({ projectKey });
+    expect(ciFixTick.tick.actions[0]?.action).toBe("dispatch_ci_fix");
+    expect(ciFixTick.tick.actions[0]?.reuseOwningThreadId).toBe("thread-local-wt-1");
+
+    // Simulate CI green -> independent reviewer dispatches WITHOUT reusing builder thread,
+    // while preserving owningThreadId on the issue.
+    store.saveIssuesBatch(projectKey, [{
+      ...ciFixTick.snapshot.issues[0]!,
+      liveTask: undefined,
+      pr: {
+        ...ciFixTick.snapshot.issues[0]!.pr!,
+        checks: [{ name: "unit", status: "completed", conclusion: "success", isRequired: true }],
+      },
+    }]);
+    const reviewTick = await runtime.evaluateTick({ projectKey });
+    expect(reviewTick.tick.actions[0]?.action).toBe("dispatch_review");
+    expect(reviewTick.tick.actions[0]?.reuseOwningThreadId).toBeUndefined();
+    expect(reviewTick.snapshot.issues[0]?.owningThreadId).toBe("thread-local-wt-1");
+
+    // Simulate reviewer request_changes -> review fix reuses owningThreadId.
+    store.saveIssuesBatch(projectKey, [{
+      ...reviewTick.snapshot.issues[0]!,
+      liveTask: undefined,
+      agentReviewedHeadOid: head1,
+      agentReviewVerdict: "request_changes",
+    }]);
+    const revFixTick = await runtime.evaluateTick({ projectKey });
+    expect(revFixTick.tick.actions[0]?.action).toBe("dispatch_review_fix");
+    expect(revFixTick.tick.actions[0]?.reuseOwningThreadId).toBe("thread-local-wt-1");
+
+    // Simulate PR merged -> local item automatically transitions to Done and cleans up worktree!
+    store.saveIssuesBatch(projectKey, [{
+      ...revFixTick.snapshot.issues[0]!,
+      liveTask: undefined,
+      pr: { ...revFixTick.snapshot.issues[0]!.pr!, state: "merged" },
+    }]);
+    const mergedTick = await runtime.evaluateTick({ projectKey });
+    expect(mergedTick.tick.actions[0]?.action).toBe("transition_state");
+    expect(mergedTick.tick.actions[0]?.nextState).toBe("done");
+    expect(cleanupLog).toEqual(["thread-local-wt-1"]);
+    expect(mergedTick.snapshot.issues[0]?.owningThreadId).toBeUndefined();
+
+    expect(dispatchLog).toEqual([
+      { action: "dispatch_implement", reuseOwningThreadId: undefined, owningThreadId: undefined },
+      { action: "dispatch_ci_fix", reuseOwningThreadId: "thread-local-wt-1", owningThreadId: "thread-local-wt-1" },
+      { action: "dispatch_review", reuseOwningThreadId: undefined, owningThreadId: "thread-local-wt-1" },
+      { action: "dispatch_review_fix", reuseOwningThreadId: "thread-local-wt-1", owningThreadId: "thread-local-wt-1" },
+    ]);
+  });
 });

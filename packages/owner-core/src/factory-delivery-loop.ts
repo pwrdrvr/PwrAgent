@@ -5,6 +5,7 @@ import {
   type FactoryDeliveryLoopActionKind,
   type FactoryDeliveryLoopAttemptCategory,
   type FactoryDeliveryLoopAutoMergeDisarm,
+  type FactoryDeliveryLoopCancelTaskIntent,
   type FactoryDeliveryLoopCaps,
   type FactoryDeliveryLoopCheckRun,
   type FactoryDeliveryLoopConfig,
@@ -756,6 +757,19 @@ function isLiveTaskStuck(task: FactoryDeliveryLoopLiveTask, now: number): boolea
   return idleMs >= STUCK_NO_UPDATE_MS && ageMs >= maxAgeMs;
 }
 
+export function isWorktreeBackedDeliveryLoopAction(action: FactoryDeliveryLoopActionKind): boolean {
+  return action === "dispatch_implement"
+    || action === "dispatch_ci_fix"
+    || action === "dispatch_review_fix"
+    || action === "dispatch_merge_queue_fix";
+}
+
+export function isLocalDeliveryLoopIssue(
+  issue: Pick<FactoryDeliveryLoopIssueInput, "source">,
+): boolean {
+  return issue.source === "local_todo" || issue.source === "local_brief";
+}
+
 function actionDisplayLabel(action: FactoryDeliveryLoopActionKind, deferred: boolean): { label: string; dryRunLabel: string } {
   if (deferred) return { label: "Wait", dryRunLabel: "Wait" };
   switch (action) {
@@ -763,6 +777,8 @@ function actionDisplayLabel(action: FactoryDeliveryLoopActionKind, deferred: boo
       return { label: "Wait", dryRunLabel: "Wait" };
     case "hold":
       return { label: "Hold", dryRunLabel: "Hold" };
+    case "cancel_task":
+      return { label: "Cancel task", dryRunLabel: "Would cancel task" };
     case "dispatch_preflight":
       return { label: "Dispatch pre-flight", dryRunLabel: "Would dispatch pre-flight" };
     case "dispatch_implement":
@@ -931,6 +947,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       reason: string;
       disarmAutoMerge?: boolean;
       autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
+      cancelTask?: FactoryDeliveryLoopCancelTaskIntent;
+      cleanupWorktreeThreadId?: string;
       dispatchCategory?: FactoryDeliveryLoopAttemptCategory | "preflight";
       sanitizedPromptBrief?: string;
     }): FactoryDeliveryLoopPlannedAction => {
@@ -940,6 +958,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       let deferredByTickCap = false;
       let disarmAutoMerge = decision.disarmAutoMerge === true;
       let autoMergeDisarmed = decision.autoMergeDisarmed;
+      const cancelTask = decision.cancelTask;
+      const cleanupWorktreeThreadId = decision.cleanupWorktreeThreadId;
       const dispatchCategory = decision.dispatchCategory;
       let notifyEscalation: boolean | undefined;
 
@@ -964,13 +984,28 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }
       } else if (action === "escalate") {
         nextAttempts = resetAttemptsAfterEscalation(nextAttempts);
+        if (cancelTask) {
+          // Mark the interrupted stuck/active task as already accounted for so
+          // moving the issue back from Requires human does not double-charge infra.
+          nextAttempts.lastClassifiedTaskId = cancelTask.taskId;
+        }
         if (tickBudgetUsed.notifications < config.caps.perTick.notifications) {
           tickBudgetUsed.notifications += 1;
           notifyEscalation = true;
         } else {
           notifyEscalation = false;
         }
+      } else if (action === "cancel_task" && cancelTask) {
+        // Intentional cancellation on ticket state/blocker change must not burn
+        // the infra failure budget on subsequent ticks.
+        nextAttempts.lastClassifiedTaskId = cancelTask.taskId;
       }
+
+      const reuseOwningThreadId = !deferredByTickCap
+        && isWorktreeBackedDeliveryLoopAction(action)
+        && issue.owningThreadId
+        ? issue.owningThreadId
+        : undefined;
 
       const labels = actionDisplayLabel(action, deferredByTickCap);
       return {
@@ -985,6 +1020,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         deferredByTickCap,
         disarmAutoMerge,
         ...(autoMergeDisarmed ? { autoMergeDisarmed } : {}),
+        ...(cancelTask ? { cancelTask } : {}),
+        ...(cleanupWorktreeThreadId ? { cleanupWorktreeThreadId } : {}),
+        ...(reuseOwningThreadId ? { reuseOwningThreadId } : {}),
         ...(refundApplied ? { refundApplied } : {}),
         ...(failureClassification ? { failureClassification } : {}),
         nextAttempts,
@@ -999,6 +1037,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
 
     const escalate = (reason: string) => {
       const disarm = Boolean(issue.pr?.autoMergeArmed);
+      const runningTask = issue.liveTask?.status === "running" ? issue.liveTask : undefined;
       return finalize({
         action: "escalate",
         nextState: "requires_human",
@@ -1013,6 +1052,15 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
             disarmedAt: now,
           },
         } : {}),
+        ...(runningTask ? {
+          cancelTask: {
+            taskId: runningTask.taskId,
+            role: runningTask.role,
+            category: runningTask.category,
+            reason,
+            cleanupWorktree: false,
+          },
+        } : {}),
       });
     };
 
@@ -1025,6 +1073,17 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       disarmReason?: string;
       briefActionSummary?: string;
     }): FactoryDeliveryLoopPlannedAction => {
+      if (openBlockers.length > 0) {
+        const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
+        const reason = cycleDetected
+          ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
+          : `blocks: ${blockerSummary}.`;
+        return finalize({
+          action: "hold",
+          nextState: issue.state,
+          reason,
+        });
+      }
       // Check infra cap first.
       if (nextAttempts.infra >= config.caps.infraFailures) {
         return escalate(
@@ -1078,8 +1137,40 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       });
     };
 
-    // Precedence 1: Terminal states and Requires human (ignored until human moves back).
+    // Precedence 1: Terminal states and Requires human.
+    // Reconcile any active turn mid-run (cancel + clean up terminal worktrees safely).
     if (isTerminalState(issue.state)) {
+      if (issue.liveTask && issue.liveTask.status === "running") {
+        const worktreeTask = issue.liveTask.role === "builder" || issue.liveTask.role === "fixer";
+        const owningThreadId = issue.owningThreadId ?? (worktreeTask ? issue.liveTask.taskId : undefined);
+        const cleanupWorktree = Boolean(owningThreadId && !issue.worktreeCleanedUpAt);
+        const reason = cleanupWorktree
+          ? `Issue moved to terminal state (${issue.state}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}) and cleaning up worktree.`
+          : `Issue moved to terminal state (${issue.state}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
+        actions.push(finalize({
+          action: "cancel_task",
+          nextState: issue.state,
+          reason,
+          cancelTask: {
+            taskId: issue.liveTask.taskId,
+            role: issue.liveTask.role,
+            category: issue.liveTask.category,
+            reason,
+            cleanupWorktree,
+            ...(owningThreadId ? { owningThreadId } : {}),
+          },
+        }));
+        continue;
+      }
+      if (issue.owningThreadId && !issue.worktreeCleanedUpAt) {
+        actions.push(finalize({
+          action: "wait",
+          nextState: issue.state,
+          reason: `Terminal state (${issue.state}); cleaning up owning worktree.`,
+          cleanupWorktreeThreadId: issue.owningThreadId,
+        }));
+        continue;
+      }
       actions.push(finalize({
         action: "wait",
         nextState: issue.state,
@@ -1088,6 +1179,22 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       continue;
     }
     if (issue.state === "requires_human") {
+      if (issue.liveTask && issue.liveTask.status === "running") {
+        const reason = `Issue moved to Requires human; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
+        actions.push(finalize({
+          action: "cancel_task",
+          nextState: "requires_human",
+          reason,
+          cancelTask: {
+            taskId: issue.liveTask.taskId,
+            role: issue.liveTask.role,
+            category: issue.liveTask.category,
+            reason,
+            cleanupWorktree: false,
+          },
+        }));
+        continue;
+      }
       actions.push(finalize({
         action: "hold",
         nextState: "requires_human",
@@ -1107,6 +1214,22 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "transition_state",
           nextState: "todo",
           reason: `Release gate satisfied by label '${config.releaseLabel}'; moving Backlog → Todo.`,
+        }));
+        continue;
+      }
+      if (issue.liveTask && issue.liveTask.status === "running" && issue.liveTask.category !== "preflight") {
+        const reason = `Issue moved back to Backlog; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
+        actions.push(finalize({
+          action: "cancel_task",
+          nextState: "backlog",
+          reason,
+          cancelTask: {
+            taskId: issue.liveTask.taskId,
+            role: issue.liveTask.role,
+            category: issue.liveTask.category,
+            reason,
+            cleanupWorktree: false,
+          },
         }));
         continue;
       }
@@ -1143,9 +1266,26 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       continue;
     }
 
-    // Precedence 4: One live task fence per issue (or escalate if stuck).
+    // Precedence 4: One live task fence per issue (interrupt if blocked or stuck).
     if (issue.liveTask && issue.liveTask.status === "running") {
-      if (isLiveTaskStuck(issue.liveTask, now)) {
+      if (openBlockers.length > 0 && issue.liveTask.category !== "preflight") {
+        const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
+        const reason = cycleDetected
+          ? `Blocking cycle detected (${cycleDetected.join(" → ")}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`
+          : `Blocked by ${blockerSummary}; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
+        actions.push(finalize({
+          action: "cancel_task",
+          nextState: issue.state,
+          reason,
+          cancelTask: {
+            taskId: issue.liveTask.taskId,
+            role: issue.liveTask.role,
+            category: issue.liveTask.category,
+            reason,
+            cleanupWorktree: false,
+          },
+        }));
+      } else if (isLiveTaskStuck(issue.liveTask, now)) {
         actions.push(escalate(
           `Live ${issue.liveTask.role} task (${issue.liveTask.taskId}) stuck without updates; escalating to Requires human.`,
         ));
@@ -1160,13 +1300,26 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       continue;
     }
 
-    // Precedence 5: Merged PR past In Progress — tick never sets Done.
+    // Precedence 5: Merged PR past Todo.
+    // Linear issues wait for Linear's GitHub integration to set Done; local work items
+    // have no external GitHub integration so the delivery loop marks them Done and cleans up.
     if (issue.pr?.state === "merged" && issue.state !== "todo") {
-      actions.push(finalize({
-        action: "wait",
-        nextState: issue.state,
-        reason: `PR #${issue.pr.number} is merged; waiting for Linear GitHub integration to set Done.`,
-      }));
+      if (isLocalDeliveryLoopIssue(issue)) {
+        actions.push(finalize({
+          action: "transition_state",
+          nextState: "done",
+          reason: `PR #${issue.pr.number} is merged; marking local work item Done.`,
+          ...(issue.owningThreadId && !issue.worktreeCleanedUpAt
+            ? { cleanupWorktreeThreadId: issue.owningThreadId }
+            : {}),
+        }));
+      } else {
+        actions.push(finalize({
+          action: "wait",
+          nextState: issue.state,
+          reason: `PR #${issue.pr.number} is merged; waiting for Linear GitHub integration to set Done.`,
+        }));
+      }
       continue;
     }
 
@@ -1228,6 +1381,18 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "transition_state",
           nextState: "pending_ci",
           reason: `PR #${issue.pr.number} found; moving to Pending CI.`,
+        }));
+        continue;
+      }
+      if (openBlockers.length > 0) {
+        const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
+        const reason = cycleDetected
+          ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
+          : `blocks: ${blockerSummary}.`;
+        actions.push(finalize({
+          action: "hold",
+          nextState: "in_progress",
+          reason,
         }));
         continue;
       }

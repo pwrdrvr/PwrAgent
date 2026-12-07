@@ -303,11 +303,26 @@ export interface FactoryDeliveryLoopQuotedComment {
 
 export type FactoryDeliveryLoopPreflightStatus = "none" | "running" | "posted" | "skipped";
 
+export const FACTORY_DELIVERY_LOOP_ISSUE_SOURCES = [
+  "linear",
+  "local_todo",
+  "local_brief",
+  "github",
+] as const;
+
+export type FactoryDeliveryLoopIssueSource = (typeof FACTORY_DELIVERY_LOOP_ISSUE_SOURCES)[number];
+
 export interface FactoryDeliveryLoopIssueInput {
   id: string;
   key: string;
   title: string;
   description?: string;
+  /** Origin of this work item. Defaults to `"linear"` when omitted. */
+  source?: FactoryDeliveryLoopIssueSource;
+  /** Underlying local `ThreadTodo` id when `source === "local_todo"`. */
+  sourceTodoId?: string;
+  /** Optional raising thread reference for local work items. */
+  sourceThreadUrl?: string;
   state: FactoryDeliveryLoopState;
   labels: string[];
   branchName?: string;
@@ -316,6 +331,17 @@ export interface FactoryDeliveryLoopIssueInput {
   blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
   preflightStatus: FactoryDeliveryLoopPreflightStatus;
   pr?: FactoryDeliveryLoopPullRequest;
+  /**
+   * Thread reference (raw Codex threadId or PwrAgent thread URL) that owns
+   * this work item's isolated implementation/fix worktree. Follow-up
+   * implement, CI fix, review fix, and merge-queue fix dispatches resume
+   * this thread instead of spawning duplicate worktrees.
+   */
+  owningThreadId?: string;
+  /** Isolated worktree directory path bound to `owningThreadId`, when known. */
+  owningWorktreePath?: string;
+  /** Timestamp when a terminal worktree was safely cleaned up (idempotency guard). */
+  worktreeCleanedUpAt?: number;
   liveTask?: FactoryDeliveryLoopLiveTask;
   lastCompletedTask?: FactoryDeliveryLoopLiveTask;
   agentReviewedHeadOid?: string;
@@ -329,6 +355,7 @@ export interface FactoryDeliveryLoopIssueInput {
 export type FactoryDeliveryLoopActionKind =
   | "wait"
   | "hold"
+  | "cancel_task"
   | "dispatch_preflight"
   | "dispatch_implement"
   | "dispatch_ci_fix"
@@ -338,6 +365,16 @@ export type FactoryDeliveryLoopActionKind =
   | "transition_state"
   | "arm_auto_merge"
   | "escalate";
+
+export interface FactoryDeliveryLoopCancelTaskIntent {
+  taskId: string;
+  role: FactoryDeliveryLoopTaskRole;
+  category: FactoryDeliveryLoopAttemptCategory | "preflight";
+  reason: string;
+  /** True when the work item reached a terminal state and its owning worktree should be cleaned up. */
+  cleanupWorktree: boolean;
+  owningThreadId?: string;
+}
 
 export interface FactoryDeliveryLoopPlannedAction {
   issueId: string;
@@ -351,6 +388,12 @@ export interface FactoryDeliveryLoopPlannedAction {
   deferredByTickCap: boolean;
   disarmAutoMerge: boolean;
   autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
+  /** Non-empty when a running turn must be interrupted (and optionally its terminal worktree cleaned up). */
+  cancelTask?: FactoryDeliveryLoopCancelTaskIntent;
+  /** Non-empty when a terminal work item has an idle owning worktree that should be safely archived/cleaned up. */
+  cleanupWorktreeThreadId?: string;
+  /** Existing owning thread reference to reuse when dispatching a worktree-backed builder/fixer turn. */
+  reuseOwningThreadId?: string;
   refundApplied?: {
     category: FactoryDeliveryLoopAttemptCategory;
     reason: string;
@@ -438,7 +481,34 @@ export type FactoryDeliveryLoopCommand =
     projectKey: string;
     issues?: FactoryDeliveryLoopIssueInput[];
     dryRunOverride?: boolean;
+  }
+  | {
+    action: "upsert_local_item";
+    projectKey: string;
+    item: FactoryDeliveryLoopLocalItemInput;
+  }
+  | {
+    action: "transition_local_item";
+    projectKey: string;
+    issueId: string;
+    nextState: FactoryDeliveryLoopState;
+    blockedBy?: FactoryDeliveryLoopBlockingIssueRef[];
   };
+
+export interface FactoryDeliveryLoopLocalItemInput {
+  id: string;
+  key?: string;
+  title: string;
+  description?: string;
+  source?: "local_todo" | "local_brief";
+  sourceTodoId?: string;
+  sourceThreadUrl?: string;
+  state?: FactoryDeliveryLoopState;
+  labels?: string[];
+  branchName?: string;
+  blockedBy?: FactoryDeliveryLoopBlockingIssueRef[];
+  preflightStatus?: FactoryDeliveryLoopPreflightStatus;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Schema-validated station handoffs (outputSchema)                           */

@@ -30,6 +30,7 @@ import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-lo
 import {
   buildDeliveryLoopDispatchPrompt,
   createFactoryDeliveryLoopOwnerWiring,
+  hydrateLocalTodosAsDeliveryLoopItems,
   observeThreadAsDeliveryLoopTaskStatus,
   parseAssistantReviewerVerdict,
 } from "../factory/factory-delivery-loop-wiring";
@@ -920,5 +921,252 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
       });
     }
     expect(sessionsOpened).toBe(1);
+  });
+
+  it("hydrates Linear MCP v1.0.2 payloads and live blockedBy relations via cached get_issue calls", async () => {
+    let clock = 1_790_000_000_000;
+    const getIssueCalls: Array<Record<string, unknown>> = [];
+    let blockerState = "In Progress";
+    let blockerStatusType = "started";
+
+    const linearClient = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [makeLinearConnection({ id: "lin-1" })],
+      openSession: async () => ({
+        listToolNames: async () => ["list_issues", "get_issue", "list_issue_statuses"],
+        callTool: async (name: string, args: Record<string, unknown>) => {
+          if (name === "list_issues") {
+            return mcpJson({
+              issues: [
+                {
+                  id: "PWR-281",
+                  uuid: "uuid-281",
+                  title: "Fix reconciliation",
+                  status: blockerState,
+                  statusType: blockerStatusType,
+                  labels: ["Feature"],
+                  gitBranchName: "harold/pwr-281",
+                  updatedAt: "2026-12-06T20:00:00.000Z",
+                },
+                {
+                  id: "PWR-299",
+                  uuid: "uuid-299",
+                  title: "Add structured dispositions",
+                  status: "Todo",
+                  statusType: "unstarted",
+                  labels: ["Feature"],
+                  gitBranchName: "harold/pwr-299",
+                  updatedAt: "2026-12-06T21:00:00.000Z",
+                },
+              ],
+            });
+          }
+          if (name === "get_issue") {
+            getIssueCalls.push(args);
+            if (args.id === "PWR-299") {
+              return mcpJson({
+                id: "PWR-299",
+                relations: {
+                  blocks: [],
+                  blockedBy: [{ id: "PWR-281", title: "Fix reconciliation" }],
+                  relatedTo: [],
+                  duplicateOf: null,
+                },
+              });
+            }
+            return mcpJson({
+              id: args.id,
+              relations: { blocks: [], blockedBy: [], relatedTo: [], duplicateOf: null },
+            });
+          }
+          return mcpJson({ statuses: [{ id: "st-1", name: "Todo", type: "unstarted" }] });
+        },
+        close: () => undefined,
+      }),
+    }, { now: () => clock });
+
+    const first = await linearClient.fetchTeamSyncData!({
+      teamKey: "PWR",
+      signal: new AbortController().signal,
+    });
+    expect(first.issues).toHaveLength(2);
+    const pwr299 = first.issues.find((i) => i.key === "PWR-299")!;
+    expect(pwr299.id).toBe("uuid-299");
+    expect(pwr299.state).toBe("todo");
+    expect(pwr299.blockedBy).toEqual([{ id: "uuid-281", key: "PWR-281", state: "in_progress" }]);
+    expect(getIssueCalls).toHaveLength(2);
+
+    // Repeating within cache TTL when blocker moves to Done reconciles blocker state in-memory
+    // with ZERO extra get_issue MCP calls!
+    clock += 30_000;
+    blockerState = "Done";
+    blockerStatusType = "completed";
+    const second = await linearClient.fetchTeamSyncData!({
+      teamKey: "PWR",
+      signal: new AbortController().signal,
+    });
+    const pwr299After = second.issues.find((i) => i.key === "PWR-299")!;
+    expect(pwr299After.blockedBy).toEqual([{ id: "uuid-281", key: "PWR-281", state: "done" }]);
+    expect(getIssueCalls).toHaveLength(2);
+  });
+
+  it("runs local ThreadTodo work items end-to-end without Linear, reuses owning thread, and cancels + cleans up on todo dismissal", async () => {
+    const projectKey = "directory:/example/local-repo";
+    let todoStatus: "open" | "done" | "dismissed" = "open";
+    const dispatched: Array<{ workMode: string; existingThreadId?: string; prompt: string }> = [];
+    const interrupted: string[] = [];
+    const cleanedUp: string[] = [];
+
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      // Zero linearClient!
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      listLocalWorkItems: async ({ persistedIssues }) => hydrateLocalTodosAsDeliveryLoopItems({
+        projectKey,
+        persistedIssues,
+        todos: [
+          {
+            id: "todo-abc123",
+            backend: "codex",
+            threadId: "src-thread-1",
+            kind: "handoff",
+            title: "Extract shared cache helper",
+            status: todoStatus,
+            createdAt: 1_790_000_000_000,
+            updatedAt: 1_790_000_000_000,
+            sourceProject: { key: projectKey, label: "local-repo", path: "/example/local-repo" },
+            action: {
+              type: "start_thread",
+              prompt: "Extract shared cache helper and add unit tests.",
+              workMode: "worktree",
+            },
+          },
+        ],
+      }),
+      dispatchThread: async ({ workMode, existingThreadId, prompt }) => {
+        dispatched.push({ workMode, existingThreadId, prompt });
+        const threadId = existingThreadId ?? "wt-thread-local-1";
+        return {
+          threadId,
+          worktreePath: "/tmp/wt/todo-abc123",
+          reusedOwningThread: Boolean(existingThreadId),
+        };
+      },
+      interruptThread: async ({ threadId }) => {
+        interrupted.push(threadId);
+      },
+      cleanupThreadWorktree: async ({ threadId }) => {
+        cleanedUp.push(threadId);
+      },
+      readTaskStatus: async (taskId) => ({ taskId, status: "running" }),
+      now: () => 1_790_000_100_000,
+    });
+
+    const config = {
+      ...defaultFactoryDeliveryLoopConfig(projectKey),
+      enrolled: true,
+      mode: "live" as const,
+    };
+
+    // 1. Fresh open ThreadTodo hydrates into Backlog (human release gate, no preflight spam).
+    const sync1 = await wiring.syncProjectIssues({
+      projectKey,
+      config,
+      persistedIssues: [],
+      signal: new AbortController().signal,
+    });
+    expect(sync1.warnings).toEqual([]);
+    expect(sync1.issues).toHaveLength(1);
+    expect(sync1.issues[0]).toMatchObject({
+      id: "local-todo:todo-abc123",
+      source: "local_todo",
+      sourceTodoId: "todo-abc123",
+      state: "backlog",
+      preflightStatus: "skipped",
+    });
+
+    // 2. Release to Todo and dispatch -> binds owningThreadId.
+    const released: FactoryDeliveryLoopIssueInput = { ...sync1.issues[0]!, state: "todo" };
+    const tick1 = evaluateDeliveryLoopTick({ config, issues: [released], now: 1_790_000_100_000 });
+    expect(tick1.actions[0]?.action).toBe("dispatch_implement");
+    const dispatchRes = await wiring.ports.dispatchTask!({
+      projectKey,
+      action: tick1.actions[0]!,
+      issue: released,
+    });
+    expect(dispatchRes).toMatchObject({
+      taskId: "wt-thread-local-1",
+      owningThreadId: "wt-thread-local-1",
+      owningWorktreePath: "/tmp/wt/todo-abc123",
+    });
+
+    // Transitioning local item does NOT throw without Linear client.
+    await expect(wiring.ports.transitionIssueState!({
+      projectKey,
+      issueId: released.id,
+      issueKey: released.key,
+      source: "local_todo",
+      sourceTodoId: "todo-abc123",
+      previousState: "todo",
+      nextState: "in_progress",
+      reason: "Released",
+    })).resolves.toBeUndefined();
+
+    // 3. Follow-up continuation reuses wt-thread-local-1.
+    const idleRetry: FactoryDeliveryLoopIssueInput = {
+      ...released,
+      state: "in_progress",
+      owningThreadId: "wt-thread-local-1",
+      owningWorktreePath: "/tmp/wt/todo-abc123",
+    };
+    const tick2 = evaluateDeliveryLoopTick({ config, issues: [idleRetry], now: 1_790_000_200_000 });
+    expect(tick2.actions[0]?.action).toBe("dispatch_implement");
+    expect(tick2.actions[0]?.reuseOwningThreadId).toBe("wt-thread-local-1");
+    await wiring.ports.dispatchTask!({
+      projectKey,
+      action: tick2.actions[0]!,
+      issue: idleRetry,
+    });
+    expect(dispatched[1]?.existingThreadId).toBe("wt-thread-local-1");
+    expect(dispatched[1]?.prompt).toContain("existing thread and worktree");
+
+    // 4. Operator dismisses the ThreadTodo while its turn is running -> sync overrides state to
+    // canceled -> next tick plans cancel_task with cleanupWorktree=true -> ports interrupt + archive!
+    todoStatus = "dismissed";
+    const runningPersisted: FactoryDeliveryLoopIssueInput = {
+      ...idleRetry,
+      liveTask: {
+        taskId: "wt-thread-local-1",
+        role: "builder",
+        category: "implement",
+        startedAt: 1_790_000_200_000,
+        lastUpdatedAt: 1_790_000_200_000,
+        status: "running",
+      },
+    };
+    const sync2 = await wiring.syncProjectIssues({
+      projectKey,
+      config,
+      persistedIssues: [runningPersisted],
+      signal: new AbortController().signal,
+    });
+    expect(sync2.issues[0]?.state).toBe("canceled");
+    expect(sync2.issues[0]?.liveTask?.status).toBe("running");
+
+    const cancelTick = evaluateDeliveryLoopTick({ config, issues: sync2.issues, now: 1_790_000_300_000 });
+    expect(cancelTick.actions[0]?.action).toBe("cancel_task");
+    expect(cancelTick.actions[0]?.cancelTask?.cleanupWorktree).toBe(true);
+    await wiring.ports.cancelTask!({
+      projectKey,
+      issueId: sync2.issues[0]!.id,
+      issueKey: sync2.issues[0]!.key,
+      source: "local_todo",
+      ...cancelTick.actions[0]!.cancelTask!,
+      owningWorktreePath: sync2.issues[0]!.owningWorktreePath,
+    });
+    expect(interrupted).toEqual(["wt-thread-local-1"]);
+    expect(cleanedUp).toEqual(["wt-thread-local-1"]);
   });
 });

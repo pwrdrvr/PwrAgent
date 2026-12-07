@@ -1415,4 +1415,393 @@ describe("factory-delivery-loop property and MBT invariants", () => {
       { numRuns: NUM_RUNS },
     );
   });
+
+  it("cancels live tasks mid-run on terminal, paused, requires_human, blocked, and stuck states while preserving non-terminal worktrees", () => {
+    const cancelStateArb = fc.constantFrom<FactoryDeliveryLoopState>(
+      "done",
+      "canceled",
+      "duplicate",
+      "requires_human",
+      "backlog",
+      "in_progress",
+      "pending_ci",
+      "applying_feedback",
+    );
+    const roleArb = fc.constantFrom<FactoryDeliveryLoopLiveTask["role"]>(
+      "builder",
+      "fixer",
+      "reviewer",
+      "researcher",
+    );
+
+    fc.assert(
+      fc.property(
+        cancelStateArb,
+        roleArb,
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        (state, role, hasBlocker, hasOwningThread, isStuck) => {
+          const now = 1_790_050_000_000;
+          const config = makeConfig({ mode: "live", preflightEnabled: true });
+          const category: FactoryDeliveryLoopLiveTask["category"] = role === "researcher"
+            ? "preflight"
+            : role === "reviewer"
+              ? "reviewer_boot"
+              : role === "builder"
+                ? "implement"
+                : "ci_fix";
+          const ageMs = isStuck ? 260 * 60_000 : 10 * 60_000;
+          const idleMs = isStuck ? 35 * 60_000 : 2 * 60_000;
+          const liveTask: FactoryDeliveryLoopLiveTask = {
+            taskId: `task-${state}-${role}`,
+            role,
+            category,
+            startedAt: now - ageMs,
+            lastUpdatedAt: now - idleMs,
+            status: "running",
+          };
+          const issue = makeIssue({
+            state,
+            preflightStatus: category === "preflight" ? "running" : "posted",
+            blockedBy: hasBlocker ? [{ id: "blk-1", key: "AST-999", state: "in_progress" }] : [],
+            owningThreadId: hasOwningThread ? "thread-owner-1" : undefined,
+            liveTask,
+          });
+
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          const planned = tick.actions[0]!;
+          const isTerminal = FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(state);
+
+          if (isTerminal) {
+            expect(planned.action).toBe("cancel_task");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            const expectedWorktreeCleanup = hasOwningThread || role === "builder" || role === "fixer";
+            expect(planned.cancelTask?.cleanupWorktree).toBe(expectedWorktreeCleanup);
+            expect(planned.nextAttempts.lastClassifiedTaskId).toBe(liveTask.taskId);
+            expect(planned.nextAttempts.infra).toBe(issue.attempts.infra);
+            return;
+          }
+
+          if (state === "requires_human") {
+            expect(planned.action).toBe("cancel_task");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+            expect(planned.nextAttempts.lastClassifiedTaskId).toBe(liveTask.taskId);
+            expect(planned.nextAttempts.infra).toBe(issue.attempts.infra);
+            return;
+          }
+
+          if (state === "backlog") {
+            if (category === "preflight") {
+              expect(planned.action).toBe("wait");
+              expect(planned.cancelTask).toBeUndefined();
+            } else {
+              expect(planned.action).toBe("cancel_task");
+              expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+              expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+              expect(planned.nextAttempts.infra).toBe(issue.attempts.infra);
+            }
+            return;
+          }
+
+          // Active states: blocked non-preflight cancels; stuck escalates WITH cancelTask; otherwise waits.
+          if (hasBlocker && category !== "preflight") {
+            expect(planned.action).toBe("cancel_task");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+          } else if (isStuck) {
+            expect(planned.action).toBe("escalate");
+            expect(planned.nextState).toBe("requires_human");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+            expect(planned.nextAttempts.lastClassifiedTaskId).toBe(liveTask.taskId);
+          } else {
+            expect(planned.action).toBe("wait");
+            expect(planned.cancelTask).toBeUndefined();
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("reuses owning thread across implement/ci_fix/review_fix/merge_queue_fix, keeps reviewer independent, and settles local merged items", () => {
+    type ReuseStep =
+      | { kind: "tick" }
+      | { kind: "finish_task_open_pr"; headOid: string }
+      | { kind: "finish_task_no_pr" }
+      | { kind: "ci_fail" }
+      | { kind: "ci_pass" }
+      | { kind: "reviewer_verdict"; verdict: "approve" | "request_changes" }
+      | { kind: "trusted_approve" }
+      | { kind: "trusted_request_changes" }
+      | { kind: "merge_queue_conflict" }
+      | { kind: "move_to"; state: FactoryDeliveryLoopState }
+      | { kind: "add_blocker" }
+      | { kind: "clear_blocker" }
+      | { kind: "merge_pr" };
+
+    const stepArb: fc.Arbitrary<ReuseStep> = fc.oneof(
+      fc.constant({ kind: "tick" as const }),
+      fc.record({
+        kind: fc.constant("finish_task_open_pr" as const),
+        headOid: fc.constantFrom("aaaaaaa" + "1".repeat(33), "bbbbbbb" + "2".repeat(33)),
+      }),
+      fc.constant({ kind: "finish_task_no_pr" as const }),
+      fc.constant({ kind: "ci_fail" as const }),
+      fc.constant({ kind: "ci_pass" as const }),
+      fc.record({
+        kind: fc.constant("reviewer_verdict" as const),
+        verdict: fc.constantFrom<"approve" | "request_changes">("approve", "request_changes"),
+      }),
+      fc.constant({ kind: "trusted_approve" as const }),
+      fc.constant({ kind: "trusted_request_changes" as const }),
+      fc.constant({ kind: "merge_queue_conflict" as const }),
+      fc.record({
+        kind: fc.constant("move_to" as const),
+        state: fc.constantFrom<FactoryDeliveryLoopState>("backlog", "todo", "requires_human", "canceled", "done", "duplicate"),
+      }),
+      fc.constant({ kind: "add_blocker" as const }),
+      fc.constant({ kind: "clear_blocker" as const }),
+      fc.constant({ kind: "merge_pr" as const }),
+    );
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"linear" | "local_todo" | "local_brief">("linear", "local_todo", "local_brief"),
+        fc.array(stepArb, { minLength: 5, maxLength: 24, size: "max" }),
+        (source, steps) => {
+          const config = makeConfig({
+            mode: "live",
+            ownerLogins: ["owner-alice"],
+            linearTeamKey: source === "linear" ? "AST" : undefined,
+          });
+          let now = 1_790_000_000_000;
+          let issue = makeIssue({
+            source,
+            state: "todo",
+            preflightStatus: "skipped",
+          });
+          let worktreeCreations = 0;
+          let boundOwningThreadId: string | undefined;
+
+          for (const step of steps) {
+            now += 60_000;
+            switch (step.kind) {
+              case "tick": {
+                const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+                const planned = tick.actions[0]!;
+
+                // Worktree-backed actions MUST reuse the bound owning thread once created.
+                if (
+                  planned.action === "dispatch_implement"
+                  || planned.action === "dispatch_ci_fix"
+                  || planned.action === "dispatch_review_fix"
+                  || planned.action === "dispatch_merge_queue_fix"
+                ) {
+                  if (boundOwningThreadId) {
+                    expect(planned.reuseOwningThreadId).toBe(boundOwningThreadId);
+                  } else {
+                    worktreeCreations += 1;
+                    boundOwningThreadId = `thread-wt-${worktreeCreations}`;
+                  }
+                  expect(worktreeCreations).toBeLessThanOrEqual(1);
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    owningThreadId: boundOwningThreadId,
+                    worktreeCleanedUpAt: undefined,
+                    attempts: planned.nextAttempts,
+                    liveTask: {
+                      taskId: boundOwningThreadId,
+                      role: planned.action === "dispatch_implement" ? "builder" : "fixer",
+                      category: planned.dispatchCategory ?? "implement",
+                      startedAt: now,
+                      lastUpdatedAt: now,
+                      status: "running",
+                      ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
+                    },
+                  };
+                } else if (planned.action === "dispatch_review") {
+                  // Independent reviewer MUST NEVER reuse the builder's owning thread.
+                  expect(planned.reuseOwningThreadId).toBeUndefined();
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                    liveTask: {
+                      taskId: `reviewer-${now}`,
+                      role: "reviewer",
+                      category: "reviewer_boot",
+                      startedAt: now,
+                      lastUpdatedAt: now,
+                      status: "running",
+                      ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
+                    },
+                  };
+                } else if (planned.cancelTask) {
+                  const cleaned = planned.cancelTask.cleanupWorktree;
+                  if (cleaned) {
+                    boundOwningThreadId = undefined;
+                  }
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                    liveTask: undefined,
+                    lastCompletedTask: issue.liveTask
+                      ? {
+                        ...issue.liveTask,
+                        status: "cancelled",
+                        lastUpdatedAt: now,
+                        failureReason: planned.cancelTask.reason,
+                        madeProgress: false,
+                      }
+                      : issue.lastCompletedTask,
+                    owningThreadId: cleaned ? undefined : issue.owningThreadId,
+                    worktreeCleanedUpAt: cleaned ? now : issue.worktreeCleanedUpAt,
+                  };
+                } else if (planned.cleanupWorktreeThreadId) {
+                  expect(planned.cleanupWorktreeThreadId).toBe(issue.owningThreadId);
+                  boundOwningThreadId = undefined;
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                    owningThreadId: undefined,
+                    worktreeCleanedUpAt: now,
+                  };
+                } else {
+                  // For Linear issues, never set Done automatically.
+                  if (source === "linear" && !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(issue.state)) {
+                    expect(planned.nextState).not.toBe("done");
+                  }
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                  };
+                }
+                break;
+              }
+              case "finish_task_open_pr":
+                if (issue.liveTask && issue.liveTask.role !== "reviewer") {
+                  issue = {
+                    ...issue,
+                    liveTask: undefined,
+                    pr: makePr({ headOid: step.headOid, headCommittedAt: now }),
+                  };
+                }
+                break;
+              case "finish_task_no_pr":
+                if (issue.liveTask) {
+                  issue = { ...issue, liveTask: undefined };
+                }
+                break;
+              case "ci_fail":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      checks: [{ name: "unit", status: "completed", conclusion: "failure", isRequired: true }],
+                    },
+                  };
+                }
+                break;
+              case "ci_pass":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      mergeableState: "clean",
+                      checks: [{ name: "unit", status: "completed", conclusion: "success", isRequired: true }],
+                    },
+                  };
+                }
+                break;
+              case "reviewer_verdict":
+                if (issue.liveTask?.role === "reviewer" && issue.pr) {
+                  issue = {
+                    ...issue,
+                    liveTask: undefined,
+                    agentReviewedHeadOid: issue.pr.headOid,
+                    agentReviewVerdict: step.verdict,
+                  };
+                }
+                break;
+              case "trusted_approve":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      reviews: [
+                        ...issue.pr.reviews,
+                        {
+                          id: `rev-${now}`,
+                          authorLogin: "owner-alice",
+                          authorAssociation: "OWNER",
+                          state: "APPROVED",
+                          commitOid: issue.pr.headOid,
+                          body: "LGTM",
+                          submittedAt: now,
+                        },
+                      ],
+                    },
+                  };
+                }
+                break;
+              case "trusted_request_changes":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      reviews: [
+                        ...issue.pr.reviews,
+                        {
+                          id: `rev-${now}`,
+                          authorLogin: "owner-alice",
+                          authorAssociation: "OWNER",
+                          state: "CHANGES_REQUESTED",
+                          commitOid: issue.pr.headOid,
+                          body: "Please tighten edge case",
+                          submittedAt: now,
+                        },
+                      ],
+                    },
+                  };
+                }
+                break;
+              case "merge_queue_conflict":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = { ...issue, pr: { ...issue.pr, mergeableState: "conflicting" } };
+                }
+                break;
+              case "move_to":
+                if (!FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(issue.state)) {
+                  issue = { ...issue, state: step.state };
+                }
+                break;
+              case "add_blocker":
+                issue = { ...issue, blockedBy: [{ id: "blk-1", key: "AST-999", state: "todo" }] };
+                break;
+              case "clear_blocker":
+                issue = { ...issue, blockedBy: [] };
+                break;
+              case "merge_pr":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = { ...issue, liveTask: undefined, pr: { ...issue.pr, state: "merged" } };
+                }
+                break;
+            }
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
 });

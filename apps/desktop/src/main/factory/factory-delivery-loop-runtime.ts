@@ -1,9 +1,12 @@
 import {
   evaluateDeliveryLoopTick,
+  isWorktreeBackedDeliveryLoopAction,
   type FactoryDeliveryLoopStore,
 } from "@pwragent/owner-core/factory-delivery-loop";
 import {
+  createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
+  FACTORY_DELIVERY_LOOP_ISSUE_SOURCES,
   FACTORY_DELIVERY_LOOP_STATES,
   type FactoryDeliveryLoopActionKind,
   type FactoryDeliveryLoopAttemptCategory,
@@ -14,7 +17,9 @@ import {
   type FactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueAttempts,
   type FactoryDeliveryLoopIssueInput,
+  type FactoryDeliveryLoopIssueSource,
   type FactoryDeliveryLoopLiveTask,
+  type FactoryDeliveryLoopLocalItemInput,
   type FactoryDeliveryLoopMode,
   type FactoryDeliveryLoopPerTickCaps,
   type FactoryDeliveryLoopPlannedAction,
@@ -31,6 +36,7 @@ import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-s
 const GITHUB_LOGIN_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
 
 const VALID_STATES = new Set<string>(FACTORY_DELIVERY_LOOP_STATES);
+const VALID_SOURCES = new Set<string>(FACTORY_DELIVERY_LOOP_ISSUE_SOURCES);
 const VALID_PREFLIGHT_STATUSES = new Set<string>(["none", "running", "posted", "skipped"]);
 const VALID_PR_STATES = new Set<string>(["open", "closed", "merged"]);
 const VALID_MERGEABLE_STATES = new Set<string>(["clean", "dirty", "conflicting", "blocked", "unknown"]);
@@ -79,6 +85,36 @@ export interface FactoryDeliveryLoopSyncResult {
 export interface FactoryDeliveryLoopDispatchResult {
   taskId?: string;
   hostLabel?: string;
+  /** Owning thread reference for worktree-backed builder/fixer tasks. */
+  owningThreadId?: string;
+  /** Isolated worktree path bound to `owningThreadId`. */
+  owningWorktreePath?: string;
+  /** True when dispatch resumed an existing owning thread/worktree. */
+  reusedOwningThread?: boolean;
+}
+
+export interface FactoryDeliveryLoopCancelTaskInput {
+  projectKey: string;
+  issueId: string;
+  issueKey: string;
+  source?: FactoryDeliveryLoopIssueSource;
+  taskId: string;
+  role: FactoryDeliveryLoopTaskRole;
+  category: FactoryDeliveryLoopAttemptCategory | "preflight";
+  reason: string;
+  cleanupWorktree: boolean;
+  owningThreadId?: string;
+  owningWorktreePath?: string;
+}
+
+export interface FactoryDeliveryLoopCleanupWorktreeInput {
+  projectKey: string;
+  issueId: string;
+  issueKey: string;
+  source?: FactoryDeliveryLoopIssueSource;
+  threadId: string;
+  worktreePath?: string;
+  reason: string;
 }
 
 export interface FactoryDeliveryLoopLivePorts {
@@ -98,10 +134,18 @@ export interface FactoryDeliveryLoopLivePorts {
     action: FactoryDeliveryLoopPlannedAction;
     issue: FactoryDeliveryLoopIssueInput;
   }) => Promise<FactoryDeliveryLoopDispatchResult | void>;
+  /** Interrupt an actively running turn without deleting its worktree. */
+  interruptTask?: (input: FactoryDeliveryLoopCancelTaskInput) => Promise<void>;
+  /** Cancel an actively running task and optionally clean up its terminal worktree. */
+  cancelTask?: (input: FactoryDeliveryLoopCancelTaskInput) => Promise<void>;
+  /** Safely archive/clean up an owning non-primary worktree for a terminal work item. */
+  cleanupWorktree?: (input: FactoryDeliveryLoopCleanupWorktreeInput) => Promise<void>;
   transitionIssueState?: (input: {
     projectKey: string;
     issueId: string;
     issueKey: string;
+    source?: FactoryDeliveryLoopIssueSource;
+    sourceTodoId?: string;
     teamKey?: string;
     previousState?: FactoryDeliveryLoopState;
     nextState: FactoryDeliveryLoopState;
@@ -111,6 +155,8 @@ export interface FactoryDeliveryLoopLivePorts {
     projectKey: string;
     issueId: string;
     issueKey: string;
+    source?: FactoryDeliveryLoopIssueSource;
+    sourceTodoId?: string;
     reason: string;
   }) => Promise<void>;
 }
@@ -523,6 +569,21 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
             })(),
         }
         : {}),
+      ...(input.source !== undefined
+        ? {
+          source: typeof input.source === "string" && VALID_SOURCES.has(input.source)
+            ? input.source as FactoryDeliveryLoopIssueSource
+            : (() => {
+              throw new Error(`Invalid Factory delivery loop ${prefix}.source.`);
+            })(),
+        }
+        : {}),
+      ...(input.sourceTodoId !== undefined
+        ? { sourceTodoId: requireText(input.sourceTodoId, `${prefix}.sourceTodoId`, 256) }
+        : {}),
+      ...(input.sourceThreadUrl !== undefined
+        ? { sourceThreadUrl: requireText(input.sourceThreadUrl, `${prefix}.sourceThreadUrl`, 1024) }
+        : {}),
       state: parseState(input.state, `${prefix}.state`),
       labels,
       ...(input.branchName !== undefined ? { branchName: requireText(input.branchName, `${prefix}.branchName`, 256) } : {}),
@@ -531,6 +592,15 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
       blockedBy,
       preflightStatus: input.preflightStatus as FactoryDeliveryLoopPreflightStatus,
       ...(input.pr !== undefined ? { pr: parsePullRequest(input.pr, prefix) } : {}),
+      ...(input.owningThreadId !== undefined
+        ? { owningThreadId: requireText(input.owningThreadId, `${prefix}.owningThreadId`, 1024) }
+        : {}),
+      ...(input.owningWorktreePath !== undefined
+        ? { owningWorktreePath: requireText(input.owningWorktreePath, `${prefix}.owningWorktreePath`, 1024) }
+        : {}),
+      ...(input.worktreeCleanedUpAt !== undefined
+        ? { worktreeCleanedUpAt: parseFiniteNumber(input.worktreeCleanedUpAt, `${prefix}.worktreeCleanedUpAt`) }
+        : {}),
       ...(input.liveTask !== undefined ? { liveTask: parseLiveTask(input.liveTask, `${prefix}.liveTask`) } : {}),
       ...(input.lastCompletedTask !== undefined
         ? { lastCompletedTask: parseLiveTask(input.lastCompletedTask, `${prefix}.lastCompletedTask`) }
@@ -547,6 +617,74 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
       ...(untrustedComments ? { untrustedComments } : {}),
     };
   });
+}
+
+function parseBlockingRefs(raw: unknown, prefix: string): FactoryDeliveryLoopBlockingIssueRef[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`Invalid Factory delivery loop ${prefix}.`);
+  }
+  return raw.map((ref, idx) => {
+    const rec = asRecord(ref);
+    return {
+      id: requireText(rec.id, `${prefix}[${idx}].id`, 256),
+      key: requireText(rec.key, `${prefix}[${idx}].key`, 64),
+      state: parseState(rec.state, `${prefix}[${idx}].state`),
+    };
+  });
+}
+
+function parseLocalItemInput(raw: unknown): FactoryDeliveryLoopLocalItemInput {
+  const input = asRecord(raw);
+  const id = requireText(input.id, "item.id", 256);
+  const title = requireText(input.title, "item.title", 512);
+  let source: "local_todo" | "local_brief" | undefined;
+  if (input.source !== undefined) {
+    if (input.source !== "local_todo" && input.source !== "local_brief") {
+      throw new Error("Invalid Factory delivery loop item.source.");
+    }
+    source = input.source;
+  }
+  let labels: string[] | undefined;
+  if (input.labels !== undefined) {
+    if (!Array.isArray(input.labels)) {
+      throw new Error("Invalid Factory delivery loop item.labels.");
+    }
+    labels = input.labels.map((label, idx) => {
+      if (typeof label !== "string" || label.length > 128) {
+        throw new Error(`Invalid Factory delivery loop item.labels[${idx}].`);
+      }
+      return label;
+    });
+  }
+  let preflightStatus: FactoryDeliveryLoopPreflightStatus | undefined;
+  if (input.preflightStatus !== undefined) {
+    if (typeof input.preflightStatus !== "string" || !VALID_PREFLIGHT_STATUSES.has(input.preflightStatus)) {
+      throw new Error("Invalid Factory delivery loop item.preflightStatus.");
+    }
+    preflightStatus = input.preflightStatus as FactoryDeliveryLoopPreflightStatus;
+  }
+  return {
+    id,
+    ...(input.key !== undefined ? { key: requireText(input.key, "item.key", 64) } : {}),
+    title,
+    ...(input.description !== undefined
+      ? {
+        description: typeof input.description === "string" && input.description.length <= 16_384
+          ? input.description
+          : (() => {
+            throw new Error("Invalid Factory delivery loop item.description.");
+          })(),
+      }
+      : {}),
+    ...(source ? { source } : {}),
+    ...(input.sourceTodoId !== undefined ? { sourceTodoId: requireText(input.sourceTodoId, "item.sourceTodoId", 256) } : {}),
+    ...(input.sourceThreadUrl !== undefined ? { sourceThreadUrl: requireText(input.sourceThreadUrl, "item.sourceThreadUrl", 1024) } : {}),
+    ...(input.state !== undefined ? { state: parseState(input.state, "item.state") } : {}),
+    ...(labels ? { labels } : {}),
+    ...(input.branchName !== undefined ? { branchName: requireText(input.branchName, "item.branchName", 256) } : {}),
+    ...(input.blockedBy !== undefined ? { blockedBy: parseBlockingRefs(input.blockedBy, "item.blockedBy") } : {}),
+    ...(preflightStatus ? { preflightStatus } : {}),
+  };
 }
 
 function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
@@ -597,6 +735,22 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
         ...(input.issues !== undefined ? { issues: parseIssueInputList(input.issues) } : {}),
         ...(typeof input.dryRunOverride === "boolean" ? { dryRunOverride: input.dryRunOverride } : {}),
       };
+    case "upsert_local_item":
+      return {
+        action: "upsert_local_item",
+        projectKey,
+        item: parseLocalItemInput(input.item),
+      };
+    case "transition_local_item":
+      return {
+        action: "transition_local_item",
+        projectKey,
+        issueId: requireText(input.issueId, "issueId", 256),
+        nextState: parseState(input.nextState, "nextState"),
+        ...(input.blockedBy !== undefined
+          ? { blockedBy: parseBlockingRefs(input.blockedBy, "blockedBy") }
+          : {}),
+      };
     default:
       throw new Error(`Unsupported Factory delivery loop action '${action}'.`);
   }
@@ -630,6 +784,9 @@ function hasLiveExecutionPorts(ports?: FactoryDeliveryLoopLivePorts): boolean {
     && (ports.disarmAutoMerge
       || ports.armAutoMerge
       || ports.dispatchTask
+      || ports.interruptTask
+      || ports.cancelTask
+      || ports.cleanupWorktree
       || ports.transitionIssueState
       || ports.postEscalationComment),
   );
@@ -667,6 +824,7 @@ function applyPlannedActionToIssue(
       : issue.previousStateBeforeEscalation;
 
   const liveTaskSpec = !planned.deferredByTickCap ? liveTaskSpecForAction(planned.action) : undefined;
+  const cancelledRunningTask = Boolean(planned.cancelTask);
   const nextLiveTask: FactoryDeliveryLoopLiveTask | undefined = liveTaskSpec
     ? {
       taskId: dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${now}`,
@@ -678,9 +836,37 @@ function applyPlannedActionToIssue(
       ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
       ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
     }
-    : planned.action === "escalate"
+    : (cancelledRunningTask || planned.action === "escalate")
       ? undefined
       : issue.liveTask;
+
+  const nextLastCompletedTask: FactoryDeliveryLoopLiveTask | undefined = cancelledRunningTask && issue.liveTask
+    ? {
+      ...issue.liveTask,
+      status: "cancelled",
+      lastUpdatedAt: now,
+      failureReason: planned.cancelTask!.reason,
+      madeProgress: false,
+    }
+    : issue.lastCompletedTask;
+
+  const cleanedUpWorktree = Boolean(planned.cancelTask?.cleanupWorktree || planned.cleanupWorktreeThreadId);
+  const isWorktreeDispatch = Boolean(liveTaskSpec && isWorktreeBackedDeliveryLoopAction(planned.action));
+  const nextOwningThreadId = cleanedUpWorktree
+    ? undefined
+    : isWorktreeDispatch
+      ? (dispatchMeta?.owningThreadId ?? nextLiveTask?.taskId ?? issue.owningThreadId)
+      : issue.owningThreadId;
+  const nextOwningWorktreePath = cleanedUpWorktree
+    ? undefined
+    : isWorktreeDispatch
+      ? (dispatchMeta?.owningWorktreePath ?? issue.owningWorktreePath)
+      : issue.owningWorktreePath;
+  const nextWorktreeCleanedUpAt = cleanedUpWorktree
+    ? now
+    : isWorktreeDispatch
+      ? undefined
+      : issue.worktreeCleanedUpAt;
 
   const changed = planned.nextState !== issue.state
     || preflightStatus !== issue.preflightStatus
@@ -689,7 +875,11 @@ function applyPlannedActionToIssue(
     || JSON.stringify(planned.nextAttempts) !== JSON.stringify(issue.attempts)
     || JSON.stringify(autoMergeDisarmed) !== JSON.stringify(issue.autoMergeDisarmed)
     || previousStateBeforeEscalation !== issue.previousStateBeforeEscalation
-    || JSON.stringify(nextLiveTask) !== JSON.stringify(issue.liveTask);
+    || JSON.stringify(nextLiveTask) !== JSON.stringify(issue.liveTask)
+    || JSON.stringify(nextLastCompletedTask) !== JSON.stringify(issue.lastCompletedTask)
+    || nextOwningThreadId !== issue.owningThreadId
+    || nextOwningWorktreePath !== issue.owningWorktreePath
+    || nextWorktreeCleanedUpAt !== issue.worktreeCleanedUpAt;
 
   if (!changed) return issue;
 
@@ -698,6 +888,9 @@ function applyPlannedActionToIssue(
     key: issue.key,
     title: issue.title,
     ...(issue.description !== undefined ? { description: issue.description } : {}),
+    ...(issue.source !== undefined ? { source: issue.source } : {}),
+    ...(issue.sourceTodoId !== undefined ? { sourceTodoId: issue.sourceTodoId } : {}),
+    ...(issue.sourceThreadUrl !== undefined ? { sourceThreadUrl: issue.sourceThreadUrl } : {}),
     state: planned.nextState,
     labels: issue.labels,
     ...(issue.branchName !== undefined ? { branchName: issue.branchName } : {}),
@@ -706,8 +899,11 @@ function applyPlannedActionToIssue(
     blockedBy: issue.blockedBy,
     preflightStatus,
     ...(nextPr ? { pr: nextPr } : {}),
+    ...(nextOwningThreadId ? { owningThreadId: nextOwningThreadId } : {}),
+    ...(nextOwningWorktreePath ? { owningWorktreePath: nextOwningWorktreePath } : {}),
+    ...(nextWorktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: nextWorktreeCleanedUpAt } : {}),
     ...(nextLiveTask ? { liveTask: nextLiveTask } : {}),
-    ...(issue.lastCompletedTask ? { lastCompletedTask: issue.lastCompletedTask } : {}),
+    ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
     ...(issue.agentReviewedHeadOid ? { agentReviewedHeadOid: issue.agentReviewedHeadOid } : {}),
     ...(issue.agentReviewVerdict ? { agentReviewVerdict: issue.agentReviewVerdict } : {}),
     ...(autoMergeDisarmed ? { autoMergeDisarmed } : {}),
@@ -901,6 +1097,52 @@ export function createFactoryDeliveryLoopRuntime(
         }
         let dispatchMeta: FactoryDeliveryLoopDispatchResult | undefined;
         if (ports) {
+          // Mid-run cancellation and terminal worktree cleanup execute before
+          // persisting cleared liveTask or owningThreadId.
+          if (planned.cancelTask) {
+            const cancelInput: FactoryDeliveryLoopCancelTaskInput = {
+              projectKey: input.projectKey,
+              issueId: issue.id,
+              issueKey: issue.key,
+              ...(issue.source ? { source: issue.source } : {}),
+              taskId: planned.cancelTask.taskId,
+              role: planned.cancelTask.role,
+              category: planned.cancelTask.category,
+              reason: planned.cancelTask.reason,
+              cleanupWorktree: planned.cancelTask.cleanupWorktree,
+              ...(planned.cancelTask.owningThreadId ? { owningThreadId: planned.cancelTask.owningThreadId } : {}),
+              ...(issue.owningWorktreePath ? { owningWorktreePath: issue.owningWorktreePath } : {}),
+            };
+            if (ports.cancelTask) {
+              await ports.cancelTask(cancelInput);
+            } else {
+              if (ports.interruptTask) {
+                await ports.interruptTask(cancelInput);
+              }
+              if (cancelInput.cleanupWorktree && cancelInput.owningThreadId && ports.cleanupWorktree) {
+                await ports.cleanupWorktree({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  threadId: cancelInput.owningThreadId,
+                  ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
+                  reason: cancelInput.reason,
+                });
+              }
+            }
+          } else if (planned.cleanupWorktreeThreadId && ports.cleanupWorktree) {
+            await ports.cleanupWorktree({
+              projectKey: input.projectKey,
+              issueId: issue.id,
+              issueKey: issue.key,
+              ...(issue.source ? { source: issue.source } : {}),
+              threadId: planned.cleanupWorktreeThreadId,
+              ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
+              reason: planned.reason,
+            });
+          }
+
           // Exact-head safety: always disarm auto-merge BEFORE dispatching any fix
           // or persisting mutated state.
           if (planned.disarmAutoMerge && issue.pr && ports.disarmAutoMerge) {
@@ -916,6 +1158,8 @@ export function createFactoryDeliveryLoopRuntime(
               projectKey: input.projectKey,
               issueId: issue.id,
               issueKey: issue.key,
+              ...(issue.source ? { source: issue.source } : {}),
+              ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
               ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
               previousState: planned.state,
               nextState: planned.nextState,
@@ -937,6 +1181,8 @@ export function createFactoryDeliveryLoopRuntime(
               projectKey: input.projectKey,
               issueId: issue.id,
               issueKey: issue.key,
+              ...(issue.source ? { source: issue.source } : {}),
+              ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
               reason: planned.reason,
             });
           } else if (planned.action.startsWith("dispatch_") && ports.dispatchTask) {
@@ -1161,6 +1407,75 @@ export function createFactoryDeliveryLoopRuntime(
             ownerLogins: filtered,
             updatedAt,
           };
+        }
+        break;
+      }
+      case "upsert_local_item": {
+        const existingList = store.listIssues(cmd.projectKey);
+        const existing = existingList.find((entry) => entry.id === cmd.item.id);
+        const defaultKey = cmd.item.key
+          ?? existing?.key
+          ?? `LOCAL-${cmd.item.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toUpperCase() || "ITEM"}`;
+        const upserted: FactoryDeliveryLoopIssueInput = {
+          ...(existing ?? {
+            labels: [],
+            blockedBy: [],
+            preflightStatus: "skipped" as const,
+            attempts: createEmptyDeliveryLoopAttempts(),
+          }),
+          id: cmd.item.id,
+          key: defaultKey,
+          title: cmd.item.title,
+          ...(cmd.item.description !== undefined
+            ? { description: cmd.item.description }
+            : existing?.description !== undefined
+              ? { description: existing.description }
+              : {}),
+          source: cmd.item.source ?? (existing?.source === "local_todo" || existing?.source === "local_brief"
+            ? existing.source
+            : "local_brief"),
+          ...(cmd.item.sourceTodoId !== undefined
+            ? { sourceTodoId: cmd.item.sourceTodoId }
+            : existing?.sourceTodoId !== undefined
+              ? { sourceTodoId: existing.sourceTodoId }
+              : {}),
+          ...(cmd.item.sourceThreadUrl !== undefined
+            ? { sourceThreadUrl: cmd.item.sourceThreadUrl }
+            : existing?.sourceThreadUrl !== undefined
+              ? { sourceThreadUrl: existing.sourceThreadUrl }
+              : {}),
+          state: cmd.item.state ?? existing?.state ?? "backlog",
+          labels: cmd.item.labels ?? existing?.labels ?? [],
+          ...(cmd.item.branchName !== undefined
+            ? { branchName: cmd.item.branchName }
+            : existing?.branchName !== undefined
+              ? { branchName: existing.branchName }
+              : {}),
+          blockedBy: cmd.item.blockedBy ?? existing?.blockedBy ?? [],
+          preflightStatus: cmd.item.preflightStatus ?? existing?.preflightStatus ?? "skipped",
+          updatedAt: existing?.updatedAt ?? updatedAt,
+        };
+        if (!existing || JSON.stringify(upserted) !== JSON.stringify(existing)) {
+          store.saveIssuesBatch(cmd.projectKey, [{ ...upserted, updatedAt }]);
+          lastSyncedIssuesByProject.delete(cmd.projectKey);
+        }
+        break;
+      }
+      case "transition_local_item": {
+        const existingList = store.listIssues(cmd.projectKey);
+        const existing = existingList.find((entry) => entry.id === cmd.issueId);
+        if (!existing) {
+          throw new Error(`Factory delivery loop item '${cmd.issueId}' was not found for project '${cmd.projectKey}'.`);
+        }
+        const updated: FactoryDeliveryLoopIssueInput = {
+          ...existing,
+          state: cmd.nextState,
+          ...(cmd.blockedBy !== undefined ? { blockedBy: cmd.blockedBy } : {}),
+          updatedAt: existing.updatedAt,
+        };
+        if (JSON.stringify(updated) !== JSON.stringify(existing)) {
+          store.saveIssuesBatch(cmd.projectKey, [{ ...updated, updatedAt }]);
+          lastSyncedIssuesByProject.delete(cmd.projectKey);
         }
         break;
       }

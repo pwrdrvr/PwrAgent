@@ -1,12 +1,15 @@
 import { createPullRequestMatcher } from "@pwragent/owner-core/factory-delivery-loop";
 import {
   createEmptyDeliveryLoopAttempts,
+  type FactoryDeliveryLoopBlockingIssueRef,
   type FactoryDeliveryLoopCheckRun,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopLiveTask,
+  type FactoryDeliveryLoopPreflightStatus,
   type FactoryDeliveryLoopPullRequest,
   type FactoryDeliveryLoopReview,
   type FactoryDeliveryLoopReviewThread,
+  type FactoryDeliveryLoopState,
   type FactoryGitHubAuthorAssociation,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -448,8 +451,115 @@ export function extractReviewerVerdictFromOutput(output: unknown): "approve" | "
   return undefined;
 }
 
+export interface HydratedLocalWorkItem {
+  id: string;
+  key: string;
+  title: string;
+  description?: string;
+  source: "local_todo" | "local_brief";
+  sourceTodoId?: string;
+  sourceThreadUrl?: string;
+  /** Initial state if not yet tracked, or terminal state override when resolved/dismissed externally. */
+  state: FactoryDeliveryLoopState;
+  /** When true, overrides persisted state (e.g. operator marked underlying ThreadTodo done or dismissed). */
+  forceStateOverride?: boolean;
+  labels: string[];
+  branchName?: string;
+  updatedAt: number;
+  blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
+  preflightStatus?: FactoryDeliveryLoopPreflightStatus;
+}
+
+function reconcileTaskSnapshot(params: {
+  prev?: FactoryDeliveryLoopIssueInput;
+  matchedPr?: FactoryDeliveryLoopPullRequest;
+  taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
+  now: number;
+  defaultPreflightStatus?: FactoryDeliveryLoopPreflightStatus;
+}): {
+  liveTask?: FactoryDeliveryLoopLiveTask;
+  lastCompletedTask?: FactoryDeliveryLoopLiveTask;
+  preflightStatus: FactoryDeliveryLoopPreflightStatus;
+  agentReviewedHeadOid?: string;
+  agentReviewVerdict?: "approve" | "request_changes";
+} {
+  const { prev, matchedPr, taskStatuses, now } = params;
+  let liveTask: FactoryDeliveryLoopLiveTask | undefined = prev?.liveTask;
+  let lastCompletedTask: FactoryDeliveryLoopLiveTask | undefined = prev?.lastCompletedTask;
+  let preflightStatus: FactoryDeliveryLoopPreflightStatus = prev?.preflightStatus
+    ?? params.defaultPreflightStatus
+    ?? "none";
+  let agentReviewedHeadOid = prev?.agentReviewedHeadOid;
+  let agentReviewVerdict = prev?.agentReviewVerdict;
+
+  if (liveTask && liveTask.status === "running") {
+    const observed = taskStatuses?.get(liveTask.taskId);
+    if (observed) {
+      if (observed.status === "running") {
+        if (observed.lastUpdatedAt !== undefined && observed.lastUpdatedAt > liveTask.lastUpdatedAt) {
+          liveTask = { ...liveTask, lastUpdatedAt: observed.lastUpdatedAt };
+        }
+      } else {
+        const prProgressed = Boolean(
+          matchedPr
+          && (
+            !prev?.pr
+            || prev.pr.headOid !== matchedPr.headOid
+            || (matchedPr.headCommittedAt !== undefined && matchedPr.headCommittedAt >= liveTask.startedAt)
+          ),
+        );
+        let finished: FactoryDeliveryLoopLiveTask = {
+          ...liveTask,
+          status: observed.status,
+          lastUpdatedAt: observed.lastUpdatedAt ?? Math.max(liveTask.lastUpdatedAt, now),
+          ...(observed.failureReason ? { failureReason: observed.failureReason } : {}),
+          madeProgress: observed.madeProgress ?? (observed.status === "completed" ? prProgressed : false),
+          ...(observed.output !== undefined ? { output: observed.output } : {}),
+        };
+
+        if (finished.category === "preflight") {
+          preflightStatus = finished.status === "completed" ? "posted" : "skipped";
+        }
+        if (finished.role === "reviewer" && finished.status === "completed") {
+          const verdict = extractReviewerVerdictFromOutput(finished.output);
+          if (!verdict) {
+            // Fail closed: a reviewer thread that omits or malforms its JSON verdict
+            // counts against reviewerBootRetries instead of spinning up to totalAttempts.
+            finished = {
+              ...finished,
+              status: "failed",
+              failureReason: "Reviewer completed without a parseable JSON verdict.",
+              madeProgress: false,
+            };
+          } else {
+            // Exact-head safety: stamp ONLY the headOid the reviewer was dispatched for,
+            // never a newer commit pushed while the reviewer was running.
+            const reviewedHeadOid = finished.targetHeadOid ?? prev?.pr?.headOid;
+            if (reviewedHeadOid) {
+              agentReviewedHeadOid = reviewedHeadOid;
+              agentReviewVerdict = verdict;
+            }
+          }
+        }
+
+        lastCompletedTask = finished;
+        liveTask = undefined;
+      }
+    }
+  }
+
+  return {
+    liveTask,
+    lastCompletedTask,
+    preflightStatus,
+    agentReviewedHeadOid,
+    agentReviewVerdict,
+  };
+}
+
 export function mergeHydratedDeliveryLoopIssues(input: {
   linearIssues: readonly HydratedLinearIssue[];
+  localWorkItems?: readonly HydratedLocalWorkItem[];
   pullRequests: readonly FactoryDeliveryLoopPullRequest[];
   persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
   taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
@@ -461,75 +571,22 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     persistedById.set(issue.id, issue);
   }
   const matchPr = createPullRequestMatcher(input.pullRequests);
+  const merged: FactoryDeliveryLoopIssueInput[] = [];
+  const emittedIds = new Set<string>();
 
-  return input.linearIssues.map((linear) => {
+  for (const linear of input.linearIssues) {
     const prev = persistedById.get(linear.id);
     const matchedPr = matchPr({
       key: linear.key,
       branchName: linear.branchName ?? prev?.branchName,
     });
 
-    let liveTask: FactoryDeliveryLoopLiveTask | undefined = prev?.liveTask;
-    let lastCompletedTask: FactoryDeliveryLoopLiveTask | undefined = prev?.lastCompletedTask;
-    let preflightStatus = prev?.preflightStatus ?? "none";
-    let agentReviewedHeadOid = prev?.agentReviewedHeadOid;
-    let agentReviewVerdict = prev?.agentReviewVerdict;
-
-    if (liveTask && liveTask.status === "running") {
-      const observed = input.taskStatuses?.get(liveTask.taskId);
-      if (observed) {
-        if (observed.status === "running") {
-          if (observed.lastUpdatedAt !== undefined && observed.lastUpdatedAt > liveTask.lastUpdatedAt) {
-            liveTask = { ...liveTask, lastUpdatedAt: observed.lastUpdatedAt };
-          }
-        } else {
-          const prProgressed = Boolean(
-            matchedPr
-            && (
-              !prev?.pr
-              || prev.pr.headOid !== matchedPr.headOid
-              || (matchedPr.headCommittedAt !== undefined && matchedPr.headCommittedAt >= liveTask.startedAt)
-            ),
-          );
-          let finished: FactoryDeliveryLoopLiveTask = {
-            ...liveTask,
-            status: observed.status,
-            lastUpdatedAt: observed.lastUpdatedAt ?? Math.max(liveTask.lastUpdatedAt, input.now),
-            ...(observed.failureReason ? { failureReason: observed.failureReason } : {}),
-            madeProgress: observed.madeProgress ?? (observed.status === "completed" ? prProgressed : false),
-            ...(observed.output !== undefined ? { output: observed.output } : {}),
-          };
-
-          if (finished.category === "preflight") {
-            preflightStatus = finished.status === "completed" ? "posted" : "skipped";
-          }
-          if (finished.role === "reviewer" && finished.status === "completed") {
-            const verdict = extractReviewerVerdictFromOutput(finished.output);
-            if (!verdict) {
-              // Fail closed: a reviewer thread that omits or malforms its JSON verdict
-              // counts against reviewerBootRetries instead of spinning up to totalAttempts.
-              finished = {
-                ...finished,
-                status: "failed",
-                failureReason: "Reviewer completed without a parseable JSON verdict.",
-                madeProgress: false,
-              };
-            } else {
-              // Exact-head safety: stamp ONLY the headOid the reviewer was dispatched for,
-              // never a newer commit pushed while the reviewer was running.
-              const reviewedHeadOid = finished.targetHeadOid ?? prev?.pr?.headOid;
-              if (reviewedHeadOid) {
-                agentReviewedHeadOid = reviewedHeadOid;
-                agentReviewVerdict = verdict;
-              }
-            }
-          }
-
-          lastCompletedTask = finished;
-          liveTask = undefined;
-        }
-      }
-    }
+    const reconciled = reconcileTaskSnapshot({
+      prev,
+      matchedPr,
+      taskStatuses: input.taskStatuses,
+      now: input.now,
+    });
 
     // Preserve local delivery-loop sub-states (e.g. pending_ci, applying_feedback,
     // external_review_required, approved) when Linear only has coarse fallback
@@ -550,37 +607,147 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     const linearUpdatedAt = linear.updatedAt || prev?.updatedAt || input.now;
     const updatedAt = prev
       ? (linearUpdatedAt > prev.updatedAt
-        || (liveTask !== prev.liveTask && JSON.stringify(liveTask) !== JSON.stringify(prev.liveTask))
-        || (lastCompletedTask !== prev.lastCompletedTask
-          && JSON.stringify(lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+        || (reconciled.liveTask !== prev.liveTask
+          && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
+        || (reconciled.lastCompletedTask !== prev.lastCompletedTask
+          && JSON.stringify(reconciled.lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
         || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
         ? Math.max(linearUpdatedAt, prev.updatedAt)
         : prev.updatedAt)
       : linearUpdatedAt;
 
-    return {
+    emittedIds.add(linear.id);
+    merged.push({
       id: linear.id,
       key: linear.key,
       title: linear.title,
       ...(linear.description ? { description: linear.description } : {}),
+      ...(prev?.source ? { source: prev.source } : {}),
       state: resolvedState,
       labels: linear.labels,
       ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
       ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
       updatedAt,
       blockedBy: linear.blockedBy,
-      preflightStatus,
+      preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
-      ...(liveTask ? { liveTask } : {}),
-      ...(lastCompletedTask ? { lastCompletedTask } : {}),
-      ...(agentReviewedHeadOid ? { agentReviewedHeadOid } : {}),
-      ...(agentReviewVerdict ? { agentReviewVerdict } : {}),
+      ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
+      ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
+      ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
+      ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
+      ...(reconciled.lastCompletedTask ? { lastCompletedTask: reconciled.lastCompletedTask } : {}),
+      ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
+      ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
       ...(prev?.autoMergeDisarmed ? { autoMergeDisarmed: prev.autoMergeDisarmed } : {}),
       attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
       ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
       ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
-    };
-  });
+    });
+  }
+
+  for (const local of input.localWorkItems ?? []) {
+    if (emittedIds.has(local.id)) continue;
+    const prev = persistedById.get(local.id);
+    const matchedPr = matchPr({
+      key: local.key,
+      branchName: local.branchName ?? prev?.branchName,
+    });
+    const reconciled = reconcileTaskSnapshot({
+      prev,
+      matchedPr,
+      taskStatuses: input.taskStatuses,
+      now: input.now,
+      defaultPreflightStatus: local.preflightStatus ?? "skipped",
+    });
+
+    const resolvedState = local.forceStateOverride
+      ? local.state
+      : (prev ? prev.state : local.state);
+    const localUpdatedAt = local.updatedAt || prev?.updatedAt || input.now;
+    const updatedAt = prev
+      ? (localUpdatedAt > prev.updatedAt
+        || resolvedState !== prev.state
+        || (reconciled.liveTask !== prev.liveTask
+          && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
+        || (reconciled.lastCompletedTask !== prev.lastCompletedTask
+          && JSON.stringify(reconciled.lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+        || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
+        ? Math.max(localUpdatedAt, prev.updatedAt)
+        : prev.updatedAt)
+      : localUpdatedAt;
+
+    emittedIds.add(local.id);
+    merged.push({
+      id: local.id,
+      key: local.key,
+      title: local.title,
+      ...(local.description ? { description: local.description } : {}),
+      source: local.source,
+      ...(local.sourceTodoId ? { sourceTodoId: local.sourceTodoId } : {}),
+      ...(local.sourceThreadUrl ? { sourceThreadUrl: local.sourceThreadUrl } : {}),
+      state: resolvedState,
+      labels: local.labels,
+      ...(local.branchName ? { branchName: local.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
+      ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
+      updatedAt,
+      blockedBy: local.blockedBy,
+      preflightStatus: reconciled.preflightStatus,
+      ...(matchedPr ? { pr: matchedPr } : {}),
+      ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
+      ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
+      ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
+      ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
+      ...(reconciled.lastCompletedTask ? { lastCompletedTask: reconciled.lastCompletedTask } : {}),
+      ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
+      ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
+      ...(prev?.autoMergeDisarmed ? { autoMergeDisarmed: prev.autoMergeDisarmed } : {}),
+      attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
+      ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
+      ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
+    });
+  }
+
+  // Always preserve persisted local work items (e.g. local briefs or locally
+  // enrolled items) and hydrate their PR and liveTask status even when Linear
+  // sync is disabled or does not know about them.
+  for (const prev of input.persistedIssues) {
+    if (emittedIds.has(prev.id)) continue;
+    if (prev.source !== "local_todo" && prev.source !== "local_brief") continue;
+    const matchedPr = matchPr({
+      key: prev.key,
+      branchName: prev.branchName,
+    });
+    const reconciled = reconcileTaskSnapshot({
+      prev,
+      matchedPr,
+      taskStatuses: input.taskStatuses,
+      now: input.now,
+      defaultPreflightStatus: prev.preflightStatus,
+    });
+    const changed = (reconciled.liveTask !== prev.liveTask
+      && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
+      || (reconciled.lastCompletedTask !== prev.lastCompletedTask
+        && JSON.stringify(reconciled.lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+      || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr));
+    emittedIds.add(prev.id);
+    if (!changed) {
+      merged.push(prev);
+      continue;
+    }
+    const { liveTask: _prevLiveTask, pr: _prevPr, ...restPrev } = prev;
+    merged.push({
+      ...restPrev,
+      updatedAt: Math.max(prev.updatedAt, input.now),
+      preflightStatus: reconciled.preflightStatus,
+      ...(matchedPr ? { pr: matchedPr } : {}),
+      ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
+      ...(reconciled.lastCompletedTask ? { lastCompletedTask: reconciled.lastCompletedTask } : {}),
+      ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
+      ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
+    });
+  }
+
+  return merged;
 }
 
 const MAX_PR_NODE_ID_CACHE_ENTRIES = 500;

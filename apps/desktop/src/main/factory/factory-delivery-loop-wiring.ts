@@ -1,3 +1,11 @@
+import {
+  isWorktreeBackedDeliveryLoopAction,
+} from "@pwragent/owner-core/factory-delivery-loop";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import {
+  threadTodoBlockingItems,
+  type ThreadTodo,
+} from "@pwragent/shared/contracts/thread-todos";
 import type {
   AppServerReadThreadResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -6,15 +14,18 @@ import type {
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopPlannedAction,
   FactoryDeliveryLoopPullRequest,
+  FactoryDeliveryLoopState,
 } from "@pwragent/shared/factory-delivery-loop";
 import {
   mergeHydratedDeliveryLoopIssues,
   type FactoryDeliveryLoopGithubClient,
+  type HydratedLocalWorkItem,
   type ObservedDeliveryLoopTaskStatus,
 } from "./factory-delivery-loop-github";
 import {
   MAX_LINEAR_ISSUES_PER_TEAM,
   type FactoryDeliveryLoopLinearClient,
+  type HydratedLinearIssue,
   type LinearWorkflowStatus,
 } from "./factory-delivery-loop-linear";
 import type {
@@ -30,15 +41,93 @@ export function projectDirFromKey(projectKey: string): string | undefined {
   return dir.length > 0 ? dir : undefined;
 }
 
+export function hydrateLocalTodosAsDeliveryLoopItems(input: {
+  projectKey: string;
+  todos: readonly ThreadTodo[];
+  persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
+}): HydratedLocalWorkItem[] {
+  const trackedTodoIds = new Set<string>();
+  for (const persisted of input.persistedIssues) {
+    if (persisted.source !== "local_todo") continue;
+    if (persisted.sourceTodoId) trackedTodoIds.add(persisted.sourceTodoId);
+    if (persisted.id.startsWith("local-todo:")) {
+      trackedTodoIds.add(persisted.id.slice("local-todo:".length));
+    }
+  }
+
+  const items: HydratedLocalWorkItem[] = [];
+  for (const card of input.todos) {
+    if (card.action?.type === "merge_pull_request") continue;
+    const cardProject = card.targetProject ?? card.sourceProject;
+    if (cardProject?.key !== input.projectKey) continue;
+
+    const tracked = trackedTodoIds.has(card.id);
+    const eligibleOpen = (card.status === undefined || card.status === "open")
+      && card.action?.type === "start_thread";
+    if (!eligibleOpen && !tracked) continue;
+
+    let state: FactoryDeliveryLoopState = "backlog";
+    let forceStateOverride = false;
+    if (card.status === "done") {
+      state = "done";
+      forceStateOverride = true;
+    } else if (card.status === "dismissed") {
+      state = "canceled";
+      forceStateOverride = true;
+    }
+
+    const blockingItems = threadTodoBlockingItems(card);
+    const blockedBy = blockingItems.map((prereq, idx) => ({
+      id: `todo-prereq:${card.id}:${prereq.id}`,
+      key: `PREREQ-${idx + 1}`,
+      state: "todo" as const,
+    }));
+
+    const keySuffix = card.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase() || "ITEM";
+    const description = card.action?.type === "start_thread"
+      ? card.action.prompt
+      : card.detail;
+    const sourceThreadUrl = card.backend && card.threadId
+      ? buildThreadUrl({ backend: card.backend, threadId: card.threadId })
+      : undefined;
+
+    items.push({
+      id: `local-todo:${card.id}`,
+      key: `TODO-${keySuffix}`,
+      title: card.title,
+      ...(description?.trim() ? { description: description.trim().slice(0, 16_384) } : {}),
+      source: "local_todo",
+      sourceTodoId: card.id,
+      ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
+      state,
+      forceStateOverride,
+      labels: [],
+      updatedAt: card.updatedAt ?? card.createdAt,
+      blockedBy,
+      preflightStatus: "skipped",
+    });
+  }
+
+  return items;
+}
+
 export function buildDeliveryLoopDispatchPrompt(input: {
   action: FactoryDeliveryLoopPlannedAction;
   issue: FactoryDeliveryLoopIssueInput;
 }): string {
   const { action, issue } = input;
+  const continuationNote = action.reuseOwningThreadId
+    ? "\nContinue in this existing thread and worktree without creating a new worktree."
+    : "";
   if (action.sanitizedPromptBrief) {
-    return action.sanitizedPromptBrief;
+    return `${action.sanitizedPromptBrief}${continuationNote}`;
   }
 
+  const itemNoun = issue.source === "local_todo"
+    ? "local to-do"
+    : issue.source === "local_brief"
+      ? "local work item"
+      : "Linear issue";
   const issueHeader = `${issue.key}: ${issue.title}`;
   const descriptionBlock = issue.description?.trim()
     ? `\n\nIssue description:\n${issue.description.trim()}`
@@ -53,26 +142,26 @@ export function buildDeliveryLoopDispatchPrompt(input: {
   switch (action.action) {
     case "dispatch_preflight":
       return [
-        `Perform a read-only pre-flight engineering note for Linear issue ${issueHeader}.`,
-        "Do not modify files, do not open a pull request, and do not change the Linear issue state.",
+        `Perform a read-only pre-flight engineering note for ${itemNoun} ${issueHeader}.`,
+        "Do not modify files, do not open a pull request, and do not change the issue state.",
         "Summarize the likely files to touch, key invariants, test plan, and any open questions concisely.",
         descriptionBlock,
       ].join("").trim();
     case "dispatch_implement":
       return [
-        `Implement Linear issue ${issueHeader}.${branchBlock}`,
+        `Implement ${itemNoun} ${issueHeader}.${branchBlock}${continuationNote}`,
         "Work in your isolated worktree, verify changes with the smallest targeted tests and lint/typecheck, and open or update a pull request whose head branch includes the issue key.",
         descriptionBlock,
       ].join("\n").trim();
     case "dispatch_review":
       return [
-        `Perform an independent code review for Linear issue ${issueHeader}.${prBlock}`,
+        `Perform an independent code review for ${itemNoun} ${issueHeader}.${prBlock}`,
         "Inspect the exact head commit diff and tests. Conclude your final message with a fenced JSON verdict block:",
         '```json\n{"verdict": "approve" | "request_changes", "summary": "concise reason"}\n```',
       ].join("\n").trim();
     default:
       return [
-        `Delivery loop action (${action.label}) for Linear issue ${issueHeader}.${prBlock}`,
+        `Delivery loop action (${action.label}) for ${itemNoun} ${issueHeader}.${prBlock}${continuationNote}`,
         `Reason: ${action.reason}`,
         descriptionBlock,
       ].join("\n").trim();
@@ -142,8 +231,13 @@ export function observeThreadAsDeliveryLoopTaskStatus(
 }
 
 export interface FactoryDeliveryLoopOwnerWiringDeps {
-  linearClient: FactoryDeliveryLoopLinearClient;
+  linearClient?: FactoryDeliveryLoopLinearClient;
   githubClient: FactoryDeliveryLoopGithubClient;
+  listLocalWorkItems?: (input: {
+    projectKey: string;
+    persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
+    signal: AbortSignal;
+  }) => Promise<HydratedLocalWorkItem[]>;
   dispatchThread: (input: {
     projectKey: string;
     projectDir: string;
@@ -151,7 +245,45 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     prompt: string;
     issue: FactoryDeliveryLoopIssueInput;
     action: FactoryDeliveryLoopPlannedAction;
-  }) => Promise<{ threadId: string; hostLabel?: string }>;
+    /** Existing owning thread reference to continue for worktree-backed fix/continuation turns. */
+    existingThreadId?: string;
+    /** Existing isolated worktree path bound to `existingThreadId`, when known. */
+    existingWorktreePath?: string;
+  }) => Promise<{
+    threadId: string;
+    worktreePath?: string;
+    hostLabel?: string;
+    reusedOwningThread?: boolean;
+  }>;
+  interruptThread?: (input: {
+    projectKey: string;
+    threadId: string;
+    reason: string;
+  }) => Promise<void>;
+  cleanupThreadWorktree?: (input: {
+    projectKey: string;
+    threadId: string;
+    worktreePath?: string;
+    reason: string;
+  }) => Promise<void>;
+  onLocalIssueTransition?: (input: {
+    projectKey: string;
+    issueId: string;
+    issueKey: string;
+    source: "local_todo" | "local_brief";
+    sourceTodoId?: string;
+    previousState?: FactoryDeliveryLoopState;
+    nextState: FactoryDeliveryLoopState;
+    reason: string;
+  }) => Promise<void>;
+  onLocalIssueEscalation?: (input: {
+    projectKey: string;
+    issueId: string;
+    issueKey: string;
+    source: "local_todo" | "local_brief";
+    sourceTodoId?: string;
+    reason: string;
+  }) => Promise<void>;
   readTaskStatus?: (taskId: string) => Promise<ObservedDeliveryLoopTaskStatus | undefined>;
   now?: () => number;
 }
@@ -174,53 +306,81 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     signal: AbortSignal;
   }): Promise<FactoryDeliveryLoopSyncResult> {
     const warnings: string[] = [];
-    if (!input.config.linearTeamKey) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
-    }
     if (input.signal.aborted) {
       const abortError = new Error("Factory delivery loop sync aborted.");
       abortError.name = "AbortError";
       throw abortError;
     }
 
-    let linearIssues;
-    let teamStatuses: LinearWorkflowStatus[] | undefined;
-    try {
-      if (deps.linearClient.fetchTeamSyncData) {
-        const syncData = await deps.linearClient.fetchTeamSyncData({
-          teamKey: input.config.linearTeamKey,
-          projectId: input.config.linearProjectId,
-          signal: input.signal,
-        });
-        linearIssues = syncData.issues;
-        teamStatuses = syncData.teamStatuses;
-      } else {
-        linearIssues = await deps.linearClient.fetchTeamIssues({
-          teamKey: input.config.linearTeamKey,
-          projectId: input.config.linearProjectId,
-          signal: input.signal,
-        });
-      }
-    } catch (error) {
-      if (input.signal.aborted) throw error;
-      warnings.push(`Linear sync failed: ${error instanceof Error ? error.message : String(error)}`);
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
-    }
-    if (input.signal.aborted) {
-      const abortError = new Error("Factory delivery loop sync aborted.");
-      abortError.name = "AbortError";
-      throw abortError;
-    }
-
-    if (!teamStatuses && deps.linearClient.fetchTeamStatuses) {
+    let localWorkItems: HydratedLocalWorkItem[] = [];
+    if (deps.listLocalWorkItems) {
       try {
-        teamStatuses = await deps.linearClient.fetchTeamStatuses({
-          teamKey: input.config.linearTeamKey,
+        localWorkItems = await deps.listLocalWorkItems({
+          projectKey: input.projectKey,
+          persistedIssues: input.persistedIssues,
           signal: input.signal,
         });
       } catch (error) {
         if (input.signal.aborted) throw error;
+        warnings.push(`Local work item sync failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+    }
+    if (input.signal.aborted) {
+      const abortError = new Error("Factory delivery loop sync aborted.");
+      abortError.name = "AbortError";
+      throw abortError;
+    }
+
+    let linearIssues: HydratedLinearIssue[] = [];
+    let teamStatuses: LinearWorkflowStatus[] | undefined;
+    let linearSyncSucceeded = false;
+    if (input.config.linearTeamKey && deps.linearClient) {
+      try {
+        if (deps.linearClient.fetchTeamSyncData) {
+          const syncData = await deps.linearClient.fetchTeamSyncData({
+            teamKey: input.config.linearTeamKey,
+            projectId: input.config.linearProjectId,
+            signal: input.signal,
+          });
+          linearIssues = syncData.issues;
+          teamStatuses = syncData.teamStatuses;
+        } else {
+          linearIssues = await deps.linearClient.fetchTeamIssues({
+            teamKey: input.config.linearTeamKey,
+            projectId: input.config.linearProjectId,
+            signal: input.signal,
+          });
+        }
+        linearSyncSucceeded = true;
+      } catch (error) {
+        if (input.signal.aborted) throw error;
+        warnings.push(`Linear sync failed: ${error instanceof Error ? error.message : String(error)}`);
+        return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
+      }
+      if (input.signal.aborted) {
+        const abortError = new Error("Factory delivery loop sync aborted.");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+
+      if (!teamStatuses && deps.linearClient.fetchTeamStatuses) {
+        try {
+          teamStatuses = await deps.linearClient.fetchTeamStatuses({
+            teamKey: input.config.linearTeamKey,
+            signal: input.signal,
+          });
+        } catch (error) {
+          if (input.signal.aborted) throw error;
+        }
+      }
+    }
+
+    const hasPersistedLocal = input.persistedIssues.some(
+      (issue) => issue.source === "local_todo" || issue.source === "local_brief",
+    );
+    const hasAnyToHydrate = linearSyncSucceeded || localWorkItems.length > 0 || hasPersistedLocal;
+    if (!hasAnyToHydrate) {
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
     }
 
     let pullRequests: FactoryDeliveryLoopPullRequest[];
@@ -243,11 +403,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       throw abortError;
     }
 
-    const activeLinearIds = new Set(linearIssues.map((issue) => issue.id));
+    const activeIds = new Set<string>([
+      ...linearIssues.map((issue) => issue.id),
+      ...localWorkItems.map((item) => item.id),
+    ]);
     const taskStatuses = new Map<string, ObservedDeliveryLoopTaskStatus>();
     if (deps.readTaskStatus) {
       for (const persisted of input.persistedIssues) {
-        if (!activeLinearIds.has(persisted.id)) continue;
+        const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
+        if (!activeIds.has(persisted.id) && !isPersistedLocal) continue;
         const liveTask = persisted.liveTask;
         if (!liveTask || liveTask.status !== "running") continue;
         if (input.signal.aborted) {
@@ -267,6 +431,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
 
     const issues = mergeHydratedDeliveryLoopIssues({
       linearIssues,
+      localWorkItems,
       pullRequests,
       persistedIssues: input.persistedIssues,
       taskStatuses,
@@ -277,7 +442,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     return {
       issues,
       warnings,
-      fullLinearSync: linearIssues.length < MAX_LINEAR_ISSUES_PER_TEAM,
+      fullLinearSync: linearSyncSucceeded && linearIssues.length < MAX_LINEAR_ISSUES_PER_TEAM,
     };
   }
 
@@ -288,7 +453,66 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     armAutoMerge: async ({ projectKey, prNumber, headOid }) => {
       await deps.githubClient.armAutoMerge({ projectKey, prNumber, headOid });
     },
-    transitionIssueState: async ({ issueId, issueKey, teamKey, previousState, nextState }) => {
+    interruptTask: async ({ projectKey, taskId, reason }) => {
+      if (deps.interruptThread) {
+        await deps.interruptThread({ projectKey, threadId: taskId, reason });
+      }
+    },
+    cleanupWorktree: async ({ projectKey, threadId, worktreePath, reason }) => {
+      if (deps.cleanupThreadWorktree) {
+        await deps.cleanupThreadWorktree({
+          projectKey,
+          threadId,
+          ...(worktreePath ? { worktreePath } : {}),
+          reason,
+        });
+      }
+    },
+    cancelTask: async ({
+      projectKey,
+      taskId,
+      reason,
+      cleanupWorktree,
+      owningThreadId,
+      owningWorktreePath,
+    }) => {
+      if (deps.interruptThread) {
+        await deps.interruptThread({ projectKey, threadId: taskId, reason });
+      }
+      if (cleanupWorktree && owningThreadId && deps.cleanupThreadWorktree) {
+        await deps.cleanupThreadWorktree({
+          projectKey,
+          threadId: owningThreadId,
+          ...(owningWorktreePath ? { worktreePath: owningWorktreePath } : {}),
+          reason,
+        });
+      }
+    },
+    transitionIssueState: async ({
+      projectKey,
+      issueId,
+      issueKey,
+      source,
+      sourceTodoId,
+      teamKey,
+      previousState,
+      nextState,
+      reason,
+    }) => {
+      if (source === "local_todo" || source === "local_brief") {
+        await deps.onLocalIssueTransition?.({
+          projectKey,
+          issueId,
+          issueKey,
+          source,
+          ...(sourceTodoId ? { sourceTodoId } : {}),
+          previousState,
+          nextState,
+          reason,
+        });
+        return;
+      }
+      if (!deps.linearClient) return;
       const controller = new AbortController();
       await deps.linearClient.transitionIssueState({
         issueId,
@@ -299,7 +523,19 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         signal: controller.signal,
       });
     },
-    postEscalationComment: async ({ issueId, issueKey, reason }) => {
+    postEscalationComment: async ({ projectKey, issueId, issueKey, source, sourceTodoId, reason }) => {
+      if (source === "local_todo" || source === "local_brief") {
+        await deps.onLocalIssueEscalation?.({
+          projectKey,
+          issueId,
+          issueKey,
+          source,
+          ...(sourceTodoId ? { sourceTodoId } : {}),
+          reason,
+        });
+        return;
+      }
+      if (!deps.linearClient) return;
       const controller = new AbortController();
       await deps.linearClient.postIssueComment({
         issueId,
@@ -313,11 +549,12 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       if (!projectDir) {
         throw new Error(`Cannot dispatch delivery loop task: projectKey '${projectKey}' has no local directory.`);
       }
-      const workMode: "worktree" | "local" = (
-        action.action === "dispatch_preflight" || action.action === "dispatch_review"
-      )
-        ? "local"
-        : "worktree";
+      const isWorktreeAction = isWorktreeBackedDeliveryLoopAction(action.action);
+      const workMode: "worktree" | "local" = isWorktreeAction ? "worktree" : "local";
+      const existingThreadId = isWorktreeAction
+        ? (action.reuseOwningThreadId ?? issue.owningThreadId)
+        : undefined;
+      const existingWorktreePath = isWorktreeAction ? issue.owningWorktreePath : undefined;
       const prompt = buildDeliveryLoopDispatchPrompt({ action, issue });
       const result = await deps.dispatchThread({
         projectKey,
@@ -326,10 +563,19 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         prompt,
         issue,
         action,
+        ...(existingThreadId ? { existingThreadId } : {}),
+        ...(existingWorktreePath ? { existingWorktreePath } : {}),
       });
       return {
         taskId: result.threadId,
         ...(result.hostLabel ? { hostLabel: result.hostLabel } : {}),
+        ...(isWorktreeAction ? { owningThreadId: result.threadId } : {}),
+        ...(isWorktreeAction && (result.worktreePath ?? existingWorktreePath)
+          ? { owningWorktreePath: result.worktreePath ?? existingWorktreePath }
+          : {}),
+        ...(result.reusedOwningThread !== undefined
+          ? { reusedOwningThread: result.reusedOwningThread }
+          : {}),
       };
     },
   };

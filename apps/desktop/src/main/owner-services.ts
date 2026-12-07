@@ -16,6 +16,7 @@ import { createFactoryDeliveryLoopLinearClient } from "./factory/factory-deliver
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
 import {
   createFactoryDeliveryLoopOwnerWiring,
+  hydrateLocalTodosAsDeliveryLoopItems,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
@@ -2039,10 +2040,94 @@ wireOwnerRendererEvents();
         };
       },
     });
+    const resolveDeliveryLoopHostLabel = (): string | undefined => {
+      const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+      return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
+        || owner?.machineId;
+    };
     const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
       linearClient,
       githubClient,
-      dispatchThread: async ({ projectKey, projectDir, workMode, prompt }) => {
+      listLocalWorkItems: async ({ projectKey, persistedIssues }) => {
+        const todos = getThreadTodoService().list({ status: "all" });
+        return hydrateLocalTodosAsDeliveryLoopItems({
+          projectKey,
+          todos,
+          persistedIssues,
+        });
+      },
+      dispatchThread: async ({
+        projectKey,
+        projectDir,
+        workMode,
+        prompt,
+        issue,
+        existingThreadId,
+        existingWorktreePath,
+      }) => {
+        const hostLabel = resolveDeliveryLoopHostLabel();
+
+        if (workMode === "worktree" && existingThreadId) {
+          const ref = parseThreadUrl(existingThreadId);
+          const existingBackend = ref?.backend ?? "codex";
+          const rawThreadId = ref?.threadId ?? existingThreadId;
+          assertDesktopProviderAutomationAllowed({
+            provider: existingBackend,
+            callerOrigin: "factory",
+          });
+          const existingInfo = registry.getThreadInfo({
+            backend: existingBackend,
+            threadId: rawThreadId,
+          });
+          let shouldRecreate = existingInfo?.archived === true;
+          if (!shouldRecreate) {
+            const submitted = await registry.submitTurnIfIdle({
+              backend: existingBackend,
+              threadId: rawThreadId,
+              input: [{ type: "text", text: prompt }],
+              origin: "automation",
+              messageOrigin: { kind: "automation" },
+            });
+            if (submitted.status !== "busy") {
+              return {
+                threadId: existingThreadId,
+                ...(existingWorktreePath ? { worktreePath: existingWorktreePath } : {}),
+                ...(hostLabel ? { hostLabel } : {}),
+                reusedOwningThread: true,
+              };
+            }
+            if (registry.context.turnState.activeTurnIdForThread({ backend: existingBackend, threadId: rawThreadId })) {
+              return {
+                threadId: existingThreadId,
+                ...(existingWorktreePath ? { worktreePath: existingWorktreePath } : {}),
+                ...(hostLabel ? { hostLabel } : {}),
+                reusedOwningThread: true,
+              };
+            }
+            const refreshedInfo = registry.getThreadInfo({
+              backend: existingBackend,
+              threadId: rawThreadId,
+            });
+            if (refreshedInfo?.archived === true) {
+              shouldRecreate = true;
+            } else {
+              try {
+                await registry.readThread({
+                  backend: existingBackend,
+                  threadId: rawThreadId,
+                  countsAsActivity: false,
+                  preserveAutomaticArchive: true,
+                });
+              } catch {
+                shouldRecreate = true;
+              }
+            }
+            if (!shouldRecreate) {
+              throw new Error(`Owning thread '${existingThreadId}' is busy or locked; skipping duplicate worktree creation.`);
+            }
+          }
+        }
+
         const backend = await dispatchBackend(projectKey);
         assertDesktopProviderAutomationAllowed({
           provider: backend,
@@ -2053,7 +2138,12 @@ wireOwnerRendererEvents();
           cwd: projectDir,
           directoryKey: projectKey,
           workMode,
-          ...(workMode === "worktree" ? { requiredWorkMode: "worktree" as const } : {}),
+          ...(workMode === "worktree"
+            ? {
+              requiredWorkMode: "worktree" as const,
+              ...(issue.branchName ? { branchName: issue.branchName } : {}),
+            }
+            : {}),
         });
         await registry.submitTurnIfIdle({
           backend,
@@ -2062,13 +2152,45 @@ wireOwnerRendererEvents();
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
-        const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
-        const hostLabel = (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
-          || owner?.machineId;
+        const startedWorktreePath = workMode === "worktree"
+          ? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
+            ?.linkedDirectories
+            .find((dir) => dir.kind === "worktree" && dir.worktreePath)
+            ?.worktreePath
+          : undefined;
         return {
           threadId: backend === "codex" ? started.threadId : buildThreadUrl({ backend, threadId: started.threadId }),
+          ...(startedWorktreePath ? { worktreePath: startedWorktreePath } : {}),
           ...(hostLabel ? { hostLabel } : {}),
+          reusedOwningThread: false,
         };
+      },
+      interruptThread: async ({ threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        const activeTurnId = registry.context.turnState.activeTurnIdForThread({ backend, threadId });
+        if (!activeTurnId) return;
+        await registry.interruptTurn({ backend, threadId, turnId: activeTurnId });
+      },
+      cleanupThreadWorktree: async ({ threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        // Archive cleans up only non-primary managed worktrees after snapshotting.
+        await registry.archiveThread({ backend, threadId });
+      },
+      onLocalIssueTransition: async ({ source, sourceTodoId, nextState }) => {
+        if (source !== "local_todo" || !sourceTodoId || nextState !== "done") return;
+        try {
+          getThreadTodoService().resolve({
+            id: sourceTodoId,
+            status: "done",
+            allowOpenItems: true,
+          });
+        } catch {
+          // Ignore already-resolved or missing to-do cards.
+        }
       },
       readTaskStatus: async (taskId) => {
         const ref = parseThreadUrl(taskId);

@@ -704,7 +704,7 @@ export function FactoryDeliveryLoopPanel(props: {
                   <tbody>
                     {lastTick.actions.map((row) => {
                       const isDispatch = row.action.startsWith("dispatch_") && !row.deferredByTickCap;
-                      const isHold = row.action === "hold" || row.action === "escalate";
+                      const isHold = row.action === "hold" || row.action === "escalate" || row.action === "cancel_task";
                       const tone = isDispatch ? "dispatch" : isHold ? "hold" : "wait";
                       return (
                         <tr key={row.issueId}>

@@ -371,17 +371,26 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         ? selectedProjectKeys.has(deliveryLoopSnapshot.projectKey)
         : (scope === "all" || scope === deliveryLoopSnapshot.projectKey);
       if (loopInScope) {
+        const renderedTodoIds = new Set(stalenessPartition.active.map((card) => card.id));
         for (const issue of deliveryLoopSnapshot.issues) {
           if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
           if (pipelineIssueIds.has(issue.id)) continue;
-          const isGithub = /^#\d+$/.test(issue.key);
-          const origin: "linear" | "github" = isGithub ? "github" : "linear";
+          if (issue.source === "local_todo" && issue.sourceTodoId && renderedTodoIds.has(issue.sourceTodoId)) {
+            continue;
+          }
+          const isLocal = issue.source === "local_todo" || issue.source === "local_brief";
+          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key));
+          const origin: "todo" | "linear" | "github" = isLocal ? "todo" : isGithub ? "github" : "linear";
           const firstBlocker = issue.blockedBy?.[0];
           const ready = !firstBlocker;
           list.push({
             id: `loop:${issue.id}`,
             origin,
-            originLabel: isGithub ? `Issue ${issue.key}` : `Linear ${issue.key}`,
+            originLabel: isLocal
+              ? `Local ${issue.key}`
+              : isGithub
+                ? `Issue ${issue.key}`
+                : `Linear ${issue.key}`,
             projectKey: deliveryLoopSnapshot.projectKey,
             projectLabel: loopProjectLabel,
             title: issue.title,
