@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { CodexTokenMiserHookConsent } from "@pwragent/shared/contracts/agent";
 import type { ComposerTokenMiserSend } from "@pwragent/shared/contracts/composer-drafts";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -30,10 +30,12 @@ export function useTokenMiserComposerConsent(
   const enabled = Boolean(visible && read && decide
     && (props.tokenMiserCaptureEnabled || props.tokenMiserEnabled)
     && (props.launchpad?.tokenMiserEnabled ?? props.thread?.tokenMiserEnabled ?? props.tokenMiserDefaultEnabled));
-  const held = useSyncExternalStore(
-    (listener) => store.subscribeDraft?.(scope, listener) ?? (() => {}),
-    () => visible ? store.get(scope)?.tokenMiserSend : undefined,
+  const subscribe = useCallback((listener: () => void) =>
+    (visible ? store.subscribeDraft?.(scope, listener) : undefined) ?? (() => {}),
+    [scope, store, visible],
   );
+  const readHeld = useCallback(() => visible ? store.get(scope)?.tokenMiserSend : undefined, [scope, store, visible]);
+  const held = useSyncExternalStore(subscribe, readHeld);
   const [review, setReview] = useState<{
     held: ComposerTokenMiserSend;
     consent: CodexTokenMiserHookConsent | null;
@@ -41,11 +43,18 @@ export function useTokenMiserComposerConsent(
   }>();
   const [check, setCheck] = useState(0);
   const inspection = useRef<symbol | undefined>(undefined);
+  const freshlyHeld = useRef<ComposerTokenMiserSend | undefined>(undefined);
+  const rechecking = useRef<ComposerTokenMiserSend | undefined>(undefined);
   const scopeGeneration = useRef(0);
   const resumeRef = useRef(resume);
 
   useEffect(() => {
     if (!held) return;
+    if (freshlyHeld.current === held) {
+      // A newly held send already has the result of its first inspection.
+      freshlyHeld.current = undefined;
+      return;
+    }
     let current = true;
     setReview(undefined);
     const pending = enabled && read ? read() : Promise.resolve(null);
@@ -59,6 +68,8 @@ export function useTokenMiserComposerConsent(
 
   useLayoutEffect(() => () => {
     inspection.current = undefined;
+    freshlyHeld.current = undefined;
+    rechecking.current = undefined;
     scopeGeneration.current += 1;
   }, [enabled, scope, visible]);
   useLayoutEffect(() => {
@@ -79,6 +90,8 @@ export function useTokenMiserComposerConsent(
       const current = draftSnapshot.current.snapshot;
       if (!isLiveScope(scope) || !sameComposerSendDraft(before, current)) return false;
       if (!consent) return true;
+      freshlyHeld.current = send;
+      setReview({ held: send, consent });
       store.set(scope, { ...current, tokenMiserSend: send });
       return false;
     });
@@ -97,6 +110,26 @@ export function useTokenMiserComposerConsent(
   };
   const resumeHeld = () => {
     if (held && canResume()) resumeRef.current(held, release);
+  };
+  const recheckAndSend = async () => {
+    if (!held || rechecking.current === held || !canResume()) return;
+    if (!enabled || !read) {
+      resumeHeld();
+      return;
+    }
+    const generation = scopeGeneration.current;
+    rechecking.current = held;
+    setReview(undefined);
+    try {
+      const consent = await read();
+      if (scopeGeneration.current !== generation || !canResume()) return;
+      setReview({ held, consent });
+      if (!consent) resumeHeld();
+    } catch {
+      if (scopeGeneration.current === generation && canResume()) setReview({ held, consent: null, error: true });
+    } finally {
+      if (scopeGeneration.current === generation && rechecking.current === held) rechecking.current = undefined;
+    }
   };
   const onDecide = async (decision: "approve" | "continue") => {
     if (!decide || !review?.consent || review.held !== held || !canResume()) return null;
@@ -141,7 +174,7 @@ export function useTokenMiserComposerConsent(
           {current?.error ? (
             <button type="button" className="button button--primary" onClick={() => setCheck((count) => count + 1)}>Check again</button>
           ) : current ? (
-            <button type="button" className="button button--primary" onClick={resumeHeld}>Send draft</button>
+            <button type="button" className="button button--primary" onClick={() => void recheckAndSend()}>Send draft</button>
           ) : null}
           <button type="button" className="button button--ghost" onClick={release}>Keep draft</button>
         </div>

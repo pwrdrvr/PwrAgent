@@ -17,6 +17,7 @@ import type { TokenMiserStagedObject } from "./token-miser-store.js";
 
 const MAX_HOOK_REQUEST_BYTES = 32 * 1024 * 1024;
 const DEFAULT_CODE_MODE_ACCEPTANCE_TIMEOUT_MS = 60_000;
+const MAX_RECENT_CODEX_HOOKS = 128;
 export const TOKEN_MISER_CODE_MODE_REDUCER_DESCRIPTOR_FILENAME_PREFIX =
   "code-mode-reducer";
 export const TOKEN_MISER_BRIDGE_DESCRIPTOR_FILENAME =
@@ -182,6 +183,36 @@ export function parseCodexPostToolUsePayload(payload: unknown): {
   };
 }
 
+class CodexHookEvents<T> {
+  private readonly pending = new Map<string, Promise<T>>();
+  private readonly recent = new Map<string, Promise<T>>();
+
+  run(payload: unknown, handle: (payload: unknown) => Promise<T>): Promise<T> {
+    const event = payload as { session_id?: unknown; turn_id?: unknown; tool_use_id?: unknown } | null;
+    if (typeof event?.session_id !== "string" || typeof event.tool_use_id !== "string") return handle(payload);
+    const key = JSON.stringify([event.session_id, event.turn_id, event.tool_use_id]);
+    const cached = this.pending.get(key) ?? this.recent.get(key);
+    if (cached) return cached;
+    const result = handle(payload);
+    this.pending.set(key, result);
+    const remember = () => {
+      // An event still running must survive unrelated traffic, and an event
+      // finishing after shutdown must not repopulate a reopened bridge.
+      if (this.pending.get(key) !== result) return;
+      this.pending.delete(key);
+      this.recent.set(key, result);
+      if (this.recent.size > MAX_RECENT_CODEX_HOOKS) this.recent.delete(this.recent.keys().next().value!);
+    };
+    void result.then(remember, remember);
+    return result;
+  }
+
+  clear(): void {
+    this.pending.clear();
+    this.recent.clear();
+  }
+}
+
 export class TokenMiserHookBridge {
   private server?: ReturnType<typeof createServer>;
   private descriptor?: TokenMiserBridgeDescriptor;
@@ -191,8 +222,8 @@ export class TokenMiserHookBridge {
     string,
     PendingReduction
   >();
-  private readonly codexPreToolUse = new Map<string, Promise<CodexPreToolUseHookOutput | undefined>>();
-  private readonly codexPostToolUse = new Map<string, Promise<void>>();
+  private readonly codexPreToolUse = new CodexHookEvents<CodexPreToolUseHookOutput | undefined>();
+  private readonly codexPostToolUse = new CodexHookEvents<void>();
   private readonly acceptanceTimeoutMs: number;
   readonly bridgeDescriptorPath: string;
   readonly codeModeReducerDescriptorPath: string;
@@ -532,24 +563,6 @@ export class TokenMiserHookBridge {
     }
   }
 
-  private runCodexHookOnce<T>(
-    events: Map<string, Promise<T>>,
-    payload: unknown,
-    run: (payload: unknown) => Promise<T>,
-  ): Promise<T> {
-    const parsed = payload as { session_id?: unknown; turn_id?: unknown; tool_use_id?: unknown } | null;
-    if (typeof parsed?.session_id !== "string" || typeof parsed?.tool_use_id !== "string") {
-      return run(payload);
-    }
-    const key = JSON.stringify([parsed.session_id, parsed.turn_id, parsed.tool_use_id]);
-    const cached = events.get(key);
-    if (cached) return cached;
-    const result = run(payload);
-    events.set(key, result);
-    if (events.size > 128) events.delete(events.keys().next().value!);
-    return result;
-  }
-
   private async handleCodexPreToolUseRequest(
     request: IncomingMessage,
     response: ServerResponse,
@@ -558,7 +571,7 @@ export class TokenMiserHookBridge {
       const body = await readBody(request);
       const payload: unknown = JSON.parse(body);
       const hookOutput = this.options.handleCodexPreToolUse
-        ? await this.runCodexHookOnce(this.codexPreToolUse, payload, this.options.handleCodexPreToolUse)
+        ? await this.codexPreToolUse.run(payload, this.options.handleCodexPreToolUse)
             .catch((): undefined => undefined)
         : undefined;
       sendJson(response, 200, { hookOutput: hookOutput ?? null });
@@ -576,7 +589,7 @@ export class TokenMiserHookBridge {
       const body = await readBody(request);
       const payload: unknown = JSON.parse(body);
       if (this.options.handleCodexPostToolUse) {
-        await this.runCodexHookOnce(this.codexPostToolUse, payload, this.options.handleCodexPostToolUse)
+        await this.codexPostToolUse.run(payload, this.options.handleCodexPostToolUse)
           .catch(() => undefined);
       }
       sendJson(response, 200, { hookOutput: null });

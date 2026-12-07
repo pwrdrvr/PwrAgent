@@ -848,12 +848,15 @@ describe("Composer", () => {
     }));
     const decide = vi.fn(async () => null);
     const desktopApi = { startTurn, readCodexTokenMiserHookConsent: read, decideCodexTokenMiserHookConsent: decide };
+    const localDrafts = renderHook(useComposerDraftStore).result.current;
+    const subscribe = vi.fn(localDrafts.subscribeDraft!);
+    const draftStore = { ...localDrafts, subscribeDraft: subscribe };
     const thread: NavigationThreadSummary = {
       id: "held-thread", title: "Held", titleSource: "explicit", source: "codex",
       linkedDirectories: [], inbox: { inInbox: false },
     };
     const composer = (id: string, busy = false) => (
-      <Composer desktopApi={desktopApi} disabled={false} skills={[]} thread={{ ...thread, id }}
+      <Composer desktopApi={desktopApi} draftStore={draftStore} disabled={false} skills={[]} thread={{ ...thread, id }}
         threadBusy={busy} tokenMiserCaptureEnabled tokenMiserDefaultEnabled />
     );
     const view = render(composer(thread.id));
@@ -862,10 +865,16 @@ describe("Composer", () => {
     fireEvent.submit(reply.closest("form")!);
     const firstCard = await screen.findByRole("group", { name: "Token Miser hook approval" });
     expect(firstCard.closest(".composer__band")).toBeInTheDocument();
+    expect(read).toHaveBeenCalledOnce();
+    for (let update = 0; update < 8; update += 1) view.rerender(composer(thread.id));
+    expect(subscribe).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
     view.rerender(composer("unrelated-thread"));
     await waitFor(() => expect(screen.queryByRole("group", { name: "Token Miser hook approval" })).not.toBeInTheDocument());
     view.rerender(composer(thread.id));
     const restored = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(subscribe).toHaveBeenCalledTimes(3);
     expect(startTurn).not.toHaveBeenCalled();
     view.rerender(composer(thread.id, true));
     fireEvent.submit(screen.getByLabelText("Reply").closest("form")!);
@@ -879,11 +888,14 @@ describe("Composer", () => {
     })));
   });
 
-  it.each(["approved elsewhere", "new consent", "edited", "cleared", "review"])(
+  it.each([
+    "approved elsewhere", "new consent", "edited", "cleared", "review", "ready then changed", "ready then closed",
+  ])(
     "restores a held send after reopening with %s",
     async (result) => {
       const records = new Map<string, ComposerDraftSnapshotRecord>();
       let consent: CodexTokenMiserHookConsent | null = { id: "original", status: "needsApproval", hooks: [] };
+      let recheck: Promise<CodexTokenMiserHookConsent | null> | undefined;
       const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "held-restore", turnId: "fixture-turn" }));
       const startReview = vi.fn(async () => ({
         backend: "codex" as const, threadId: "held-restore", reviewThreadId: "held-restore", turnId: "fixture-review",
@@ -891,7 +903,7 @@ describe("Composer", () => {
       const decide = vi.fn(async () => null);
       const desktopApi: DesktopApi = {
         startTurn, startReview,
-        readCodexTokenMiserHookConsent: async () => consent,
+        readCodexTokenMiserHookConsent: async () => recheck ?? consent,
         decideCodexTokenMiserHookConsent: decide,
         saveComposerDraft: async ({ draft }) => {
           records.set(draft.scopeKey, structuredClone(draft));
@@ -920,13 +932,35 @@ describe("Composer", () => {
       expect([...records.values()][0]?.tokenMiserSend?.kind).toBe(result === "review" ? "review" : "turn");
       first.unmount();
 
-      consent = result === "approved elsewhere" ? null : { id: "fresh", status: "needsApproval", hooks: [] };
-      render(<Window />);
+      consent = result === "approved elsewhere" || result === "ready then changed" || result === "ready then closed"
+        ? null : { id: "fresh", status: "needsApproval", hooks: [] };
+      const reopened = render(<Window />);
       const card = await screen.findByRole("group", {
         name: consent ? "Token Miser hook approval" : "Held Codex draft",
       });
       expect(startTurn).not.toHaveBeenCalled();
       expect(startReview).not.toHaveBeenCalled();
+      if (result === "ready then changed") {
+        const send = await within(card).findByRole("button", { name: "Send draft" });
+        consent = { id: "changed-while-open", status: "needsApproval", hooks: [] };
+        fireEvent.click(send);
+        await screen.findByRole("button", { name: "Approve and send" });
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(decide).not.toHaveBeenCalled();
+        return;
+      }
+      if (result === "ready then closed") {
+        const send = await within(card).findByRole("button", { name: "Send draft" });
+        const finished = Promise.withResolvers<null>();
+        recheck = finished.promise;
+        fireEvent.click(send);
+        await within(card).findByText("Checking Token Miser hooks…");
+        reopened.unmount();
+        await act(async () => finished.resolve(null));
+        expect(startTurn).not.toHaveBeenCalled();
+        expect([...records.values()][0]?.tokenMiserSend).toEqual({ kind: "turn" });
+        return;
+      }
       if (result === "edited" || result === "cleared") {
         fireEvent.change(screen.getByLabelText("Reply"), { target: { value: result === "cleared" ? "" : "Send a different draft." } });
         await waitFor(() => expect(card).not.toBeInTheDocument());
