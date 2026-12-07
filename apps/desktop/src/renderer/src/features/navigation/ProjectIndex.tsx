@@ -692,9 +692,10 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
 
   const inView = new Set(spy.inView);
 
-  // The header's "+" and machine chevron, on the name. Both stop the click
-  // here: the sidebar closes its machine menu on any window click, and would
-  // close the one this click opened.
+  // The header's "+" and machine chevron, on the name. A machine button stops
+  // its click: the sidebar closes its machine menu on any window click, and
+  // would close the one this click opened. The local "+" lets its click
+  // through, so it closes a machine menu that is open, as the header's does.
   const renderLaunch = (project: ProjectIndexEntry): ReactElement | null => {
     const onNewThread = props.onNewThread;
     const onOpenMachineMenu = props.onOpenMachineMenu;
@@ -740,8 +741,7 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
           data-tooltip="New thread"
           aria-label={`Start a thread in ${project.label}`}
           tabIndex={-1}
-          onClick={(event) => {
-            event.stopPropagation();
+          onClick={() => {
             tooltip.hide();
             props.projectCard?.hide();
             onNewThread?.(project.key);
