@@ -924,6 +924,9 @@ import type {
   HandoffInstanceThreadResult,
   CancelThreadHandoffRequest,
   RetryThreadHandoffNowRequest,
+  StartThreadEvacuationRequest,
+  ThreadEvacuationIdRequest,
+  ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import type {
@@ -1272,6 +1275,12 @@ import {
   FEDERATION_COMPOSER_FILE_PUSH_PROGRESS_CHANNEL,
   FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
+  FEDERATION_EVACUATION_CANCEL_CHANNEL,
+  FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL,
+  FEDERATION_EVACUATION_SNAPSHOT_CHANNEL,
+  FEDERATION_EVACUATION_START_CHANNEL,
+  FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
+  WINDOW_OPEN_EVACUATION_CHANNEL,
   FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL,
   FEDERATION_SET_CELESTIAL_ICON_CHANNEL,
   FEDERATION_SET_SHORT_NAME_CHANNEL,
@@ -2244,6 +2253,42 @@ const desktopApi = Object.freeze({
     ipcRenderer.on(FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL, listener);
     return () => {
       ipcRenderer.off(FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL, listener);
+    };
+  },
+  startThreadEvacuation: async (
+    request: StartThreadEvacuationRequest,
+  ): Promise<ThreadEvacuationSnapshot> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_START_CHANNEL, request),
+  cancelThreadEvacuation: async (request: ThreadEvacuationIdRequest): Promise<void> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_CANCEL_CHANNEL, request),
+  retryFailedThreadEvacuation: async (
+    request: ThreadEvacuationIdRequest,
+  ): Promise<ThreadEvacuationSnapshot> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL, request),
+  readThreadEvacuation: async (): Promise<ThreadEvacuationSnapshot | null> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_SNAPSHOT_CHANNEL),
+  onThreadEvacuationUpdated: (
+    callback: (snapshot: ThreadEvacuationSnapshot) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: ThreadEvacuationSnapshot,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, listener);
+    };
+  },
+  onOpenEvacuation: (
+    callback: (request: { quitWhenDone?: boolean; targetInstanceId?: string }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { quitWhenDone?: boolean; targetInstanceId?: string },
+    ) => callback(payload ?? {});
+    ipcRenderer.on(WINDOW_OPEN_EVACUATION_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(WINDOW_OPEN_EVACUATION_CHANNEL, listener);
     };
   },
   pushComposerFile: async (

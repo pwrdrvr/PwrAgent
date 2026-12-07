@@ -10,6 +10,7 @@ import {
   disposeThreadHandoffIpc,
   registerThreadHandoffIpc,
 } from "./federation-thread-handoff";
+import { disposeThreadEvacuationIpc, registerThreadEvacuationIpc } from "./federation-thread-evacuation";
 import type {
   ReadFederationActivityRequest,
   ConfigureFederationTailscaleRequest,
@@ -117,6 +118,7 @@ export function registerFederationIpcHandlers(): void {
   registerFederationServicesIpc();
   registerComposerFilePushIpc();
   registerThreadHandoffIpc();
+  registerThreadEvacuationIpc();
   for (const channel of [
     FEDERATION_READ_ACTIVITY_CHANNEL,
     FEDERATION_RESET_ACTIVITY_CHANNEL,
@@ -535,5 +537,6 @@ export function disposeFederationIpcHandlers(): void {
   disposeFederationServicesIpc();
   disposeComposerFilePushIpc();
   disposeThreadHandoffIpc();
+  disposeThreadEvacuationIpc();
   rendererSubscriptionCleanupIds.clear();
 }

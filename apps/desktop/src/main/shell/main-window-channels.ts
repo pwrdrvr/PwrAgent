@@ -25,6 +25,8 @@ import {
   KEYBINDINGS_CHANGED_CHANNEL,
   CODEX_USER_UPDATE_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
+  FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
+  WINDOW_OPEN_EVACUATION_CHANNEL,
   AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL,
   MESSAGING_BINDINGS_CHANGED_EVENT_CHANNEL,
   MESSAGING_INBOUND_PREVIEW_EVENT_CHANNEL,
@@ -91,6 +93,8 @@ export function mainWindowEventChannels(
     // Managed runtime downloads (Codex, Antigravity, Grok, Git) run on this
     // machine only; remote viewer windows must not show their progress.
     ...(viewer ? [] : [MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL]),
+    // Moving this machine's threads elsewhere: only its own windows run it.
+    ...(viewer ? [] : [FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, WINDOW_OPEN_EVACUATION_CHANNEL]),
     // Updates this machine's Codex, so only its own windows hear about it.
     ...(viewer ? [] : [CODEX_USER_UPDATE_EVENT_CHANNEL]),
     // This machine's desktop app updater; remote viewer windows and auxiliary

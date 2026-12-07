@@ -31666,6 +31666,28 @@ button.stack-display__thread,
   font-style: italic;
 }
 
+/* A moved thread: where its work continues, and the chip that goes there. */
+.thread-lock-card__body {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.thread-lock-card__continuation {
+  display: flex;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.thread-lock-card__continuation-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .thread-lock-card__actions {
   display: flex;
   flex-wrap: wrap;
@@ -58362,6 +58384,260 @@ button.composer__subthread-source-parent:hover {
   flex: 0 0 auto;
 }
 
+/* Move Work to Another Machine: the handoff dialog's frame, a thread table. */
+.evacuate-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(720px, calc(100vh - 64px));
+  overflow-y: auto;
+}
+
+.evacuate-dialog__continue,
+.evacuate-dialog__segments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.evacuate-dialog__segment {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.evacuate-dialog__segment[aria-checked="true"] {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+}
+
+.evacuate-dialog__segment:focus-visible,
+.evacuate-dialog__check:focus-visible,
+.evacuate-dialog__quit:focus-visible,
+.evacuate-dialog__link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.evacuate-dialog__table {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.evacuate-dialog__table-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.evacuate-dialog__count {
+  flex: 1 1 auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.evacuate-dialog__rows,
+.evacuate-dialog__run-list {
+  max-height: 280px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.evacuate-dialog__row,
+.evacuate-dialog__run-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  padding: 2px 10px;
+  font-size: 13px;
+}
+
+.evacuate-dialog__run-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.evacuate-dialog__row + .evacuate-dialog__row,
+.evacuate-dialog__run-row + .evacuate-dialog__run-row {
+  border-top: 1px solid var(--surface-border-faint);
+}
+
+.evacuate-dialog__check {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.evacuate-dialog__check::before,
+.evacuate-dialog__check-mark {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin: 0 auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  content: "";
+}
+
+.evacuate-dialog__check[aria-checked="true"]::before,
+.evacuate-dialog__quit[aria-checked="true"] .evacuate-dialog__check-mark {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--bg-panel-elevated);
+}
+
+.evacuate-dialog__check[aria-checked="mixed"]::before {
+  border-color: var(--accent);
+  background: linear-gradient(var(--accent), var(--accent)) center / 8px 2px no-repeat;
+}
+
+.evacuate-dialog__check[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.evacuate-dialog__check[aria-disabled="true"]::before {
+  border-style: dashed;
+}
+
+.evacuate-dialog__check--none {
+  cursor: default;
+}
+
+.evacuate-dialog__check--none::before {
+  content: none;
+}
+
+.evacuate-dialog__title {
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evacuate-dialog__state,
+.evacuate-dialog__project,
+.evacuate-dialog__agent,
+.evacuate-dialog__reason,
+.evacuate-dialog__status {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.evacuate-dialog__state--running {
+  color: var(--accent-bright);
+}
+
+.evacuate-dialog__reason {
+  grid-column: 3 / -1;
+}
+
+.evacuate-dialog__project {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.evacuate-dialog__link {
+  padding: 0;
+  border: 0;
+  color: var(--accent-bright);
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.evacuate-dialog__path {
+  grid-column: 2 / -1;
+}
+
+.evacuate-dialog__run-row--failed .evacuate-dialog__status {
+  color: var(--danger-text);
+}
+
+.evacuate-dialog__run-row--moved .evacuate-dialog__status {
+  color: var(--success-text);
+}
+
+.evacuate-dialog__error {
+  grid-column: 1 / -1;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.evacuate-dialog__open {
+  min-height: 24px;
+}
+
+.evacuate-dialog__empty,
+.evacuate-dialog__hint {
+  margin: 0;
+  padding: 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.evacuate-dialog__quit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  color: var(--text-primary);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.evacuate-dialog__quit .evacuate-dialog__check-mark {
+  margin: 0;
+}
+
+.evacuate-dialog__bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-overlay-soft);
+}
+
+.evacuate-dialog__bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 200ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .evacuate-dialog__bar > span {
+    transition: none;
+  }
+}
+
+.evacuate-dialog__aggregate {
+  margin: 0;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
 .thread-handoff-dialog__machine-label {
   min-width: 0;
   overflow: hidden;
@@ -58431,6 +58707,124 @@ button.composer__subthread-source-parent:hover {
   font-size: 12px;
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+/* The setup form outgrows a short window once a running turn adds its
+   choices; the dialog scrolls rather than running past the scrim. */
+.thread-handoff-dialog {
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+/* "Continue with": agent, model, effort and access on one wrapping row. */
+.thread-handoff-dialog__continue {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.select-trigger.thread-handoff-dialog__select {
+  flex: 1 1 112px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.select-trigger.thread-handoff-dialog__select:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* Handoff summary: two short choices, drawn as the Copy/Move cards' chips. */
+.thread-handoff-dialog__choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.thread-handoff-dialog__choice {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.thread-handoff-dialog__choice[aria-checked="true"] {
+  border-color: color-mix(in srgb, var(--accent) 72%, var(--border-subtle));
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-input));
+}
+
+.thread-handoff-dialog__choice:focus-visible,
+.thread-handoff-dialog__disclosure:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* aria-disabled rather than disabled, so the tooltip still says why. */
+.thread-handoff-dialog__choice[aria-disabled="true"],
+.thread-handoff-dialog__policy[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.thread-handoff-dialog__disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.thread-handoff-dialog__disclosure:hover {
+  color: var(--text-primary);
+}
+
+.thread-handoff-dialog__disclosure svg {
+  flex: 0 0 auto;
+  transition: transform 120ms ease;
+}
+
+.thread-handoff-dialog__disclosure[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.thread-handoff-dialog__instructions {
+  resize: vertical;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.thread-handoff-dialog__running {
+  margin-top: 0;
+}
+
+.workspace-handoff-dialog p.thread-handoff-dialog__blocked:empty {
+  margin: 0;
 }
 
 /* The dialog takes focus itself when a send starts or settles and swaps

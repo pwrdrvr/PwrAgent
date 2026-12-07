@@ -11,24 +11,48 @@ import {
 export type ThreadHandoffStepState = "done" | "now" | "held" | "pending";
 
 export type ThreadHandoffStep = {
-  key: "package" | "send" | "import" | "finish";
+  key: "summarize" | "package" | "send" | "import" | "finish";
   label: string;
   state: ThreadHandoffStepState;
   /** Mono figure at the row's end: a percent while sending, the size once sent. */
   value?: string;
 };
 
+/** A continuation handoff: a summary, then a fresh thread on the receiver. */
+function isContinuation(transfer: ThreadHandoffTransfer): boolean {
+  return transfer.choice.continuation !== undefined;
+}
+
+function stepLabel(transfer: ThreadHandoffTransfer, key: ThreadHandoffStep["key"]): string {
+  const label = transfer.targetLabel;
+  const continuation = isContinuation(transfer);
+  switch (key) {
+    case "summarize":
+      return "Write the handoff summary";
+    case "package":
+      return continuation ? "Package history and changes" : "Package history";
+    case "send":
+      return `Send to ${label}`;
+    case "import":
+      return `Open the thread on ${label}`;
+    case "finish":
+      return continuation ? "Lock and settle here" : "Verify and archive here";
+  }
+}
+
 /**
- * The rows the dialog lists. Copy ends when the receiver has created and
- * checked the thread; Move adds the source-side check and archive as one row,
- * since the operator sees one outcome from them.
+ * The rows the dialog lists. A continuation starts with the summary the
+ * source's agent writes. Copy ends when the receiver has created and checked
+ * the thread; Move adds the source-side check and the lock (or, on the legacy
+ * history fork, the archive) as one row, since the operator sees one outcome
+ * from them.
  */
 export function threadHandoffSteps(transfer: ThreadHandoffTransfer): ThreadHandoffStep[] {
-  const label = transfer.targetLabel;
-  const keys: ThreadHandoffStep["key"][] = transfer.choice.operation === "move"
-    ? ["package", "send", "import", "finish"]
+  const keys: ThreadHandoffStep["key"][] = isContinuation(transfer)
+    ? ["summarize", "package", "send", "import"]
     : ["package", "send", "import"];
-  const current = transfer.phase === "verify" || transfer.phase === "archive"
+  if (transfer.choice.operation === "move") keys.push("finish");
+  const current = transfer.phase === "verify" || transfer.phase === "archive" || transfer.phase === "lock"
     ? "finish"
     : transfer.phase;
   const currentIndex = keys.indexOf(current);
@@ -40,17 +64,7 @@ export function threadHandoffSteps(transfer: ThreadHandoffTransfer): ThreadHando
       : index === currentIndex
         ? key === "send" && transfer.link === "waiting" ? "held" : "now"
         : "pending";
-    const step: ThreadHandoffStep = {
-      key,
-      state,
-      label: key === "package"
-        ? "Package history"
-        : key === "send"
-          ? `Send to ${label}`
-          : key === "import"
-            ? `Open the thread on ${label}`
-            : "Verify and archive here",
-    };
+    const step: ThreadHandoffStep = { key, state, label: stepLabel(transfer, key) };
     if (key === "send") {
       if (state === "done" && transfer.bytesTotal) {
         step.value = formatByteCount(transfer.bytesTotal);
@@ -62,6 +76,23 @@ export function threadHandoffSteps(transfer: ThreadHandoffTransfer): ThreadHando
   });
 }
 
+/** What the summarize step is doing, as its meter line. */
+function summarizeMeter(transfer: ThreadHandoffTransfer): string {
+  const agent = transfer.agentLabel ?? "The agent";
+  const state = transfer.summarize
+    ?? (transfer.choice.continuation?.summaryMode === "digest" ? "digest" : "agent");
+  switch (state) {
+    case "wrap_up":
+      return "Asking the agent to wrap up";
+    case "wait":
+      return "Waiting for the current turn";
+    case "agent":
+      return `${agent} is writing the handoff summary`;
+    case "digest":
+      return "Building a transcript digest";
+  }
+}
+
 /** The mono line under the steps and on the card, as the update banner's meter. */
 export function threadHandoffMeter(
   transfer: ThreadHandoffTransfer,
@@ -69,13 +100,20 @@ export function threadHandoffMeter(
 ): string {
   const label = transfer.targetLabel;
   switch (transfer.phase) {
+    case "summarize":
+      return summarizeMeter(transfer);
     case "package":
-      return "Reading the thread's history";
+      return isContinuation(transfer)
+        ? "Packaging the handoff summary and changes"
+        : "Reading the thread's history";
     case "import":
       return transfer.choice.targetRepositoryPath
         ? `${label} is creating the thread in a new worktree`
         : `${label} is creating the thread`;
     case "verify":
+    case "lock":
+      if (isContinuation(transfer)) return "Checking this thread before locking it";
+      return "Checking this thread's history before archiving it";
     case "archive":
       return "Checking this thread's history before archiving it";
     case "send":
@@ -114,6 +152,8 @@ export function threadHandoffEyebrow(transfer: ThreadHandoffTransfer): string {
   if (transfer.cancelRequested) return "Cancelling";
   if (transfer.link === "waiting") return `Waiting for ${transfer.targetLabel}`;
   switch (transfer.phase) {
+    case "summarize":
+      return "Summarizing";
     case "package":
       return "Packaging";
     case "send":
@@ -121,8 +161,11 @@ export function threadHandoffEyebrow(transfer: ThreadHandoffTransfer): string {
     case "import":
       return `Opening on ${transfer.targetLabel}`;
     case "verify":
+      return isContinuation(transfer) ? "Locking here" : "Archiving here";
     case "archive":
       return "Archiving here";
+    case "lock":
+      return "Locking here";
   }
 }
 

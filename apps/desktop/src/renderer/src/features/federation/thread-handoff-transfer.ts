@@ -1,7 +1,9 @@
 import type {
   HandoffInstanceThreadResult,
+  ThreadHandoffContinuationChoice,
   ThreadHandoffPhase,
   ThreadHandoffProgress,
+  ThreadHandoffSummarizeState,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 
 export type ThreadHandoffOperation = "copy" | "move";
@@ -11,6 +13,11 @@ export type ThreadHandoffChoice = {
   targetInstanceId: string;
   operation: ThreadHandoffOperation;
   targetRepositoryPath?: string;
+  /**
+   * How the receiver continues the thread: backend, model, access, summary
+   * and the running-turn policy. Absent only on the legacy Codex history fork.
+   */
+  continuation?: ThreadHandoffContinuationChoice;
 };
 
 export type ThreadHandoffTransferStatus = "running" | "succeeded" | "failed" | "cancelled";
@@ -30,10 +37,14 @@ export type ThreadHandoffTransfer = {
   threadKey: string;
   title: string;
   targetLabel: string;
+  /** The source thread's agent, for "Claude is writing the handoff summary". */
+  agentLabel?: string;
   choice: ThreadHandoffChoice;
   status: ThreadHandoffTransferStatus;
   view: ThreadHandoffTransferView;
   phase: ThreadHandoffPhase;
+  /** What the summarize step is doing, for its meter. */
+  summarize?: ThreadHandoffSummarizeState;
   bytesCommitted?: number;
   /**
    * Bytes the receiver has acknowledged, which the bar draws. It can fall back
@@ -65,6 +76,7 @@ export type ThreadHandoffTransferEvent =
       threadKey: string;
       title: string;
       targetLabel: string;
+      agentLabel?: string;
       choice: ThreadHandoffChoice;
     }
   | { type: "progress"; at: number; progress: ThreadHandoffProgress }
@@ -82,11 +94,13 @@ export const ETA_MIN_SAMPLE_MS = 2_000;
 const MAX_SAMPLES = 64;
 
 export const THREAD_HANDOFF_PHASE_ORDER: readonly ThreadHandoffPhase[] = [
+  "summarize",
   "package",
   "send",
   "import",
   "verify",
   "archive",
+  "lock",
 ];
 
 function phaseIndex(phase: ThreadHandoffPhase): number {
@@ -135,6 +149,12 @@ function applyProgress(
   if (bytesSent !== undefined) next.bytesSent = bytesSent;
   if (progress.bytesTotal !== undefined) next.bytesTotal = progress.bytesTotal;
   if (progress.resumedFromBytes !== undefined) next.resumedFromBytes = progress.resumedFromBytes;
+  // The summarize step's state belongs to that step alone.
+  if (progress.phase !== "summarize") {
+    delete next.summarize;
+  } else if (progress.summarize !== undefined) {
+    next.summarize = progress.summarize;
+  }
   if (waiting && progress.disconnectedAt !== undefined) {
     next.disconnectedAt = progress.disconnectedAt;
   } else if (!waiting) {
@@ -168,10 +188,12 @@ export function reduceThreadHandoffTransfers(
           threadKey: event.threadKey,
           title: event.title,
           targetLabel: event.targetLabel,
+          ...(event.agentLabel ? { agentLabel: event.agentLabel } : {}),
           choice: event.choice,
           status: "running",
           view: "dialog",
-          phase: "package",
+          // A continuation first has the source's agent write its summary.
+          phase: event.choice.continuation ? "summarize" : "package",
           link: "connected",
           cancelable: true,
           transport: "single_shot",

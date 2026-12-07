@@ -1,0 +1,213 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  THREAD_HANDOFF_SUMMARY_PROMPT,
+  THREAD_HANDOFF_WRAP_UP_STEER_TEXT,
+} from "@pwragent/shared/thread-handoff-continuation";
+import {
+  createContinuationHandoffBackend,
+  type ContinuationHandoffRegistry,
+} from "../federation/thread-continuation-handoff-backend";
+
+/**
+ * A registry whose turns end when the test says so. `respond` is what the
+ * agent writes when its turn ends; undefined means the turn never ends.
+ */
+function harness(options: { running?: boolean; respond?: string | undefined; steerRespond?: string } = {}) {
+  const messages: AppServerThreadMessage[] = [
+    { id: "u1", role: "user", text: "Fix the flaky queue test" },
+    { id: "a1", role: "assistant", text: "Looking at queue.ts" },
+  ];
+  let clock = 0;
+  let occupied = options.running ?? false;
+  let pendingReply: string | undefined;
+  const finishTurn = () => {
+    if (pendingReply !== undefined) {
+      messages.push({ id: `a${messages.length + 1}`, role: "assistant", text: pendingReply });
+      pendingReply = undefined;
+      occupied = false;
+    }
+  };
+  const registry = {
+    withThreadHandoff: vi.fn(),
+    resolveHandoffSourceCwd: vi.fn(async () => undefined),
+    readThread: vi.fn(async () => ({ replay: { entries: [], messages: [...messages], pagination: { supportsPagination: false, hasPreviousPage: false } } })),
+    getCachedThreadSummary: vi.fn(() => ({ title: "Fix flaky queue test" })),
+    getActiveTurnForThread: vi.fn(() => occupied ? { backend: "codex", threadId: "t", turnId: "turn-1" } : undefined),
+    steerTurn: vi.fn(async () => {
+      if (options.steerRespond !== undefined) pendingReply = options.steerRespond;
+      return {};
+    }),
+    interruptTurn: vi.fn(async () => {
+      occupied = false;
+      pendingReply = undefined;
+      return {};
+    }),
+    startTurn: vi.fn(async () => {
+      occupied = true;
+      pendingReply = options.respond;
+      return { backend: "codex", threadId: "t", turnId: "turn-2" };
+    }),
+    waitForThreadTurnsToEnd: vi.fn(async (_thread: unknown, timeoutMs: number) => {
+      finishTurn();
+      if (occupied) {
+        clock += timeoutMs;
+        return "deadline" as const;
+      }
+      return "ended" as const;
+    }),
+    isThreadTurnOccupied: vi.fn(() => occupied),
+    listBackends: vi.fn(async () => ({ backends: [{ kind: "codex", available: true }, { kind: "claude", available: false }] })),
+    startThread: vi.fn(async () => ({ backend: "claude", threadId: "new-thread", executionMode: "default" })),
+    renameThread: vi.fn(async () => ({})),
+    setThreadLock: vi.fn(async () => ({})),
+  };
+  const settle = vi.fn(async () => ({ backend: "codex" as const, threadId: "t", settledAt: 1 }));
+  const backend = createContinuationHandoffBackend({
+    registry: () => registry as unknown as ContinuationHandoffRegistry,
+    settle,
+    historyDigest: (replay) => String(replay.messages.length),
+    now: () => clock,
+    sleep: async () => {},
+  });
+  return { backend, registry, settle };
+}
+
+const summarize = (backend: ReturnType<typeof harness>["backend"], params: Partial<Parameters<ReturnType<typeof harness>["backend"]["summarize"]>[0]> = {}) => {
+  const states: string[] = [];
+  return {
+    states,
+    result: backend.summarize({
+      backend: "codex", threadId: "t", handoffId: "h", mode: "agent", runningPolicy: "wrap_up",
+      onState: (state) => states.push(state), ...params,
+    }),
+  };
+};
+
+describe("continuation handoff backend", () => {
+  it("asks an idle thread's agent for its summary in a labelled turn", async () => {
+    const { backend, registry } = harness({ respond: "## Goal\nShip it" });
+    const { result, states } = summarize(backend);
+    await expect(result).resolves.toEqual({ summary: "## Goal\nShip it", source: "agent", warnings: [] });
+    expect(registry.startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: THREAD_HANDOFF_SUMMARY_PROMPT }],
+      messageOrigin: { kind: "pwragent", systemReason: "thread-handoff" },
+    }));
+    expect(states).toEqual(["agent"]);
+  });
+
+  it("falls back to a digest when the summary turn never finishes, and stops it", async () => {
+    const { backend, registry } = harness({ respond: undefined });
+    const { result, states } = summarize(backend);
+    const value = await result;
+    expect(value.source).toBe("digest");
+    expect(value.summary).toContain("Fix the flaky queue test");
+    expect(value.warnings).toEqual(["Used a transcript digest: the agent did not finish its summary in time."]);
+    expect(registry.interruptTurn).toHaveBeenCalled();
+    expect(states).toEqual(["agent", "digest"]);
+  });
+
+  it("steers a running Codex turn to wrap up and uses its reply, without a second turn", async () => {
+    const { backend, registry } = harness({ running: true, steerRespond: "## Goal\nWrapped" });
+    const { result, states } = summarize(backend);
+    await expect(result).resolves.toMatchObject({ summary: "## Goal\nWrapped", source: "agent" });
+    expect(registry.steerTurn).toHaveBeenCalledWith(expect.objectContaining({
+      expectedTurnId: "turn-1",
+      input: [{ type: "text", text: THREAD_HANDOFF_WRAP_UP_STEER_TEXT }],
+    }), { kind: "pwragent", systemReason: "thread-handoff" });
+    expect(registry.startTurn).not.toHaveBeenCalled();
+    expect(states).toEqual(["wrap_up"]);
+  });
+
+  it("never steers an ACP turn; it waits, then stops it at the deadline", async () => {
+    const { backend, registry } = harness({ running: true, respond: "## Goal\nAfter" });
+    const { result, states } = summarize(backend, { backend: "acp:antigravity" });
+    const value = await result;
+    expect(registry.steerTurn).not.toHaveBeenCalled();
+    expect(value.warnings[0]).toBe("The running turn was stopped after 2 minutes so the thread could move.");
+    expect(value.summary).toBe("## Goal\nAfter");
+    expect(states).toEqual(["wait", "agent"]);
+  });
+
+  it("builds a digest with no model call in digest mode", async () => {
+    const { backend, registry } = harness();
+    const { result } = summarize(backend, { mode: "digest" });
+    await expect(result).resolves.toMatchObject({ source: "digest", warnings: [] });
+    expect(registry.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("lists only backends that are set up", async () => {
+    const { backend } = harness();
+    await expect(backend.listContinuationBackends()).resolves.toEqual(["codex"]);
+  });
+
+  it("starts the continuation with its first turn keyed to the handoff", async () => {
+    const { backend, registry } = harness();
+    const started = await backend.startContinuation({
+      handoffId: "h1", backend: "claude", cwd: "/w/repo-wt", model: "opus", title: "Fix",
+      importedWorktree: { repositoryPath: "/w/repo", worktreePath: "/w/repo-wt" }, prompt: "Take it over",
+    });
+    expect(started).toEqual({ threadId: "new-thread", warnings: [] });
+    expect(registry.startThread).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "claude", cwd: "/w/repo-wt", workMode: "local", model: "opus",
+      linkedDirectories: [expect.objectContaining({ path: expect.any(String) })],
+    }));
+    expect(registry.startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "new-thread", clientUserMessageId: "handoff:h1", input: [{ type: "text", text: "Take it over" }],
+    }));
+  });
+
+  it("keeps the continuation when its first turn fails, with a warning", async () => {
+    const { backend, registry } = harness();
+    registry.startTurn.mockRejectedValueOnce(new Error("rate limited"));
+    const started = await backend.startContinuation({ handoffId: "h", backend: "codex", cwd: "/w", prompt: "p" });
+    expect(started.warnings).toEqual(["The thread opened, but its first turn did not start: rate limited"]);
+  });
+
+  it("locks a moved thread with its continuation, then settles it", async () => {
+    const { backend, registry, settle } = harness();
+    const continuation = { instanceId: "pwr_studio", backend: "claude" as const, threadId: "n", handoffId: "h", instanceLabel: "Studio", title: "Fix", movedAt: 5 };
+    await backend.lockMovedThread({ backend: "codex", threadId: "t", continuation });
+    expect(registry.setThreadLock).toHaveBeenCalledWith(
+      { backend: "codex", threadId: "t", locked: true, note: "Moved to Studio. Continue in “Fix” there.", continuation },
+      { source: "handoff" },
+    );
+    expect(settle).toHaveBeenCalledWith({ backend: "codex", threadId: "t", settled: true });
+    expect(registry.setThreadLock.mock.invocationCallOrder[0]).toBeLessThan(settle.mock.invocationCallOrder[0]!);
+  });
+
+  it("falls through to a dedicated summary turn when a steered turn ends with a non-summary reply", async () => {
+    const { backend, registry } = harness({
+      running: true,
+      steerRespond: "Tests pass.",
+      respond: "## Goal\nFinish queue refactor",
+    });
+    const { result, states } = summarize(backend);
+    await expect(result).resolves.toMatchObject({ summary: "## Goal\nFinish queue refactor", source: "agent" });
+    expect(registry.steerTurn).toHaveBeenCalledTimes(1);
+    expect(registry.startTurn).toHaveBeenCalledTimes(1);
+    expect(states).toEqual(["wrap_up", "agent"]);
+  });
+
+  it("aborts immediately while waiting for an active turn instead of blocking for the poll interval", async () => {
+    const { backend, registry } = harness({ running: true });
+    registry.waitForThreadTurnsToEnd.mockImplementation(() => new Promise(() => undefined));
+    const controller = new AbortController();
+    const pending = backend.summarize({
+      backend: "codex", threadId: "t", handoffId: "h1", mode: "agent", runningPolicy: "wait",
+      signal: controller.signal, onState: () => undefined,
+    });
+    await Promise.resolve();
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(registry.interruptTurn).not.toHaveBeenCalled();
+  });
+
+  it("still resolves lockMovedThread when locking succeeds and settle throws", async () => {
+    const { backend, registry, settle } = harness();
+    settle.mockRejectedValueOnce(new Error("sqlite busy"));
+    const continuation = { instanceId: "pwr_studio", backend: "claude" as const, threadId: "n", handoffId: "h", instanceLabel: "Studio", title: "Fix", movedAt: 5 };
+    await expect(backend.lockMovedThread({ backend: "codex", threadId: "t", continuation })).resolves.toBeUndefined();
+    expect(registry.setThreadLock).toHaveBeenCalledTimes(1);
+  });
+});

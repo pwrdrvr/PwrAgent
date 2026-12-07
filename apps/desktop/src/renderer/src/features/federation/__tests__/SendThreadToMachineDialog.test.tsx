@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import {
   SendThreadToMachineDialog,
   type FindThreadHandoffRepository,
+  type LoadThreadHandoffTargetBackends,
   type SendThreadToMachineSource,
 } from "../SendThreadToMachineDialog";
 import type { ThreadHandoffTarget } from "../thread-handoff-targets";
@@ -14,6 +16,8 @@ import {
   type ThreadHandoffTransfer,
 } from "../thread-handoff-transfer";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
+import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
+import { threadHandoffEyebrow } from "../thread-handoff-copy";
 
 afterEach(() => {
   cleanup();
@@ -28,6 +32,11 @@ const TARGETS: ThreadHandoffTarget[] = [
 
 const GIT_SOURCE: SendThreadToMachineSource = {
   title: "Fix CRLF drift in Windows installer",
+  backend: "codex",
+  backendLabel: "Codex",
+  executionMode: "default",
+  model: "gpt-5.5",
+  reasoningEffort: "high",
   project: {
     kind: "directory",
     label: "PwrAgent",
@@ -43,6 +52,63 @@ const GIT_SOURCE: SendThreadToMachineSource = {
     unpushedCommits: 2,
   },
 };
+
+/** A Workspaces thread: no Git project, so it travels as an archive. */
+const PLAIN_SOURCE: SendThreadToMachineSource = {
+  title: "Sketch the release checklist",
+  backend: "codex",
+  executionMode: "default",
+};
+
+/** A Codex thread with no Git project, so no repository lookup gates Send. */
+const CODEX_SOURCE: SendThreadToMachineSource = {
+  title: "Fix CRLF drift in Windows installer",
+  backend: "codex",
+  backendLabel: "Codex",
+  executionMode: "default",
+  model: "gpt-5.5",
+  reasoningEffort: "high",
+};
+
+function backend(overrides: Partial<BackendSummary> & Pick<BackendSummary, "kind" | "label">): BackendSummary {
+  return {
+    available: true,
+    methods: [],
+    capabilities: {},
+    executionModes: [
+      { mode: "default", label: "Default", available: true, isDefault: true },
+      { mode: "auto", label: "Auto", available: true },
+      { mode: "full-access", label: "Full Access", available: true },
+    ],
+    ...overrides,
+  } as BackendSummary;
+}
+
+/** What studio-mac offers: Codex with this thread's model, and Claude. */
+const STUDIO_BACKENDS: BackendSummary[] = [
+  backend({
+    kind: "codex",
+    label: "Codex",
+    launchpadOptions: {
+      models: [
+        { id: "gpt-5.4", label: "GPT-5.4", reasoningEfforts: ["low", "medium"], defaultReasoningEffort: "medium" },
+        { id: "gpt-5.5", label: "GPT-5.5", reasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "medium" },
+      ],
+    },
+  }),
+  backend({
+    kind: "claude",
+    label: "Claude",
+    launchpadOptions: {
+      models: [
+        { id: "opus-5.5", label: "Opus 5.5", reasoningEfforts: ["low", "high"], defaultReasoningEffort: "high", current: true },
+      ],
+    },
+  }),
+  backend({ kind: "acp:kimi", label: "Kimi", available: false }),
+];
+
+const loadStudioBackends: LoadThreadHandoffTargetBackends = async () => STUDIO_BACKENDS;
 
 const STUDIO_ONLY: FindThreadHandoffRepository = async (instanceId) =>
   instanceId === "pwr_studio"
@@ -66,7 +132,7 @@ function progress(overrides: Partial<ThreadHandoffProgress>): ThreadHandoffProgr
 /** A transfer as the window's reducer builds it from main's reports. */
 function transfer(
   reports: ThreadHandoffProgress[],
-  options: { choice?: ThreadHandoffChoice; failed?: string } = {},
+  options: { choice?: ThreadHandoffChoice; failed?: string; agentLabel?: string } = {},
 ): ThreadHandoffTransfer {
   let state = reduceThreadHandoffTransfers({}, {
     type: "started",
@@ -76,6 +142,7 @@ function transfer(
     threadKey: "codex:thread-1",
     title: "Sketch the release checklist",
     targetLabel: "build-linux",
+    ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
     choice: options.choice ?? { targetInstanceId: "pwr_linux", operation: "copy" },
   });
   reports.forEach((report, index) => {
@@ -207,6 +274,13 @@ describe("SendThreadToMachineDialog", () => {
       targetInstanceId: "pwr_studio",
       operation: "move",
       targetRepositoryPath: "/Users/operator/src/PwrAgent",
+      continuation: {
+        backend: "codex",
+        model: "gpt-5.5",
+        reasoningEffort: "high",
+        executionMode: "default",
+        summaryMode: "agent",
+      },
     });
   });
 
@@ -214,7 +288,7 @@ describe("SendThreadToMachineDialog", () => {
     renderDialog();
     await waitFor(() => expect(machine("studio-mac")).toHaveTextContent("PwrAgent"));
     expect(screen.getByText(
-      "History, 2 unpushed commits, 5 changed files and 1 untracked file on fix/crlf-installer",
+      "History summary, 2 unpushed commits, 5 changed files and 1 untracked file on fix/crlf-installer",
     )).toBeInTheDocument();
     expect(screen.getByText("Pull request link, schedules, messaging bindings, ignored files"))
       .toBeInTheDocument();
@@ -222,7 +296,7 @@ describe("SendThreadToMachineDialog", () => {
 
   it("discloses non-Git workspace copying before sending, with no repository field", async () => {
     const { onSend } = renderDialog({
-      source: { title: "Sketch the release checklist" },
+      source: PLAIN_SOURCE,
     });
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     expect(screen.getByText(/This thread has no Git project/)).toBeInTheDocument();
@@ -234,13 +308,17 @@ describe("SendThreadToMachineDialog", () => {
     await act(async () => {
       screen.getByRole("button", { name: "Copy to build-linux" }).click();
     });
-    expect(onSend).toHaveBeenCalledWith({ targetInstanceId: "pwr_linux", operation: "copy" });
+    expect(onSend).toHaveBeenCalledWith({
+      targetInstanceId: "pwr_linux",
+      operation: "copy",
+      continuation: { backend: "codex", executionMode: "default", summaryMode: "agent" },
+    });
   });
 
   it("lists the steps while sending, and Escape minimises instead of closing", () => {
     const onMinimise = vi.fn();
     const { onClose } = renderDialog({
-      source: { title: "Sketch the release checklist" },
+      source: PLAIN_SOURCE,
       transfer: transfer([progress({ phase: "send", bytesCommitted: 610, bytesTotal: 1000 })]),
       onMinimise,
     });
@@ -256,10 +334,52 @@ describe("SendThreadToMachineDialog", () => {
     expect(onMinimise).toHaveBeenCalledTimes(2);
   });
 
+  it("lists a continuation Move's steps, from the summary to the lock here", () => {
+    const choice: ThreadHandoffChoice = {
+      targetInstanceId: "pwr_linux",
+      operation: "move",
+      continuation: { backend: "claude", summaryMode: "agent" },
+    };
+    const { rerender } = render(
+      <SendThreadToMachineDialog
+        source={PLAIN_SOURCE}
+        targets={TARGETS}
+        transfer={transfer([progress({ phase: "summarize", summarize: "agent" })], { choice, agentLabel: "Claude" })}
+        onSend={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const steps = screen.getByRole("list", { name: "Moving steps" });
+    expect(within(steps).getAllByRole("listitem").map((step) => step.textContent)).toEqual([
+      "Write the handoff summary",
+      "Package history and changes",
+      "Send to build-linux",
+      "Open the thread on build-linux",
+      "Lock and settle here",
+    ]);
+    expect(screen.getByText("Claude is writing the handoff summary")).toBeInTheDocument();
+    const locking = transfer([
+      progress({ phase: "summarize", summarize: "wait" }),
+      progress({ phase: "lock", cancelable: false }),
+    ], { choice, agentLabel: "Claude" });
+    rerender(
+      <SendThreadToMachineDialog
+        source={PLAIN_SOURCE}
+        targets={TARGETS}
+        transfer={locking}
+        onSend={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Checking this thread before locking it")).toBeInTheDocument();
+    expect(threadHandoffEyebrow(locking)).toBe("Locking here");
+    expect(threadHandoffEyebrow(transfer([progress({ phase: "summarize" })], { choice }))).toBe("Summarizing");
+  });
+
   it("withholds Cancel once the receiver may be creating the thread", () => {
     const onCancelTransfer = vi.fn();
     renderDialog({
-      source: { title: "Sketch the release checklist" },
+      source: PLAIN_SOURCE,
       transfer: transfer([
         progress({ phase: "send", bytesCommitted: 1000, bytesTotal: 1000 }),
         progress({ phase: "import", cancelable: false }),
@@ -274,7 +394,7 @@ describe("SendThreadToMachineDialog", () => {
   it("offers Retry Now while a dropped link holds the send", () => {
     const onRetryNow = vi.fn();
     renderDialog({
-      source: { title: "Sketch the release checklist" },
+      source: PLAIN_SOURCE,
       transfer: transfer([progress({ phase: "send", bytesCommitted: 400, bytesTotal: 1000, link: "waiting", transport: "resumable" })]),
       onRetryNow,
     });
@@ -285,7 +405,7 @@ describe("SendThreadToMachineDialog", () => {
 
   it("shows the backend's error and keeps the choices for a retry", () => {
     renderDialog({
-      source: { title: "Sketch the release checklist" },
+      source: PLAIN_SOURCE,
       transfer: transfer([], {
         choice: { targetInstanceId: "pwr_linux", operation: "move" },
         failed: "Cancel the source thread's scheduled actions before Move, or use Copy.",
@@ -298,10 +418,144 @@ describe("SendThreadToMachineDialog", () => {
     expect(screen.getByRole("button", { name: "Move to build-linux" })).toBeEnabled();
   });
 
-  it("waits for a running turn to finish before it can send", () => {
-    renderDialog({ source: { title: "Sketch the release checklist", busy: true } });
-    expect(screen.getByRole("button", { name: "Copy to build-linux" })).toBeDisabled();
-    expect(screen.getByText(/This thread is running/)).toBeInTheDocument();
+  it("asks what to do with a running turn instead of holding Send", async () => {
+    const { onSend } = renderDialog({ source: { ...PLAIN_SOURCE, busy: true } });
+    const group = screen.getByRole("radiogroup", { name: "Current turn" });
+    expect(within(group).getByRole("radio", { name: /^Wrap up/ })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Sending becomes available/)).toBeNull();
+    act(() => screen.getByRole("radio", { name: /^Move/ }).click());
+    const send = screen.getByRole("button", { name: "Wrap Up and Move to build-linux" });
+    expect(send).toBeEnabled();
+    act(() => within(group).getByRole("radio", { name: /^Stop now/ }).click());
+    await act(async () => {
+      screen.getByRole("button", { name: "Move to build-linux" }).click();
+    });
+    expect(onSend).toHaveBeenCalledWith(expect.objectContaining({
+      continuation: expect.objectContaining({ runningPolicy: "stop" }),
+    }));
+  });
+
+  it("offers no wrap-up to an agent that takes no message mid-turn, and waits instead", async () => {
+    const { onSend } = renderDialog({
+      source: { ...PLAIN_SOURCE, backend: "acp:kimi", backendLabel: "Kimi", busy: true },
+    });
+    const group = screen.getByRole("radiogroup", { name: "Current turn" });
+    const wrapUp = within(group).getByRole("radio", { name: /^Wrap up/ });
+    expect(wrapUp).toHaveAttribute("aria-disabled", "true");
+    expect(wrapUp).toHaveAttribute(
+      "data-tooltip",
+      "This agent can't take a message mid-turn. Choose Wait or Stop now.",
+    );
+    expect(within(group).getByRole("radio", { name: /^Wait/ })).toHaveAttribute("aria-checked", "true");
+    act(() => wrapUp.click());
+    expect(wrapUp).toHaveAttribute("aria-checked", "false");
+    await act(async () => {
+      screen.getByRole("button", { name: "Copy to build-linux" }).click();
+    });
+    expect(onSend).toHaveBeenCalledWith(expect.objectContaining({
+      continuation: expect.objectContaining({ backend: "acp:kimi", runningPolicy: "wait" }),
+    }));
+  });
+
+  it("continues on this thread's agent, model, effort and access when the receiver offers them", async () => {
+    const { onSend } = renderDialog({
+      source: CODEX_SOURCE,
+      targets: [TARGETS[2]!],
+      loadTargetBackends: loadStudioBackends,
+    });
+    const agent = await screen.findByRole("combobox", { name: "Agent" });
+    expect(agent).toHaveAttribute("data-value", "codex");
+    expect(screen.getByRole("combobox", { name: "Model" })).toHaveAttribute("data-value", "gpt-5.5");
+    expect(screen.getByRole("combobox", { name: "Effort" })).toHaveAttribute("data-value", "high");
+    expect(screen.getByRole("combobox", { name: "Access" })).toHaveAttribute("data-value", "default");
+    expect(screen.getByText("Same as this thread unless you change it.")).toBeInTheDocument();
+    // An agent the receiver has not set up is listed, not offered.
+    expect(selectOptionLabels(agent)).toEqual(["Codex", "Claude", "Kimi"]);
+    await act(async () => {
+      screen.getByRole("button", { name: "Copy to studio-mac" }).click();
+    });
+    expect(onSend).toHaveBeenCalledWith({
+      targetInstanceId: "pwr_studio",
+      operation: "copy",
+      continuation: {
+        backend: "codex",
+        model: "gpt-5.5",
+        reasoningEffort: "high",
+        executionMode: "default",
+        summaryMode: "agent",
+      },
+    });
+  });
+
+  it("switches to the receiver's defaults for another agent and says what changes", async () => {
+    const { onSend } = renderDialog({
+      source: CODEX_SOURCE,
+      targets: [TARGETS[2]!],
+      loadTargetBackends: loadStudioBackends,
+    });
+    const agent = await screen.findByRole("combobox", { name: "Agent" });
+    chooseSelectOption(agent, "Claude");
+    expect(screen.getByRole("combobox", { name: "Model" })).toHaveAttribute("data-value", "opus-5.5");
+    // Opus offers this thread's effort, so it carries over.
+    expect(screen.getByRole("combobox", { name: "Effort" })).toHaveAttribute("data-value", "high");
+    expect(screen.getByText("Switching from Codex · GPT-5.5 to Claude · Opus 5.5.")).toBeInTheDocument();
+    act(() => screen.getByRole("button", { name: "Add instructions for the next agent" }).click());
+    const note = screen.getByRole("textbox", { name: "Instructions for the next agent" });
+    expect(note).toHaveAttribute("maxLength", "2000");
+    fireEvent.change(note, { target: { value: "  Run the installer tests first.  " } });
+    act(() => screen.getByRole("radio", { name: "Transcript digest" }).click());
+    await act(async () => {
+      screen.getByRole("button", { name: "Copy to studio-mac" }).click();
+    });
+    expect(onSend).toHaveBeenCalledWith({
+      targetInstanceId: "pwr_studio",
+      operation: "copy",
+      continuation: {
+        backend: "claude",
+        model: "opus-5.5",
+        reasoningEffort: "high",
+        executionMode: "default",
+        summaryMode: "digest",
+        instructions: "Run the installer tests first.",
+      },
+    });
+  });
+
+  it("raises the continuation to Full Access only through the Full Access warning", async () => {
+    renderDialog({
+      source: CODEX_SOURCE,
+      targets: [TARGETS[2]!],
+      loadTargetBackends: loadStudioBackends,
+      fullAccessWarningDismissed: false,
+    });
+    const access = await screen.findByRole("combobox", { name: "Access" });
+    chooseSelectOption(access, "Full Access");
+    const warning = screen.getByRole("dialog", { name: "Enable Full Access?" });
+    expect(access).toHaveAttribute("data-value", "default");
+    act(() => within(warning).getByRole("button", { name: "I Understand and Accept the Risks" }).click());
+    await waitFor(() => expect(access).toHaveAttribute("data-value", "full-access"));
+  });
+
+  it("lists a receiver that cannot continue threads as needing an update", () => {
+    const needsUpdate: ThreadHandoffTarget = { instanceId: "pwr_mini", label: "mac-mini", availability: "needs-update" };
+    renderDialog({
+      source: PLAIN_SOURCE,
+      targets: [needsUpdate],
+      initialChoice: { targetInstanceId: "pwr_mini", operation: "copy" },
+    });
+    expect(machine("mac-mini")).toBeDisabled();
+    expect(machine("mac-mini")).toHaveTextContent("Needs update");
+    const send = screen.getByRole("button", { name: "Copy to mac-mini" });
+    expect(send).toBeDisabled();
+    expect(send).toHaveAccessibleDescription("Update PwrAgent on mac-mini to continue threads there.");
+  });
+
+  it("builds a transcript digest when this thread's agent cannot run here", () => {
+    renderDialog({ source: { ...PLAIN_SOURCE, backendLabel: "Codex", backendAvailable: false } });
+    const agent = screen.getByRole("radio", { name: "Agent writes it" });
+    expect(agent).toHaveAttribute("aria-disabled", "true");
+    expect(agent).toHaveAttribute("data-tooltip", "Codex isn't available here, so PwrAgent builds a transcript digest.");
+    expect(screen.getByRole("radio", { name: "Transcript digest" })).toHaveAttribute("aria-checked", "true");
   });
 
   it("closes on Escape when idle and keeps Tab inside", async () => {

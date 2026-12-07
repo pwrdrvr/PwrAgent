@@ -21,12 +21,14 @@ import { getDesktopAutomationService } from "../automations/desktop-automation-s
 import { runQuietRestart } from "./quiet-restart";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { getIntegratedTerminalQuitSnapshot } from "./ipc/integrated-terminal";
+import { isThreadEvacuationRunning } from "./ipc/federation-thread-evacuation";
 import { getMainLogger } from "../log";
 import {
   byQuitTerminal,
   type IntegratedTerminalQuitThread,
 } from "../terminal/integrated-terminal-service";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { requestOpenEvacuation } from "./window-open-evacuation";
 import {
   focusActiveQuitConfirmationDialog,
   showQuitConfirmationDialog,
@@ -73,6 +75,7 @@ export type QuitBlockerSnapshot = {
   actionRunCount: number;
   automationRunCount?: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
   items: QuitBlockerItem[];
 };
 
@@ -85,9 +88,11 @@ export type QuitManagerDependencies = {
     terminalSessionCount: number;
     actionRunCount?: number;
     archiveCleanupCount?: number;
+    evacuationRunning?: boolean;
     items?: QuitBlockerItem[];
     refresh?: () => Promise<QuitConfirmationDialogSnapshot>;
     quietRestart?: () => Promise<boolean>;
+    moveWork?: () => void;
   }) => Promise<QuitConfirmationDialogResult>;
   /**
    * Raise the confirmation prompt that is already open. Returns false when
@@ -109,6 +114,12 @@ export type QuitManagerDependencies = {
    */
   quietForRestart?: () => Promise<void>;
   resumeAfterCancelledQuietRestart?: () => void;
+  /**
+   * Move Work to Another Machine: returns an opener when a federation peer
+   * can take this machine's threads, read when the dialog opens. Choosing
+   * it cancels the quit and opens that dialog set to quit when done.
+   */
+  moveWorkOpener?: () => (() => void) | undefined;
   /** Hold new automation launches until quitting proceeds or the prompt closes. */
   quiesceAutomationDispatch?: () => () => Promise<void> | void;
   /**
@@ -259,6 +270,7 @@ export function createQuitManager(
           count: snapshot.count,
           actionRunCount: snapshot.actionRunCount,
           ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+          ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
           automationRunCount: snapshot.automationRunCount ?? 0,
           source: options.source,
           terminalSessionCount: snapshot.terminalSessionCount,
@@ -275,6 +287,7 @@ export function createQuitManager(
       count: snapshot.count,
       actionRunCount: snapshot.actionRunCount,
       ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+      ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
       automationRunCount: snapshot.automationRunCount ?? 0,
       source: options.source,
       terminalSessionCount: snapshot.terminalSessionCount,
@@ -327,6 +340,7 @@ export function createQuitManager(
             return true;
           })()
         : undefined;
+      const moveWork = (snapshot.threadIds.length > 0 || snapshot.evacuationRunning) ? dependencies.moveWorkOpener?.() : undefined;
       try {
         resolution = await (dependencies.confirm ?? showQuitConfirmationDialog)({
           countdownSeconds: QUIT_CONFIRMATION_COUNTDOWN_SECONDS,
@@ -337,6 +351,7 @@ export function createQuitManager(
           terminalSessionCount: snapshot.terminalSessionCount,
           actionRunCount: snapshot.actionRunCount,
           ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+          ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
           items,
           refresh: async () =>
             await buildQuitConfirmationSnapshot(
@@ -345,6 +360,7 @@ export function createQuitManager(
               dependencies.log,
             ),
           ...(quietRestart ? { quietRestart } : {}),
+          ...(moveWork ? { moveWork } : {}),
         });
         // Quit Now is the operator's explicit override of the quiet default.
         if (resolution === "countdown-expired" && options.quietRestart && quietRestart) {
@@ -352,6 +368,7 @@ export function createQuitManager(
         }
         if (
           resolution !== "manual-cancel"
+          && resolution !== "move-work"
           && !beforeQuitAuthorized
           && pendingBeforeQuit
           && !pendingBeforeQuit()
@@ -370,6 +387,7 @@ export function createQuitManager(
         count: snapshot.count,
         actionRunCount: snapshot.actionRunCount,
         ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+        ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
         automationRunCount: snapshot.automationRunCount ?? 0,
         resolution,
         source: options.source,
@@ -377,7 +395,7 @@ export function createQuitManager(
         terminalThreadKeys: snapshot.terminalThreadKeys,
         threadIds: snapshot.threadIds,
       });
-      if (resolution === "manual-cancel") {
+      if (resolution === "manual-cancel" || resolution === "move-work") {
         dependencies.cancelShutdown?.();
         pendingPerformQuit = undefined;
         pendingBeforeQuit = undefined;
@@ -429,6 +447,7 @@ export async function buildQuitConfirmationSnapshot(
     terminalSessionCount: snapshot.terminalSessionCount,
     actionRunCount: snapshot.actionRunCount,
     ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+    ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
     items,
   };
 }
@@ -453,6 +472,7 @@ export function buildQuitBlockerSnapshot(params: {
   };
   actionRuns?: DetachedCommandSummary[];
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
 }): QuitBlockerSnapshot {
   const threadIds = [...params.inProgressThreads.threadIds].sort();
   const terminalThreads = [...params.terminalSessions.threads].sort(
@@ -522,12 +542,14 @@ export function buildQuitBlockerSnapshot(params: {
       + automationRuns.length
       + params.terminalSessions.count
       + actionRuns.length
-      + (params.archiveCleanupCount ?? 0),
+      + (params.archiveCleanupCount ?? 0)
+      + (params.evacuationRunning ? 1 : 0),
     terminalSessionCount: params.terminalSessions.count,
     terminalThreadKeys,
     threadIds,
     actionRunCount: actionRuns.length,
     ...(params.archiveCleanupCount ? { archiveCleanupCount: params.archiveCleanupCount } : {}),
+    ...(params.evacuationRunning ? { evacuationRunning: true } : {}),
     automationRunCount: automationRuns.length,
     items,
   };
@@ -761,6 +783,7 @@ export function getCurrentQuitBlockers(options?: { includeIdleTerminals?: boolea
     terminalSessions: getIntegratedTerminalQuitSnapshot({ includeIdle: options?.includeIdleTerminals }),
     actionRuns: listRunningDetachedCommands(),
     archiveCleanupCount: getDesktopBackendRegistry().getArchiveCleanupCountForQuit(),
+    evacuationRunning: isThreadEvacuationRunning(),
   });
 }
 
@@ -813,6 +836,12 @@ export const appQuitManager = createQuitManager({
     });
   },
   resumeAfterCancelledQuietRestart: () => getDesktopBackendRegistry().cancelQuietRestart(true),
+  moveWorkOpener: () => getDesktopFederationRuntime().connectedPeerTargets()
+    .some((peer) => peer.capabilities.includes("thread_handoff_continuation_v1"))
+    ? () => {
+        requestOpenEvacuation({ quitWhenDone: true });
+      }
+    : undefined,
   // Map/store reads only, no peer round trip. Names remembered from peer
   // snapshots keep remote blockers readable without delaying shutdown.
   resolveThreadTitles: resolveCurrentQuitBlockerTitles,

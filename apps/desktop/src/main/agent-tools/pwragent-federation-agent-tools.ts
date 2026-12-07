@@ -15,7 +15,12 @@ import type {
   PwrAgentFederationResponse,
   SearchFederationThreadsToolArgs,
 } from "@pwragent/shared/contracts/federation-tools";
-import type { HandoffInstanceThreadToolArgs } from "@pwragent/shared/contracts/thread-instance-handoff";
+import type {
+  HandoffInstanceThreadToolArgs,
+  ThreadHandoffContinuationChoice,
+  ThreadHandoffRunningPolicy,
+  ThreadHandoffSummaryMode,
+} from "@pwragent/shared/contracts/thread-instance-handoff";
 import {
   FEDERATION_SEARCH_SCOPES,
   PWRAGENT_FEDERATION_OPERATION_NAMES,
@@ -123,7 +128,7 @@ function descriptionForOperation(
     case "remove_service":
       return "Remove this thread's service declaration and revoke every active forwarding lease for it. Use when the service stops.";
     case "handoff_instance_thread":
-      return "Copy or move an idle Codex thread to another enrolled PwrAgent instance with history and Git workspace changes. Transfers include unpublished commits, staged changes, unstaged changes, and non-ignored untracked files. Specify sourceThreadId and targetInstanceId. Omit sourceInstanceId for a local source, or set it to the remote owner. For Git threads, get the receiver's native absolute repository path from list_instance_projects and pass targetRepositoryPath. Both machines must support thread_handoff. The receiver must allow file push. operation=move archives the source only after destination validation. Queued or running turns, symlinks, submodules, and conflicted indexes are rejected. Source files are retained. Do not retry a slow request. Check search_federation_threads after a disconnect. Return threadLink verbatim and report warnings.";
+      return "Copy or move a thread to another enrolled PwrAgent with its Git work, including unpushed and uncommitted changes. Set sourceInstanceId for a remote owner. For Git threads, pass targetRepositoryPath from list_instance_projects. Without continuation, an idle Codex thread is copied with history, and move archives it. With sourceBackend and continuation, any backend restarts from a summary, and move locks the source. Do not retry a slow request. Check search_federation_threads after a disconnect. Return threadLink verbatim and report warnings.";
     case "push_instance_file":
       return "Push a local file to another enrolled PwrAgent instance. Use list_federation_instances first: the receiver must advertise receiverPermissions.filePush=true and the file_push capability. sourcePath is an absolute path on this machine. name is an optional plain filename. The receiver chooses the folder (Downloads by default) and never overwrites files. Maximum 512 MiB. Returns the saved remote path, size, and SHA-256. Only send files the user asked to transfer.";
     case "list_federation_instances":
@@ -164,11 +169,23 @@ function inputSchemaForOperation(
         type: "object", additionalProperties: false,
         required: ["sourceThreadId", "targetInstanceId", "operation"],
         properties: {
-          sourceThreadId: { type: "string", description: "Existing idle Codex thread ID." },
+          sourceThreadId: { type: "string" },
           sourceInstanceId: { type: "string", description: "Owning remote instance. Omit for a local source." },
           targetInstanceId: { type: "string", description: "Receiving instance from list_federation_instances." },
-          targetRepositoryPath: { type: "string", description: "Native absolute path of the receiving repository, required for a Git thread." },
+          targetRepositoryPath: { type: "string", description: "Absolute repository path on the receiver." },
           operation: { type: "string", enum: ["copy", "move"] },
+          sourceBackend: { type: "string", description: "codex, claude or acp:<id>" },
+          continuation: {
+            type: "object", additionalProperties: false,
+            properties: {
+              backend: { type: "string" },
+              model: { type: "string" },
+              reasoningEffort: { type: "string" },
+              summaryMode: { type: "string", enum: ["agent", "digest"] },
+              runningPolicy: { type: "string", enum: ["wrap_up", "wait", "stop"] },
+              instructions: { type: "string" },
+            },
+          },
         },
       };
     case "push_instance_file":
@@ -398,10 +415,20 @@ function normalizeArgsForOperation(
       const targetInstanceId = readTrimmedString(args.targetInstanceId);
       const sourceInstanceId = args.sourceInstanceId === undefined ? undefined : readTrimmedString(args.sourceInstanceId);
       const targetRepositoryPath = args.targetRepositoryPath === undefined ? undefined : readTrimmedString(args.targetRepositoryPath);
+      const sourceBackend = args.sourceBackend === undefined ? undefined : readTrimmedString(args.sourceBackend);
+      const continuation = args.continuation === undefined ? undefined : normalizeHandoffContinuation(args.continuation);
       return sourceThreadId && targetInstanceId && (args.operation === "copy" || args.operation === "move")
         && (args.sourceInstanceId === undefined || sourceInstanceId)
         && (args.targetRepositoryPath === undefined || targetRepositoryPath)
-        ? { sourceThreadId, targetInstanceId, operation: args.operation, ...(sourceInstanceId ? { sourceInstanceId } : {}), ...(targetRepositoryPath ? { targetRepositoryPath } : {}) }
+        && (args.sourceBackend === undefined || (sourceBackend && isAppServerBackendKind(sourceBackend)))
+        && (args.continuation === undefined || continuation)
+        ? {
+            sourceThreadId, targetInstanceId, operation: args.operation,
+            ...(sourceInstanceId ? { sourceInstanceId } : {}),
+            ...(targetRepositoryPath ? { targetRepositoryPath } : {}),
+            ...(sourceBackend ? { sourceBackend: sourceBackend as AppServerBackendKind } : {}),
+            ...(continuation ? { continuation } : {}),
+          }
         : undefined;
     }
     case "push_instance_file": {
@@ -432,7 +459,7 @@ function invalidArgumentsMessageForOperation(
     case "list_services": return "list_services accepts no arguments; it uses the calling thread.";
     case "remove_service": return "remove_service requires only serviceId from this thread's declarations.";
     case "handoff_instance_thread":
-      return "handoff_instance_thread requires sourceThreadId, targetInstanceId, and operation=copy or move, with optional sourceInstanceId and targetRepositoryPath strings.";
+      return "handoff_instance_thread requires sourceThreadId, targetInstanceId, and operation=copy or move, with optional sourceInstanceId, targetRepositoryPath and sourceBackend strings and an optional continuation object.";
     case "push_instance_file":
       return "push_instance_file requires instanceId and sourcePath strings, and an optional non-empty filename.";
     case "list_federation_instances":
@@ -721,4 +748,33 @@ function federationResponseToAgentToolResult(
     message: response.error.message,
     data: response.error.data,
   });
+}
+
+/** A continuation choice from an agent. Agents never choose an execution mode. */
+function normalizeHandoffContinuation(value: unknown): ThreadHandoffContinuationChoice | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const allowed = new Set(["backend", "model", "reasoningEffort", "summaryMode", "runningPolicy", "instructions"]);
+  if (Object.keys(record).some((key) => !allowed.has(key))) return undefined;
+  const text = (key: string, max: number): string | undefined | null => {
+    if (record[key] === undefined) return undefined;
+    const trimmed = typeof record[key] === "string" ? (record[key] as string).trim() : "";
+    return trimmed && trimmed.length <= max ? trimmed : null;
+  };
+  const backend = text("backend", 128);
+  const model = text("model", 256);
+  const reasoningEffort = text("reasoningEffort", 64);
+  const instructions = text("instructions", 2_000);
+  if ([backend, model, reasoningEffort, instructions].includes(null)) return undefined;
+  if (backend && !isAppServerBackendKind(backend)) return undefined;
+  if (record.summaryMode !== undefined && record.summaryMode !== "agent" && record.summaryMode !== "digest") return undefined;
+  if (record.runningPolicy !== undefined && !["wrap_up", "wait", "stop"].includes(record.runningPolicy as string)) return undefined;
+  return {
+    ...(backend ? { backend: backend as AppServerBackendKind } : {}),
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(record.summaryMode ? { summaryMode: record.summaryMode as ThreadHandoffSummaryMode } : {}),
+    ...(record.runningPolicy ? { runningPolicy: record.runningPolicy as ThreadHandoffRunningPolicy } : {}),
+    ...(instructions ? { instructions } : {}),
+  };
 }

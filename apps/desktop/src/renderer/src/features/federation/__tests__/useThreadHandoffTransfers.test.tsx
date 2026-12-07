@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
+  HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
@@ -15,11 +16,16 @@ afterEach(() => {
 function fakeApi() {
   let emit: ((progress: ThreadHandoffProgress) => void) | undefined;
   let finish: ((result: HandoffInstanceThreadResult) => void) | undefined;
+  const requests: HandoffInstanceThreadRequest[] = [];
   return {
+    requests,
     api: {
-      handoffThreadToInstance: async () => await new Promise<HandoffInstanceThreadResult>((resolve) => {
-        finish = resolve;
-      }),
+      handoffThreadToInstance: async (request: HandoffInstanceThreadRequest) => {
+        requests.push(request);
+        return await new Promise<HandoffInstanceThreadResult>((resolve) => {
+          finish = resolve;
+        });
+      },
       onThreadHandoffProgress: (callback: (progress: ThreadHandoffProgress) => void) => {
         emit = callback;
         return () => {
@@ -34,7 +40,7 @@ function fakeApi() {
 
 describe("useThreadHandoffTransfers", () => {
   it("re-renders the window on an outcome, and only the live view on each byte report", async () => {
-    const { api, emit, finish } = fakeApi();
+    const { api, emit, finish, requests } = fakeApi();
     const renders = { host: 0, live: 0 };
     let hook: ReturnType<typeof useThreadHandoffTransfers> | undefined;
 
@@ -54,13 +60,28 @@ describe("useThreadHandoffTransfers", () => {
     act(() => {
       started = hook!.start({
         sourceThreadId: "thread-1",
-        threadKey: "codex:thread-1",
+        sourceBackend: "claude",
+        threadKey: "claude:thread-1",
         title: "Release v0.17",
         targetLabel: "studio-mac",
-        choice: { targetInstanceId: "pwr_studio", operation: "copy" },
+        agentLabel: "Claude",
+        choice: {
+          targetInstanceId: "pwr_studio",
+          operation: "copy",
+          continuation: { backend: "codex", summaryMode: "agent" },
+        },
       });
     });
     const handoffId = Object.keys(hook!.transfers)[0]!;
+    // Every send is a continuation, read through the source thread's own backend.
+    expect(requests).toEqual([{
+      handoffId,
+      sourceThreadId: "thread-1",
+      sourceBackend: "claude",
+      targetInstanceId: "pwr_studio",
+      operation: "copy",
+      continuation: { backend: "codex", summaryMode: "agent" },
+    }]);
     const hostBefore = renders.host;
     const liveBefore = renders.live;
 

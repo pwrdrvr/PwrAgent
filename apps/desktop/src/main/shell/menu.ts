@@ -51,6 +51,8 @@ export type ApplicationMenuActions = {
   openSource: () => void | Promise<void>;
   /** The Thread maintenance dialog in the focused main window. */
   openThreadMaintenance: () => void;
+  /** Move Work to Another Machine in the focused main window. */
+  openMoveWork: () => void;
   /** The Search All screen (⇧⌘F) in the focused main window. */
   openThreadSearch: () => void;
   openWebsite: () => void | Promise<void>;
@@ -383,6 +385,8 @@ function buildFederationPeerItems(
     ...(peerItems.length > MAX_INLINE_FEDERATION_PEERS
       ? [{ label: REMOTE_INSTANCES_LABEL, submenu: peerItems }]
       : [{ label: REMOTE_INSTANCES_LABEL, enabled: false }, ...peerItems]),
+    // Where this machine's threads can go: with the machines that take them.
+    { label: "Move Work to Another Machine…", click: options.actions.openMoveWork },
   ];
 }
 

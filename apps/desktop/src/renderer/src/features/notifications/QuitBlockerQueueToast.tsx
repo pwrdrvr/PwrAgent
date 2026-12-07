@@ -103,9 +103,13 @@ export function QuitBlockerQueueToast(props: {
     + snapshot.automationRunCount
     + snapshot.terminalSessionCount
     + snapshot.actionRunCount
-    + (snapshot.archiveCleanupCount ?? 0);
+    + (snapshot.archiveCleanupCount ?? 0)
+    + (snapshot.evacuationRunning ? 1 : 0);
   const cleanupMessage = snapshot.archiveCleanupCount
     ? `${snapshot.archiveCleanupCount} worktree ${snapshot.archiveCleanupCount === 1 ? "cleanup is" : "cleanups are"} pending. Unfinished cleanups will resume at the next start.`
+    : undefined;
+  const evacuationMessage = snapshot.evacuationRunning
+    ? "A move to another machine is in progress. Quitting now will interrupt unfinished transfers."
     : undefined;
   const message = total === 0
     ? "No running work."
@@ -114,6 +118,7 @@ export function QuitBlockerQueueToast(props: {
     "Running work",
     message,
     ...(cleanupMessage ? [cleanupMessage] : []),
+    ...(evacuationMessage ? [evacuationMessage] : []),
     ...snapshot.items.map((item) =>
       [item.title?.trim() || item.threadId, item.detail]
         .filter(Boolean)
@@ -142,6 +147,7 @@ export function QuitBlockerQueueToast(props: {
         ) : (
           <div className="quit-blocker-queue__list">
             {cleanupMessage ? <p className="quit-blocker-queue__heading">{cleanupMessage}</p> : null}
+            {evacuationMessage ? <p className="quit-blocker-queue__heading">{evacuationMessage}</p> : null}
             {GROUPS.map((group) => {
               const items = snapshot.items.filter(
                 (item) => item.kind === group.kind,

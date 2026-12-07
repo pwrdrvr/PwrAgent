@@ -9624,6 +9624,53 @@ describe("Sidebar", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
+  it("offers Send to Another Machine on any backend, but not for a thread that already moved", () => {
+    const claudeThread: NavigationThreadSummary = { ...sharedThread, source: "claude", title: "Claude thread" };
+    const movedThread: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-moved",
+      title: "Moved thread",
+      lock: {
+        lockedAt: 1,
+        source: "handoff",
+        continuation: {
+          instanceId: "peer-studio",
+          backend: "claude",
+          threadId: "thread-9",
+          handoffId: "handoff-1",
+          instanceLabel: "Studio",
+          movedAt: 1,
+        },
+      },
+    };
+    const sidebar = (thread: NavigationThreadSummary) => (
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={[thread]}
+        loading={false}
+        creatingThread={undefined}
+        selectedItemKey={`${thread.source}:${thread.id}`}
+        threads={[thread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onSendThreadToMachine={() => undefined}
+      />
+    );
+    const { rerender } = render(sidebar(claudeThread));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Claude thread" }));
+    expect(screen.getByRole("menuitem", { name: "Send to Another Machine…" })).toBeInTheDocument();
+    pressEscape();
+
+    rerender(sidebar(movedThread));
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Moved thread/ }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Send to Another Machine…" })).toBeNull();
+  });
+
   it("omits Send to Another Machine without a receiver or for a peer's thread", () => {
     const peerThread: NavigationThreadSummary = {
       ...sharedThread,
