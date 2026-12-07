@@ -1214,4 +1214,65 @@ describe("factory-delivery-loop-runtime", () => {
     const t3 = await runtime.evaluateTick({ projectKey });
     expect(t3.snapshot.issues.find((i) => i.id === "iss-triage")?.state).toBe("todo");
   });
+
+  it("avoids per-issue JSON.stringify overhead on unchanged idle issues during live ticks", async () => {
+    const projectKey = "directory:/example/scale-idle";
+    const now = 1_790_080_000_000;
+    const store = createMemoryStore();
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      now: () => now + 120_000,
+      ports: { dispatchTask: async () => ({}) },
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    const idleIssues: FactoryDeliveryLoopIssueInput[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `idle-${i}`,
+      key: `PWR-${i}`,
+      title: `Idle issue ${i}`,
+      description: "Detailed body",
+      state: i % 3 === 0 ? "input_required" : i % 3 === 1 ? "deferred" : "done",
+      labels: [],
+      updatedAt: now - 10_000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      attempts: {
+        ...createEmptyDeliveryLoopAttempts(),
+        failureLog: [{
+          at: now - 50_000,
+          taskId: "t-1",
+          category: "implement",
+          classification: "functional",
+          reason: "prior failure",
+          durationMs: 1_000,
+        }],
+      },
+      lastDisposition: {
+        disposition: "blocked_needs_input",
+        summary: "Need decision",
+        question: "A or B?",
+        recordedAt: now - 10_000,
+        issueContentFingerprint: computeDeliveryLoopContentFingerprint(`Idle issue ${i}`, "Detailed body"),
+      },
+    }));
+    store.saveIssuesBatch(projectKey, idleIssues);
+
+    const origStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+    try {
+      await runtime.evaluateTick({ projectKey });
+    } finally {
+      JSON.stringify = origStringify;
+    }
+
+    // Previously called JSON.stringify 12x per idle issue (2,400 calls for 200 issues); now 0!
+    expect(stringifyCalls).toBe(0);
+  });
 });

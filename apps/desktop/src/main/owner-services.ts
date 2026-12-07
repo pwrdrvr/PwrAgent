@@ -15,10 +15,10 @@ import {
 import { createFactoryDeliveryLoopLinearClient } from "./factory/factory-delivery-loop-linear";
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
 import {
+  createCachedOperatorReplyChecker,
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
   hydrateLocalTodosAsDeliveryLoopItems,
-  observeOperatorReplyOnThread,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
@@ -2206,27 +2206,15 @@ wireOwnerRendererEvents();
         });
         return observeThreadAsDeliveryLoopTaskStatus(taskId, response, options);
       },
-      checkOperatorReply: async ({ threadId: taskRef, sinceMs, blockedAssistantMessageId }) => {
-        const ref = parseThreadUrl(taskRef);
-        const backend = ref?.backend ?? "codex";
-        const threadId = ref?.threadId ?? taskRef;
-        // O(1) in-memory timestamp check avoids transcript replay on idle input_required threads.
-        const summary = registry.getCachedThreadSummary({ backend, threadId });
-        if (summary && typeof summary.updatedAt === "number" && summary.updatedAt <= sinceMs) {
-          return undefined;
-        }
-        const response = await registry.readThread({
+      checkOperatorReply: createCachedOperatorReplyChecker({
+        getCachedThreadSummary: (ref) => registry.getCachedThreadSummary(ref),
+        readThread: async ({ backend, threadId }) => await registry.readThread({
           backend,
           threadId,
           countsAsActivity: false,
           preserveAutomaticArchive: true,
-        });
-        return observeOperatorReplyOnThread(
-          response,
-          sinceMs,
-          blockedAssistantMessageId ? { blockedAssistantMessageId } : undefined,
-        );
-      },
+        }),
+      }),
     });
     const runtime = createFactoryDeliveryLoopRuntime({
       leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),

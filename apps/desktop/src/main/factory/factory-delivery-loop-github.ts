@@ -632,6 +632,25 @@ function reconcileTaskSnapshot(params: {
   };
 }
 
+function isPausedOrRejectedDeliveryState(state: FactoryDeliveryLoopState): boolean {
+  return state === "requires_human"
+    || state === "input_required"
+    || state === "deferred"
+    || state === "waiting_on_subtasks"
+    || state === "duplicate";
+}
+
+function movedOutOfPausedToActive(
+  prev: FactoryDeliveryLoopIssueInput | undefined,
+  resolvedState: FactoryDeliveryLoopState,
+): boolean {
+  return Boolean(
+    prev
+    && isPausedOrRejectedDeliveryState(prev.state)
+    && (resolvedState === "todo" || resolvedState === "in_progress"),
+  );
+}
+
 function resolvePreservedIntakeTriage(params: {
   prev?: FactoryDeliveryLoopIssueInput;
   resolvedState: FactoryDeliveryLoopState;
@@ -641,28 +660,76 @@ function resolvePreservedIntakeTriage(params: {
 }): FactoryDeliveryLoopIntakeTriageRecord | undefined {
   const prevTriage = params.prev?.intakeTriage;
   if (!prevTriage) return undefined;
-  const movedOutOfPausedToActive = Boolean(
-    params.prev
-    && (
-      params.prev.state === "requires_human"
-      || params.prev.state === "input_required"
-      || params.prev.state === "deferred"
-      || params.prev.state === "duplicate"
-    )
-    && (params.resolvedState === "todo" || params.resolvedState === "in_progress")
-    && prevTriage.outcome !== "agent_ready",
-  );
-  if (movedOutOfPausedToActive) {
+  if (movedOutOfPausedToActive(params.prev, params.resolvedState) && prevTriage.outcome !== "agent_ready") {
+    const {
+      duplicateOf: _clearedDup,
+      labelApplied: prevLabelApplied,
+      ...restTriage
+    } = prevTriage;
     return {
-      ...prevTriage,
+      ...restTriage,
       outcome: "agent_ready",
       route: "agent-ready",
       reason: "Operator moved work item back to active delivery; prior triage gate overridden.",
       contentFingerprint: computeDeliveryLoopContentFingerprint(params.title, params.description),
       triagedAt: params.now,
+      ...(prevLabelApplied === "agent-ready" ? { labelApplied: "agent-ready" } : {}),
     };
   }
   return prevTriage;
+}
+
+function mergePreservedSubtaskBlockers(params: {
+  prev?: FactoryDeliveryLoopIssueInput;
+  resolvedState: FactoryDeliveryLoopState;
+  incomingBlockedBy: FactoryDeliveryLoopBlockingIssueRef[];
+  knownStateById: ReadonlyMap<string, FactoryDeliveryLoopState>;
+}): FactoryDeliveryLoopBlockingIssueRef[] {
+  const { prev, resolvedState, incomingBlockedBy, knownStateById } = params;
+  if (
+    resolvedState !== "waiting_on_subtasks"
+    || prev?.lastDisposition?.disposition !== "split_into_subtasks"
+  ) {
+    return incomingBlockedBy;
+  }
+  const createdIds = new Set(
+    (prev.lastDisposition.subtasks ?? [])
+      .map((sub) => sub.createdIssueId)
+      .filter((id): id is string => Boolean(id)),
+  );
+  if (createdIds.size === 0) return incomingBlockedBy;
+
+  const existingIds = new Set(incomingBlockedBy.map((b) => b.id));
+  const preserved: FactoryDeliveryLoopBlockingIssueRef[] = [];
+  for (const prevBlocker of prev.blockedBy) {
+    if (!createdIds.has(prevBlocker.id) || existingIds.has(prevBlocker.id)) continue;
+    const latestState = knownStateById.get(prevBlocker.id);
+    preserved.push(latestState && latestState !== prevBlocker.state
+      ? { ...prevBlocker, state: latestState }
+      : prevBlocker);
+    existingIds.add(prevBlocker.id);
+  }
+  if (preserved.length === 0) return incomingBlockedBy;
+  return [...incomingBlockedBy, ...preserved];
+}
+
+function applyOperatorReplyAssistantWatermark(
+  lastCompletedTask: FactoryDeliveryLoopLiveTask | undefined,
+  owningThreadId: string | undefined,
+  operatorReply: { at: number; text?: string; latestAssistantMessageId?: string } | undefined,
+): FactoryDeliveryLoopLiveTask | undefined {
+  if (
+    !operatorReply?.latestAssistantMessageId
+    || !lastCompletedTask
+    || (owningThreadId && lastCompletedTask.taskId !== owningThreadId)
+    || lastCompletedTask.assistantMessageId === operatorReply.latestAssistantMessageId
+  ) {
+    return lastCompletedTask;
+  }
+  return {
+    ...lastCompletedTask,
+    assistantMessageId: operatorReply.latestAssistantMessageId,
+  };
 }
 
 export function mergeHydratedDeliveryLoopIssues(input: {
@@ -671,13 +738,23 @@ export function mergeHydratedDeliveryLoopIssues(input: {
   pullRequests: readonly FactoryDeliveryLoopPullRequest[];
   persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
   taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
-  operatorReplies?: ReadonlyMap<string, { at: number; text?: string }>;
+  operatorReplies?: ReadonlyMap<string, { at: number; text?: string; latestAssistantMessageId?: string }>;
   teamStatuses?: readonly LinearWorkflowStatus[];
   now: number;
 }): FactoryDeliveryLoopIssueInput[] {
   const persistedById = new Map<string, FactoryDeliveryLoopIssueInput>();
   for (const issue of input.persistedIssues) {
     persistedById.set(issue.id, issue);
+  }
+  const knownStateById = new Map<string, FactoryDeliveryLoopState>();
+  for (const issue of input.linearIssues) {
+    knownStateById.set(issue.id, issue.state);
+  }
+  for (const local of input.localWorkItems ?? []) {
+    if (!knownStateById.has(local.id)) {
+      const prev = persistedById.get(local.id);
+      knownStateById.set(local.id, local.forceStateOverride ? local.state : (prev ? prev.state : local.state));
+    }
   }
   const matchPr = createPullRequestMatcher(input.pullRequests);
   const merged: FactoryDeliveryLoopIssueInput[] = [];
@@ -722,12 +799,29 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
       : prev?.operatorReplyAt;
     const nextOperatorReplyText = operatorReply?.text ?? prev?.operatorReplyText;
+    const nextLastCompletedTask = applyOperatorReplyAssistantWatermark(
+      reconciled.lastCompletedTask,
+      prev?.owningThreadId,
+      operatorReply,
+    );
     const nextIntakeTriage = resolvePreservedIntakeTriage({
       prev,
       resolvedState,
       title: linear.title,
       description: linear.description,
       now: input.now,
+    });
+    const nextLastDisposition = movedOutOfPausedToActive(prev, resolvedState)
+      ? undefined
+      : prev?.lastDisposition;
+    const baseBlockedBy = linear.relationsHydrated === false && prev?.blockedBy
+      ? prev.blockedBy
+      : linear.blockedBy;
+    const nextBlockedBy = mergePreservedSubtaskBlockers({
+      prev,
+      resolvedState,
+      incomingBlockedBy: baseBlockedBy,
+      knownStateById,
     });
 
     // Keep updatedAt deterministic for zero-commit idle ticks without redundant
@@ -738,8 +832,8 @@ export function mergeHydratedDeliveryLoopIssues(input: {
         || nextOperatorReplyAt !== prev.operatorReplyAt
         || (reconciled.liveTask !== prev.liveTask
           && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
-        || (reconciled.lastCompletedTask !== prev.lastCompletedTask
-          && JSON.stringify(reconciled.lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+        || (nextLastCompletedTask !== prev.lastCompletedTask
+          && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
         || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
         ? Math.max(linearUpdatedAt, prev.updatedAt)
         : prev.updatedAt)
@@ -757,23 +851,21 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
       ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
       updatedAt,
-      blockedBy: linear.relationsHydrated === false && prev?.blockedBy
-        ? prev.blockedBy
-        : linear.blockedBy,
+      blockedBy: nextBlockedBy,
       preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
       ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
       ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
-      ...(reconciled.lastCompletedTask ? { lastCompletedTask: reconciled.lastCompletedTask } : {}),
+      ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
       ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
       ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
       ...(prev?.autoMergeDisarmed ? { autoMergeDisarmed: prev.autoMergeDisarmed } : {}),
       attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
       ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
       ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
-      ...(prev?.lastDisposition ? { lastDisposition: prev.lastDisposition } : {}),
+      ...(nextLastDisposition ? { lastDisposition: nextLastDisposition } : {}),
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
@@ -810,12 +902,26 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
       : prev?.operatorReplyAt;
     const nextOperatorReplyText = operatorReply?.text ?? prev?.operatorReplyText;
+    const nextLastCompletedTask = applyOperatorReplyAssistantWatermark(
+      reconciled.lastCompletedTask,
+      prev?.owningThreadId,
+      operatorReply,
+    );
     const nextIntakeTriage = resolvePreservedIntakeTriage({
       prev,
       resolvedState,
       title: local.title,
       description: local.description,
       now: input.now,
+    });
+    const nextLastDisposition = movedOutOfPausedToActive(prev, resolvedState)
+      ? undefined
+      : prev?.lastDisposition;
+    const nextBlockedBy = mergePreservedSubtaskBlockers({
+      prev,
+      resolvedState,
+      incomingBlockedBy: local.blockedBy,
+      knownStateById,
     });
     const localUpdatedAt = local.updatedAt || prev?.updatedAt || input.now;
     const updatedAt = prev
@@ -824,8 +930,8 @@ export function mergeHydratedDeliveryLoopIssues(input: {
         || nextOperatorReplyAt !== prev.operatorReplyAt
         || (reconciled.liveTask !== prev.liveTask
           && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
-        || (reconciled.lastCompletedTask !== prev.lastCompletedTask
-          && JSON.stringify(reconciled.lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+        || (nextLastCompletedTask !== prev.lastCompletedTask
+          && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
         || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
         ? Math.max(localUpdatedAt, prev.updatedAt)
         : prev.updatedAt)
@@ -845,21 +951,21 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(local.branchName ? { branchName: local.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
       ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
       updatedAt,
-      blockedBy: local.blockedBy,
+      blockedBy: nextBlockedBy,
       preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
       ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
       ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
-      ...(reconciled.lastCompletedTask ? { lastCompletedTask: reconciled.lastCompletedTask } : {}),
+      ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
       ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
       ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
       ...(prev?.autoMergeDisarmed ? { autoMergeDisarmed: prev.autoMergeDisarmed } : {}),
       attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
       ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
       ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
-      ...(prev?.lastDisposition ? { lastDisposition: prev.lastDisposition } : {}),
+      ...(nextLastDisposition ? { lastDisposition: nextLastDisposition } : {}),
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
@@ -895,12 +1001,17 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ? Math.max(operatorReply.at, prev.operatorReplyAt ?? 0)
       : prev.operatorReplyAt;
     const nextOperatorReplyText = operatorReply?.text ?? prev.operatorReplyText;
+    const nextLastCompletedTask = applyOperatorReplyAssistantWatermark(
+      reconciled.lastCompletedTask,
+      prev.owningThreadId,
+      operatorReply,
+    );
     const changed = nextOperatorReplyAt !== prev.operatorReplyAt
       || nextOperatorReplyText !== prev.operatorReplyText
       || (reconciled.liveTask !== prev.liveTask
         && JSON.stringify(reconciled.liveTask) !== JSON.stringify(prev.liveTask))
-      || (reconciled.lastCompletedTask !== prev.lastCompletedTask
-        && JSON.stringify(reconciled.lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+      || (nextLastCompletedTask !== prev.lastCompletedTask
+        && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
       || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr));
     emittedIds.add(prev.id);
     if (!changed) {
@@ -914,7 +1025,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
-      ...(reconciled.lastCompletedTask ? { lastCompletedTask: reconciled.lastCompletedTask } : {}),
+      ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
       ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
       ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),

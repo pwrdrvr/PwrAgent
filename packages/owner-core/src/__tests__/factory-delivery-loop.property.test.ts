@@ -2733,4 +2733,50 @@ describe("factory-delivery-loop property and MBT invariants", () => {
     });
     expect(act.refundApplied?.category).toBe("implement");
   });
+
+  it("disarms auto-merge on open PRs when intake triage routes a todo item to duplicate, answer_only, spec_needed, or needs_human", () => {
+    const config = makeConfig({ mode: "live", intakeTriageEnabled: true });
+    const now = 1_790_095_000_000;
+    const fp = computeDeliveryLoopContentFingerprint("Fix cache bug", "Details");
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"duplicate" | "answer_only" | "spec_needed" | "needs_human">(
+          "duplicate",
+          "answer_only",
+          "spec_needed",
+          "needs_human",
+        ),
+        (outcome) => {
+          const issue = makeIssue({
+            id: "iss-triage-disarm",
+            key: "AST-930",
+            title: "Fix cache bug",
+            description: "Details",
+            state: "todo",
+            pr: makePr({ number: 42, autoMergeArmed: true }),
+            intakeTriage: {
+              outcome,
+              route: outcome === "duplicate" ? "duplicate" : outcome === "spec_needed" ? "unclear" : "needs-human",
+              kind: outcome === "answer_only" ? "question" : "bug",
+              sensitive: "none",
+              specNeeded: outcome === "spec_needed" ? 0.9 : 0.1,
+              ...(outcome === "duplicate" ? { duplicateOf: "AST-10" } : {}),
+              overriddenBySensitive: false,
+              reason: `Triaged as ${outcome}`,
+              triagedAt: now - 500,
+              contentFingerprint: fp,
+            },
+          });
+
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          const act = tick.actions[0]!;
+          expect(act.action).toBe("transition_state");
+          expect(act.disarmAutoMerge).toBe(true);
+          expect(act.autoMergeDisarmed?.prNumber).toBe(42);
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
 });

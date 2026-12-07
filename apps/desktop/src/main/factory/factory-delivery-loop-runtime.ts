@@ -1131,6 +1131,52 @@ function applyPartialIssueProgressOnPortError(params: {
   );
 }
 
+function areDeliveryLoopAttemptsEqual(
+  a: FactoryDeliveryLoopIssueAttempts,
+  b: FactoryDeliveryLoopIssueAttempts,
+): boolean {
+  if (a === b) return true;
+  if (
+    a.implement !== b.implement
+    || a.ciFix !== b.ciFix
+    || a.reviewFix !== b.reviewFix
+    || a.mergeQueueFix !== b.mergeQueueFix
+    || a.noCiTicks !== b.noCiTicks
+    || a.reviewerBootRetries !== b.reviewerBootRetries
+    || a.total !== b.total
+    || a.infra !== b.infra
+    || a.refundedTotal !== b.refundedTotal
+    || a.resetCount !== b.resetCount
+    || a.lastClassifiedTaskId !== b.lastClassifiedTaskId
+    || a.failureLog.length !== b.failureLog.length
+  ) {
+    return false;
+  }
+  const aRefundKeys = Object.keys(a.refundedBy) as Array<keyof typeof a.refundedBy>;
+  const bRefundKeys = Object.keys(b.refundedBy);
+  if (aRefundKeys.length !== bRefundKeys.length) return false;
+  for (const key of aRefundKeys) {
+    if (a.refundedBy[key] !== b.refundedBy[key]) return false;
+  }
+  for (let i = 0; i < a.failureLog.length; i += 1) {
+    const left = a.failureLog[i]!;
+    const right = b.failureLog[i]!;
+    if (left === right) continue;
+    if (
+      left.at !== right.at
+      || left.taskId !== right.taskId
+      || left.category !== right.category
+      || left.classification !== right.classification
+      || left.reason !== right.reason
+      || left.durationMs !== right.durationMs
+      || left.refundedCategory !== right.refundedCategory
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function applyPlannedActionToIssue(
   issue: FactoryDeliveryLoopIssueInput,
   planned: FactoryDeliveryLoopPlannedAction,
@@ -1294,16 +1340,21 @@ function applyPlannedActionToIssue(
     || preflightStatus !== issue.preflightStatus
     || planned.disarmAutoMerge
     || planned.action === "arm_auto_merge"
-    || JSON.stringify(planned.nextAttempts) !== JSON.stringify(issue.attempts)
-    || JSON.stringify(autoMergeDisarmed) !== JSON.stringify(issue.autoMergeDisarmed)
+    || !areDeliveryLoopAttemptsEqual(planned.nextAttempts, issue.attempts)
+    || (autoMergeDisarmed !== issue.autoMergeDisarmed
+      && JSON.stringify(autoMergeDisarmed) !== JSON.stringify(issue.autoMergeDisarmed))
     || previousStateBeforeEscalation !== issue.previousStateBeforeEscalation
-    || JSON.stringify(nextLiveTask) !== JSON.stringify(issue.liveTask)
-    || JSON.stringify(nextLastCompletedTask) !== JSON.stringify(issue.lastCompletedTask)
+    || (nextLiveTask !== issue.liveTask
+      && JSON.stringify(nextLiveTask) !== JSON.stringify(issue.liveTask))
+    || (nextLastCompletedTask !== issue.lastCompletedTask
+      && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(issue.lastCompletedTask))
     || nextOwningThreadId !== issue.owningThreadId
     || nextOwningWorktreePath !== issue.owningWorktreePath
     || nextWorktreeCleanedUpAt !== issue.worktreeCleanedUpAt
-    || JSON.stringify(nextLastDisposition) !== JSON.stringify(issue.lastDisposition)
-    || JSON.stringify(nextIntakeTriage) !== JSON.stringify(issue.intakeTriage)
+    || (nextLastDisposition !== issue.lastDisposition
+      && JSON.stringify(nextLastDisposition) !== JSON.stringify(issue.lastDisposition))
+    || (nextIntakeTriage !== issue.intakeTriage
+      && JSON.stringify(nextIntakeTriage) !== JSON.stringify(issue.intakeTriage))
     || nextBlockedBy !== issue.blockedBy
     || nextLabels !== issue.labels
     || nextOperatorReplyText !== issue.operatorReplyText;
@@ -2176,14 +2227,22 @@ export function createFactoryDeliveryLoopRuntime(
           || existing.state === "duplicate"
         ) && (cmd.nextState === "todo" || cmd.nextState === "in_progress");
         const nextIntakeTriage = movedOutOfPaused && existing.intakeTriage && existing.intakeTriage.outcome !== "agent_ready"
-          ? {
-            ...existing.intakeTriage,
-            outcome: "agent_ready" as const,
-            route: "agent-ready" as const,
-            reason: "Operator moved local item back to active delivery; prior triage gate overridden.",
-            contentFingerprint: computeDeliveryLoopContentFingerprint(existing.title, existing.description),
-            triagedAt: updatedAt,
-          }
+          ? (() => {
+            const {
+              duplicateOf: _clearedDup,
+              labelApplied: prevLabelApplied,
+              ...restTriage
+            } = existing.intakeTriage;
+            return {
+              ...restTriage,
+              outcome: "agent_ready" as const,
+              route: "agent-ready" as const,
+              reason: "Operator moved local item back to active delivery; prior triage gate overridden.",
+              contentFingerprint: computeDeliveryLoopContentFingerprint(existing.title, existing.description),
+              triagedAt: updatedAt,
+              ...(prevLabelApplied === "agent-ready" ? { labelApplied: "agent-ready" } : {}),
+            };
+          })()
           : existing.intakeTriage;
         const { lastDisposition: _clearedDisp, ...restExisting } = existing;
         const updated: FactoryDeliveryLoopIssueInput = {

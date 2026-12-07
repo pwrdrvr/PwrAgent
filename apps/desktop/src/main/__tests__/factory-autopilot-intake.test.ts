@@ -6,7 +6,12 @@ import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-e
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
-import { createFactoryAutopilotIntake, type FactoryAutopilotIntakePorts } from "../factory/factory-autopilot-intake";
+import { createDuplicateCandidateIndex, findDuplicateCandidates } from "@pwragent/owner-core/factory-autopilot-triage";
+import {
+  createDeliveryLoopIntakeTriager,
+  createFactoryAutopilotIntake,
+  type FactoryAutopilotIntakePorts,
+} from "../factory/factory-autopilot-intake";
 import { StateDb } from "../state/state-db";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -170,5 +175,53 @@ describe("createFactoryAutopilotIntake (Slice 4 intake & Jev triage)", () => {
     expect(applyLabel).not.toHaveBeenCalled();
     expect(triaged.effects).toEqual([]);
     expect(triaged.observeEntries.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("reuses a pre-tokenized duplicate index across batch triage with exact findDuplicateCandidates parity", async () => {
+    const existing = Array.from({ length: 120 }, (_, i) => ({
+      id: `iss-${i}`,
+      key: `PWR-${i}`,
+      title: `Fix retry queue worker backoff timeout in service ${i % 10}`,
+      description: `Detailed report for service ${i} with stack trace tokens alpha beta gamma ${i % 5}`,
+    }));
+
+    const index = createDuplicateCandidateIndex(
+      existing.map((entry) => ({ id: entry.key, title: entry.title, body: entry.description })),
+    );
+    const target = {
+      id: existing[0]!.key,
+      title: existing[0]!.title,
+      body: existing[0]!.description,
+    };
+    const expected = findDuplicateCandidates(
+      target,
+      existing.map((entry) => ({ id: entry.key, title: entry.title, body: entry.description })),
+    );
+    expect(index.findCandidates(target)).toEqual(expected);
+
+    const seenCandidateIds: string[][] = [];
+    const triager = createDeliveryLoopIntakeTriager({
+      askJev: async (request) => {
+        seenCandidateIds.push(request.candidateIds);
+        return {
+          route: { choice: "agent-ready" },
+          kind: { choice: "bug" },
+          sensitive: { choice: "none" },
+          spec_needed: { value: 0.1 },
+          answer_only: { value: 0.1 },
+        };
+      },
+      now: () => 1_790_000_000_000,
+    });
+
+    for (let k = 0; k < 10; k += 1) {
+      const res = await triager.triageIssue({
+        issue: existing[k]!,
+        existingIssues: existing,
+      });
+      expect(res.decision.outcome).toBe("agent_ready");
+    }
+    expect(seenCandidateIds[0]).toEqual(expected.map((c) => c.id));
+    expect(seenCandidateIds[0]).not.toContain(existing[0]!.key);
   });
 });

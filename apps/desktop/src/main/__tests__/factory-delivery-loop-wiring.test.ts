@@ -32,6 +32,7 @@ import {
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import {
   buildDeliveryLoopDispatchPrompt,
+  createCachedOperatorReplyChecker,
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
   extractFencedCodeBlocks,
@@ -1777,7 +1778,11 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
         pagination: { supportsPagination: false, hasPreviousPage: false },
       },
     } as AppServerReadThreadResponse, 5000, { blockedAssistantMessageId: "m-a1" });
-    expect(replyFollowedByAssistant).toEqual({ at: 8000, text: "Use option B" });
+    expect(replyFollowedByAssistant).toEqual({
+      at: 8000,
+      text: "Use option B",
+      latestAssistantMessageId: "m-a2",
+    });
 
     // 8. Older user message without createdAt before the blocked assistant turn NEVER
     // fabricates response.fetchedAt to falsely unblock input_required.
@@ -1828,7 +1833,11 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
         pagination: { supportsPagination: false, hasPreviousPage: false },
       },
     } as AppServerReadThreadResponse, 5000, { blockedAssistantMessageId: "m-a1" });
-    expect(postBlockNoTimestampAnchored).toEqual({ at: 12_000, text: "Use option C" });
+    expect(postBlockNoTimestampAnchored).toEqual({
+      at: 12_000,
+      text: "Use option C",
+      latestAssistantMessageId: "m-a2",
+    });
   });
 
   it("wires Jev intake triage before builder dispatch, writes labels/states in code, and settles structured builder dispositions end to end", async () => {
@@ -2021,5 +2030,217 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(cleanedUpThreads).toEqual(["wt-PWR-904"]);
     expect(comments.some((c) => c.issueKey === "PWR-904" && c.body.includes("No change needed"))).toBe(true);
     expect(transitions.some((t) => t.issueKey === "PWR-904" && t.nextState === "done")).toBe(true);
+  });
+
+  it("clears stale disposition/triage fields on manual move, preserves waiting_on_subtasks blockers, advances reply watermark, and caches idle reply checks", async () => {
+    const now = 1_790_090_000_000;
+
+    // 1. Manual move out of paused/rejected states clears stale lastDisposition, duplicateOf, and non-agent-ready labelApplied.
+    for (const prevState of ["input_required", "deferred", "waiting_on_subtasks", "duplicate", "requires_human"] as const) {
+      const prev: FactoryDeliveryLoopIssueInput = {
+        id: "iss-override",
+        key: "PWR-10",
+        title: "Override task",
+        description: "Desc",
+        state: prevState,
+        labels: [],
+        updatedAt: now - 5_000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+        lastDisposition: {
+          disposition: "blocked_needs_input",
+          summary: "Old block",
+          question: "Old question?",
+          recordedAt: now - 5_000,
+        },
+        intakeTriage: {
+          outcome: "duplicate",
+          route: "duplicate",
+          kind: "bug",
+          sensitive: "none",
+          specNeeded: 0.1,
+          duplicateOf: "PWR-99",
+          overriddenBySensitive: false,
+          reason: "Old duplicate",
+          labelApplied: "duplicate",
+          triagedAt: now - 5_000,
+        },
+      };
+      const [merged] = mergeHydratedDeliveryLoopIssues({
+        linearIssues: [{
+          id: "iss-override",
+          key: "PWR-10",
+          title: "Override task",
+          description: "Desc",
+          state: "todo",
+          labels: [],
+          updatedAt: now,
+          blockedBy: [],
+        }],
+        pullRequests: [],
+        persistedIssues: [prev],
+        now,
+      });
+      expect(merged!.lastDisposition).toBeUndefined();
+      expect(merged!.intakeTriage?.outcome).toBe("agent_ready");
+      expect(merged!.intakeTriage?.duplicateOf).toBeUndefined();
+      expect(merged!.intakeTriage?.labelApplied).toBeUndefined();
+    }
+
+    // 2. waiting_on_subtasks preserves created subtask blockers across Linear (relationsHydrated: true) and local syncs,
+    // refreshing child state from the synced child issue.
+    const parentPrev: FactoryDeliveryLoopIssueInput = {
+      id: "parent-split",
+      key: "PWR-500",
+      title: "Big task",
+      state: "waiting_on_subtasks",
+      labels: [],
+      updatedAt: now - 5_000,
+      blockedBy: [
+        { id: "sub-1", key: "PWR-501", state: "todo" },
+        { id: "sub-2", key: "PWR-502", state: "in_progress" },
+      ],
+      preflightStatus: "skipped",
+      attempts: createEmptyDeliveryLoopAttempts(),
+      lastDisposition: {
+        disposition: "split_into_subtasks",
+        summary: "Split",
+        subtasks: [
+          { title: "Part 1", key: "PWR-501", createdIssueId: "sub-1" },
+          { title: "Part 2", key: "PWR-502", createdIssueId: "sub-2" },
+        ],
+        recordedAt: now - 5_000,
+      },
+    };
+    const mergedLinear = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [
+        {
+          id: "parent-split",
+          key: "PWR-500",
+          title: "Big task",
+          state: "waiting_on_subtasks",
+          labels: [],
+          updatedAt: now - 5_000,
+          blockedBy: [],
+          relationsHydrated: true,
+        },
+        {
+          id: "sub-1",
+          key: "PWR-501",
+          title: "Part 1",
+          state: "done",
+          labels: [],
+          updatedAt: now,
+          blockedBy: [],
+          relationsHydrated: true,
+        },
+      ],
+      pullRequests: [],
+      persistedIssues: [parentPrev],
+      now,
+    });
+    expect(mergedLinear[0]!.blockedBy).toEqual([
+      { id: "sub-1", key: "PWR-501", state: "done" },
+      { id: "sub-2", key: "PWR-502", state: "in_progress" },
+    ]);
+
+    const mergedLocal = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [],
+      localWorkItems: [{
+        id: "parent-split",
+        key: "PWR-500",
+        title: "Big task",
+        source: "local_brief",
+        state: "todo",
+        labels: [],
+        updatedAt: now - 5_000,
+        blockedBy: [],
+      }],
+      pullRequests: [],
+      persistedIssues: [{ ...parentPrev, source: "local_brief" }],
+      now,
+    });
+    expect(mergedLocal[0]!.blockedBy.map((b) => b.id)).toEqual(["sub-1", "sub-2"]);
+
+    // 3. Operator reply watermark advances lastCompletedTask.assistantMessageId past trailing assistant chat reply.
+    const [withWatermark] = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [{
+        id: "iss-wm",
+        key: "PWR-600",
+        title: "Paused",
+        state: "input_required",
+        labels: [],
+        updatedAt: now - 5_000,
+        blockedBy: [],
+      }],
+      pullRequests: [],
+      persistedIssues: [{
+        id: "iss-wm",
+        key: "PWR-600",
+        title: "Paused",
+        state: "input_required",
+        labels: [],
+        updatedAt: now - 5_000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        owningThreadId: "codex://wt-wm",
+        attempts: createEmptyDeliveryLoopAttempts(),
+        lastCompletedTask: {
+          taskId: "codex://wt-wm",
+          runId: "codex://wt-wm@1#1",
+          role: "builder",
+          category: "implement",
+          startedAt: now - 20_000,
+          lastUpdatedAt: now - 5_000,
+          status: "completed",
+          assistantMessageId: "a-1",
+        },
+      }],
+      operatorReplies: new Map([["iss-wm", { at: now, text: "Use Postgres", latestAssistantMessageId: "a-2" }]]),
+      now,
+    });
+    expect(withWatermark!.lastCompletedTask?.assistantMessageId).toBe("a-2");
+
+    // 4. Scaling: createCachedOperatorReplyChecker makes at most 1 readThread across 20 idle ticks
+    // when non-human activity bumps summary.updatedAt past sinceMs, then wakes once updatedAt advances.
+    let summaryUpdatedAt = 5050;
+    let readCount = 0;
+    const threadMsgs: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: number }> = [
+      { id: "u-1", role: "user", text: "Prompt", createdAt: 1000 },
+      { id: "a-1", role: "assistant", text: "Need input?", createdAt: 5000 },
+    ];
+    const checker = createCachedOperatorReplyChecker({
+      getCachedThreadSummary: () => ({ updatedAt: summaryUpdatedAt }),
+      readThread: async () => {
+        readCount += 1;
+        return {
+          backend: "codex",
+          fetchedAt: summaryUpdatedAt,
+          threadId: "wt-cache",
+          replay: {
+            entries: [],
+            messages: [...threadMsgs],
+            pagination: { supportsPagination: false, hasPreviousPage: false },
+          },
+        } as unknown as AppServerReadThreadResponse;
+      },
+    });
+    for (let tick = 0; tick < 20; tick += 1) {
+      expect(await checker({ threadId: "codex://wt-cache", sinceMs: 5000, blockedAssistantMessageId: "a-1" })).toBeUndefined();
+    }
+    expect(readCount).toBe(1);
+
+    summaryUpdatedAt = 9100;
+    threadMsgs.push(
+      { id: "u-2", role: "user", text: "Use Postgres", createdAt: 9000 },
+      { id: "a-2", role: "assistant", text: "Understood!", createdAt: 9100 },
+    );
+    expect(await checker({ threadId: "codex://wt-cache", sinceMs: 5000, blockedAssistantMessageId: "a-1" })).toEqual({
+      at: 9000,
+      text: "Use Postgres",
+      latestAssistantMessageId: "a-2",
+    });
+    expect(readCount).toBe(2);
   });
 });

@@ -585,7 +585,7 @@ export function observeOperatorReplyOnThread(
   response: AppServerReadThreadResponse,
   sinceMs: number,
   options?: { blockedAssistantMessageId?: string },
-): { at: number; text?: string } | undefined {
+): { at: number; text?: string; latestAssistantMessageId?: string } | undefined {
   const allMessages = response.replay.messages.length > 0
     ? response.replay.messages
     : response.replay.entries.filter((entry) => entry.type === "message");
@@ -604,9 +604,17 @@ export function observeOperatorReplyOnThread(
     }
   }
 
+  let latestAssistantMessageId: string | undefined;
   for (let i = allMessages.length - 1; i > blockedIdx; i -= 1) {
     const msg = allMessages[i];
-    if (!msg || msg.role !== "user") continue;
+    if (!msg) continue;
+    if (msg.role === "assistant") {
+      if (!latestAssistantMessageId && typeof msg.id === "string" && msg.id.length > 0) {
+        latestAssistantMessageId = msg.id;
+      }
+      continue;
+    }
+    if (msg.role !== "user") continue;
     // Ignore automation-dispatched prompts; only human desktop/messaging replies unblock input_required.
     if (msg.origin && msg.origin.kind !== "messaging") continue;
 
@@ -617,6 +625,7 @@ export function observeOperatorReplyOnThread(
       return {
         at: msg.createdAt!,
         ...(text.length > 0 ? { text: text.slice(0, 2000) } : {}),
+        ...(latestAssistantMessageId ? { latestAssistantMessageId } : {}),
       };
     }
 
@@ -630,11 +639,65 @@ export function observeOperatorReplyOnThread(
       return {
         at: replyAt,
         ...(text.length > 0 ? { text: text.slice(0, 2000) } : {}),
+        ...(latestAssistantMessageId ? { latestAssistantMessageId } : {}),
       };
     }
   }
 
   return undefined;
+}
+
+const DEFAULT_OPERATOR_REPLY_CACHE_LIMIT = 500;
+
+/**
+ * Wraps `observeOperatorReplyOnThread` with a bounded per-thread cache of the
+ * last `summary.updatedAt` that produced no human reply, avoiding repeated full
+ * transcript replays on idle `input_required` threads when non-human activity
+ * bumped `summary.updatedAt` past `sinceMs`.
+ */
+export function createCachedOperatorReplyChecker(deps: {
+  getCachedThreadSummary: (ref: { backend: AppServerBackendKind; threadId: string }) => { updatedAt?: number } | undefined;
+  readThread: (ref: { backend: AppServerBackendKind; threadId: string }) => Promise<AppServerReadThreadResponse>;
+  maxEntries?: number;
+}): NonNullable<FactoryDeliveryLoopOwnerWiringDeps["checkOperatorReply"]> {
+  const maxEntries = Math.max(16, deps.maxEntries ?? DEFAULT_OPERATOR_REPLY_CACHE_LIMIT);
+  const lastNoReplyUpdatedAt = new Map<string, number>();
+
+  return async ({ threadId: taskRef, sinceMs, blockedAssistantMessageId }) => {
+    const ref = parseThreadUrl(taskRef);
+    const backend: AppServerBackendKind = ref?.backend ?? "codex";
+    const threadId = ref?.threadId ?? taskRef;
+    const cacheKey = `${backend}:${threadId}`;
+    const summary = deps.getCachedThreadSummary({ backend, threadId });
+    const summaryUpdatedAt = summary && typeof summary.updatedAt === "number" && Number.isFinite(summary.updatedAt)
+      ? summary.updatedAt
+      : undefined;
+    const cachedCheckedAt = lastNoReplyUpdatedAt.get(cacheKey);
+    const effectiveFloor = Math.max(sinceMs, cachedCheckedAt ?? 0);
+    if (summaryUpdatedAt !== undefined && summaryUpdatedAt <= effectiveFloor) {
+      return undefined;
+    }
+
+    const response = await deps.readThread({ backend, threadId });
+    const reply = observeOperatorReplyOnThread(
+      response,
+      sinceMs,
+      blockedAssistantMessageId ? { blockedAssistantMessageId } : undefined,
+    );
+    if (reply) {
+      lastNoReplyUpdatedAt.delete(cacheKey);
+      return reply;
+    }
+
+    if (summaryUpdatedAt !== undefined) {
+      if (lastNoReplyUpdatedAt.size >= maxEntries && !lastNoReplyUpdatedAt.has(cacheKey)) {
+        const oldestKey = lastNoReplyUpdatedAt.keys().next().value;
+        if (oldestKey !== undefined) lastNoReplyUpdatedAt.delete(oldestKey);
+      }
+      lastNoReplyUpdatedAt.set(cacheKey, summaryUpdatedAt);
+    }
+    return undefined;
+  };
 }
 
 export interface FactoryDeliveryLoopOwnerWiringDeps {
@@ -726,7 +789,7 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     threadId: string;
     sinceMs: number;
     blockedAssistantMessageId?: string;
-  }) => Promise<{ at: number; text?: string } | undefined>;
+  }) => Promise<{ at: number; text?: string; latestAssistantMessageId?: string } | undefined>;
   readTaskStatus?: (
     taskId: string,
     options?: { previousAssistantMessageId?: string },
@@ -894,7 +957,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       }
     }
 
-    const operatorReplies = new Map<string, { at: number; text?: string }>();
+    const operatorReplies = new Map<string, { at: number; text?: string; latestAssistantMessageId?: string }>();
     if (deps.checkOperatorReply) {
       for (const persisted of input.persistedIssues) {
         if (persisted.state !== "input_required" || !persisted.owningThreadId) continue;

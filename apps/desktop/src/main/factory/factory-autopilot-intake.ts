@@ -6,10 +6,12 @@ import {
   buildJevTriageRequest,
   classifyIntakeTriageDecision,
   collectIntakeItems,
+  createDuplicateCandidateIndex,
   DEFAULT_INTAKE_SPEC_NEEDED_THRESHOLD,
   findDuplicateCandidates,
   resolveJevTriageResponse,
   toDeliveryLoopIntakeTriageRecord,
+  type DuplicateCandidateIndex,
   type FactoryIntakeIssueInput,
   type FactoryIntakeTriageDecision,
   type FactoryRedMainInput,
@@ -242,6 +244,7 @@ export async function triageDeliveryLoopIssue(input: {
   askJev: FactoryAutopilotIntakePorts["askJev"];
   issue: Pick<FactoryDeliveryLoopIssueInput, "id" | "key" | "title" | "description">;
   existingIssues: ReadonlyArray<Pick<FactoryDeliveryLoopIssueInput, "id" | "key" | "title" | "description">>;
+  duplicateIndex?: DuplicateCandidateIndex;
   specNeededThreshold?: number;
   sensitiveForcesHuman?: boolean;
   now?: number;
@@ -250,20 +253,23 @@ export async function triageDeliveryLoopIssue(input: {
   const specNeededThreshold = input.specNeededThreshold ?? DEFAULT_INTAKE_SPEC_NEEDED_THRESHOLD;
   const sensitiveForcesHuman = input.sensitiveForcesHuman ?? true;
 
-  const candidates = findDuplicateCandidates(
-    {
-      id: input.issue.key,
-      title: input.issue.title,
-      body: input.issue.description ?? "",
-    },
-    input.existingIssues
-      .filter((entry) => entry.id !== input.issue.id && entry.key !== input.issue.key)
-      .map((entry) => ({
-        id: entry.key,
-        title: entry.title,
-        body: entry.description ?? "",
-      })),
-  );
+  const target = {
+    id: input.issue.key,
+    title: input.issue.title,
+    body: input.issue.description ?? "",
+  };
+  const candidates = input.duplicateIndex
+    ? input.duplicateIndex.findCandidates(target)
+    : findDuplicateCandidates(
+      target,
+      input.existingIssues
+        .filter((entry) => entry.id !== input.issue.id && entry.key !== input.issue.key)
+        .map((entry) => ({
+          id: entry.key,
+          title: entry.title,
+          body: entry.description ?? "",
+        })),
+    );
 
   const request = buildJevTriageRequest({
     reference: input.issue.key,
@@ -299,14 +305,32 @@ export function createDeliveryLoopIntakeTriager(options: {
   now?: () => number;
 }): DeliveryLoopIntakeTriager {
   const now = options.now ?? Date.now;
+  // Cache pre-tokenized duplicate indices by `existingIssues` array identity so
+  // triaging K issues against N existing issues in one tick runs in O(N + K)
+  // tokenizations instead of O(K × N).
+  const indexCache = new WeakMap<readonly object[], DuplicateCandidateIndex>();
   return {
-    triageIssue: async (input) => await triageDeliveryLoopIssue({
-      askJev: options.askJev,
-      issue: input.issue,
-      existingIssues: input.existingIssues,
-      specNeededThreshold: input.specNeededThreshold,
-      sensitiveForcesHuman: input.sensitiveForcesHuman,
-      now: now(),
-    }),
+    triageIssue: async (input) => {
+      let duplicateIndex = indexCache.get(input.existingIssues);
+      if (!duplicateIndex) {
+        duplicateIndex = createDuplicateCandidateIndex(
+          input.existingIssues.map((entry) => ({
+            id: entry.key,
+            title: entry.title,
+            body: entry.description ?? "",
+          })),
+        );
+        indexCache.set(input.existingIssues, duplicateIndex);
+      }
+      return await triageDeliveryLoopIssue({
+        askJev: options.askJev,
+        issue: input.issue,
+        existingIssues: input.existingIssues,
+        duplicateIndex,
+        specNeededThreshold: input.specNeededThreshold,
+        sensitiveForcesHuman: input.sensitiveForcesHuman,
+        now: now(),
+      });
+    },
   };
 }

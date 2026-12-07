@@ -155,6 +155,61 @@ function tokenize(text: string): Set<string> {
   return new Set(tokens);
 }
 
+export interface DuplicateCandidateIndex {
+  readonly size: number;
+  findCandidates(
+    target: { id: string; title: string; body: string },
+    options?: { limit?: number; minScore?: number },
+  ): DuplicateCandidateSummary[];
+}
+
+/**
+ * Pre-tokenizes existing issues once so batch intake triage across K issues ×
+ * N existing issues pays O(N + K) tokenizations instead of O(K × N).
+ */
+export function createDuplicateCandidateIndex(
+  existingIssues: ReadonlyArray<{ id: string; title: string; body?: string }>,
+): DuplicateCandidateIndex {
+  const entries: Array<{ id: string; title: string; tokens: Set<string> }> = [];
+  for (const candidate of existingIssues) {
+    const tokens = tokenize(`${candidate.title.slice(0, 512)} ${(candidate.body ?? "").slice(0, 4096)}`);
+    if (tokens.size === 0) continue;
+    entries.push({ id: candidate.id, title: candidate.title, tokens });
+  }
+  return {
+    size: entries.length,
+    findCandidates(target, options) {
+      const limit = Math.min(20, Math.max(1, options?.limit ?? 8));
+      const minScore = options?.minScore ?? 0.2;
+      const targetTokens = tokenize(`${target.title.slice(0, 512)} ${target.body.slice(0, 4096)}`);
+      if (targetTokens.size === 0) return [];
+
+      const scored: DuplicateCandidateSummary[] = [];
+      for (const entry of entries) {
+        if (entry.id === target.id) continue;
+        let overlap = 0;
+        for (const token of targetTokens) {
+          if (entry.tokens.has(token)) overlap += 1;
+        }
+        if (overlap === 0) continue;
+        const union = targetTokens.size + entry.tokens.size - overlap;
+        const score = union > 0 ? overlap / union : 0;
+        if (score >= minScore) {
+          scored.push({
+            id: entry.id,
+            title: entry.title,
+            score: Math.round(score * 1000) / 1000,
+          });
+        }
+      }
+
+      return scored
+        .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id))
+        .slice(0, limit);
+    },
+  };
+}
+
 /**
  * Deterministic token-overlap duplicate search. Returns at most `limit`
  * candidates (capped well below System One's 255-option Choice limit) so Jev
@@ -165,35 +220,7 @@ export function findDuplicateCandidates(
   existingIssues: ReadonlyArray<{ id: string; title: string; body?: string }>,
   options?: { limit?: number; minScore?: number },
 ): DuplicateCandidateSummary[] {
-  const limit = Math.min(20, Math.max(1, options?.limit ?? 8));
-  const minScore = options?.minScore ?? 0.2;
-  const targetTokens = tokenize(`${target.title.slice(0, 512)} ${target.body.slice(0, 4096)}`);
-  if (targetTokens.size === 0) return [];
-
-  const scored: DuplicateCandidateSummary[] = [];
-  for (const candidate of existingIssues) {
-    if (candidate.id === target.id) continue;
-    const candTokens = tokenize(`${candidate.title.slice(0, 512)} ${(candidate.body ?? "").slice(0, 4096)}`);
-    if (candTokens.size === 0) continue;
-    let overlap = 0;
-    for (const token of targetTokens) {
-      if (candTokens.has(token)) overlap += 1;
-    }
-    if (overlap === 0) continue;
-    const union = targetTokens.size + candTokens.size - overlap;
-    const score = union > 0 ? overlap / union : 0;
-    if (score >= minScore) {
-      scored.push({
-        id: candidate.id,
-        title: candidate.title,
-        score: Math.round(score * 1000) / 1000,
-      });
-    }
-  }
-
-  return scored
-    .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id))
-    .slice(0, limit);
+  return createDuplicateCandidateIndex(existingIssues).findCandidates(target, options);
 }
 
 export interface JevTriageSystemOneRequest {
