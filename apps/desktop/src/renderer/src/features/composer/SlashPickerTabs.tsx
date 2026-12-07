@@ -41,13 +41,17 @@ export function SlashPickerTabs(props: {
   );
 }
 
+const SLASH_PICKER_EMPTY_TEXT: Record<SlashPickerTab, string> = {
+  commands: "No commands are available here.",
+  prompts: "No saved prompts yet. Hover a message you sent and choose Save as prompt.",
+  recent: "Messages you send in this project's threads show here.",
+};
+
 /** What an empty tab says while nothing is typed after `/`. */
 export function SlashPickerEmptyTab(props: { tab: SlashPickerTab }) {
   return (
     <p className="composer__skill-picker-empty" role="status">
-      {props.tab === "prompts"
-        ? "No saved prompts yet. Hover a message you sent and choose Save as prompt."
-        : "No commands are available here."}
+      {SLASH_PICKER_EMPTY_TEXT[props.tab]}
     </p>
   );
 }

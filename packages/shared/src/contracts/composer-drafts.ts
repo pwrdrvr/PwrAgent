@@ -119,6 +119,18 @@ export type ListComposerDraftRecoveryCandidatesResponse = {
   candidates: ComposerDraftRecoveryCandidate[];
 };
 
+/**
+ * Messages the operator sent, newest first, from the recovery journal that
+ * already keeps them. A read: nothing new is written for it.
+ */
+export type ListSentComposerDraftsRequest = {
+  limit?: number;
+};
+
+export type ListSentComposerDraftsResponse = {
+  drafts: ComposerDraftSnapshotRecord[];
+};
+
 export type ListComposerDraftLatestRequest = {
   /** Explicit startup migration; never infer owners for legacy records. */
   migrateKnownOwners?: boolean;

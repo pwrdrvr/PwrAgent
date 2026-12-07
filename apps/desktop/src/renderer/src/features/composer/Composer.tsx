@@ -520,13 +520,12 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
-import type { SavedPrompt } from "@pwragent/shared/saved-prompts";
 import {
   slashCommandMatchesText,
   type SlashCommandSuggestion,
 } from "./slash-command-suggestions";
 import { SlashPickerEmptyTab, SlashPickerTabs } from "./SlashPickerTabs";
-import { slashPickerKeyAction } from "./slash-picker-tabs";
+import { SLASH_PICKER_LISTBOX_LABELS, slashPickerKeyAction } from "./slash-picker-tabs";
 import { useSlashPickerSources } from "./useSlashPickerSources";
 import {
   ComposerDictationButton,
@@ -10872,12 +10871,13 @@ function useComposerController(props: ComposerProps) {
   };
 
   /**
-   * Put a saved prompt's text where the typed `/query` was. Text after the
+   * Put a saved prompt's or recent message's canonical text where the
+   * typed `/query` was. Text after the
    * query stays, chips included. The prompt's own chips come back through
    * the same hydration a restored draft uses, so a `$skill` saved in one
    * worktree finds the same skill in another by name. Nothing is sent.
    */
-  const applySavedPrompt = (prompt: SavedPrompt): void => {
+  const applySavedPrompt = (body: string): void => {
     if (!inputRef.current) return;
     const selectionStart = Math.min(inputRef.current.selectionStart ?? draft.length, draft.length);
     const selectionEnd = Math.min(inputRef.current.selectionEnd ?? selectionStart, draft.length);
@@ -10891,7 +10891,7 @@ function useComposerController(props: ComposerProps) {
         .filter((token) => token.index >= afterStart)
         .map((token) => ({ ...token, index: token.index - afterStart })),
     );
-    const canonicalNext = `${prompt.body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
+    const canonicalNext = `${body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
     const hydrated = hydrateComposerDraft(canonicalNext, props.skills, threadLinks, pullRequestLinks);
     const caret = hydrated.draft.length - after.length;
     pendingProgrammaticComposerChangeRef.current = {
@@ -10924,8 +10924,8 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
-    if (command.savedPrompt) {
-      applySavedPrompt(command.savedPrompt);
+    if (command.promptBody !== undefined) {
+      applySavedPrompt(command.promptBody);
       return;
     }
 
@@ -13149,7 +13149,7 @@ function useComposerController(props: ComposerProps) {
     const immediateSlashAction = (command: SlashCommandSuggestion): (() => void) | undefined => {
       // A saved prompt only fills the draft, whatever its name: one called
       // `compact` must not compact the thread, which is matched by name.
-      if (command.savedPrompt) return undefined;
+      if (command.promptBody !== undefined) return undefined;
       if (runOpensReviewPanel(command)) {
         return enterReviewComposer;
       }
@@ -15344,7 +15344,7 @@ function useComposerController(props: ComposerProps) {
           <div
             className="composer__skill-picker-options"
             role="listbox"
-            aria-label={slashPicker.tab === "prompts" ? "Saved prompts" : "Commands"}
+            aria-label={SLASH_PICKER_LISTBOX_LABELS[slashPicker.tab]}
             id={slashListboxId}
           >
             {filteredSlashCommands.map((command, index) => (

@@ -906,6 +906,8 @@ import type {
   ClearComposerDraftRequest,
   ClearComposerDraftResponse,
   ListComposerDraftLatestRequest,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
@@ -2376,6 +2378,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: ListComposerDraftRecoveryCandidatesRequest,
   ) => Promise<ListComposerDraftRecoveryCandidatesResponse>;
   listComposerDraftLatest?: (request?: ListComposerDraftLatestRequest) => Promise<ListComposerDraftLatestResponse>;
+  /** Messages sent from any composer, newest first, for the `/` picker's Recent tab. */
+  listSentComposerDrafts?: (request?: ListSentComposerDraftsRequest) => Promise<ListSentComposerDraftsResponse>;
   /**
    * Project-directory picker (issue #223): two-step flow so the renderer
    * can show inline validation errors. `pickDirectoryFromDisk` opens the

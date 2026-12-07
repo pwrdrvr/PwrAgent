@@ -880,6 +880,7 @@ export const COMPOSER_DRAFT_CLEAR_CHANNEL = "composer-draft:clear";
 export const COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL =
   "composer-draft:list-candidates";
 export const COMPOSER_DRAFT_LIST_LATEST_CHANNEL = "composer-draft:list-latest";
+export const COMPOSER_DRAFT_LIST_SENT_CHANNEL = "composer-draft:list-sent";
 export const RENDERER_ERROR_REPORT_CHANNEL = "renderer:error-report";
 export const IMAGE_UPLOAD_FALLBACK_CHANNEL = "image-upload:fallback";
 export const TRANSCRIPT_IMAGE_READ_CHANNEL = "transcript-image:read";

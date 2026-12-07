@@ -8,15 +8,24 @@ import {
 } from "../slash-picker-tabs";
 
 const tab = fc.constantFrom<SlashPickerTab>(...SLASH_PICKER_TABS);
-const counts = fc.record({ commands: fc.nat({ max: 3 }), prompts: fc.nat({ max: 3 }) });
+const counts = fc.record({ commands: fc.nat({ max: 3 }), prompts: fc.nat({ max: 3 }), recent: fc.nat({ max: 3 }) });
 const query = fc.constantFrom("", "s", "scal");
 
 describe("which / picker tab shows", () => {
   it("never shows an empty tab for a query some tab matches", () => {
     fc.assert(fc.property(fc.option(tab, { nil: undefined }), query, counts, (chosen, typed, rows) => {
       const shown = resolveSlashPickerTab(chosen, typed, rows);
-      const anyMatch = rows.commands + rows.prompts > 0;
+      const anyMatch = SLASH_PICKER_TABS.some((each) => rows[each] > 0);
       if (typed !== "" && anyMatch) expect(rows[shown]).toBeGreaterThan(0);
+    }));
+  });
+
+  it("falls back to the first tab with a match, in tab order", () => {
+    fc.assert(fc.property(fc.option(tab, { nil: undefined }), counts, (chosen, rows) => {
+      fc.pre(chosen === undefined || rows[chosen] === 0);
+      const first = SLASH_PICKER_TABS.find((each) => rows[each] > 0);
+      fc.pre(first !== undefined);
+      expect(resolveSlashPickerTab(chosen, "s", rows)).toBe(first);
     }));
   });
 

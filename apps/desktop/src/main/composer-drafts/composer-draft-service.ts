@@ -5,6 +5,8 @@ import type {
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   RecordComposerDraftHistoryRequest,
   RecordComposerDraftHistoryResponse,
   SaveComposerDraftRequest,
@@ -44,4 +46,9 @@ export function listComposerDraftLatest(request?: ListComposerDraftLatestRequest
   if (request?.migrateKnownOwners === true) store.migrateKnownOwnerScopes();
   if (request?.migrateLegacyLaunchpads === true) store.migrateLegacyLaunchpadDrafts();
   return { drafts: store.listLatest() };
+}
+
+export function listSentComposerDrafts(request?: ListSentComposerDraftsRequest): ListSentComposerDraftsResponse {
+  const limit = typeof request?.limit === "number" ? request.limit : undefined;
+  return { drafts: createComposerDraftStorage().listSent(limit) };
 }

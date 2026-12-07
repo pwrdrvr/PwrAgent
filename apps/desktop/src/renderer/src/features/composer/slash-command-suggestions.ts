@@ -5,6 +5,7 @@ import {
   type SavedPrompt,
   type SavedPromptScope,
 } from "@pwragent/shared/saved-prompts";
+import { formatSentAge, type RecentSentMessage } from "./recent-sent-messages";
 
 /** One row of the composer's `/` picker. */
 export type SlashCommandSuggestion = {
@@ -14,10 +15,16 @@ export type SlashCommandSuggestion = {
   id: string;
   insertText: string;
   label: string;
-  /** A saved prompt: picking it puts the prompt's text in the draft. */
+  /**
+   * Canonical Markdown that picking the row puts in the draft in place of
+   * `/query`, for a saved prompt or a recent message. Such a row never runs
+   * a command, whatever its name.
+   */
+  promptBody?: string;
+  /** A saved prompt. */
   savedPrompt?: SavedPrompt;
   skill?: AppServerSkillSummary;
-  source: "provider" | "pwragent" | "saved";
+  source: "provider" | "pwragent" | "saved" | "recent";
   sourceLabel: string;
 };
 
@@ -44,9 +51,27 @@ export function savedPromptToSlashSuggestion(prompt: SavedPrompt): SlashCommandS
     label: `/${prompt.name}`,
     insertText: `/${prompt.name}`,
     description: savedPromptSummary(prompt),
+    promptBody: prompt.body,
     savedPrompt: prompt,
     source: "saved",
     sourceLabel: SAVED_PROMPT_SCOPE_LABELS[savedPromptScope(prompt)],
+  };
+}
+
+/**
+ * A Recent row: the message's first line as its title, the rest as its
+ * summary, and its age where a command shows its source.
+ */
+export function recentMessageToSlashSuggestion(message: RecentSentMessage, now: number): SlashCommandSuggestion {
+  const [firstLine = "", ...rest] = message.body.split("\n");
+  return {
+    id: `recent-message:${message.sentAt}:${message.body.length}:${firstLine.slice(0, 80)}`,
+    label: savedPromptSummary({ body: firstLine }, 80),
+    insertText: "",
+    description: savedPromptSummary({ body: rest.join(" ") }),
+    promptBody: message.body,
+    source: "recent",
+    sourceLabel: formatSentAge(message.sentAt, now),
   };
 }
 

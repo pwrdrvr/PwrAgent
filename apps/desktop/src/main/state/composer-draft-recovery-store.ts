@@ -26,6 +26,8 @@ type DraftJournalRow = DraftLatestRow & {
 };
 
 const DEFAULT_RECOVERY_LIMIT = 20;
+const DEFAULT_SENT_LIMIT = 100;
+const MAX_SENT_LIMIT = 200;
 const MAX_RECOVERY_LIMIT = 50;
 const RECOVERABLE_STATUSES = new Set<ComposerDraftLifecycle>([
   "unsent",
@@ -183,6 +185,26 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
     return rows
       .map((row) => parseDraftPayload(row.payload))
       .filter((draft): draft is ComposerDraftSnapshotRecord => Boolean(draft));
+  }
+
+  /**
+   * Sent messages, newest first. The journal keeps one row per scope and
+   * text, so the same text sent again in one thread is one row with its
+   * latest time. Read-only.
+   */
+  listSent(limit = DEFAULT_SENT_LIMIT): ComposerDraftSnapshotRecord[] {
+    const bounded = Number.isFinite(limit)
+      ? Math.max(1, Math.min(MAX_SENT_LIMIT, Math.floor(limit)))
+      : DEFAULT_SENT_LIMIT;
+    const rows = this.stateDb.raw.prepare(
+      `SELECT payload FROM composer_draft_journal
+       WHERE status = 'sent'
+       ORDER BY updated_at DESC, id DESC
+       LIMIT ?`,
+    ).all(bounded) as Array<{ payload: string }>;
+    return rows
+      .map((row) => parseDraftPayload(row.payload))
+      .filter((draft): draft is ComposerDraftSnapshotRecord => draft?.status === "sent");
   }
 
   listUnsentProjectDraftKeys(): string[] {
