@@ -71,23 +71,25 @@ test("picking another project from @ keeps the draft in view", async () => {
       .getByRole("button", { name: /Skill autocomplete replay/i })
       .first()
       .click();
-    const textbox = app.window.getByRole("textbox", { name: "Reply" });
+    // Names match as substrings, so scope every lookup to the thread composer.
+    const composer = app.window.locator("form.composer");
+    const textbox = composer.getByRole("textbox", { name: "Reply", exact: true });
     await expect(textbox).toBeVisible();
     await textbox.click();
     await app.window.keyboard.type("first line of the message");
     await app.window.keyboard.press("Shift+Enter");
     await app.window.keyboard.type("second line @");
 
-    const projects = app.window.getByRole("listbox", { name: "Projects and instances" });
+    const projects = composer.getByRole("listbox", { name: "Projects and instances", exact: true });
     await projects.getByRole("option", { name: /codex-app-server-protocol/ }).click();
     await expect(projects).toBeHidden();
     await expect(
-      app.window.getByRole("group", { name: "Referenced folders" }),
+      composer.getByRole("group", { name: "Referenced folders", exact: true }),
     ).toContainText("codex-app-server-protocol");
 
     // A box with no layout object measures 0×0 and has no client rects, so
-    // check the boxes as well as Playwright's visibility.
-    await expect(textbox).toContainText("first line of the message");
+    // check the boxes before Playwright's text and visibility, whose failure
+    // would not say why.
     const layout = await app.window.evaluate(() => {
       const input = document.querySelector(".composer-tiptap-input");
       const lines = [...document.querySelectorAll(".composer-tiptap-input__editor > p")];
@@ -114,6 +116,7 @@ test("picking another project from @ keeps the draft in view", async () => {
       { rects: 1, inside: true },
       { rects: 1, inside: true },
     ]);
+    await expect(textbox).toContainText("first line of the message");
     await expect(textbox).toBeVisible();
   } finally {
     await app.close();

@@ -3584,6 +3584,15 @@ describe("Composer", () => {
         container.querySelector(".composer__directory-references"),
         "Referenced folders",
       );
+      // The input wrap stays its fieldset's only child. Chromium dropped the
+      // editor's box when that fieldset gained the folders row in the frame
+      // of an `@` pick; see `.composer__input-wrap` in app.css.
+      const inputWrap = container.querySelector(".composer__input-wrap");
+      expect(inputWrap?.parentElement?.matches("fieldset.composer__pending-controls")).toBe(true);
+      expect(inputWrap?.parentElement?.children.length).toBe(1);
+      expect(
+        container.querySelector(".composer__directory-references")?.closest("fieldset"),
+      ).toBeNull();
       await assertValidAriaGroup(
         container.querySelector(".composer__setup"),
         "Thread settings",

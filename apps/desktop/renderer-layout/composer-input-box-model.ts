@@ -149,8 +149,9 @@ export const composerScenario: fc.Arbitrary<ComposerScenario> = fc.array(
 export const regressionScenarios: Array<{ name: string; scenario: ComposerScenario }> = [
   // The report: picking a project other than the thread's own from `@`. In
   // one commit the picker closes, the chip lands in the draft and the
-  // Referenced folders row appears. With the wrap a size container, Chromium
-  // gave the editor no box, and the composer showed only the folder row.
+  // Referenced folders row appears. While that row was rendered in the
+  // fieldset around the size-container wrap, Chromium gave the editor no box,
+  // and the composer showed only the folder row.
   {
     name: "picking another project from @",
     scenario: [["addLine"], ["openPicker"], ["closePicker", "insertChip", "showFolders"]],

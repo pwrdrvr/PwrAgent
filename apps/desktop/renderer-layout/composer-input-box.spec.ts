@@ -14,9 +14,10 @@ import {
 /**
  * The thread composer's input keeps its box through every frame that changes
  * the rows around it (see `composer-input-box-model.ts` for the promise and
- * the fixture's shape). With `.composer__input-wrap` always a size container,
- * picking another project from `@` left the editor with no box: the composer
- * showed the Referenced folders row and its controls, and the draft vanished.
+ * the fixture's shape). `.composer__input-wrap` is a size container. While the
+ * Referenced folders row was rendered in the same fieldset, picking another
+ * project from `@` left the editor with no box: the composer showed the
+ * folders row and its controls, and the draft vanished.
  *
  * Set `MBT_RUNS` to widen the generated search (a replay takes about 0.2s,
  * so pass Playwright's `--timeout` for a wide one), and
