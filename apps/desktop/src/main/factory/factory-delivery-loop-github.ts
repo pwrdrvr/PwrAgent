@@ -628,7 +628,9 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
       ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
       updatedAt,
-      blockedBy: linear.blockedBy,
+      blockedBy: linear.relationsHydrated === false && prev?.blockedBy
+        ? prev.blockedBy
+        : linear.blockedBy,
       preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),

@@ -1044,23 +1044,31 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       };
     };
 
+    const buildOpenPrDisarm = (reason: string): {
+      disarmAutoMerge?: boolean;
+      autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
+    } => {
+      if (issue.pr?.state !== "open" || !issue.pr.autoMergeArmed) return {};
+      return {
+        disarmAutoMerge: true,
+        autoMergeDisarmed: {
+          prNumber: issue.pr.number,
+          previousHeadOid: issue.agentReviewedHeadOid,
+          currentHeadOid: issue.pr.headOid,
+          reason,
+          disarmedAt: now,
+        },
+      };
+    };
+
     const escalate = (reason: string) => {
-      const disarm = Boolean(issue.pr?.autoMergeArmed);
+      const disarmFields = buildOpenPrDisarm(`Disarmed auto-merge on escalation to Requires human (${reason}).`);
       const runningTask = issue.liveTask?.status === "running" ? issue.liveTask : undefined;
       return finalize({
         action: "escalate",
         nextState: "requires_human",
         reason,
-        disarmAutoMerge: disarm,
-        ...(disarm && issue.pr ? {
-          autoMergeDisarmed: {
-            prNumber: issue.pr.number,
-            previousHeadOid: issue.agentReviewedHeadOid,
-            currentHeadOid: issue.pr.headOid,
-            reason: `Disarmed auto-merge on escalation to Requires human (${reason}).`,
-            disarmedAt: now,
-          },
-        } : {}),
+        ...disarmFields,
         ...(runningTask ? {
           cancelTask: {
             taskId: runningTask.taskId,
@@ -1088,21 +1096,11 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         const reason = cycleDetected
           ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
           : `blocks: ${blockerSummary}.`;
-        const disarm = Boolean(issue.pr?.autoMergeArmed);
         return finalize({
           action: "hold",
           nextState: issue.state,
           reason,
-          disarmAutoMerge: disarm,
-          ...(disarm && issue.pr ? {
-            autoMergeDisarmed: {
-              prNumber: issue.pr.number,
-              previousHeadOid: issue.agentReviewedHeadOid,
-              currentHeadOid: issue.pr.headOid,
-              reason: `Disarmed auto-merge while blocked (${reason})`,
-              disarmedAt: now,
-            },
-          } : {}),
+          ...buildOpenPrDisarm(`Disarmed auto-merge while blocked (${reason})`),
         });
       }
       // Check infra cap first.
@@ -1161,6 +1159,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     // Precedence 1: Terminal states and Requires human.
     // Reconcile any active turn mid-run (cancel + clean up terminal worktrees safely).
     if (isTerminalState(issue.state)) {
+      const terminalDisarm = issue.state !== "done"
+        ? buildOpenPrDisarm(`Disarmed auto-merge because issue moved to ${issue.state}.`)
+        : {};
       if (issue.liveTask && issue.liveTask.status === "running") {
         const worktreeTask = issue.liveTask.role === "builder" || issue.liveTask.role === "fixer";
         const owningThreadId = issue.owningThreadId ?? (worktreeTask ? issue.liveTask.taskId : undefined);
@@ -1172,6 +1173,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "cancel_task",
           nextState: issue.state,
           reason,
+          ...terminalDisarm,
           cancelTask: {
             taskId: issue.liveTask.taskId,
             classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
@@ -1189,6 +1191,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "wait",
           nextState: issue.state,
           reason: `Terminal state (${issue.state}); cleaning up owning worktree.`,
+          ...terminalDisarm,
           cleanupWorktreeThreadId: issue.owningThreadId,
         }));
         continue;
@@ -1197,16 +1200,19 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         action: "wait",
         nextState: issue.state,
         reason: `Terminal state (${issue.state}); no action.`,
+        ...terminalDisarm,
       }));
       continue;
     }
     if (issue.state === "requires_human") {
+      const requiresHumanDisarm = buildOpenPrDisarm("Disarmed auto-merge while issue is in Requires human.");
       if (issue.liveTask && issue.liveTask.status === "running") {
         const reason = `Issue moved to Requires human; interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
         actions.push(finalize({
           action: "cancel_task",
           nextState: "requires_human",
           reason,
+          ...requiresHumanDisarm,
           cancelTask: {
             taskId: issue.liveTask.taskId,
             classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
@@ -1222,12 +1228,14 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         action: "hold",
         nextState: "requires_human",
         reason: "Escalated to Requires human; ignored until moved back.",
+        ...requiresHumanDisarm,
       }));
       continue;
     }
 
     // Precedence 2: Backlog — human release gate & optional one-shot pre-flight comment.
     if (issue.state === "backlog") {
+      const backlogDisarm = buildOpenPrDisarm("Disarmed auto-merge while issue is in Backlog.");
       const hasReleaseLabel = Boolean(
         releaseLabelLower
         && issue.labels.some((label) => label.trim().toLowerCase() === releaseLabelLower),
@@ -1237,6 +1245,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "transition_state",
           nextState: "todo",
           reason: `Release gate satisfied by label '${config.releaseLabel}'; moving Backlog → Todo.`,
+          ...backlogDisarm,
         }));
         continue;
       }
@@ -1246,6 +1255,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "cancel_task",
           nextState: "backlog",
           reason,
+          ...backlogDisarm,
           cancelTask: {
             taskId: issue.liveTask.taskId,
             classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
@@ -1262,6 +1272,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "wait",
           nextState: "backlog",
           reason: "Pre-flight comment in progress (one per issue).",
+          ...backlogDisarm,
         }));
         continue;
       }
@@ -1270,6 +1281,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "dispatch_preflight",
           nextState: "backlog",
           reason: "New Backlog issue; dispatching one-shot pre-flight researcher comment (state unchanged).",
+          ...backlogDisarm,
           dispatchCategory: "preflight",
         }));
         continue;
@@ -1278,6 +1290,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         action: "wait",
         nextState: "backlog",
         reason: `Waiting for human release gate (Backlog → Todo or label '${config.releaseLabel}').`,
+        ...backlogDisarm,
       }));
       continue;
     }
@@ -1301,6 +1314,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "cancel_task",
           nextState: issue.state,
           reason,
+          ...buildOpenPrDisarm(`Disarmed auto-merge while blocked (${reason})`),
           cancelTask: {
             taskId: issue.liveTask.taskId,
             classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
@@ -1316,10 +1330,18 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         ));
       } else {
         const hostNote = issue.liveTask.hostLabel ? ` on ${issue.liveTask.hostLabel}` : "";
+        const blockedDisarm = openBlockers.length > 0
+          ? buildOpenPrDisarm(
+            cycleDetected
+              ? `Disarmed auto-merge while blocked by cycle (${cycleDetected.join(" → ")}).`
+              : `Disarmed auto-merge while blocked (${openBlockers.map((b) => `${b.key} (${b.state})`).join(", ")}).`,
+          )
+          : {};
         actions.push(finalize({
           action: "wait",
           nextState: issue.state,
           reason: `Live task fence: ${issue.liveTask.role} thread${hostNote}.`,
+          ...blockedDisarm,
         }));
       }
       continue;
@@ -1345,6 +1367,22 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           reason: `PR #${issue.pr.number} is merged; waiting for Linear GitHub integration to set Done.`,
         }));
       }
+      continue;
+    }
+
+    // Precedence 5.5: Open blockers never permit an open PR to remain auto-merge-armed
+    // in any active state (todo, in_progress, pending_ci, review, or approved).
+    if (openBlockers.length > 0 && issue.pr?.state === "open" && issue.pr.autoMergeArmed) {
+      const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
+      const reason = cycleDetected
+        ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
+        : `blocks: ${blockerSummary}.`;
+      actions.push(finalize({
+        action: "hold",
+        nextState: issue.state,
+        reason,
+        ...buildOpenPrDisarm(`Disarmed auto-merge while blocked (${reason})`),
+      }));
       continue;
     }
 

@@ -1903,4 +1903,77 @@ describe("factory-delivery-loop property and MBT invariants", () => {
       { numRuns: NUM_RUNS },
     );
   });
+
+  it("disarms auto-merge on open PRs in canceled, duplicate, requires_human, backlog, and any blocked active state", () => {
+    const headOid = "b".repeat(40);
+    const now = 1_790_020_000_000;
+    const config = makeConfig({ mode: "live", ownerLogins: ["owner-alice"] });
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<FactoryDeliveryLoopState>(
+          "canceled",
+          "duplicate",
+          "requires_human",
+          "backlog",
+          "todo",
+          "in_progress",
+          "pending_ci",
+          "ready_for_owner_review",
+          "external_review_required",
+          "applying_feedback",
+          "approved",
+        ),
+        fc.boolean(),
+        fc.boolean(),
+        (state, hasRunningTask, hasOpenBlocker) => {
+          const mustDisarm =
+            state === "canceled"
+            || state === "duplicate"
+            || state === "requires_human"
+            || state === "backlog"
+            || hasOpenBlocker;
+          if (!mustDisarm) return;
+
+          const issue = makeIssue({
+            state,
+            blockedBy: hasOpenBlocker ? [{ id: "blk-1", key: "AST-900", state: "in_progress" }] : [],
+            agentReviewedHeadOid: headOid,
+            agentReviewVerdict: "approve",
+            pr: makePr({
+              headOid,
+              autoMergeArmed: true,
+              reviews: [
+                {
+                  id: "rev-1",
+                  authorLogin: "owner-alice",
+                  authorAssociation: "OWNER",
+                  state: "APPROVED",
+                  commitOid: headOid,
+                  body: "LGTM",
+                  submittedAt: now - 10_000,
+                },
+              ],
+            }),
+            ...(hasRunningTask ? {
+              liveTask: {
+                taskId: "wt-1",
+                runId: "wt-1@1#1",
+                role: "builder" as const,
+                category: "implement" as const,
+                startedAt: now - 60_000,
+                lastUpdatedAt: now - 5_000,
+                status: "running" as const,
+              },
+            } : {}),
+          });
+
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          expect(tick.actions[0]!.disarmAutoMerge).toBe(true);
+          expect(tick.actions[0]!.autoMergeDisarmed?.prNumber).toBe(issue.pr!.number);
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
 });

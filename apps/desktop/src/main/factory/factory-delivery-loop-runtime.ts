@@ -1,5 +1,6 @@
 import {
   evaluateDeliveryLoopTick,
+  isLocalDeliveryLoopIssue,
   isWorktreeBackedDeliveryLoopAction,
   type FactoryDeliveryLoopStore,
 } from "@pwragent/owner-core/factory-delivery-loop";
@@ -781,6 +782,15 @@ function liveTaskSpecForAction(action: FactoryDeliveryLoopActionKind): {
   }
 }
 
+function shortStableHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).toUpperCase().padStart(8, "0");
+}
+
 function hasLiveExecutionPorts(ports?: FactoryDeliveryLoopLivePorts): boolean {
   return Boolean(
     ports
@@ -1093,6 +1103,7 @@ export function createFactoryDeliveryLoopRuntime(
     const ports = options.ports;
     const appliedByIssueId = new Map<string, FactoryDeliveryLoopIssueInput>();
     const mutatedIssues: FactoryDeliveryLoopIssueInput[] = [];
+    let firstPortError: unknown;
     let portsCompletedCleanly = false;
     try {
       for (const issue of currentIssues) {
@@ -1105,30 +1116,48 @@ export function createFactoryDeliveryLoopRuntime(
           continue;
         }
         let dispatchMeta: FactoryDeliveryLoopDispatchResult | undefined;
+        let interruptSucceeded = false;
+        let disarmSucceeded = false;
+        let dispatchSucceeded = false;
+        let transitionSucceeded = false;
+        let issuePortError: unknown;
+
         if (ports) {
-          // Mid-run cancellation and terminal worktree cleanup execute before
-          // persisting cleared liveTask or owningThreadId.
-          if (planned.cancelTask) {
-            const cancelInput: FactoryDeliveryLoopCancelTaskInput = {
-              projectKey: input.projectKey,
-              issueId: issue.id,
-              issueKey: issue.key,
-              ...(issue.source ? { source: issue.source } : {}),
-              taskId: planned.cancelTask.taskId,
-              role: planned.cancelTask.role,
-              category: planned.cancelTask.category,
-              reason: planned.cancelTask.reason,
-              cleanupWorktree: planned.cancelTask.cleanupWorktree,
-              ...(planned.cancelTask.owningThreadId ? { owningThreadId: planned.cancelTask.owningThreadId } : {}),
-              ...(issue.owningWorktreePath ? { owningWorktreePath: issue.owningWorktreePath } : {}),
-            };
-            if (ports.cancelTask) {
-              await ports.cancelTask(cancelInput);
-            } else {
+          try {
+            // Mid-run cancellation and terminal worktree cleanup execute before
+            // persisting cleared liveTask or owningThreadId.
+            if (planned.cancelTask) {
+              const cancelInput: FactoryDeliveryLoopCancelTaskInput = {
+                projectKey: input.projectKey,
+                issueId: issue.id,
+                issueKey: issue.key,
+                ...(issue.source ? { source: issue.source } : {}),
+                taskId: planned.cancelTask.taskId,
+                role: planned.cancelTask.role,
+                category: planned.cancelTask.category,
+                reason: planned.cancelTask.reason,
+                cleanupWorktree: planned.cancelTask.cleanupWorktree,
+                ...(planned.cancelTask.owningThreadId ? { owningThreadId: planned.cancelTask.owningThreadId } : {}),
+                ...(issue.owningWorktreePath ? { owningWorktreePath: issue.owningWorktreePath } : {}),
+              };
               if (ports.interruptTask) {
                 await ports.interruptTask(cancelInput);
-              }
-              if (cancelInput.cleanupWorktree && cancelInput.owningThreadId && ports.cleanupWorktree) {
+                interruptSucceeded = true;
+                if (cancelInput.cleanupWorktree && cancelInput.owningThreadId && ports.cleanupWorktree) {
+                  await ports.cleanupWorktree({
+                    projectKey: input.projectKey,
+                    issueId: issue.id,
+                    issueKey: issue.key,
+                    ...(issue.source ? { source: issue.source } : {}),
+                    threadId: cancelInput.owningThreadId,
+                    ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
+                    reason: cancelInput.reason,
+                  });
+                }
+              } else if (ports.cancelTask) {
+                await ports.cancelTask(cancelInput);
+                interruptSucceeded = true;
+              } else if (cancelInput.cleanupWorktree && cancelInput.owningThreadId && ports.cleanupWorktree) {
                 await ports.cleanupWorktree({
                   projectKey: input.projectKey,
                   issueId: issue.id,
@@ -1139,72 +1168,134 @@ export function createFactoryDeliveryLoopRuntime(
                   reason: cancelInput.reason,
                 });
               }
+            } else if (planned.cleanupWorktreeThreadId && ports.cleanupWorktree) {
+              await ports.cleanupWorktree({
+                projectKey: input.projectKey,
+                issueId: issue.id,
+                issueKey: issue.key,
+                ...(issue.source ? { source: issue.source } : {}),
+                threadId: planned.cleanupWorktreeThreadId,
+                ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
+                reason: planned.reason,
+              });
             }
-          } else if (planned.cleanupWorktreeThreadId && ports.cleanupWorktree) {
-            await ports.cleanupWorktree({
-              projectKey: input.projectKey,
-              issueId: issue.id,
-              issueKey: issue.key,
-              ...(issue.source ? { source: issue.source } : {}),
-              threadId: planned.cleanupWorktreeThreadId,
-              ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
-              reason: planned.reason,
-            });
-          }
 
-          // Exact-head safety: always disarm auto-merge BEFORE dispatching any fix
-          // or persisting mutated state.
-          if (planned.disarmAutoMerge && issue.pr && ports.disarmAutoMerge) {
-            await ports.disarmAutoMerge({
-              projectKey: input.projectKey,
-              prNumber: issue.pr.number,
-              headOid: issue.pr.headOid,
-              reason: planned.autoMergeDisarmed?.reason ?? planned.reason,
-            });
-          }
-          if (planned.nextState !== planned.state && ports.transitionIssueState) {
-            await ports.transitionIssueState({
-              projectKey: input.projectKey,
-              issueId: issue.id,
-              issueKey: issue.key,
-              ...(issue.source ? { source: issue.source } : {}),
-              ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-              ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
-              previousState: planned.state,
-              nextState: planned.nextState,
-              reason: planned.reason,
-            });
-          }
-          if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
-            await ports.armAutoMerge({
-              projectKey: input.projectKey,
-              prNumber: issue.pr.number,
-              headOid: issue.pr.headOid,
-            });
-          } else if (
-            planned.action === "escalate"
-            && planned.notifyEscalation !== false
-            && ports.postEscalationComment
-          ) {
-            await ports.postEscalationComment({
-              projectKey: input.projectKey,
-              issueId: issue.id,
-              issueKey: issue.key,
-              ...(issue.source ? { source: issue.source } : {}),
-              ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-              reason: planned.reason,
-            });
-          } else if (planned.action.startsWith("dispatch_") && ports.dispatchTask) {
-            const result = await ports.dispatchTask({
-              projectKey: input.projectKey,
-              action: planned,
-              issue,
-            });
-            if (result && typeof result === "object") {
-              dispatchMeta = result;
+            // Exact-head safety: always disarm auto-merge BEFORE dispatching any fix
+            // or persisting mutated state.
+            if (planned.disarmAutoMerge && issue.pr && ports.disarmAutoMerge) {
+              await ports.disarmAutoMerge({
+                projectKey: input.projectKey,
+                prNumber: issue.pr.number,
+                headOid: issue.pr.headOid,
+                reason: planned.autoMergeDisarmed?.reason ?? planned.reason,
+              });
+              disarmSucceeded = true;
+            }
+
+            const isDispatchAction = planned.action.startsWith("dispatch_") && !planned.deferredByTickCap;
+            if (isDispatchAction && ports.dispatchTask) {
+              // Dispatch BEFORE transitioning tracker state so a busy owning thread
+              // or provider error never pollutes Linear state without a running turn.
+              const result = await ports.dispatchTask({
+                projectKey: input.projectKey,
+                action: planned,
+                issue,
+              });
+              if (result && typeof result === "object") {
+                dispatchMeta = result;
+              }
+              dispatchSucceeded = true;
+            }
+
+            if (planned.nextState !== planned.state && ports.transitionIssueState) {
+              await ports.transitionIssueState({
+                projectKey: input.projectKey,
+                issueId: issue.id,
+                issueKey: issue.key,
+                ...(issue.source ? { source: issue.source } : {}),
+                ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
+                previousState: planned.state,
+                nextState: planned.nextState,
+                reason: planned.reason,
+              });
+              transitionSucceeded = true;
+            }
+
+            if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
+              await ports.armAutoMerge({
+                projectKey: input.projectKey,
+                prNumber: issue.pr.number,
+                headOid: issue.pr.headOid,
+              });
+            } else if (
+              planned.action === "escalate"
+              && planned.notifyEscalation !== false
+              && ports.postEscalationComment
+            ) {
+              await ports.postEscalationComment({
+                projectKey: input.projectKey,
+                issueId: issue.id,
+                issueKey: issue.key,
+                ...(issue.source ? { source: issue.source } : {}),
+                ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                reason: planned.reason,
+              });
+            }
+          } catch (error) {
+            issuePortError = error;
+            if (firstPortError === undefined) {
+              firstPortError = error;
             }
           }
         }
+
+        if (issuePortError !== undefined) {
+          // Persist crash-safe partial progress for this issue without starving
+          // independent issues later in the tick:
+          // 1. If dispatchTask already launched a turn before transitionIssueState failed,
+          //    persist liveTask + owningThreadId so the next tick never double-dispatches.
+          // 2. If interruptTask already stopped a turn before cleanupWorktree/escalation failed,
+          //    persist cleared liveTask + lastClassifiedTaskId while preserving owningThreadId
+          //    for cleanup retry so the next tick never charges our own interrupt as infra.
+          if (dispatchSucceeded) {
+            const nextDispatchSeq = !planned.deferredByTickCap && liveTaskSpecForAction(planned.action)
+              ? ++dispatchRunSeq
+              : 0;
+            const partialPlan: FactoryDeliveryLoopPlannedAction = {
+              ...planned,
+              nextState: transitionSucceeded ? planned.nextState : issue.state,
+              disarmAutoMerge: disarmSucceeded ? planned.disarmAutoMerge : false,
+              ...(disarmSucceeded && planned.autoMergeDisarmed
+                ? { autoMergeDisarmed: planned.autoMergeDisarmed }
+                : { autoMergeDisarmed: undefined }),
+            };
+            const applied = applyPlannedActionToIssue(issue, partialPlan, evaluatedAt, dispatchMeta, nextDispatchSeq);
+            if (applied !== issue) mutatedIssues.push(applied);
+            appliedByIssueId.set(issue.id, applied);
+          } else if (interruptSucceeded && planned.cancelTask) {
+            const partialPlan: FactoryDeliveryLoopPlannedAction = {
+              ...planned,
+              nextState: transitionSucceeded ? planned.nextState : issue.state,
+              disarmAutoMerge: disarmSucceeded ? planned.disarmAutoMerge : false,
+              ...(disarmSucceeded && planned.autoMergeDisarmed
+                ? { autoMergeDisarmed: planned.autoMergeDisarmed }
+                : { autoMergeDisarmed: undefined }),
+              cancelTask: {
+                ...planned.cancelTask,
+                cleanupWorktree: false,
+              },
+              cleanupWorktreeThreadId: undefined,
+            };
+            const applied = applyPlannedActionToIssue(issue, partialPlan, evaluatedAt);
+            if (applied !== issue) mutatedIssues.push(applied);
+            appliedByIssueId.set(issue.id, applied);
+          } else {
+            appliedByIssueId.set(issue.id, issue);
+          }
+          continue;
+        }
+
         const nextDispatchSeq = !planned.deferredByTickCap && liveTaskSpecForAction(planned.action)
           ? ++dispatchRunSeq
           : 0;
@@ -1214,7 +1305,7 @@ export function createFactoryDeliveryLoopRuntime(
         if (changed) mutatedIssues.push(applied);
         appliedByIssueId.set(issue.id, applied);
       }
-      portsCompletedCleanly = true;
+      portsCompletedCleanly = firstPortError === undefined;
     } finally {
       if (mutatedIssues.length > 0) {
         // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
@@ -1223,6 +1314,10 @@ export function createFactoryDeliveryLoopRuntime(
       if (portsCompletedCleanly && hydratedFromSync && fullLinearSync && syncWarnings.length === 0) {
         store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
       }
+    }
+
+    if (firstPortError !== undefined) {
+      throw firstPortError;
     }
 
     const updatedIssues = currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
@@ -1425,9 +1520,14 @@ export function createFactoryDeliveryLoopRuntime(
       case "upsert_local_item": {
         const existingList = store.listIssues(cmd.projectKey);
         const existing = existingList.find((entry) => entry.id === cmd.item.id);
+        if (existing && !isLocalDeliveryLoopIssue(existing)) {
+          throw new Error(
+            `Factory delivery loop item '${cmd.item.id}' belongs to an external tracker (${existing.source ?? "linear"}) and cannot be mutated as a local work item.`,
+          );
+        }
         const defaultKey = cmd.item.key
           ?? existing?.key
-          ?? `LOCAL-${cmd.item.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toUpperCase() || "ITEM"}`;
+          ?? `LOCAL-${shortStableHash(cmd.item.id)}`;
         const upserted: FactoryDeliveryLoopIssueInput = {
           ...(existing ?? {
             labels: [],
@@ -1478,6 +1578,11 @@ export function createFactoryDeliveryLoopRuntime(
         const existing = existingList.find((entry) => entry.id === cmd.issueId);
         if (!existing) {
           throw new Error(`Factory delivery loop item '${cmd.issueId}' was not found for project '${cmd.projectKey}'.`);
+        }
+        if (!isLocalDeliveryLoopIssue(existing)) {
+          throw new Error(
+            `Factory delivery loop item '${cmd.issueId}' belongs to an external tracker (${existing.source ?? "linear"}) and cannot be transitioned as a local work item.`,
+          );
         }
         const updated: FactoryDeliveryLoopIssueInput = {
           ...existing,

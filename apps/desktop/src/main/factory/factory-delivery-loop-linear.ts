@@ -31,6 +31,8 @@ export interface HydratedLinearIssue {
   branchName?: string;
   updatedAt: number;
   blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
+  /** False when relation hydration failed or was deferred for this issue on this sync. */
+  relationsHydrated?: boolean;
 }
 
 export interface FactoryDeliveryLoopLinearSessionProvider {
@@ -80,6 +82,13 @@ export interface FactoryDeliveryLoopLinearClient {
     body: string;
     signal: AbortSignal;
   }): Promise<void>;
+}
+
+const TRANSIENT_LINEAR_ERROR_RE = /\b(?:401|403|408|429|500|502|503|504|rate[\s-]?limit|too\s+many\s+requests|timeout|timed\s*out|etimedout|econnreset|econnrefused|unauthorized|forbidden)\b/i;
+
+function isTransientLinearError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return TRANSIENT_LINEAR_ERROR_RE.test(message);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -645,33 +654,44 @@ export function createFactoryDeliveryLoopLinearClient(
     signal: AbortSignal,
     warnings: string[],
   ): Promise<void> {
-    const uniqueKeys: FactoryDeliveryLoopBlockingIssueRef[] = [];
+    const uncachedKeys: FactoryDeliveryLoopBlockingIssueRef[] = [];
     const seen = new Set<string>();
+    const currentNow = now();
     for (const ref of unresolvedRefs) {
       const lower = ref.key.toLowerCase();
       if (seen.has(lower) || byId.has(ref.id) || byKeyLower.has(lower)) continue;
       seen.add(lower);
-      uniqueKeys.push(ref);
-      if (uniqueKeys.length >= MAX_EXTERNAL_BLOCKER_LOOKUPS) break;
+      // Always serve cache hits for all external blockers without counting them
+      // against the per-sync network RPC cap so multi-tick hydration converges.
+      const cached = externalBlockerStateCache.get(lower);
+      if (cached && currentNow - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
+        byId.set(cached.id, cached);
+        byKeyLower.set(lower, cached);
+        continue;
+      }
+      uncachedKeys.push(ref);
+    }
+
+    const batch = uncachedKeys.slice(0, MAX_EXTERNAL_BLOCKER_LOOKUPS);
+    const deferredCount = uncachedKeys.length - batch.length;
+    if (deferredCount > 0) {
+      warnings.push(
+        `Linear external blocker lookup deferred for ${deferredCount} remaining blocker(s); retrying on next sync.`,
+      );
     }
 
     let usePlainGetFallback = false;
-    for (const ref of uniqueKeys) {
+    for (const ref of batch) {
       if (signal.aborted) {
         const abortError = new Error("Factory delivery loop Linear blocker state hydration aborted.");
         abortError.name = "AbortError";
         throw abortError;
       }
       const lower = ref.key.toLowerCase();
-      const cached = externalBlockerStateCache.get(lower);
-      if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
-        byId.set(cached.id, cached);
-        byKeyLower.set(lower, cached);
-        continue;
-      }
 
       let detailRec: Record<string, unknown> | undefined;
       let lastError: unknown;
+      let skipPlainFallback = false;
       if (!usePlainGetFallback) {
         try {
           const raw = extractMcpToolJson(await session.callTool(getIssueTool, {
@@ -689,11 +709,15 @@ export function createFactoryDeliveryLoopLinearClient(
           }
         } catch (error) {
           lastError = error;
-          usePlainGetFallback = true;
+          if (isTransientLinearError(error)) {
+            skipPlainFallback = true;
+          } else {
+            usePlainGetFallback = true;
+          }
         }
       }
 
-      if (!detailRec) {
+      if (!detailRec && !skipPlainFallback) {
         try {
           const raw = extractMcpToolJson(await session.callTool(getIssueTool, { id: ref.key }));
           detailRec = asRecord(raw);
@@ -793,11 +817,45 @@ export function createFactoryDeliveryLoopLinearClient(
           activeCandidates.push(i);
         }
       }
-      const candidateIndices = [...activeCandidates, ...secondaryCandidates]
-        .slice(0, MAX_RELATION_HYDRATION_ISSUES);
+      const allCandidateIndices = [...activeCandidates, ...secondaryCandidates];
+      const uncachedCandidateIndices: number[] = [];
+      const currentNow = now();
+
+      // Serve warm relationCache hits for ALL non-terminal issues first without
+      // consuming the per-sync RPC cap so large teams converge across ticks.
+      for (const idx of allCandidateIndices) {
+        const issue = hydrated[idx]!;
+        const cached = relationCache.get(issue.id);
+        if (
+          cached
+          && cached.updatedAt === issue.updatedAt
+          && currentNow - cached.fetchedAt < STATUS_CACHE_TTL_MS
+        ) {
+          entriesByIssueIdx.set(idx, cached.entries);
+        } else {
+          uncachedCandidateIndices.push(idx);
+        }
+      }
+
+      const batchIndices = uncachedCandidateIndices.slice(0, MAX_RELATION_HYDRATION_ISSUES);
+      const deferredIndices = uncachedCandidateIndices.slice(MAX_RELATION_HYDRATION_ISSUES);
+      if (deferredIndices.length > 0) {
+        for (const idx of deferredIndices) {
+          const issue = hydrated[idx]!;
+          const staleCached = relationCache.get(issue.id);
+          if (staleCached) {
+            entriesByIssueIdx.set(idx, staleCached.entries);
+          } else {
+            hydrated[idx] = { ...issue, relationsHydrated: false };
+          }
+        }
+        warnings.push(
+          `Linear relation hydration deferred for ${deferredIndices.length} remaining issue(s); retrying on next sync.`,
+        );
+      }
 
       let useIncludeRelationsFallback = false;
-      for (const idx of candidateIndices) {
+      for (const idx of batchIndices) {
         if (signal.aborted) {
           const abortError = new Error("Factory delivery loop Linear relation hydration aborted.");
           abortError.name = "AbortError";
@@ -805,17 +863,10 @@ export function createFactoryDeliveryLoopLinearClient(
         }
         const issue = hydrated[idx]!;
         const cached = relationCache.get(issue.id);
-        if (
-          cached
-          && cached.updatedAt === issue.updatedAt
-          && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS
-        ) {
-          entriesByIssueIdx.set(idx, cached.entries);
-          continue;
-        }
 
         let detailRec: Record<string, unknown> | undefined;
         let lastError: unknown;
+        let skipIncludeFallback = false;
         if (!useIncludeRelationsFallback) {
           try {
             const rawDetail = extractMcpToolJson(
@@ -830,11 +881,16 @@ export function createFactoryDeliveryLoopLinearClient(
             }
           } catch (error) {
             lastError = error;
-            useIncludeRelationsFallback = true;
+            if (isTransientLinearError(error)) {
+              // Do not amplify 429/5xx rate-limit/network failures with an immediate heavy retry.
+              skipIncludeFallback = true;
+            } else {
+              useIncludeRelationsFallback = true;
+            }
           }
         }
 
-        if (!detailRec) {
+        if (!detailRec && !skipIncludeFallback) {
           try {
             const rawDetail = extractMcpToolJson(
               await session.callTool(getIssueTool, { id: issue.key, includeRelations: true }),
@@ -853,6 +909,8 @@ export function createFactoryDeliveryLoopLinearClient(
           // with [] and emit a sync warning so live mode pauses dispatch.
           if (cached) {
             entriesByIssueIdx.set(idx, cached.entries);
+          } else {
+            hydrated[idx] = { ...issue, relationsHydrated: false };
           }
           const detail = lastError instanceof Error
             ? lastError.message

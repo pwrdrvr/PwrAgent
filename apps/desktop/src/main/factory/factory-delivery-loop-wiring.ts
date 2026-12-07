@@ -42,30 +42,42 @@ export function projectDirFromKey(projectKey: string): string | undefined {
   return dir.length > 0 ? dir : undefined;
 }
 
+function shortStableHash(value: string): string {
+  // Deterministic 32-bit FNV-1a hash formatted as 8 uppercase hex chars so
+  // IDs sharing a common prefix (e.g. "todo-abc-1" vs "todo-abc-2") never collide.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).toUpperCase().padStart(8, "0");
+}
+
 export function hydrateLocalTodosAsDeliveryLoopItems(input: {
   projectKey: string;
   todos: readonly ThreadTodo[];
   persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
 }): HydratedLocalWorkItem[] {
-  const trackedTodoIds = new Set<string>();
+  const trackedByTodoId = new Map<string, FactoryDeliveryLoopIssueInput>();
   for (const persisted of input.persistedIssues) {
     if (persisted.source !== "local_todo") continue;
-    if (persisted.sourceTodoId) trackedTodoIds.add(persisted.sourceTodoId);
-    if (persisted.id.startsWith("local-todo:")) {
-      trackedTodoIds.add(persisted.id.slice("local-todo:".length));
-    }
+    const todoId = persisted.sourceTodoId
+      ?? (persisted.id.startsWith("local-todo:") ? persisted.id.slice("local-todo:".length) : undefined);
+    if (todoId) trackedByTodoId.set(todoId, persisted);
   }
 
+  const seenTodoIds = new Set<string>();
   const items: HydratedLocalWorkItem[] = [];
   for (const card of input.todos) {
+    seenTodoIds.add(card.id);
     if (card.action?.type === "merge_pull_request") continue;
     const cardProject = card.targetProject ?? card.sourceProject;
     if (cardProject?.key !== input.projectKey) continue;
 
-    const tracked = trackedTodoIds.has(card.id);
+    const trackedPersisted = trackedByTodoId.get(card.id);
     const eligibleOpen = (card.status === undefined || card.status === "open")
       && card.action?.type === "start_thread";
-    if (!eligibleOpen && !tracked) continue;
+    if (!eligibleOpen && !trackedPersisted) continue;
 
     let state: FactoryDeliveryLoopState = "backlog";
     let forceStateOverride = false;
@@ -78,13 +90,17 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
     }
 
     const blockingItems = threadTodoBlockingItems(card);
-    const blockedBy = blockingItems.map((prereq, idx) => ({
+    const prereqBlockers = blockingItems.map((prereq, idx) => ({
       id: `todo-prereq:${card.id}:${prereq.id}`,
       key: `PREREQ-${idx + 1}`,
       state: "todo" as const,
     }));
+    const preservedExternalBlockers = (trackedPersisted?.blockedBy ?? []).filter(
+      (ref) => !ref.id.startsWith("todo-prereq:"),
+    );
+    const blockedBy = [...prereqBlockers, ...preservedExternalBlockers];
 
-    const keySuffix = card.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase() || "ITEM";
+    const key = trackedPersisted?.key ?? `TODO-${shortStableHash(card.id)}`;
     const description = card.action?.type === "start_thread"
       ? card.action.prompt
       : card.detail;
@@ -94,7 +110,7 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
 
     items.push({
       id: `local-todo:${card.id}`,
-      key: `TODO-${keySuffix}`,
+      key,
       title: card.title,
       ...(description?.trim() ? { description: description.trim().slice(0, 16_384) } : {}),
       source: "local_todo",
@@ -102,10 +118,35 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
       ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
       state,
       forceStateOverride,
-      labels: [],
+      labels: trackedPersisted?.labels ?? [],
       updatedAt: card.updatedAt ?? card.createdAt,
       blockedBy,
       preflightStatus: "skipped",
+    });
+  }
+
+  // If a previously tracked local_todo card was deleted from ThreadTodo storage,
+  // transition it to canceled so any running turn is interrupted and its worktree cleaned up.
+  for (const [todoId, persisted] of trackedByTodoId) {
+    if (seenTodoIds.has(todoId)) continue;
+    if (persisted.state === "done" || persisted.state === "canceled" || persisted.state === "duplicate") {
+      continue;
+    }
+    items.push({
+      id: persisted.id,
+      key: persisted.key,
+      title: persisted.title,
+      ...(persisted.description ? { description: persisted.description } : {}),
+      source: "local_todo",
+      sourceTodoId: todoId,
+      ...(persisted.sourceThreadUrl ? { sourceThreadUrl: persisted.sourceThreadUrl } : {}),
+      state: "canceled",
+      forceStateOverride: true,
+      labels: persisted.labels,
+      ...(persisted.branchName ? { branchName: persisted.branchName } : {}),
+      updatedAt: persisted.updatedAt,
+      blockedBy: persisted.blockedBy,
+      preflightStatus: persisted.preflightStatus,
     });
   }
 
@@ -360,11 +401,42 @@ export function observeThreadAsDeliveryLoopTaskStatus(
   response: AppServerReadThreadResponse,
 ): ObservedDeliveryLoopTaskStatus {
   const status = response.threadStatus ?? response.replay.threadStatus ?? "unknown";
-  if (status === "active") {
+  if (status === "active" || response.pendingRequest) {
     return { taskId, status: "running" };
   }
-  const lastAssistant = response.replay.lastAssistantMessage?.trim();
-  if (!lastAssistant) {
+
+  // On reused owning threads, replay.lastAssistantMessage still holds the prior
+  // turn's reply until the current turn produces a new assistant message. Check
+  // the transcript tail so a failed/empty follow-up turn is never misclassified
+  // as a successful completion using a previous turn's output.
+  let latestAssistantForCurrentTurn: string | undefined;
+  const messages = response.replay.messages;
+  if (messages.length > 0) {
+    const tailMessage = messages[messages.length - 1]!;
+    if (tailMessage.role === "assistant") {
+      latestAssistantForCurrentTurn = tailMessage.text.trim() || response.replay.lastAssistantMessage?.trim();
+    } else {
+      latestAssistantForCurrentTurn = undefined;
+    }
+  } else {
+    let tailMessageEntry: { role: "user" | "assistant"; text: string } | undefined;
+    for (let i = response.replay.entries.length - 1; i >= 0; i -= 1) {
+      const entry = response.replay.entries[i];
+      if (entry?.type === "message") {
+        tailMessageEntry = entry;
+        break;
+      }
+    }
+    if (tailMessageEntry) {
+      latestAssistantForCurrentTurn = tailMessageEntry.role === "assistant"
+        ? (tailMessageEntry.text.trim() || response.replay.lastAssistantMessage?.trim())
+        : undefined;
+    } else {
+      latestAssistantForCurrentTurn = response.replay.lastAssistantMessage?.trim();
+    }
+  }
+
+  if (!latestAssistantForCurrentTurn) {
     if (status === "unknown") {
       return { taskId, status: "running" };
     }
@@ -375,11 +447,11 @@ export function observeThreadAsDeliveryLoopTaskStatus(
       madeProgress: false,
     };
   }
-  const verdict = parseAssistantReviewerVerdict(lastAssistant);
+  const verdict = parseAssistantReviewerVerdict(latestAssistantForCurrentTurn);
   return {
     taskId,
     status: "completed",
-    output: verdict ?? { summary: lastAssistant.slice(0, 1000) },
+    output: verdict ?? { summary: latestAssistantForCurrentTurn.slice(0, 1000) },
   };
 }
 
@@ -580,7 +652,19 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           if (observed) taskStatuses.set(liveTask.taskId, observed);
         } catch (error) {
           if (input.signal.aborted) throw error;
-          warnings.push(`Task status check failed for ${liveTask.taskId}: ${error instanceof Error ? error.message : String(error)}`);
+          if (isMissingOrArchivedThreadError(error)) {
+            // A deleted or archived live thread is definitively no longer running;
+            // mark the task failed so reconciliation clears the fence and recovers
+            // instead of permanently failing closed for the entire project.
+            taskStatuses.set(liveTask.taskId, {
+              taskId: liveTask.taskId,
+              status: "failed",
+              failureReason: error instanceof Error ? error.message : "Agent thread is no longer available.",
+              madeProgress: false,
+            });
+          } else {
+            warnings.push(`Task status check failed for ${liveTask.taskId}: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
       }
     }
@@ -611,17 +695,25 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     },
     interruptTask: async ({ projectKey, taskId, reason }) => {
       if (deps.interruptThread) {
-        await deps.interruptThread({ projectKey, threadId: taskId, reason });
+        try {
+          await deps.interruptThread({ projectKey, threadId: taskId, reason });
+        } catch (error) {
+          if (!isMissingOrArchivedThreadError(error)) throw error;
+        }
       }
     },
     cleanupWorktree: async ({ projectKey, threadId, worktreePath, reason }) => {
       if (deps.cleanupThreadWorktree) {
-        await deps.cleanupThreadWorktree({
-          projectKey,
-          threadId,
-          ...(worktreePath ? { worktreePath } : {}),
-          reason,
-        });
+        try {
+          await deps.cleanupThreadWorktree({
+            projectKey,
+            threadId,
+            ...(worktreePath ? { worktreePath } : {}),
+            reason,
+          });
+        } catch (error) {
+          if (!isMissingOrArchivedThreadError(error)) throw error;
+        }
       }
     },
     cancelTask: async ({
@@ -633,15 +725,23 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       owningWorktreePath,
     }) => {
       if (deps.interruptThread) {
-        await deps.interruptThread({ projectKey, threadId: taskId, reason });
+        try {
+          await deps.interruptThread({ projectKey, threadId: taskId, reason });
+        } catch (error) {
+          if (!isMissingOrArchivedThreadError(error)) throw error;
+        }
       }
       if (cleanupWorktree && owningThreadId && deps.cleanupThreadWorktree) {
-        await deps.cleanupThreadWorktree({
-          projectKey,
-          threadId: owningThreadId,
-          ...(owningWorktreePath ? { worktreePath: owningWorktreePath } : {}),
-          reason,
-        });
+        try {
+          await deps.cleanupThreadWorktree({
+            projectKey,
+            threadId: owningThreadId,
+            ...(owningWorktreePath ? { worktreePath: owningWorktreePath } : {}),
+            reason,
+          });
+        } catch (error) {
+          if (!isMissingOrArchivedThreadError(error)) throw error;
+        }
       }
     },
     transitionIssueState: async ({

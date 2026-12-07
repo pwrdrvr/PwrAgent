@@ -1360,4 +1360,270 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     });
     expect(startThread).toHaveBeenCalledTimes(2);
   });
+
+  it("observes reused threads without leaking prior-turn assistant messages and recovers missing running threads without deadlocking sync", async () => {
+    // 1. Reused thread whose latest turn ended without an assistant reply must report failed (not completed from Turn 1).
+    const staleTailObserved = observeThreadAsDeliveryLoopTaskStatus("wt-reused", {
+      backend: "codex",
+      fetchedAt: 2000,
+      threadId: "wt-reused",
+      threadStatus: "idle",
+      replay: {
+        entries: [],
+        messages: [
+          { id: "m1", role: "user", text: "Implement PWR-1" },
+          { id: "m2", role: "assistant", text: "Done in Turn 1." },
+          { id: "m3", role: "user", text: "Fix CI in Turn 2" },
+        ],
+        lastAssistantMessage: "Done in Turn 1.",
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse);
+    expect(staleTailObserved.status).toBe("failed");
+
+    // 2. Thread with an active pending approval/input request stays running even if threadStatus is idle.
+    const pendingObserved = observeThreadAsDeliveryLoopTaskStatus("wt-reused", {
+      backend: "codex",
+      fetchedAt: 2000,
+      threadId: "wt-reused",
+      threadStatus: "idle",
+      pendingRequest: { kind: "approval" } as unknown as AppServerReadThreadResponse["pendingRequest"],
+      replay: {
+        entries: [],
+        messages: [{ id: "m1", role: "assistant", text: "Waiting on approval" }],
+        lastAssistantMessage: "Waiting on approval",
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse);
+    expect(pendingObserved.status).toBe("running");
+
+    // 3. Deleted running thread recovers as failed task instead of emitting a permanent project-wedging warning;
+    // missing-thread errors in interrupt/cleanup ports are idempotent.
+    const projectKey = "directory:/example/deleted-thread";
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      dispatchThread: async () => ({ threadId: "new-wt" }),
+      interruptThread: async () => {
+        throw new Error("Codex thread not found");
+      },
+      cleanupThreadWorktree: async () => {
+        throw new Error("Thread was archived");
+      },
+      readTaskStatus: async () => {
+        throw new Error("Codex thread not found: deleted-thread-1");
+      },
+      now: () => 5000,
+    });
+    const persisted: FactoryDeliveryLoopIssueInput = {
+      id: "brief-1",
+      key: "LOCAL-1",
+      title: "Deleted running thread",
+      source: "local_brief",
+      state: "in_progress",
+      labels: [],
+      updatedAt: 1000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      owningThreadId: "deleted-thread-1",
+      liveTask: {
+        taskId: "deleted-thread-1",
+        runId: "deleted-thread-1@1000#1",
+        role: "builder",
+        category: "implement",
+        startedAt: 1000,
+        lastUpdatedAt: 1000,
+        status: "running",
+      },
+      attempts: createEmptyDeliveryLoopAttempts(),
+    };
+
+    const synced = await wiring.syncProjectIssues({
+      projectKey,
+      config: { ...defaultFactoryDeliveryLoopConfig(projectKey), enrolled: true, mode: "live" },
+      persistedIssues: [persisted],
+      signal: new AbortController().signal,
+    });
+    expect(synced.warnings).toEqual([]);
+    expect(synced.issues[0]?.liveTask).toBeUndefined();
+    expect(synced.issues[0]?.lastCompletedTask?.status).toBe("failed");
+
+    await expect(wiring.ports.interruptTask!({
+      projectKey,
+      issueId: "brief-1",
+      issueKey: "LOCAL-1",
+      taskId: "deleted-thread-1",
+      role: "builder",
+      category: "implement",
+      reason: "Canceled",
+      cleanupWorktree: false,
+    })).resolves.toBeUndefined();
+    await expect(wiring.ports.cleanupWorktree!({
+      projectKey,
+      issueId: "brief-1",
+      issueKey: "LOCAL-1",
+      threadId: "deleted-thread-1",
+      reason: "Canceled",
+    })).resolves.toBeUndefined();
+
+    // 4. Local ThreadTodo hydration generates collision-free keys for shared prefixes, preserves
+    // cross-item blockers, and cancels tracked local_todo items when their underlying todo is deleted.
+    const hydratedTodos = hydrateLocalTodosAsDeliveryLoopItems({
+      projectKey,
+      todos: [
+        {
+          id: "todo-shared-prefix-1",
+          backend: "codex",
+          threadId: "t-1",
+          kind: "handoff",
+          title: "Task 1",
+          status: "open",
+          createdAt: 1000,
+          updatedAt: 1000,
+          sourceProject: { key: projectKey, label: "repo", path: "/example/deleted-thread" },
+          action: { type: "start_thread", prompt: "Do 1", workMode: "worktree" },
+        },
+        {
+          id: "todo-shared-prefix-2",
+          backend: "codex",
+          threadId: "t-1",
+          kind: "handoff",
+          title: "Task 2",
+          status: "open",
+          createdAt: 1000,
+          updatedAt: 1000,
+          sourceProject: { key: projectKey, label: "repo", path: "/example/deleted-thread" },
+          action: { type: "start_thread", prompt: "Do 2", workMode: "worktree" },
+        },
+      ],
+      persistedIssues: [
+        {
+          id: "local-todo:todo-shared-prefix-1",
+          key: "TODO-KEEP0001",
+          title: "Task 1",
+          source: "local_todo",
+          sourceTodoId: "todo-shared-prefix-1",
+          state: "todo",
+          labels: [],
+          updatedAt: 1000,
+          blockedBy: [{ id: "brief-dep", key: "LOCAL-DEP", state: "in_progress" }],
+          preflightStatus: "skipped",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+        {
+          id: "local-todo:todo-deleted-99",
+          key: "TODO-DEL00099",
+          title: "Deleted todo",
+          source: "local_todo",
+          sourceTodoId: "todo-deleted-99",
+          state: "in_progress",
+          labels: [],
+          updatedAt: 1000,
+          blockedBy: [],
+          preflightStatus: "skipped",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+      ],
+    });
+    const keys = hydratedTodos.map((item) => item.key);
+    expect(new Set(keys).size).toBe(3);
+    expect(hydratedTodos.find((i) => i.sourceTodoId === "todo-shared-prefix-1")?.blockedBy).toEqual([
+      { id: "brief-dep", key: "LOCAL-DEP", state: "in_progress" },
+    ]);
+    expect(hydratedTodos.find((i) => i.sourceTodoId === "todo-deleted-99")).toMatchObject({
+      state: "canceled",
+      forceStateOverride: true,
+    });
+  });
+
+  it("converges Linear relation and external-blocker hydration cleanly above 30 issues without failing open or amplifying 429 errors", async () => {
+    let clock = 1_790_000_000_000;
+    let getIssueCalls = 0;
+    const totalIssues = 45;
+    const extCount = 35;
+    const rawIssues = Array.from({ length: totalIssues }, (_, idx) => ({
+      id: `PWR-${idx + 1}`,
+      uuid: `uuid-${idx + 1}`,
+      title: `Issue ${idx + 1}`,
+      status: "Todo",
+      statusType: "unstarted",
+      updatedAt: "2026-12-06T20:00:00.000Z",
+    }));
+
+    const client = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [makeLinearConnection({ id: "lin-1" })],
+      openSession: async () => ({
+        listToolNames: async () => ["list_issues", "get_issue", "list_issue_statuses"],
+        callTool: async (name: string, args: Record<string, unknown>) => {
+          if (name === "list_issues") return mcpJson({ issues: rawIssues });
+          if (name === "get_issue") {
+            getIssueCalls += 1;
+            const idStr = String(args.id ?? "");
+            if (idStr.startsWith("EXT-")) {
+              return mcpJson({ id: idStr, uuid: `u-${idStr}`, status: "Done", statusType: "completed" });
+            }
+            const idx = Number(idStr.replace("PWR-", "")) - 1;
+            const blockedBy = idx < extCount
+              ? [{ id: `EXT-${idx + 1}`, title: `Ext ${idx + 1}` }]
+              : idx === 44
+                ? [{ id: "PWR-1", title: "Issue 1" }]
+                : [];
+            return mcpJson({ id: idStr, relations: { blocks: [], blockedBy } });
+          }
+          return mcpJson({ statuses: [{ id: "st-1", name: "Todo", type: "unstarted" }] });
+        },
+        close: () => undefined,
+      }),
+    }, { now: () => clock });
+
+    // Sync 1 caps uncached RPCs (30 relations + 30 external blockers = 60) and emits a fail-closed warning.
+    const sync1 = await client.fetchTeamSyncData!({ teamKey: "PWR", signal: new AbortController().signal });
+    expect(getIssueCalls).toBe(60);
+    expect(sync1.warnings?.some((w) => w.includes("deferred for 15 remaining issue"))).toBe(true);
+    expect(sync1.issues.find((i) => i.key === "PWR-45")?.relationsHydrated).toBe(false);
+
+    // Sync 2 serves cached items with 0 RPCs and hydrates ONLY the remaining 15 issues + 5 external blockers = 20 RPCs.
+    clock += 15_000;
+    const sync2 = await client.fetchTeamSyncData!({ teamKey: "PWR", signal: new AbortController().signal });
+    expect(getIssueCalls).toBe(totalIssues + extCount);
+    expect(sync2.warnings).toBeUndefined();
+    expect(sync2.issues.find((i) => i.key === "PWR-45")?.blockedBy).toEqual([
+      { id: "uuid-1", key: "PWR-1", state: "todo" },
+    ]);
+    expect(sync2.issues.find((i) => i.key === "PWR-35")?.blockedBy).toEqual([
+      { id: "u-EXT-35", key: "EXT-35", state: "done" },
+    ]);
+
+    // Sync 3 within TTL makes ZERO get_issue RPCs!
+    clock += 15_000;
+    const sync3 = await client.fetchTeamSyncData!({ teamKey: "PWR", signal: new AbortController().signal });
+    expect(sync3.warnings).toBeUndefined();
+    expect(getIssueCalls).toBe(totalIssues + extCount);
+
+    // Rate-limit 429 on `fields` query must NOT trigger a 2x immediate retry with `includeRelations: true`.
+    let rateLimitedCalls = 0;
+    const rateLimitedClient = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [makeLinearConnection({ id: "lin-rl" })],
+      openSession: async () => ({
+        listToolNames: async () => ["list_issues", "get_issue"],
+        callTool: async (name: string) => {
+          if (name === "list_issues") {
+            return mcpJson({
+              issues: [{ id: "PWR-1", uuid: "u-1", title: "One", status: "Todo", statusType: "unstarted", updatedAt: "2026-12-06T20:00:00.000Z" }],
+            });
+          }
+          rateLimitedCalls += 1;
+          throw new Error("HTTP 429 rate limit exceeded");
+        },
+        close: () => undefined,
+      }),
+    }, { now: () => clock });
+    const rlSync = await rateLimitedClient.fetchTeamSyncData!({ teamKey: "PWR", signal: new AbortController().signal });
+    expect(rateLimitedCalls).toBe(1);
+    expect(rlSync.warnings?.length).toBeGreaterThan(0);
+    expect(rlSync.issues[0]?.relationsHydrated).toBe(false);
+  });
 });
