@@ -1,3 +1,4 @@
+import { matchesMcpElicitationCompletion } from "@pwragent/shared/mcp-elicitation-purpose";
 import type {
   AppServerNotification,
   AppServerPendingRequestNotification,
@@ -17,7 +18,21 @@ export function isAutoCompactionActive(status: ThreadAutoCompactionStatus | unde
 }
 
 export type ThreadLiveLifecycleVersion = { revision: number; turnRevision: number };
+export type PendingRequestResolution =
+  | { requestId: string }
+  | { elicitationId: string; serverName?: string; requestId?: string };
+
+export function resolvesHydratedRequest(resolution: PendingRequestResolution, pending?: AppServerPendingRequestNotification): boolean {
+  if (!pending) return false;
+  if ("elicitationId" in resolution) {
+    return pending.method === "mcpServer/elicitation/request" && pending.params.mode === "url"
+      && matchesMcpElicitationCompletion(pending.params, resolution);
+  }
+  return resolution.requestId === pending.params.requestId;
+}
+
 export type ThreadHydrationAttempt = {
+  resolutions?: PendingRequestResolution[];
   requestVersion: number;
   lifecycle?: ThreadLiveLifecycleVersion;
 };

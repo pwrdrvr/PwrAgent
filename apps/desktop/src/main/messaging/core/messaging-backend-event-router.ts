@@ -626,10 +626,9 @@ export class MessagingBackendEventRouter {
     }
     const planUpdate = planEntryForBackendEvent(event, this.context.now());
     if (planUpdate) {
-      this.planArtifactsByTurnKey.set(
-        artifactTurnKey(event.backend, threadId, planUpdate.turn?.id ?? planUpdate.id),
-        planUpdate,
-      );
+      const key = artifactTurnKey(event.backend, threadId, planUpdate.turn?.id ?? planUpdate.id);
+      if (planUpdate.steps.length || planUpdate.explanation) this.planArtifactsByTurnKey.set(key, planUpdate);
+      else this.planArtifactsByTurnKey.delete(key);
     }
     const markdownFileArtifactSelection =
       this.markdownFileAttachmentSelector.selectFromBackendEvent(event);

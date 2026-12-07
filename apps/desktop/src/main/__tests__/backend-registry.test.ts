@@ -6761,6 +6761,87 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it("matches a managed reviewer URL completion at the child and resolves the parent card", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+    });
+    registryModules(registry).turnState.activateReview({
+      backend: "claude", parentBackend: "codex", parentThreadId: "parent", reviewThreadId: "child",
+      createdAt: 1, displayText: "Review", mode: "managed", task: "Review", turnId: "review-turn",
+    });
+    const owner = registry as unknown as {
+      handleServerRequest(backend: "claude", request: AppServerPendingRequestNotification): Promise<unknown>;
+      emit(event: AgentEvent): Promise<void>;
+    };
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => { events.push(event); });
+    try {
+      const answer = owner.handleServerRequest("claude", { method: "mcpServer/elicitation/request", params: {
+        threadId: "child", turnId: "review-turn", requestId: "r1", mode: "url", message: "Sign in",
+        serverName: "files", elicitationId: "link", url: "https://example.test/",
+      } });
+      // Keep a failed assertion from leaving the registry's cleanup rejection unobserved.
+      void answer.catch(() => {});
+      await waitForCondition(() => events.some(({ notification }) => notification.method === "mcpServer/elicitation/request"
+        && notification.params.threadId === "parent"));
+      await owner.emit({ backend: "codex", notification: { method: "mcpServer/elicitation/complete",
+        params: { threadId: "parent", serverName: "files", elicitationId: "link" } } });
+      expect(events.some(({ notification }) => notification.method === "serverRequest/resolved")).toBe(false);
+      const card = events.find(({ notification }) => notification.method === "mcpServer/elicitation/request");
+      expect(card?.notification.params).not.toHaveProperty("elicitationId");
+      await owner.emit({ backend: "claude", notification: { method: "mcpServer/elicitation/complete",
+        params: { threadId: "child", serverName: "files", elicitationId: "link" } } });
+      expect(events).toContainEqual({ backend: "codex", notification: { method: "serverRequest/resolved",
+        params: { threadId: "parent", turnId: "review-turn", requestId: "r1" } } });
+      await expect(answer).resolves.toEqual({ action: "accept" });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("resolves only the URL request owned by the completing Claude MCP server", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+    });
+    const owner = registry as unknown as {
+      handleServerRequest(backend: "claude", request: AppServerPendingRequestNotification): Promise<unknown>;
+      emit(event: AgentEvent): Promise<void>;
+    };
+    const requests: string[] = [];
+    const resolved: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "mcpServer/elicitation/request") requests.push(notification.params.requestId);
+      if (notification.method === "serverRequest/resolved") resolved.push(notification.params.requestId);
+    });
+    const ask = (serverName: string) => owner.handleServerRequest("claude", {
+      method: "mcpServer/elicitation/request", params: {
+        threadId: "thread", requestId: serverName, mode: "url", message: "Sign in",
+        serverName, elicitationId: "shared", url: "https://example.test/",
+      },
+    });
+    const complete = (serverName: string) => owner.emit({
+      backend: "claude", notification: {
+        method: "mcpServer/elicitation/complete", params: { threadId: "thread", serverName, elicitationId: "shared" },
+      },
+    });
+    try {
+      const alpha = ask("alpha");
+      void alpha.catch(() => {});
+      await waitForCondition(() => requests.length === 1);
+      const beta = ask("beta");
+      await waitForCondition(() => requests.length === 2);
+      await complete("beta");
+      await expect(beta).resolves.toEqual({ action: "accept" });
+      expect(resolved).toEqual(["beta"]);
+      expect(requests).toEqual(["alpha", "beta", "alpha"]);
+      await complete("alpha");
+      await expect(alpha).resolves.toEqual({ action: "accept" });
+      expect(resolved).toEqual(["beta", "alpha"]);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("does not auto-approve ACP permission requests when runtime mode is Default", async () => {
     const acpBackendId = "acp:qwen" as AcpBackendId;
     const registry = createDesktopBackendRegistry({

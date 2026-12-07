@@ -1,4 +1,4 @@
-import { deliverRendererAgentEvent, drainRendererAgentEvents } from "../renderer-agent-event-delivery";
+import { deliverRendererAgentEvent, drainRendererAgentEvents, startRendererPlanStream, stopRendererPlanStream } from "../renderer-agent-event-delivery";
 import { randomUUID } from "node:crypto";
 import type {
   ListBackgroundTerminalsRequest,
@@ -154,6 +154,7 @@ import {
   AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL,
   AGENT_APPLY_THREAD_MODEL_MIGRATION_CHANNEL,
   AGENT_EVENT_CHANNEL,
+  AGENT_PLAN_STREAM_CHANNEL,
   AGENT_FORK_THREAD_CHANNEL,
   AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL,
   AGENT_CHECK_THREAD_BRANCH_DRIFT_CHANNEL,
@@ -492,6 +493,13 @@ export function registerAgentIpcHandlers(): void {
   registerResearchIpcHandlers();
   registerDecisionsRailIpcHandlers();
 
+  ipcMain.removeHandler(AGENT_PLAN_STREAM_CHANNEL);
+  ipcMain.handle(AGENT_PLAN_STREAM_CHANNEL, (event, generation: string, active: boolean) => {
+    if (event.senderFrame === event.sender.mainFrame && typeof generation === "string" && generation.length <= 64) {
+      if (active === true) startRendererPlanStream(event.sender, generation);
+      else if (active === false) stopRendererPlanStream(event.sender, generation);
+    }
+  });
   ipcMain.removeHandler(BACKEND_LIST_CHANNEL);
   ipcMain.handle(
     BACKEND_LIST_CHANNEL,
@@ -1771,6 +1779,7 @@ export function disposeAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_CONTROL_THREAD_GOAL_CHANNEL);
   disposeResearchIpcHandlers();
   disposeDecisionsRailIpcHandlers();
+  ipcMain.removeHandler(AGENT_PLAN_STREAM_CHANNEL);
   ipcMain.removeHandler(BACKEND_LIST_CHANNEL);
   ipcMain.removeHandler(AGENT_LIST_PENDING_THREAD_STARTS_CHANNEL);
   ipcMain.removeHandler(AGENT_START_THREAD_CHANNEL);

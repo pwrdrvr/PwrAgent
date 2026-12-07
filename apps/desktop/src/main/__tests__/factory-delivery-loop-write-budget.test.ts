@@ -279,3 +279,78 @@ it("makes zero SQLite commits across scheduled synced dry-run and idle live time
     writes,
   });
 });
+
+it("commits once per changed local item command without writing unchanged default config", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-local-item-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: async () => undefined,
+    },
+    now: () => ++clock,
+  });
+
+  const projectKey = "directory:/example/local-item-budget";
+  const { writes } = await measureSqliteWrites(async () => {
+    // 1. First upsert on a project with no stored config writes ONLY the issue (1 commit, 0 config writes).
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: {
+        id: "local-brief-1",
+        key: "LOCAL-1",
+        title: "Track local brief",
+        source: "local_brief",
+        state: "backlog",
+      },
+    });
+    // 2. Identical repeat upsert writes nothing (0 commits).
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: {
+        id: "local-brief-1",
+        key: "LOCAL-1",
+        title: "Track local brief",
+        source: "local_brief",
+        state: "backlog",
+      },
+    });
+    // 3. State transition writes once (1 commit).
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "local-brief-1",
+      nextState: "todo",
+    });
+    // 4. Identical repeat transition writes nothing (0 commits).
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "local-brief-1",
+      nextState: "todo",
+    });
+  });
+
+  expect(store.readConfig(projectKey)).toBeUndefined();
+  expect(writes.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-local-item-commands",
+    note: "One commit each for local-item upsert and state transition; zero commits for unchanged repeats and zero unintended default config writes.",
+    writes,
+  });
+});

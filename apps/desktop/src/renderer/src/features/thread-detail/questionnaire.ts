@@ -2,12 +2,14 @@ import type {
   AppServerToolRequestUserInputNotification,
   AppServerToolRequestUserInputResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { questionnairePreview } from "@pwragent/shared/questionnaire-preview";
 
 export type PendingQuestionnaireOption = {
   key: string;
   label: string;
   description: string;
   recommended: boolean;
+  preview?: string;
 };
 
 export type PendingQuestionnaireQuestion = {
@@ -84,7 +86,9 @@ export function createQuestionnaireState(
           continue;
         }
 
+        const preview = questionnairePreview(option.preview);
         options.push({
+          ...(preview ? { preview } : {}),
           key: String.fromCharCode(65 + options.length),
           label,
           description: trimString(option.description),

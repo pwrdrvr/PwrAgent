@@ -1,3 +1,4 @@
+import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { ArchiveDisplayDemand } from "./archive-display-demand";
 import { matchesFactoryOrigin } from "../factory/factory-repository";
@@ -1385,7 +1386,7 @@ export class DesktopBackendRegistry {
     Map<string, NonNullable<AgentEvent["errorNoticeContext"]>>
   >();
   private readonly unsubscribers: Array<() => void> = [];
-  private readonly pendingServerRequests = new Map<string, PendingServerRequest>();
+  private readonly pendingServerRequests = new PendingServerRequests();
   /** Requests an answer is being applied to; a second answer is refused. */
   private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
@@ -19357,8 +19358,6 @@ export class DesktopBackendRegistry {
     key: string,
     pending: PendingServerRequest,
   ): Promise<SubmitServerRequestResponse> {
-    const answeredLatestRequest =
-      this.getPendingRequestForThread(params)?.params.requestId === params.requestId;
     const response = await this.withQuestionnaireAnswerImages(params, pending.notification);
 
     const recordedQuestionnaire =
@@ -19370,6 +19369,11 @@ export class DesktopBackendRegistry {
             response,
           })
         : false;
+    // A provider completion or cancellation may have consumed this card during validation.
+    if (this.pendingServerRequests.get(key) !== pending) {
+      throw new Error(`No pending server request found for ${params.requestId}`);
+    }
+    const answeredLatestRequest = this.pendingServerRequests.latestFor(params.backend, params.threadId) === pending;
     this.pendingServerRequests.delete(key);
     // Capture the request already hidden by this card before resolving the
     // provider call. Resolution can immediately create and publish a new
@@ -19507,16 +19511,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
   }): AppServerPendingRequestNotification | undefined {
-    let pendingRequest: AppServerPendingRequestNotification | undefined;
-    for (const pending of this.pendingServerRequests.values()) {
-      if (
-        pending.backend === params.backend
-        && pending.notification.params.threadId === params.threadId
-      ) {
-        pendingRequest = pending.notification;
-      }
-    }
-    return pendingRequest;
+    return this.pendingServerRequests.latestFor(params.backend, params.threadId)?.notification;
   }
 
   ensureDirectoryLaunchpad(
@@ -24432,6 +24427,10 @@ export class DesktopBackendRegistry {
           },
         } as AppServerPendingRequestNotification
       : request;
+    // Elicitation IDs belong to the child server. The parent card is resolved by request ID.
+    if (managedReview && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+      delete routedRequest.params.elicitationId;
+    }
     const routedBackend = managedReview?.parentBackend ?? backend;
     if (managedReview) {
       backendRegistryLog.info("managed review request routed to parent", {
@@ -24457,6 +24456,10 @@ export class DesktopBackendRegistry {
     let cancelElicitation: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
+        ...(managedReview ? { owner: {
+          backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
+          ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
+        } } : {}),
         backend: routedBackend,
         notification: routedRequest,
         resolve,
@@ -27653,26 +27656,15 @@ export class DesktopBackendRegistry {
         || (event.notification.method === "turn/completed"
           && readRecord(readRecord(event.notification.params)?.turn)?.status === "completed");
       const withdrawnForgeApprovals: AppServerPendingRequestNotification[] = [];
-      for (const [key, pending] of this.pendingServerRequests) {
-        const request = pending.notification;
-        const owner = pending.owner ?? { backend: pending.backend, threadId: request.params.threadId, turnId: request.params.turnId };
-        if (owner.backend !== event.backend
-          || owner.threadId !== event.notification.params.threadId
-          || owner.turnId !== completedTurnId
-          || request.method !== "mcpServer/elicitation/request") {
-          continue;
+      const withdrawn = this.pendingServerRequests.forEndedTurn(event.backend, event.notification.params.threadId, completedTurnId);
+      if (withdrawn) {
+        if (endedWithoutOperator) {
+          for (const key of withdrawn) {
+            const request = this.pendingServerRequests.get(key)!.notification;
+            if (String(request.params.requestId).startsWith(FORGE_TOOL_REQUEST_ID_PREFIX)) withdrawnForgeApprovals.push(request);
+          }
         }
-        if (endedWithoutOperator && String(request.params.requestId).startsWith(FORGE_TOOL_REQUEST_ID_PREFIX)) {
-          withdrawnForgeApprovals.push(request);
-        }
-        this.pendingServerRequests.delete(key);
-        pending.resolve({ action: "cancel", content: null, _meta: null });
-        await this.emit({ backend: pending.backend, notification: {
-          method: "serverRequest/resolved", params: {
-            threadId: request.params.threadId, turnId: request.params.turnId,
-            requestId: request.params.requestId,
-          },
-        } });
+        await this.settleMcpRequests(withdrawn, { action: "cancel", content: null, _meta: null });
       }
       delivery.withdrawnForgeApprovals = withdrawnForgeApprovals;
     }
@@ -28051,58 +28043,43 @@ export class DesktopBackendRegistry {
     });
   }
 
+  private async settleMcpRequests(keys: ReadonlySet<string>, response: SubmitServerRequestRequest["response"]): Promise<void> {
+    const resolved: PendingServerRequest[] = [];
+    const uncovered = new Map<string, PendingServerRequest>();
+    for (const key of keys) {
+      const pending = this.pendingServerRequests.get(key)!;
+      const threadId = pending.notification.params.threadId;
+      const wasVisible = this.pendingServerRequests.latestFor(pending.backend, threadId) === pending;
+      this.pendingServerRequests.delete(key);
+      if (wasVisible) {
+        const threadKey = buildThreadIdentityKey(pending.backend, threadId);
+        const remaining = this.pendingServerRequests.latestFor(pending.backend, threadId);
+        if (remaining) uncovered.set(threadKey, remaining);
+        else uncovered.delete(threadKey);
+      }
+      resolved.push(pending);
+    }
+    // Remove the whole batch before resolving any provider promises or notifying listeners.
+    for (const pending of resolved) pending.resolve(response);
+    for (const { backend, notification } of resolved) {
+      const { threadId, turnId, requestId } = notification.params;
+      await this.emit({ backend, notification: { method: "serverRequest/resolved", params: {
+        threadId, ...(turnId ? { turnId } : {}), requestId,
+      } } });
+    }
+    // A provider or listener may already have published a newer card.
+    for (const pending of uncovered.values()) {
+      if (this.pendingServerRequests.latestFor(pending.backend, pending.notification.params.threadId) === pending) {
+        await this.emit({ backend: pending.backend, notification: pending.notification });
+      }
+    }
+  }
+
   private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
     if (event.notification.method === "mcpServer/elicitation/complete") {
-      const { threadId, elicitationId, requestId } = event.notification.params;
-      const resolvedPending: Array<{ requestId: string; turnId?: string }> = [];
-      for (const [key, pending] of this.pendingServerRequests) {
-        if (
-          pending.backend !== event.backend
-          || pending.notification.method !== "mcpServer/elicitation/request"
-          || pending.notification.params.threadId !== threadId
-          || pending.notification.params.mode !== "url"
-        ) {
-          continue;
-        }
-        const matchesElicitation =
-          pending.notification.params.elicitationId === elicitationId
-          || (requestId !== undefined && pending.notification.params.requestId === requestId);
-        if (!matchesElicitation) {
-          continue;
-        }
-        this.pendingServerRequests.delete(key);
-        try {
-          getDesktopNotificationService().clearAttentionKey(key);
-        } catch (error) {
-          backendRegistryLog.warn("native notification cleanup failed", {
-            backend: event.backend,
-            error: error instanceof Error ? error.message : String(error),
-            requestId: pending.notification.params.requestId,
-            threadId,
-          });
-        }
-        pending.resolve({ action: "accept" });
-        resolvedPending.push({
-          requestId: pending.notification.params.requestId,
-          ...(typeof pending.notification.params.turnId === "string"
-            ? { turnId: pending.notification.params.turnId }
-            : {}),
-        });
-      }
-      for (const resolved of resolvedPending) {
-        await this.emit({
-          backend: event.backend,
-          notification: {
-            method: "serverRequest/resolved",
-            params: {
-              threadId,
-              ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
-              requestId: resolved.requestId,
-            },
-          },
-        });
-      }
+      const { params } = event.notification;
+      await this.settleMcpRequests(this.pendingServerRequests.completions(event.backend, params.threadId, params), { action: "accept" });
       return;
     }
     if (event.notification.method === "serverRequest/resolved") {

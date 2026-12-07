@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { questionnairePreview } from "@pwragent/shared/questionnaire-preview";
 import type { CanUseTool, Options, PermissionMode } from "@anthropic-ai/claude-agent-sdk";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import {
@@ -358,7 +359,15 @@ export function createClaudePermissionHandler(options: {
                 question: String(question.question ?? ""),
                 isOther: true,
                 isSecret: false,
-                options: question.options ?? null,
+                options: Array.isArray(question.options) ? question.options.flatMap((option) => {
+                  if (typeof option?.label !== "string") return [];
+                  const preview = questionnairePreview(option.preview);
+                  return [{
+                    label: option.label,
+                    description: typeof option.description === "string" ? option.description : "",
+                    ...(preview ? { preview } : {}),
+                  }];
+                }) : null,
                 ...(question.multiSelect === true ? { multiSelect: true } : {}),
               };
             }) : [],

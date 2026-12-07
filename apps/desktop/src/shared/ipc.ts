@@ -385,6 +385,7 @@ export const AGENT_SUBMIT_SERVER_REQUEST_CHANNEL = "agent:submit-server-request"
 export const AGENT_TRUST_CODEX_PROJECT_CHANNEL = "agent:trust-codex-project";
 export const AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL =
   "agent:latest-codex-config-warning";
+export const AGENT_PLAN_STREAM_CHANNEL = "agent:planStream";
 export const AGENT_EVENT_CHANNEL = "agent:event";
 export const MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL =
   "mcp-connection:pwrsnap-status";

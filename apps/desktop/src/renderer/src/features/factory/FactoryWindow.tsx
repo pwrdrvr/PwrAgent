@@ -100,6 +100,8 @@ import { factoryPrKey, factoryPrSummaries } from "./factory-pr-summary";
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
+  enterRunsFactoryPrimary,
+  factoryRowsWaitingOnHumanPrs,
   groupFactoryRailNeeds,
   isTombstonePhase,
   nextOpenQueueItemId,
@@ -1188,6 +1190,7 @@ function FactoryWorkspace(props: {
         ? `${entry.repository.owner}/${entry.repository.name}`
         : project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
 
+      const waitingOnPrs = factoryRowsWaitingOnHumanPrs(prRows);
       const projectItems: FactoryQueueItem[] = [];
       let projectReviews = 0;
       let latestUpdatedAt = 0;
@@ -1207,6 +1210,7 @@ function FactoryWorkspace(props: {
           requireExactHeadReview: ap?.policy?.review?.coverage === "exact_head",
           riskRouting: ap?.policy?.riskRouting,
           policyPending: Boolean(hasAutopilot && !ap?.policy),
+          waitingOnPr: prNum !== undefined && !row.localItem ? waitingOnPrs.get(prNum) : undefined,
         });
         projectItems.push(item);
         items.push(item);
@@ -2101,7 +2105,7 @@ function FactoryWorkspace(props: {
     onPrimaryEnter: () => {
       if (!activeDrawerItem) return;
       // Never auto-merge on bare Enter (only armed merge).
-      if (activeDrawerItem.section === "ready" || activeDrawerItem.requiresAck) return;
+      if (!enterRunsFactoryPrimary(activeDrawerItem)) return;
       drawerRef.current?.querySelector<HTMLButtonElement>('[data-testid="factory-decision-primary"]')?.click();
     },
     onSnooze: () => {

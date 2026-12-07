@@ -1,3 +1,4 @@
+import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
 import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
@@ -73,6 +74,7 @@ import {
   CLAUDE_EXIT_PLAN_TOOL, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
   threadExecutionModeForClaudePermission,
 } from "./claude-permissions";
+import { ClaudeChecklist, isClaudeChecklistPlan, isClaudeChecklistTool, type ChecklistTool, type ClaudeChecklistDelta, type ClaudeChecklistPlan } from "./claude-checklist";
 import { createClaudeElicitationHandler } from "./claude-elicitation";
 import { runClaudeExcerptQuery, type ClaudeExcerptRequest } from "./claude-excerpt-query";
 import { applyClaudeDefaultContextWindow, claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus, resolveClaudeWireModel } from "./claude-models";
@@ -479,10 +481,10 @@ type RunningTurn = {
   startedAt: number;
   entries: Map<string, AppServerThreadEntry>;
   /**
-   * A hash of each entry as it was last saved. The turn's end saves only the
-   * entries that changed since, then one record of the turn's status.
+   * Last persisted revision of each row. The turn's end writes changed rows
+   * and one record with the final turn status.
    */
-  savedEntries: Map<string, string>;
+  savedEntries: Map<string, string | ClaudeChecklistPlan>;
   started?: boolean;
   /** Claude began this turn itself, answering a settled task. */
   followUp?: boolean;
@@ -504,6 +506,8 @@ type RunningTurn = {
   streamMessageId: string;
   /** Tracks live and reconciled thinking/redacted_thinking blocks for this turn. */
   reasoning: ClaudeTurnReasoningTracker;
+  checklist?: ClaudeChecklist;
+  pendingChecklistCalls: Map<string, ChecklistTool>;
   /** ReportFindings calls the CLI has not yet accepted, by tool-use id. */
   pendingReports: Map<string, { report: ClaudeFindingsReport; model?: string; input: unknown }>;
   /** Some successful tools update existing state without adding transcript entries. */
@@ -734,7 +738,9 @@ function claudePromptUuid(turn: RunningTurn): NonNullable<SDKUserMessage["uuid"]
 }
 
 /** An entry's saved content, apart from the status its turn's end record supplies. */
-function claudeSavedEntryHash(entry: AppServerThreadEntry): string {
+function claudeSavedEntryVersion(entry: AppServerThreadEntry): string | ClaudeChecklistPlan {
+  // Each checklist revision replaces the row. Only its turn metadata can change in place.
+  if (isClaudeChecklistPlan(entry)) return entry;
   return createHash("sha256").update(JSON.stringify({ ...entry, turn: entry.turn?.id })).digest("base64");
 }
 
@@ -757,7 +763,7 @@ function claudeTurn(threadId: string, authSequence: number, session?: ClaudeSess
       }
       if (!turn.savedEntries.has(id)) unsavedStreamedIds.add(id);
     }),
-    pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
+    pendingChecklistCalls: new Map(), pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
     artifactCalls: new Map(), codeToolUseIds: new Set(), lastResultSeq: 0,
     usageBaseline: session?.modelUsage, needsUsageBaseline: Boolean(session?.sdkSessionId) && !session?.modelUsage,
     ...(followUp ? { followUp, started: true } : {}),
@@ -2249,11 +2255,11 @@ export class ClaudeBackend {
         );
       }
     }
-    // Hash before the write: a change made while it runs is saved again at the turn's end.
-    const hashes = batch.map((entry) => [entry.id, claudeSavedEntryHash(entry)] as const);
+    // Capture versions before the write so changes during it are saved at turn end.
+    const versions = batch.map((entry) => [entry.id, claudeSavedEntryVersion(entry)] as const);
     await this.store.append(threadId, batch);
-    for (const [id, hash] of hashes) {
-      turn.savedEntries.set(id, hash);
+    for (const [id, version] of versions) {
+      turn.savedEntries.set(id, version);
       turn.unsavedStreamedIds.delete(id);
     }
   }
@@ -2271,7 +2277,7 @@ export class ClaudeBackend {
    * streaming when the turn ended, or an entry changed after its last save.
    */
   private unsavedTurnEntries(turn: RunningTurn): AppServerThreadEntry[] {
-    return [...turn.entries.values()].filter((entry) => turn.savedEntries.get(entry.id) !== claudeSavedEntryHash(entry));
+    return [...turn.entries.values()].filter((entry) => turn.savedEntries.get(entry.id) !== claudeSavedEntryVersion(entry));
   }
 
   private async emit(notification: AgentEvent["notification"]): Promise<void> {
@@ -2393,6 +2399,15 @@ export class ClaudeBackend {
         if (step.done) break;
         const message = step.value;
         live.messageSeq += 1;
+        if (message.type === "system" && message.subtype === "elicitation_complete") {
+          if (typeof message.mcp_server_name === "string" && message.mcp_server_name
+            && typeof message.elicitation_id === "string" && message.elicitation_id) {
+            await this.emit({ method: "mcpServer/elicitation/complete", params: {
+              threadId, serverName: message.mcp_server_name, elicitationId: message.elicitation_id,
+            } });
+          }
+          continue;
+        }
         const topLevel = (message.type === "assistant" || message.type === "stream_event") && !message.parent_tool_use_id;
         // Claude answers a settled task with a native turn of its own. With no
         // desktop turn open, that native turn gets one. A prompt a lock held
@@ -3815,11 +3830,12 @@ export class ClaudeBackend {
           turn.pendingReports.set(block.id, { report, model: message.message.model, input: block.input });
           continue;
         }
+        if (isClaudeChecklistTool(block.name)) turn.pendingChecklistCalls.set(block.id, block.name);
         // The checklist is the turn's plan, which the transcript and the
         // live work rail show as one card. An emptied list keeps a tool row.
         const steps = block.name === CLAUDE_TODO_TOOL ? claudeTodoSteps(block.input) : undefined;
         if (steps?.length) {
-          await this.publishPlan(live, turn, steps);
+          await this.publishPlan(live, turn, { steps });
           continue;
         }
         // A plan turn's proposal is a plan card, like Codex's, not a tool row.
@@ -3878,7 +3894,7 @@ export class ClaudeBackend {
     if (!Array.isArray(content)) return;
     const results = content.filter((block) => block.type === "tool_result");
     // The SDK metadata belongs to the envelope. A batched result has no unique owner.
-    const fileResult = results.length === 1 ? message.tool_use_result : undefined;
+    const singleToolResult = results.length === 1 ? message.tool_use_result : undefined;
     for (const block of results) {
       const row = live.toolRows.get(block.tool_use_id);
       const detached = live.detachedToolUseIds.has(block.tool_use_id);
@@ -3928,6 +3944,16 @@ export class ClaudeBackend {
       if (launchedTask) live.launchedToolUseIds.add(block.tool_use_id);
       else if (!detached) live.tasks.settleForeground(block.tool_use_id);
       entry.status = block.is_error ? "failed" : launchedTask ? "in_progress" : "completed";
+      const checklistTool = !detached && turn?.pendingChecklistCalls.get(block.tool_use_id);
+      if (turn && checklistTool) {
+        turn.pendingChecklistCalls.delete(block.tool_use_id);
+        if (singleToolResult !== undefined && !block.is_error && !launchedTask) {
+          const listId = live.titleEnv?.CLAUDE_CODE_TASK_LIST_ID || live.session.sdkSessionId || threadId;
+          turn.checklist ??= new ClaudeChecklist((await this.store.transcript(threadId)).checklist(listId));
+          const change = turn.checklist.apply(checklistTool, singleToolResult);
+          if (change) await this.publishPlan(live, turn, turn.checklist.plan(listId), change === "snapshot" ? undefined : change);
+        }
+      }
       // An image block is drawn on the row, never shown as its base64.
       const { text: output, images } = claudeToolResultContent(block.content, entry.summary);
       const command = claudeShellCommand(entry.details[0]);
@@ -3979,7 +4005,7 @@ export class ClaudeBackend {
           status: entry.status,
         }];
       }
-      const files = !block.is_error && !launchedTask ? claudeResultFiles(entry.details[0].outputSource, fileResult) : [];
+      const files = !block.is_error && !launchedTask ? claudeResultFiles(entry.details[0].outputSource, singleToolResult) : [];
       if (files.length) entry.details[0] = { ...entry.details[0], outputFiles: files };
       if (detached) {
         live.detachedToolUseIds.delete(entry.id);
@@ -4000,17 +4026,43 @@ export class ClaudeBackend {
     }
   }
 
-  /** Each TodoWrite call replaces the turn's plan. */
-  private async publishPlan(live: LiveSession, turn: RunningTurn, steps: AppServerThreadPlanStep[]): Promise<void> {
+  private async publishPlan(
+    live: LiveSession, turn: RunningTurn,
+    plan: { steps: AppServerThreadPlanStep[]; claudeChecklist?: ClaudeChecklistPlan["claudeChecklist"] },
+    delta?: ClaudeChecklistDelta,
+  ): Promise<void> {
     const threadId = live.session.thread.id;
     const id = `plan:${turn.turnId}`;
     const previous = turn.entries.get(id);
     const entry: AppServerThreadPlanEntry = {
-      type: "plan", id, createdAt: previous?.createdAt ?? Date.now(), steps, turn: { id: turn.turnId },
+      type: "plan", id, createdAt: previous?.createdAt ?? Date.now(), ...plan, turn: { id: turn.turnId },
     };
+    const { claudeChecklist } = plan;
+    const saved = turn.savedEntries.get(id);
+    const nativePlan = typeof saved === "object" && saved === previous
+      && saved.claudeChecklist.listId === claudeChecklist?.listId ? saved : undefined;
+    // Whole-list results can confirm the last update. A delta already identifies a change.
+    if (!delta && nativePlan && claudeChecklist && nativePlan.steps.length === plan.steps.length
+      && plan.steps.every((step, index) => step.step === nativePlan.steps[index].step
+        && step.status === nativePlan.steps[index].status
+        && claudeChecklist.taskIds[index] === nativePlan.claudeChecklist.taskIds[index])) return;
     turn.entries.set(id, entry);
-    await this.appendTurnEntries(threadId, turn, [entry]);
-    await this.emit({ method: "turn/plan/updated", params: { threadId, turnId: turn.turnId, plan: { steps } } });
+    if (delta && nativePlan) {
+      await this.store.appendChecklistDelta(threadId, { type: "pwragent_checklist_delta", id, change: delta });
+      turn.savedEntries.set(id, claudeSavedEntryVersion(entry));
+    } else {
+      await this.appendTurnEntries(threadId, turn, [entry]);
+    }
+    if (claudeChecklist) {
+      if (nativePlan && delta) {
+        const append = plan.steps.length > nativePlan.steps.length;
+        const index = append ? nativePlan.steps.length : nativePlan.claudeChecklist.taskIds.indexOf(delta.taskId);
+        markPlanSteps(plan.steps, nativePlan.steps, { index, remove: append ? 0 : 1 });
+      } else {
+        markPlanSteps(plan.steps);
+      }
+    }
+    await this.emit({ method: "turn/plan/updated", params: { threadId, turnId: turn.turnId, plan: { steps: plan.steps } } });
   }
 
   /** The plan a plan-mode turn proposes, shown for the operator to accept by replying. */

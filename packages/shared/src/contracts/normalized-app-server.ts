@@ -2459,6 +2459,7 @@ export type AppServerPendingRequestNotification = {
 export type AppServerToolRequestUserInputOption = {
   label: string;
   description: string;
+  preview?: string;
 };
 
 export type AppServerToolRequestUserInputQuestion = {
@@ -3111,6 +3112,7 @@ export type AppServerNotification =
       method: "mcpServer/elicitation/complete";
       params: {
         threadId: string;
+        serverName?: string;
         elicitationId: string;
         requestId?: string;
       };

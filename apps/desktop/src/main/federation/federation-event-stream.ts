@@ -1,3 +1,4 @@
+import { PlanStepStream, type PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 
 export const FEDERATION_EVENT_STREAM_METHOD = "backend.eventStream";
@@ -9,7 +10,7 @@ type Change =
   | { path: string[]; remove: true }
   | { path: string[]; start: number; deleteCount: number; items: Json[] };
 
-export type FederationStreamPayload = AgentEvent & {
+export type FederationStreamPayload = PlanStreamFrame & {
   /** The owner has already applied its streaming deadline and lifecycle barriers. */
   ownerFlushed?: true;
   stream?: FederationEventStreamCursor;
@@ -132,6 +133,7 @@ function applyChanges(previous: Json, changes: Change[]): Json {
  * Bounds apply on both ends; a missing baseline asks for a fresh subscription.
  */
 export class FederationAccountingStream {
+  private readonly plans = new PlanStepStream();
   private readonly baselines = new Map<string, { params: Json; sequence: number; bytes: number }>();
   private bytes = 0;
 
@@ -163,8 +165,8 @@ export class FederationAccountingStream {
     this.bytes += bytes;
   }
 
-  encode(event: AgentEvent, stream: FederationEventStreamCursor): FederationStreamPayload {
-    const full = { ...event, stream };
+  encode(event: AgentEvent, stream: FederationEventStreamCursor, planStepChanges = false): FederationStreamPayload {
+    const full = { ...(planStepChanges ? this.plans.encode(event) : event), stream };
     const key = this.key(event);
     if (!key) return full;
     const next = JSON.parse(JSON.stringify(event.notification.params)) as Json;
@@ -181,7 +183,10 @@ export class FederationAccountingStream {
   decode(event: FederationStreamPayload): AgentEvent | undefined {
     const key = this.key(event);
     if (event.accountingPatch && (!key || !event.stream)) return undefined;
-    let params = event.notification.params as unknown as Json;
+    if ((event.planRevision !== undefined || event.planSplice !== undefined) && (event.accountingPatch || !event.stream)) return undefined;
+    const decoded = this.plans.decode(event);
+    if (!decoded) return undefined;
+    let params = decoded.notification.params as unknown as Json;
     if (event.accountingPatch) {
       const previous = this.baselines.get(key!);
       if (!previous || previous.sequence !== event.accountingPatch.baseSequence) return undefined;

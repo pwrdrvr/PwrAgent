@@ -318,7 +318,7 @@ export type FactoryRow = FactoryStatus & {
   /** Linked local PwrAgent thread, hydrated from overlay PR attachments. */
   linkedThread?: FactoryLinkedThreadInfo;
   /** Policy or rollback hold propagated from `classifyFactoryQueueBucket` so Kanban/Timeline stay 1:1 with Queue. */
-  queueHold?: { reasonKind: "cant_undo" | "blocked" | "needs_review"; reasonLine: string };
+  queueHold?: { reasonKind?: "cant_undo" | "blocked" | "needs_review"; reasonLine: string };
   title: string;
   context: string;
 };
@@ -747,7 +747,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
     if (run.activeRole === "Builder" || run.activeRole === "Steward" || run.activeRole === "Spec") {
       return "Draft / Building";
     }
-    if (run.activeRole === "Land" && prChecksPassed(row) && prReviewReadyToLand(row)) {
+    if (run.activeRole === "Land" && !row.queueHold && prChecksPassed(row) && prReviewReadyToLand(row)) {
       return "Ready to land";
     }
     return "Checks & Review";
@@ -758,7 +758,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
       : "Checks & Review";
   }
   const pausedOrTakenOver = run?.status === "paused" || run?.status === "taken_over";
-  if (!pausedOrTakenOver && prChecksPassed(row) && prReviewReadyToLand(row)) {
+  if (!pausedOrTakenOver && !row.queueHold && prChecksPassed(row) && prReviewReadyToLand(row)) {
     return "Ready to land";
   }
   return "Checks & Review";

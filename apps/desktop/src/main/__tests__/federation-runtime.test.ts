@@ -1,3 +1,5 @@
+import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
+import type { AppServerThreadPlanStep } from "@pwragent/shared/contracts/normalized-app-server";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import fc from "fast-check";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
@@ -941,8 +943,9 @@ describe("DesktopFederationRuntime", () => {
       sendEnvelope: (envelope) => {
         frames.push(envelope);
         if (dropNext) { dropNext = false; return; }
-        if (viaGateway) gateway.publishRemoteBackendEvent(envelope, "owner_one");
-        else viewer.publishRemoteBackendEvent(envelope, "owner_one");
+        const wire = structuredClone(envelope);
+        if (viaGateway) gateway.publishRemoteBackendEvent(wire, "owner_one");
+        else viewer.publishRemoteBackendEvent(wire, "owner_one");
       },
     }));
     gateway.router!.registerConnection(createConnection({
@@ -1047,11 +1050,27 @@ describe("DesktopFederationRuntime", () => {
     expect(published.at(-1)?.notification).toEqual({ method: "thread/subAgents/updated", params: { threadId: "thread-1" } });
     expect(Buffer.byteLength(JSON.stringify(frames.at(-1)))).toBeLessThan(1000);
     expect(JSON.stringify(frames.at(-1))).not.toContain("History");
+    let steps: AppServerThreadPlanStep[] = [];
+    const sendTask = (step: string) => {
+      const previous = steps;
+      steps = [...previous, { step, status: "pending" }];
+      markPlanSteps(steps, previous, { index: previous.length, remove: 0 });
+      owner.forwardLocalBackendEvent({ backend: "codex", notification: { method: "turn/plan/updated",
+        params: { threadId: "thread-1", turnId: "turn-1", plan: { steps } } } });
+      expect(published.at(-1)?.notification.params).toMatchObject({ plan: { steps } });
+    };
+    sendTask("first");
+    sendTask("second");
+    expect(frames.at(-1)).toMatchObject({ params: { planSplice: { index: 1 }, notification: {
+      params: { plan: { steps: [{ step: "second", status: "pending" }] } },
+    } } });
     // A reconnect needs catch-up even when no later event arrives to reveal
     // a missed request-user-input. Replaying the subscription supplies it.
     if (viaGateway) gateway.replayRelayedEventSubscriptions("owner_one");
     else viewer.registerGatewayConnection(viewerConnection);
     expect(resets()).toHaveLength(3);
+    sendTask("third");
+    expect(frames.at(-1)).toMatchObject({ params: { notification: { params: { plan: { steps } } } } });
     const pending: AgentEvent = {
       backend: "codex", notification: {
         method: "item/tool/requestUserInput", params: { threadId: "thread-1", requestId: "prompt-1", questions: [] },
@@ -2630,7 +2649,7 @@ describe("DesktopFederationRuntime", () => {
     expect(sentToTwo.map((envelope) =>
       envelope.kind === "notification" ? envelope.params : undefined
     )).toEqual([
-      { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: expect.any(String), fileChangeDeltaParts: true } },
+      { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: expect.any(String), fileChangeDeltaParts: true, planStepChanges: true } },
       { eventClasses: [] },
     ]);
   });

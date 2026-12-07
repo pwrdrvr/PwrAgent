@@ -272,7 +272,7 @@ describe("Director Voice Morning Decision Queue integration", () => {
           activity: { checks: "passed", review: "approved", changedFiles: ["src/a.ts"], changedFilesTruncated: true },
           localState: { mergeable: "mergeable", agentRunning: false, snoozed: false, settled: false, openReviewFindings: 0, reviewCoverage: baseCovered(HEAD_A), threads: [] },
         },
-        // 603: touches policy alwaysHuman path -> cant_undo
+        // 603: touches policy alwaysHuman path -> needs_review (held from Ready to land; a Git revert still repairs it)
         {
           number: 603,
           title: "Update auth middleware",
@@ -373,11 +373,12 @@ describe("Director Voice Morning Decision Queue integration", () => {
     expect(queue.readyToLand).toEqual([]);
     expect(queue.needsYou.map((item) => [item.number, item.tag])).toEqual([
       [602, "cant_undo"],
-      [603, "cant_undo"],
       [604, "cant_undo"],
       [605, "blocked"],
       [601, "needs_review"],
+      [603, "needs_review"],
     ]);
+    expect(queue.needsYou.find((item) => item.number === 603)?.reason).toBe("touches policy");
     expect(queue.backgroundCount).toBe(2);
   });
 });

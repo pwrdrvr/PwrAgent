@@ -589,7 +589,7 @@ export type QuitThreadSource = {
 export type LiveCodexToolItem = { turnId: string; itemType: string; turnEnded?: boolean };
 
 export type PendingServerRequest = {
-  owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string };
+  owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string; elicitationId?: string };
   backend: AppServerBackendKind;
   notification: AppServerPendingRequestNotification;
   resolve: (response: SubmitServerRequestRequest["response"]) => void;

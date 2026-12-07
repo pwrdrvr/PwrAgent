@@ -909,12 +909,13 @@ type FederationEventSubscriptionNotification = {
     threadSelection?: FederationThreadSelection;
     eventClassSelections?: FederationEventSubscription["eventClassSelections"];
     starMapBootstrap?: FederationBootstrapCursor;
-    eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true };
+    eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true; planStepChanges?: true };
   };
 };
 
 type IncomingEventSubscription = {
   fileChangeDeltaParts?: boolean;
+  planStepChanges?: boolean;
   stream?: { epoch: string; sequence: number; accounting: FederationAccountingStream };
   /** Lifetime of this Star Map interest, independent of other event classes. */
   starMapBootstrapToken?: object;
@@ -931,7 +932,7 @@ type DesiredEventSubscription = {
 };
 
 type RelayedEventSubscription = IncomingEventSubscription & {
-  eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true };
+  eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true; planStepChanges?: true };
   starMapBootstrap?: FederationBootstrapCursor;
   sourceInstanceId: FederationInstanceId;
   subscriberInstanceId: FederationInstanceId;
@@ -7496,7 +7497,7 @@ export class DesktopFederationRuntime {
         params: {
           eventClasses: [...subscription.eventClasses],
           ...(subscription.eventClasses.has("transcript")
-            ? { eventStream: { protocol: 1, subscriptionId, fileChangeDeltaParts: true } } : {}),
+            ? { eventStream: { protocol: 1, subscriptionId, fileChangeDeltaParts: true, planStepChanges: true } } : {}),
           ...(eventClassSelections ? { eventClassSelections } : {}),
           ...(subscription.eventClasses.has("star_map") ? {
             starMapBootstrap: this.arrangementBootstrapCursors.get(sourceInstanceId) ?? { protocol: 1 },
@@ -7630,7 +7631,9 @@ export class DesktopFederationRuntime {
     const sidebarInterestsChanged = previous && (!equalEventClassSets(previous.eventClasses, nextSelection.eventClasses)
       || allowedClasses.some((eventClass) => !equalFederationThreadSelections(
         selectionForEventClass(previous, eventClass), selectionForEventClass(nextSelection, eventClass))));
-    const retainedStream = previous?.viaPeerId === sourcePeerId && sameDetailInterests && sidebarInterestsChanged
+    const planStepChanges = eventStream?.planStepChanges === true;
+    const retainedStream = previous?.viaPeerId === sourcePeerId && previous.planStepChanges === planStepChanges
+      && sameDetailInterests && sidebarInterestsChanged
       ? previous.stream : undefined;
     const oldTranscript = previous?.eventClasses.has("transcript") ? selectionForEventClass(previous, "transcript") : undefined;
     const nextTranscript = nextSelection.eventClasses.has("transcript") ? selectionForEventClass(nextSelection, "transcript") : undefined;
@@ -7648,6 +7651,7 @@ export class DesktopFederationRuntime {
     if (allowedClasses.length > 0) {
       this.incomingEventSubscriptions.set(subscriberInstanceId, {
         fileChangeDeltaParts: eventStream?.fileChangeDeltaParts === true,
+        planStepChanges,
         ...(eventStream && allowedClasses.includes("transcript") ? {
           stream: retainedStream ?? { epoch: randomUUID(), sequence: 0, accounting: new FederationAccountingStream() },
         } : {}),
@@ -8064,7 +8068,7 @@ export class DesktopFederationRuntime {
         ? subscription.stream.accounting.encode(event, {
             epoch: subscription.stream.epoch,
             sequence: ++subscription.stream.sequence,
-          })
+          }, subscription.planStepChanges)
         : unsequencedFederationEventPayload(event);
       const id = `federation-event:${randomUUID()}`;
       const owner = this.ensureLocalInstanceId();
@@ -8176,6 +8180,8 @@ export class DesktopFederationRuntime {
       }
       stream.sequence = cursor.sequence;
       decoded = next;
+    } else if (notification.params.planSplice !== undefined || notification.params.planRevision !== undefined) {
+      return true;
     }
     const event: AgentEvent = {
       backend: decoded.backend,

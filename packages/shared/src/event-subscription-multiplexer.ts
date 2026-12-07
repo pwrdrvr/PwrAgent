@@ -1,4 +1,4 @@
-import { deliverToAll } from "@pwragent/shared/deliver-to-all";
+import { deliverToAll } from "./deliver-to-all";
 
 export type EventSubscription<T> = (
   callback: (event: T) => void,

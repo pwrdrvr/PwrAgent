@@ -16,6 +16,8 @@ import { createFactoryDeliveryLoopLinearClient } from "./factory/factory-deliver
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
 import {
   createFactoryDeliveryLoopOwnerWiring,
+  dispatchOrReuseDeliveryLoopThread,
+  hydrateLocalTodosAsDeliveryLoopItems,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
@@ -2039,36 +2041,125 @@ wireOwnerRendererEvents();
         };
       },
     });
+    const resolveDeliveryLoopHostLabel = (): string | undefined => {
+      const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+      return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
+        || owner?.machineId;
+    };
     const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
       linearClient,
       githubClient,
-      dispatchThread: async ({ projectKey, projectDir, workMode, prompt }) => {
-        const backend = await dispatchBackend(projectKey);
-        assertDesktopProviderAutomationAllowed({
-          provider: backend,
-          callerOrigin: "factory",
+      listLocalWorkItems: async ({ projectKey, persistedIssues }) => {
+        const todos = getThreadTodoService().list({ status: "all" });
+        return hydrateLocalTodosAsDeliveryLoopItems({
+          projectKey,
+          todos,
+          persistedIssues,
         });
-        const started = await registry.startThread({
-          backend,
-          cwd: projectDir,
-          directoryKey: projectKey,
-          workMode,
-          ...(workMode === "worktree" ? { requiredWorkMode: "worktree" as const } : {}),
-        });
-        await registry.submitTurnIfIdle({
-          backend,
-          threadId: started.threadId,
-          input: [{ type: "text", text: prompt }],
-          origin: "automation",
-          messageOrigin: { kind: "automation" },
-        });
-        const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
-        const hostLabel = (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
-          || owner?.machineId;
-        return {
-          threadId: backend === "codex" ? started.threadId : buildThreadUrl({ backend, threadId: started.threadId }),
-          ...(hostLabel ? { hostLabel } : {}),
-        };
+      },
+      dispatchThread: async ({
+        projectKey,
+        projectDir,
+        workMode,
+        prompt,
+        issue,
+        existingThreadId,
+        existingWorktreePath,
+      }) => await dispatchOrReuseDeliveryLoopThread({
+        workMode,
+        prompt,
+        ...(issue.branchName ? { branchName: issue.branchName } : {}),
+        ...(existingThreadId ? { existingThreadId } : {}),
+        ...(existingWorktreePath ? { existingWorktreePath } : {}),
+        hostLabel: resolveDeliveryLoopHostLabel(),
+        assertAutomationAllowed: (provider) => {
+          assertDesktopProviderAutomationAllowed({
+            provider,
+            callerOrigin: "factory",
+          });
+        },
+        getThreadArchivedInMemory: (ref) => registry.getThreadInfo(ref)?.archived,
+        getThreadOverlayArchiveOrLock: async (ref) => {
+          const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);
+          return {
+            archived: overlay?.archiveRetentionStartedAt !== undefined
+              || overlay?.archiveTombstonedAt !== undefined,
+            locked: Boolean(overlay?.lock),
+          };
+        },
+        hasActiveTurn: (ref) => Boolean(registry.context.turnState.activeTurnIdForThread(ref)),
+        submitTurnIfIdle: async ({ backend, threadId, prompt: turnPrompt }) =>
+          await registry.submitTurnIfIdle({
+            backend,
+            threadId,
+            input: [{ type: "text", text: turnPrompt }],
+            origin: "automation",
+            messageOrigin: { kind: "automation" },
+          }),
+        probeThreadExists: async (ref) => {
+          try {
+            await registry.readThread({
+              ...ref,
+              countsAsActivity: false,
+              preserveAutomaticArchive: true,
+            });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        resolveNewBackend: async () => await dispatchBackend(projectKey),
+        startThread: async ({ backend, workMode: startWorkMode, branchName }) => {
+          const started = await registry.startThread({
+            backend,
+            cwd: projectDir,
+            directoryKey: projectKey,
+            workMode: startWorkMode,
+            ...(startWorkMode === "worktree"
+              ? {
+                requiredWorkMode: "worktree" as const,
+                ...(branchName ? { branchName } : {}),
+              }
+              : {}),
+          });
+          const worktreePath = startWorkMode === "worktree"
+            ? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
+              ?.linkedDirectories
+              .find((dir) => dir.kind === "worktree" && dir.worktreePath)
+              ?.worktreePath
+            : undefined;
+          return {
+            threadId: started.threadId,
+            ...(worktreePath ? { worktreePath } : {}),
+          };
+        },
+      }),
+      interruptThread: async ({ threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        const activeTurnId = registry.context.turnState.activeTurnIdForThread({ backend, threadId });
+        if (!activeTurnId) return;
+        await registry.interruptTurn({ backend, threadId, turnId: activeTurnId });
+      },
+      cleanupThreadWorktree: async ({ threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        // Archive cleans up only non-primary managed worktrees after snapshotting.
+        await registry.archiveThread({ backend, threadId });
+      },
+      onLocalIssueTransition: async ({ source, sourceTodoId, nextState }) => {
+        if (source !== "local_todo" || !sourceTodoId || nextState !== "done") return;
+        try {
+          getThreadTodoService().resolve({
+            id: sourceTodoId,
+            status: "done",
+            allowOpenItems: true,
+          });
+        } catch {
+          // Ignore already-resolved or missing to-do cards.
+        }
       },
       readTaskStatus: async (taskId) => {
         const ref = parseThreadUrl(taskId);

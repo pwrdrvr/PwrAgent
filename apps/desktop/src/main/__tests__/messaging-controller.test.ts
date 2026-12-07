@@ -11144,6 +11144,20 @@ describe("MessagingController", () => {
     expect(errorNotices).toHaveLength(1);
   });
 
+  it("clears the cached plan artifact after the last checklist item is removed", async () => {
+    const harness = await createHarness();
+    await bindThread(harness);
+    for (const steps of [[{ step: "Deleted task", status: "pending" as const }], []]) {
+      await harness.controller.handleBackendEvent({ backend: "codex", notification: {
+        method: "turn/plan/updated", params: { threadId: "thread-1", turnId: "turn-1", plan: { steps } },
+      } });
+    }
+    await harness.controller.handleBackendEvent({ backend: "codex", notification: { method: "turn/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+    } });
+    expect(harness.delivered.filter((intent) => "artifactDelivery" in intent)).toEqual([]);
+  });
+
   it("delivers a completed plan artifact as markdown attachment plus inline preview", async () => {
     const harness = await createHarness();
     await bindThread(harness);
@@ -23330,6 +23344,16 @@ describe("MessagingController", () => {
         now: 1000,
       }),
     ).toHaveLength(1);
+
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi", notification: {
+        method: "mcpServer/elicitation/complete",
+        params: { threadId: "acp-thread-1", serverName: "another", elicitationId: "acp-elicit-1" },
+      },
+    });
+    expect(await harness.store.findActivePendingIntentsForRequest({
+      backend: "acp:kimi", threadId: "acp-thread-1", requestId: "acp-login-1", now: 1000,
+    })).toHaveLength(1);
 
     await harness.controller.handleBackendEvent({
       backend: "acp:kimi",
