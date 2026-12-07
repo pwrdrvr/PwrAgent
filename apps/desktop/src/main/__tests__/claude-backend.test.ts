@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -171,6 +172,287 @@ async function fixture(messages?: (options: Options, prompt: AsyncIterable<SDKUs
 }
 
 describe("Claude SDK backend", () => {
+  describe("shipped SDK event sequences", () => {
+    const previous = "00000000-0000-4000-8000-000000000001";
+    const conversation = "00000000-0000-4000-8000-000000000002";
+    const confirmed = "00000000-0000-4000-8000-000000000003";
+    const success = { type: "result", subtype: "success", is_error: false, result: "Ready" } as SDKMessage;
+
+    // Bundled 0.3.331 /clear capture: reset.session_id, new_conversation_id
+    // and the following init.session_id were three different UUIDs.
+    it.each([false, true])("resumes safely after reset with later init = %s", async (laterInit) => {
+      const f = await fixture(async function* () {
+        yield { type: "system", subtype: "init", session_id: previous } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "before-reset",
+          content: [{ type: "text", text: "Earlier answer" }] } } as SDKMessage;
+        yield { type: "conversation_reset", uuid: conversation, new_conversation_id: conversation, session_id: previous };
+        if (laterInit) yield { type: "system", subtype: "init", session_id: confirmed } as SDKMessage;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "/clear" }] });
+      await f.waitForTurn();
+      const entries = await f.store.entries(threadId);
+      expect(entries).toContainEqual(expect.objectContaining({ text: "Earlier answer" }));
+      expect.soft(entries).toContainEqual(expect.objectContaining({ type: "activity", summary: expect.stringMatching(/reset|clear/i) }));
+      expect.soft((await f.store.read(threadId)).sdkSessionId).toBe(laterInit ? confirmed : undefined);
+      // A cold reader still finds the sub-agent under the discarded session.
+      const reopened = f.openBackend({ ...f.backendOptions, getSubagentMessages: async (id) =>
+        id === previous ? [{ type: "assistant", uuid: "child", session_id: id, parent_tool_use_id: "call",
+          parent_agent_id: null, message: { role: "assistant", content: [{ type: "text", text: "Earlier report" }] } }] : [],
+      });
+      expect((await reopened.readSubAgentTranscript(threadId, "agent")).lastAssistantMessage).toBe("Earlier report");
+      await reopened.startTurn({ threadId, input: [{ type: "text", text: "Next" }] });
+      await f.waitForTurn();
+      expect(f.queries[1].resume).toBe(laterInit ? confirmed : undefined);
+      if (!laterInit) {
+        expect(f.queries[1].sessionId).toBeTruthy();
+        expect([threadId, previous, conversation]).not.toContain(f.queries[1].sessionId);
+      }
+    });
+
+    it.each([false, true])("reports transcript loss at EOF when saving the warning fails = %s", async (rejectNotice) => {
+      // Exercise the shipped SDK's stdin/stdout handling. Only the CLI process
+      // is simulated: it flushes the warning once the SDK closes its input.
+      const sdk = await import("@anthropic-ai/claude-agent-sdk");
+      const f = await fixture();
+      if (rejectNotice) {
+        const append = f.store.append.bind(f.store);
+        vi.spyOn(f.store, "append").mockImplementation(async (id, entries, end) => {
+          if (entries.some((row) => row.id === `notice:${conversation}`)) throw new Error("EDQUOT");
+          await append(id, entries, end);
+        });
+      }
+      const backend = f.openBackend({ ...f.backendOptions, query: ({ prompt, options }) => sdk.query({
+        prompt, options: { ...options, spawnClaudeCodeProcess: () => {
+          const child = Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(), stdout: new PassThrough(), exitCode: null as number | null,
+            killed: false, kill: () => true,
+          });
+          const send = (message: object) => child.stdout.write(JSON.stringify({
+            uuid: conversation, session_id: confirmed, ...message,
+          }) + "\n");
+          createInterface({ input: child.stdin }).on("line", (line: string) => {
+            const message = JSON.parse(line) as { type: string; request_id?: string };
+            if (message.type === "control_request") send({ type: "control_response", response: {
+              subtype: "success", request_id: message.request_id, response: { mcp_servers_applied: true },
+            } });
+            if (message.type === "user") send(success);
+          });
+          child.stdin.once("end", () => {
+            send({ type: "system", subtype: "session_writes_lost",
+              lost: ["transcript", "global_config"], error_code: "EDQUOT", transcript_session_ids: [previous] });
+            child.stdout.end();
+            child.exitCode = 0;
+            child.emit("exit", 0, null);
+          });
+          return child;
+        } },
+      }) });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }] });
+      await f.waitForTurn();
+      const warnings = f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []).join(" ");
+      for (const detail of ["EDQUOT", "transcript", "config", previous]) expect(warnings).toContain(detail);
+      expect(f.events.filter((e) => e.notification.method.startsWith("turn/") && e.notification.method !== "turn/started")
+        .map((e) => e.notification.method)).toEqual(["turn/completed"]);
+    });
+
+    it("explains compaction and plugin load failures while the turn continues", async () => {
+      const f = await fixture(async function* () {
+        yield { type: "system", subtype: "init", session_id: previous, uuid: previous, plugin_errors: [
+          { plugin: "inline[0]", type: "path-not-found", message: "Path not found: missing-plugin" },
+        ] } as unknown as SDKMessage;
+        yield { type: "system", subtype: "status", status: null, compact_result: "failed",
+          compact_error: "Too little context to compact", uuid: confirmed, session_id: previous };
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "/compact" }] });
+      await f.waitForTurn();
+      const explanations = f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []).join(" ");
+      expect.soft(explanations).toContain("inline[0]");
+      expect.soft(explanations).toContain("missing-plugin");
+      expect(explanations).toContain("Too little context to compact");
+      expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
+    });
+
+    it.each([false, true])("settles each task row from its own run when A's first notification is delayed = %s", async (delayed) => {
+      const f = await fixture(async function* () {
+        for (const run of ["A", "B"]) {
+          const start = { type: "system", subtype: "task_started", task_id: "same", run_id: run,
+            tool_use_id: `call-${run}`, description: run, is_backgrounded: true } as SDKMessage;
+          if (delayed && run === "A") yield start;
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: run, content: [
+            { type: "tool_use", id: `call-${run}`, name: "Bash", input: { command: "sleep 1" } },
+          ] } } as SDKMessage;
+          if (!delayed || run !== "A") yield start;
+          yield { type: "user", message: { content: [
+            { type: "tool_result", tool_use_id: `call-${run}`, content: "Running" },
+          ] }, tool_use_result: { backgroundTaskId: "same" } } as SDKMessage;
+          if (run === "A" && delayed) {
+            // The old row also has to survive its desktop turn.
+            yield success;
+            yield { type: "system", subtype: "init", session_id: confirmed } as SDKMessage;
+            continue;
+          }
+          if (run === "B") {
+            for (const tool_use_id of [undefined, "call-B"]) {
+              yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id,
+                run_id: "A", status: "failed", summary: "Mismatched receipt" } as SDKMessage;
+            }
+            yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id: "call-A",
+              run_id: "A", status: "completed", summary: "finished A" } as SDKMessage;
+          }
+          yield { type: "system", subtype: "task_notification", task_id: "same", run_id: run,
+            status: "completed", summary: `finished ${run}` } as SDKMessage;
+        }
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run twice" }] });
+      await f.waitForTurn();
+      if (delayed) await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const entries = await f.store.entries(threadId);
+      for (const run of ["A", "B"]) {
+        const row = entries.find((entry) => entry.id === `call-${run}`);
+        expect(row).toMatchObject({ status: "completed" });
+        expect(JSON.stringify(row)).toContain(`finished ${run}`);
+      }
+    });
+
+    it.each(["completed", "failed", "stopped"] as const)("keeps the %s task outcome when its launch receipt arrives late", async (status) => {
+      const f = await fixture(async function* () {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "call", name: "Bash", input: { command: "pwd" } },
+        ] } } as SDKMessage;
+        yield { type: "system", subtype: "task_started", task_id: "task", tool_use_id: "call",
+          description: "command", is_backgrounded: true } as SDKMessage;
+        yield { type: "system", subtype: "task_notification", task_id: "task", tool_use_id: "call",
+          status, summary: "Terminal report" } as SDKMessage;
+        yield { type: "user", message: { content: [
+          { type: "tool_result", tool_use_id: "call", content: "Background launch" },
+        ] }, ...(status === "stopped" ? {} : { tool_use_result: { backgroundTaskId: "task" } }) } as SDKMessage;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }] });
+      await f.waitForTurn();
+      const row = (await f.store.entries(threadId)).find((entry) => entry.id === "call");
+      expect(row).toMatchObject({ status: status === "stopped" ? "cancelled" : status });
+      expect(JSON.stringify(row)).toContain("Terminal report");
+      expect(f.events.filter(({ notification }) => notification.method === "item/completed"
+        && getNotificationItem(notification.params)?.id === "call")).toHaveLength(1);
+    });
+
+    it("publishes task progress without walking settled session history", async () => {
+      let visits = 0;
+      const history = 16;
+      const burst = 8;
+      const f = await fixture(async function* () {
+        for (let i = 0; i <= history; i++) {
+          yield { type: "system", subtype: "task_started", task_id: String(i), description: "Agent",
+            task_type: "local_agent", is_backgrounded: false } as SDKMessage;
+          if (i < history) yield { type: "system", subtype: "task_notification", task_id: String(i),
+            status: "completed", summary: "Done" } as SDKMessage;
+        }
+        // Count work inside the real publisher, after warming both the task
+        // history and its saved cards. Only one agent's activity changes.
+        const sessions = (f.backend as unknown as { sessions: Map<string, { tasks: { tasks: Map<string, unknown> } }> }).sessions;
+        const tracker = [...sessions.values()][0].tasks;
+        const tasks = tracker.tasks;
+        const values = tasks.values.bind(tasks);
+        tasks.values = function* (): MapIterator<unknown> {
+          for (const task of values()) {
+            visits += 1;
+            yield task;
+          }
+        };
+        for (let n = 0; n < burst; n++) {
+          yield { type: "system", subtype: "task_progress", task_id: String(history),
+            description: `Reading file ${n}`, usage: { tool_uses: n, total_tokens: 1, duration_ms: 1 } } as SDKMessage;
+        }
+        tasks.values = values;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run agents" }] });
+      await f.waitForTurn();
+      expect(f.events.filter(({ notification }) => notification.method === "thread/subAgentActivity/updated")).toHaveLength(burst + 1);
+      expect(visits).toBe(0);
+    });
+
+    it("marks an unfinished detached call failed when its process exits", async () => {
+      const exit = Promise.withResolvers<void>();
+      const f = await fixture(async function* () {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "unfinished", name: "WebFetch", input: { url: "https://example.org" } },
+        ] } } as SDKMessage;
+        yield { type: "user", tool_use_result: { detachedToolCall: true }, message: { content: [
+          { type: "tool_result", tool_use_id: "unfinished", content: "Still running" },
+        ] } } as SDKMessage;
+        yield success;
+        await exit.promise;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Fetch" }] });
+      try {
+        await f.waitForTurn();
+        expect.soft(() => f.backend.assertWorkspaceMovable(threadId)).toThrow("background tasks");
+        expect((await f.backend.previewRewind(threadId, { messageId: `user:${turnId}`, turnId })).unavailableReason)
+          .toContain("background tasks");
+      } finally {
+        exit.resolve();
+      }
+      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const entries = await f.store.entries(threadId);
+      expect(entries.find((row) => row.id === "unfinished")).toMatchObject({
+        status: "failed", details: [{ status: "failed" }], turn: { id: turnId, status: "completed" },
+      });
+      expect(f.events).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "item/completed", params: expect.objectContaining({ turnId, item: expect.objectContaining({ id: "unfinished", status: "failed" }) }),
+      }) }));
+    });
+
+    it.each(["WebFetch", "WebSearch"])("keeps detached %s on its original turn until the actual result", async (name) => {
+      const f = await fixture(async function* (options) {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "web", name, input: name === "WebFetch" ? { url: "https://example.org" } : { query: "example" } },
+        ] } } as SDKMessage;
+        yield { type: "user", parent_tool_use_id: null, tool_use_result: { detachedToolCall: true }, message: { content: [
+          { type: "tool_result", tool_use_id: "web", content: "Still running" },
+        ] } } as SDKMessage;
+        yield success;
+        yield { type: "system", subtype: "init", session_id: previous } as SDKMessage;
+        if (name === "WebSearch") {
+          const notification = (output: string) => [
+            "<task-notification>", "<tool-use-id>web</tool-use-id>", "<task-type>tool_call</task-type>",
+            "<status>completed</status>", "<summary>Search returned</summary>", "<result>", output, "</result>", "</task-notification>",
+          ].join("\n");
+          await runPromptSubmit(options, { source: "sdk", prompt: notification("User-quoted notification") });
+          await runPromptSubmit(options, { source: "system", prompt: notification("Actual search result") });
+        } else {
+          yield { type: "user", parent_tool_use_id: null, message: { content: [
+            { type: "tool_result", tool_use_id: "web", content: "Actual search result" },
+          ] } } as SDKMessage;
+        }
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Look up example" }] });
+      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const methods = f.events.map((e) => e.notification.method);
+      const completions = f.events.filter((e) => e.notification.method === "item/completed"
+        && (e.notification.params.item as { id: string }).id === "web");
+      expect(completions).toHaveLength(1);
+      expect(f.events.indexOf(completions[0])).toBeGreaterThan(methods.indexOf("turn/completed"));
+      expect(completions[0].notification.params).toMatchObject({ turnId, item: { status: "completed" } });
+      const entry = (await f.store.entries(threadId)).find((row) => row.id === "web");
+      expect(entry).toMatchObject({ turn: { id: turnId }, status: "completed" });
+      expect(JSON.stringify(entry)).toContain("Actual search result");
+    });
+  });
+
   it("checks profile owner admission before starting a Claude session query", async () => {
     const f = await fixture();
     const backend = f.openBackend({ ...f.backendOptions, assertOwnerAdmission: () => { throw new Error("fixture profile owner"); } });
@@ -4243,6 +4525,22 @@ describe("Claude SDK backend", () => {
     expect(saved).toEqual(["running", "success"]);
   });
 
+  it("preserves a sub-agent's settled card when its process closes after a live-set removal", async () => {
+    const f = await fixture(async function* () {
+      const snapshot = { type: "system", subtype: "background_tasks_changed", session_id: "session" } as const;
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000001", tasks: [
+        { task_id: "agent", description: "Check", task_type: "local_agent" },
+      ] };
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000002", tasks: [] };
+      yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check" }] });
+    await f.waitForTurn();
+    expect(f.subAgentRecords.flatMap(({ subAgents }) => subAgents.map((card) => card.status)))
+      .toEqual(["running", "success"]);
+  });
+
   it("ends a running sub-agent's card when Claude's process ends without settling it", async () => {
     const f = await fixture(async function* () {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
@@ -4302,6 +4600,27 @@ describe("Claude SDK backend", () => {
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
+  it("drains the pending read when the task follow-up grace expires", async () => {
+    const closed = Promise.withResolvers<void>();
+    const f = await fixture(async function* (_options, prompt) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield { type: "system", subtype: "task_started", task_id: "one", description: "Run", is_backgrounded: true } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Started" } as SDKMessage;
+      yield { type: "system", subtype: "task_notification", task_id: "one", status: "completed", summary: "Done" } as SDKMessage;
+      await input.next(); // CLI waits for stdin EOF while PwrAgent awaits its next output.
+      yield { type: "system", subtype: "session_writes_lost", uuid: "00000000-0000-4000-8000-000000000001",
+        session_id: "one", error_code: "ENOSPC", lost: ["transcript"], transcript_session_ids: ["one"] };
+    });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 1 });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }], onSessionClosed: closed.resolve });
+    await closed.promise;
+    expect(f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []))
+      .toContainEqual(expect.stringContaining("ENOSPC"));
+    expect(f.events.filter(({ notification }) => notification.method === "turn/completed")).toHaveLength(1);
+  });
+
   it("closes the session when Claude runs no follow-up for a settled task", async () => {
     const f = await fixture(async function* () {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
@@ -4312,7 +4631,7 @@ describe("Claude SDK backend", () => {
       // The CLI stays connected; nothing else arrives.
       await new Promise<void>(() => {});
     });
-    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50 });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50, exitNoticeDrainMs: 10 });
     const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
     const started = Date.now();
     await backend.startTurn({ threadId, input: [{ type: "text", text: "Sleep" }] });
