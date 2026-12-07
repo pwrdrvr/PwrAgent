@@ -4674,6 +4674,35 @@ describe("CodexAppServerClient", () => {
     );
   });
 
+  it("reads native usage when a concurrent historical metadata read fails", async () => {
+    const id = "restored";
+    MockTransport.readThreadErrorByThreadId.set(id, { code: -32603, message: "metadata unavailable" });
+    MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: 0 } };
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      const [full, native] = await Promise.allSettled([
+        client.readThreadPricingSnapshot(id), client.readThreadPricingSnapshot(id, "native-usage"),
+      ]);
+      expect(full.status).toBe("rejected");
+      expect(native).toEqual({ status: "fulfilled", value: { nativeUsageUsdMicros: 0 } });
+    } finally { await client.close(); }
+  });
+
+  it("coalesces native reads without projecting historical groups or requesting metadata", async () => {
+    const id = "recorded";
+    MockTransport.readThreadResultByThreadId.set(id, { thread: { id, model: "gpt-6.1-sol" } });
+    MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: 15, groups: [{ totalTokens: 40 }] } };
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      const results = await Promise.all([client.readThreadPricingSnapshot(id, "native-usage"), client.readThreadPricingSnapshot(id, "native-usage")]);
+      expect(results).toEqual([{ nativeUsageUsdMicros: 15 }, { nativeUsageUsdMicros: 15 }]);
+      const methods = MockTransport.instances[0].sentMessages.map((message) => JSON.parse(message).method);
+      expect(methods.filter((method) => method === "thread/read" || method === "account/usage/read")).toEqual(["account/usage/read"]);
+    } finally { await client.close(); }
+  });
+
   it("reads historical pricing through the existing read-only connection without acquiring a writer", async () => {
     const thread = { id: "external-thread", model: "gpt-6.1-sol", updatedAt: 100, status: { type: "notLoaded" } };
     MockTransport.readThreadResultByThreadId.set(thread.id, { thread });

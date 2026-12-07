@@ -1531,6 +1531,10 @@ function pickStringAllowEmpty(
   return undefined;
 }
 
+function usageCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function pickNumber(
   record: Record<string, unknown>,
   keys: string[]
@@ -12061,11 +12065,29 @@ export class CodexAppServerClient {
     return this.modelProviderTranslator?.reportedProviderForThread(threadId);
   }
 
-  async readThreadPricingSnapshot(threadId: string): Promise<ThreadPricingSnapshot> {
+  private async readReportedThreadUsage(threadId: string) {
+    let usage: Record<string, unknown> | undefined;
+    try {
+      const result = asRecord(await this.connection.request("account/usage/read", { threadId },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+      const reported = asRecord(result?.threadUsage);
+      if (reported?.threadId === threadId) usage = reported;
+    } catch (error) {
+      this.host.logger.debug("thread pricing snapshot unavailable", { threadId, error: String(error) });
+    }
+    return { usage, nativeUsageUsdMicros: usageCount(usage?.nativeUsageUsdMicros) };
+  }
+
+  async readThreadPricingSnapshot(threadId: string, scope: "full" | "native-usage" = "full"): Promise<ThreadPricingSnapshot> {
     await this.ensureInitialized();
-    const existing = this.pricingSnapshotReads.get(threadId);
+    const key = `${scope}:${threadId}`;
+    const existing = this.pricingSnapshotReads.get(key);
     if (existing) return await existing;
     const pending = this.runAdmittedRequest(async () => {
+      if (scope === "native-usage") {
+        const { nativeUsageUsdMicros } = await this.readReportedThreadUsage(threadId);
+        return nativeUsageUsdMicros === undefined ? {} : { nativeUsageUsdMicros };
+      }
       const result = await this.connection.request("thread/read", { threadId, includeTurns: false },
         this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       const thread = asRecord(asRecord(result)?.thread);
@@ -12075,21 +12097,8 @@ export class CodexAppServerClient {
         model && modelProvider && modelProvider !== "openai" && !model.startsWith("@")
           ? formatCodexProviderModelId(modelProvider, model) : model;
       const model = qualifyModel(pickString(thread, ["model"]));
-      // The native amount and credit estimate are cumulative for this thread.
-      // Only the read-only usage API supplies them, even on the owning client.
-      let usage: Record<string, unknown> | undefined;
-      try {
-        const result = asRecord(await this.connection.request("account/usage/read", { threadId },
-          this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
-        const reported = asRecord(result?.threadUsage);
-        if (reported?.threadId === threadId) usage = reported;
-      } catch (error) {
-        this.host.logger.debug("thread pricing snapshot unavailable", { threadId, error: String(error) });
-      }
-      const count = (value: unknown): number | undefined =>
-        typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-      const nativeUsageUsdMicros = count(usage?.nativeUsageUsdMicros);
-      const estimatedCostMicros = count(usage?.estimatedUsageUsdMicros);
+      const { usage, nativeUsageUsdMicros } = await this.readReportedThreadUsage(threadId);
+      const estimatedCostMicros = usageCount(usage?.estimatedUsageUsdMicros);
       const snapshot: ThreadPricingSnapshot = {
         model,
         ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),
@@ -12106,11 +12115,11 @@ export class CodexAppServerClient {
       const sum = (key: string): number | undefined => {
         let total = 0;
         for (const group of groups) {
-          const value = count(group[key]);
+          const value = usageCount(group[key]);
           if (value === undefined) return undefined;
           total += value;
         }
-        return count(total);
+        return usageCount(total);
       };
       const tokens: ThreadUsageTokenBreakdown = {
         inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
@@ -12125,19 +12134,19 @@ export class CodexAppServerClient {
             model: qualifyModel(recordedModel),
             serviceTier: speed === "fast" ? "priority" : speed,
             tokens: {
-              inputTokens: count(group.inputTokens), cachedInputTokens: count(group.cachedInputTokens),
-              uncachedInputTokens: count(group.netNewInputTokens), outputTokens: count(group.outputTokens),
-              totalTokens: count(group.totalTokens),
+              inputTokens: usageCount(group.inputTokens), cachedInputTokens: usageCount(group.cachedInputTokens),
+              uncachedInputTokens: usageCount(group.netNewInputTokens), outputTokens: usageCount(group.outputTokens),
+              totalTokens: usageCount(group.totalTokens),
             },
           };
         }) } : {}),
       };
     });
-    this.pricingSnapshotReads.set(threadId, pending);
+    this.pricingSnapshotReads.set(key, pending);
     try {
       return await pending;
     } finally {
-      this.pricingSnapshotReads.delete(threadId);
+      this.pricingSnapshotReads.delete(key);
     }
   }
 

@@ -168,7 +168,7 @@ describe("DesktopBackendRegistry", () => {
       });
       expect(page.pricingPage?.rows).toHaveLength(1);
     }
-    expect(snapshot).toHaveBeenCalledOnce();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(thread.threadId, "native-usage");
     snapshot.mockRejectedValueOnce(new Error("offline"));
     await expect(readNative()).rejects.toThrow("offline");
     const offline = await read();

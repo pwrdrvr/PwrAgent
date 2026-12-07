@@ -9490,9 +9490,9 @@ export class DesktopBackendRegistry {
     return response;
   }
 
-  private readCodexPricingSnapshot(threadId: string) {
+  private readCodexPricingSnapshot(threadId: string, scope: "full" | "native-usage" = "full") {
     return this.withCodexThreadClient(threadId, async (client) =>
-      await client.readThreadPricingSnapshot?.(threadId), undefined, false);
+      await client.readThreadPricingSnapshot?.(threadId, scope), undefined, false);
   }
 
   private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
@@ -9585,7 +9585,7 @@ export class DesktopBackendRegistry {
     if (request.display.resource === "native-usage") {
       this.assertNotBootstrap("readThread");
       if (backend !== "codex") throw new Error("Native usage is available only for Codex threads.");
-      const snapshot = await this.readCodexPricingSnapshot(request.threadId);
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId, "native-usage");
       return projectThreadDisplay({
         backend, threadId: request.threadId, fetchedAt: Date.now(),
         replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
