@@ -1,5 +1,15 @@
 import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
 
+/** Codex expands shell command actions into numbered replay details. Native tool IDs are opaque. */
+export function canHaveCommandActions(detail: AppServerThreadActivityDetail): boolean {
+  return (detail.kind === "command" || detail.kind === "read")
+    && (detail.command?.source === undefined || detail.command.source === "shell");
+}
+
+export function firstReplayDetailId(detail: AppServerThreadActivityDetail): string {
+  return canHaveCommandActions(detail) ? `${detail.id}-1` : detail.id;
+}
+
 type DetailIndex = {
   ids: Set<string>;
   labels: Set<string>;
@@ -46,7 +56,7 @@ export function activityDetailsMatch(
     // while live streaming keeps the bare `itemId`.
     if (
       index.ids.has(detail.id)
-      || index.ids.has(`${detail.id}-1`)
+      || index.ids.has(firstReplayDetailId(detail))
       || (matchLabels && index.labels.has(detail.label))
     ) {
       return true;
@@ -54,7 +64,7 @@ export function activityDetailsMatch(
     // Preserve the original preference: a command detail cannot fall back to
     // its file diff when the command itself does not match.
     if (detail.command?.displayCommand) {
-      return index.commands.has(detail.command.displayCommand);
+      return detail.command.source !== "tool" && index.commands.has(detail.command.displayCommand);
     }
     return Boolean(detail.fileDiff?.diff && index.diffs.has(detail.fileDiff.diff));
   });
