@@ -56630,28 +56630,47 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-muted);
 }
 
-/* A short list of plain names (the Environment chip) takes the thread
-   options menu's density: the same 4px frame, and the rows and separator
-   below `.composer-thread-options__menu`. */
-.composer-dropdown--dense .composer-dropdown__menu {
+/* Composer menu density. Every menu opened from the composer row uses one
+   of two row heights:
+
+   - Action menus (`--dense`): ⋮, the Run split's environment menu, the
+     submenus ⋮ opens, and a dense `ComposerDropdown` (the launchpad's
+     Environment chip). Rows are 28px: 6px + a 16px line + 6px. That leaves
+     a 16px switch 6px of room above and below, and 4px inside the inset
+     focus ring.
+   - Pickers: the default `.composer-dropdown__option` below, the shared
+     project / branch / reference picker rows, and the model picker. Rows
+     are 30px at 13px.
+
+   Density is a class on the MENU, not on a wrapper around it. The Run split
+   replaced the Environment chip's wrapper and lost `composer-dropdown--dense`
+   with it, so its menu went back to the old 40px, 14px rows with a ring
+   painted outside the row. A menu that renders action rows takes
+   `composer-dropdown__menu--dense` itself.
+
+   Placed before `--below`, `--other`, and `.composer-thread-options__menu`,
+   so their own widths still win at equal specificity. */
+.composer-dropdown__menu--dense {
+  min-width: max(100%, 204px);
   padding: 4px;
 }
 
-.composer-dropdown--dense
-  .composer-dropdown__menu:not(.composer-dropdown__menu--below, .composer-dropdown__menu--other) {
-  min-width: max(100%, 204px);
-}
-
-.composer-dropdown--dense .composer-dropdown__option {
+.composer-dropdown__menu--dense .composer-dropdown__option {
   gap: 8px;
 }
 
-.composer-dropdown--dense .composer-dropdown__check {
+.composer-dropdown__menu--dense .composer-dropdown__check {
   height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   line-height: 16px;
+}
+
+/* A section heading lines up with the rows' 8px inset rather than the
+   pickers' 10px. */
+.composer-dropdown__menu--dense .composer-thread-options__section {
+  padding: 6px 8px 2px;
 }
 
 /* Opens downward from a trigger near the top of the window; the component
@@ -56675,18 +56694,18 @@ button.composer__subthread-source-parent:hover {
 
 .composer-dropdown__option {
   width: 100%;
-  min-height: 40px;
+  min-height: 30px;
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 9px 10px;
+  gap: 8px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 14px;
-  line-height: 1.35;
+  font-size: 13px;
+  line-height: 18px;
   text-align: left;
 }
 
@@ -56710,7 +56729,7 @@ button.composer__subthread-source-parent:hover {
   width: 14px;
   flex: 0 0 14px;
   color: var(--accent-bright);
-  line-height: 1.35;
+  line-height: 18px;
   text-align: center;
 }
 
@@ -56787,14 +56806,12 @@ button.composer__subthread-source-parent:hover {
   min-width: min(288px, calc(100vw - 32px));
 }
 
-/* An action menu, so it takes the thread context menu's native density
-   rather than the composer pickers' 40px option rows. Scoped to the menu so
-   every row in it, including "Use default for monitor suggestions", matches.
-   A `dense` dropdown (the Environment chip) shares these rows. */
-.composer-thread-options__menu .composer-dropdown__option,
-.composer-dropdown--dense .composer-dropdown__option {
-  min-height: 24px;
-  padding: 4px 8px;
+/* Action-menu rows (see "Composer menu density" above). Scoped to the menu
+   so every row in it, including "Use default for monitor suggestions",
+   matches. */
+.composer-dropdown__menu--dense .composer-dropdown__option {
+  min-height: 28px;
+  padding: 6px 8px;
   border-radius: 4px;
   font-size: 13px;
   line-height: 16px;
@@ -56804,15 +56821,12 @@ button.composer__subthread-source-parent:hover {
    rows above and below the focused one. Draw it inside the row instead. The
    shared rule rings plain `:focus` too (a clicked row, or the row the menu
    focuses on open), so both states need the inset. */
-.composer-thread-options__menu .composer-dropdown__option:focus,
-.composer-thread-options__menu .composer-dropdown__option:focus-visible,
-.composer-dropdown--dense .composer-dropdown__option:focus,
-.composer-dropdown--dense .composer-dropdown__option:focus-visible {
+.composer-dropdown__menu--dense .composer-dropdown__option:focus,
+.composer-dropdown__menu--dense .composer-dropdown__option:focus-visible {
   outline-offset: -2px;
 }
 
-.composer-thread-options__menu .composer-dropdown__separator,
-.composer-dropdown--dense .composer-dropdown__separator {
+.composer-dropdown__menu--dense .composer-dropdown__separator {
   margin: 4px 8px;
 }
 
@@ -56939,7 +56953,7 @@ button.composer__subthread-source-parent:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 10px;
+  padding: 6px 10px;
   margin-bottom: 4px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -57008,15 +57022,17 @@ button.composer__subthread-source-parent:hover {
   width: 100%;
   align-items: center;
   gap: 8px;
-  min-height: 38px;
-  padding: 7px 10px;
+  /* The composer's picker density, the model picker's 30px rows at 13px
+     (see "Composer menu density"). */
+  min-height: 30px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 14px;
-  line-height: 1.35;
+  font-size: 13px;
+  line-height: 18px;
   text-align: left;
   cursor: pointer;
 }
@@ -57186,6 +57202,14 @@ button.composer__subthread-source-parent:hover {
   flex-direction: column;
 }
 
+/* A long list overflows this column, and flex items shrink by default: the
+   rows stop at their min-height, but the 1px divider under the pinned
+   branches shrank to 0px. That left 10px of unexplained space under `main`.
+   Nothing in the list shrinks; the list scrolls instead. */
+.branch-picker__list > * {
+  flex: none;
+}
+
 /* Selected branch: accent label + ✓, mirroring the project picker's
    selected row. The accent fill stays reserved for hover / keyboard
    focus (`.is-active`). */
@@ -57218,6 +57242,9 @@ button.composer__subthread-source-parent:hover {
   border-radius: 999px;
   font-size: 10px;
   font-weight: 600;
+  /* Its own line, not the row's 18px: 14px + padding + border is 18px, so
+     a badge never makes its row taller than a row without one. */
+  line-height: 14px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -57240,7 +57267,7 @@ button.composer__subthread-source-parent:hover {
 
 .branch-picker__divider {
   height: 1px;
-  margin: 5px 8px;
+  margin: 4px 8px;
   background: var(--border-subtle);
 }
 
@@ -62122,12 +62149,12 @@ select.composer__review-input {
   display: inline-flex;
   flex: 0 0 auto;
   width: 28px;
-  height: 24px;
+  height: 28px;
   align-items: center;
   justify-content: center;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 4px;
   background: transparent;
   color: var(--text-secondary);
 }

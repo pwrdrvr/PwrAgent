@@ -91,8 +91,8 @@ export function ComposerDropdown(props: {
   busy?: boolean;
   compact?: boolean;
   /**
-   * Give the open list the thread options menu's row density (24px rows)
-   * instead of the pickers' 40px rows. For a short list of plain names.
+   * Give the open list the thread options menu's row density (28px action
+   * rows) instead of the pickers' 30px rows. For a short list of plain names.
    */
   dense?: boolean;
   disabled?: boolean;
@@ -230,7 +230,7 @@ export function ComposerDropdown(props: {
     }
   }, [open, showingOther]);
 
-  // The flyout is first placed from an estimate of 40px rows, but a row
+  // The flyout is first placed from an estimate of 30px rows, but a row
   // with a description line is taller. Once it is laid out, place it again
   // from its real height, and again whenever its rows change while open
   // (a provider's catalog state can arrive then).
@@ -332,7 +332,7 @@ export function ComposerDropdown(props: {
     const row = otherButtonRef.current?.getBoundingClientRect();
     if (row) {
       const width = Math.min(260, window.innerWidth - 16);
-      const height = Math.min(420, window.innerHeight - 128, otherOptions.length * 40 + 12);
+      const height = Math.min(420, window.innerHeight - 128, otherOptions.length * 30 + 12);
       const padding = 8;
       const right = Math.max(padding, row.right + 4);
       const left = row.left - width - 4;
@@ -423,12 +423,18 @@ export function ComposerDropdown(props: {
     </div>
   ) : null;
 
+  // Density is the menu's own class, so it survives whatever wraps the menu.
+  const menuClassName = [
+    "composer-dropdown__menu",
+    props.menuPlacement === "below" ? "composer-dropdown__menu--below" : "",
+    props.dense ? "composer-dropdown__menu--dense" : "",
+  ].filter(Boolean).join(" ");
+
   return (
     <div
       className={[
         "composer-dropdown",
         props.compact ? "composer-dropdown--compact" : "",
-        props.dense ? "composer-dropdown--dense" : "",
         props.kind === "branch" ? "composer-dropdown--branch" : "",
         props.iconOnly && Icon ? "composer-dropdown--icon-only" : "",
         props.tone === "active" ? "composer-dropdown--active" : "",
@@ -523,9 +529,7 @@ export function ComposerDropdown(props: {
           `aria-input-field-name` failure on every dropdown in the app. */}
       {open && (props.menuAction || props.footnote) ? (
         <div
-          className={`composer-dropdown__menu${
-            props.menuPlacement === "below" ? " composer-dropdown__menu--below" : ""
-          }`}
+          className={menuClassName}
           style={props.menuPlacement === "below" ? belowMenuPosition : undefined}
         >
           {menuActionRow && !actionAfterList ? menuActionRow : null}
@@ -540,9 +544,7 @@ export function ComposerDropdown(props: {
       ) : open ? (
         <div
           aria-label={props.ariaLabel}
-          className={`composer-dropdown__menu${
-            props.menuPlacement === "below" ? " composer-dropdown__menu--below" : ""
-          }`}
+          className={menuClassName}
           id={listboxId}
           role="listbox"
           style={props.menuPlacement === "below" ? belowMenuPosition : undefined}

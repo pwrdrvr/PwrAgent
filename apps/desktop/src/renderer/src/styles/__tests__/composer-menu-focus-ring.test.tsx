@@ -50,11 +50,16 @@ function focusedRow(menuClass: string, focus: keyof typeof FOCUS_STATES): HTMLBu
 }
 
 describe("composer menu row focus ring", () => {
-  const THREAD_OPTIONS = "composer-dropdown__menu composer-thread-options__menu";
-  const DENSE = "composer-dropdown composer-dropdown--dense";
+  // Each menu's own class list. Density is the menu's class, so a dense
+  // `ComposerDropdown` renders the same `--dense` menu the Run split does.
+  const THREAD_OPTIONS = "composer-dropdown__menu composer-dropdown__menu--dense composer-thread-options__menu";
+  const RUN_SPLIT = "composer-dropdown__menu composer-dropdown__menu--dense composer-run__menu";
+  const DENSE = "composer-dropdown__menu composer-dropdown__menu--dense";
   it.each([
     { name: "thread options menu", menuClass: THREAD_OPTIONS, focus: "keyboard" },
     { name: "thread options menu", menuClass: THREAD_OPTIONS, focus: "pointer" },
+    { name: "Run split menu", menuClass: RUN_SPLIT, focus: "keyboard" },
+    { name: "Run split menu", menuClass: RUN_SPLIT, focus: "pointer" },
     { name: "dense dropdown", menuClass: DENSE, focus: "keyboard" },
     { name: "dense dropdown", menuClass: DENSE, focus: "pointer" },
   ] as const)("stays inside the focused row in the $name ($focus focus)", ({ menuClass, focus }) => {
