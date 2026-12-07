@@ -90,6 +90,7 @@ it("shows a turn's first files with their actions in view and sends the rest to 
   await waitFor(() => expect(within(card).getByRole("button", { name: "Copied URI for File 1" })).toBeVisible());
   fireEvent.click(within(card).getByRole("button", { name: "2 more in Details" }));
   expect(onOpenInDetails).toHaveBeenCalledTimes(1);
+  expect(onOpenInDetails).toHaveBeenCalledWith("output-files");
 });
 
 it("formats a location without credentials", () => {

@@ -28,7 +28,7 @@ import {
   flattenEditedFileGroups,
   type EditedFileGroup,
 } from "../edited-file-groups";
-import type { EditedFilesDock } from "./context-tab";
+import type { ChangesReveal, EditedFilesDock } from "./context-tab";
 import {
   commitFileImageEntry,
   isPreviewableImage,
@@ -53,8 +53,8 @@ type EditsPanelProps = {
   /** Published, updated, read, and deleted artifacts for the open thread (newest first). */
   artifacts?: readonly ThreadArtifactRecord[];
   outputFiles?: readonly AppServerThreadOutputFile[];
-  /** Incremented when a turn-card overflow link asks to jump to the Artifacts section. */
-  artifactsRevealKey?: number;
+  /** The section a turn card's overflow link asked to show. */
+  changesReveal?: ChangesReveal;
   /** Newest-first accumulated edited-file groups for the open thread. */
   groups: EditedFileGroup[];
   /** Git commit lifecycle per group key, from `useEditCommitStates`. */
@@ -495,19 +495,19 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
   const hasArtifacts = artifacts.length > 0;
   const hasGroups = props.groups.length > 0;
   const showViewToggle = props.groups.length > 1;
+  const changesReveal = props.changesReveal;
   useEffect(() => {
-    if (!props.artifactsRevealKey) return;
-    // A turn's overflow link names Details for both its pages and its files;
-    // Output files follows Artifacts, so the first one present is the target.
+    if (!changesReveal) return;
+    // Pages and files each have a link; each shows its own section.
     const target = bodyRef.current?.querySelector<HTMLElement>(
-      '[data-details-section="artifacts"], [data-details-section="output-files"]',
+      `[data-details-section="${changesReveal.section}"]`,
     );
     if (target) {
       target.scrollIntoView?.({ block: "start" });
     } else if (bodyRef.current) {
       bodyRef.current.scrollTop = 0;
     }
-  }, [props.artifactsRevealKey]);
+  }, [changesReveal]);
   const dockTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   // Icon-only toggle (the full label would crowd the header at narrow rail
   // widths): an up arrow that fills with the accent when the edits are also

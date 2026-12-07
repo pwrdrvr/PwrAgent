@@ -4,6 +4,7 @@ import { httpsArtifactUrl } from "@pwragent/shared/thread-artifacts";
 import { CheckIcon, CopyIcon, FileIcon, PopoutIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { ChangesRevealSection } from "./context-panels/context-tab";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { MAX_TURN_ARTIFACT_ROWS } from "./TranscriptTurnArtifacts";
@@ -96,7 +97,7 @@ export function ThreadOutputFiles({ files }: { files: readonly AppServerThreadOu
 export function TranscriptTurnOutputFiles({ files, desktopApi, onOpenInDetails }: {
   files: readonly AppServerThreadOutputFile[];
   desktopApi?: Pick<DesktopApi, "copyText">;
-  onOpenInDetails?: () => void;
+  onOpenInDetails?: (section: ChangesRevealSection) => void;
 }) {
   const [copiedKey, setCopiedKey] = useState<string>();
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -158,7 +159,11 @@ export function TranscriptTurnOutputFiles({ files, desktopApi, onOpenInDetails }
       })}
       {files.length > visible.length ? (
         onOpenInDetails ? (
-          <button type="button" className="transcript-artifact-card__more" onClick={onOpenInDetails}>
+          <button
+            type="button"
+            className="transcript-artifact-card__more"
+            onClick={() => onOpenInDetails("output-files")}
+          >
             {more}
           </button>
         ) : (

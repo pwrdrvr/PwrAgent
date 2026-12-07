@@ -88,6 +88,7 @@ import {
   type ContextTabId,
   type ContextRailTabId,
   type ActionRunsDock,
+  type ChangesReveal,
   type DetailsSegmentId,
   type EditedFilesDock,
 } from "./context-panels/context-tab";
@@ -243,8 +244,8 @@ type ThreadContextPanelProps = {
   /** Published, updated, read, and deleted artifacts for the Changes tab (newest first). */
   artifacts?: readonly ThreadArtifactRecord[];
   outputFiles?: readonly AppServerThreadOutputFile[];
-  /** Incremented when a turn-card overflow link asks to reveal Artifacts in Changes. */
-  artifactsRevealKey?: number;
+  /** The Changes section a turn card's overflow link asked to show. */
+  changesReveal?: ChangesReveal;
   /** Accumulated edited-file groups for the Edits tab (newest first). */
   editedFileGroups?: EditedFileGroup[];
   editedFileCommitStates?: Record<string, EditGroupCommitState>;
@@ -1264,7 +1265,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             backend={thread.source}
             artifacts={artifacts}
             outputFiles={props.outputFiles}
-            artifactsRevealKey={props.artifactsRevealKey}
+            changesReveal={props.changesReveal}
             groups={editedFileGroups}
             commitStatesByKey={props.editedFileCommitStates}
             worktreeRoot={editsWorktreeRoot}
