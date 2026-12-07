@@ -1149,7 +1149,10 @@ test("keeps the anchored row top pinned across remount when a lazy font shrinks 
       );
       return row?.dataset.entryId;
     });
-    await expect.poll(readingRow).toMatch(/^4\d$|^3\d$/);
+    // Any row in the middle half of the 80 will do: the half-height scroll
+    // lands where the measured tail and the 88px estimates for the rest put
+    // it, which moves whenever a message's height changes.
+    await expect.poll(readingRow).toMatch(/^[2-5]\d$/);
     await expect.poll(() => fontRequests).toBeGreaterThan(0);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const anchoredId = (await readingRow())!;
@@ -1557,3 +1560,118 @@ test("stays scrolled up on overlay-scrollbar drag or focused-child PageUp during
     expect(settled.scrollTop, `${method} must stay scrolled up`).toBeLessThan(settled.maxScroll - 100);
   }
 });
+
+// Message actions sit in a row UNDER each message, as in bb, t3code and
+// Claude: at the bubble's end edge under a message you typed, at the start
+// edge under an answer. The row never covers another entry, and while you
+// read a long answer whose end is out of view, its Copy stays in view and
+// clickable. Before this, your controls floated to the left of the bubble
+// and an answer's Copy hung below its last line, off screen.
+for (const useWindow of [false, true]) {
+  test(`message actions sit under each message and stay reachable on a long answer${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate((useWindow) => {
+      const turn = { id: "turn-actions", status: "completed" as const, startedAt: 1_000, completedAt: 9_000 };
+      const longAnswer = Array.from(
+        { length: 40 },
+        (_, index) => `Paragraph ${index + 1} of the summary, long enough to wrap across the transcript column at this width.`,
+      ).join("\n\n");
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "ask", role: "user", text: "Summarize the delivery loop changes.", turn, createdAt: 1_000 },
+        { type: "message", id: "long-answer", role: "assistant", phase: "final", text: longAnswer, turn, createdAt: 8_000 },
+        {
+          type: "message",
+          id: "follow-up",
+          role: "user",
+          text: "Now check the reconciliation path and the cancellation path, and tell me which one owns the worktree cleanup.",
+          createdAt: 9_500,
+        },
+        { type: "message", id: "short-answer", role: "assistant", phase: "final", text: "The reconciliation path owns it.", createdAt: 9_800 },
+      ], { height: 560, useWindow });
+    }, useWindow);
+    const scroller = page.locator(".transcript-list__items");
+
+    // Every article on screen, by entry id, so a row can be checked against
+    // all the others.
+    const geometry = (id: string) => page.evaluate((id) => {
+      const box = (element: Element | null | undefined) => {
+        if (!element) return undefined;
+        const rect = element.getBoundingClientRect();
+        return { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left };
+      };
+      const articles = [...document.querySelectorAll(`[data-entry-id="${id}"] article.transcript-message`)];
+      const last = articles.at(-1);
+      const row = last?.querySelector(":scope > .transcript-message__controls, :scope > .transcript-message__answer-actions");
+      const copy = row?.querySelector<HTMLElement>("[aria-label='Copy message']");
+      const copyBox = box(copy);
+      const hit = copyBox
+        ? document.elementFromPoint((copyBox.left + copyBox.right) / 2, (copyBox.top + copyBox.bottom) / 2)
+        : null;
+      const others = [...document.querySelectorAll("article.transcript-message")]
+        .filter((article) => !articles.includes(article))
+        .map((article) => box(article)!);
+      return {
+        message: box(last),
+        text: box(last?.querySelector(".transcript-message__text")),
+        row: box(row),
+        rowZ: row ? Number(getComputedStyle(row).zIndex) || 0 : 0,
+        fadeZ: Number(getComputedStyle(document.querySelector(".transcript-list__fade--bottom")!).zIndex),
+        copyHit: Boolean(copy && hit && copy.contains(hit)),
+        others,
+        scroller: box(document.querySelector(".transcript-list__items")),
+      };
+    }, id);
+    const overlaps = (a: { top: number; right: number; bottom: number; left: number }, b: typeof a) =>
+      Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5
+      && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5;
+
+    // Your messages: under the bubble, at its end edge, covering nothing.
+    for (const id of ["ask", "follow-up"]) {
+      const bubble = page.locator(`[data-entry-id="${id}"] article.transcript-message--user`);
+      await bubble.scrollIntoViewIfNeeded();
+      await bubble.hover();
+      const g = await geometry(id);
+      expect(g.row, `${id}: has an action row`).toBeDefined();
+      expect(g.row!.top, `${id}: row sits under the bubble`).toBeGreaterThanOrEqual(g.message!.bottom);
+      expect(Math.abs(g.row!.right - g.message!.right), `${id}: row ends at the bubble's end edge`).toBeLessThanOrEqual(1);
+      expect(g.row!.left, `${id}: row stays within the bubble's width`).toBeGreaterThanOrEqual(g.message!.left);
+      expect(g.copyHit, `${id}: Copy is clickable`).toBe(true);
+      for (const other of g.others) {
+        expect(overlaps(g.row!, other), `${id}: row covers another message`).toBe(false);
+      }
+    }
+
+    // A long answer read from its middle: Copy is in view and clickable.
+    await scroller.evaluate((element) => {
+      const answer = element.querySelector<HTMLElement>('[data-entry-id="long-answer"] article')!;
+      element.scrollTop += answer.getBoundingClientRect().top - element.getBoundingClientRect().top - 40;
+    });
+    const answer = page.locator('[data-entry-id="long-answer"] article.transcript-message--assistant').last();
+    await answer.hover({ position: { x: 200, y: 200 } });
+    await expect(answer.locator(".transcript-message__answer-actions")).toHaveCSS("opacity", "1");
+    const reading = await geometry("long-answer");
+    expect(reading.message!.bottom, "the answer runs past the view").toBeGreaterThan(reading.scroller!.bottom);
+    expect(reading.row!.top, "Copy is in view").toBeGreaterThanOrEqual(reading.scroller!.top);
+    expect(reading.row!.bottom, "Copy is in view").toBeLessThanOrEqual(reading.scroller!.bottom);
+    expect(reading.rowZ, "Copy rides above the bottom fade").toBeGreaterThan(reading.fadeZ);
+    expect(reading.copyHit, "Copy is clickable over the answer").toBe(true);
+
+    // Each answer, read to its end: the row sits under its text, at the
+    // start edge, covering no other message.
+    for (const id of ["long-answer", "short-answer"]) {
+      const last = page.locator(`[data-entry-id="${id}"] article.transcript-message--assistant`).last();
+      await last.evaluate((element) => element.scrollIntoView({ block: "end" }));
+      await scroller.evaluate((element) => { element.scrollTop += 40; });
+      // Point at its last line, so the hover does not scroll the answer.
+      const lastBox = (await last.boundingBox())!;
+      await last.hover({ position: { x: 20, y: lastBox.height - 34 } });
+      const g = await geometry(id);
+      expect(g.row!.top, `${id}: row sits under the text`).toBeGreaterThanOrEqual(g.text!.bottom);
+      expect(Math.abs(g.row!.left - g.text!.left), `${id}: row starts at the text's edge`).toBeLessThanOrEqual(1);
+      expect(g.copyHit, `${id}: Copy is clickable`).toBe(true);
+      for (const other of g.others) {
+        expect(overlaps(g.row!, other), `${id}: row covers another message`).toBe(false);
+      }
+    }
+  });
+}

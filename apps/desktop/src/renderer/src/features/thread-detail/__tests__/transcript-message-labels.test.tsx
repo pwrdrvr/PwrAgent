@@ -11,11 +11,12 @@ import { TranscriptWorkPhaseGroup } from "../TranscriptWorkPhaseGroup";
 
 afterEach(cleanup);
 
-// The rules: a message you typed shows no label, and its time and controls sit
-// in one row under its bubble. A message from anywhere else keeps its
-// provenance label in the bubble's header, and its time moves to the same row.
-// An answer shows no "Assistant" label; its time and copy control stay
-// reachable on hover or focus.
+// The rules: a message you typed shows no label and tucks its time into its
+// last line; rewind and copy sit in a row under its bubble. A message from
+// anywhere else keeps its provenance label and time in the bubble's header,
+// and its rewind and copy move to the same row under the bubble. An answer
+// shows no "Assistant" label; its copy and time sit in a row under its last
+// line, reachable on hover or focus.
 
 const turn = { id: "turn-1", status: "in_progress" as const };
 const createdAt = Date.parse("2026-12-02T09:24:00Z");
@@ -61,7 +62,9 @@ function renderMessage(message: Partial<AppServerThreadMessageEntry>) {
 function answerState(container: HTMLElement) {
   return [...container.querySelectorAll("article.transcript-message--assistant")].map((article) => ({
     text: article.querySelector(".transcript-message__text")?.textContent,
-    floats: article.classList.contains("transcript-message--quiet-header"),
+    // The row under the answer is the article's last child, after its text.
+    actionsUnder: article.lastElementChild?.matches(".transcript-message__answer-actions") === true
+      && article.querySelector(".transcript-message__header") === null,
     roleHidden: article
       .querySelector(".transcript-message__role")
       ?.classList.contains("transcript-message__role--hidden"),
@@ -84,7 +87,7 @@ describe("answers", () => {
       commentary("m3"),
     ]);
 
-    const quiet = (text: string) => ({ text, floats: true, roleHidden: true });
+    const quiet = (text: string) => ({ text, actionsUnder: true, roleHidden: true });
     expect(answerState(container)).toEqual([
       quiet("Commentary m0."),
       quiet("Commentary m1."),
@@ -92,32 +95,34 @@ describe("answers", () => {
     ]);
   });
 
-  it("keep the label for screen readers, and their time and copy control", () => {
+  it("keep the label for screen readers, and put copy then time in the row under them", () => {
     const { container } = renderOpenGroup([commentary("m0")]);
-    const answer = container.querySelector(".transcript-message--quiet-header");
+    const answer = container.querySelector("article.transcript-message--assistant");
     expect(answer?.querySelector(".transcript-message__role")?.textContent).toBe("Assistant");
-    expect(answer?.querySelector("time.transcript-message__time")).not.toBeNull();
-    expect(answer?.querySelector("[aria-label='Copy message']")).not.toBeNull();
+    const row = answer?.querySelector(":scope > .transcript-message__answer-actions");
+    expect([...row?.children ?? []].map((child) => child.getAttribute("aria-label") ?? child.tagName))
+      .toEqual(["Copy message", "TIME"]);
   });
 
-  // The time and copy float under the answer, so they never cover the
-  // table's Copy, Pin and Expand row or a code block's Copy control at its
-  // top corner (the desktop E2E table-toolbar spec checks the geometry).
+  // The copy and time sit under the answer, so they never cover the table's
+  // Copy, Pin and Expand row or a code block's Copy control at its top corner
+  // (the desktop E2E table-toolbar spec checks the geometry).
   it.each([
     ["a table", "| Check | Result |\n| --- | --- |\n| lint | passed |\n\nBoth checks passed.", ".thread-markdown__table-actions"],
     ["a code block", "```sh\npnpm lint\n```\n\nLint passed.", ".transcript-codeblock__copy"],
-  ])("float their time and copy under them when they open with %s", (_name, text, corner) => {
+  ])("put their copy and time under them when they open with %s", (_name, text, corner) => {
     const { container } = renderOpenGroup([commentary("m0"), commentary("m1", text)]);
     expect(container.querySelector(corner)).not.toBeNull();
-    expect(answerState(container).map((row) => [row.floats, row.roleHidden])).toEqual([
-      [true, true],
-      [true, true],
-    ]);
+    expect(container.querySelectorAll("[aria-label='Copy message']")).toHaveLength(2);
+    expect(answerState(container).map((row) => row.roleHidden)).toEqual([true, true]);
+    // A split-off table is its own article: the row goes under the last one.
+    const articles = [...container.querySelectorAll("article.transcript-message--assistant")];
+    expect(articles.at(-1)?.lastElementChild?.matches(".transcript-message__answer-actions")).toBe(true);
   });
 });
 
 describe("your messages", () => {
-  it("show no label, tuck the time into the bubble, and float rewind and copy beside it", () => {
+  it("show no label, tuck the time into the bubble, and put rewind and copy in the row under it", () => {
     const { container } = renderMessage({});
     const bubble = container.querySelector("article.transcript-message--user")!;
 
@@ -139,7 +144,7 @@ describe("your messages", () => {
     expect(bubble.querySelectorAll("time")).toHaveLength(1);
   });
 
-  it("keep the time with the floating controls when there is no text to tuck it into", () => {
+  it("keep the time in the row under the bubble when there is no text to tuck it into", () => {
     const { container } = renderMessage({
       text: "",
       parts: [{ type: "image", url: "data:image/png;base64,QQ==" }],
@@ -151,7 +156,7 @@ describe("your messages", () => {
 });
 
 describe("messages you did not type here", () => {
-  it("keep their provenance and time in one header row, and float rewind and copy beside the bubble", () => {
+  it("keep their provenance and time in one header row, and put rewind and copy under the bubble", () => {
     const { container } = renderMessage({
       origin: {
         kind: "messaging",
