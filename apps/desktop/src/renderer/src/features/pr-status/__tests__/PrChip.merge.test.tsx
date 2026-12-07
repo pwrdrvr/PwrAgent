@@ -351,7 +351,14 @@ describe("PullRequestMergeProvider", () => {
       </PullRequestMergeProvider>,
     );
     await expect(service!.merge({ thread: THREAD, pr: pr(), method: "squash", rememberMethod: false })).resolves.toBe(true);
-    expect(showNotice).toHaveBeenLastCalledWith(expect.objectContaining({ tone: "success", title: "Squash-merged #11" }));
+    expect(showNotice).toHaveBeenLastCalledWith(expect.objectContaining({
+      tone: "success", title: "Squash-merged #11", message: "Change 11",
+      threadLink: expect.objectContaining({ backend: "codex", threadId: "thread-a" }),
+      pullRequest: pr(),
+    }));
+    // A PR whose title has not loaded names its repository instead.
+    await service!.merge({ thread: THREAD, pr: pr({ title: "" }), method: "squash", rememberMethod: false });
+    expect(showNotice.mock.lastCall?.[0].message).toBe("acme/orbit");
 
     // A peer's thread names its owner, which main sends the merge to.
     const owner = { scope: "remote", instanceId: "peer-a" } as const;
@@ -364,9 +371,18 @@ describe("PullRequestMergeProvider", () => {
       new Error("Error invoking remote method 'thread-pull-request:merge': Error: gh pr merge failed: not mergeable"),
     );
     await expect(service!.merge({ thread: THREAD, pr: pr(), method: "squash", rememberMethod: false })).resolves.toBe(false);
-    expect(showNotice).toHaveBeenLastCalledWith(expect.objectContaining({
+    // The toast names the thread and PR as chips, not as a repeated repo line.
+    const failure = showNotice.mock.lastCall?.[0];
+    expect(failure).toMatchObject({
       tone: "error", title: "Could not merge #11", message: "gh pr merge failed: not mergeable",
-    }));
+      threadLink: { backend: "codex", threadId: "thread-a" },
+      pullRequest: pr(),
+    });
+    expect(failure).not.toHaveProperty("detail");
+    // A peer's thread chip names the owner it lives on.
+    desktopApi.mergeThreadPullRequest.mockRejectedValueOnce(new Error("not mergeable"));
+    await service!.merge({ thread: { ...THREAD, federationTarget: owner }, pr: pr(), method: "squash", rememberMethod: false });
+    expect(showNotice.mock.lastCall?.[0].threadLink).toMatchObject({ threadId: "thread-a", instanceId: "peer-a" });
   });
 
   it("gives a window without the merge API no service", () => {

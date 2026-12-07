@@ -15753,6 +15753,9 @@ button.stack-display__thread,
 
 .app-notice-toast__thread-link {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
   margin-top: 6px;
 }
