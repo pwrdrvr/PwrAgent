@@ -781,7 +781,7 @@ describe("ThreadMarkdown", () => {
 
     expect(screen.getByRole("link", { name: fileName })).toHaveAttribute(
       "data-tooltip",
-      `Preview /repo/PwrAgent/${fileName} (Alt+Click to open in Zed)`
+      `Preview ${fileName} (Alt+Click to open in Zed)`
     );
     expect(document.querySelector(".thread-markdown__editor-link")).toBeNull();
 

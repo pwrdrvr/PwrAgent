@@ -48,15 +48,17 @@ export function formatPathRelativeToDirectories(
   const roots = [...(directoryPaths ?? [])]
     .map((root): NormalizedDirectoryPath => {
       const normalized = normalizePath(root);
+      const isWindowsRoot = isWindowsFilesystemPath(root);
+      const segments = splitNormalizedPathSegments(normalized);
       return {
-        caseInsensitive: valueIsWindowsPath || isWindowsFilesystemPath(root),
-        isRootSlash: normalized === "/",
+        caseInsensitive: valueIsWindowsPath || isWindowsRoot,
+        isRootSlash: normalized.startsWith("/") && !isWindowsRoot && segments.length === 0,
         normalized,
-        segments: splitNormalizedPathSegments(normalized),
-        separator: isWindowsFilesystemPath(root) ? "\\" : "/",
+        segments,
+        separator: isWindowsRoot ? "\\" : "/",
       };
     })
-    .filter((root) => Boolean(root.normalized))
+    .filter((root) => root.isRootSlash || root.segments.length > 0)
     .sort((left, right) => {
       if (right.segments.length !== left.segments.length) {
         return right.segments.length - left.segments.length;
@@ -69,8 +71,12 @@ export function formatPathRelativeToDirectories(
       if (normalizedValue === "/") {
         return ".";
       }
-      if (normalizedValue.startsWith("/")) {
-        return formatSeparators(normalizedValue.slice(1) || ".", root.separator);
+      if (normalizedValue.startsWith("/") && !isWindowsFilesystemPath(trimmed)) {
+        const relativeSegments = valueSegments.slice(1);
+        if (hasEscapingParentSegment(relativeSegments)) {
+          continue;
+        }
+        return formatSeparators(relativeSegments.join("/") || ".", root.separator);
       }
       continue;
     }
@@ -95,11 +101,14 @@ export function formatPathRelativeToDirectories(
         return ".";
       }
       const relativeSegments = valueSegments.slice(root.segments.length);
+      if (hasEscapingParentSegment(relativeSegments)) {
+        continue;
+      }
       return formatSeparators(relativeSegments.join("/") || ".", root.separator);
     }
   }
 
-  if (!isAbsolutePath(trimmed)) {
+  if (!isAbsolutePath(trimmed) && !trimmed.startsWith("~/")) {
     const windowsRoot = roots.find((root) => root.separator === "\\");
     if (windowsRoot) {
       return formatSeparators(trimmed, windowsRoot.separator);
@@ -107,6 +116,69 @@ export function formatPathRelativeToDirectories(
   }
 
   return formatFilesystemPath(trimmed);
+}
+
+/**
+ * Collect all workspace directory roots owned by a thread (active worktrees,
+ * linked directories, and `projectKey`), deduplicated and trimmed, so every
+ * surface strips the same prefixes.
+ */
+export function threadDirectoryPaths(thread: {
+  projectKey?: string;
+  linkedDirectories?: readonly { path?: string; worktreePath?: string }[];
+}): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const push = (candidate: string | undefined): void => {
+    const trimmed = candidate?.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      return;
+    }
+    seen.add(trimmed);
+    paths.push(trimmed);
+  };
+  for (const directory of thread.linkedDirectories ?? []) {
+    push(directory.worktreePath);
+    push(directory.path);
+  }
+  push(thread.projectKey);
+  return paths;
+}
+
+/**
+ * Format a file path for a thread-scoped tooltip or label:
+ * - Strip the longest matching non-root thread directory/worktree prefix when
+ *   the path lies strictly inside it.
+ * - Otherwise (outside the thread's directories, or pointing at a directory
+ *   root itself), fall back to `abbreviateHomePath`.
+ *
+ * Expands leading `~/` on both the file path and directory roots when `homeDir`
+ * is known so tilde-spelled links match absolute worktree roots.
+ */
+export function formatThreadFilePath(
+  value: string,
+  directoryPaths: readonly string[] | undefined,
+  homeDir?: string,
+): string {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return "";
+  }
+  const expandedValue = expandPosixHomePrefix(trimmed, homeDir);
+  const stripRoots = (directoryPaths ?? [])
+    .map((root) => root.trim())
+    .filter((root) => isNonRootDirectoryPrefix(root))
+    .map((root) => expandPosixHomePrefix(root, homeDir))
+    .filter((root) => isNonRootDirectoryPrefix(root));
+
+  if (stripRoots.length > 0) {
+    const relative = formatPathRelativeToDirectories(expandedValue, stripRoots);
+    if (relative && relative !== "." && !isAbsolutePath(relative)) {
+      return relative;
+    }
+  }
+
+  return abbreviateHomePath(expandedValue, homeDir);
 }
 
 function formatSeparators(value: string, separator: "/" | "\\"): string {
@@ -262,15 +334,68 @@ function splitNormalizedPathSegments(normalized: string): string[] {
   if (!normalized || normalized === "/") {
     return [];
   }
+  const cleanTail = (tail: string): string[] =>
+    tail.split("/").filter((segment) => segment.length > 0 && segment !== ".");
   // Preserve leading `//` for UNC / extended Windows roots (`//server/share`, `//?/C:`)
   // as an explicit marker so UNC paths never collide with ordinary POSIX paths.
-  if (normalized.startsWith("//")) {
-    return ["//", ...normalized.slice(2).split("/")];
+  if (normalized.startsWith("//") && !normalized.startsWith("///")) {
+    return ["//", ...cleanTail(normalized.slice(2))];
   }
   if (normalized.startsWith("/")) {
-    return ["/", ...normalized.slice(1).split("/")];
+    const segments = cleanTail(normalized.replace(/^\/+/, ""));
+    return segments.length > 0 ? ["/", ...segments] : [];
   }
-  return normalized.split("/");
+  return cleanTail(normalized);
+}
+
+function hasEscapingParentSegment(segments: readonly string[]): boolean {
+  let depth = 0;
+  for (const segment of segments) {
+    if (segment === "..") {
+      depth -= 1;
+      if (depth < 0) {
+        return true;
+      }
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+}
+
+function expandPosixHomePrefix(value: string, homeDir: string | undefined): string {
+  if (!homeDir?.startsWith("/") || !value.startsWith("~")) {
+    return value;
+  }
+  const home = homeDir.replace(/\/+$/, "");
+  if (!home) {
+    return value;
+  }
+  if (value === "~") {
+    return home;
+  }
+  if (value.startsWith("~/")) {
+    return `${home}${value.slice(1)}`;
+  }
+  return value;
+}
+
+function isNonRootDirectoryPrefix(root: string): boolean {
+  if (!root) {
+    return false;
+  }
+  const normalized = normalizePath(root);
+  const segments = splitNormalizedPathSegments(normalized);
+  if (root.startsWith("~/")) {
+    return segments.length >= 2;
+  }
+  if (isWindowsFilesystemPath(root)) {
+    return segments[0] === "//" ? segments.length >= 3 : segments.length >= 2;
+  }
+  if (root.startsWith("/")) {
+    return segments.length >= 2;
+  }
+  return false;
 }
 
 function normalizePathSegmentForComparison(

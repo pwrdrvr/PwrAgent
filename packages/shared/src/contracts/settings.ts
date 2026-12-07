@@ -3278,6 +3278,7 @@ export type MarkdownFileViewerContext = {
   title: string;
   threadTitle?: string;
   projectPath?: string;
+  directoryPaths?: string[];
 };
 
 export type OpenMarkdownFileViewerRequest = {

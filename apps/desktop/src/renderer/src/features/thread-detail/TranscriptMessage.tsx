@@ -94,6 +94,7 @@ type TranscriptMessageProps = {
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
+  directoryPaths?: readonly string[];
   fileViewerContext?: MarkdownFileViewerContext;
   message: AppServerThreadMessageEntry;
   parentThreadId: string;
@@ -367,6 +368,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             index,
             applications: props.applications,
             desktopApi: props.desktopApi,
+            directoryPaths: props.directoryPaths,
             fileViewerContext: props.fileViewerContext,
             imageParts,
             onOpenImage: props.onOpenImage,
@@ -454,6 +456,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
                 index,
                 applications: props.applications,
                 desktopApi: props.desktopApi,
+                directoryPaths: props.directoryPaths,
                 fileViewerContext: props.fileViewerContext,
                 imageParts,
                 onOpenImage: props.onOpenImage,
@@ -550,6 +553,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
                   index,
                   applications: props.applications,
                   desktopApi: props.desktopApi,
+                  directoryPaths: props.directoryPaths,
                   fileViewerContext: props.fileViewerContext,
                   imageParts,
                   onOpenImage: props.onOpenImage,
@@ -632,6 +636,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
                   index,
                   applications: props.applications,
                   desktopApi: props.desktopApi,
+                  directoryPaths: props.directoryPaths,
                   fileViewerContext: props.fileViewerContext,
                   imageParts,
                   onOpenImage: props.onOpenImage,
@@ -718,6 +723,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
                   index,
                   applications: props.applications,
                   desktopApi: props.desktopApi,
+                  directoryPaths: props.directoryPaths,
                   fileViewerContext: props.fileViewerContext,
                   imageParts,
                   onOpenImage: props.onOpenImage,
@@ -787,6 +793,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               applications={props.applications}
               className="transcript-message__text-block"
               desktopApi={props.desktopApi}
+              directoryPaths={props.directoryPaths}
               fileViewerContext={props.fileViewerContext}
               skills={props.skills}
               text={title}
@@ -964,6 +971,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
                 index,
                 applications: props.applications,
                 desktopApi: props.desktopApi,
+                directoryPaths: props.directoryPaths,
                 fileViewerContext: props.fileViewerContext,
                 imageAlign: "end",
                 imageParts,
@@ -1002,6 +1010,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               index,
               applications: props.applications,
               desktopApi: props.desktopApi,
+              directoryPaths: props.directoryPaths,
               fileViewerContext: props.fileViewerContext,
               imageAlign: onYourSide ? "end" : "start",
               imageParts,
@@ -1460,6 +1469,7 @@ function renderMessageSegment(params: {
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
+  directoryPaths?: readonly string[];
   fileViewerContext?: MarkdownFileViewerContext;
   imageAlign?: "start" | "end";
   imageParts?: AppServerThreadImagePart[];
@@ -1506,6 +1516,7 @@ function renderMessageSegment(params: {
       applications={params.applications}
       className="transcript-message__text-block"
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       fileViewerContext={params.fileViewerContext}
       imageParts={params.imageParts}
       onOpenImage={params.onOpenImage}

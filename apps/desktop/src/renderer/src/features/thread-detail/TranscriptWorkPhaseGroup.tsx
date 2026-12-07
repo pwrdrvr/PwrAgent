@@ -226,6 +226,7 @@ function renderEntry(params: {
       key={entry.id}
       applications={params.applications}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       entry={entry}
       fileViewerContext={params.fileViewerContext}
       threadLinkSource={params.threadLinkSource}
@@ -235,6 +236,7 @@ function renderEntry(params: {
       key={entry.id}
       applications={params.applications}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       entry={entry}
       expanded={params.expandedActivityIds?.has(entry.id)}
       fileViewerContext={params.fileViewerContext}
@@ -260,6 +262,7 @@ function renderEntry(params: {
       key={entry.id}
       applications={params.applications}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       fileViewerContext={params.fileViewerContext}
       message={entry}
       parentThreadId={params.parentThreadId}

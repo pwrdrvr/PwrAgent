@@ -141,6 +141,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
         createdAt={entry.createdAt}
         desktopApi={props.desktopApi}
         detail={directDetail}
+        directoryPaths={props.directoryPaths}
         expanded={isExpanded}
         fileViewerContext={props.fileViewerContext}
         skills={props.skills}
@@ -541,6 +542,7 @@ function TranscriptActivityDetailRow(props: {
         applications={props.applications}
         className="transcript-activity__detail-markdown"
         desktopApi={props.desktopApi}
+        directoryPaths={props.directoryPaths}
         fileViewerContext={props.fileViewerContext}
         skills={props.skills}
         text={markdown}
