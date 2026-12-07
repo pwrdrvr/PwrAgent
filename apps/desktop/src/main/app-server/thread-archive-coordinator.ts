@@ -2849,7 +2849,11 @@ export class ThreadArchiveCoordinator {
     }
     this.activeObservationsByBackend.set(params.backend, active);
     if (addedActiveThread || missingThreadIds.size > 0) {
-      this.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      this.archiveCleanupReads.invalidate(params.backend);
+      if (params.backend === "codex") {
+        this.context.providers.codex.invalidateThreadListings?.(undefined,
+          params.completeInventory && missingThreadIds.size === 0 ? { activeThreadIds: active.keys() } : "all");
+      }
     }
     if (!params.completeInventory) return;
     const store = this.resolveMessagingArchiveCleanupStore();

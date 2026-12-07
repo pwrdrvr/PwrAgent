@@ -229,7 +229,7 @@ export type BackendClient = {
   readConfiguredMcpServerNames?(params?: {
     cwd?: string;
   }): Promise<string[]>;
-  invalidateThreadListings?(notification?: AppServerNotification, scope?: "active" | "all"): void;
+  invalidateThreadListings?: CodexAppServerClient["invalidateThreadListings"];
   shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
   scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(

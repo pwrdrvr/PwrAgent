@@ -11121,7 +11121,10 @@ export class CodexAppServerClient {
    * notification on this connection. Existing readers keep their ownership;
    * callers after the fence cannot join the affected inventory's pre-mutation read.
    */
-  invalidateThreadListings(notification?: AppServerNotification, scope: "active" | "all" = "all"): void {
+  invalidateThreadListings(
+    notification?: AppServerNotification,
+    scope: "active" | "all" | { activeThreadIds: Iterable<string> } = "all",
+  ): void {
     if (notification) {
       if (this.threadListingInvalidations.has(notification)) return;
       this.threadListingInvalidations.add(notification);
@@ -11140,11 +11143,17 @@ export class CodexAppServerClient {
       "thread/started", "thread/status/changed", "navigation/thread/seen", "thread/pin/added", "thread/pin/removed",
       "thread/pin/reordered"].includes(notification.method)) {
       this.archivedThreadListingGeneration += 1;
-      // A pre-mutation observation can neither decorate active rows nor
-      // satisfy freshness after the archive generation advances.
+      const unfiltered = this.archivedThreadMetadataByFilter.get("");
       this.archivedThreadMetadataByFilter.clear();
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
+      // A thread can be archived and restored between active observations.
+      // Reuse fresh display metadata only if it overlaps no current active ID.
+      if (typeof scope !== "object" || !unfiltered || !this.isArchivedThreadMetadataFresh(unfiltered.refreshedAt)) return;
+      for (const id of scope.activeThreadIds) {
+        if (unfiltered.rows.has(id)) return;
+      }
+      this.archivedThreadMetadataByFilter.set("", unfiltered);
     }
   }
 
