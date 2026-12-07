@@ -674,12 +674,19 @@ describe("Tangerine Terminal theme contract", () => {
     const divider = extractRuleBody(css, ".directory-row__thread-divider");
     expect(list).toMatch(/--directory-list-end-pad:\s*16px;/);
     expect(list).toMatch(/\bpadding-bottom:\s*var\(--directory-list-end-pad\);/);
-    expect(divider).toMatch(/\bbottom:\s*calc\(-1 \* var\(--directory-list-end-pad, 0px\)\);/);
+    // The selected thread's bottom dock lifts it by its reserve; at rest the
+    // lift is 0 and the inset cancels the pad.
+    expect(divider).toMatch(
+      /\bbottom:\s*calc\(var\(--selected-thread-dock-lift, 0px\) - var\(--directory-list-end-pad, 0px\)\);/,
+    );
     // Keyboard focus scrolled to the bottom edge must clear the stuck
     // divider: a headless Tab walk through 60 pins left 4 focused rows
-    // partly behind it without this.
+    // partly behind it without this. The selected thread's bottom dock adds
+    // its lift: the dividers rise by it and the card fills the strip below.
     const dividerHeight = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
-    expect(list).toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${dividerHeight}px;`));
+    expect(list).toMatch(new RegExp(
+      `\\bscroll-padding-bottom:\\s*calc\\(${dividerHeight}px \\+ var\\(--selected-thread-dock-lift, 0px\\)\\);`,
+    ));
   });
 
   it("keys every sibling combinator to a class, id, or attribute", () => {
@@ -747,34 +754,43 @@ describe("Tangerine Terminal theme contract", () => {
     // strip between the bands where pinned rows showed through. A headless
     // Chromium sweep of the real sidebar found it at every scroll position
     // that sticks both, and found focus scrolling a row behind the pair.
-    const vars: Record<string, number> = {
-      "--directory-list-end-pad": Number(/--directory-list-end-pad:\s*(\d+)px;/
-        .exec(extractRuleBody(css, ".directory-list"))?.[1]),
-      "--directory-thread-divider-margin": Number(/--directory-thread-divider-margin:\s*(\d+)px;/.exec(css)?.[1]),
-    };
-    // Resolves `calc()` over px literals and the custom properties above.
-    const px = (value: string): number => {
-      const expression = value
-        .replace(/var\((--[\w-]+)(?:,\s*[^)]*)?\)/g, (_, name: string) => {
-          expect(vars[name], name).toEqual(expect.any(Number));
-          return String(vars[name]);
-        })
-        .replace(/calc\(/g, "(")
-        .replace(/px/g, "");
-      expect(expression).toMatch(/^[\d\s+\-*/().]+$/);
-      return Number(new Function(`return (${expression});`)());
-    };
-    const insetOf = (selector: string) => px(/(?<!-)bottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
+    // The selected thread's bottom dock lifts every bottom-stuck band by its
+    // reserve (58px is the default card plus plate). The stack must stay
+    // flush, ending that far above the edge, with the dock or without it.
     const divider = extractRuleBody(css, ".directory-row__thread-divider");
     const height = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
-    // A bottom-stuck box ends `end pad + inset` above the lane's visible edge.
-    const settledBottom = vars["--directory-list-end-pad"]! + insetOf(".directory-row__thread-divider");
-    const unpinnedBottom = vars["--directory-list-end-pad"]!
-      + insetOf('.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"]');
-    expect({ settledBottom, unpinnedBottom }).toEqual({ settledBottom: 0, unpinnedBottom: settledBottom + height });
-    // Focus scrolling clears the pair, not one band.
+    for (const lift of [0, 58]) {
+      const vars: Record<string, number> = {
+        "--directory-list-end-pad": Number(/--directory-list-end-pad:\s*(\d+)px;/
+          .exec(extractRuleBody(css, ".directory-list"))?.[1]),
+        "--directory-thread-divider-margin": Number(/--directory-thread-divider-margin:\s*(\d+)px;/.exec(css)?.[1]),
+        "--selected-thread-dock-lift": lift,
+      };
+      // Resolves `calc()` over px literals and the custom properties above.
+      const px = (value: string): number => {
+        const expression = value
+          .replace(/var\((--[\w-]+)(?:,\s*[^)]*)?\)/g, (_, name: string) => {
+            expect(vars[name], name).toEqual(expect.any(Number));
+            return String(vars[name]);
+          })
+          .replace(/calc\(/g, "(")
+          .replace(/px/g, "");
+        expect(expression).toMatch(/^[\d\s+\-*/().]+$/);
+        return Number(new Function(`return (${expression});`)());
+      };
+      const insetOf = (selector: string) => px(/(?<!-)bottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
+      // A bottom-stuck box ends `end pad + inset` above the lane's visible edge.
+      const settledBottom = vars["--directory-list-end-pad"]! + insetOf(".directory-row__thread-divider");
+      const unpinnedBottom = vars["--directory-list-end-pad"]!
+        + insetOf('.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"]');
+      expect({ settledBottom, unpinnedBottom }, `lift ${lift}`)
+        .toEqual({ settledBottom: lift, unpinnedBottom: settledBottom + height });
+    }
+    // Focus scrolling clears the pair, not one band, and the dock's lift.
     expect(extractRuleBody(css, ".directory-list:has(.directory-row__threads--settled)"))
-      .toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${height * 2}px;`));
+      .toMatch(new RegExp(
+        `\\bscroll-padding-bottom:\\s*calc\\(${height * 2}px \\+ var\\(--selected-thread-dock-lift, 0px\\)\\);`,
+      ));
   });
 
   it("does not leave unresolved theme token references in app.css", () => {

@@ -53,7 +53,7 @@ import { LENS_CARD_HOVER_DELAY_MS } from "../LensCard";
 import { RendererUpdateEvent, snapshotRendererUpdates } from "../../../lib/renderer-update-diagnostics";
 import { DRAFT_REACTIONS_RESOURCE_PREFIX, PINNED_GROUP_RESOURCE_ID } from "../../../lib/navigation-window-demand";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
-import { TOP_DOCK_CLASS, TOP_DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
+import { TOP_DOCK_CLASS, DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { ThreadDependencyIndicatorsContext } from "../../thread-dependencies/useThreadDependencyIndicators";
 import { ThreadMaintenanceLauncherContext } from "../../maintenance/thread-maintenance-launcher";
@@ -11664,7 +11664,7 @@ describe("Sidebar directory pinning", () => {
     layoutDirectoryHeaders([[/ProjectA/i, 40], [/ProjectB/i, 70]]);
     const region = document.querySelector<HTMLElement>(".sidebar__scroll-region")!;
     region.classList.add(TOP_DOCK_CLASS);
-    region.style.setProperty(TOP_DOCK_RESERVE_PROPERTY, `${reserve}px`);
+    region.style.setProperty(DOCK_RESERVE_PROPERTY, `${reserve}px`);
 
     startThreadPinPointerDrag(directoryHeader(/ProjectB/i), { x: 50, y: 80 });
     moveThreadPinPointer({ x: 50, y: 12 });

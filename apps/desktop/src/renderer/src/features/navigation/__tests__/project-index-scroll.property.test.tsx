@@ -6,7 +6,7 @@ import { ProjectIndex, type ProjectIndexEntry } from "../ProjectIndex";
 import {
   TOP_DOCK_CLASS,
   TOP_DOCK_RESERVE_CHANGE_EVENT,
-  TOP_DOCK_RESERVE_PROPERTY,
+  DOCK_RESERVE_PROPERTY,
 } from "../selected-thread-dock-reserve";
 
 type Row = { key: string; height: number };
@@ -237,7 +237,7 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
       dock = next;
       const region = target.current!;
       region.classList.toggle(TOP_DOCK_CLASS, next > 0);
-      region.style.setProperty(TOP_DOCK_RESERVE_PROPERTY, `${next}px`);
+      region.style.setProperty(DOCK_RESERVE_PROPERTY, `${next}px`);
       region.dispatchEvent(new Event(TOP_DOCK_RESERVE_CHANGE_EVENT));
     },
     replaceRows(next: Row[], replaceList = false) {

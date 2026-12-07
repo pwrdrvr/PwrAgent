@@ -47,7 +47,7 @@ const THREAD = {
  */
 function mountList(
   rowTop: number,
-  options?: { duplicateTop?: number; hidden?: boolean },
+  options?: { duplicateTop?: number; hidden?: boolean; divider?: boolean },
 ): HTMLDivElement {
   const region = document.createElement("div");
   region.className = "sidebar__scroll-region";
@@ -69,6 +69,11 @@ function mountList(
         <div class="thread-row-shell" data-thread-key="open" data-thread-directory-key="pwragent">
           <div class="thread-row is-selected" data-row="open"><button class="thread-row__open"></button></div>
         </div>
+        ${options?.divider ? `
+        <div class="directory-row__threads-slot">
+          <span class="directory-row__thread-divider-origin"></span>
+          <button class="directory-row__thread-divider" data-section="unpinned"></button>
+        </div>` : ""}
       </section>
     </div>`;
   document.body.append(region);
@@ -178,7 +183,7 @@ describe("SelectedThreadDock", () => {
     view.rerender(dockElement(region, "open", {}));
     expect(dock()?.dataset.edge).toBe("bottom");
     expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
-    expect(region.querySelector(".selected-thread-dock-band")).toBeNull();
+    expect(region.querySelector(".selected-thread-dock-band--top")).toBeNull();
     view.unmount();
     expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
     expect(region.style.getPropertyValue("--selected-thread-dock-reserve")).toBe("");
@@ -283,6 +288,83 @@ describe("SelectedThreadDock", () => {
     renderDock(mountList(900));
     expect(dock()?.dataset.edge).toBe("bottom");
     expect(dock()?.style.getPropertyValue("--selected-thread-dock-bottom")).toBe("0px");
+  });
+
+  /*
+   * PwrAgent's Unpinned divider (24px) is stuck to the list's bottom edge at
+   * y=500 while the project's pins run past it; its own place in the flow
+   * is far below, at y=1200. While the region carries the bottom class, the
+   * divider sticks higher by the reserve, as the headers stick lower for a
+   * top dock. As in the app, the lane has a 16px end pad that sticky boxes
+   * stop above, and the divider's inset cancels it.
+   */
+  function stickDividerToBottom(region: HTMLElement): HTMLElement {
+    const divider = region.querySelector<HTMLElement>(".directory-row__thread-divider")!;
+    const lifted = (): number => region.classList.contains("has-selected-thread-dock-bottom") ? 58 : 0;
+    vi.spyOn(divider, "getBoundingClientRect").mockImplementation(() => {
+      const top = 476 - lifted();
+      return { x: 0, y: top, top, bottom: top + 24, left: 0, right: 300, width: 300, height: 24, toJSON: () => ({}) } as DOMRect;
+    });
+    place(region.querySelector(".directory-row__thread-divider-origin")!, 1200, 0);
+    const lane = region.querySelector<HTMLElement>(".directory-groups")!;
+    const computed = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+      if (element === lane) {
+        return { paddingBottom: "16px", overflowY: "auto", getPropertyValue: () => "" } as unknown as CSSStyleDeclaration;
+      }
+      if (element !== divider) return computed(element, pseudo);
+      return { bottom: `${lifted() - 16}px`, getPropertyValue: () => "" } as unknown as CSSStyleDeclaration;
+    });
+    return divider;
+  }
+
+  // The dock keeps the list's own edge, as at the top. Above a stuck divider
+  // it rode up and down by however many dividers were stacked at the edge.
+  it("docks at the list's bottom edge, below the stuck dividers, which rise to make room", () => {
+    const region = mountList(900, { divider: true });
+    stickDividerToBottom(region);
+    const view = renderDock(region);
+    expect(dock()?.dataset.edge).toBe("bottom");
+    expect(dock()?.style.getPropertyValue("--selected-thread-dock-bottom")).toBe("0px");
+    expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(true);
+    expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
+    expect(region.style.getPropertyValue("--selected-thread-dock-reserve")).toBe("58px");
+    expect(region.querySelector(".selected-thread-dock-band--bottom")).not.toBeNull();
+    // Off the top instead: the dividers have their place back.
+    place(region.querySelector("[data-row='open']")!, -300, 60);
+    view.rerender(dockElement(region, "open", {}));
+    expect(dock()?.dataset.edge).toBe("top");
+    expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(false);
+    place(region.querySelector("[data-row='open']")!, 900, 60);
+    view.rerender(dockElement(region, "open", {}));
+    view.unmount();
+    expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(false);
+    expect(region.style.getPropertyValue("--selected-thread-dock-reserve")).toBe("");
+  });
+
+  // The mirror of the top: the rule reads the list as it lies without the
+  // lift, so the dock shows exactly when the row is lost under the divider's
+  // own place, whether it was already docked or not.
+  it("shows exactly when the row is lost under the bottom divider's own place, from either state", () => {
+    const shown = (rowTop: number): number => Math.max(0, Math.min(rowTop + 60, 476) - rowTop);
+    for (const start of [900, 250]) {
+      for (const rowTop of [380, 400, 410, 416, 417, 418, 440, 476, 500]) {
+        const region = mountList(start, { divider: true });
+        stickDividerToBottom(region);
+        const view = renderDock(region);
+        place(region.querySelector("[data-row='open']")!, rowTop, 60);
+        const seen: (string | undefined)[] = [];
+        for (let pass = 0; pass < 4; pass += 1) {
+          view.rerender(dockElement(region, "open", {}));
+          seen.push(dock()?.dataset.edge);
+        }
+        const expected = shown(rowTop) >= 39 ? undefined : "bottom";
+        expect(seen, `from ${start}, row at ${rowTop}`).toEqual([expected, expected, expected, expected]);
+        expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(expected === "bottom");
+        view.unmount();
+        region.remove();
+      }
+    }
   });
 
   it("names the thread and the project its row sits under", () => {

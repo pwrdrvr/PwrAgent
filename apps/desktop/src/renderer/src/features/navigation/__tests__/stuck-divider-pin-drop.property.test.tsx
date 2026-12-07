@@ -339,7 +339,11 @@ async function holdAndRelease(release: Release): Promise<boolean> {
     .flatMap((box) => [0.2, 0.5, 0.8].map((at) => {
       const y = Math.max(box.top, 0) + 0.5 * (Math.min(box.bottom, LANE_HEIGHT) - Math.max(box.top, 0));
       const top = topmostAt(at * WIDTH, y, false);
-      return box.element.contains(top) ? undefined : `${top.className} over ${box.element.className}`;
+      // One band may cover another: a divider that lets go with its list's
+      // last row slides under the header (z 6 over 5) on its way out.
+      return box.element.contains(top) || top.closest(BANDS)
+        ? undefined
+        : `${top.className} over ${box.element.className}`;
     }))
     .filter(Boolean);
   await act(async () => {
@@ -407,6 +411,12 @@ it.each<[string, Release]>([
   // took a reorder against its hidden rows.
   ["a sub-thread over the divider stuck to the bottom edge, its tray behind it",
     { holds: "subthread", startTop: -120, source: 0, scroll: "bottom", depth: 0.4, aim: "divider", along: 0.5 }],
+  // Not a product bug: the project scrolled nearly out the top, so its
+  // divider let go with the last row and slid under the stuck header, as
+  // app.css intends. The oracle read the header over the divider as a row
+  // drawn over a band.
+  ["a pin over the divider sliding under the header as the project leaves",
+    { holds: "pin", startTop: -367, source: 0, scroll: "free", depth: 0.886, aim: "divider", along: 0 }],
 ])("drops nothing for %s", async (_name, input) => {
   mount();
   expect(await holdAndRelease(input)).toBe(true);
