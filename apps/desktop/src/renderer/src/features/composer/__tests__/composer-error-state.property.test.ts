@@ -41,7 +41,7 @@ const slotCommandArb: fc.Arbitrary<SlotCommand> = fc.oneof(
 
 type DismissalCommand =
   | { kind: "switch"; scope: Scope }
-  | { kind: "setEntry"; scope: Scope; id: EntryId; message?: string; bumpOccurrence: boolean }
+  | { kind: "setEntry"; scope: Scope; id: EntryId; message?: string; occurrence: "keep" | "bump" | "omit" }
   | { kind: "dismiss"; id: EntryId };
 
 const dismissalCommandArb: fc.Arbitrary<DismissalCommand> = fc.oneof(
@@ -51,7 +51,7 @@ const dismissalCommandArb: fc.Arbitrary<DismissalCommand> = fc.oneof(
     scope: scopeArb,
     id: entryIdArb,
     message: fc.option(messageArb, { nil: undefined }),
-    bumpOccurrence: fc.boolean(),
+    occurrence: fc.constantFrom("keep" as const, "bump" as const, "omit" as const),
   }),
   fc.record({ kind: fc.constant("dismiss" as const), id: entryIdArb }),
 );
@@ -124,12 +124,18 @@ function replayDismissalCommands(commands: readonly DismissalCommand[]): void {
   let activeScope: Scope = "thread-a";
   let occurrenceCounter = 0;
 
-  type ModelEntry = { message?: string; occurrence: number; dismissed: boolean };
+  type ModelEntry = {
+    message?: string;
+    occurrence?: number;
+    sourceOccurrence?: number;
+    dismissed: boolean;
+    dismissedOccurrence?: number;
+  };
   const scopes = new Map<Scope, Map<EntryId, ModelEntry>>();
   for (const scope of ["thread-a", "thread-b", "launchpad-a", "launchpad-b"] as const) {
     const entries = new Map<EntryId, ModelEntry>();
     for (const id of ["action", "agent-change", "open-application", "skills"] as const) {
-      entries.set(id, { message: undefined, occurrence: 0, dismissed: false });
+      entries.set(id, { dismissed: false });
     }
     scopes.set(scope, entries);
   }
@@ -158,23 +164,27 @@ function replayDismissalCommands(commands: readonly DismissalCommand[]): void {
       syncActiveScope();
     } else if (cmd.kind === "setEntry") {
       const model = scopes.get(cmd.scope)!.get(cmd.id)!;
-      const nextOccurrence = cmd.bumpOccurrence ? ++occurrenceCounter : model.occurrence;
-      const changed =
-        cmd.message !== model.message || nextOccurrence !== model.occurrence;
+      if (cmd.occurrence === "bump") model.sourceOccurrence = ++occurrenceCounter;
+      const nextOccurrence = cmd.occurrence === "omit" ? undefined : model.sourceOccurrence;
+      const sameMessage = cmd.message !== undefined && cmd.message === model.message;
+      const newAttempt = model.dismissedOccurrence !== undefined
+        && nextOccurrence !== undefined
+        && nextOccurrence !== model.dismissedOccurrence;
+      model.dismissed = model.dismissed && sameMessage && !newAttempt;
+      model.dismissedOccurrence = model.dismissed ? nextOccurrence ?? model.dismissedOccurrence : undefined;
       model.message = cmd.message;
       model.occurrence = nextOccurrence;
-      if (cmd.message === undefined || changed) {
-        model.dismissed = false;
-      }
       // The source observes every update, including clears while a scope is inactive.
       registry.reconcile(cmd.scope, buildEntries(cmd.scope));
       syncActiveScope();
     } else {
       const entries = buildEntries(activeScope);
       const entry = entries.find((candidate) => candidate.id === cmd.id)!;
-      if (entry.message) {
+      const model = scopes.get(activeScope)!.get(cmd.id)!;
+      if (entry.message && !model.dismissed) {
         registry.dismiss(activeScope, entry);
-        scopes.get(activeScope)!.get(cmd.id)!.dismissed = true;
+        model.dismissed = true;
+        model.dismissedOccurrence = model.occurrence;
       }
       syncActiveScope();
     }
@@ -184,13 +194,24 @@ function replayDismissalCommands(commands: readonly DismissalCommand[]): void {
 describe("composer error dismissal registry properties", () => {
   it("reopens an identical error cleared and raised again while its scope is inactive", () => {
     replayDismissalCommands([
-      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: "Offline", bumpOccurrence: false },
+      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: "Offline", occurrence: "keep" },
       { kind: "switch", scope: "launchpad-b" },
       { kind: "dismiss", id: "agent-change" },
       { kind: "switch", scope: "thread-a" },
-      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: undefined, bumpOccurrence: false },
-      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: "Offline", bumpOccurrence: false },
+      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: undefined, occurrence: "keep" },
+      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: "Offline", occurrence: "keep" },
       { kind: "switch", scope: "launchpad-b" },
+    ]);
+  });
+
+  it("keeps a dismissed Agent error hidden when its owner first reports the request time", () => {
+    replayDismissalCommands([
+      { kind: "setEntry", scope: "thread-a", id: "agent-change", message: "Offline", occurrence: "omit" },
+      { kind: "dismiss", id: "agent-change" },
+      { kind: "setEntry", scope: "thread-a", id: "agent-change", message: "Offline", occurrence: "bump" },
+      { kind: "setEntry", scope: "thread-a", id: "agent-change", message: "Offline", occurrence: "omit" },
+      { kind: "setEntry", scope: "thread-a", id: "agent-change", message: "Offline", occurrence: "keep" },
+      { kind: "setEntry", scope: "thread-a", id: "agent-change", message: "Offline", occurrence: "bump" },
     ]);
   });
 
