@@ -90,7 +90,7 @@ import type {
   AnalyzeUsageActivityRequest,
   AnalyzeUsageActivityResponse,
 } from "@pwragent/shared/contracts/usage-activity";
-import { FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAntigravitySkills, resolveFilePullThread } from "./federation-file-pull";
+import { FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
 import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
@@ -1140,6 +1140,11 @@ export function projectLocalEventForFederation(event: AgentEvent, ownerInstanceI
       ...federatedEvent
     } = event;
     event = federatedEvent;
+  }
+  // Grok command descriptions and skill paths can come from files outside the
+  // thread. Each viewer reads its replacement through the owner's file policy.
+  if (event.backend === "acp:grok" && event.notification.method === "thread/availableCommands/updated") {
+    event = { ...event, notification: { method: "skills/changed", params: { threadId: event.notification.params.threadId } } };
   }
   return rewriteLiveTranscriptImagesForFederation(projectThreadDisplayEvent(event), ownerInstanceId);
 }
@@ -8704,8 +8709,8 @@ function localBackendOperations(
     ): Promise<AppServerListSkillsResponse> {
       const backend = request.backend ?? "codex";
       const registry = getDesktopBackendRegistry();
-      const response = backend === "acp:antigravity" && peerFilePermissions
-        ? await readFederatedAntigravitySkills(request, {
+      const response = (backend === "acp:antigravity" || backend === "acp:grok") && peerFilePermissions
+        ? await readFederatedAcpSkills(request, {
           permissions: peerFilePermissions,
           resolveThread: (backend, threadId) => resolveFilePullThread(registry, backend, threadId),
           listLaunchpads: () => getDesktopOverlayStore().listDirectoryLaunchpads(),
@@ -8713,6 +8718,7 @@ function localBackendOperations(
         })
         : await registry.listSkills({
           backend,
+          refresh: request.refresh,
           catalog: request.catalog,
           cwd: request.cwd,
           cwds: request.cwds,

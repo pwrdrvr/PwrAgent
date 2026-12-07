@@ -15198,7 +15198,9 @@ function useComposerController(props: ComposerProps) {
             <p className="composer__skill-picker-empty" role="status">
               {props.skillLoading ? "Loading skills…" : hiddenMatchingSkills.length
                 ? `No usable skills match. ${hiddenMatchingSkills.length} are hidden by ${profileName}.`
-                : "No matching skills."}
+                : props.launchpad?.backend === "acp:grok"
+                  ? "No matching skills. Grok lists repository skills in trusted workspaces. It can ask for trust when you start the thread."
+                  : "No matching skills."}
             </p>
           ) : null}
           <div

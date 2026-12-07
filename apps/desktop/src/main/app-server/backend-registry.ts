@@ -10,6 +10,7 @@ import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurable
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
+import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
   buildSandboxedGitConfigTodo,
   readSandboxedGitConfigFailure,
@@ -7218,9 +7219,11 @@ export class DesktopBackendRegistry {
     // An empty update is treated as "no news", not as "this repo has no
     // commands": agents emit one during session setup before their command
     // registry is populated, and letting that clobber a good cache would empty
-    // the launchpad menu until the next real session. The probe is the only
-    // path that records an empty list, and only after waiting one out.
-    if (!Array.isArray(commands) || commands.length === 0) {
+    // the launchpad menu until the next real session. Revocation is an
+    // authoritative replacement, including when it removes the last command.
+    if (!Array.isArray(commands) || (commands.length === 0 && backend !== "acp:grok")) return;
+    const session = this.acpBackend.getSession(backend, threadId);
+    if (commands.length === 0 && !session?.grokProjectTrustRevoked) {
       return;
     }
 
@@ -7230,7 +7233,7 @@ export class DesktopBackendRegistry {
       waiter(commands);
     }
 
-    const cwd = this.acpBackend.getSession(backend, threadId)?.cwd;
+    const cwd = session?.cwd;
     if (!cwd) {
       return;
     }
@@ -7239,6 +7242,13 @@ export class DesktopBackendRegistry {
       .then((repositoryPath) => {
         if (!repositoryPath) {
           return;
+        }
+        if (backend === "acp:grok") {
+          // Directory resolution is asynchronous. A newer advertisement or
+          // revocation may have replaced this one before the cache write.
+          const latest = this.acpBackend.getSession(backend, threadId);
+          if (!isDeepStrictEqual(latest?.availableCommands, commands)
+            || isDeepStrictEqual(this.acpAvailableCommandsStore?.get(backend, repositoryPath)?.commands, commands)) return;
         }
         this.acpAvailableCommandsStore?.upsert({
           backendId: backend,
@@ -7260,12 +7270,13 @@ export class DesktopBackendRegistry {
   }
 
   async listSkills(params: {
+    refresh?: boolean;
     backend?: AppServerBackendKind;
     catalog?: AppServerListSkillsRequest["catalog"];
     cwd?: string;
     cwds?: string[];
     threadId?: string;
-    antigravityWorkspace?: {
+    authorizedSkillWorkspace?: {
       cwds: string[];
       resolvePath?: (file: string) => Promise<string | undefined>;
     };
@@ -7275,7 +7286,12 @@ export class DesktopBackendRegistry {
       const session = params.threadId
         ? this.acpBackend.getSession(backend, params.threadId)
         : undefined;
-      const authorized = backend === "acp:antigravity" ? params.antigravityWorkspace : undefined;
+      const authorized = params.authorizedSkillWorkspace;
+      if (authorized && backend === "acp:grok") {
+        const cwd = session?.cwd ?? authorized.cwds[0];
+        if (!cwd || (params.threadId && !session) || !authorized.cwds.some((root) => path.relative(root, cwd) === "")
+          || (authorized.resolvePath && !await authorized.resolvePath(cwd))) return { data: [] };
+      }
       let cwds: Array<string | undefined> = authorized?.cwds ?? [session?.cwd, params.cwd, ...(params.cwds ?? [])];
       let commandSession = session;
       if (backend === "acp:antigravity" && params.threadId) {
@@ -7302,11 +7318,20 @@ export class DesktopBackendRegistry {
         if (!commandSession?.availableCommands?.length) {
           // The provider's own loader cannot honor a directory-limited file
           // pull. A remote restricted request may only use live commands.
-          if (authorized?.resolvePath) return { commands: [], skills: [] };
+          if (authorized?.resolvePath || commandSession?.grokProjectTrustRevoked) return { commands: [], skills: [] };
           if (backend === "acp:antigravity") {
             return { ...await this.resolveAcpAvailableCommandCatalog({ backend, cwds }), skills: [] };
           }
           return { commands: await this.resolveAcpAvailableCommands({ backend, cwds }), skills: [] };
+        }
+        if (backend === "acp:grok" && authorized?.resolvePath) {
+          // Legacy rows cannot distinguish file-derived descriptions from built-ins.
+          if (!commandSession.grokCommandFiles) return { commands: [], skills: [] };
+          const denied = new Set<string>();
+          for (const file of commandSession.grokCommandFiles) {
+            if (!path.isAbsolute(file.path) || !await authorized.resolvePath(file.path)) denied.add(file.name);
+          }
+          return { commands: commandSession.availableCommands.filter(({ name }) => !denied.has(name)), skills: [] };
         }
         const cwd = backend === "acp:antigravity" && !commandSession.requiresAgentSessionRebind
           ? commandSession.antigravityPrimaryCwd ?? commandSession.cwd
@@ -7316,6 +7341,63 @@ export class DesktopBackendRegistry {
         }
         return { commands: commandSession.availableCommands, skills: [], ...(cwd ? { cwd: path.resolve(cwd) } : {}) };
       };
+
+      if (backend === "acp:grok" && !params.threadId && params.catalog !== "commands") {
+        // Before the first send there is no session to advertise skills. Grok's
+        // list extension accepts the launch directory alone, including the
+        // parent of a scratch project that hasn't been created yet.
+        const cwd = cwds.find((directory) => directory?.trim()) ?? resolveScratchProjectsRoot();
+        const entry: AppServerListSkillsResponse["data"][number] = { skills: [] };
+        try {
+          using lease = await this.acpBackend.acquireClientForNewSession(backend, "default", cwd);
+          entry.skills = await lease.client.listGrokSkills?.(cwd) ?? [];
+        } catch (cause) {
+          entry.errors = [cause instanceof Error ? cause.message : String(cause)];
+        }
+        if (params.catalog !== "skills") entry.commands = (await readCommands()).commands;
+        return { data: [entry] };
+      }
+
+      if (backend === "acp:grok" && session && params.catalog !== "commands") {
+        // Paths are specific to Grok's session. The repository command cache
+        // can contain commands observed in a sibling worktree.
+        let changed = false;
+        let error: string | undefined;
+        if (session.cwd && (session.availableSkills === undefined || params.refresh)) {
+          try {
+            using lease = await this.acpBackend.acquireClientForSession(backend, session.sessionId);
+            changed = await lease.client.refreshGrokSkills?.(session.cwd, session.sessionId) ?? false;
+          } catch (cause) {
+            error = cause instanceof Error ? cause.message : String(cause);
+          }
+          commandSession = this.acpBackend.getSession(backend, session.sessionId);
+        }
+        const commands = params.catalog === "skills" ? undefined
+          : (await readCommands()).commands;
+        if (changed) {
+          // A command-cache lookup may have yielded to another advertisement.
+          commandSession = this.acpBackend.getSession(backend, session.sessionId);
+          if (commandSession?.availableSkills) {
+            await this.emit({
+              backend,
+              notification: {
+                method: "thread/availableCommands/updated",
+                params: {
+                  threadId: session.sessionId,
+                  commands: commandSession.availableCommands?.length ? commandSession.availableCommands : commands ?? [],
+                  skills: commandSession.availableSkills,
+                },
+              },
+            });
+          }
+        }
+        return { data: [{
+          cwd: session.cwd,
+          skills: commandSession?.availableSkills ?? [],
+          ...(commands ? { commands } : {}),
+          ...(error ? { errors: [error] } : {}),
+        }] };
+      }
 
       if (backend !== "acp:antigravity" || params.catalog === "commands") {
         return { data: [await readCommands()] };

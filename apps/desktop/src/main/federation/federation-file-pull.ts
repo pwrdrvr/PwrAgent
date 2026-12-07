@@ -32,20 +32,22 @@ const MAX_ACTIVE_FILE_OPERATIONS = 4;
 
 /** Skill descriptions come from files, so peer discovery shares file pull's
  * permissions and resolves workspaces on the owner before opening anything. */
-export async function readFederatedAntigravitySkills(
+export async function readFederatedAcpSkills(
   request: AppServerListSkillsRequest,
   options: Options & {
     listLaunchpads: () => Promise<Array<Pick<NavigationLaunchpadDraft, "directoryPath" | "federationTarget" | "registeredAt">>>;
     listSkills: DesktopBackendRegistry["listSkills"];
   },
 ): Promise<Awaited<ReturnType<DesktopBackendRegistry["listSkills"]>>> {
+  const backend = request.backend ?? "acp:antigravity";
+  if (backend !== "acp:antigravity" && backend !== "acp:grok") return { data: [] };
   const permissions = { ...options.permissions() };
   if (!permissions.filePull) return { data: [] };
 
   let cwds: string[];
   let directories: string[];
   if (typeof request.threadId === "string" && request.threadId) {
-    const thread = await options.resolveThread("acp:antigravity", request.threadId);
+    const thread = await options.resolveThread(backend, request.threadId);
     if (!thread) return { data: [] };
     directories = transcriptThreadDirectories(thread);
     cwds = [
@@ -68,18 +70,28 @@ export async function readFederatedAntigravitySkills(
   const roots = permissions.filePullOutsideThreadDirectories ? undefined : await Promise.all(
     directories.map((directory) => realpath(directory).catch(() => undefined)),
   );
+  const resolvePath = roots && (async (file: string) => {
+    if (!path.isAbsolute(file)) return undefined;
+    const target = await realpath(file).catch(() => undefined);
+    return target && roots.some((root) => root && isWithin(root, target)) ? target : undefined;
+  });
   const result = await options.listSkills({
-    backend: "acp:antigravity",
+    backend,
+    refresh: request.refresh,
     catalog: request.catalog,
     threadId: request.threadId,
-    antigravityWorkspace: {
-      cwds,
-      resolvePath: roots && (async (file) => {
-        const target = await realpath(file).catch(() => undefined);
-        return target && roots.some((root) => root && isWithin(root, target)) ? target : undefined;
-      }),
-    },
+    authorizedSkillWorkspace: { cwds, resolvePath },
   });
+  if (backend === "acp:grok" && resolvePath) {
+    for (const entry of result.data) {
+      const skills = [];
+      for (const skill of entry.skills) {
+        if (skill.path && await resolvePath(skill.path)) skills.push(skill);
+      }
+      entry.skills = skills;
+      if (entry.errors?.length) entry.errors = ["Could not load Grok skills."];
+    }
+  }
   const current = options.permissions();
   if (!current.filePull || (permissions.filePullOutsideThreadDirectories && !current.filePullOutsideThreadDirectories)) {
     return { data: [] };

@@ -1721,6 +1721,7 @@ class DesktopAppServerService {
         .listSkills({
           backend: request.backend,
           catalog: request.catalog,
+          ...(request.refresh ? { refresh: true } : {}),
           cwd: request.cwd,
           cwds: request.cwds,
           threadId: request.threadId,
@@ -1731,6 +1732,7 @@ class DesktopAppServerService {
     const response = await getDesktopBackendRegistry().listSkills({
       backend,
       catalog: request.catalog,
+      ...(request.refresh ? { refresh: true } : {}),
       cwd: request.cwd,
       cwds: request.cwds,
       threadId: request.threadId,

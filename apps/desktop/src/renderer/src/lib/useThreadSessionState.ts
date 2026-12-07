@@ -7955,7 +7955,6 @@ export function useThreadSessionState(params: {
             pendingTurnId: hydratedPendingTurnId,
             adoptTurn: shouldAdoptHydratedTurn ? trailingInProgressTurn : undefined,
             backendReportedActive,
-            hasInteraction: hydratedPendingInteraction,
           });
           const survivingActiveTurnId = nextActiveTurnState.activeTurnId;
           const liveItemVersions = liveItemVersionsRef.current.get(targetThreadKey);
