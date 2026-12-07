@@ -119,6 +119,28 @@ export type ListComposerDraftRecoveryCandidatesResponse = {
   candidates: ComposerDraftRecoveryCandidate[];
 };
 
+/**
+ * Messages the operator sent, newest first, from the recovery journal that
+ * already keeps them. A read: nothing new is written for it.
+ */
+export type ListSentComposerDraftsRequest = {
+  /** At most this many distinct messages (text and chips). */
+  limit?: number;
+  /**
+   * Only messages sent in these threads and launchpad directories: one
+   * project's. The scan reads past other projects' messages, so a busy
+   * project never crowds a quiet one out of its own list.
+   */
+  scope?: {
+    threads: { backend: string; threadId: string }[];
+    directoryKeys: string[];
+  };
+};
+
+export type ListSentComposerDraftsResponse = {
+  drafts: ComposerDraftSnapshotRecord[];
+};
+
 export type ListComposerDraftLatestRequest = {
   /** Explicit startup migration; never infer owners for legacy records. */
   migrateKnownOwners?: boolean;

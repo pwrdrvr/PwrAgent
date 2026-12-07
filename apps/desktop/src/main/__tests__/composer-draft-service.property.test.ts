@@ -8,6 +8,7 @@ import {
   clearComposerDraft,
   listComposerDraftLatest,
   listComposerDraftRecoveryCandidates,
+  listSentComposerDrafts,
   recordComposerDraftHistory,
   saveComposerDraft,
 } from "../composer-drafts/composer-draft-service";
@@ -58,6 +59,25 @@ it("recovers a folded Windows project's unsent draft under its original scope", 
     expect(await listComposerDraftRecoveryCandidates({ scopeKey: legacy.scopeKey })).toMatchObject({
       candidates: [{ scopeKey: legacy.scopeKey, text: legacy.text }],
     });
+  } finally {
+    active.db.close();
+  }
+});
+
+it("lists sent messages for the Recent tab without their attachments or editor document", () => {
+  active.db = openInMemoryStateDb();
+  try {
+    recordComposerDraftHistory({ draft: {
+      ...draft("local", "Look at this screenshot"),
+      status: "sent",
+      imageAttachments: [{ id: "image", name: "shot.png", size: 3, type: "image/png", url: "data:image/png;base64,AAAA" }],
+      fileAttachments: [{ id: "file", label: "notes.md", path: "/project/notes.md" }],
+      editorDocument: { type: "doc", content: [] },
+    } });
+    const [sent] = listSentComposerDrafts({}).drafts;
+    expect(sent).toMatchObject({ text: "Look at this screenshot", status: "sent", imageAttachments: [] });
+    expect(sent?.fileAttachments).toBeUndefined();
+    expect(sent?.editorDocument).toBeUndefined();
   } finally {
     active.db.close();
   }

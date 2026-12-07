@@ -18839,6 +18839,84 @@ button.stack-display__thread,
   resize: vertical;
 }
 
+/* Settings › Saved Prompts: one row per prompt, Edit and Delete on yours. */
+.saved-prompts-settings__rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.saved-prompts-settings__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 44px;
+  padding: 7px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.saved-prompts-settings__row:last-child {
+  border-bottom: 0;
+}
+
+.saved-prompts-settings__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.saved-prompts-settings__name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.saved-prompts-settings__summary {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saved-prompts-settings__badge {
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.saved-prompts-settings__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.saved-prompts-settings__readonly {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.saved-prompts-settings__path {
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+}
+
+.saved-prompts-settings__errors {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .agent-preset-dialog .select-trigger.settings-select {
   padding-inline: 10px;
   background-image: none;
@@ -61228,6 +61306,16 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete-source--pwragent {
   border-color: var(--border-strong);
   color: var(--text-primary);
+}
+
+/* A Recent row's age is a time, not a source: plain and as written, so
+   "4m ago" never reads as "4M". */
+.composer__autocomplete-source--recent {
+  border-color: transparent;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  text-transform: none;
 }
 
 /* Provider badges take the base treatment — outline-only, no fill. They

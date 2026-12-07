@@ -26,6 +26,8 @@ type DraftJournalRow = DraftLatestRow & {
 };
 
 const DEFAULT_RECOVERY_LIMIT = 20;
+const DEFAULT_SENT_LIMIT = 100;
+const MAX_SENT_LIMIT = 200;
 const MAX_RECOVERY_LIMIT = 50;
 const RECOVERABLE_STATUSES = new Set<ComposerDraftLifecycle>([
   "unsent",
@@ -183,6 +185,52 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
     return rows
       .map((row) => parseDraftPayload(row.payload))
       .filter((draft): draft is ComposerDraftSnapshotRecord => Boolean(draft));
+  }
+
+  /**
+   * Sent messages, newest first. The journal keeps one row per scope and
+   * text, so the same text sent again in one thread is one row with its
+   * latest time. Read-only.
+   */
+  listSent(options: {
+    /** Distinct messages (text and chips) to return. */
+    limit?: number;
+    /** Only these threads' and launchpad directories' messages. */
+    scope?: { threads: readonly { backend: string; threadId: string }[]; directoryKeys: readonly string[] };
+  } = {}): ComposerDraftSnapshotRecord[] {
+    const limit = options.limit !== undefined && Number.isFinite(options.limit)
+      ? Math.max(1, Math.min(MAX_SENT_LIMIT, Math.floor(options.limit)))
+      : DEFAULT_SENT_LIMIT;
+    const threads = options.scope
+      ? new Set(options.scope.threads.map(({ backend, threadId }) => `${backend}\u0000${threadId}`))
+      : undefined;
+    const directories = options.scope
+      ? new Set(options.scope.directoryKeys.map(trimDirectoryKey))
+      : undefined;
+    const inScope = (draft: ComposerDraftSnapshotRecord) => !threads || !directories || (
+      draft.scopeKind === "launchpad"
+        ? draft.directoryKey !== undefined && directories.has(trimDirectoryKey(draft.directoryKey))
+        : draft.backend !== undefined && draft.threadId !== undefined
+          && threads.has(`${draft.backend}\u0000${draft.threadId}`)
+    );
+    // Newest first, reading past rows outside the scope, until `limit`
+    // distinct messages are found. The journal is capped, so this is
+    // bounded even when the scope matches nothing.
+    const statement = this.stateDb.raw.prepare(
+      `SELECT payload FROM composer_draft_journal
+       WHERE status = 'sent'
+       ORDER BY updated_at DESC, id DESC`,
+    );
+    const seen = new Set<string>();
+    const drafts: ComposerDraftSnapshotRecord[] = [];
+    for (const row of statement.iterate() as Iterable<{ payload: string }>) {
+      const draft = parseDraftPayload(row.payload);
+      if (draft?.status !== "sent" || !inScope(draft)) continue;
+      drafts.push(draft);
+      seen.add(sentMessageKey(draft));
+      if (seen.size >= limit) break;
+    }
+    return drafts;
   }
 
   listUnsentProjectDraftKeys(): string[] {
@@ -380,6 +428,19 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
     const persisted = row ? parseDraftPayload(row.payload) : draft;
     return { ...(persisted ?? draft), journalId: row?.id };
   }
+}
+
+/** `directory:/src/app/` and `directory:/src/app` are one directory. */
+function trimDirectoryKey(key: string): string {
+  return key.length > 1 ? key.replace(/[\\/]+$/, "") : key;
+}
+
+/** Two sends are one Recent message when their text and chips match. */
+function sentMessageKey(draft: ComposerDraftSnapshotRecord): string {
+  return JSON.stringify([
+    draft.text.trim(),
+    draft.skillTokens.map((token) => [token.index, token.kind ?? "", token.name, token.path ?? ""]),
+  ]);
 }
 
 function normalizeDraftRecord(

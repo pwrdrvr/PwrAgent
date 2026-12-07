@@ -1,3 +1,4 @@
+import type { SavedPromptsListRequest, SavedPromptsListResult } from "@pwragent/shared/saved-prompts";
 import type {
   AgentEvent,
   CancelThreadExecutionModeQueueRequest,
@@ -345,6 +346,8 @@ export type MessagingBackendBridge = {
     threadId: string;
     federationTarget?: FederationTarget;
   }): Promise<{ threadId: string }>;
+  /** This machine's saved prompts for a project checkout, for `/p`. */
+  listSavedPrompts?(request: SavedPromptsListRequest): Promise<SavedPromptsListResult>;
   setThreadLock?(request: SetThreadLockRequest): Promise<SetThreadLockResponse>;
   interruptTurn?(request: InterruptTurnRequest): Promise<InterruptTurnResponse>;
   listSkills?(

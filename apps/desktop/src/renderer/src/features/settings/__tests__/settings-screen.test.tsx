@@ -2139,7 +2139,7 @@ describe("SettingsScreen", () => {
       ),
     ]);
     expect(categories).toEqual([
-      ["App", ["General", "Keyboard", "Updates", "Applications", "Profiles"]],
+      ["App", ["General", "Keyboard", "Saved Prompts", "Updates", "Applications", "Profiles"]],
       ["Agents", ["AI Providers", "Plugins", "Agent Presets", "Usage & Pricing"]],
       ["Projects", ["Git", "Worktrees", "Environments", "Factory"]],
       ["Threads", ["Thread Management", "Archived Threads"]],
@@ -10678,6 +10678,7 @@ describe("SettingsScreen", () => {
       "← Exit Settings",
       "General",
       "Keyboard",
+      "Saved Prompts",
       "Updates",
       "Applications",
       "Profiles",

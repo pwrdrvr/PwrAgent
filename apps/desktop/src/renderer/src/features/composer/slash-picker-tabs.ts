@@ -1,16 +1,25 @@
 /**
- * The `/` picker's tabs: Commands (PwrAgent and provider commands, skills)
- * and Prompts (saved prompts). Tab still accepts the highlighted row, as in
+ * The `/` picker's tabs: Commands (PwrAgent and provider commands, skills),
+ * Prompts (saved prompts) and Recent (messages sent in this project). Tab
+ * still accepts the highlighted row, as in
  * every completion menu; ←/→ switch tabs while nothing is typed after `/`,
  * where the caret has nowhere useful to go. Typing searches both tabs.
  */
-export type SlashPickerTab = "commands" | "prompts";
+export type SlashPickerTab = "commands" | "prompts" | "recent";
 
-export const SLASH_PICKER_TABS: readonly SlashPickerTab[] = ["commands", "prompts"];
+export const SLASH_PICKER_TABS: readonly SlashPickerTab[] = ["commands", "prompts", "recent"];
 
 export const SLASH_PICKER_TAB_LABELS: Record<SlashPickerTab, string> = {
   commands: "Commands",
   prompts: "Prompts",
+  recent: "Recent",
+};
+
+/** The open tab's list, as a screen reader announces it. */
+export const SLASH_PICKER_LISTBOX_LABELS: Record<SlashPickerTab, string> = {
+  commands: "Commands",
+  prompts: "Saved prompts",
+  recent: "Recent messages",
 };
 
 /**

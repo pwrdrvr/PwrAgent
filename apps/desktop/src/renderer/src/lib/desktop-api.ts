@@ -1,6 +1,7 @@
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type {
   SavedPrompt,
+  SavedPromptDeleteRequest,
   SavedPromptSaveRequest,
   SavedPromptsListRequest,
   SavedPromptsListResult,
@@ -906,6 +907,8 @@ import type {
   ClearComposerDraftRequest,
   ClearComposerDraftResponse,
   ListComposerDraftLatestRequest,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
@@ -2376,6 +2379,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: ListComposerDraftRecoveryCandidatesRequest,
   ) => Promise<ListComposerDraftRecoveryCandidatesResponse>;
   listComposerDraftLatest?: (request?: ListComposerDraftLatestRequest) => Promise<ListComposerDraftLatestResponse>;
+  /** Messages sent from any composer, newest first, for the `/` picker's Recent tab. */
+  listSentComposerDrafts?: (request?: ListSentComposerDraftsRequest) => Promise<ListSentComposerDraftsResponse>;
   /**
    * Project-directory picker (issue #223): two-step flow so the renderer
    * can show inline validation errors. `pickDirectoryFromDisk` opens the
@@ -2684,6 +2689,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   saveSavedPrompt?: (
     request: SavedPromptSaveRequest,
   ) => Promise<SavedPrompt>;
+  /** Deletes one of the operator's own prompts; a repository's never. */
+  deleteSavedPrompt?: (request: SavedPromptDeleteRequest) => Promise<void>;
   /** Main → renderer push when the file changes, from any profile's window. */
   onKeybindingsChanged?: (
     callback: (snapshot: KeybindingsSnapshot) => void,

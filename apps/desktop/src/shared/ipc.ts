@@ -880,6 +880,7 @@ export const COMPOSER_DRAFT_CLEAR_CHANNEL = "composer-draft:clear";
 export const COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL =
   "composer-draft:list-candidates";
 export const COMPOSER_DRAFT_LIST_LATEST_CHANNEL = "composer-draft:list-latest";
+export const COMPOSER_DRAFT_LIST_SENT_CHANNEL = "composer-draft:list-sent";
 export const RENDERER_ERROR_REPORT_CHANNEL = "renderer:error-report";
 export const IMAGE_UPLOAD_FALLBACK_CHANNEL = "image-upload:fallback";
 export const TRANSCRIPT_IMAGE_READ_CHANNEL = "transcript-image:read";
@@ -1201,6 +1202,7 @@ export const KEYBINDINGS_CHANGED_CHANNEL = "keybindings:changed";
 // `save` writes one of the operator's own.
 export const SAVED_PROMPTS_LIST_CHANNEL = "saved-prompts:list";
 export const SAVED_PROMPTS_SAVE_CHANNEL = "saved-prompts:save";
+export const SAVED_PROMPTS_DELETE_CHANNEL = "saved-prompts:delete";
 
 export const INTEGRATED_TERMINAL_RENAME_CHANNEL = "integrated-terminal:rename";
 

@@ -144,6 +144,7 @@ import {
   type RefObject,
   type SetStateAction,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -520,14 +521,16 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
-import type { SavedPrompt } from "@pwragent/shared/saved-prompts";
 import {
+  composerSavePromptProject,
   slashCommandMatchesText,
   type SlashCommandSuggestion,
 } from "./slash-command-suggestions";
+import { SavePromptHost, TranscriptSavePromptContext } from "../saved-prompts/SavePrompt";
 import { SlashPickerEmptyTab, SlashPickerTabs } from "./SlashPickerTabs";
-import { slashPickerKeyAction } from "./slash-picker-tabs";
+import { SLASH_PICKER_LISTBOX_LABELS, slashPickerKeyAction } from "./slash-picker-tabs";
 import { useSlashPickerSources } from "./useSlashPickerSources";
+import { firstPromptField } from "./prompt-fields";
 import {
   ComposerDictationButton,
   ComposerDictationFeedback,
@@ -2295,6 +2298,8 @@ function ComposerThreadOptionsMenu(props: {
   mcpConnectionCount?: number;
   onAgentThreadChange?: (agentThread: boolean) => void;
   onAgentPresets?: () => void;
+  /** The draft as canonical Markdown, offered to Save draft as prompt. */
+  draftText?: string;
   onShowMcpInventory?: () => void;
   /** Whose own MCP config the inventory row opens. */
   mcpInventoryAgent?: "codex" | "claude";
@@ -2325,6 +2330,7 @@ function ComposerThreadOptionsMenu(props: {
   renderFoldedItems?: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const savePrompt = useContext(TranscriptSavePromptContext);
   const [requestedJobMonitorCreation, setRequestedJobMonitorCreation] = useState<boolean>();
   const [failedJobMonitorCreation, setFailedJobMonitorCreation] = useState<boolean>();
   const [jobMonitorEnabledDuringTurn, setJobMonitorEnabledDuringTurn] = useState<string>();
@@ -2566,6 +2572,12 @@ function ComposerThreadOptionsMenu(props: {
             <button className="composer-dropdown__option" disabled={props.disabled} role="menuitem" type="button"
               onClick={() => { hideMenuTooltip(); setOpen(false); props.onAgentPresets?.(); }}>
               Start from preset…
+            </button>
+          ) : null}
+          {savePrompt && props.draftText?.trim() ? (
+            <button className="composer-dropdown__option" role="menuitem" type="button"
+              onClick={() => { hideMenuTooltip(); setOpen(false); savePrompt(props.draftText!); }}>
+              Save draft as prompt…
             </button>
           ) : null}
           {props.onJobMonitorCreationChange ? (
@@ -3385,7 +3397,12 @@ function ComposerApplicationButton(props: {
 
 export const Composer = memo(function Composer(props: ComposerProps) {
   const view = useComposerController(props);
-  return <ComposerView render={view} />;
+  // Save draft as prompt (thread options) opens its dialog through this host.
+  return (
+    <SavePromptHost desktopApi={props.desktopApi} project={composerSavePromptProject(props)}>
+      <ComposerView render={view} />
+    </SavePromptHost>
+  );
 });
 
 function useScopedComposerError<Meta = undefined>(scopeKey: string) {
@@ -6337,6 +6354,7 @@ function useComposerController(props: ComposerProps) {
     selectedSlashId,
     props,
     filesystemFederationTarget?.scope === "remote",
+    draft,
   );
   const filteredSlashCommands = slashPicker.options;
   const selectedSlashIndex = slashPicker.selectedIndex;
@@ -10872,12 +10890,13 @@ function useComposerController(props: ComposerProps) {
   };
 
   /**
-   * Put a saved prompt's text where the typed `/query` was. Text after the
+   * Put a saved prompt's or recent message's canonical text where the
+   * typed `/query` was. Text after the
    * query stays, chips included. The prompt's own chips come back through
    * the same hydration a restored draft uses, so a `$skill` saved in one
    * worktree finds the same skill in another by name. Nothing is sent.
    */
-  const applySavedPrompt = (prompt: SavedPrompt): void => {
+  const applySavedPrompt = (body: string, hasFields: boolean): void => {
     if (!inputRef.current) return;
     const selectionStart = Math.min(inputRef.current.selectionStart ?? draft.length, draft.length);
     const selectionEnd = Math.min(inputRef.current.selectionEnd ?? selectionStart, draft.length);
@@ -10891,9 +10910,13 @@ function useComposerController(props: ComposerProps) {
         .filter((token) => token.index >= afterStart)
         .map((token) => ({ ...token, index: token.index - afterStart })),
     );
-    const canonicalNext = `${prompt.body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
+    const canonicalNext = `${body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
     const hydrated = hydrateComposerDraft(canonicalNext, props.skills, threadLinks, pullRequestLinks);
     const caret = hydrated.draft.length - after.length;
+    // A saved prompt's first {{field}} is selected, so typing fills it in.
+    // A recent message is what was sent; its braces are text.
+    const field = hasFields ? firstPromptField(hydrated.draft, 0, caret) : undefined;
+    slashPicker.fields.picked(field !== undefined);
     pendingProgrammaticComposerChangeRef.current = {
       expectedDraft: hydrated.draft,
       expectedSkillTokensSignature: getComposerSkillTokensSignature(hydrated.skillTokens),
@@ -10915,7 +10938,7 @@ function useComposerController(props: ComposerProps) {
     requestAnimationFrame(() => {
       if (inputRef.current?.value !== hydrated.draft) return;
       inputRef.current.focus();
-      inputRef.current.setSelectionRange(caret, caret);
+      inputRef.current.setSelectionRange(field?.start ?? caret, field?.end ?? caret);
     });
   };
 
@@ -10924,8 +10947,8 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
-    if (command.savedPrompt) {
-      applySavedPrompt(command.savedPrompt);
+    if (command.promptBody !== undefined) {
+      applySavedPrompt(command.promptBody, command.savedPrompt !== undefined);
       return;
     }
 
@@ -13149,7 +13172,7 @@ function useComposerController(props: ComposerProps) {
     const immediateSlashAction = (command: SlashCommandSuggestion): (() => void) | undefined => {
       // A saved prompt only fills the draft, whatever its name: one called
       // `compact` must not compact the thread, which is matched by name.
-      if (command.savedPrompt) return undefined;
+      if (command.promptBody !== undefined) return undefined;
       if (runOpensReviewPanel(command)) {
         return enterReviewComposer;
       }
@@ -13522,6 +13545,9 @@ function useComposerController(props: ComposerProps) {
           return;
         }
       }
+
+      // A picked prompt's {{fields}}: Tab and Shift+Tab move between them.
+      if (!autocompleteKind && inputRef.current && slashPicker.fields.claimKey(event, inputRef.current)) return;
 
       // An open autocomplete keeps Enter and Escape for its own options.
       if (
@@ -15344,7 +15370,7 @@ function useComposerController(props: ComposerProps) {
           <div
             className="composer__skill-picker-options"
             role="listbox"
-            aria-label={slashPicker.tab === "prompts" ? "Saved prompts" : "Commands"}
+            aria-label={SLASH_PICKER_LISTBOX_LABELS[slashPicker.tab]}
             id={slashListboxId}
           >
             {filteredSlashCommands.map((command, index) => (
@@ -16988,6 +17014,7 @@ function useComposerController(props: ComposerProps) {
             key={composerScopeKey}
             triggerRef={threadOptionsTriggerRef}
             renderFoldedItems={renderFoldedComposerItems}
+            draftText={canonicalDraft}
             agentThread={props.thread?.agentChange && !props.thread.agentChange.error
               ? props.thread.agentChange.enabled
               : Boolean(props.launchpad?.agent ?? props.thread?.agent)}

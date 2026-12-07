@@ -7,6 +7,13 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { createThreadSettlementReader } from "../app-server/thread-settlement-placement";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import type { SavedPromptsListRequest, SavedPromptsListResult } from "@pwragent/shared/saved-prompts";
+import { resolvePwragentRoot } from "../profile";
+import {
+  listSavedPrompts,
+  parseSavedPromptsListRequest,
+  resolveSavedPromptsDirectory,
+} from "../saved-prompts/saved-prompts-store";
 import type {
   AgentEvent,
   CancelThreadExecutionModeQueueRequest,
@@ -1291,6 +1298,14 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       return await remote.compactThread(stripFederationTarget(request));
     }
     return await this.registry.compactThread(request);
+  }
+
+  /** Prompt text stays in the prompts folder; nothing about it reaches the state database. */
+  async listSavedPrompts(request: SavedPromptsListRequest): Promise<SavedPromptsListResult> {
+    return await listSavedPrompts({
+      directory: resolveSavedPromptsDirectory(resolvePwragentRoot()),
+      request: parseSavedPromptsListRequest(request),
+    });
   }
 
   async continueClaudeThreadInNewSession(request: {

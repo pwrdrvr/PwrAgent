@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import { rankSavedPrompts } from "@pwragent/shared/saved-prompts";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
   composerProjectPath,
   rankSlashCommandSuggestions,
+  recentMessageToSlashSuggestion,
   savedPromptToSlashSuggestion,
   type ComposerProjectSource,
   type SlashCommandSuggestion,
 } from "./slash-command-suggestions";
 import { resolveSlashPickerTab, type SlashPickerTab } from "./slash-picker-tabs";
+import { filterRecentSentMessages } from "./recent-sent-messages";
+import { useRecentSentMessages } from "./useRecentSentMessages";
+import { usePromptFieldSession } from "./usePromptFieldSession";
 import { useSavedPrompts } from "./useSavedPrompts";
 
 /**
@@ -25,10 +30,16 @@ export function useSlashPickerSources(
   query: string | undefined,
   selectedId: string | undefined,
   /** The composer's props: the API and where its project comes from. */
-  source: ComposerProjectSource & { desktopApi?: Pick<DesktopApi, "listSavedPrompts"> },
+  source: ComposerProjectSource & {
+    desktopApi?: Pick<DesktopApi, "listSavedPrompts" | "listSentComposerDrafts">;
+    thread?: Pick<NavigationThreadSummary, "id" | "source" | "linkedDirectories">;
+  },
   /** A remote thread's checkout is on the peer, so its repository prompts are not read here. */
   remote: boolean,
+  /** The draft, which ends a picked prompt's `{{field}}` session once no field is left. */
+  draft: string,
 ) {
+  const fields = usePromptFieldSession(draft);
   const [chosenTab, setChosenTab] = useState<SlashPickerTab>();
   const open = query !== undefined;
   useEffect(() => {
@@ -38,19 +49,36 @@ export function useSlashPickerSources(
     () => query === undefined ? [] : rankSlashCommandSuggestions(commands, query),
     [commands, query],
   );
+  const projectPath = composerProjectPath(source);
   const savedPrompts = useSavedPrompts({
     desktopApi: source.desktopApi,
     enabled: open,
-    projectPath: composerProjectPath(source),
+    projectPath,
     includeRepository: !remote,
+  });
+  const recentMessages = useRecentSentMessages({
+    desktopApi: source.desktopApi,
+    enabled: open,
+    projectPath,
+    thread: source.thread,
   });
   const rankedPrompts = useMemo(
     () => query === undefined ? [] : rankSavedPrompts(savedPrompts, query).map(savedPromptToSlashSuggestion),
     [query, savedPrompts],
   );
-  const counts = { commands: rankedCommands.length, prompts: rankedPrompts.length };
+  const rankedRecent = useMemo(() => {
+    if (query === undefined) return [];
+    const now = Date.now();
+    return filterRecentSentMessages(recentMessages, query)
+      .map((message) => recentMessageToSlashSuggestion(message, now));
+  }, [query, recentMessages]);
+  const counts = {
+    commands: rankedCommands.length,
+    prompts: rankedPrompts.length,
+    recent: rankedRecent.length,
+  };
   const tab = resolveSlashPickerTab(chosenTab, query ?? "", counts);
-  const options = tab === "prompts" ? rankedPrompts : rankedCommands;
+  const options = tab === "prompts" ? rankedPrompts : tab === "recent" ? rankedRecent : rankedCommands;
   const selectedIndex = selectedId === undefined
     ? -1
     : options.findIndex((command) => command.id === selectedId);
@@ -58,8 +86,10 @@ export function useSlashPickerSources(
     /** The highlighted row: the selected one, else the first. */
     activeIndex: Math.max(0, selectedIndex),
     counts,
+    /** A picked prompt's `{{fields}}`: Tab and Shift+Tab move between them. */
+    fields,
     /** Rows on every tab, which keeps the picker open. */
-    availableCount: counts.commands + counts.prompts,
+    availableCount: counts.commands + counts.prompts + counts.recent,
     /** Rows on the open tab. */
     options,
     /** -1 until the operator moves the highlight. */

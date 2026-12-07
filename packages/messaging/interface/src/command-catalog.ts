@@ -63,6 +63,11 @@ export const MESSAGING_COMMAND_CATALOG = [
     helpAction: true,
   },
   {
+    verb: "p",
+    description: "send a saved prompt: /p <name> [more text]; /p alone lists them",
+    helpAction: false,
+  },
+  {
     verb: "help",
     description: "show this message",
     helpAction: true,

@@ -73,6 +73,11 @@
         "should_escape": false
       },
       {
+        "command": "/pwragent_p",
+        "description": "send a saved prompt: /p <name> [more text]; /p alone lists them",
+        "should_escape": false
+      },
+      {
         "command": "/pwragent_help",
         "description": "show this message",
         "should_escape": false

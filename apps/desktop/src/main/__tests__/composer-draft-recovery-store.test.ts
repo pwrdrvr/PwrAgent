@@ -179,6 +179,24 @@ describe("ComposerDraftRecoveryStore", () => {
     ).toEqual([]);
   });
 
+  it("lists only sent messages, newest first, within the limit, and writes nothing", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    stateDb.close();
+    const fixture = createTempStateDb("pwragent-composer-sent-");
+    tempDir = fixture.tempDir;
+    stateDb = StateDb.open(fixture.dbPath);
+    store = new ComposerDraftRecoveryStore(stateDb);
+    store.recordHistory(buildDraft({ scopeKey: "thread:codex:a", status: "sent", text: "Older send", updatedAt: 10 }));
+    store.recordHistory(buildDraft({ scopeKey: "thread:codex:b", status: "sent", text: "Newer send", updatedAt: 30 }));
+    store.recordHistory(buildDraft({ scopeKey: "thread:codex:c", status: "abandoned", text: "An abandoned draft long enough to journal", updatedAt: 40 }));
+    store.save({ draft: buildDraft({ scopeKey: "thread:codex:d", text: "Unsent", updatedAt: 50 }) });
+
+    const listed = await measureSqliteWrites(() => store.listSent());
+    expect(listed.writes.commits).toBe(0);
+    expect(listed.result.map((draft) => draft.text)).toEqual(["Newer send", "Older send"]);
+    expect(store.listSent({ limit: 1 }).map((draft) => draft.text)).toEqual(["Newer send"]);
+  });
+
   it("does not return same-id thread drafts from a different backend", () => {
     store.recordHistory(
       buildDraft({

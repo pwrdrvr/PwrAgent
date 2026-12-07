@@ -73,6 +73,25 @@ describe("Save as prompt", () => {
     expect(saveSavedPrompt).toHaveBeenCalledWith(expect.objectContaining({ id: existing.id, name: "hunt" }));
   });
 
+  it("keeps Save off until it knows which prompts the name could replace", async () => {
+    let finishListing: (value: { prompts: SavedPrompt[] }) => void = () => undefined;
+    const listSavedPrompts = vi.fn(() => new Promise<{ prompts: SavedPrompt[] }>((resolve) => { finishListing = resolve; }));
+    const saveSavedPrompt = vi.fn(async (request: SavedPromptSaveRequest): Promise<SavedPrompt> => ({
+      id: "personal:/prompts/x.md", name: request.name, body: request.body, source: "personal", filePath: "/prompts/x.md",
+    }));
+    render(
+      <SavePromptHost desktopApi={{ listSavedPrompts, saveSavedPrompt }} project={{ label: "repo", path: "/repo" }}>
+        <SavePromptButton text={TEXT} />
+      </SavePromptHost>,
+    );
+    await openDialog();
+    expect(screen.getByRole("button", { name: "Save prompt" })).toBeDisabled();
+    await act(async () => {
+      finishListing({ prompts: [] });
+    });
+    expect(screen.getByRole("button", { name: "Save prompt" })).toBeEnabled();
+  });
+
   it("replaces a hand-edited prompt whose project path ends in a separator", async () => {
     const existing: SavedPrompt = {
       id: "personal:/prompts/hunt.md",

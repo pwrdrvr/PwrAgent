@@ -125,6 +125,7 @@ describe("desiredMattermostCommands", () => {
       "pwragent_monitor",
       "pwragent_schedule",
       "pwragent_scheduled",
+      "pwragent_p",
       "pwragent_help",
     ]);
   });
@@ -142,6 +143,7 @@ describe("desiredMattermostCommands", () => {
       "monitor",
       "schedule",
       "scheduled",
+      "p",
       "help",
     ]);
   });
@@ -159,6 +161,7 @@ describe("desiredMattermostCommands", () => {
       "agent.monitor",
       "agent.schedule",
       "agent.scheduled",
+      "agent.p",
       "agent.help",
     ]);
   });

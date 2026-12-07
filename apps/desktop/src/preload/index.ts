@@ -253,11 +253,13 @@ import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
+  SAVED_PROMPTS_DELETE_CHANNEL,
   SAVED_PROMPTS_LIST_CHANNEL,
   SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
 import type {
   SavedPrompt,
+  SavedPromptDeleteRequest,
   SavedPromptSaveRequest,
   SavedPromptsListRequest,
   SavedPromptsListResult,
@@ -887,6 +889,8 @@ import type {
   ClearComposerDraftRequest,
   ClearComposerDraftResponse,
   ListComposerDraftLatestRequest,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
@@ -1321,6 +1325,7 @@ import {
   COMPOSER_DRAFT_CLEAR_CHANNEL,
   COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL,
   COMPOSER_DRAFT_LIST_LATEST_CHANNEL,
+  COMPOSER_DRAFT_LIST_SENT_CHANNEL,
   COMPOSER_DRAFT_RECORD_HISTORY_CHANNEL,
   COMPOSER_DRAFT_SAVE_CHANNEL,
   NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL,
@@ -2641,6 +2646,8 @@ const desktopApi = Object.freeze({
     request: SavedPromptSaveRequest,
   ): Promise<SavedPrompt> =>
     await ipcRenderer.invoke(SAVED_PROMPTS_SAVE_CHANNEL, request),
+  deleteSavedPrompt: async (request: SavedPromptDeleteRequest): Promise<void> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_DELETE_CHANNEL, request),
   onKeybindingsChanged: (
     callback: (snapshot: KeybindingsSnapshot) => void,
   ): (() => void) => {
@@ -4044,6 +4051,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL, request),
   listComposerDraftLatest: async (request?: ListComposerDraftLatestRequest): Promise<ListComposerDraftLatestResponse> =>
     await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_LATEST_CHANNEL, request),
+  listSentComposerDrafts: async (request?: ListSentComposerDraftsRequest): Promise<ListSentComposerDraftsResponse> =>
+    await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_SENT_CHANNEL, request),
   pickDirectoryFromDisk: async (): Promise<PickDirectoryFromDiskResponse> =>
     await ipcRenderer.invoke(NAVIGATION_PICK_DIRECTORY_FROM_DISK_CHANNEL),
   pickFileFromDisk: async (): Promise<PickFileFromDiskResponse> =>
