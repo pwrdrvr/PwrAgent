@@ -11830,7 +11830,7 @@ export class CodexAppServerClient {
     resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
   ) {
     const { item, uri, registration, rpc } = await this.resolveMcpApp(request, resume);
-    return await readMcpAppDocument(rpc, request.threadId, item, uri, registration);
+    return await readMcpAppDocument(rpc, request, item, uri, registration);
   }
 
   async callMcpAppTool(

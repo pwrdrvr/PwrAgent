@@ -91,6 +91,16 @@ function AppDisclosure({ api, request, canCallTools }: { api: AppApi; request: R
 
 type Approval = { id: string | number; tool: string; args: Record<string, unknown> };
 
+// A transcript may contain several open apps. Route each message directly to
+// the registered child, and detach the desktop listener when the last app closes.
+const frameReceivers = new Map<MessageEventSource, (event: MessageEvent) => void>();
+
+function routeAppMessage(event: MessageEvent) {
+  if (event.origin !== "null" || event.data?.jsonrpc !== "2.0") return;
+  const source = event.source;
+  if (source) frameReceivers.get(source)?.(event);
+}
+
 function McpAppFrame(props: {
   app: OpenApp;
   callTool?: AppApi["callMcpAppTool"];
@@ -138,7 +148,6 @@ function McpAppFrame(props: {
       ).finally(() => { calling = false; });
     };
     function receive(event: MessageEvent) {
-      if (event.source !== child || event.origin !== "null" || event.data?.jsonrpc !== "2.0") return;
       const { id, method, params } = event.data;
       const { app, callTool } = current.current;
       if (id === undefined) {
@@ -179,12 +188,14 @@ function McpAppFrame(props: {
         fail(id, -32601, "This app operation is unavailable.");
       }
     }
-    window.addEventListener("message", receive);
+    frameReceivers.set(child, receive);
+    if (frameReceivers.size === 1) window.addEventListener("message", routeAppMessage);
     return () => {
       active = false;
       decide.current = undefined;
       window.clearTimeout(timeout);
-      window.removeEventListener("message", receive);
+      frameReceivers.delete(child);
+      if (!frameReceivers.size) window.removeEventListener("message", routeAppMessage);
     };
   }, []);
   return <>

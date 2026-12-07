@@ -39,16 +39,24 @@ it("requests only the captured connector on every hosted inventory page", async 
   expect(rpc.mock.calls.map(([, params]) => params.connectorId)).toEqual(["charts", "charts"]);
 });
 
+it("stops discovery as soon as two registrations match the invocation", async () => {
+  const rpc = vi.fn().mockResolvedValueOnce({ data: [registration], nextCursor: "second" })
+    .mockResolvedValueOnce({ data: [registration], nextCursor: "unrelated" })
+    .mockResolvedValue({ data: [], nextCursor: null });
+  await expect(readMcpAppRegistration(rpc, call.threadId, item)).rejects.toThrow("unavailable");
+  expect(rpc).toHaveBeenCalledTimes(2);
+});
+
 it("binds hosted resource reads to the originating call and rejects missing grants", async () => {
   const uri = item.mcpAppResourceUri;
   const content = { uri, text: "<p>Chart</p>", mimeType: "text/html;profile=mcp-app" };
   const rpc = vi.fn().mockResolvedValueOnce({ contents: [content], originCallId: item.id })
     .mockResolvedValueOnce({ contents: [content], originCallId: null })
     .mockResolvedValueOnce({ contents: [{ ...content, _meta: { ui: { permissions: { camera: {} } } } }], originCallId: item.id });
-  await expect(readMcpAppDocument(rpc, "thread", item, uri, registration)).resolves.toMatchObject({ html: content.text });
+  await expect(readMcpAppDocument(rpc, call, item, uri, registration)).resolves.toMatchObject({ html: content.text });
   expect(rpc).toHaveBeenCalledWith("mcpServer/resource/read", { threadId: "thread", server: item.server, environmentId: null, uri, originCallId: item.id });
-  await expect(readMcpAppDocument(rpc, "thread", item, uri, registration)).rejects.toThrow("verify the app account");
-  await expect(readMcpAppDocument(rpc, "thread", item, uri, registration)).rejects.toThrow("device permissions");
+  await expect(readMcpAppDocument(rpc, call, item, uri, registration)).rejects.toThrow("verify the app account");
+  await expect(readMcpAppDocument(rpc, call, item, uri, registration)).rejects.toThrow("device permissions");
 });
 
 it("calls only app-visible tools belonging to the same hosted connector and account", async () => {
@@ -57,7 +65,7 @@ it("calls only app-visible tools belonging to the same hosted connector and acco
     ? { originCallId, contents: [{ uri: item.mcpAppResourceUri, mimeType: "text/html;profile=mcp-app", text: "Chart" }] }
     : { content: [] });
   originCallId = item.id;
-  const app = await readMcpAppDocument(rpc, call.threadId, item, item.mcpAppResourceUri, registration);
+  const app = await readMcpAppDocument(rpc, call, item, item.mcpAppResourceUri, registration);
   expect(app.result).toEqual({ content: [] });
   originCallId = null;
   const meta = { connector_id: "charts", link_id: "account", ui: { visibility: ["app"] } };

@@ -30,9 +30,10 @@ const api = {
 };
 createRoot(document.getElementById("root")!).render(
   <McpAppThread.Provider value={{ owner, api, peerCapabilities: location.search === "?readonly" ? ["thread_detail"] : ["thread_detail", "turn_control"] }}>
-    <TranscriptActivity expanded entry={{ type: "activity", id: "activity-1", summary: name, turn: { id: "turn-1" },
-      details: [{ id: "forecast", kind: "command", label: name, status: "completed", mcpAppResourceUri: uri,
-        command: { source: "tool", displayCommand: name, output: "Original forecast result" } }],
-    }} />
+    {Array.from({ length: Number(new URLSearchParams(location.search).get("views")) || 1 }, (_, index) =>
+      <TranscriptActivity key={index} expanded entry={{ type: "activity", id: `activity-${index}`, summary: name, turn: { id: "turn-1" },
+        details: [{ id: `forecast-${index}`, kind: "command", label: name, status: "completed", mcpAppResourceUri: uri,
+          command: { source: "tool", displayCommand: name, output: "Original forecast result" } }],
+      }} />)}
   </McpAppThread.Provider>,
 );

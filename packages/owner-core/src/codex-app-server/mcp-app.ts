@@ -24,7 +24,7 @@ export function resolveMcpAppItem(item: ThreadItem | undefined): { item: AppItem
 
 /** Ask for the invocation's registration. Older inventories may return every registration. */
 export async function readMcpAppRegistration(rpc: Rpc, threadId: string, item: AppItem): Promise<Registration> {
-  const matches: Registration[] = [];
+  let registration: Registration | undefined;
   const seen = new Set<string>();
   let cursor: string | undefined;
   do {
@@ -35,15 +35,16 @@ export async function readMcpAppRegistration(rpc: Rpc, threadId: string, item: A
     };
     const page = await rpc("mcpServerStatus/list", params) as ListMcpServerStatusResponse;
     for (const server of page.data) {
-      if (server.name === item.server && (!item.environmentId || server.environmentId === item.environmentId)) matches.push(server);
+      if (server.name !== item.server || (item.environmentId && server.environmentId !== item.environmentId)) continue;
+      if (registration) throw new Error("The original MCP server is ambiguous and unavailable in this thread.");
+      registration = server;
     }
     cursor = page.nextCursor ?? undefined;
     if (cursor && seen.has(cursor)) throw new Error("Codex returned an incomplete MCP inventory.");
     if (cursor) seen.add(cursor);
   } while (cursor);
 
-  const registration = matches[0];
-  if (!registration || matches.length !== 1 || (registration.environmentId ?? null) !== (item.environmentId ?? null)
+  if (!registration || (registration.environmentId ?? null) !== (item.environmentId ?? null)
     || (registration.pluginId ?? null) !== (item.pluginId ?? null)
     || registration.authStatus === "notLoggedIn" || (registration.runtimeStatus && registration.runtimeStatus !== "connected") || registration.toolsError
     || !Object.hasOwn(registration.tools, item.tool)) {
@@ -65,15 +66,17 @@ async function readMcpAppResource(rpc: Rpc, threadId: string, item: AppItem, uri
   return content;
 }
 
-function appBinding(threadId: string, item: AppItem, uri: string, registration: Registration): string {
+type AppTurn = Pick<CallMcpAppToolRequest, "threadId" | "turnId">;
+
+function appBinding(turn: AppTurn, item: AppItem, uri: string, registration: Registration): string {
   return createHash("sha256").update(JSON.stringify([
-    threadId, item.id, item.server, item.environmentId ?? null, item.tool, uri,
+    turn.threadId, turn.turnId, item.id, item.server, item.environmentId ?? null, item.tool, uri,
     registration.pluginId ?? null, registration.httpOrigin ?? null, item.appContext?.connectorId, item.appContext?.linkId,
   ])).digest("hex");
 }
 
-export async function readMcpAppDocument(rpc: Rpc, threadId: string, item: AppItem, uri: string, registration: Registration): Promise<ReadMcpAppResponse> {
-  const content = await readMcpAppResource(rpc, threadId, item, uri);
+export async function readMcpAppDocument(rpc: Rpc, turn: AppTurn, item: AppItem, uri: string, registration: Registration): Promise<ReadMcpAppResponse> {
+  const content = await readMcpAppResource(rpc, turn.threadId, item, uri);
   const ui = record(record(content._meta)?.ui);
   if (Object.keys(record(ui?.permissions) ?? {}).length) {
     throw new Error("This app requests device permissions that are unavailable in this viewer.");
@@ -88,7 +91,7 @@ export async function readMcpAppDocument(rpc: Rpc, threadId: string, item: AppIt
   // Codex represents absent optional fields as null. MCP Apps expects them omitted.
   const result = item.result;
   return {
-    binding: appBinding(threadId, item, uri, registration), server: item.server, tool: item.tool, resourceUri: uri,
+    binding: appBinding(turn, item, uri, registration), server: item.server, tool: item.tool, resourceUri: uri,
     ...(network ? { network } : {}), html, arguments: record(item.arguments) ?? {},
     result: {
       content: result?.content ?? [],
@@ -110,7 +113,7 @@ function toolAllowsApp(meta: Record<string, unknown> | undefined): boolean {
 
 export async function callMcpAppTool(rpc: Rpc, request: CallMcpAppToolRequest, item: AppItem, server: Registration) {
   const { uri } = resolveMcpAppItem(item);
-  if (appBinding(request.threadId, item, uri, server) !== request.binding) throw new Error("The app changed. Close and reopen it.");
+  if (appBinding(request, item, uri, server) !== request.binding) throw new Error("The app changed. Close and reopen it.");
   const tool = Object.hasOwn(server.tools, request.tool) ? server.tools[request.tool] : undefined;
   const meta = record(tool?._meta);
   if (!tool || tool.name !== request.tool || !toolAllowsApp(meta)) throw new Error("This tool is unavailable to the app.");

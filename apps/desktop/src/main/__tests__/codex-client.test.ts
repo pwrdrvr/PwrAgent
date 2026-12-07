@@ -12169,6 +12169,35 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it("binds an MCP app to the selected turn when history reuses a call ID", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const first = { backend: "codex", threadId: "thread", turnId: "one", itemId: "chart" } as const;
+    const second = { ...first, turnId: "two" };
+    const uri = "ui://charts/plot";
+    const resume = vi.fn();
+    const execute = vi.fn(() => ({ result: { content: [] } }));
+    MockTransport.instances.at(-1)!.respond = (method, params) => {
+      if (method === "thread/items/read") return { result: { data: [{ turnId: params.turnId, item: {
+        type: "mcpToolCall", status: "completed", id: first.itemId, tool: "plot", server: "charts",
+        mcpAppResourceUri: uri, arguments: { period: params.turnId }, result: { content: [] },
+      } }] } };
+      if (method === "mcpServerStatus/list") return { result: { data: [{ name: "charts", tools: { plot: { name: "plot" } } }] } };
+      if (method === "mcpServer/resource/read") return { result: { contents: [{ uri, text: "Chart", mimeType: "text/html;profile=mcp-app" }] } };
+      if (method === "mcpServer/tool/call") return execute();
+    };
+    try {
+      const app = await client.readMcpApp(first, resume);
+      const other = await client.readMcpApp(second, resume);
+      expect(other.binding).not.toEqual(app.binding);
+      await expect(client.callMcpAppTool({ ...second, binding: app.binding, tool: "plot", arguments: {} }, resume))
+        .rejects.toThrow("app changed");
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
   it("reopens an MCP app with its saved registration and rechecks each tool grant", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const { JsonRpcConnection } = await import("@pwrdrvr/agent-transport");
