@@ -26,6 +26,7 @@ import {
   type FactoryDeliveryLoopCheckRun,
   type FactoryDeliveryLoopCommand,
   type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopConfigSources,
   type FactoryDeliveryLoopIntakeTriageOutcome,
   type FactoryDeliveryLoopIntakeTriageRecord,
   type FactoryDeliveryLoopIssueAttempts,
@@ -279,6 +280,57 @@ export interface FactoryDeliveryLoopRuntime {
   start(): void;
   stop(): void;
   runScheduledSweep(): Promise<number>;
+}
+
+/**
+ * Config fields that resolveConfig fills from the repo `.pwragent/FACTORY.md`
+ * policy (or the profile's `config.toml` policy) whenever the stored
+ * Delivery loop config leaves them unset.
+ */
+const POLICY_DERIVED_DELIVERY_LOOP_KEYS = [
+  "linearTeamKey",
+  "enabledTrackers",
+  "redMainEnabled",
+  "specNeededThreshold",
+] as const;
+
+type PolicyDerivedDeliveryLoopKey = (typeof POLICY_DERIVED_DELIVERY_LOOP_KEYS)[number];
+
+/**
+ * Returns the config to store after a command. The effective config carries
+ * policy defaults merged in on read; storing that merged view would turn
+ * today's repo defaults into a profile override after any unrelated change,
+ * such as the WIP cap or enrollment, and later `.pwragent/FACTORY.md` edits
+ * would silently stop applying. A policy-derived field is stored only when
+ * the profile already stored it or the command set it explicitly.
+ */
+function toStoredDeliveryLoopConfig(
+  next: FactoryDeliveryLoopConfig,
+  stored: FactoryDeliveryLoopConfig | undefined,
+  explicit: ReadonlySet<PolicyDerivedDeliveryLoopKey>,
+): FactoryDeliveryLoopConfig {
+  const persisted: FactoryDeliveryLoopConfig = { ...next };
+  for (const key of POLICY_DERIVED_DELIVERY_LOOP_KEYS) {
+    if (explicit.has(key) || stored?.[key] !== undefined) continue;
+    delete persisted[key];
+  }
+  return persisted;
+}
+
+function resolveDeliveryLoopConfigSources(
+  stored: FactoryDeliveryLoopConfig | undefined,
+  policy: FactoryPolicy | undefined,
+): FactoryDeliveryLoopConfigSources {
+  return {
+    trackers: stored?.enabledTrackers !== undefined
+      ? "profile"
+      : policy?.intake.trackers !== undefined
+        ? (policy.intake.trackersSource ?? "repo")
+        : "default",
+    redMain: stored?.redMainEnabled !== undefined
+      ? "profile"
+      : policy?.intake.redMainSource ?? "default",
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -926,7 +978,9 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       return {
         action: "set_trackers",
         projectKey,
-        enabledTrackers: parseEnabledTrackers(input.enabledTrackers),
+        ...(input.enabledTrackers !== undefined
+          ? { enabledTrackers: parseEnabledTrackers(input.enabledTrackers) }
+          : {}),
         ...(typeof input.redMainEnabled === "boolean" ? { redMainEnabled: input.redMainEnabled } : {}),
       };
     case "set_enrolled":
@@ -1538,6 +1592,8 @@ export function createFactoryDeliveryLoopRuntime(
 
   async function resolveConfig(projectKey: string, linearTeamKeyHint?: string): Promise<{
     config: FactoryDeliveryLoopConfig;
+    stored?: FactoryDeliveryLoopConfig;
+    configSources: FactoryDeliveryLoopConfigSources;
     linearConnected: boolean;
     githubConnected?: boolean;
     availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
@@ -1553,6 +1609,7 @@ export function createFactoryDeliveryLoopRuntime(
     const policyTrackers = policy?.intake.trackers !== undefined
       ? normalizeEnabledTrackers(policy.intake.trackers)
       : undefined;
+    const configSources = resolveDeliveryLoopConfigSources(stored, policy);
     // Security boundary: repo-committed .pwragent/FACTORY.md may supply shared
     // intake defaults (linearTeam, label, trackers, redMain, triage threshold)
     // but can NEVER grant enrollment, live mode, owner logins, or higher caps.
@@ -1590,6 +1647,8 @@ export function createFactoryDeliveryLoopRuntime(
       });
       return {
         config,
+        ...(stored ? { stored } : {}),
+        configSources,
         linearConnected: availableTrackers.linear,
         githubConnected: availableTrackers.github,
         availableTrackers,
@@ -1598,6 +1657,8 @@ export function createFactoryDeliveryLoopRuntime(
     }
     return {
       config,
+      ...(stored ? { stored } : {}),
+      configSources,
       linearConnected: Boolean(effectiveTeamKey || stored?.enrolled),
       ...(policy ? { policy } : {}),
     };
@@ -1642,6 +1703,7 @@ export function createFactoryDeliveryLoopRuntime(
     trackerMeta?: {
       githubConnected?: boolean;
       availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
+      configSources?: FactoryDeliveryLoopConfigSources;
     },
   ): FactoryDeliveryLoopSnapshot {
     let enrichedIssues = issues;
@@ -1656,6 +1718,7 @@ export function createFactoryDeliveryLoopRuntime(
       linearConnected,
       ...(trackerMeta?.githubConnected !== undefined ? { githubConnected: trackerMeta.githubConnected } : {}),
       ...(trackerMeta?.availableTrackers ? { availableTrackers: trackerMeta.availableTrackers } : {}),
+      ...(trackerMeta?.configSources ? { configSources: trackerMeta.configSources } : {}),
       liveExecutionAvailable,
       config,
       issues: enrichedIssues,
@@ -1717,11 +1780,12 @@ export function createFactoryDeliveryLoopRuntime(
       linearConnected,
       githubConnected,
       availableTrackers,
+      configSources,
       policy,
     } = hydratedFromSync
       ? await resolveConfig(input.projectKey)
       : initialResolved;
-    const trackerMeta = { githubConnected, availableTrackers };
+    const trackerMeta = { githubConnected, availableTrackers, configSources };
     const effectiveDryRunOverride = input.dryRunOverride ?? (
       hydratedFromSync && (!config.enrolled || config.mode === "dry_run")
         ? true
@@ -2265,6 +2329,7 @@ export function createFactoryDeliveryLoopRuntime(
         linearConnected,
         githubConnected,
         availableTrackers,
+        configSources,
         policy,
       } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey);
       const storedIssues = store.listIssues(cmd.projectKey);
@@ -2310,7 +2375,7 @@ export function createFactoryDeliveryLoopRuntime(
         projected.issues,
         cachedTick,
         projected.readyFrontIds,
-        { githubConnected, availableTrackers },
+        { githubConnected, availableTrackers, configSources },
       );
     }
 
@@ -2334,18 +2399,23 @@ export function createFactoryDeliveryLoopRuntime(
     requireLease();
     const {
       config: current,
+      stored: storedConfig,
       linearConnected,
       githubConnected,
       availableTrackers,
+      policy: currentPolicy,
     } = await resolveConfig(
       cmd.projectKey,
       cmd.action === "enroll" ? cmd.linearTeamKey : undefined,
     );
     const updatedAt = now();
     let nextConfig: FactoryDeliveryLoopConfig = current;
+    const explicitPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
 
     switch (cmd.action) {
       case "enroll":
+        if (cmd.linearTeamKey) explicitPolicyKeys.add("linearTeamKey");
+        if (cmd.enabledTrackers) explicitPolicyKeys.add("enabledTrackers");
         nextConfig = {
           ...current,
           enrolled: true,
@@ -2358,9 +2428,13 @@ export function createFactoryDeliveryLoopRuntime(
         };
         break;
       case "set_trackers":
+        if (cmd.enabledTrackers !== undefined) explicitPolicyKeys.add("enabledTrackers");
+        if (cmd.redMainEnabled !== undefined) explicitPolicyKeys.add("redMainEnabled");
         nextConfig = {
           ...current,
-          enabledTrackers: normalizeEnabledTrackers(cmd.enabledTrackers),
+          ...(cmd.enabledTrackers !== undefined
+            ? { enabledTrackers: normalizeEnabledTrackers(cmd.enabledTrackers) }
+            : {}),
           ...(cmd.redMainEnabled !== undefined ? { redMainEnabled: cmd.redMainEnabled } : {}),
           updatedAt,
         };
@@ -2387,6 +2461,7 @@ export function createFactoryDeliveryLoopRuntime(
         nextConfig = { ...current, preflightEnabled: cmd.enabled, updatedAt };
         break;
       case "set_intake_triage":
+        if (cmd.specNeededThreshold !== undefined) explicitPolicyKeys.add("specNeededThreshold");
         nextConfig = {
           ...current,
           intakeTriageEnabled: cmd.enabled,
@@ -2575,12 +2650,15 @@ export function createFactoryDeliveryLoopRuntime(
       }
     }
 
+    let nextSources = resolveDeliveryLoopConfigSources(storedConfig, currentPolicy);
     if (
       cmd.action !== "upsert_local_item"
       && cmd.action !== "transition_local_item"
       && cmd.action !== "record_operator_reply"
     ) {
-      store.saveConfig(nextConfig);
+      const persisted = toStoredDeliveryLoopConfig(nextConfig, storedConfig, explicitPolicyKeys);
+      store.saveConfig(persisted);
+      nextSources = resolveDeliveryLoopConfigSources(persisted, currentPolicy);
     }
     if (cmd.action === "enroll" || cmd.action === "set_enrolled" || cmd.action === "set_mode") {
       lastScheduledAtByProject.delete(cmd.projectKey);
@@ -2608,7 +2686,7 @@ export function createFactoryDeliveryLoopRuntime(
       projected.issues,
       tick,
       projected.readyFrontIds,
-      { githubConnected, availableTrackers },
+      { githubConnected, availableTrackers, configSources: nextSources },
     );
   }
 

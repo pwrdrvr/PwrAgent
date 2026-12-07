@@ -140,6 +140,10 @@ export interface FactoryPolicy {
     redMain: boolean;
     /** Optional repo-declared tracker sources (e.g. ["github", "local"]). */
     trackers?: Array<"local" | "github" | "linear">;
+    /** Set when `trackers` came from the profile (`config.toml`) or the repo file. */
+    trackersSource?: "profile" | "repo";
+    /** Set when the repo file declared `intake.red_main`. */
+    redMainSource?: "repo";
     /** Optional additional GitHub issue filter labels. */
     githubLabels?: string[];
   };

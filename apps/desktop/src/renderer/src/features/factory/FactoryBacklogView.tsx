@@ -9,10 +9,13 @@ import {
 } from "@pwragent/shared/thread-todo-staleness";
 import {
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
+  FACTORY_TRACKER_KINDS,
   mapDeliveryStateToColumn,
   type FactoryDeliveryLoopCommand,
+  type FactoryDeliveryLoopConfigSource,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopSnapshot,
+  type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
@@ -195,31 +198,46 @@ function formatPipelineStage(issue: FactoryDeliveryLoopIssueInput): string {
   }
 }
 
-function formatActiveTrackerSummary(
+function resolveTrackerAvailability(
   snapshot: FactoryDeliveryLoopSnapshot,
-  activeTeamKey: string,
-): string {
-  const enabled = snapshot.config.enabledTrackers
-    ? new Set(snapshot.config.enabledTrackers)
-    : undefined;
+): Record<FactoryTrackerKind, boolean> {
   const available = snapshot.availableTrackers;
-  const githubAvailable = available?.github ?? snapshot.githubConnected ?? false;
-  const linearAvailable = available?.linear ?? snapshot.linearConnected;
-  const parts: string[] = [];
-  if (!enabled || enabled.has("local")) {
-    parts.push("Local to-dos");
-  }
-  if (githubAvailable && (!enabled || enabled.has("github"))) {
-    parts.push(snapshot.config.redMainEnabled ? "GitHub Issues & red main" : "GitHub Issues");
-  }
-  if (linearAvailable && (!enabled || enabled.has("linear"))) {
-    parts.push(activeTeamKey ? `Linear (${activeTeamKey})` : "Linear");
-  }
-  if (parts.length === 0) return "Local to-dos";
-  if (parts.length === 1) return parts[0]!;
-  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
-  return `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+  return {
+    local: available?.local ?? true,
+    github: available?.github ?? snapshot.githubConnected ?? false,
+    linear: available?.linear ?? snapshot.linearConnected,
+  };
 }
+
+function describeConfigSource(source: FactoryDeliveryLoopConfigSource): string {
+  if (source === "profile") return "this profile";
+  if (source === "repo") return ".pwragent/FACTORY.md";
+  return "built-in default";
+}
+
+/**
+ * One short line that says where the watched sources come from. Nothing is
+ * shown while every source is still the built-in default.
+ */
+function formatSourceProvenance(
+  snapshot: FactoryDeliveryLoopSnapshot,
+): { label: string; title: string } | undefined {
+  const sources = snapshot.configSources;
+  if (!sources) return undefined;
+  if (sources.trackers === "default" && sources.redMain === "default") return undefined;
+  const label = sources.trackers === "profile" || sources.redMain === "profile"
+    ? "Saved to this profile"
+    : "From .pwragent/FACTORY.md";
+  return {
+    label,
+    title: `Sources: ${describeConfigSource(sources.trackers)} · Red main: ${describeConfigSource(sources.redMain)}. Choices saved to this profile override the repository file.`,
+  };
+}
+
+const TRACKER_FILTER_LABELS: Record<"linear" | "github", string> = {
+  linear: "Linear",
+  github: "GitHub Issues",
+};
 
 function formatIssueBacklogDetails(
   issue: FactoryDeliveryLoopIssueInput,
@@ -396,6 +414,30 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     [pipelineIssues],
   );
   const wipFull = loopEnrolled && pipelineIssues.length >= wipCap;
+  const loopLive = loopEnrolled && deliveryLoopSnapshot?.config.mode === "live";
+  const liveAvailable = Boolean(deliveryLoopSnapshot?.liveExecutionAvailable);
+  // Tracker rows dispatch through the loop, so they need it enrolled and Live.
+  const loopDispatchNote = !deliveryLoopSnapshot || loopLive
+    ? undefined
+    : !loopEnrolled
+      ? "Enroll the loop to dispatch"
+      : liveAvailable
+        ? "Dry run · switch the loop to Live to dispatch"
+        : "Dry run · Live dispatch isn't available on this host";
+  const trackerAvailability = useMemo(
+    () => (deliveryLoopSnapshot ? resolveTrackerAvailability(deliveryLoopSnapshot) : undefined),
+    [deliveryLoopSnapshot],
+  );
+  const selectedTrackers = useMemo<readonly FactoryTrackerKind[]>(
+    () => deliveryLoopSnapshot?.config.enabledTrackers ?? FACTORY_TRACKER_KINDS,
+    [deliveryLoopSnapshot],
+  );
+  const watchedTrackers = useMemo(
+    () => FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind] && selectedTrackers.includes(kind)),
+    [selectedTrackers, trackerAvailability],
+  );
+  const redMainOn = Boolean(deliveryLoopSnapshot?.config.redMainEnabled);
+  const sourceProvenance = deliveryLoopSnapshot ? formatSourceProvenance(deliveryLoopSnapshot) : undefined;
 
   const rows = useMemo<UnifiedBacklogRow[]>(() => {
     const list: UnifiedBacklogRow[] = [];
@@ -598,7 +640,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         issues: [row.issue],
       });
       if (outcome === false) {
-        setActionError(`Could not dispatch ${row.issue.key}. Check Delivery loop settings.`);
+        setActionError(`Could not dispatch ${row.issue.key}.`);
         return;
       }
       if (outcome && typeof outcome === "object") {
@@ -616,11 +658,11 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         );
         if (!actuallyDispatched) {
           if (snap.lastTick?.dryRun || snap.config.mode === "dry_run") {
-            setActionError(`Delivery loop is in dry-run mode — enable Live mode in Delivery loop settings to dispatch ${row.issue.key}.`);
+            setActionError(`${row.issue.key} wasn't dispatched because the Delivery loop is in dry run. Switch the loop to Live above.`);
           } else if (plannedAction?.reason) {
             setActionError(`${row.issue.key} was not dispatched: ${plannedAction.reason}`);
           } else {
-            setActionError(`${row.issue.key} was not dispatched. Check Delivery loop settings or concurrency caps.`);
+            setActionError(`${row.issue.key} wasn't dispatched. Check the loop's WIP cap above.`);
           }
           return;
         }
@@ -636,7 +678,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const handleToggleEnrolled = () => {
     if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
     if (!loopEnrolled) {
-      const normalizedTeam = deliveryLoopSnapshot.linearConnected
+      const normalizedTeam = watchedTrackers.includes("linear")
         ? (linearTeamOptions.length > 0 ? activeTeamKey : teamInput).trim().toUpperCase()
         : "";
       void onDeliveryLoopCommand({
@@ -664,6 +706,33 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     });
   };
 
+  const handleSetMode = (mode: "dry_run" | "live") => {
+    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    if (deliveryLoopSnapshot.config.mode === mode) return;
+    void onDeliveryLoopCommand({ action: "set_mode", projectKey: deliveryLoopSnapshot.projectKey, mode });
+  };
+
+  const handleToggleTracker = (kind: FactoryTrackerKind) => {
+    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    const next = selectedTrackers.includes(kind)
+      ? selectedTrackers.filter((entry) => entry !== kind)
+      : [...selectedTrackers, kind];
+    void onDeliveryLoopCommand({
+      action: "set_trackers",
+      projectKey: deliveryLoopSnapshot.projectKey,
+      enabledTrackers: FACTORY_TRACKER_KINDS.filter((entry) => next.includes(entry)),
+    });
+  };
+
+  const handleToggleRedMain = () => {
+    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    void onDeliveryLoopCommand({
+      action: "set_trackers",
+      projectKey: deliveryLoopSnapshot.projectKey,
+      redMainEnabled: !redMainOn,
+    });
+  };
+
   const handleTeamChange = (nextTeamRaw: string) => {
     const nextTeam = nextTeamRaw.trim().toUpperCase();
     if (!nextTeam || nextTeam === activeTeamKey) return;
@@ -686,35 +755,6 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               Delivery loop
               {deliveryLoopProject ? <span className="factory-loop-card__proj"> · {deliveryLoopProject.label}</span> : null}
             </h3>
-            {deliveryLoopSnapshot.linearConnected ? (
-              linearTeamOptions.length > 0 ? (
-                <Select
-                  className="factory-loop-card__team"
-                  aria-label="Linear team"
-                  value={activeTeamKey}
-                  options={linearTeamOptions}
-                  disabled={deliveryLoopBusy}
-                  onChange={handleTeamChange}
-                />
-              ) : (
-                <input
-                  type="text"
-                  className="factory-loop-card__team-input factory-mono"
-                  aria-label="Linear team"
-                  placeholder="Linear team key"
-                  value={teamInput}
-                  disabled={deliveryLoopBusy}
-                  onChange={(event) => setTeamInput(event.target.value)}
-                  onBlur={() => handleTeamChange(teamInput)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      handleTeamChange(teamInput);
-                    }
-                  }}
-                />
-              )
-            ) : null}
             <div className="factory-loop-card__enroll">
               <button
                 type="button"
@@ -727,6 +767,37 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               />
               <span>Enrolled</span>
             </div>
+            {loopEnrolled ? (
+              liveAvailable ? (
+                <div className="factory-view-switch factory-loop-card__mode" role="group" aria-label="Loop mode">
+                  <button
+                    type="button"
+                    className="factory-view-switch__button"
+                    aria-pressed={!loopLive}
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    onClick={() => handleSetMode("dry_run")}
+                  >
+                    Dry run
+                  </button>
+                  <button
+                    type="button"
+                    className="factory-view-switch__button"
+                    aria-pressed={loopLive}
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    onClick={() => handleSetMode("live")}
+                  >
+                    Live
+                  </button>
+                </div>
+              ) : (
+                <span
+                  className="factory-loop-card__mode-note"
+                  title="Live dispatch isn't available on this host, so the loop plans without dispatching."
+                >
+                  Dry run
+                </span>
+              )
+            ) : null}
             <div className="factory-loop-card__wip">
               <span className="factory-loop-card__wip-lbl">WIP cap</span>
               <div className="factory-stepper" role="group" aria-label="WIP cap">
@@ -752,6 +823,83 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             <span className="factory-loop-card__pipe-count factory-num">
               {pipelineIssues.length} of {wipCap} in pipeline
             </span>
+          </div>
+
+          <div className="factory-loop-card__sources">
+            <span className="factory-loop-card__sources-lbl" id="factory-loop-sources-label">Watching</span>
+            <div className="factory-loop-card__source-list" role="group" aria-labelledby="factory-loop-sources-label">
+              {FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind]).map((kind) => {
+                const on = watchedTrackers.includes(kind);
+                const lastWatched = on && watchedTrackers.length === 1;
+                return (
+                  <span key={kind} className="factory-loop-card__source">
+                    <button
+                      type="button"
+                      className="factory-filter"
+                      aria-pressed={on}
+                      disabled={deliveryLoopBusy || !onDeliveryLoopCommand || lastWatched}
+                      title={lastWatched ? "The loop needs at least one source." : undefined}
+                      onClick={() => handleToggleTracker(kind)}
+                    >
+                      {kind === "local" ? (
+                        <TodoIcon size={12} />
+                      ) : kind === "linear" ? (
+                        <LightningIcon size={12} />
+                      ) : (
+                        <GitHubIcon size={12} />
+                      )}
+                      {kind === "local" ? "To-dos" : kind === "linear" ? "Linear" : "GitHub Issues"}
+                    </button>
+                    {kind === "github" && on ? (
+                      <button
+                        type="button"
+                        className="factory-filter"
+                        aria-pressed={redMainOn}
+                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                        title="Failed GitHub Actions runs on the default branch become fix work."
+                        onClick={handleToggleRedMain}
+                      >
+                        Red main CI
+                      </button>
+                    ) : null}
+                    {kind === "linear" && on ? (
+                      linearTeamOptions.length > 0 ? (
+                        <Select
+                          className="factory-loop-card__team"
+                          aria-label="Linear team"
+                          value={activeTeamKey}
+                          options={linearTeamOptions}
+                          disabled={deliveryLoopBusy}
+                          onChange={handleTeamChange}
+                        />
+                      ) : (
+                        <input
+                          type="text"
+                          className="factory-loop-card__team-input factory-mono"
+                          aria-label="Linear team"
+                          placeholder="Team key"
+                          value={teamInput}
+                          disabled={deliveryLoopBusy}
+                          onChange={(event) => setTeamInput(event.target.value)}
+                          onBlur={() => handleTeamChange(teamInput)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              handleTeamChange(teamInput);
+                            }
+                          }}
+                        />
+                      )
+                    ) : null}
+                  </span>
+                );
+              })}
+            </div>
+            {sourceProvenance ? (
+              <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
+                {sourceProvenance.label}
+              </span>
+            ) : null}
           </div>
 
           {loopEnrolled ? (
@@ -791,12 +939,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               </div>
             ) : (
               <p className="factory-loop-card__empty">
-                Enrolled · watching {formatActiveTrackerSummary(deliveryLoopSnapshot, activeTeamKey)} for ready work.
+                {loopLive
+                  ? "Live · ready work from these sources starts in new worktrees, up to the WIP cap."
+                  : "Dry run · the loop plans each tick from these sources and dispatches nothing."}
               </p>
             )
           ) : (
             <p className="factory-loop-card__empty">
-              Not enrolled. Toggle Enrolled to watch {formatActiveTrackerSummary(deliveryLoopSnapshot, activeTeamKey)}, or dispatch items below.
+              Not enrolled. Turn on Enrolled to have the loop plan from these sources. It starts in dry run.
             </p>
           )}
         </section>
@@ -832,10 +982,50 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       <div className="factory-backlog__list" role="list">
         {visibleRows.length === 0 ? (
           <div className="factory-backlog__empty">
-            <h3>Backlog is clear</h3>
-            <p>
-              Deferred to-dos and connected Linear or GitHub issues appear here for one-click dispatch into isolated worktrees.
-            </p>
+            {(() => {
+              if (filter === "linear" || filter === "github") {
+                const label = TRACKER_FILTER_LABELS[filter];
+                const projectName = deliveryLoopProject?.label ?? "this project";
+                if (trackerAvailability && !trackerAvailability[filter]) {
+                  return (
+                    <>
+                      <h3>{filter === "linear" ? "Linear isn't connected" : "GitHub isn't connected"}</h3>
+                      <p>Connect {filter === "linear" ? "Linear" : "GitHub"} in Settings to bring {label} for {projectName} into this Backlog.</p>
+                    </>
+                  );
+                }
+                if (trackerAvailability && !watchedTrackers.includes(filter)) {
+                  return (
+                    <>
+                      <h3>The loop isn&apos;t watching {label}</h3>
+                      <p>Turn on {label} under Watching to bring its ready work in.</p>
+                    </>
+                  );
+                }
+                return (
+                  <>
+                    <h3>Nothing ready from {label}</h3>
+                    <p>New ready work appears here after the next sync.</p>
+                  </>
+                );
+              }
+              if (filter === "todo") {
+                return (
+                  <>
+                    <h3>No to-dos waiting</h3>
+                    <p>To-dos you defer from a thread appear here for one-click dispatch.</p>
+                  </>
+                );
+              }
+              return (
+                <>
+                  <h3>Backlog is clear</h3>
+                  <p>
+                    Deferred to-dos and ready work from the sources the loop watches appear here for one-click dispatch into isolated worktrees.
+                  </p>
+                </>
+              );
+            })()}
           </div>
         ) : (
           visibleRows.map((row) => {
@@ -843,7 +1033,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               dispatchedIds[row.id]
               || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
             );
-            const nextInLoop = !dispatched && wipFull && Boolean(row.issue) && row.ready;
+            const nextInLoop = loopLive && !dispatched && wipFull && Boolean(row.issue) && row.ready;
+            const loopRowNote = row.issue && !dispatched ? loopDispatchNote : undefined;
             const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
             const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
             return (
@@ -869,6 +1060,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       <span className="factory-brow__wip-note">
                         Loop picks this up when a WIP slot opens
                       </span>
+                    ) : loopRowNote ? (
+                      <span className="factory-brow__wip-note">{loopRowNote}</span>
                     ) : null}
                   </div>
                   <div className="factory-brow__title">{row.title}</div>
@@ -901,7 +1094,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       <CheckIcon size={13} />
                       Dispatched · in Board
                     </span>
-                  ) : row.todo && !row.todo.action ? (
+                  ) : loopRowNote ? null : row.todo && !row.todo.action ? (
                     desktopApi?.resolveThreadTodo ? (
                       <button
                         type="button"

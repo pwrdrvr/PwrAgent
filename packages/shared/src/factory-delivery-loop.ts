@@ -224,6 +224,18 @@ export interface FactoryDeliveryLoopTrackerAvailability {
   linear: boolean;
 }
 
+/**
+ * Where an effective intake setting came from: this profile (Delivery loop
+ * state or `config.toml`), the repository's `.pwragent/FACTORY.md`, or the
+ * built-in default.
+ */
+export type FactoryDeliveryLoopConfigSource = "profile" | "repo" | "default";
+
+export interface FactoryDeliveryLoopConfigSources {
+  trackers: FactoryDeliveryLoopConfigSource;
+  redMain: FactoryDeliveryLoopConfigSource;
+}
+
 export interface FactoryDeliveryLoopConfig {
   projectKey: string;
   enrolled: boolean;
@@ -595,6 +607,8 @@ export interface FactoryDeliveryLoopSnapshot {
   linearConnected: boolean;
   githubConnected?: boolean;
   availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
+  /** Provenance of the effective tracker selection and red-main intake. */
+  configSources?: FactoryDeliveryLoopConfigSources;
   liveExecutionAvailable: boolean;
   config: FactoryDeliveryLoopConfig;
   issues: FactoryDeliveryLoopIssueInput[];
@@ -626,7 +640,8 @@ export type FactoryDeliveryLoopCommand =
   | {
     action: "set_trackers";
     projectKey: string;
-    enabledTrackers: FactoryTrackerKind[];
+    /** Omit to leave the tracker selection (and its provenance) unchanged. */
+    enabledTrackers?: FactoryTrackerKind[];
     redMainEnabled?: boolean;
   }
   | {

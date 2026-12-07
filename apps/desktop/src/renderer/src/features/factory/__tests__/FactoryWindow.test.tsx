@@ -3125,7 +3125,9 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
   const birchLoop = screen.getByTestId("factory-delivery-loop");
   expect(within(birchLoop).queryByLabelText("Linear team")).not.toBeInTheDocument();
   expect(within(birchLoop).getByRole("switch", { name: "Enrolled" })).toBeVisible();
-  expect(within(birchLoop).getByText(/Local to-dos/)).toBeVisible();
+  const birchSources = within(birchLoop).getByRole("group", { name: "Watching" });
+  expect(within(birchSources).getByRole("button", { name: "To-dos" })).toHaveAttribute("aria-pressed", "true");
+  expect(within(birchSources).queryByRole("button", { name: "Linear" })).not.toBeInTheDocument();
 });
 
 it("updates a pending review-coverage row to covered when the verdict notification arrives, without a manual refresh", async () => {

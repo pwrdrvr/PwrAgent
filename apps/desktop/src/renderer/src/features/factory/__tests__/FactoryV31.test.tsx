@@ -5,6 +5,7 @@ import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-
 import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type {
@@ -371,6 +372,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
         config: {
           ...baseCfg,
           enrolled: true,
+          mode: "live" as const,
           caps: { ...baseCfg.caps, perTick: { ...baseCfg.caps.perTick, implement: 2 } },
         },
         issues: [
@@ -838,113 +840,147 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       },
     }));
 
-    render(
-      <FactoryBacklogView
-        scope={pwrAgntProject.key}
-        projects={[pwrAgntProject]}
-        todos={[
-          {
-            id: "todo-local-1",
-            backend: "codex",
-            threadId: "t-1",
-            kind: "handoff",
-            title: "Local to-do refactor",
-            status: "open",
-            createdAt: NOW - 10_000,
-            updatedAt: NOW - 10_000,
-            sourceProject: { key: pwrAgntProject.key, label: pwrAgntProject.label, path: pwrAgntProject.path },
-            items: [],
-            action: { type: "start_thread", prompt: "Refactor module", workMode: "worktree" },
+    const githubSnapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      availableTrackers: { local: true, github: true, linear: false },
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+        enrolled: false,
+        mode: "live",
+        redMainEnabled: true,
+      },
+      issues: [
+        {
+          id: "github:issue:org/repo#42",
+          key: "#42",
+          title: "Fix GitHub webhook timeout",
+          source: "github",
+          kind: "issue",
+          externalUrl: "https://github.com/org/repo/issues/42",
+          state: "todo",
+          labels: ["factory"],
+          updatedAt: NOW - 5_000,
+          blockedBy: [],
+          preflightStatus: "skipped",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+        {
+          id: "github:red-main:org/repo:desktop-ci",
+          key: "CI-99",
+          title: "Red main: desktop-ci on main",
+          source: "github",
+          kind: "red_main",
+          externalUrl: "https://github.com/org/repo/actions/runs/99",
+          redMain: {
+            repository: "org/repo",
+            workflowName: "desktop-ci",
+            branch: "main",
+            runId: "99",
+            headSha: "deadbeef1234",
+            url: "https://github.com/org/repo/actions/runs/99",
           },
-        ]}
-        startHostOptions={[]}
-        deliveryLoopProject={pwrAgntProject}
-        deliveryLoopSnapshot={{
-          projectKey: pwrAgntProject.key,
-          linearConnected: false,
-          githubConnected: true,
-          availableTrackers: { local: true, github: true, linear: false },
-          liveExecutionAvailable: true,
-          config: {
-            ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
-            enrolled: false,
-            mode: "live",
-            redMainEnabled: true,
+          state: "todo",
+          labels: ["red-main"],
+          updatedAt: NOW - 4_000,
+          blockedBy: [],
+          preflightStatus: "skipped",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+        {
+          id: "github:issue:org/repo#43",
+          key: "#43",
+          title: "Blocked GitHub issue needing input",
+          source: "github",
+          kind: "issue",
+          externalUrl: "https://github.com/org/repo/issues/43",
+          state: "input_required",
+          labels: ["factory"],
+          updatedAt: NOW - 3_000,
+          blockedBy: [],
+          preflightStatus: "skipped",
+          attempts: createEmptyDeliveryLoopAttempts(),
+          lastDisposition: {
+            disposition: "blocked_needs_input",
+            summary: "Needs API schema",
+            question: "Which schema version should we target?",
+            recordedAt: NOW - 2_000,
           },
-          issues: [
-            {
-              id: "github:issue:org/repo#42",
-              key: "#42",
-              title: "Fix GitHub webhook timeout",
-              source: "github",
-              kind: "issue",
-              externalUrl: "https://github.com/org/repo/issues/42",
-              state: "todo",
-              labels: ["factory"],
-              updatedAt: NOW - 5_000,
-              blockedBy: [],
-              preflightStatus: "skipped",
-              attempts: createEmptyDeliveryLoopAttempts(),
-            },
-            {
-              id: "github:red-main:org/repo:desktop-ci",
-              key: "CI-99",
-              title: "Red main: desktop-ci on main",
-              source: "github",
-              kind: "red_main",
-              externalUrl: "https://github.com/org/repo/actions/runs/99",
-              redMain: {
-                repository: "org/repo",
-                workflowName: "desktop-ci",
-                branch: "main",
-                runId: "99",
-                headSha: "deadbeef1234",
-                url: "https://github.com/org/repo/actions/runs/99",
-              },
-              state: "todo",
-              labels: ["red-main"],
-              updatedAt: NOW - 4_000,
-              blockedBy: [],
-              preflightStatus: "skipped",
-              attempts: createEmptyDeliveryLoopAttempts(),
-            },
-            {
-              id: "github:issue:org/repo#43",
-              key: "#43",
-              title: "Blocked GitHub issue needing input",
-              source: "github",
-              kind: "issue",
-              externalUrl: "https://github.com/org/repo/issues/43",
-              state: "input_required",
-              labels: ["factory"],
-              updatedAt: NOW - 3_000,
-              blockedBy: [],
-              preflightStatus: "skipped",
-              attempts: createEmptyDeliveryLoopAttempts(),
-              lastDisposition: {
-                disposition: "blocked_needs_input",
-                summary: "Needs API schema",
-                question: "Which schema version should we target?",
-                recordedAt: NOW - 2_000,
-              },
-            },
-          ],
-        }}
-        onDeliveryLoopCommand={onCommand}
-        onOpenThread={() => undefined}
-      />,
+        },
+      ],
+    };
+    const renderBacklog = (snapshot: FactoryDeliveryLoopSnapshot) => (
+    <FactoryBacklogView
+      scope={pwrAgntProject.key}
+      projects={[pwrAgntProject]}
+      todos={[
+        {
+          id: "todo-local-1",
+          backend: "codex",
+          threadId: "t-1",
+          kind: "handoff",
+          title: "Local to-do refactor",
+          status: "open",
+          createdAt: NOW - 10_000,
+          updatedAt: NOW - 10_000,
+          sourceProject: { key: pwrAgntProject.key, label: pwrAgntProject.label, path: pwrAgntProject.path },
+          items: [],
+          action: { type: "start_thread", prompt: "Refactor module", workMode: "worktree" },
+        },
+      ]}
+      startHostOptions={[]}
+      deliveryLoopProject={pwrAgntProject}
+      deliveryLoopSnapshot={snapshot}
+      onDeliveryLoopCommand={onCommand}
+      onOpenThread={() => undefined}
+    />
     );
+
+    const view = render(renderBacklog(githubSnapshot));
 
     const loopCard = screen.getByTestId("factory-delivery-loop");
     // Non-Linear project can enroll cleanly without Linear team selector.
     expect(within(loopCard).queryByLabelText("Linear team")).not.toBeInTheDocument();
-    expect(within(loopCard).getByText(/Local to-dos and GitHub Issues & red main/)).toBeVisible();
+    // Watching lists only connected sources; red main sits with GitHub Issues.
+    const sources = within(loopCard).getByRole("group", { name: "Watching" });
+    expect(within(sources).getByRole("button", { name: "To-dos" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(sources).getByRole("button", { name: "GitHub Issues" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(sources).getByRole("button", { name: "Red main CI" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(sources).queryByRole("button", { name: "Linear" })).toBeNull();
+    // Not enrolled: no mode control, and tracker rows say how to dispatch instead of offering a button.
+    expect(within(loopCard).queryByRole("group", { name: "Loop mode" })).toBeNull();
+    const notEnrolledRow = screen.getByText("Fix GitHub webhook timeout").closest('[role="listitem"]') as HTMLElement;
+    expect(within(notEnrolledRow).getByText("Enroll the loop to dispatch")).toBeVisible();
+    expect(within(notEnrolledRow).queryByRole("button", { name: "Dispatch" })).toBeNull();
     const enrollSwitch = within(loopCard).getByRole("switch", { name: "Enrolled" });
     await act(async () => { fireEvent.click(enrollSwitch); });
     expect(onCommand).toHaveBeenCalledWith({
       action: "enroll",
       projectKey: pwrAgntProject.key,
     });
+
+    // Turning red main off writes only redMainEnabled, so the tracker selection keeps its source.
+    await act(async () => { fireEvent.click(within(sources).getByRole("button", { name: "Red main CI" })); });
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "set_trackers",
+      projectKey: pwrAgntProject.key,
+      redMainEnabled: false,
+    });
+    // Turning GitHub Issues off keeps the other sources in canonical order.
+    await act(async () => { fireEvent.click(within(sources).getByRole("button", { name: "GitHub Issues" })); });
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "set_trackers",
+      projectKey: pwrAgntProject.key,
+      enabledTrackers: ["local", "linear"],
+    });
+
+    view.rerender(renderBacklog({
+      ...githubSnapshot,
+      config: { ...githubSnapshot.config, enrolled: true, mode: "live" },
+    }));
+    expect(within(loopCard).getByRole("button", { name: "Live" })).toHaveAttribute("aria-pressed", "true");
 
     // All tab shows 4 rows (1 local to-do + 3 GitHub items).
     expect(screen.getAllByRole("listitem")).toHaveLength(4);
@@ -974,5 +1010,70 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "To-dos" })); });
     expect(screen.getAllByRole("listitem")).toHaveLength(1);
     expect(screen.getByText("Local to-do refactor")).toBeVisible();
+  });
+
+  it("shows where watched sources come from, explains dry-run-only hosts, and gives each empty source tab its own reason", async () => {
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      availableTrackers: { local: true, github: true, linear: false },
+      configSources: { trackers: "repo", redMain: "repo" },
+      liveExecutionAvailable: false,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+        enrolled: true,
+        enabledTrackers: ["local"],
+        redMainEnabled: false,
+      },
+      issues: [],
+    };
+    const view = render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={snapshot}
+        onDeliveryLoopCommand={vi.fn(async () => true)}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const loopCard = screen.getByTestId("factory-delivery-loop");
+    const provenance = within(loopCard).getByText("From .pwragent/FACTORY.md");
+    expect(provenance).toHaveAttribute("title", expect.stringContaining("Sources: .pwragent/FACTORY.md"));
+    // The only watched source can't be turned off; red main hides while GitHub Issues is off.
+    const sources = within(loopCard).getByRole("group", { name: "Watching" });
+    expect(within(sources).getByRole("button", { name: "To-dos" })).toBeDisabled();
+    expect(within(sources).getByRole("button", { name: "GitHub Issues" })).toHaveAttribute("aria-pressed", "false");
+    expect(within(sources).queryByRole("button", { name: "Red main CI" })).toBeNull();
+    // A host without live dispatch shows a plain Dry run badge instead of a Live control.
+    expect(within(loopCard).queryByRole("group", { name: "Loop mode" })).toBeNull();
+    expect(within(loopCard).getByText("Dry run")).toBeVisible();
+    expect(within(loopCard).getByText(/plans each tick from these sources and dispatches nothing/)).toBeVisible();
+
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Linear" })); });
+    expect(screen.getByRole("heading", { name: "Linear isn't connected" })).toBeVisible();
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "GitHub" })); });
+    expect(screen.getByRole("heading", { name: "The loop isn't watching GitHub Issues" })).toBeVisible();
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "To-dos" })); });
+    expect(screen.getByRole("heading", { name: "No to-dos waiting" })).toBeVisible();
+
+    // A profile choice reads as saved to this profile.
+    view.rerender(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={{ ...snapshot, configSources: { trackers: "profile", redMain: "repo" } }}
+        onDeliveryLoopCommand={vi.fn(async () => true)}
+        onOpenThread={() => undefined}
+      />,
+    );
+    expect(within(loopCard).getByText("Saved to this profile")).toBeVisible();
   });
 });

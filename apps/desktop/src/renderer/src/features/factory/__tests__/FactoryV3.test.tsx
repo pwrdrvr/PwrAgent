@@ -1119,17 +1119,23 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(backlog.querySelectorAll("select")).toHaveLength(0);
     expect(within(backlog).getAllByRole("combobox", { name: /Start host for/i }).length).toBeGreaterThan(0);
 
-    // 4. Clicking Dispatch on Linear PWR-412 sends targeted issues:[issue], sees dry-run mode, shows alert, and does NOT falsely mark Dispatched!
+    // 4. In dry run, Linear PWR-412 explains how to dispatch instead of offering a Dispatch
+    //    button that can only fail, and the loop card's mode control switches to Live.
     const linearRow = within(backlog).getByText("Add keyboard navigation for federated pins").closest('[role="listitem"]')!;
+    expect(within(linearRow as HTMLElement).queryByRole("button", { name: "Dispatch" })).toBeNull();
+    expect(within(linearRow as HTMLElement).getByText("Dry run · switch the loop to Live to dispatch")).toBeVisible();
+    const loopCard = within(backlog).getByTestId("factory-delivery-loop");
+    const modeGroup = within(loopCard).getByRole("group", { name: "Loop mode" });
+    expect(within(modeGroup).getByRole("button", { name: "Dry run" })).toHaveAttribute("aria-pressed", "true");
     await act(async () => {
-      fireEvent.click(within(linearRow as HTMLElement).getByRole("button", { name: "Dispatch" }));
+      fireEvent.click(within(modeGroup).getByRole("button", { name: "Live" }));
     });
     expect(api.factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({
-      action: "evaluate_tick",
+      action: "set_mode",
       projectKey: pwragentProject.key,
-      issues: [expect.objectContaining({ id: "iss-412" })],
+      mode: "live",
     }));
-    expect(await within(backlog).findByRole("alert")).toHaveTextContent(/dry-run mode/i);
+    expect(api.factoryDeliveryLoop).not.toHaveBeenCalledWith(expect.objectContaining({ action: "evaluate_tick" }));
     expect(within(linearRow as HTMLElement).queryByText(/Dispatched · in Board/i)).toBeNull();
   });
 });

@@ -98,7 +98,7 @@ Always run focused unit tests before opening a PR.
     const { policy, warnings } = parseFactoryPolicy(markdown, SOURCE);
     expect(policy.source.path).toBe(".pwragent/FACTORY.md");
     expect(policy.autopilot).toEqual({ mode: "enforce", dailySpendUsd: 45, maxConcurrentRuns: 2 });
-    expect(policy.intake).toEqual({ linearTeam: "PWR", label: "autopilot", redMain: true });
+    expect(policy.intake).toEqual({ linearTeam: "PWR", label: "autopilot", redMain: true, redMainSource: "repo" });
     expect(policy.triage).toEqual({ specNeededThreshold: 0.7, sensitiveForcesHuman: true });
     expect(policy.verify).toEqual({
       commands: ["pnpm typecheck", "pnpm lint:oxlint"],

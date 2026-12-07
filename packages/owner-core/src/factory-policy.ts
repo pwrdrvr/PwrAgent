@@ -155,6 +155,7 @@ export function parseFactoryPolicy(
   if (local?.enabledTrackers !== undefined) {
     const normalizedLocalTrackers = local.enabledTrackers.filter((entry) => VALID_INTAKE_TRACKERS.has(entry));
     base.intake.trackers = [...new Set(normalizedLocalTrackers)];
+    base.intake.trackersSource = "profile";
   }
   if (local?.reviewPolicy) {
     const { requiredReviewers, ...review } = local.reviewPolicy;
@@ -265,6 +266,7 @@ export function parseFactoryPolicy(
     }
     if (typeof intake.red_main === "boolean") {
       base.intake.redMain = intake.red_main;
+      base.intake.redMainSource = "repo";
     }
     if (intake.trackers !== undefined) {
       const rawTrackers = asStringArray(intake.trackers);
@@ -282,6 +284,7 @@ export function parseFactoryPolicy(
         }
         if (validTrackers.length > 0 && local?.enabledTrackers === undefined) {
           base.intake.trackers = validTrackers;
+          base.intake.trackersSource = "repo";
         }
       } else {
         warnings.push("intake.trackers must be a list of tracker names (local, github, linear).");
