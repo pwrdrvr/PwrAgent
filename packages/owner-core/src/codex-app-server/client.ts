@@ -116,6 +116,7 @@ import {
   buildCodexSleepDetail,
   hasReasoningEntryText,
 } from "@pwragent/shared/codex-protocol-items";
+import { ActivityGroupLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
 import type {
@@ -1936,7 +1937,8 @@ function normalizeWindowsWorldWritableWarningNotification(
 function normalizeServerNotification(
   method: string,
   params: unknown,
-  liveItemMetadata: Map<string, LiveItemMetadata>,
+  liveMessageMetadata: Map<string, LiveItemMetadata>,
+  liveToolStarts: Map<string, LiveItemMetadata>,
   guardianDenialLimitMessage?: string,
 ): AppServerNotification {
   const autoReview = normalizeAutoReviewNotification(method, params);
@@ -1951,13 +1953,18 @@ function normalizeServerNotification(
     metadata.threadId
     && (method === "turn/completed" || method === "turn/failed" || method === "thread/closed")
   ) {
-    for (const [key, value] of liveItemMetadata) {
+    for (const [key, value] of liveMessageMetadata) {
       if (
         value.threadId === metadata.threadId
         && (method === "thread/closed" || value.turnId === metadata.turnId)
       ) {
-        liveItemMetadata.delete(key);
+        liveMessageMetadata.delete(key);
       }
+    }
+  }
+  if (method === "thread/closed" && metadata.threadId) {
+    for (const [key, value] of liveToolStarts) {
+      if (value.threadId === metadata.threadId) liveToolStarts.delete(key);
     }
   }
   // A revert from any client replaces the thread's history. Downstream
@@ -2016,13 +2023,16 @@ function normalizeServerNotification(
   const key = metadata.threadId && itemId
     ? JSON.stringify([metadata.threadId, metadata.turnId, itemId])
     : undefined;
+  // Tool completions can be redelivered or arrive after turn/completed.
+  // Keep their starts bounded separately from turn-scoped message phases.
+  const liveItemMetadata = normalizedItem && normalizedItem.type !== "agentMessage"
+    ? liveToolStarts
+    : liveMessageMetadata;
   const previous = key ? liveItemMetadata.get(key) : undefined;
   const phase = normalizeAgentMessagePhase(pickString(normalizedItem ?? record, ["phase"])) ?? previous?.phase;
   const times = normalizedItem ? codexItemTimes(normalizedItem, record) : undefined;
   const startedAtMs = times?.startedAtMs ?? previous?.startedAtMs;
-  if (key && normalizedItem && method === "item/completed" && normalizedItem.type !== "agentMessage") {
-    liveItemMetadata.delete(key);
-  } else if (key && metadata.threadId && (phase || startedAtMs !== undefined)
+  if (key && metadata.threadId && (phase || startedAtMs !== undefined)
     && (!previous || previous.phase !== phase || previous.startedAtMs !== startedAtMs)) {
     rememberBoundedMap(liveItemMetadata, key, { threadId: metadata.threadId, turnId: metadata.turnId, phase, startedAtMs }, 1_000);
   }
@@ -5426,7 +5436,7 @@ function summarizeActivityItems(
   let spawnedAgents = 0;
   let waitedAgents = 0;
   let failedCollabCalls = 0;
-  let status: AppServerThreadActivityStatus | undefined;
+  const lifecycle = new ActivityGroupLifecycle();
 
   for (const item of items) {
     const times = codexItemTimes(item);
@@ -5439,7 +5449,7 @@ function summarizeActivityItems(
     // same row from the same shared builder, so the two merge by id.
     const subAgentActivity = readSubAgentActivity(item);
     if (subAgentActivity) {
-      status ??= "completed";
+      lifecycle.include("completed", times);
       pushDetail(
         buildSubAgentActivityDetail(subAgentActivity),
       );
@@ -5448,18 +5458,23 @@ function summarizeActivityItems(
 
     const itemId =
       pickString(item, ["id", "itemId", "item_id"]) ?? `activity-${details.length + 1}`;
+    const itemType = pickString(item, ["type"]);
+    const normalizedItemType = normalizeItemType(itemType);
+    if (normalizedItemType === "imagegeneration" || normalizedItemType === "sleep") {
+      const detail = normalizedItemType === "sleep"
+        ? buildCodexSleepDetail(item)
+        : buildCodexImageGenerationDetail(item, { toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString() });
+      toolCalls += 1;
+      lifecycle.include(detail.status, times);
+      pushDetail(detail);
+      continue;
+    }
     const itemStatus = normalizeActivityStatus(pickString(item, ["status"]))
       ?? (item.type === "webSearch" && times.completedAtMs !== undefined ? "completed"
         : item.type === "webSearch" && times.startedAtMs !== undefined && turn?.status === "in_progress" ? "in_progress"
         : undefined);
-    if (itemStatus === "failed") {
-      status = "failed";
-    } else if (!status) {
-      status = itemStatus;
-    }
+    lifecycle.include(itemStatus, times);
 
-    const itemType = pickString(item, ["type"]);
-    const normalizedItemType = normalizeItemType(itemType);
     const elapsedMs = readActivityElapsedMs(item);
     if (normalizedItemType === "commandexecution") {
       const rawCommand = pickString(item, ["command"]);
@@ -5667,22 +5682,6 @@ function summarizeActivityItems(
       continue;
     }
 
-    if (normalizedItemType === "imagegeneration") {
-      toolCalls += 1;
-      pushDetail(
-        buildCodexImageGenerationDetail(item, {
-          toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString(),
-        }),
-      );
-      continue;
-    }
-
-    if (normalizedItemType === "sleep") {
-      toolCalls += 1;
-      pushDetail(buildCodexSleepDetail(item));
-      continue;
-    }
-
     if (
       normalizedItemType === "mcptoolcall" ||
       normalizedItemType === "dynamictoolcall" ||
@@ -5835,10 +5834,8 @@ function summarizeActivityItems(
         ? formatActivitySummary(summaryParts)
         : `Recorded ${details.length} activity item${details.length === 1 ? "" : "s"}`,
     createdAt,
-    status,
+    ...lifecycle.summary(),
     details,
-    ...(details[0]?.startedAtMs !== undefined ? { startedAtMs: details[0].startedAtMs } : {}),
-    ...(details.at(-1)?.completedAtMs !== undefined ? { completedAtMs: details.at(-1)?.completedAtMs } : {}),
     ...(turn ? { turn } : {})
   };
 }
@@ -9122,7 +9119,8 @@ export class CodexAppServerClient {
 
   /** Unknown notification methods already warned about on this connection. */
   private readonly reportedUnknownNotificationMethods = new Set<string>();
-  private readonly liveItemMetadata = new Map<string, LiveItemMetadata>();
+  private readonly liveMessageMetadata = new Map<string, LiveItemMetadata>();
+  private readonly liveToolStarts = new Map<string, LiveItemMetadata>();
 
   constructor(private readonly options: CodexClientOptions, private readonly host: CodexClientHost) {
     this.restartPolicy = new CodexAppServerRestartPolicy(options.appServerRestartPolicy);
@@ -9307,7 +9305,8 @@ export class CodexAppServerClient {
       const normalized = goalEvent ?? modelRouting ?? normalizeServerNotification(
         method,
         params,
-        this.liveItemMetadata,
+        this.liveMessageMetadata,
+        this.liveToolStarts,
         this.takeGuardianDenialLimitMessage(method, params),
       );
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
@@ -10210,7 +10209,8 @@ export class CodexAppServerClient {
     this.silentWatchdog = INITIAL_CODEX_SILENT_WATCHDOG_STATE;
     this.guardianDenialLimitsByThread.clear();
     this.liveUsageSnapshots.clear();
-    this.liveItemMetadata.clear();
+    this.liveMessageMetadata.clear();
+    this.liveToolStarts.clear();
     this.initializationPromise = null;
     this.initializeResult = null;
     this.threadGoalSupport = "unknown";

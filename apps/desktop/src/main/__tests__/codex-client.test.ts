@@ -1984,6 +1984,40 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it("retains each tool start across redelivery and completion after turn end", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "thread", turnId: "turn" };
+      const search = { id: "s", type: "webSearch", query: "codex" };
+      const command = { id: "c", type: "commandExecution", command: "pwd" };
+      const started = new Map([[search.id, 0], [command.id, 10]]);
+      for (const item of [search, command]) {
+        transport.emitInbound({ method: "item/started", params: { ...ids, item, startedAtMs: started.get(item.id) } });
+      }
+      const complete = (item: typeof search | typeof command, completedAtMs: number) => {
+        transport.emitInbound({ method: "item/completed", params: { ...ids, item, completedAtMs } });
+      };
+      complete(search, 20);
+      complete(search, 20);
+      transport.emitInbound({ method: "turn/completed", params: {
+        ...ids, turn: { id: ids.turnId, status: "completed", items: [] },
+      } });
+      complete(command, 30);
+      await vi.waitFor(() => expect(notifications).toHaveLength(6));
+      const completions = notifications.filter((event) => event.method === "item/completed");
+      expect(completions).toMatchObject(
+        [search, search, command].map((item) => ({ params: { item: { id: item.id, startedAtMs: started.get(item.id) } } })),
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
   it("reports a Codex thread/reverted as a provider-neutral rewind", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient();
@@ -8068,6 +8102,23 @@ describe("CodexAppServerClient", () => {
     const rows = (details: typeof live) => details.map(({ id, label }) => ({ id, label }));
     expect(activity?.type === "activity" && rows(activity.details)).toEqual(rows(live));
     expect(live.at(-1)?.label).toBe("Searching Web: legacy query");
+  });
+
+  it("projects the lifecycle of all tools in a replay group independently of item order", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const search = { type: "webSearch", id: "s", query: "codex", startedAtMs: 0, completedAtMs: 30 };
+    const command = { type: "commandExecution", id: "c", command: "pwd", startedAtMs: 10 };
+    for (const commandEnd of [undefined, 20, 40]) {
+      const cmd = { ...command, completedAtMs: commandEnd, status: commandEnd === undefined ? "inProgress" : "completed" };
+      for (const items of [[search, cmd], [cmd, search]]) {
+        const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "t", status: "inProgress", items }] } });
+        const group = replay.entries[0];
+        expect.soft(group?.type === "activity" && [group.status, group.startedAtMs, group.completedAtMs]).toEqual([
+          commandEnd === undefined ? "in_progress" : "completed", 0,
+          commandEnd === undefined ? undefined : Math.max(search.completedAtMs, commandEnd),
+        ]);
+      }
+    }
   });
 
   it.each(["inline", "hydrated"])("preserves 0.174 transcript items in %s history", async (source) => {

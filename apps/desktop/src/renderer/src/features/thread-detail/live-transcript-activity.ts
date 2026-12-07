@@ -1,3 +1,4 @@
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { isThreadOutputFile, outputFileKey } from "./thread-output-files";
 import {
   buildSubAgentActivityDetail,
@@ -943,14 +944,17 @@ export function mergeDetailOutputFiles(
     const key = outputFileKey(file);
     if (!files.has(key)) files.set(key, file);
   }
-  if (files.size === initialSize && previous.status === "completed") return row;
+  const startedAtMs = previous.startedAtMs ?? detail.startedAtMs;
+  const completedAtMs = detail.completedAtMs ?? previous.completedAtMs;
+  if (files.size === initialSize && previous.status === "completed"
+    && previous.startedAtMs === startedAtMs && previous.completedAtMs === completedAtMs) return row;
   const details = row.details.slice();
   const command = previous.command && detail.command?.output !== undefined
     ? { ...previous.command, output: detail.command.output }
     : previous.command ?? detail.command;
-  details[index] = { ...previous, status: detail.status, outputFiles: [...files.values()],
+  details[index] = { ...previous, startedAtMs, completedAtMs, status: detail.status, outputFiles: [...files.values()],
     ...(command ? { command } : {}), ...(detail.images?.length ? { images: detail.images } : {}) };
-  return { ...row, details, status: summarizeActivityStatus(details) };
+  return { ...row, details, ...summarizeActivityLifecycle(details) };
 }
 
 export function isTerminalActivityStatus(
@@ -962,16 +966,7 @@ export function isTerminalActivityStatus(
 export function summarizeActivityStatus(
   details: AppServerThreadActivityDetail[]
 ): AppServerThreadActivityEntry["status"] {
-  if (details.some((detail) => detail.status === "failed")) {
-    return "failed";
-  }
-  if (details.some((detail) => detail.status === "in_progress")) {
-    return "in_progress";
-  }
-  if (details.some((detail) => detail.status === "cancelled")) {
-    return "cancelled";
-  }
-  return details.some((detail) => detail.status === "completed") ? "completed" : undefined;
+  return summarizeActivityLifecycle(details).status;
 }
 
 // Derive a short tool/command name from an activity detail label for the
@@ -1222,8 +1217,12 @@ export function mergeCoalescedActivityDetails(
           }
           images = mergedImages;
         }
+        const startedAtMs = detail.startedAtMs ?? incoming.startedAtMs;
+        const completedAtMs = incoming.completedAtMs ?? detail.completedAtMs;
         if (
-          status === detail.status
+          startedAtMs === detail.startedAtMs
+          && completedAtMs === detail.completedAtMs
+          && status === detail.status
           && command === detail.command
           && outputFiles === detail.outputFiles
           && images === detail.images
@@ -1232,6 +1231,8 @@ export function mergeCoalescedActivityDetails(
         }
         return {
           ...detail,
+          startedAtMs,
+          completedAtMs,
           ...(status ? { status } : {}),
           ...(command ? { command } : {}),
           ...(outputFiles?.length ? { outputFiles } : {}),
@@ -1544,7 +1545,7 @@ export function buildLiveActivityEntry(params: {
     id: params.id,
     createdAt: params.createdAt ?? Date.now(),
     summary: summarizeLiveActivity(params.details),
-    status: summarizeActivityStatus(params.details),
+    ...summarizeActivityLifecycle(params.details),
     details: params.details,
     ...(params.turn ? { turn: params.turn } : {}),
     ...(typeof params.rendererSequence === "number"

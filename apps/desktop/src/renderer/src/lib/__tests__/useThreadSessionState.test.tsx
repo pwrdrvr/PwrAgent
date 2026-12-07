@@ -260,6 +260,98 @@ describe("useThreadSessionState", () => {
     });
   });
 
+  it("renders a revision hook and the following live tool as separate entries", async () => {
+    const { buildTranscriptRenderItems } = await import("../../features/thread-detail/transcript-render-items");
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(readThreadResponse({ entries: [], hasPreviousPage: false })),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const ids = { threadId: "thread-1", turnId: "turn-1" };
+    act(() => {
+      for (const item of [
+        { id: "hook", type: "hookPrompt", fragments: [{ text: "Revise", hookRunId: "run-A" }] },
+        { id: "search", type: "webSearch", query: "codex" },
+      ]) {
+        emit({ backend: "codex", notification: { method: "item/completed", params: { ...ids, item } } });
+      }
+    });
+    const rows = buildTranscriptRenderItems({ entries: result.current.entries, backend: "codex" });
+    const entries = rows.flatMap((row) => row.type === "entry" ? [row.entry] : row.type === "workPhaseGroup" ? row.entries : []);
+    expect(entries).toMatchObject([
+      { id: "hook", summary: "Hook prompt", details: [{ hookRunId: "run-A" }] },
+      { type: "activity", details: [{ id: "search" }] },
+    ]);
+  });
+
+  it.each(["in_progress", "failed"] as const)("streams output into a %s group after hydration", async (status) => {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const group: AppServerThreadActivityEntry = {
+      type: "activity", id: "activity-first", summary: "Ran 2 commands", status, startedAtMs: 10,
+      turn: { id: "turn-1", status: "in_progress" },
+      details: [
+        { kind: "command", id: "first", label: "First", startedAtMs: 10, completedAtMs: 20,
+          status: status === "failed" ? "failed" : "completed" },
+        { kind: "command", id: "second-1", label: "Second", status: "in_progress",
+          startedAtMs: 15, command: { displayCommand: "second" } },
+      ],
+    };
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(readThreadResponse({ entries: [group], hasPreviousPage: false })),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const ids = { threadId: "thread-1", turnId: "turn-1" };
+    act(() => emit({ backend: "codex", notification: { method: "item/commandExecution/outputDelta",
+      params: { ...ids, itemId: "second", delta: "streamed" },
+    } }));
+    const activity = () => result.current.entries.find((entry) => entry.id === group.id);
+    await waitFor(() => expect(activity()).toMatchObject({ details: [{ id: "first" }, { command: { output: "streamed" } }] }));
+    act(() => emit({ backend: "codex", notification: { method: "item/completed", params: {
+      ...ids, completedAtMs: 30, item: { id: "second", type: "commandExecution", command: "second", status: "completed" },
+    } } }));
+    expect(activity()).toMatchObject({ startedAtMs: 10, completedAtMs: 30, details: [
+      { id: "first" }, { id: "second-1", startedAtMs: 15, completedAtMs: 30 },
+    ] });
+  });
+
+  it.each([true, false])("matches group times at every live edge (overlapping tools: %s)", async (overlap) => {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(readThreadResponse({ entries: [], hasPreviousPage: false })),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const running = new Set<string>();
+    const edges = overlap ? ["+A", "+B", "-B", "-A"] : ["+A", "-A", "+B", "-B"];
+    for (const [index, edge] of edges.entries()) {
+      const start = edge.startsWith("+");
+      const id = edge.slice(1);
+      const at = 1000 + index;
+      if (start) running.add(id);
+      else running.delete(id);
+      const item = { id, type: "webSearch", query: id, ...(start ? { startedAtMs: at } : { completedAtMs: at }) };
+      act(() => emit({ backend: "codex", notification: {
+        method: start ? "item/started" : "item/completed",
+        params: { threadId: "thread-1", turnId: "turn-1", item },
+      } }));
+      const group = result.current.entries[0];
+      expect.soft(group?.type === "activity" && [group.status, group.startedAtMs, group.completedAtMs], edge).toEqual([
+        running.size ? "in_progress" : "completed", 1000, running.size ? undefined : at,
+      ]);
+    }
+  });
+
   it("keeps a completed native image view completed when its turn settles", async () => {
     let emit: (event: AgentEvent) => void = () => undefined;
     const desktopApi: DesktopApi = {

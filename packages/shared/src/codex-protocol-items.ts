@@ -107,6 +107,7 @@ export function buildCodexHookPromptEntry(
   return {
     type: "activity",
     id: item.id,
+    hookPrompt: true,
     summary: "Hook prompt",
     details,
     ...times,

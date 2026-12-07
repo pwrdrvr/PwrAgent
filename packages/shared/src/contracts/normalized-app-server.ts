@@ -1298,6 +1298,7 @@ export type AppServerThreadActivityDetail = AppServerItemTimes & {
 };
 
 export type AppServerThreadActivityEntry = AppServerItemTimes & {
+  hookPrompt?: true;
   type: "activity";
   id: string;
   summary: string;

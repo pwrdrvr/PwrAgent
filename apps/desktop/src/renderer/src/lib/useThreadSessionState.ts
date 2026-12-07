@@ -1,3 +1,4 @@
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
 import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
@@ -115,7 +116,6 @@ import {
   parseFileChangeOutput,
   readRendererSequence,
   stripActivityActionIndexSuffix,
-  summarizeActivityStatus,
   hasTranscriptFileDiff,
   summarizeLiveActivity,
   withRendererSequence,
@@ -611,6 +611,7 @@ function mergeReplayActivityOverride(
   if (
     existingEntry.tone
     || optimisticEntry.tone
+    || optimisticEntry.hookPrompt
     || optimisticEntry.id.startsWith("live-")
     || optimisticEntry.id.startsWith("context-compaction-")
     || optimisticEntry.id.startsWith("acp-compaction:")
@@ -649,7 +650,7 @@ function mergeReplayActivityOverride(
     summary: sameDetailShapes
       ? existingEntry.summary
       : summarizeLiveActivity(mergedDetails),
-    status: summarizeActivityStatus(mergedDetails),
+    ...summarizeActivityLifecycle(mergedDetails),
     details: mergedDetails,
   };
   return typeof sequence === "number" ? withRendererSequence(next, sequence) : next;
@@ -2506,7 +2507,7 @@ function pruneOptimisticEntries(
       ...entry,
       details,
       summary: summarizeLiveActivity(details),
-      status: summarizeActivityStatus(details),
+      ...summarizeActivityLifecycle(details),
     };
   }).filter((entry) => {
     if (entry.type === "message") {
@@ -3557,7 +3558,7 @@ function retainUnreplayedLiveToolDetails(
     ...source,
     details,
     summary: summarizeLiveActivity(details),
-    status: summarizeActivityStatus(details),
+    ...summarizeActivityLifecycle(details),
   };
 }
 
@@ -4704,6 +4705,7 @@ function settleTurnActivity(
   const baseDetails = matchedLiveUpdates
     ? mergeCoalescedActivityDetails(entry.details, matchedLiveUpdates)
     : entry.details;
+  let needsLifecycle = entry.status === "in_progress" || Boolean(matchedLiveUpdates);
   const details = baseDetails.map((detail) => {
     if (detail.status !== "in_progress") {
       return detail;
@@ -4715,17 +4717,17 @@ function settleTurnActivity(
         liveToolItemIds?.has(detail.id)
         || (parentId !== detail.id && liveToolItemIds?.has(parentId)),
       );
-    return stillRunningLive
-      ? detail
-      : { ...detail, status: "cancelled" as const };
+    if (stillRunningLive) return detail;
+    needsLifecycle = true;
+    return { ...detail, status: "cancelled" as const };
   });
+  const lifecycle = needsLifecycle && details.length ? summarizeActivityLifecycle(details) : undefined;
   return {
     ...entry,
     turn: nextTurn,
     details,
-    status: entry.status === "in_progress"
-      ? summarizeActivityStatus(details) ?? "cancelled"
-      : entry.status,
+    ...lifecycle,
+    status: lifecycle?.status ?? (entry.status === "in_progress" ? "cancelled" : entry.status),
   };
 }
 
@@ -4882,15 +4884,12 @@ function updateActivityEntry(
   const mergedDetails = entry.id.startsWith("live-tools-")
     ? mergeActivityDetails(entry.details, details)
     : mergeCoalescedActivityDetails(entry.details, details);
+  const lifecycle = summarizeActivityLifecycle(mergedDetails);
   return {
     ...entry,
-    ...(mergedDetails[0]?.startedAtMs !== undefined ? {
-      startedAtMs: mergedDetails[0].startedAtMs,
-      createdAt: mergedDetails[0].startedAtMs,
-    } : {}),
-    ...(mergedDetails.at(-1)?.completedAtMs !== undefined ? { completedAtMs: mergedDetails.at(-1)?.completedAtMs } : {}),
+    ...lifecycle,
+    createdAt: mergedDetails[0]?.startedAtMs ?? entry.createdAt,
     summary: summarizeLiveActivity(mergedDetails),
-    status: summarizeActivityStatus(mergedDetails),
     details: mergedDetails,
     ...(entry.turn ?? turn ? { turn: entry.turn ?? turn } : {}),
   };
@@ -12332,7 +12331,8 @@ export function useThreadSessionState(params: {
             entryIndexById.set(entry.id, index);
           }
           indexActivityDetails(entry, index);
-        } else if (entry.status === "in_progress") {
+        } else if (entry.status === "in_progress"
+          || (entry.status === "failed" && entry.details.some((detail) => detail.status === "in_progress"))) {
           indexActivityDetails(entry, index);
         }
       } else if (isOptimistic && entry.type === "reasoning") {
