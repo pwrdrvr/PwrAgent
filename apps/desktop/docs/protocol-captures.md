@@ -811,3 +811,48 @@ thread, and `useThreadSessionState` resets the transcript only for
 `apps/desktop/.local/protocol-captures/codex-compaction-history/` (manual
 compaction at the top level, automatic under `auto/`) and
 `apps/desktop/.local/protocol-captures/acp-compaction-history/grok/frames.jsonl`.
+
+### Codex 0.174.0 answer display
+
+On December 7, 2026, a stock 0.174.0 App Server used an isolated profile
+and a loopback Responses fixture. The responses carried harmless paper-color
+markers. An experimental stdio client recorded the notifications and then
+requested `thread/read` with turns.
+
+| Fixture | Live observation | Readback |
+| --- | --- | --- |
+| Ordinary final answer | Start, text delta, completed item with null moderation | Original answer |
+| Targeted show, hide or block before text | `turn/moderationMetadata`, then a start and raw delta without a display decision | Both item completion and history carried the matching display and original body |
+| Targeted hide between delta and completion | Raw delta first, then metadata and a completed item with hide | Hide persisted |
+| Completion without an output-item-added event | Codex synthesized a start containing the entire body and null moderation | The completed item and readback carried hide |
+| Phase supplied only at completion | Unphased start and delta, followed by a final item with hide | Hide persisted |
+| Targeted metadata after item completion | Completed item had null moderation | Readback had null moderation |
+| Read while a delta was in flight | The active turn contained only the user item | The subsequent completed read carried hide |
+
+The fixture targeted the answer with `final_answer_moderation.item_id` inside
+the Responses moderation metadata. An untargeted `display` in that envelope
+did not attach a decision. Codex relayed the envelope, including extra
+classifier fields, through `turn/moderationMetadata`. The targeted public
+decision appeared on `item/completed.params.item.moderation` and the
+corresponding `turn/completed` and history items. Enabling
+`experimentalRawEvents` also emitted `rawResponseItem/completed` with raw message content.
+`rawResponse/completed` carried a response ID and usage fields. Both diagnostic
+events stay off the public notification bus.
+
+PwrAgent releases 0.174 answer text at item completion. A raw start, an
+unphased delta and the opaque turn envelope cannot authorize its display.
+Each completed commentary or partial answer is still delivered at its own
+item boundary. Older servers retain their streaming behavior.
+
+An inline `review/start` against the same loopback fixture emitted both exit
+item notifications with the summary before completing a generated assistant
+item. The terminal snapshot contained the assistant item alone. History
+contained the exit and assistant copies in the outer review turn. In this
+capture Codex assigned the generated item a new ID and null moderation even
+though metadata had targeted the original model item. PwrAgent uses the
+display decision attached to a completed answer. It holds the live exit copy
+until the root turn settles so an attached decision also governs its summary.
+The split-root tests additionally model a decision on the child answer.
+
+Raw captures
+and the loopback driver are in the ignored `.local/moderation/` directory.

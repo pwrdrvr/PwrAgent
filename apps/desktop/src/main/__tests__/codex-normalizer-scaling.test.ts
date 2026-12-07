@@ -83,7 +83,7 @@ vi.mock("@pwrdrvr/agent-transport", async (importOriginal) => ({
   },
 }));
 
-it("normalizes live chunks and late tool progress without revisiting earlier notification payloads", async () => {
+it("holds provisional answer chunks and delivers tool progress and the completed answer without rereading history", async () => {
   const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
   for (const historySize of [128, 256]) {
     const client = new CodexAppServerClient({ directoryResolver: async () => [] });
@@ -118,11 +118,17 @@ it("normalizes live chunks and late tool progress without revisiting earlier not
         threadId: "synthetic", turnId: "turn", itemId: "early-tool", message: "progress",
       });
     }
+    // This fixture never negotiates a server version. Only the completed
+    // answer can release text, while each tool update still streams in order.
+    expect(delivered).toMatchObject(Array.from({ length: 128 }, (_, index) => [
+      { method: "item/commandExecution/outputDelta", params: { itemId: "early-tool", delta: `${index}\n` } },
+      { method: "item/mcpToolCall/progress", params: { itemId: "early-tool", message: "progress" } },
+    ]).flat());
+    delivered.length = 0;
+    const item = { type: "agentMessage", id: "answer", text: "Completed answer" };
+    await connection.notify?.("item/completed", { threadId: "synthetic", turnId: "turn", item });
+    expect(delivered).toMatchObject([{ method: "item/completed", params: { item } }]);
     expect(historicalReads).toBe(0);
-    expect(delivered).toHaveLength(384);
-    expect(delivered[0]).toMatchObject({ method: "item/agentMessage/delta", params: { itemId: "answer", delta: "x" } });
-    expect(delivered[382]).toMatchObject({ method: "item/commandExecution/outputDelta", params: { itemId: "early-tool", delta: "127\n" } });
-    expect(delivered[383]).toMatchObject({ method: "item/mcpToolCall/progress", params: { itemId: "early-tool", message: "progress" } });
     unsubscribe();
   }
 });

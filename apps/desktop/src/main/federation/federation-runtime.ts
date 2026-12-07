@@ -208,6 +208,9 @@ import type {
   CodexEnvironmentSetupProgressEvent,
   ForkThreadResponse,
   InterruptTurnResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersResponse,
   MaterializeDirectoryLaunchpadResponse,
   ListModelSettingsRecentsRequest,
@@ -9389,6 +9392,12 @@ function localBackendOperations(
       request: DescribeThreadMcpConnectionsRequest,
     ): Promise<DescribeThreadMcpConnectionsResponse> {
       return await getDesktopBackendRegistry().describeThreadMcpConnections(request);
+    },
+    async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
+      return await getDesktopBackendRegistry().readMcpApp(request);
+    },
+    async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
+      return await getDesktopBackendRegistry().callMcpAppTool(request);
     },
     async listThreadMcpServers(
       request: ListThreadMcpServersRequest,

@@ -119,6 +119,36 @@ describe("federation backend bridge", () => {
     expect(listSkills).toHaveBeenCalledExactlyOnceWith(request);
   });
 
+  it("requires a separate turn-control grant for an app call on the owning peer", async () => {
+    const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      additionalRequiredCapabilities: additionalFederationBackendCapabilities });
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: envelope => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    const connect = (capabilities: FederationCapability[]) => router.registerConnection({ peerId: "viewer", capabilities,
+      sendEnvelope: envelope => { rpc.receiveEnvelope(envelope); } });
+    const readMcpApp = vi.fn(async () => ({ html: "<p>Forecast</p>" }));
+    const callMcpAppTool = vi.fn(async () => ({ content: [] }));
+    registerFederationBackendHandlers({ router, backend: { readMcpApp, callMcpAppTool } as unknown as FederationBackendOperations });
+    const requests = vi.spyOn(rpc, "request");
+    const client = new FederationRemoteBackendClient(rpc);
+    const ref = { backend: "codex", threadId: "thread", turnId: "turn", itemId: "plot" } as const;
+    const call = { ...ref, binding: "weather-binding", tool: "forecast", arguments: {} };
+    connect([]);
+    await expect(client.readMcpApp(ref)).rejects.toMatchObject({ code: "capability_denied" });
+    connect(["thread_detail"]);
+    await expect(client.readMcpApp(ref)).resolves.toEqual({ html: "<p>Forecast</p>" });
+    await expect(client.callMcpAppTool(call)).rejects.toMatchObject({ code: "capability_denied" });
+    connect(["turn_control"]);
+    await expect(client.callMcpAppTool(call)).rejects.toMatchObject({ code: "capability_denied" });
+    expect(callMcpAppTool).not.toHaveBeenCalled();
+    connect(["thread_detail", "turn_control"]);
+    await expect(client.callMcpAppTool(call)).resolves.toEqual({ content: [] });
+    expect(readMcpApp).toHaveBeenCalledExactlyOnceWith(ref);
+    expect(callMcpAppTool).toHaveBeenCalledExactlyOnceWith(call);
+    // The owner budgets discovery and execution, including a cold resume.
+    expect(requests.mock.calls.every(([params]) => params.timeoutMs === null)).toBe(true);
+  });
+
   it("keeps a hover lookup off the legacy selected-detail route", async () => {
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
     const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
@@ -4822,6 +4852,8 @@ describe("federation backend bridge", () => {
       readThreadMcpConnections: vi.fn(),
       setThreadMcpConnections: vi.fn(),
       describeThreadMcpConnections: vi.fn(),
+      readMcpApp: vi.fn(),
+      callMcpAppTool: vi.fn(),
       listThreadMcpServers: vi.fn(async () => ({
         backend: "codex" as const,
         threadId: "thread-1",
@@ -5338,6 +5370,8 @@ describe("federation backend bridge", () => {
       readThreadMcpConnections: vi.fn(),
       setThreadMcpConnections: vi.fn(),
       describeThreadMcpConnections: vi.fn(),
+      readMcpApp: vi.fn(),
+      callMcpAppTool: vi.fn(),
       listThreadMcpServers: vi.fn(),
         reloadCodexMcpConfig: vi.fn(),
         resolveActiveTurn: vi.fn(),

@@ -70,6 +70,9 @@ import {
   type LatestCodexConfigWarningResponse,
   type ListCodexMcpServersRequest,
   type ListCodexMcpServersResponse,
+  type ReadMcpAppRequest,
+  type ReadMcpAppResponse,
+  type CallMcpAppToolRequest,
   type ListThreadMcpServersRequest,
   type ListThreadMcpServersResponse,
   type QueueThreadExecutionModeRequest,
@@ -159,6 +162,8 @@ import {
   AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL,
   AGENT_CHECK_THREAD_BRANCH_DRIFT_CHANNEL,
   AGENT_COMPACT_THREAD_CHANNEL,
+  AGENT_READ_MCP_APP_CHANNEL,
+  AGENT_CALL_MCP_APP_TOOL_CHANNEL,
   AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL,
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
@@ -994,6 +999,28 @@ export function registerAgentIpcHandlers(): void {
       }
     },
   );
+
+  ipcMain.removeHandler(AGENT_READ_MCP_APP_CHANNEL);
+  ipcMain.handle(AGENT_READ_MCP_APP_CHANNEL, async (event, request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> => {
+    if (event.senderFrame !== event.sender.mainFrame) throw new Error("Open this app from the transcript.");
+    const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
+    if (target && isRemoteFederationTarget(target)) {
+      return await getDesktopFederationRuntime().remoteBackend(target)
+        .readMcpApp(stripFederationTarget(request));
+    }
+    return await registry.readMcpApp(request);
+  });
+
+  ipcMain.removeHandler(AGENT_CALL_MCP_APP_TOOL_CHANNEL);
+  ipcMain.handle(AGENT_CALL_MCP_APP_TOOL_CHANNEL, async (event, request: CallMcpAppToolRequest): Promise<unknown> => {
+    if (event.senderFrame !== event.sender.mainFrame) throw new Error("Open this app from the transcript.");
+    const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
+    if (target && isRemoteFederationTarget(target)) {
+      return await getDesktopFederationRuntime().remoteBackend(target)
+        .callMcpAppTool(stripFederationTarget(request));
+    }
+    return await registry.callMcpAppTool(request);
+  });
 
   ipcMain.removeHandler(AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL);
   ipcMain.handle(
