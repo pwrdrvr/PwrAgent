@@ -1,14 +1,53 @@
 # PwrAgent tools over native MCP stdio
 
 [PR #4368](https://github.com/pwrdrvr/PwrAgent/pull/4368) introduced the
-default-off `pwragent_apps` experiment. The owner issued a loopback Streamable
-HTTP URL and a bearer grant for each thread. This follow-up issues a required
-stdio server configuration with a process-scoped `pwragent_apps_…` name, an
-absolute relay command, a private endpoint argument, and an environment-scoped
-registration grant. The owner retains
+default-off `pwragent_apps` experiment. The owner issues a loopback Streamable
+HTTP URL and a bearer grant for each HTTP thread. This follow-up adds an
+explicit native IPC opt-in. That path issues a required stdio server
+configuration with a process-scoped `pwragent_apps_…` name, an absolute relay
+command, a private endpoint argument, and an environment-scoped registration
+grant. The owner retains
 the MCP catalog, instructions, enumeration, and tool dispatcher. Local
 Claude Code and the verified Antigravity ACP worker can use the same relay on
 macOS. The separate Codex PDF MCP server still uses HTTP.
+
+## Codex release compatibility
+
+| Thread | PwrAgent tool transport |
+| --- | --- |
+| Existing thread with no MCP selection | Dynamic Tools |
+| Existing MCP thread with only `codexAgentToolsMcp: true` in its overlay | Streamable HTTP, including after upgrade, cold resume, or fork |
+| New thread with `codex_agent_tools_mcp` off or unset | Dynamic Tools |
+| New thread with `codex_agent_tools_mcp = true` | Streamable HTTP by default |
+| New thread with both MCP and native IPC enabled | Required stdio over private IPC, recorded alongside the existing MCP flag |
+
+To try Codex native IPC, set `codex_agent_tools_native_ipc = true` under
+`[experimental]` in the profile's `config.toml` and restart the owner. The
+existing **Use MCP for PwrAgent tools** switch still controls whether new
+threads use MCP. With native IPC enabled, an existing thread recorded as
+stdio also resumes over IPC, even if the new-thread MCP switch is now off.
+Forks inherit the parent's effective transport and receive their own grant.
+
+An edit to the native IPC setting takes effect on the next owner start.
+Loaded sessions keep their grants for the life of the owner. During a Codex
+App Server rollover, active work keeps its generation. Idle sessions resume
+through the current generation with the same transport. An owner restart
+creates a new endpoint and grant for either MCP transport. Legacy HTTP uses
+the same loopback, bearer, thread, turn, and authorization checks as before.
+
+An unavailable native relay or failed process proof is an error for an
+explicit IPC selection. PwrAgent never retries a native request over HTTP
+automatically. To roll back, let active work finish, set
+`codex_agent_tools_native_ipc = false`, and restart the owner. Existing native
+threads then resume over authenticated HTTP with the same thread ID, and new
+threads follow the MCP switch. Re-enabling IPC restores it for threads that
+recorded stdio. An older PwrAgent build reads the retained MCP flag and uses
+HTTP. Use versions sequentially as described in
+[runtime configuration](runtime-configuration.md#sharing-a-profile-across-versions).
+
+HTTP remains necessary for legacy and default MCP threads, explicit
+rollback, Codex PDF tools, managed reviews, and providers using the existing
+HTTP or stdio-to-HTTP paths.
 
 ## Transport comparison
 
@@ -100,8 +139,6 @@ from the relay would lose that proof.
 | Linux | `SO_PEERCRED` provides UID and PID. `SO_PEERPIDFD` gives a handle to the connected process, which must still be live after the `/proc` ancestry walk. Process start times accompany PIDs. The walk rechecks links and rejects parents started after their children. [Linux socket implementation](https://github.com/torvalds/linux/blob/master/net/core/sock.c), [procfs documentation](https://docs.kernel.org/filesystems/proc.html) | Requires Linux 6.5 or a kernel with the socket option backported and a readable local procfs view. Older kernels and restricted or split PID namespaces have no PID-only fallback. Linux start times have clock-tick granularity. |
 | Windows | The relay can connect to a verified named pipe. An owner listener could obtain the actual client PID with `GetNamedPipeClientProcessId`, then hold a process handle and verify the SID and creation time. A Toolhelp parent chain is insufficient for strict proof because a caller with `PROCESS_CREATE_PROCESS` can select its reported parent. [Connected client PID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid), [Windows process creation attributes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute) | Owner-side admission is disabled. A candidate design is an owner-created job containing the launcher from creation and a connected-process membership check, verified against job inheritance, permissions, and sandbox wrappers. A supported Windows owner needs both the private listener and this proof. |
 
-A thread that requests the experiment requires successful relay launch and
-admission. An unsupported runtime, unavailable helper, or failed ancestry
-probe produces a startup error. Threads created with the setting off use
-Dynamic Tools. A thread created with the experiment retains that choice
-when it resumes or forks.
+Keep the Codex native IPC opt-in off on Windows. The default MCP path works
+without native admission. Linux and macOS native opt-in requires the
+platform-specific proof described above.

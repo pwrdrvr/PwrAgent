@@ -1,65 +1,160 @@
-import fc from "fast-check";
 import { expect, it, vi } from "vitest";
+import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import {
+  PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME,
+  PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME,
+} from "../app-server/codex-thread-config";
 import { MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS } from "../mcp-connections/mcp-connection-timeouts";
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
-it("uses the creation-time transport for each new Codex thread regardless of later profile settings", async () => {
-  await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), async (enabledAtCreation, enabledAtTurn) => {
-    let enabled = enabledAtCreation;
-    const client = new MockBackendClient({
-      initializeResult: { methods: ["thread/start", "thread/list", "turn/start"] },
-      serverCapabilities: { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } },
-    });
-    const overlayStore = createOverlayStoreMock();
-    const bindThread = vi.fn();
-    const registerCodexClient = vi.fn(async (context: { threadId?: string }) => ({
-      server: {
-        command: "/bin/relay",
-        args: ["--codex-stdio", "/tmp/owner.sock"] as [string, string],
-        env: { PWRAGENT_CODEX_MCP_GRANT: context.threadId ? "bound" : "new" },
-      },
-      bindThread,
-    }));
-    const registry = createDesktopBackendRegistry({
-      codexClient: client,
-      overlayStore,
-      agentToolMcpServer: { registerCodexClient, registerClient: vi.fn(), close: vi.fn(async () => {}) },
-      resolveCodexAgentToolsMcp: () => enabled,
-      createScratchProjectDirectory: async () => "/tmp/pwragent-codex-mcp",
-    });
-    try {
-      const { threadId } = await registry.startThread({ backend: "codex" });
-      const initialServers = client.lastStartThreadParams?.config?.mcp_servers;
-      const serverName = Object.keys(initialServers ?? {})[0] ?? "pwragent_apps";
-      const overlay = await overlayStore.getThreadOverlayState({ backend: "codex", threadId });
-      expect(overlay?.codexAgentToolsMcp === true).toBe(enabledAtCreation);
-      expect(Boolean(client.lastStartThreadParams?.dynamicTools)).toBe(!enabledAtCreation);
-      if (enabledAtCreation) {
-        // Codex merges by server name. The owned stdio entry must never merge
-        // with the conventional inherited entry of the same family.
-        expect.soft(serverName).toMatch(/^pwragent_apps_[a-f0-9]{32}$/);
-      }
-      expect(initialServers).toEqual(enabledAtCreation ? {
-        [serverName]: { enabled: true, required: true, command: "/bin/relay",
-          args: ["--codex-stdio", "/tmp/owner.sock"], env: { PWRAGENT_CODEX_MCP_GRANT: "new" },
-          tool_timeout_sec: MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS },
-      } : undefined);
-      expect(bindThread.mock.calls).toEqual(enabledAtCreation ? [[threadId]] : []);
+const thread = { backend: "codex", threadId: "thread-1" } as const;
+const input = [{ type: "text" as const, text: "Hello" }];
+const commonConfig = {
+  enabled: true, required: true, tool_timeout_sec: MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS,
+};
 
-      enabled = enabledAtTurn;
-      await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Hello" }] });
-      const turnServers = client.lastStartTurnParams?.config?.mcp_servers;
-      expect(turnServers).toEqual(enabledAtCreation ? {
-        [serverName]: { enabled: true, required: true, command: "/bin/relay",
-          args: ["--codex-stdio", "/tmp/owner.sock"], env: { PWRAGENT_CODEX_MCP_GRANT: "bound" },
-          tool_timeout_sec: MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS },
-      } : undefined);
-      expect(Boolean(client.lastStartTurnParams?.dynamicTools)).toBe(!enabledAtCreation);
-      expect(registerCodexClient.mock.calls.map(([context]) => context.threadId))
-        .toEqual(enabledAtCreation ? [undefined, threadId] : []);
+function transportFixture(options: {
+  mcp?: boolean;
+  nativeIpc?: boolean;
+  relayUnavailable?: boolean;
+  savedOverlay?: ThreadOverlayState;
+  overlayStore?: ReturnType<typeof createOverlayStoreMock>;
+}) {
+  let enabled = options.mcp ?? false;
+  const codexClient = new MockBackendClient({
+    initializeResult: { methods: ["thread/start", "thread/list", "thread/fork", "turn/start"] },
+    serverCapabilities: { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } },
+  });
+  const overlayStore = options.overlayStore ?? createOverlayStoreMock({
+    overlays: options.savedOverlay ? { ["codex:thread-1"]: options.savedOverlay } : {},
+  });
+  const bindHttp = vi.fn();
+  const bindStdio = vi.fn();
+  const http = {
+    url: "http://127.0.0.1:8765/mcp",
+    http_headers: { Authorization: "Bearer owner-grant" },
+  };
+  const stdio = (grant: string) => ({
+    command: "/bin/relay",
+    args: ["--codex-stdio", "/tmp/owner.sock"] as [string, string],
+    env: { PWRAGENT_CODEX_MCP_GRANT: grant },
+  });
+  const registerClient = vi.fn(async () => ({
+    server: {
+      name: "pwragent_apps", type: "http" as const, url: http.url,
+      headers: [{ name: "Authorization", value: http.http_headers.Authorization }],
+    },
+    bindThread: bindHttp,
+  }));
+  const registerCodexClient = vi.fn(async (context: { threadId?: string }) => {
+    if (options.relayUnavailable) throw new Error("Native relay unavailable");
+    return { server: stdio(context.threadId ? "bound" : "new"), bindThread: bindStdio };
+  });
+  const registry = createDesktopBackendRegistry({
+    codexClient,
+    overlayStore,
+    agentToolMcpServer: { registerCodexClient, registerClient, close: vi.fn(async () => {}) },
+    resolveCodexAgentToolsMcp: () => enabled,
+    codexAgentToolsNativeIpc: options.nativeIpc,
+    createScratchProjectDirectory: async () => "/tmp/pwragent-codex-mcp",
+  });
+  return {
+    registry, codexClient, overlayStore, registerClient, registerCodexClient, bindHttp, bindStdio,
+    setMcp: (value: boolean) => { enabled = value; },
+    httpServers: { [PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME]: { ...commonConfig, ...http } },
+    stdioServers: (grant: string) => ({ [PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME]: { ...commonConfig, ...stdio(grant) } }),
+  };
+}
+
+it("resumes and forks a pre-upgrade HTTP thread when the native relay is unavailable", async () => {
+  const fixture = transportFixture({
+    savedOverlay: { ...thread, extraLinkedDirectories: [], codexAgentToolsMcp: true },
+    nativeIpc: true,
+    relayUnavailable: true,
+  });
+  const { registry, codexClient, overlayStore, registerClient, registerCodexClient } = fixture;
+  try {
+    await registry.startTurn({ ...thread, input });
+    expect(codexClient.lastStartTurnParams?.config?.mcp_servers).toEqual(fixture.httpServers);
+    expect(codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
+    const fork = await registry.forkThread({ backend: thread.backend, sourceThreadId: thread.threadId, workMode: "local" });
+    expect(codexClient.lastForkThreadParams?.config?.mcp_servers).toEqual(fixture.httpServers);
+    const forkOverlay = await overlayStore.getThreadOverlayState({ backend: thread.backend, threadId: fork.threadId });
+    expect(forkOverlay?.codexAgentToolsMcp).toBe(true);
+    expect(forkOverlay?.codexAgentToolsMcpTransport).toBeUndefined();
+    expect(fixture.bindHttp).toHaveBeenCalledWith(fork.threadId);
+    expect(registerClient).toHaveBeenCalledWith(expect.objectContaining(thread));
+    expect(registerCodexClient).not.toHaveBeenCalled();
+  } finally {
+    await registry.close();
+  }
+});
+
+it.each([
+  { mcp: false, nativeIpc: false, transport: "dynamic" },
+  { mcp: false, nativeIpc: true, transport: "dynamic" },
+  { mcp: true, nativeIpc: false, transport: "http" },
+  { mcp: true, nativeIpc: true, transport: "stdio" },
+])("keeps a new $transport thread's transport after the MCP default changes", async ({ mcp, nativeIpc, transport }) => {
+  const fixture = transportFixture({ mcp, nativeIpc, relayUnavailable: transport !== "stdio" });
+  const { registry, codexClient, overlayStore } = fixture;
+  try {
+    expect((await registry.startThread({ backend: "codex" })).threadId).toBe(thread.threadId);
+    const servers = (grant: string) => transport === "stdio" ? fixture.stdioServers(grant)
+      : transport === "http" ? fixture.httpServers
+      : undefined;
+    const overlay = await overlayStore.getThreadOverlayState(thread);
+    expect(overlay?.codexAgentToolsMcp === true).toBe(mcp);
+    expect(overlay?.codexAgentToolsMcpTransport).toBe(transport === "stdio" ? "stdio" : undefined);
+    expect(codexClient.lastStartThreadParams?.config?.mcp_servers).toEqual(servers("new"));
+    expect(Boolean(codexClient.lastStartThreadParams?.dynamicTools)).toBe(!mcp);
+    expect(fixture.bindHttp.mock.calls).toEqual(transport === "http" ? [[thread.threadId]] : []);
+    expect(fixture.bindStdio.mock.calls).toEqual(transport === "stdio" ? [[thread.threadId]] : []);
+
+    fixture.setMcp(!mcp);
+    await registry.startTurn({ ...thread, input });
+    expect(codexClient.lastStartTurnParams?.config?.mcp_servers).toEqual(servers("bound"));
+    expect(Boolean(codexClient.lastStartTurnParams?.dynamicTools)).toBe(!mcp);
+  } finally {
+    await registry.close();
+  }
+});
+
+it("retains native IPC after restart and permits HTTP on an explicit owner rollback", async () => {
+  const initial = transportFixture({ mcp: true, nativeIpc: true });
+  try {
+    await initial.registry.startThread({ backend: "codex" });
+  } finally {
+    await initial.registry.close();
+  }
+
+  for (const nativeIpc of [true, false, true]) {
+    const fixture = transportFixture({ nativeIpc, overlayStore: initial.overlayStore, relayUnavailable: !nativeIpc });
+    try {
+      await fixture.registry.startTurn({ ...thread, input });
+      expect(fixture.codexClient.lastStartTurnParams?.config?.mcp_servers)
+        .toEqual(nativeIpc ? fixture.stdioServers("bound") : fixture.httpServers);
+      expect(fixture.codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
+      expect((await fixture.overlayStore.getThreadOverlayState(thread))?.codexAgentToolsMcpTransport).toBe("stdio");
     } finally {
-      await registry.close();
+      await fixture.registry.close();
     }
-  }), { examples: [[true, false], [false, true], [false, false], [true, true]], numRuns: 4 });
+  }
+});
+
+it("fails before submitting a native start or resumed turn when its relay is unavailable", async () => {
+  const fixture = transportFixture({
+    mcp: true, nativeIpc: true, relayUnavailable: true,
+    savedOverlay: { ...thread, extraLinkedDirectories: [], codexAgentToolsMcp: true, codexAgentToolsMcpTransport: "stdio" },
+  });
+  try {
+    await expect(fixture.registry.startThread({ backend: "codex" })).rejects.toThrow("Native relay unavailable");
+    await expect(fixture.registry.startTurn({ ...thread, input })).rejects.toThrow("Native relay unavailable");
+    expect(fixture.codexClient.lastStartThreadParams).toBeUndefined();
+    expect(fixture.codexClient.lastStartTurnParams).toBeUndefined();
+    expect(fixture.registerClient).not.toHaveBeenCalled();
+  } finally {
+    await fixture.registry.close();
+  }
 });

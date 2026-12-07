@@ -214,7 +214,9 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly tokenMiserService: TokenMiserService | undefined;
   readonly tokenMiserStore: TokenMiserStore | undefined;
-  buildCodexAgentToolsMcpConfigForThread(threadId: string, tokenMiserEnabled: boolean): Promise<CodexThreadStartParams["config"]>;
+  buildCodexAgentToolsMcpConfigForThread(
+    threadId: string, tokenMiserEnabled: boolean, overlay: ThreadOverlayState,
+  ): Promise<CodexThreadStartParams["config"]>;
   buildSupportedCodexDynamicToolsRefresh(params: {
     client: BackendClient;
     threadId: string;
@@ -1022,7 +1024,7 @@ export class ManagedReviewService {
             codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
           });
         const agentToolsMcpConfig = overlay?.codexAgentToolsMcp
-          ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, codexTokenMiserEnabled)
+          ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, codexTokenMiserEnabled, overlay)
           : undefined;
         const config = mergeCodexThreadConfigs(tokenMiserConfig, agentToolsMcpConfig);
         const startReview = client.startReview.bind(client);

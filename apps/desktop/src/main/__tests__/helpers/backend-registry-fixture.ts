@@ -932,12 +932,14 @@ export function createOverlayStoreMock(params?: {
       threadId,
       executionMode,
       codexAgentToolsMcp,
+      codexAgentToolsMcpTransport,
       codexCapabilityToolNames,
     }: {
       backend: ThreadOverlayState["backend"];
       threadId: string;
       executionMode: "default" | "auto" | "full-access";
       codexAgentToolsMcp?: true;
+      codexAgentToolsMcpTransport?: ThreadOverlayState["codexAgentToolsMcpTransport"];
       codexCapabilityToolNames?: string[];
     }) => {
       const key = `${backend}:${threadId}`;
@@ -947,6 +949,7 @@ export function createOverlayStoreMock(params?: {
         threadId,
         executionMode,
         ...(codexAgentToolsMcp ? { codexAgentToolsMcp } : {}),
+        ...(codexAgentToolsMcpTransport ? { codexAgentToolsMcpTransport } : {}),
         ...(codexCapabilityToolNames ? { codexCapabilityToolNames } : {}),
         extraLinkedDirectories: overlays.get(key)?.extraLinkedDirectories ?? [],
       } as ThreadOverlayState;

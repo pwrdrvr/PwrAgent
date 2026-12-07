@@ -10,7 +10,7 @@ import {
 } from "@pwragent/shared/codex-model-providers";
 import { validateCodexConfigOverrides } from "../settings/codex-config-overrides";
 import { buildOutpostCodexPermissionOverrides, isOutpostManagedConfigKey } from "../headless/outpost-codex-sandbox";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   DynamicToolSpec as CodexDynamicToolSpec,
   ThreadStartParams as CodexThreadStartParams,
@@ -186,6 +186,9 @@ export function buildCodexTokenMiserDynamicToolSpecs(
 
 export const PWRAGENT_PDF_MCP_SERVER_NAME = "pwragent_pdf";
 export { CODEX_AGENT_TOOL_SERVER_NAME as PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME };
+// Codex merges config recursively by server name. Give HTTP its own alias
+// so its URL and bearer headers can never merge into a stdio entry.
+export const PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME = `pwragent_apps_${randomUUID().replaceAll("-", "")}`;
 
 export function buildCodexPdfMcpConfig(
   registration: AgentToolMcpRegistration,
@@ -202,14 +205,20 @@ export function buildCodexPdfMcpConfig(
 }
 
 export function buildCodexAgentToolsMcpConfig(
-  registration: CodexAgentToolMcpRegistration,
+  { server }: AgentToolMcpRegistration | CodexAgentToolMcpRegistration,
 ): CodexThreadStartParams["config"] {
+  const [name, transportConfig] = "command" in server
+    ? [CODEX_AGENT_TOOL_SERVER_NAME, server]
+    : [PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME, {
+        http_headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+        url: server.url,
+      }];
   return {
     mcp_servers: {
-      [CODEX_AGENT_TOOL_SERVER_NAME]: {
+      [name]: {
         enabled: true,
         required: true,
-        ...registration.server,
+        ...transportConfig,
         tool_timeout_sec: MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS,
       },
     },
