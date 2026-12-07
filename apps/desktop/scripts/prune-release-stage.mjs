@@ -91,7 +91,8 @@ function findSymlinkPointingInto(dir, forbiddenTarget) {
 }
 
 // Prunes files from a hoisted release-stage that electron-builder never packs:
-// 1. Unreferenced node_modules/.pnpm left behind by pnpm 12 hoisted deploys (~865 MB)
+// 1. Unreferenced packages in node_modules/.pnpm left behind by pnpm 12
+//    hoisted deploys (~865 MB), while keeping the installed dependency lockfile.
 // 2. node_modules/dugite/git (~151 MB), which beforePack unconditionally replaces
 // 3. Unused source/test/doc directories copied by pnpm deploy (~96 MB), while
 //    preserving the two icon PNGs under src/ referenced by electron-builder.yml.
@@ -112,8 +113,19 @@ export function pruneReleaseStage({
         `Cannot prune ${pnpmDir}: ${ref.link} symlinks into .pnpm (${ref.target})`,
       );
     }
-    rmSync(pnpmDir, { recursive: true, force: true });
-    removedPnpmStore = true;
+    // pnpm list reads this lockfile even when all installed packages are
+    // hoisted. Electron-builder uses that list to collect stage dependencies.
+    const entries = lstatSync(pnpmDir).isDirectory() ? readdirSync(pnpmDir) : [];
+    if (entries.includes("lock.yaml")) {
+      const storeEntries = entries.filter((entry) => entry !== "lock.yaml");
+      for (const entry of storeEntries) {
+        rmSync(join(pnpmDir, entry), { recursive: true, force: true });
+      }
+      removedPnpmStore = storeEntries.length > 0;
+    } else {
+      rmSync(pnpmDir, { recursive: true, force: true });
+      removedPnpmStore = true;
+    }
   }
 
   let removedDugiteGit = false;

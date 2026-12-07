@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -40,9 +41,10 @@ afterEach(() => {
 });
 
 describe("pruneReleaseStage", () => {
-  it("removes unreferenced .pnpm store, dugite/git, and unused dirs while preserving required src icons", () => {
+  it("removes unused store packages and stage files while preserving the installed lockfile and icons", () => {
     const { desktopRoot, stageDir } = createFixture();
     mkdirSync(join(stageDir, "node_modules/.pnpm/foo@1.0.0"), { recursive: true });
+    writeFileSync(join(stageDir, "node_modules/.pnpm/lock.yaml"), "lockfileVersion: '9.0'\n");
     writeFileSync(join(stageDir, "node_modules/.pnpm/foo@1.0.0/index.js"), "module.exports = 1;\n");
     mkdirSync(join(stageDir, "node_modules/foo"), { recursive: true });
     writeFileSync(join(stageDir, "node_modules/foo/index.js"), "module.exports = 1;\n");
@@ -59,7 +61,8 @@ describe("pruneReleaseStage", () => {
     expect(result.removedPnpmStore).toBe(true);
     expect(result.removedDugiteGit).toBe(true);
     expect(result.removedDirs).toEqual(["e2e", "docs", "eval", "renderer-layout", "src"]);
-    expect(existsSync(join(stageDir, "node_modules/.pnpm"))).toBe(false);
+    expect(readdirSync(join(stageDir, "node_modules/.pnpm"))).toEqual(["lock.yaml"]);
+    expect(readFileSync(join(stageDir, "node_modules/.pnpm/lock.yaml"), "utf8")).toBe("lockfileVersion: '9.0'\n");
     expect(existsSync(join(stageDir, "node_modules/foo/index.js"))).toBe(true);
     expect(existsSync(join(stageDir, "node_modules/dugite/git"))).toBe(false);
     expect(existsSync(join(stageDir, "node_modules/dugite/index.js"))).toBe(true);
@@ -84,6 +87,21 @@ describe("pruneReleaseStage", () => {
 
     expect(() => pruneReleaseStage({ stageDir, desktopRoot })).toThrow(/symlinks into \.pnpm/);
     expect(existsSync(join(stageDir, "node_modules/.pnpm"))).toBe(true);
+  });
+
+  it("removes a linked store without pruning its target", () => {
+    const { desktopRoot, stageDir } = createFixture();
+    const store = join(dirname(stageDir), "linked-store");
+    mkdirSync(join(store, "foo@1.0.0"), { recursive: true });
+    writeFileSync(join(store, "lock.yaml"), "lockfileVersion: '9.0'\n");
+    mkdirSync(join(stageDir, "node_modules"), { recursive: true });
+    const storeLink = join(stageDir, "node_modules/.pnpm");
+    symlinkSync(store, storeLink, dirLinkType);
+
+    pruneReleaseStage({ stageDir, desktopRoot });
+
+    expect(existsSync(storeLink)).toBe(false);
+    expect(readdirSync(store).sort()).toEqual(["foo@1.0.0", "lock.yaml"]);
   });
 
   it("detects canonicalized absolute targets through a symlinked stage ancestor and chained links", () => {
