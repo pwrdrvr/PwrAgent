@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
   AppServerReadThreadResponse,
@@ -73,6 +73,31 @@ it("forwards exact group IDs and retains the base row's timestamps and completed
     display: { resource: "activity", activity: { turnId: "turn", entryId: "activity-command", itemIds: ["command"] } },
   });
   expect(resolved).toEqual({ ...entry, details: returned.details, detailsRef: undefined });
+});
+
+it("reads the finished sibling on reopen when the owner revises a cached activity", async () => {
+  const { useTranscriptActivityDetails } = await import("../../../lib/useTranscriptActivityDetails");
+  const entry = activity();
+  entry.detailsRef!.itemIds = ["command", "sibling"];
+  const updated = { ...entry, detailsRef: { ...entry.detailsRef!, revision: "sibling-finished" } };
+  const response = (status: "in_progress" | "completed") => {
+    const result = full();
+    const group = result.replay.entries[0] as AppServerThreadActivityEntry;
+    group.details.push({ id: "sibling", kind: "command", label: "Second command", status,
+      command: { displayCommand: "second", output: status === "completed" ? "Final output" : undefined } });
+    return result;
+  };
+  const readThread = vi.fn().mockResolvedValueOnce(response("in_progress")).mockResolvedValueOnce(response("completed"));
+  const { result, rerender } = renderHook(
+    (props) => useTranscriptActivityDetails({ ...props, desktopApi: { readThread } }),
+    { initialProps: { entry, expanded: true } },
+  );
+  await waitFor(() => expect(result.current.entry.details[1]?.status).toBe("in_progress"));
+  rerender({ entry: updated, expanded: false });
+  expect(readThread).toHaveBeenCalledTimes(1);
+  rerender({ entry: updated, expanded: true });
+  await waitFor(() => expect(result.current.entry.details[1]?.command?.output).toBe("Final output"));
+  expect(readThread).toHaveBeenCalledTimes(2);
 });
 
 it("copies the existing activity summary without fetching hidden details", async () => {

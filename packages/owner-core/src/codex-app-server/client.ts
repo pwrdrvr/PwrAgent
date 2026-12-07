@@ -5474,75 +5474,41 @@ function summarizeActivityItems(
         continue;
       }
 
-      const actionCommand = byInvocation ? buildCommandDetail({ item, command, elapsedMs }) : undefined;
+      let commandAttached = false;
       for (const [index, action] of actions.entries()) {
         const actionType = pickString(action, ["type"]);
         const actionPath = pickString(action, ["path"]);
         const actionQuery = pickString(action, ["query"]);
-        const fallbackName = pickString(action, ["name"]);
-        const detailId = `${itemId}-${index + 1}`;
+        const detail: AppServerThreadActivityDetail = {
+          id: `${itemId}-${index + 1}`,
+          kind: "read",
+          label: "",
+          ...(actionPath ? { path: actionPath } : {}),
+          status: itemStatus,
+        };
 
         if (actionType === "read" && actionPath) {
           readPaths.add(actionPath);
-          pushActivityDetail(details, detailsByKey, {
-            id: detailId,
-            kind: "read",
-            label: appendElapsedLabel(
-              `Read ${path.basename(actionPath) || actionPath}`,
-              elapsedMs
-            ),
-            path: actionPath,
-            ...(actionCommand && index === 0 ? { command: actionCommand } : {}),
-            status: itemStatus
-          }, byInvocation);
-          continue;
-        }
-
-        if (actionType === "search") {
+          detail.label = `Read ${path.basename(actionPath) || actionPath}`;
+        } else if (actionType === "search") {
           searches += 1;
-          pushActivityDetail(details, detailsByKey, {
-            id: detailId,
-            kind: "read",
-            label: appendElapsedLabel(
-              formatSearchCommandActionLabel({
-                path: actionPath,
-                query: actionQuery,
-              }),
-              elapsedMs
-            ),
-            ...(actionPath ? { path: actionPath } : {}),
-            ...(actionCommand && index === 0 ? { command: actionCommand } : {}),
-            status: itemStatus
-          }, byInvocation);
-          continue;
-        }
-
-        if (actionType === "listFiles") {
+          detail.label = formatSearchCommandActionLabel({ path: actionPath, query: actionQuery });
+        } else if (actionType === "listFiles") {
           listings += 1;
-          const label = actionPath
-            ? `Listed ${path.basename(actionPath) || actionPath}`
-            : "Listed files";
-          pushActivityDetail(details, detailsByKey, {
-            id: detailId,
-            kind: "read",
-            label: appendElapsedLabel(label, elapsedMs),
-            ...(actionPath ? { path: actionPath } : {}),
-            ...(actionCommand && index === 0 ? { command: actionCommand } : {}),
-            status: itemStatus
-          }, byInvocation);
-          continue;
+          detail.label = actionPath ? `Listed ${path.basename(actionPath) || actionPath}` : "Listed files";
+        } else {
+          commandsRun += 1;
+          detail.kind = "command";
+          detail.label = pickString(action, ["name"]) ?? formatCommandLabel(command);
         }
-
-        commandsRun += 1;
-        const label = fallbackName?.trim() || formatCommandLabel(command);
-        pushActivityDetail(details, detailsByKey, {
-          id: detailId,
-          kind: "command",
-          label: appendElapsedLabel(label, elapsedMs),
-          ...(actionPath ? { path: actionPath } : {}),
-          command: actionCommand ?? buildCommandDetail({ item, command, elapsedMs }),
-          status: itemStatus
-        }, byInvocation);
+        detail.label = appendElapsedLabel(detail.label, elapsedMs);
+        // The shell returns one aggregate result for the whole invocation.
+        // Ordinary exploration rows retain their label-only presentation.
+        if (!commandAttached && (byInvocation || detail.kind === "command")) {
+          detail.command = buildCommandDetail({ item, command, elapsedMs });
+          commandAttached = true;
+        }
+        pushActivityDetail(details, detailsByKey, detail, byInvocation);
       }
       continue;
     }
@@ -5825,7 +5791,11 @@ function summarizeActivityItems(
     ...(itemIds && !deferred ? { itemIds } : {}),
     ...(deferred && threadId && turn?.id ? { detailsRef: {
       backend: "codex", threadId, turnId: turn.id, entryId,
-      revision: createHash("sha256").update(JSON.stringify([turn.completedAt, items.map((item) => item.id)])).digest("hex"),
+      // A command can finish after the turn. Its newly available result must
+      // displace details cached under the same turn and item IDs.
+      revision: createHash("sha256").update(JSON.stringify([turn.completedAt,
+        items.map((item) => [item.id, item.status, item.outputDeferred === true]),
+      ])).digest("hex"),
       ...(itemIds ? { itemIds } : {}),
     } } : {}),
     summary:
@@ -8538,40 +8508,6 @@ function threadReadResultIncludesTurns(value: unknown): boolean {
   return Array.isArray(thread?.turns) && thread.turns.length > 0;
 }
 
-async function requestCodexThreadItemsPage(params: {
-  client: Pick<JsonRpcConnection, "request">;
-  payload: CodexThreadItemsListParams;
-  timeoutMs: number;
-}): Promise<CodexThreadItemsListResponse> {
-  const { deferOutput, ...fullPayload } = params.payload;
-  try {
-    return await requestWithThreadMetadataReadRetry(async () => {
-      return await requestWithFallbacks({
-        client: params.client,
-        methods: ["thread/items/list"],
-        payloads: [params.payload],
-        timeoutMs: params.timeoutMs,
-      }) as CodexThreadItemsListResponse;
-    });
-  } catch (error) {
-    if (!isMethodUnavailableError(error, "thread/items/list")) {
-      if (deferOutput && /unknown field.*deferOutput|deferOutput.*not supported/i.test(String(error))) {
-        return await requestCodexThreadItemsPage({ ...params, payload: fullPayload });
-      }
-      throw error;
-    }
-  }
-
-  return await requestWithThreadMetadataReadRetry(async () => {
-    return await requestWithFallbacks({
-      client: params.client,
-      methods: ["thread/turns/items/list"],
-      payloads: [fullPayload],
-      timeoutMs: params.timeoutMs,
-    }) as CodexThreadItemsListResponse;
-  });
-}
-
 async function listCodexThreadItems(params: {
   client: Pick<JsonRpcConnection, "request">;
   threadId: string;
@@ -8582,6 +8518,8 @@ async function listCodexThreadItems(params: {
   const items: CodexThreadItem[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
+  let method: "thread/items/list" | "thread/turns/items/list" = "thread/items/list";
+  let deferCommandOutput = params.deferCommandOutput;
 
   while (true) {
     const payload = {
@@ -8590,13 +8528,23 @@ async function listCodexThreadItems(params: {
       ...(cursor ? { cursor } : {}),
       limit: CODEX_THREAD_HISTORY_PAGE_SIZE,
       sortDirection: "asc",
-      ...(params.deferCommandOutput ? { deferOutput: { commandExecution: true } } : {}),
+      ...(deferCommandOutput ? { deferOutput: { commandExecution: true } } : {}),
     } satisfies CodexThreadItemsListParams;
-    const page = await requestCodexThreadItemsPage({
-      client: params.client,
-      payload,
-      timeoutMs: params.timeoutMs,
-    });
+    let page: CodexThreadItemsListResponse;
+    try {
+      page = await requestWithThreadMetadataReadRetry(async () =>
+        await params.client.request(method, payload, params.timeoutMs),
+      ) as CodexThreadItemsListResponse;
+    } catch (error) {
+      if (method === "thread/items/list" && isMethodUnavailableError(error, method)) {
+        method = "thread/turns/items/list";
+      } else if (!deferCommandOutput || !/unknown field.*deferOutput|deferOutput.*not supported/i.test(String(error))) {
+        throw error;
+      }
+      // Retry this cursor and continue the walk with the supported shape.
+      deferCommandOutput = false;
+      continue;
+    }
     // Newer servers wrap thread-wide item pages in { turnId, item }, while
     // the legacy turn-items endpoint (and older servers) return items directly.
     // Unwrap at this protocol boundary so message boundaries still split tool
@@ -8607,7 +8555,7 @@ async function listCodexThreadItems(params: {
       if (!item || typeof item.type !== "string") throw new Error("Invalid Codex thread item page.");
       if (record?.turnId !== undefined && record.turnId !== params.turnId) throw new Error("Invalid Codex item turn.");
       if (record?.outputDeferred === true) {
-        if (!params.deferCommandOutput || record.turnId !== params.turnId || item.type !== "commandExecution"
+        if (!deferCommandOutput || record.turnId !== params.turnId || item.type !== "commandExecution"
           || item.status !== "completed" || (typeof item.exitCode === "number" && item.exitCode !== 0)
           || typeof item.id !== "string" || !item.id) {
           throw new Error("Codex returned an unresolved item output.");
@@ -8671,7 +8619,8 @@ async function hydrateCodexThreadHistory(params: {
     const probe = params.deferCommandOutput && !cursor && requestedLimit !== undefined
       ? await readPage({ ...payload, itemsView: "notLoaded", limit: Math.min(2, payload.limit) })
       : undefined;
-    const page = probe && probe.data.length <= 1 && (!probe.nextCursor || requestedLimit === 1)
+    const page = probe && (probe.data.length === 0 || (probe.data.length === 1 && probe.data[0].status === "completed"))
+      && (!probe.nextCursor || requestedLimit === 1)
       ? probe : await readPage(payload);
     turns.push(...page.data);
     nextCursor = page.nextCursor ?? undefined;

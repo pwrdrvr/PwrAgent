@@ -7458,24 +7458,83 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it.each(["old CLI", "multiple turns", "unsupported field", "legacy method"] as const)(
+  it("reopens a deferred group after its running sibling finishes", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "history";
+    const turnId = "settled";
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, { data: [
+      { id: turnId, status: "completed", completedAt: 100, itemsView: "notLoaded", items: [] },
+    ] });
+    const cache = new Map<string, (string | undefined)[]>();
+    async function reopen(siblingStatus: "inProgress" | "completed") {
+      const full = [
+        { id: "first", command: "first", status: "completed", aggregatedOutput: "first result" },
+        { id: "second", command: "second", status: siblingStatus, aggregatedOutput: siblingStatus === "completed" ? "final result" : null },
+      ].map((item) => ({ ...item, type: "commandExecution" }));
+      MockTransport.threadItemsReadResult = { data: full.map((item) => ({ turnId, item })) };
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: full.map((item) =>
+        ({ turnId, item: { ...item, aggregatedOutput: null }, outputDeferred: item.status === "completed" })) });
+      const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+      const ref = replay.entries.find((entry) => entry.type === "activity")!.detailsRef!;
+      const key = JSON.stringify(ref);
+      if (!cache.has(key)) {
+        const expanded = await client.readThreadActivity(ref);
+        cache.set(key, expanded.details.map((detail) => detail.command?.output));
+      }
+      return cache.get(key);
+    }
+    try {
+      expect(await reopen("inProgress")).toEqual(["first result", undefined]);
+      expect(await reopen("completed")).toEqual(["first result", "final result"]);
+      expect(await reopen("completed")).toEqual(["first result", "final result"]);
+      expect(cache.size).toBe(2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each(["completed", "failed"])("carries one aggregate body across compound %s command actions", async (status) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const output = "0123456789".repeat(8_000);
+    const commandActions = Array.from({ length: 8 }, (_, i) => ({ type: "unknown", name: `action ${i}` }));
+    const item = { id: "compound", type: "commandExecution", status, command: "compound",
+      aggregatedOutput: output, commandActions };
+    const replay = extractThreadReplayFromReadResult({ thread: { id: "history", turns: [
+      { id: "turn", items: [item] },
+    ] } }, { resolvingOutput: status === "completed" });
+    const entry = replay.entries.find((row) => row.type === "activity")!;
+    expect(entry.details.map((detail) => detail.label)).toEqual(commandActions.map((action) => action.name));
+    expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThan(output.length + 4_096);
+    expect(entry.details.flatMap((detail) => detail.command?.output ?? [])).toEqual([output]);
+  });
+
+  it.each(["old CLI", "multiple turns", "inProgress", "failed", "interrupted", "unsupported field", "legacy method"] as const)(
     "keeps complete history for %s when the viewer accepts output references", async (scenario) => {
       const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
       const threadId = "history";
       const turnId = "turn";
       const command = { id: "cmd", type: "commandExecution", command: "check", status: "failed", exitCode: 1, aggregatedOutput: "diagnostic" };
-      const turn = { id: turnId, status: "completed", itemsView: "full", items: [command] };
+      const ineligible = ["inProgress", "failed", "interrupted"].includes(scenario);
+      const items = ineligible ? Array.from({ length: 101 }, (_, i) => ({ ...command, id: `cmd-${i}` })) : [command];
+      const turn = { id: turnId, status: ineligible ? scenario : "completed", itemsView: "full", items };
       MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
       const turns = scenario === "multiple turns" ? [turn, { ...turn, id: "other", items: [] }] : [turn];
       MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, { data: turns, nextCursor: null });
       MockTransport.threadTurnsListResultByRequest.set(`${threadId}::notLoaded`, {
         data: turns.map((row) => ({ ...row, itemsView: "notLoaded", items: [] })), nextCursor: null,
       });
+      if (ineligible) {
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: items.slice(0, 100), nextCursor: "more" });
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:more`, { data: items.slice(100), nextCursor: null });
+      }
       if (scenario === "old CLI") MockTransport.serverVersion = "0.173.0";
       if (scenario === "unsupported field" || scenario === "legacy method") {
         MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:`, [scenario === "legacy method"
           ? { code: -32601, message: "Method not found" } : { code: -32602, message: "unknown field `deferOutput`" }]);
-        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: [command], nextCursor: null });
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: [command], nextCursor: "more" });
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:more`, { data: [{ type: "agentMessage", id: "answer", text: "done" }], nextCursor: null });
       }
       const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
       try {
@@ -7486,13 +7545,16 @@ describe("CodexAppServerClient", () => {
         const requests = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message));
         const views = requests.filter((r) => r.method === "thread/turns/list").map((r) => r.params.itemsView);
         const itemReads = requests.filter((r) => /items\/list$/.test(r.method));
-        if (scenario === "old CLI" || scenario === "multiple turns") {
+        if (scenario === "old CLI" || scenario === "multiple turns" || ineligible) {
           expect(views).toEqual(scenario === "old CLI" ? ["full"] : ["notLoaded", "full"]);
           expect(itemReads).toHaveLength(0);
         } else {
           expect(views).toEqual(["notLoaded"]);
-          expect(itemReads.map((r) => r.method)).toEqual(["thread/items/list",
-            scenario === "legacy method" ? "thread/turns/items/list" : "thread/items/list"]);
+          const supportedMethod = scenario === "legacy method" ? "thread/turns/items/list" : "thread/items/list";
+          expect(itemReads.map((r) => r.method)).toEqual(["thread/items/list", supportedMethod, supportedMethod]);
+          expect(itemReads[2].params).toMatchObject({ cursor: "more" });
+          expect(itemReads[2].params).not.toHaveProperty("deferOutput");
+          expect(replay.messages.at(-1)?.text).toBe("done");
           expect(itemReads[1].params).not.toHaveProperty("deferOutput");
         }
       } finally {
@@ -7669,9 +7731,7 @@ describe("CodexAppServerClient", () => {
       if (scenario === "malformed") MockTransport.threadItemsReadResult = { data: null };
       if (scenario === "duplicate") MockTransport.threadItemsReadResult = { data: [exact, exact] };
       if (scenario === "legacy") {
-        for (const cursor of ["", "more"]) {
-          MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:${cursor}`, [{ code: -32601, message: "Method not found" }]);
-        }
+        MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:`, [{ code: -32601, message: "Method not found" }]);
       }
       MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
         data: items.slice(0, 2).map((item) => ({ turnId, item })), nextCursor: "more", backwardsCursor: null,
@@ -7689,7 +7749,7 @@ describe("CodexAppServerClient", () => {
         expect(requests.filter((request) => request.method === "thread/items/read").map((request) => request.params))
           .toEqual([{ threadId, turnId, itemIds: ["target"] }]);
         expect(requests.some((request) => ["thread/read", "thread/turns/list"].includes(request.method))).toBe(false);
-        expect(requests.filter((request) => request.method === "thread/items/list")).toHaveLength(scenario === "exact" ? 0 : 2);
+        expect(requests.filter((request) => request.method === "thread/items/list")).toHaveLength(scenario === "exact" ? 0 : scenario === "legacy" ? 1 : 2);
         expect(requests.filter((request) => request.method === "thread/turns/items/list")).toHaveLength(scenario === "legacy" ? 2 : 0);
       } finally { await client.close(); }
     },
