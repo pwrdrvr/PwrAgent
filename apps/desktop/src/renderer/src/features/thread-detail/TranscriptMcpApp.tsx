@@ -1,11 +1,21 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import type { ReadMcpAppRequest, ReadMcpAppResponse } from "@pwragent/shared/contracts/agent";
 import { mcpAppNetworkPolicy } from "@pwragent/shared/codex-mcp-app";
 import type { DesktopApi } from "../../lib/desktop-api";
 
-type AppApi = Pick<DesktopApi, "readMcpApp" | "callMcpAppTool">;
+type AppApi = Pick<DesktopApi, "readMcpApp" | "callMcpAppTool"> & {
+  readAppMetadata?: () => Promise<{ applicationVersion: string }>;
+};
+type OpenApp = ReadMcpAppResponse & { hostVersion: string };
 type AppOwner = Pick<ReadMcpAppRequest, "backend" | "threadId" | "federationTarget">;
-export const McpAppThread = createContext<{ owner: AppOwner; api?: AppApi } | undefined>(undefined);
+type AppThread = {
+  owner: AppOwner;
+  api?: AppApi;
+  peerCapabilities?: readonly FederationCapability[];
+  inspectionOnly?: boolean;
+};
+export const McpAppThread = createContext<AppThread | undefined>(undefined);
 
 function documentPolicy(network: ReadMcpAppResponse["network"]) {
   const resources = network?.resourceDomains.join(" ") ?? "";
@@ -26,11 +36,13 @@ export function TranscriptMcpApp(props: { turnId?: string; itemId: string; resou
   const context = useContext(McpAppThread);
   if (!context?.api?.readMcpApp || !props.turnId) return <p role="status">App unavailable. View the tool result below.</p>;
   const request = { ...context.owner, turnId: props.turnId, itemId: props.itemId };
-  return <AppDisclosure key={JSON.stringify([request, props.resourceUri])} api={context.api} request={request} />;
+  const canCallTools = !context.inspectionOnly && (request.federationTarget?.scope !== "remote"
+    || (context.peerCapabilities?.includes("thread_detail") === true && context.peerCapabilities.includes("turn_control")));
+  return <AppDisclosure key={JSON.stringify([request, props.resourceUri])} api={context.api} canCallTools={canCallTools} request={request} />;
 }
 
-function AppDisclosure({ api, request }: { api: AppApi; request: ReadMcpAppRequest }) {
-  const [app, setApp] = useState<ReadMcpAppResponse>();
+function AppDisclosure({ api, request, canCallTools }: { api: AppApi; request: ReadMcpAppRequest; canCallTools: boolean }) {
+  const [app, setApp] = useState<OpenApp>();
   const [error, setError] = useState("");
   const [networkGranted, setNetworkGranted] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -40,8 +52,9 @@ function AppDisclosure({ api, request }: { api: AppApi; request: ReadMcpAppReque
     setLoading(true);
     setError("");
     try {
-      const response = await api.readMcpApp!(request);
-      setApp({ ...response, network: mcpAppNetworkPolicy(response.network) });
+      const [response, metadata] = await Promise.all([api.readMcpApp!(request), api.readAppMetadata?.()]);
+      if (!metadata?.applicationVersion) throw new Error("The desktop app version is unavailable.");
+      setApp({ ...response, hostVersion: metadata.applicationVersion, network: mcpAppNetworkPolicy(response.network) });
     } catch (cause) {
       setError(message(cause));
     } finally {
@@ -63,18 +76,24 @@ function AppDisclosure({ api, request }: { api: AppApi; request: ReadMcpAppReque
       }}>Decline</button>
       <button type="button" className="button button--primary" onClick={() => setNetworkGranted(true)}>Allow for this view</button>
     </div>}
-    {app && (!app.network || networkGranted) && <McpAppFrame app={app} api={api} request={request} onFailure={reason => {
-      setApp(undefined);
-      setError(reason);
-    }} />}
+    {app && (!app.network || networkGranted) && <McpAppFrame
+      key={String(canCallTools)}
+      app={app}
+      callTool={canCallTools ? api.callMcpAppTool : undefined}
+      request={request}
+      onFailure={reason => {
+        setApp(undefined);
+        setError(reason);
+      }}
+    />}
   </section>;
 }
 
 type Approval = { id: string | number; tool: string; args: Record<string, unknown> };
 
 function McpAppFrame(props: {
-  app: ReadMcpAppResponse;
-  api: AppApi;
+  app: OpenApp;
+  callTool?: AppApi["callMcpAppTool"];
   request: ReadMcpAppRequest;
   onFailure: (reason: string) => void;
 }) {
@@ -107,10 +126,10 @@ function McpAppFrame(props: {
       pending = undefined;
       setApproval(undefined);
       if (!allow) return fail(id, -32000, "The operator declined this call.");
-      const { api, request } = current.current;
-      if (!api.callMcpAppTool) return fail(id, -32000, "App tool calls are unavailable.");
+      const { callTool, request } = current.current;
+      if (!callTool) return fail(id, -32000, "App tool calls are unavailable.");
       calling = true;
-      void api.callMcpAppTool({ ...request, binding: current.current.app.binding, tool, arguments: args }).then(
+      void callTool({ ...request, binding: current.current.app.binding, tool, arguments: args }).then(
         result => post({ id, result }),
         error => {
           fail(id, -32000, message(error));
@@ -121,7 +140,7 @@ function McpAppFrame(props: {
     function receive(event: MessageEvent) {
       if (event.source !== child || event.origin !== "null" || event.data?.jsonrpc !== "2.0") return;
       const { id, method, params } = event.data;
-      const { app, api } = current.current;
+      const { app, callTool } = current.current;
       if (id === undefined) {
         if (initialized && !ready && method === "ui/notifications/initialized") {
           ready = true;
@@ -136,8 +155,8 @@ function McpAppFrame(props: {
       if (typeof id !== "number" && typeof id !== "string") return;
       if (method === "ui/initialize" && !initialized) {
         initialized = true;
-        post({ id, result: { protocolVersion: "2026-01-26", hostInfo: { name: "PwrAgent", version: "1" },
-          hostCapabilities: { serverResources: {}, sandbox: { permissions: {}, csp: app.network ?? {} }, ...(api.callMcpAppTool ? { serverTools: {} } : {}) },
+        post({ id, result: { protocolVersion: "2026-01-26", hostInfo: { name: "PwrAgent", version: app.hostVersion },
+          hostCapabilities: { serverResources: {}, sandbox: { permissions: {}, csp: app.network ?? {} }, ...(callTool ? { serverTools: {} } : {}) },
           hostContext: { displayMode: "inline", platform: "desktop" },
         } });
       } else if (method === "ping") {
@@ -145,7 +164,7 @@ function McpAppFrame(props: {
       } else if (ready && method === "resources/read") {
         if (params?.uri !== app.resourceUri) return fail(id, -32000, "This view has access only to its own app document.");
         post({ id, result: { contents: [{ uri: app.resourceUri, mimeType: "text/html;profile=mcp-app", text: app.html }] } });
-      } else if (ready && method === "tools/call" && api.callMcpAppTool) {
+      } else if (ready && method === "tools/call" && callTool) {
         const args = params?.arguments ?? {};
         if (typeof params?.name !== "string" || !params.name.trim() || params.name.length > 256
           || typeof args !== "object" || Array.isArray(args)) return fail(id, -32602, "Invalid app tool call.");

@@ -25,16 +25,30 @@ it.each([
   await expect(readMcpAppRegistration(async () => ({ data }), "thread", item)).rejects.toThrow("unavailable");
 });
 
+it.each([[null, "new"], ["old", null], ["old", "new"]])(
+  "rejects a change in plugin ownership from %s to %s", async (original, replacement) => {
+    await expect(readMcpAppRegistration(async () => ({ data: [{ ...registration, pluginId: replacement }] }),
+      "thread", { ...item, pluginId: original })).rejects.toThrow("unavailable");
+  },
+);
+
+it("requests only the captured connector on every hosted inventory page", async () => {
+  const rpc = vi.fn().mockResolvedValueOnce({ data: [], nextCursor: "next" })
+    .mockResolvedValueOnce({ data: [registration], nextCursor: null });
+  await expect(readMcpAppRegistration(rpc, "thread", item)).resolves.toEqual(registration);
+  expect(rpc.mock.calls.map(([, params]) => params.connectorId)).toEqual(["charts", "charts"]);
+});
+
 it("binds hosted resource reads to the originating call and rejects missing grants", async () => {
   const uri = item.mcpAppResourceUri;
   const content = { uri, text: "<p>Chart</p>", mimeType: "text/html;profile=mcp-app" };
   const rpc = vi.fn().mockResolvedValueOnce({ contents: [content], originCallId: item.id })
     .mockResolvedValueOnce({ contents: [content], originCallId: null })
     .mockResolvedValueOnce({ contents: [{ ...content, _meta: { ui: { permissions: { camera: {} } } } }], originCallId: item.id });
-  await expect(readMcpAppDocument(rpc, "thread", item, uri)).resolves.toMatchObject({ html: content.text });
+  await expect(readMcpAppDocument(rpc, "thread", item, uri, registration)).resolves.toMatchObject({ html: content.text });
   expect(rpc).toHaveBeenCalledWith("mcpServer/resource/read", { threadId: "thread", server: item.server, environmentId: null, uri, originCallId: item.id });
-  await expect(readMcpAppDocument(rpc, "thread", item, uri)).rejects.toThrow("verify the app account");
-  await expect(readMcpAppDocument(rpc, "thread", item, uri)).rejects.toThrow("device permissions");
+  await expect(readMcpAppDocument(rpc, "thread", item, uri, registration)).rejects.toThrow("verify the app account");
+  await expect(readMcpAppDocument(rpc, "thread", item, uri, registration)).rejects.toThrow("device permissions");
 });
 
 it("calls only app-visible tools belonging to the same hosted connector and account", async () => {
@@ -43,7 +57,7 @@ it("calls only app-visible tools belonging to the same hosted connector and acco
     ? { originCallId, contents: [{ uri: item.mcpAppResourceUri, mimeType: "text/html;profile=mcp-app", text: "Chart" }] }
     : { content: [] });
   originCallId = item.id;
-  const app = await readMcpAppDocument(rpc, call.threadId, item, item.mcpAppResourceUri);
+  const app = await readMcpAppDocument(rpc, call.threadId, item, item.mcpAppResourceUri, registration);
   expect(app.result).toEqual({ content: [] });
   originCallId = null;
   const meta = { connector_id: "charts", link_id: "account", ui: { visibility: ["app"] } };
@@ -51,6 +65,8 @@ it("calls only app-visible tools belonging to the same hosted connector and acco
     ...registration, tools: { refresh: { name: "refresh", inputSchema: {}, _meta: metadata } },
   });
   await expect(callMcpAppTool(rpc, { ...call, binding: app.binding }, { ...item, environmentId: "moved" }, registration))
+    .rejects.toThrow("app changed");
+  await expect(callMcpAppTool(rpc, { ...call, binding: app.binding }, { ...item, pluginId: "new" }, { ...registration, pluginId: "new" }))
     .rejects.toThrow("app changed");
   await expect(invoke({ ...meta, connector_id: "other" })).rejects.toThrow("different app");
   await expect(invoke({ ...meta, link_id: "other" })).rejects.toThrow("account grant");

@@ -3997,11 +3997,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
-    return await this.rpc.request<ReadMcpAppResponse>({ method: FEDERATION_BACKEND_METHODS.readMcpApp, params: request });
+    return await this.rpc.request<ReadMcpAppResponse>({ method: FEDERATION_BACKEND_METHODS.readMcpApp, params: request, timeoutMs: null });
   }
 
   async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
-    return await this.rpc.request<unknown>({ method: FEDERATION_BACKEND_METHODS.callMcpAppTool, params: request });
+    return await this.rpc.request<unknown>({ method: FEDERATION_BACKEND_METHODS.callMcpAppTool, params: request, timeoutMs: null });
   }
 
   async listThreadMcpServers(

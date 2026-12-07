@@ -16728,28 +16728,30 @@ export class DesktopBackendRegistry {
 
   // MCP members the registry's importers use. ThreadMcpConnections owns the
   // state; each member delegates to it.
+  private async mcpAppResumeSettings(threadId: string, mode: ThreadExecutionMode) {
+    const overlay = await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId });
+    const cwd = this.resolveCodexTurnCwd(threadId, overlay);
+    const tokenMiser = this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled);
+    const [resolvedCwd, connections, agentTools] = await joinConcurrent([
+      cwd, this.prepareCodexMcpConnections(threadId, overlay, cwd),
+      overlay?.codexAgentToolsMcp ? this.buildCodexAgentToolsMcpConfigForThread(threadId, tokenMiser) : Promise.resolve(undefined),
+    ]);
+    return { ...executionModeSettings(mode), cwd: resolvedCwd, codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
+      config: mergeCodexThreadConfigs(connections, agentTools),
+    };
+  }
+
   async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
     return await this.withCodexThreadClient(request.threadId, async (client, mode) => {
       if (!client.readMcpApp) throw new Error("This owner does not support MCP apps.");
-      return await client.readMcpApp(request, async () => {
-        const overlay = await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId: request.threadId });
-        const cwd = this.resolveCodexTurnCwd(request.threadId, overlay);
-        const tokenMiser = this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled);
-        const [resolvedCwd, connections, agentTools] = await joinConcurrent([
-          cwd, this.prepareCodexMcpConnections(request.threadId, overlay, cwd),
-          overlay?.codexAgentToolsMcp ? this.buildCodexAgentToolsMcpConfigForThread(request.threadId, tokenMiser) : Promise.resolve(undefined),
-        ]);
-        return { ...executionModeSettings(mode), cwd: resolvedCwd, codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
-          config: mergeCodexThreadConfigs(connections, agentTools),
-        };
-      });
+      return await client.readMcpApp(request, () => this.mcpAppResumeSettings(request.threadId, mode));
     });
   }
 
   async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
-    return await this.withCodexThreadClient(request.threadId, async (client) => {
+    return await this.withCodexThreadClient(request.threadId, async (client, mode) => {
       if (!client.callMcpAppTool) throw new Error("This owner does not support MCP apps.");
-      return await client.callMcpAppTool(request);
+      return await client.callMcpAppTool(request, () => this.mcpAppResumeSettings(request.threadId, mode));
     });
   }
 

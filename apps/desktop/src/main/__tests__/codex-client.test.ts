@@ -12171,6 +12171,8 @@ describe("CodexAppServerClient", () => {
 
   it("reopens an MCP app with its saved registration and rechecks each tool grant", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const { JsonRpcConnection } = await import("@pwrdrvr/agent-transport");
+    const rpc = vi.spyOn(JsonRpcConnection.prototype, "request");
     const client = new CodexAppServerClient();
     const transport = MockTransport.instances.at(-1)!;
     const ref = { backend: "codex", threadId: "thread-1", turnId: "turn-1", itemId: "plot-1" } as const;
@@ -12200,12 +12202,20 @@ describe("CodexAppServerClient", () => {
       const app = await client.readMcpApp(ref, resume);
       expect(app).toMatchObject({ html: "<b>plot</b>", tool: "plot" });
       const call = { ...ref, binding: app.binding, tool: "update", arguments: { value: 1 } };
-      await expect(client.callMcpAppTool(call)).resolves.toEqual({ content: [] });
+      loaded = false;
+      await expect(client.callMcpAppTool(call, resume)).resolves.toEqual({ content: [] });
+      const deadlineFor = (name: string) => rpc.mock.calls.find(([method]) => method === name)?.[2];
+      expect(deadlineFor("mcpServerStatus/list")).toBe(120_000);
+      expect(deadlineFor("mcpServer/resource/read")).toBeGreaterThan(120_000);
+      expect(deadlineFor("mcpServer/tool/call")).toBeGreaterThan(60 * 60_000);
       visible = false;
-      await expect(client.callMcpAppTool(call)).rejects.toThrow("unavailable to the app");
+      loaded = false;
+      await expect(client.callMcpAppTool(call, resume)).rejects.toThrow("unavailable to the app");
       await expect(client.readMcpApp({ ...ref, turnId: "other-turn" }, resume)).rejects.toThrow("no MCP app");
-      expect(resume).toHaveBeenCalledOnce();
-      expect(calls.filter(x => x.method === "thread/resume").map(x => x.params)).toMatchObject([{ threadId: ref.threadId, config: { mcp_servers: { charts: { enabled: true } } } }]);
+      expect(resume).toHaveBeenCalledTimes(3);
+      expect(calls.filter(x => x.method === "thread/resume").map(x => x.params)).toMatchObject(
+        Array(3).fill({ threadId: ref.threadId, config: { mcp_servers: { charts: { enabled: true } } } }),
+      );
       expect(calls.filter(x => x.method === "mcpServer/resource/read").map(x => x.params)).toEqual([{
         threadId: ref.threadId, environmentId: item.environmentId, server: item.server, uri: item.mcpAppResourceUri,
       }]);
@@ -12214,6 +12224,7 @@ describe("CodexAppServerClient", () => {
       }]);
       expect(calls.filter(x => x.method === "mcpServerStatus/list").every(x => x.params.threadId === ref.threadId)).toBe(true);
     } finally {
+      rpc.mockRestore();
       await client.close();
     }
   });

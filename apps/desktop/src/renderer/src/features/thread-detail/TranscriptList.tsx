@@ -80,6 +80,7 @@ import {
   type WorkPhaseGroupToggleDescriptor,
 } from "./work-phase-group-expansion";
 import { capAtTurnAnswer } from "./turn-answer-placement";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
   pendingEntryLinkSource,
@@ -173,7 +174,7 @@ type TranscriptListProps = {
     | "openTranscriptPdf"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
-  > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;
+  > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "readAppMetadata" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -218,6 +219,8 @@ type TranscriptListProps = {
   runningTurnUsageText?: string;
   pagination?: AppServerThreadReplayPagination;
   parentThreadId?: string;
+  peerCapabilities?: readonly FederationCapability[];
+  inspectionOnly?: boolean;
   parentThreadBackend?: AppServerBackendKind;
   permissionTransitions?: ThreadPermissionTransition[];
   messagingBindingTransitions?: ThreadMessagingBindingTransition[];
@@ -509,10 +512,12 @@ export function TranscriptList(props: TranscriptListProps) {
   );
   const appThread = useMemo(() => props.parentThreadId && props.parentThreadBackend === "codex" ? {
     api: props.desktopApi,
+    peerCapabilities: props.peerCapabilities,
+    inspectionOnly: props.inspectionOnly,
     owner: { backend: "codex" as const, threadId: props.parentThreadId,
       ...(props.threadLinkSource ? { federationTarget: { scope: "remote" as const, instanceId: props.threadLinkSource.instanceId } } : {}),
     },
-  } : undefined, [props.desktopApi, props.parentThreadId, props.parentThreadBackend, props.threadLinkSource]);
+  } : undefined, [props.desktopApi, props.peerCapabilities, props.inspectionOnly, props.parentThreadId, props.parentThreadBackend, props.threadLinkSource]);
   const pendingAssistantPreview = usePendingMarkdownPreview(props.threadId, props.pendingAssistantMessage);
   const pendingPosition = usePendingMessagePosition(pendingAssistantPreview, props.parentThreadBackend, props.threadId);
   const skills = props.skills ?? EMPTY_SKILLS;

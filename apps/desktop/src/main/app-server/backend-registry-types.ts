@@ -102,7 +102,6 @@ import {
   type ControlActiveTurnResponse,
   type ForkThreadRequest,
   type ThreadStartupStageId,
-  type CallMcpAppToolRequest,
   type ListThreadMcpServersResponse,
   type CancelThreadPrAutoDispatchRequest,
   type SendThreadPrAutoDispatchNowRequest,
@@ -511,7 +510,7 @@ export type BackendClient = {
     fastMode?: boolean;
   }): Promise<{ threadId: string; turnId: string; itemId?: string }>;
   readMcpApp?: CodexAppServerClient["readMcpApp"];
-  callMcpAppTool?(request: CallMcpAppToolRequest): Promise<unknown>;
+  callMcpAppTool?: CodexAppServerClient["callMcpAppTool"];
   listMcpServers?(params: {
     threadId?: string;
     detail: ListThreadMcpServersResponse["detail"];

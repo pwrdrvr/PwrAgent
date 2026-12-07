@@ -293,6 +293,9 @@ const CODEX_APP_SERVER_EXITED_MID_TURN =
 // 30-second startup budgets. Full inventory also lists resources with a
 // 300-second request budget. Leave headroom for auth discovery and processing.
 // These are bounded defaults, not a ceiling on configurable/paginated MCP work.
+// Codex enforces each MCP server's configured tool timeout. The JSON-RPC
+// transport requires a timer, so give execution the longest Node supports.
+const MCP_TOOL_TRANSPORT_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_MCP_INVENTORY_TIMEOUT_MS = 120_000;
 const DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS = 420_000;
 const ARCHIVED_THREAD_METADATA_REFRESH_INTERVAL_MS = 60_000;
@@ -11777,7 +11780,7 @@ export class CodexAppServerClient {
 
   private async resolveMcpApp(
     request: ReadMcpAppRequest,
-    resume?: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
   ) {
     const { backend, threadId, turnId, itemId } = request;
     if (backend !== "codex" || ![threadId, turnId, itemId].every(id => typeof id === "string" && id.trim())) {
@@ -11788,44 +11791,53 @@ export class CodexAppServerClient {
       throw new Error("Update Codex to open apps with thread-scoped permissions.");
     }
     const timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-    const rpc = (method: string, params: object) => this.connection.request(method, params, timeoutMs);
-    let item: CodexThreadItem | undefined;
+    const rpc = (method: string, params: object) => {
+      let deadline = timeoutMs;
+      if (method === "mcpServerStatus/list") deadline = this.options.mcpInventoryTimeoutMs ?? DEFAULT_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/resource/read") deadline = DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/tool/call") deadline = MCP_TOOL_TRANSPORT_TIMEOUT_MS;
+      return this.connection.request(method, params, deadline);
+    };
+    const preflight = async () => {
+      let item: CodexThreadItem | undefined;
+      try {
+        const response = await rpc("thread/items/read", { threadId, turnId, itemIds: [itemId] } satisfies CodexThreadItemsReadParams) as CodexThreadItemsReadResponse;
+        const entry = response.data.length === 1 ? response.data[0] : undefined;
+        if (entry?.turnId === turnId && entry.item.id === itemId) item = entry.item;
+      } catch (error) {
+        if (!isMethodUnavailableError(error, "thread/items/read")) throw error;
+        const matches = await listCodexThreadItems({ client: this.connection, threadId, turnId, itemId, timeoutMs });
+        if (matches.length === 1) item = matches[0];
+      }
+      const app = resolveMcpAppItem(item);
+      const registration = await readMcpAppRegistration(rpc, threadId, app.item);
+      return { ...app, registration, rpc };
+    };
     try {
-      const response = await rpc("thread/items/read", { threadId, turnId, itemIds: [itemId] } satisfies CodexThreadItemsReadParams) as CodexThreadItemsReadResponse;
-      const entry = response.data.length === 1 ? response.data[0] : undefined;
-      if (entry?.turnId === turnId && entry.item.id === itemId) item = entry.item;
+      return await preflight();
     } catch (error) {
-      if (!isMethodUnavailableError(error, "thread/items/read")) throw error;
-      const matches = await listCodexThreadItems({ client: this.connection, threadId, turnId, itemId, timeoutMs });
-      if (matches.length === 1) item = matches[0];
-    }
-    const app = resolveMcpAppItem(item);
-    const inventory = () => readMcpAppRegistration(rpc, threadId, app.item);
-    let registration;
-    try {
-      registration = await inventory();
-    } catch (error) {
-      if (!resume || !isThreadNotFoundError(error)) throw error;
-      // Reload the saved thread only on a read. A tool invocation is never retried.
+      if (!isThreadNotFoundError(error)) throw error;
       await requestWithFallbacks({
         client: this.createThreadOperationConnection(), methods: ["thread/resume"],
         payloads: buildThreadResumePayloads({ ...await resume(), threadId }, this.getProtocolCompatibility()), timeoutMs,
       });
-      registration = await inventory();
+      return await preflight();
     }
-    return { ...app, registration, rpc };
   }
 
   async readMcpApp(
     request: ReadMcpAppRequest,
     resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
   ) {
-    const { item, uri, rpc } = await this.resolveMcpApp(request, resume);
-    return await readMcpAppDocument(rpc, request.threadId, item, uri);
+    const { item, uri, registration, rpc } = await this.resolveMcpApp(request, resume);
+    return await readMcpAppDocument(rpc, request.threadId, item, uri, registration);
   }
 
-  async callMcpAppTool(request: CallMcpAppToolRequest) {
-    const { item, registration, rpc } = await this.resolveMcpApp(request);
+  async callMcpAppTool(
+    request: CallMcpAppToolRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { item, registration, rpc } = await this.resolveMcpApp(request, resume);
     return await callMcpAppTool(rpc, request, item, registration);
   }
 

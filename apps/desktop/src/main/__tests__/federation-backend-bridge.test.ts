@@ -129,6 +129,7 @@ describe("federation backend bridge", () => {
     const readMcpApp = vi.fn(async () => ({ html: "<p>Forecast</p>" }));
     const callMcpAppTool = vi.fn(async () => ({ content: [] }));
     registerFederationBackendHandlers({ router, backend: { readMcpApp, callMcpAppTool } as unknown as FederationBackendOperations });
+    const requests = vi.spyOn(rpc, "request");
     const client = new FederationRemoteBackendClient(rpc);
     const ref = { backend: "codex", threadId: "thread", turnId: "turn", itemId: "plot" } as const;
     const call = { ...ref, binding: "weather-binding", tool: "forecast", arguments: {} };
@@ -144,6 +145,8 @@ describe("federation backend bridge", () => {
     await expect(client.callMcpAppTool(call)).resolves.toEqual({ content: [] });
     expect(readMcpApp).toHaveBeenCalledExactlyOnceWith(ref);
     expect(callMcpAppTool).toHaveBeenCalledExactlyOnceWith(call);
+    // The owner budgets discovery and execution, including a cold resume.
+    expect(requests.mock.calls.every(([params]) => params.timeoutMs === null)).toBe(true);
   });
 
   it("keeps a hover lookup off the legacy selected-detail route", async () => {
