@@ -7883,6 +7883,7 @@ export class DesktopBackendRegistry {
     promptPlaceholderTitle?: true;
     acpRuntime?: BackendAcpSessionRuntimeState;
     reasoningEffort?: string;
+    shellEnvironment?: Record<string, string>;
     mcpRegistration?: AcpMcpRegistrationSource;
     hidden?: boolean;
     managedReview?: boolean;
@@ -7895,111 +7896,121 @@ export class DesktopBackendRegistry {
     if (params.executionMode === "auto" && params.backend !== "acp:grok") {
       throw new Error("Auto access is supported only by Codex and Grok Build.");
     }
-    using lease = await this.acpBackend.acquireClientForNewSession(
+    const lease = await this.acpBackend.acquireClientForNewSession(
       params.backend,
       params.executionMode,
       params.cwd,
+      params.shellEnvironment,
     );
-    const { client } = lease;
-    const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
-      params.backend,
-    )
-      ? "default"
-      : params.executionMode;
-    const effectiveAcpRuntime =
-      params.backend === "acp:antigravity" && params.executionMode === "full-access"
-        ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
-        : params.acpRuntime;
-    const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
-      cwd: params.cwd,
-      executionMode: initialExecutionMode,
-      ...(params.title !== undefined ? { title: params.title } : {}),
-      ...(params.titleSource !== undefined ? { titleSource: params.titleSource } : {}),
-      ...(params.promptPlaceholderTitle ? { promptPlaceholderTitle: true } : {}),
-      acpRuntime: effectiveAcpRuntime,
-      additionalMcpRegistration: params.mcpRegistration,
-      ...(params.hidden ? { hidden: true } : {}),
-      ...(params.managedReview ? { managedReview: true } : {}),
-      ...(params.taskMonitor ? { taskMonitor: true } : {}),
-    }));
-    lease.bindSession(session.sessionId);
-    const extractRequestedAcpModel = (): string | undefined => {
-      const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
-      const modelOptionId = findAcpModelConfigOption(capabilities)?.id;
-      return effectiveAcpRuntime?.currentModelId
-        ?? (modelOptionId ? effectiveAcpRuntime?.configValues?.[modelOptionId] : undefined)
-        ?? effectiveAcpRuntime?.configValues?.model;
-    };
-    const cleanupFailedStartSession = async (): Promise<void> => {
-      const deleted = await client.deleteSession?.(session.sessionId).catch(() => false);
-      if (!deleted) {
-        await client.closeSessionForArchive?.(session.sessionId).catch(() => undefined);
-      }
-      this.acpBackend.discardFailedSession(params.backend, session.sessionId);
-    };
+    let succeeded = false;
     try {
-      const requestedModel = extractRequestedAcpModel();
-      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
-      if (
-        requestedModel
-        && liveModels.length > 0
-        && !liveModels.some((model) => model.id === requestedModel)
-      ) {
-        throw new Error(formatUnavailableModelMessage({
-          backend: params.backend,
-          model: requestedModel,
-          availableModels: liveModels.map((model) => model.id),
-        }));
-      }
-      if (
-        this.usesSlashControlledAcpExecutionModes(params.backend) &&
-        params.executionMode !== "default"
-      ) {
-        await this.applyAcpThreadExecutionMode({
-          backend: params.backend,
-          threadId: session.sessionId,
-          executionMode: params.executionMode,
-        });
-      }
-      await this.applyAcpRuntimeSelection(
+      const { client } = lease;
+      const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
         params.backend,
-        client,
-        session.sessionId,
-        effectiveAcpRuntime,
-        params.reasoningEffort,
-      );
-    } catch (error) {
-      await cleanupFailedStartSession();
-      const requestedModel = extractRequestedAcpModel();
-      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
-      if (
-        requestedModel
-        && liveModels.length > 0
-        && !liveModels.some((model) => model.id === requestedModel)
-      ) {
-        const message = formatUnavailableModelMessage({
-          backend: params.backend,
-          model: requestedModel,
-          availableModels: liveModels.map((model) => model.id),
-        });
-        if (error instanceof Error && error.message === message) {
-          throw error;
+      )
+        ? "default"
+        : params.executionMode;
+      const effectiveAcpRuntime =
+        params.backend === "acp:antigravity" && params.executionMode === "full-access"
+          ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
+          : params.acpRuntime;
+      const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
+        cwd: params.cwd,
+        executionMode: initialExecutionMode,
+        ...(params.title !== undefined ? { title: params.title } : {}),
+        ...(params.titleSource !== undefined ? { titleSource: params.titleSource } : {}),
+        ...(params.promptPlaceholderTitle ? { promptPlaceholderTitle: true } : {}),
+        acpRuntime: effectiveAcpRuntime,
+        additionalMcpRegistration: params.mcpRegistration,
+        ...(params.hidden ? { hidden: true } : {}),
+        ...(params.managedReview ? { managedReview: true } : {}),
+        ...(params.taskMonitor ? { taskMonitor: true } : {}),
+      }));
+      lease.bindSession(session.sessionId);
+      const extractRequestedAcpModel = (): string | undefined => {
+        const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+        const modelOptionId = findAcpModelConfigOption(capabilities)?.id;
+        return effectiveAcpRuntime?.currentModelId
+          ?? (modelOptionId ? effectiveAcpRuntime?.configValues?.[modelOptionId] : undefined)
+          ?? effectiveAcpRuntime?.configValues?.model;
+      };
+      const cleanupFailedStartSession = async (): Promise<void> => {
+        const deleted = await client.deleteSession?.(session.sessionId).catch(() => false);
+        if (!deleted) {
+          await client.closeSessionForArchive?.(session.sessionId).catch(() => undefined);
         }
-        throw new Error(message, { cause: error });
+        this.acpBackend.discardFailedSession(params.backend, session.sessionId);
+      };
+      try {
+        const requestedModel = extractRequestedAcpModel();
+        const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+        if (
+          requestedModel
+          && liveModels.length > 0
+          && !liveModels.some((model) => model.id === requestedModel)
+        ) {
+          throw new Error(formatUnavailableModelMessage({
+            backend: params.backend,
+            model: requestedModel,
+            availableModels: liveModels.map((model) => model.id),
+          }));
+        }
+        if (
+          this.usesSlashControlledAcpExecutionModes(params.backend) &&
+          params.executionMode !== "default"
+        ) {
+          await this.applyAcpThreadExecutionMode({
+            backend: params.backend,
+            threadId: session.sessionId,
+            executionMode: params.executionMode,
+          });
+        }
+        await this.applyAcpRuntimeSelection(
+          params.backend,
+          client,
+          session.sessionId,
+          effectiveAcpRuntime,
+          params.reasoningEffort,
+        );
+      } catch (error) {
+        await cleanupFailedStartSession();
+        const requestedModel = extractRequestedAcpModel();
+        const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+        if (
+          requestedModel
+          && liveModels.length > 0
+          && !liveModels.some((model) => model.id === requestedModel)
+        ) {
+          const message = formatUnavailableModelMessage({
+            backend: params.backend,
+            model: requestedModel,
+            availableModels: liveModels.map((model) => model.id),
+          });
+          if (error instanceof Error && error.message === message) {
+            throw error;
+          }
+          throw new Error(message, { cause: error });
+        }
+        throw error;
       }
-      throw error;
+      succeeded = true;
+      return {
+        threadId: session.sessionId,
+        executionMode: this.recordStartedAcpExecutionMode(
+          params.backend,
+          session.sessionId,
+          params.executionMode,
+        ),
+        ...(client.sessionSupportsManagedReviewLedger?.(session.sessionId)
+          ? { managedReviewLedgerAvailable: true }
+          : {}),
+      };
+    } finally {
+      lease[Symbol.dispose]();
+      if (!succeeded) {
+        await lease.releaseUnused?.().catch(() => undefined);
+      }
     }
-    return {
-      threadId: session.sessionId,
-      executionMode: this.recordStartedAcpExecutionMode(
-        params.backend,
-        session.sessionId,
-        params.executionMode,
-      ),
-      ...(client.sessionSupportsManagedReviewLedger?.(session.sessionId)
-        ? { managedReviewLedgerAvailable: true }
-        : {}),
-    };
   }
 
   /**
@@ -11364,6 +11375,10 @@ export class DesktopBackendRegistry {
       providers: {
         claude: async () => await this.claudeBackend.startThread({ cwd: cwd!, executionMode: effectiveExecutionMode, model: modelSettings.model, linkedDirectories: resolvedLinkedDirectories }),
         acp: async () => {
+          const shellEnvironment = setupVariablesForAgent(
+            codexEnvironmentRuntime,
+            this.resolvePassSetupVariablesToAgentsFn(),
+          );
           const started = await this.startAcpSession({
             backend: backend as AcpBackendId,
             cwd,
@@ -11377,6 +11392,7 @@ export class DesktopBackendRegistry {
               : {}),
             acpRuntime,
             reasoningEffort: modelSettings.reasoningEffort,
+            ...(shellEnvironment ? { shellEnvironment } : {}),
             mcpRegistration: acpMcpRegistration,
           });
           // Less than asked when the session lacked the native Yolo.
