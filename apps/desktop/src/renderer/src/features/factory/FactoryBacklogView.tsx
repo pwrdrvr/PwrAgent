@@ -195,6 +195,84 @@ function formatPipelineStage(issue: FactoryDeliveryLoopIssueInput): string {
   }
 }
 
+function formatActiveTrackerSummary(
+  snapshot: FactoryDeliveryLoopSnapshot,
+  activeTeamKey: string,
+): string {
+  const enabled = snapshot.config.enabledTrackers
+    ? new Set(snapshot.config.enabledTrackers)
+    : undefined;
+  const available = snapshot.availableTrackers;
+  const githubAvailable = available?.github ?? snapshot.githubConnected ?? false;
+  const linearAvailable = available?.linear ?? snapshot.linearConnected;
+  const parts: string[] = [];
+  if (!enabled || enabled.has("local")) {
+    parts.push("Local to-dos");
+  }
+  if (githubAvailable && (!enabled || enabled.has("github"))) {
+    parts.push(snapshot.config.redMainEnabled ? "GitHub Issues & red main" : "GitHub Issues");
+  }
+  if (linearAvailable && (!enabled || enabled.has("linear"))) {
+    parts.push(activeTeamKey ? `Linear (${activeTeamKey})` : "Linear");
+  }
+  if (parts.length === 0) return "Local to-dos";
+  if (parts.length === 1) return parts[0]!;
+  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+  return `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+}
+
+function formatIssueBacklogDetails(
+  issue: FactoryDeliveryLoopIssueInput,
+  loopProjectLabel: string | undefined,
+  firstBlocker: { key: string } | undefined,
+): { ready: boolean; dependencyLabel: string; stopLine: string } {
+  if (issue.state === "input_required") {
+    return {
+      ready: false,
+      dependencyLabel: "Input required",
+      stopLine: issue.lastDisposition?.question
+        ? `Paused · ${issue.lastDisposition.question}`
+        : "Paused · Needs operator reply before dispatch",
+    };
+  }
+  if (issue.state === "requires_human") {
+    return {
+      ready: false,
+      dependencyLabel: "Needs human",
+      stopLine: issue.intakeTriage?.reason
+        ?? issue.lastDisposition?.summary
+        ?? "Escalated · Waiting for human review",
+    };
+  }
+  if (issue.state === "deferred") {
+    return {
+      ready: false,
+      dependencyLabel: "Deferred",
+      stopLine: issue.lastDisposition?.resumeCondition
+        ? `Deferred · ${issue.lastDisposition.resumeCondition}`
+        : "Deferred · Preserved until resumed",
+    };
+  }
+  if (issue.state === "waiting_on_subtasks") {
+    return {
+      ready: false,
+      dependencyLabel: firstBlocker ? `Waiting on ${firstBlocker.key}` : "Waiting on subtasks",
+      stopLine: "Parent work item · Resumes automatically when subtasks settle",
+    };
+  }
+  const dagBlocked = issue.dagBlocked === true;
+  const ready = !dagBlocked && !firstBlocker;
+  const dependencyLabel = dagBlocked
+    ? (issue.dagBlockedReason ?? (issue.dagBlockerKeys?.[0] ? `Waiting on ${issue.dagBlockerKeys[0]}` : "Blocked"))
+    : firstBlocker
+      ? `Waiting on ${firstBlocker.key}`
+      : "Ready";
+  const stopLine = issue.kind === "red_main"
+    ? `Red main (${issue.redMain?.branch ?? "main"}) · Isolated fix worktree · Stops at Human Review`
+    : `New worktree · ${loopProjectLabel ?? "Project"} · Stops at Human Review`;
+  return { ready, dependencyLabel, stopLine };
+}
+
 function isIssueInDeliveryPipeline(issue: FactoryDeliveryLoopIssueInput): boolean {
   if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") return false;
   if (issue.liveTask?.status === "running") return true;
@@ -389,7 +467,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             continue;
           }
           const isLocal = issue.source === "local_todo" || issue.source === "local_brief";
-          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key));
+          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key) || issue.kind === "red_main");
           const origin: "todo" | "linear" | "github" = isLocal ? "todo" : isGithub ? "github" : "linear";
           const firstBlocker = issue.blockedBy?.find((blocker) => {
             const effectiveState = issueStateById.get(blocker.id)
@@ -397,29 +475,32 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               ?? blocker.state;
             return !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(effectiveState);
           });
-          const dagBlocked = issue.dagBlocked === true;
-          const ready = !dagBlocked && !firstBlocker;
-          const dependencyLabel = dagBlocked
-            ? (issue.dagBlockedReason ?? (issue.dagBlockerKeys?.[0] ? `Waiting on ${issue.dagBlockerKeys[0]}` : "Blocked"))
-            : firstBlocker
-              ? `Waiting on ${firstBlocker.key}`
-              : "Ready";
+          const { ready, dependencyLabel, stopLine } = formatIssueBacklogDetails(
+            issue,
+            loopProjectLabel,
+            firstBlocker,
+          );
+          const originLabel = isLocal
+            ? `Local ${issue.key}`
+            : isGithub
+              ? (issue.kind === "red_main"
+                ? `GitHub CI · ${issue.redMain?.workflowName ?? issue.key}`
+                : `Issue ${issue.key}`)
+              : `Linear ${issue.key}`;
+          const externalUrl = issue.externalUrl ?? issue.redMain?.url;
           list.push({
             id: `loop:${issue.id}`,
             origin,
-            originLabel: isLocal
-              ? `Local ${issue.key}`
-              : isGithub
-                ? `Issue ${issue.key}`
-                : `Linear ${issue.key}`,
+            originLabel,
             projectKey: deliveryLoopSnapshot.projectKey,
             projectLabel: loopProjectLabel,
             title: issue.title,
             ageMs: issue.updatedAt,
             ready,
             dependencyLabel,
-            stopLine: `New worktree · ${loopProjectLabel ?? "Project"} · Stops at Human Review`,
+            stopLine,
             issue,
+            ...(externalUrl ? { externalUrl } : {}),
           });
         }
       }
@@ -555,7 +636,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const handleToggleEnrolled = () => {
     if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
     if (!loopEnrolled) {
-      const normalizedTeam = (linearTeamOptions.length > 0 ? activeTeamKey : teamInput).trim().toUpperCase();
+      const normalizedTeam = deliveryLoopSnapshot.linearConnected
+        ? (linearTeamOptions.length > 0 ? activeTeamKey : teamInput).trim().toUpperCase()
+        : "";
       void onDeliveryLoopCommand({
         action: "enroll",
         projectKey: deliveryLoopSnapshot.projectKey,
@@ -604,80 +687,74 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               {deliveryLoopProject ? <span className="factory-loop-card__proj"> · {deliveryLoopProject.label}</span> : null}
             </h3>
             {deliveryLoopSnapshot.linearConnected ? (
-              <>
-                {linearTeamOptions.length > 0 ? (
-                  <Select
-                    className="factory-loop-card__team"
-                    aria-label="Linear team"
-                    value={activeTeamKey}
-                    options={linearTeamOptions}
-                    disabled={deliveryLoopBusy}
-                    onChange={handleTeamChange}
-                  />
-                ) : (
-                  <input
-                    type="text"
-                    className="factory-loop-card__team-input factory-mono"
-                    aria-label="Linear team"
-                    placeholder="Linear team key"
-                    value={teamInput}
-                    disabled={deliveryLoopBusy}
-                    onChange={(event) => setTeamInput(event.target.value)}
-                    onBlur={() => handleTeamChange(teamInput)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        handleTeamChange(teamInput);
-                      }
-                    }}
-                  />
-                )}
-                <div className="factory-loop-card__enroll">
-                  <button
-                    type="button"
-                    className="factory-switch"
-                    role="switch"
-                    aria-checked={loopEnrolled}
-                    aria-label="Enrolled"
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                    onClick={handleToggleEnrolled}
-                  />
-                  <span>Enrolled</span>
-                </div>
-                <div className="factory-loop-card__wip">
-                  <span className="factory-loop-card__wip-lbl">WIP cap</span>
-                  <div className="factory-stepper" role="group" aria-label="WIP cap">
-                    <button
-                      type="button"
-                      aria-label="Lower WIP cap"
-                      disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
-                      onClick={() => handleStepWip(-1)}
-                    >
-                      −
-                    </button>
-                    <span className="factory-num" aria-live="polite">{wipCap}</span>
-                    <button
-                      type="button"
-                      aria-label="Raise WIP cap"
-                      disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 9}
-                      onClick={() => handleStepWip(1)}
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
-                <span className="factory-loop-card__pipe-count factory-num">
-                  {pipelineIssues.length} of {wipCap} in pipeline
-                </span>
-              </>
+              linearTeamOptions.length > 0 ? (
+                <Select
+                  className="factory-loop-card__team"
+                  aria-label="Linear team"
+                  value={activeTeamKey}
+                  options={linearTeamOptions}
+                  disabled={deliveryLoopBusy}
+                  onChange={handleTeamChange}
+                />
+              ) : (
+                <input
+                  type="text"
+                  className="factory-loop-card__team-input factory-mono"
+                  aria-label="Linear team"
+                  placeholder="Linear team key"
+                  value={teamInput}
+                  disabled={deliveryLoopBusy}
+                  onChange={(event) => setTeamInput(event.target.value)}
+                  onBlur={() => handleTeamChange(teamInput)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      handleTeamChange(teamInput);
+                    }
+                  }}
+                />
+              )
             ) : null}
+            <div className="factory-loop-card__enroll">
+              <button
+                type="button"
+                className="factory-switch"
+                role="switch"
+                aria-checked={loopEnrolled}
+                aria-label="Enrolled"
+                disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                onClick={handleToggleEnrolled}
+              />
+              <span>Enrolled</span>
+            </div>
+            <div className="factory-loop-card__wip">
+              <span className="factory-loop-card__wip-lbl">WIP cap</span>
+              <div className="factory-stepper" role="group" aria-label="WIP cap">
+                <button
+                  type="button"
+                  aria-label="Lower WIP cap"
+                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
+                  onClick={() => handleStepWip(-1)}
+                >
+                  −
+                </button>
+                <span className="factory-num" aria-live="polite">{wipCap}</span>
+                <button
+                  type="button"
+                  aria-label="Raise WIP cap"
+                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 9}
+                  onClick={() => handleStepWip(1)}
+                >
+                  +
+                </button>
+              </div>
+            </div>
+            <span className="factory-loop-card__pipe-count factory-num">
+              {pipelineIssues.length} of {wipCap} in pipeline
+            </span>
           </div>
 
-          {!deliveryLoopSnapshot.linearConnected ? (
-            <p className="factory-loop-card__empty">
-              Linear isn&apos;t connected for {deliveryLoopProject?.label ?? "this project"}. Connect Linear in Settings to enroll a Delivery loop.
-            </p>
-          ) : loopEnrolled ? (
+          {loopEnrolled ? (
             pipelineIssues.length > 0 ? (
               <div className="factory-loop-pipe" role="list">
                 {pipelineIssues.map((issue) => (
@@ -714,12 +791,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               </div>
             ) : (
               <p className="factory-loop-card__empty">
-                Enrolled and watching Linear team <code>{activeTeamKey}</code> for released issues.
+                Enrolled · watching {formatActiveTrackerSummary(deliveryLoopSnapshot, activeTeamKey)} for ready work.
               </p>
             )
           ) : (
             <p className="factory-loop-card__empty">
-              Not enrolled. Linear issues stay in Linear until you dispatch them below.
+              Not enrolled. Toggle Enrolled to watch {formatActiveTrackerSummary(deliveryLoopSnapshot, activeTeamKey)}, or dispatch items below.
             </p>
           )}
         </section>
@@ -766,9 +843,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               dispatchedIds[row.id]
               || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
             );
-            const nextInLoop = !dispatched && wipFull && row.origin === "linear" && row.ready;
+            const nextInLoop = !dispatched && wipFull && Boolean(row.issue) && row.ready;
             const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
-            const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : undefined;
+            const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
             return (
               <div key={row.id} className="factory-brow" role="listitem">
                 <div className="factory-brow__main">
@@ -855,7 +932,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     onOpenThread={sourceThreadUrl ? () => onOpenThread(sourceThreadUrl) : undefined}
                     onOpenExternal={row.externalUrl ? () => openExternalUrl(row.externalUrl!) : undefined}
                   />
-                  {!row.todo && !row.externalUrl ? <span className="factory-brow__menu-spacer" aria-hidden="true" /> : null}
+                  {!row.todo && !row.externalUrl && !sourceThreadUrl ? <span className="factory-brow__menu-spacer" aria-hidden="true" /> : null}
                 </div>
               </div>
             );

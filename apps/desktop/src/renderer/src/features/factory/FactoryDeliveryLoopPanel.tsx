@@ -304,6 +304,7 @@ export function useFactoryDeliveryLoop(options: {
   projectKey?: string;
   linearTeamKey?: string;
   refreshNonce: number;
+  refreshOnSync?: boolean;
 }): {
   snapshot?: FactoryDeliveryLoopSnapshot;
   busy: boolean;
@@ -311,7 +312,7 @@ export function useFactoryDeliveryLoop(options: {
   runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<boolean>;
   runCommandResult: (cmd: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopCommandOutcome>;
 } {
-  const { command, projectKey, linearTeamKey, refreshNonce } = options;
+  const { command, projectKey, linearTeamKey, refreshNonce, refreshOnSync } = options;
   const [snapshot, setSnapshot] = useState<FactoryDeliveryLoopSnapshot>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -330,6 +331,7 @@ export function useFactoryDeliveryLoop(options: {
       action: "snapshot",
       projectKey: requestedKey,
       ...(linearTeamKey ? { linearTeamKey } : {}),
+      ...(refreshOnSync ? { refresh: true } : {}),
     }).then(
       (result) => {
         if (!active || activeKeyRef.current !== requestedKey) return;
@@ -342,7 +344,7 @@ export function useFactoryDeliveryLoop(options: {
       },
     );
     return () => { active = false; };
-  }, [command, projectKey, linearTeamKey, refreshNonce]);
+  }, [command, projectKey, linearTeamKey, refreshNonce, refreshOnSync]);
 
   const runCommandResult = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopCommandOutcome> => {
     if (!command || !projectKey) return { ok: false, error: "Delivery loop is not available for this project." };

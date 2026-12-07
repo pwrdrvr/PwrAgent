@@ -13,6 +13,7 @@ import {
   type FactoryDeliveryLoopLiveTask,
   type FactoryDeliveryLoopPreflightStatus,
   type FactoryDeliveryLoopPullRequest,
+  type FactoryDeliveryLoopRedMainMetadata,
   type FactoryDeliveryLoopReview,
   type FactoryDeliveryLoopReviewThread,
   type FactoryDeliveryLoopState,
@@ -466,6 +467,9 @@ export interface HydratedGithubWorkItem {
   key: string;
   title: string;
   description?: string;
+  kind?: "issue" | "red_main";
+  externalUrl?: string;
+  redMain?: FactoryDeliveryLoopRedMainMetadata;
   /** Initial state if not yet tracked, or terminal state override when closed externally. */
   state: FactoryDeliveryLoopState;
   /** When true, overrides persisted state (e.g. GitHub issue closed). */
@@ -872,6 +876,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       title: linear.title,
       ...(linear.description ? { description: linear.description } : {}),
       ...(prev?.source ? { source: prev.source } : {}),
+      ...(linear.url ? { externalUrl: linear.url } : prev?.externalUrl ? { externalUrl: prev.externalUrl } : {}),
       state: resolvedState,
       labels: linear.labels,
       ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
@@ -1072,6 +1077,9 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       title: gh.title,
       ...(gh.description ? { description: gh.description } : {}),
       source: "github",
+      ...(gh.kind ? { kind: gh.kind } : prev?.kind ? { kind: prev.kind } : {}),
+      ...(gh.externalUrl ? { externalUrl: gh.externalUrl } : prev?.externalUrl ? { externalUrl: prev.externalUrl } : {}),
+      ...(gh.redMain ? { redMain: gh.redMain } : prev?.redMain ? { redMain: prev.redMain } : {}),
       state: resolvedState,
       labels: gh.labels,
       ...(prev?.branchName ? { branchName: prev.branchName } : {}),

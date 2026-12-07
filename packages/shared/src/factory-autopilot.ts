@@ -100,6 +100,14 @@ export interface FactoryRepoWorkflowDocument {
 
 export interface FactoryLocalProjectPolicy {
   autopilotMode?: "off" | "observe" | "semi_auto";
+  /** Profile-local daily spend ceiling in USD; repo .pwragent/FACTORY.md can never raise this. */
+  dailySpendUsd?: number;
+  /** Profile-local max concurrent runs ceiling; repo .pwragent/FACTORY.md can never raise this. */
+  maxConcurrentRuns?: number;
+  /** Profile-local tracker selection override. */
+  enabledTrackers?: Array<"local" | "github" | "linear">;
+  /** Profile-local standing merge authority toggle; repo .pwragent/FACTORY.md can never grant this. */
+  standingMergeAuthority?: boolean;
   reviewPolicy?: Partial<FactoryPolicy["review"]> & {
     /** Human approval seats by assessed risk band. A scalar applies to all bands. */
     requiredReviewers?: FactorySeatCount | Partial<Record<FactoryRiskBand, FactorySeatCount>>;
@@ -130,6 +138,10 @@ export interface FactoryPolicy {
     linearTeam?: string;
     label: string;
     redMain: boolean;
+    /** Optional repo-declared tracker sources (e.g. ["github", "local"]). */
+    trackers?: Array<"local" | "github" | "linear">;
+    /** Optional additional GitHub issue filter labels. */
+    githubLabels?: string[];
   };
   triage: {
     specNeededThreshold: number;

@@ -803,4 +803,176 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(within(rows[0]!).getByText("Ready")).toBeVisible();
     expect(within(rows[0]!).queryByText(/Waiting on/)).toBeNull();
   });
+
+  it("renders unified All | To-dos | Linear | GitHub tabs with live GitHub Issues, red-main CI, blocker badges, stop conditions, and non-Linear enrollment", async () => {
+    const onCommand = vi.fn(async (cmd) => ({
+      ok: true as const,
+      snapshot: {
+        projectKey: pwrAgntProject.key,
+        linearConnected: false,
+        githubConnected: true,
+        availableTrackers: { local: true, github: true, linear: false },
+        liveExecutionAvailable: true,
+        config: {
+          ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+          enrolled: cmd.action === "enroll",
+          mode: "live" as const,
+          redMainEnabled: true,
+        },
+        issues: [
+          {
+            id: "github:issue:org/repo#42",
+            key: "#42",
+            title: "Fix GitHub webhook timeout",
+            source: "github" as const,
+            kind: "issue" as const,
+            externalUrl: "https://github.com/org/repo/issues/42",
+            state: "in_progress" as const,
+            labels: ["factory"],
+            updatedAt: NOW,
+            blockedBy: [],
+            preflightStatus: "skipped" as const,
+            attempts: createEmptyDeliveryLoopAttempts(),
+          },
+        ],
+      },
+    }));
+
+    render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[
+          {
+            id: "todo-local-1",
+            backend: "codex",
+            threadId: "t-1",
+            kind: "handoff",
+            title: "Local to-do refactor",
+            status: "open",
+            createdAt: NOW - 10_000,
+            updatedAt: NOW - 10_000,
+            sourceProject: { key: pwrAgntProject.key, label: pwrAgntProject.label, path: pwrAgntProject.path },
+            items: [],
+            action: { type: "start_thread", prompt: "Refactor module", workMode: "worktree" },
+          },
+        ]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={{
+          projectKey: pwrAgntProject.key,
+          linearConnected: false,
+          githubConnected: true,
+          availableTrackers: { local: true, github: true, linear: false },
+          liveExecutionAvailable: true,
+          config: {
+            ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+            enrolled: false,
+            mode: "live",
+            redMainEnabled: true,
+          },
+          issues: [
+            {
+              id: "github:issue:org/repo#42",
+              key: "#42",
+              title: "Fix GitHub webhook timeout",
+              source: "github",
+              kind: "issue",
+              externalUrl: "https://github.com/org/repo/issues/42",
+              state: "todo",
+              labels: ["factory"],
+              updatedAt: NOW - 5_000,
+              blockedBy: [],
+              preflightStatus: "skipped",
+              attempts: createEmptyDeliveryLoopAttempts(),
+            },
+            {
+              id: "github:red-main:org/repo:desktop-ci",
+              key: "CI-99",
+              title: "Red main: desktop-ci on main",
+              source: "github",
+              kind: "red_main",
+              externalUrl: "https://github.com/org/repo/actions/runs/99",
+              redMain: {
+                repository: "org/repo",
+                workflowName: "desktop-ci",
+                branch: "main",
+                runId: "99",
+                headSha: "deadbeef1234",
+                url: "https://github.com/org/repo/actions/runs/99",
+              },
+              state: "todo",
+              labels: ["red-main"],
+              updatedAt: NOW - 4_000,
+              blockedBy: [],
+              preflightStatus: "skipped",
+              attempts: createEmptyDeliveryLoopAttempts(),
+            },
+            {
+              id: "github:issue:org/repo#43",
+              key: "#43",
+              title: "Blocked GitHub issue needing input",
+              source: "github",
+              kind: "issue",
+              externalUrl: "https://github.com/org/repo/issues/43",
+              state: "input_required",
+              labels: ["factory"],
+              updatedAt: NOW - 3_000,
+              blockedBy: [],
+              preflightStatus: "skipped",
+              attempts: createEmptyDeliveryLoopAttempts(),
+              lastDisposition: {
+                disposition: "blocked_needs_input",
+                summary: "Needs API schema",
+                question: "Which schema version should we target?",
+                recordedAt: NOW - 2_000,
+              },
+            },
+          ],
+        }}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const loopCard = screen.getByTestId("factory-delivery-loop");
+    // Non-Linear project can enroll cleanly without Linear team selector.
+    expect(within(loopCard).queryByLabelText("Linear team")).not.toBeInTheDocument();
+    expect(within(loopCard).getByText(/Local to-dos and GitHub Issues & red main/)).toBeVisible();
+    const enrollSwitch = within(loopCard).getByRole("switch", { name: "Enrolled" });
+    await act(async () => { fireEvent.click(enrollSwitch); });
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "enroll",
+      projectKey: pwrAgntProject.key,
+    });
+
+    // All tab shows 4 rows (1 local to-do + 3 GitHub items).
+    expect(screen.getAllByRole("listitem")).toHaveLength(4);
+
+    // Filter to GitHub tab -> shows 3 GitHub rows (2 ready + 1 input_required).
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "GitHub" })); });
+    const ghRows = screen.getAllByRole("listitem");
+    expect(ghRows).toHaveLength(3);
+    expect(within(ghRows[0]!).getByText("Issue #42")).toBeVisible();
+    expect(within(ghRows[0]!).getByText("Ready")).toBeVisible();
+    expect(within(ghRows[1]!).getByText("GitHub CI · desktop-ci")).toBeVisible();
+    expect(within(ghRows[1]!).getByText(/Red main \(main\)/)).toBeVisible();
+    expect(within(ghRows[2]!).getByText("Input required")).toBeVisible();
+    expect(within(ghRows[2]!).getByText(/Which schema version should we target\?/)).toBeVisible();
+    expect(within(ghRows[2]!).getByRole("button", { name: "Waiting" })).toBeDisabled();
+
+    // Dispatch ready GitHub issue through unified delivery loop command.
+    await act(async () => {
+      fireEvent.click(within(ghRows[0]!).getByRole("button", { name: "Dispatch" }));
+    });
+    expect(onCommand).toHaveBeenCalledWith(expect.objectContaining({
+      action: "evaluate_tick",
+      projectKey: pwrAgntProject.key,
+    }));
+
+    // Filter to To-dos tab -> shows only local to-do.
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "To-dos" })); });
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(screen.getByText("Local to-do refactor")).toBeVisible();
+  });
 });

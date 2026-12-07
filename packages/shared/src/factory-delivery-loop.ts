@@ -210,12 +210,30 @@ export const DEFAULT_FACTORY_DELIVERY_LOOP_CAPS: FactoryDeliveryLoopCaps = {
   },
 };
 
+export const FACTORY_TRACKER_KINDS = [
+  "local",
+  "github",
+  "linear",
+] as const;
+
+export type FactoryTrackerKind = (typeof FACTORY_TRACKER_KINDS)[number];
+
+export interface FactoryDeliveryLoopTrackerAvailability {
+  local: boolean;
+  github: boolean;
+  linear: boolean;
+}
+
 export interface FactoryDeliveryLoopConfig {
   projectKey: string;
   enrolled: boolean;
   mode: FactoryDeliveryLoopMode;
   linearTeamKey?: string;
   linearProjectId?: string;
+  /** Profile-local opt-in tracker sources. When omitted, all available trackers are active. */
+  enabledTrackers?: FactoryTrackerKind[];
+  /** When true, failed default-branch GitHub Actions runs enter unified GitHub intake. */
+  redMainEnabled?: boolean;
   releaseLabel: string;
   preflightEnabled: boolean;
   /** When true, runs Jev/System One intake triage before spinning up a builder worktree. */
@@ -413,6 +431,15 @@ export const FACTORY_DELIVERY_LOOP_ISSUE_SOURCES = [
 
 export type FactoryDeliveryLoopIssueSource = (typeof FACTORY_DELIVERY_LOOP_ISSUE_SOURCES)[number];
 
+export interface FactoryDeliveryLoopRedMainMetadata {
+  repository: string;
+  workflowName: string;
+  runId: string;
+  branch?: string;
+  headSha?: string;
+  url?: string;
+}
+
 export interface FactoryDeliveryLoopIssueInput {
   id: string;
   key: string;
@@ -420,6 +447,12 @@ export interface FactoryDeliveryLoopIssueInput {
   description?: string;
   /** Origin of this work item. Defaults to `"linear"` when omitted. */
   source?: FactoryDeliveryLoopIssueSource;
+  /** Work-item kind (standard issue, local to-do, local brief, or red-main CI failure). */
+  kind?: "issue" | "todo" | "brief" | "red_main";
+  /** Optional external tracker or CI run URL for opening in Linear or GitHub. */
+  externalUrl?: string;
+  /** Optional GitHub Actions red-main metadata when `kind === "red_main"`. */
+  redMain?: FactoryDeliveryLoopRedMainMetadata;
   /** Underlying local `ThreadTodo` id when `source === "local_todo"`. */
   sourceTodoId?: string;
   /** Optional raising thread reference for local work items. */
@@ -560,6 +593,8 @@ export interface FactoryDeliveryLoopTickResult {
 export interface FactoryDeliveryLoopSnapshot {
   projectKey: string;
   linearConnected: boolean;
+  githubConnected?: boolean;
+  availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
   liveExecutionAvailable: boolean;
   config: FactoryDeliveryLoopConfig;
   issues: FactoryDeliveryLoopIssueInput[];
@@ -573,17 +608,26 @@ export type FactoryDeliveryLoopCommand =
     action: "snapshot";
     projectKey: string;
     linearTeamKey?: string;
+    /** When true, performs a read-only tracker sync (0 SQLite commits) to hydrate live Backlog intake. */
+    refresh?: boolean;
   }
   | {
     action: "enroll";
     projectKey: string;
     linearTeamKey?: string;
     linearProjectId?: string;
+    enabledTrackers?: FactoryTrackerKind[];
   }
   | {
     action: "set_enrolled";
     projectKey: string;
     enrolled: boolean;
+  }
+  | {
+    action: "set_trackers";
+    projectKey: string;
+    enabledTrackers: FactoryTrackerKind[];
+    redMainEnabled?: boolean;
   }
   | {
     action: "set_mode";

@@ -1113,6 +1113,7 @@ function FactoryWorkspace(props: {
     projectKey: primaryProjectKey,
     linearTeamKey: primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.intake.linearTeam : undefined,
     refreshNonce: autopilotRefreshNonce,
+    refreshOnSync: homeView === "backlog",
   });
 
   // Build rows & queue items across all loaded projects with per-project memoization

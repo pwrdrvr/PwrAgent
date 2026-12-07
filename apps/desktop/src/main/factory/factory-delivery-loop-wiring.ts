@@ -1,12 +1,15 @@
 import {
   isWorktreeBackedDeliveryLoopAction,
 } from "@pwragent/owner-core/factory-delivery-loop";
+import {
+  createCompositeFactoryTracker,
+  type CompositeFactoryTracker,
+  type FactoryTracker,
+  type FactoryTrackerWorkItem,
+} from "@pwragent/owner-core/factory-tracker";
 import type { FactoryWorkItemDagStore } from "@pwragent/owner-core/factory-work-item-dag";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import {
-  threadTodoBlockingItems,
-  type ThreadTodo,
-} from "@pwragent/shared/contracts/thread-todos";
+import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import type {
   AppServerBackendKind,
   AppServerReadThreadResponse,
@@ -19,32 +22,39 @@ import type {
   FactoryDeliveryLoopPullRequest,
   FactoryDeliveryLoopState,
   FactoryDeliveryLoopSubtaskProposal,
+  FactoryDeliveryLoopTrackerAvailability,
+  FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
-import type { DeliveryLoopIntakeTriageResult } from "./factory-autopilot-intake";
+import type { DeliveryLoopIntakeTriageResult } from "./factory-intake-triage";
 import {
   mergeHydratedDeliveryLoopIssues,
   type FactoryDeliveryLoopGithubClient,
+  type HydratedGithubWorkItem,
   type HydratedLocalWorkItem,
   type ObservedDeliveryLoopTaskStatus,
 } from "./factory-delivery-loop-github";
 import {
-  MAX_LINEAR_ISSUES_PER_TEAM,
+  createLinearFactoryTracker,
   type FactoryDeliveryLoopLinearClient,
   type HydratedLinearIssue,
-  type LinearWorkflowStatus,
 } from "./factory-delivery-loop-linear";
 import type {
   FactoryDeliveryLoopLivePorts,
   FactoryDeliveryLoopSyncResult,
 } from "./factory-delivery-loop-runtime";
+import {
+  createLocalFactoryTracker,
+  hydrateLocalTodosAsDeliveryLoopItems,
+} from "./factory-tracker-local";
+import { hydratedGithubIssueToTrackerWorkItem } from "./factory-tracker-github";
 import type {
   FactoryWorkItemDagGithubClient,
-  HydratedGithubIssue,
 } from "./factory-work-item-dag-github";
 import {
-  convertGithubIssuesToWorkItems,
   hydrateDeliveryLoopGraphToDag,
 } from "./factory-work-item-dag-hydration";
+
+export { hydrateLocalTodosAsDeliveryLoopItems };
 
 const DIRECTORY_PREFIX = "directory:";
 
@@ -52,117 +62,6 @@ export function projectDirFromKey(projectKey: string): string | undefined {
   if (!projectKey.startsWith(DIRECTORY_PREFIX)) return undefined;
   const dir = projectKey.slice(DIRECTORY_PREFIX.length).trim();
   return dir.length > 0 ? dir : undefined;
-}
-
-function shortStableHash(value: string): string {
-  // Deterministic 32-bit FNV-1a hash formatted as 8 uppercase hex chars so
-  // IDs sharing a common prefix (e.g. "todo-abc-1" vs "todo-abc-2") never collide.
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i += 1) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).toUpperCase().padStart(8, "0");
-}
-
-export function hydrateLocalTodosAsDeliveryLoopItems(input: {
-  projectKey: string;
-  todos: readonly ThreadTodo[];
-  persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
-}): HydratedLocalWorkItem[] {
-  const trackedByTodoId = new Map<string, FactoryDeliveryLoopIssueInput>();
-  for (const persisted of input.persistedIssues) {
-    if (persisted.source !== "local_todo") continue;
-    const todoId = persisted.sourceTodoId
-      ?? (persisted.id.startsWith("local-todo:") ? persisted.id.slice("local-todo:".length) : undefined);
-    if (todoId) trackedByTodoId.set(todoId, persisted);
-  }
-
-  const seenTodoIds = new Set<string>();
-  const items: HydratedLocalWorkItem[] = [];
-  for (const card of input.todos) {
-    seenTodoIds.add(card.id);
-    if (card.action?.type === "merge_pull_request") continue;
-    const cardProject = card.targetProject ?? card.sourceProject;
-    if (cardProject?.key !== input.projectKey) continue;
-
-    const trackedPersisted = trackedByTodoId.get(card.id);
-    const eligibleOpen = (card.status === undefined || card.status === "open")
-      && card.action?.type === "start_thread";
-    if (!eligibleOpen && !trackedPersisted) continue;
-
-    let state: FactoryDeliveryLoopState = "backlog";
-    let forceStateOverride = false;
-    if (card.status === "done") {
-      state = "done";
-      forceStateOverride = true;
-    } else if (card.status === "dismissed") {
-      state = "canceled";
-      forceStateOverride = true;
-    }
-
-    const blockingItems = threadTodoBlockingItems(card);
-    const prereqBlockers = blockingItems.map((prereq, idx) => ({
-      id: `todo-prereq:${card.id}:${prereq.id}`,
-      key: `PREREQ-${idx + 1}`,
-      state: "todo" as const,
-    }));
-    const preservedExternalBlockers = (trackedPersisted?.blockedBy ?? []).filter(
-      (ref) => !ref.id.startsWith("todo-prereq:"),
-    );
-    const blockedBy = [...prereqBlockers, ...preservedExternalBlockers];
-
-    const key = trackedPersisted?.key ?? `TODO-${shortStableHash(card.id)}`;
-    const description = card.action?.type === "start_thread"
-      ? card.action.prompt
-      : card.detail;
-    const sourceThreadUrl = card.backend && card.threadId
-      ? buildThreadUrl({ backend: card.backend, threadId: card.threadId })
-      : undefined;
-
-    items.push({
-      id: `local-todo:${card.id}`,
-      key,
-      title: card.title,
-      ...(description?.trim() ? { description: description.trim().slice(0, 16_384) } : {}),
-      source: "local_todo",
-      sourceTodoId: card.id,
-      ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
-      state,
-      forceStateOverride,
-      labels: trackedPersisted?.labels ?? [],
-      updatedAt: card.updatedAt ?? card.createdAt,
-      blockedBy,
-      preflightStatus: "skipped",
-    });
-  }
-
-  // If a previously tracked local_todo card was deleted from ThreadTodo storage,
-  // transition it to canceled so any running turn is interrupted and its worktree cleaned up.
-  for (const [todoId, persisted] of trackedByTodoId) {
-    if (seenTodoIds.has(todoId)) continue;
-    if (persisted.state === "done" || persisted.state === "canceled" || persisted.state === "duplicate") {
-      continue;
-    }
-    items.push({
-      id: persisted.id,
-      key: persisted.key,
-      title: persisted.title,
-      ...(persisted.description ? { description: persisted.description } : {}),
-      source: "local_todo",
-      sourceTodoId: todoId,
-      ...(persisted.sourceThreadUrl ? { sourceThreadUrl: persisted.sourceThreadUrl } : {}),
-      state: "canceled",
-      forceStateOverride: true,
-      labels: persisted.labels,
-      ...(persisted.branchName ? { branchName: persisted.branchName } : {}),
-      updatedAt: persisted.updatedAt,
-      blockedBy: persisted.blockedBy,
-      preflightStatus: persisted.preflightStatus,
-    });
-  }
-
-  return items;
 }
 
 const BUILDER_DISPOSITION_FOOTER = [
@@ -177,19 +76,26 @@ const BUILDER_DISPOSITION_FOOTER = [
 export function buildDeliveryLoopDispatchPrompt(input: {
   action: FactoryDeliveryLoopPlannedAction;
   issue: FactoryDeliveryLoopIssueInput;
+  policy?: FactoryPolicy;
 }): string {
-  const { action, issue } = input;
+  const { action, issue, policy } = input;
   const continuationNote = action.reuseOwningThreadId
     ? "\nContinue in this existing thread and worktree without creating a new worktree."
     : "";
   const operatorReplyBlock = issue.operatorReplyText?.trim()
     ? `\nOperator reply:\n${issue.operatorReplyText.trim()}`
     : "";
+  const verifyCommandsBlock = policy?.verify.commands && policy.verify.commands.length > 0
+    ? `\n\nRepository verification commands (from default-branch .pwragent/FACTORY.md):\n${policy.verify.commands.map((cmd) => `- \`${cmd}\``).join("\n")}`
+    : "";
+  const repoInstructionsBlock = policy?.instructionsMarkdown?.trim()
+    ? `\n\nRepository Factory instructions (from default-branch .pwragent/FACTORY.md):\n${policy.instructionsMarkdown.trim().slice(0, 8_192)}`
+    : "";
   const dispositionNote = isWorktreeBackedDeliveryLoopAction(action.action)
     ? BUILDER_DISPOSITION_FOOTER
     : "";
   if (action.sanitizedPromptBrief) {
-    return `${action.sanitizedPromptBrief}${continuationNote}${operatorReplyBlock}${dispositionNote}`;
+    return `${action.sanitizedPromptBrief}${continuationNote}${operatorReplyBlock}${verifyCommandsBlock}${repoInstructionsBlock}${dispositionNote}`;
   }
 
   const itemNoun = issue.source === "local_todo"
@@ -197,7 +103,7 @@ export function buildDeliveryLoopDispatchPrompt(input: {
     : issue.source === "local_brief"
       ? "local work item"
       : issue.source === "github"
-        ? "GitHub issue"
+        ? (issue.kind === "red_main" ? "red-main CI failure" : "GitHub issue")
         : "Linear issue";
   const issueHeader = `${issue.key}: ${issue.title}`;
   const descriptionBlock = issue.description?.trim()
@@ -217,6 +123,7 @@ export function buildDeliveryLoopDispatchPrompt(input: {
         "Do not modify files, do not open a pull request, and do not change the issue state.",
         "Summarize the likely files to touch, key invariants, test plan, and any open questions concisely.",
         descriptionBlock,
+        repoInstructionsBlock,
       ].join("").trim();
     case "dispatch_implement":
       return [
@@ -224,6 +131,8 @@ export function buildDeliveryLoopDispatchPrompt(input: {
         "Work in your isolated worktree, verify changes with the smallest targeted tests and lint/typecheck, and open or update a pull request whose head branch includes the issue key.",
         "If no code change is needed, the issue is a duplicate, blocked on missing operator input, should be deferred, needs splitting into subtasks, or must escalate, report that structured disposition instead of opening a PR.",
         descriptionBlock,
+        verifyCommandsBlock,
+        repoInstructionsBlock,
         BUILDER_DISPOSITION_FOOTER,
       ].join("\n").trim();
     case "dispatch_review":
@@ -231,12 +140,16 @@ export function buildDeliveryLoopDispatchPrompt(input: {
         `Perform an independent code review for ${itemNoun} ${issueHeader}.${prBlock}`,
         "Inspect the exact head commit diff and tests. Conclude your final message with a fenced JSON verdict block:",
         '```json\n{"verdict": "approve" | "request_changes", "summary": "concise reason"}\n```',
+        verifyCommandsBlock,
+        repoInstructionsBlock,
       ].join("\n").trim();
     default:
       return [
         `Delivery loop action (${action.label}) for ${itemNoun} ${issueHeader}.${prBlock}${continuationNote}${operatorReplyBlock}`,
         `Reason: ${action.reason}`,
         descriptionBlock,
+        verifyCommandsBlock,
+        repoInstructionsBlock,
         dispositionNote,
       ].join("\n").trim();
   }
@@ -712,6 +625,8 @@ export function createCachedOperatorReplyChecker(deps: {
 }
 
 export interface FactoryDeliveryLoopOwnerWiringDeps {
+  /** Unified tracker adapters (preferred). When omitted, legacy per-source deps are adapted automatically. */
+  trackers?: Partial<Record<FactoryTrackerKind, FactoryTracker>>;
   linearClient?: FactoryDeliveryLoopLinearClient;
   githubClient: FactoryDeliveryLoopGithubClient;
   githubIssuesClient?: FactoryWorkItemDagGithubClient;
@@ -810,11 +725,108 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
   now?: () => number;
 }
 
+function trackerItemToHydratedLinearIssue(item: FactoryTrackerWorkItem): HydratedLinearIssue {
+  return {
+    id: item.id,
+    key: item.key,
+    title: item.title,
+    ...(item.description ? { description: item.description } : {}),
+    state: item.state,
+    labels: [...item.labels],
+    ...(item.branchName ? { branchName: item.branchName } : {}),
+    updatedAt: item.updatedAt,
+    blockedBy: item.blockedBy.map((ref) => ({ id: ref.id, key: ref.key, state: ref.state })),
+    ...(item.parent ? { parent: { id: item.parent.id, key: item.parent.key, state: item.parent.state } } : {}),
+    ...(item.blocks && item.blocks.length > 0
+      ? { blocks: item.blocks.map((ref) => ({ id: ref.id, key: ref.key, state: ref.state })) }
+      : {}),
+    ...(item.url ? { url: item.url } : {}),
+    ...(item.relationsHydrated === false ? { relationsHydrated: false } : {}),
+  };
+}
+
+function trackerItemToHydratedLocalWorkItem(item: FactoryTrackerWorkItem): HydratedLocalWorkItem {
+  return {
+    id: item.id,
+    key: item.key,
+    title: item.title,
+    ...(item.description ? { description: item.description } : {}),
+    source: item.source === "local_todo" ? "local_todo" : "local_brief",
+    ...(item.sourceTodoId ? { sourceTodoId: item.sourceTodoId } : {}),
+    ...(item.sourceThreadUrl ? { sourceThreadUrl: item.sourceThreadUrl } : {}),
+    state: item.state,
+    ...(item.forceStateOverride ? { forceStateOverride: true } : {}),
+    labels: [...item.labels],
+    ...(item.branchName ? { branchName: item.branchName } : {}),
+    updatedAt: item.updatedAt,
+    blockedBy: item.blockedBy.map((ref) => ({ id: ref.id, key: ref.key, state: ref.state })),
+    ...(item.preflightStatus ? { preflightStatus: item.preflightStatus } : {}),
+  };
+}
+
+function trackerItemToHydratedGithubWorkItem(item: FactoryTrackerWorkItem): HydratedGithubWorkItem {
+  return {
+    id: item.id,
+    key: item.key,
+    title: item.title,
+    ...(item.description ? { description: item.description } : {}),
+    kind: item.kind === "red_main" ? "red_main" : "issue",
+    ...(item.url ? { externalUrl: item.url } : {}),
+    ...(item.redMain ? { redMain: item.redMain } : {}),
+    state: item.state,
+    ...(item.forceStateOverride ? { forceStateOverride: true } : {}),
+    labels: [...item.labels],
+    updatedAt: item.updatedAt,
+    blockedBy: item.blockedBy.map((ref) => ({ id: ref.id, key: ref.key, state: ref.state })),
+    ...(item.parent ? { parentId: item.parent.id, parentKey: item.parent.key } : {}),
+  };
+}
+
+function createLegacyGithubIssuesTracker(
+  client: FactoryWorkItemDagGithubClient,
+): FactoryTracker {
+  return {
+    kind: "github",
+    async fetchCandidates({ projectKey, policy, signal }) {
+      const res = await client.fetchIssuesWithRelations({ projectKey, signal });
+      const requiredLabels = policy?.intake.githubLabels;
+      return {
+        items: res.issues.map((issue) => hydratedGithubIssueToTrackerWorkItem(issue, {
+          ...(requiredLabels && requiredLabels.length > 0 ? { requiredLabels } : {}),
+        })),
+        complete: res.complete,
+        warnings: [],
+      };
+    },
+    async fetchByIds({ projectKey, ids, signal }) {
+      const wanted = new Set(ids.map((id) => id.trim()).filter(Boolean));
+      const res = await client.fetchIssuesWithRelations({ projectKey, signal });
+      return {
+        items: res.issues
+          .filter((issue) => wanted.has(issue.id) || wanted.has(issue.key))
+          .map((issue) => hydratedGithubIssueToTrackerWorkItem(issue)),
+        complete: res.complete,
+        warnings: [],
+      };
+    },
+    async transitionState() {},
+    async postComment() {},
+    async applyLabel() {},
+  };
+}
+
 export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOwnerWiringDeps): {
+  tracker: CompositeFactoryTracker;
+  checkTrackerAvailability: (input: {
+    projectKey: string;
+    config?: FactoryDeliveryLoopConfig;
+    signal?: AbortSignal;
+  }) => Promise<FactoryDeliveryLoopTrackerAvailability>;
   syncProjectIssues: (input: {
     projectKey: string;
     config: FactoryDeliveryLoopConfig;
     persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
+    policy?: FactoryPolicy;
     signal: AbortSignal;
     persistToDag?: boolean;
   }) => Promise<FactoryDeliveryLoopSyncResult>;
@@ -822,106 +834,75 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
 } {
   const now = deps.now ?? Date.now;
 
+  const localTracker = deps.trackers?.local ?? (
+    deps.listLocalWorkItems
+    || deps.onLocalIssueTransition
+    || deps.onLocalIssueEscalation
+    || deps.onLocalIssueComment
+    || deps.onLocalIssueLabel
+      ? createLocalFactoryTracker({
+        listLocalWorkItems: deps.listLocalWorkItems,
+        onTransition: deps.onLocalIssueTransition,
+        onEscalation: deps.onLocalIssueEscalation,
+        onComment: deps.onLocalIssueComment,
+        onLabel: deps.onLocalIssueLabel,
+      })
+      : createLocalFactoryTracker()
+  );
+  const githubTracker = deps.trackers?.github ?? (
+    deps.githubIssuesClient ? createLegacyGithubIssuesTracker(deps.githubIssuesClient) : undefined
+  );
+  const linearTracker = deps.trackers?.linear ?? (
+    deps.linearClient ? createLinearFactoryTracker(deps.linearClient) : undefined
+  );
+
+  const compositeTracker = createCompositeFactoryTracker({
+    local: localTracker,
+    ...(githubTracker ? { github: githubTracker } : {}),
+    ...(linearTracker ? { linear: linearTracker } : {}),
+  });
+
   async function syncProjectIssues(input: {
     projectKey: string;
     config: FactoryDeliveryLoopConfig;
     persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
+    policy?: FactoryPolicy;
     signal: AbortSignal;
     persistToDag?: boolean;
   }): Promise<FactoryDeliveryLoopSyncResult> {
-    const warnings: string[] = [];
     if (input.signal.aborted) {
       const abortError = new Error("Factory delivery loop sync aborted.");
       abortError.name = "AbortError";
       throw abortError;
     }
 
-    let localWorkItems: HydratedLocalWorkItem[] = [];
-    if (deps.listLocalWorkItems) {
-      try {
-        localWorkItems = await deps.listLocalWorkItems({
-          projectKey: input.projectKey,
-          persistedIssues: input.persistedIssues,
-          signal: input.signal,
-        });
-      } catch (error) {
-        if (input.signal.aborted) throw error;
-        warnings.push(`Local work item sync failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    if (input.signal.aborted) {
-      const abortError = new Error("Factory delivery loop sync aborted.");
-      abortError.name = "AbortError";
-      throw abortError;
+    const fetched = await compositeTracker.fetchCandidates({
+      projectKey: input.projectKey,
+      config: input.config,
+      persistedIssues: input.persistedIssues,
+      ...(input.policy ? { policy: input.policy } : {}),
+      signal: input.signal,
+    });
+    const warnings: string[] = [...fetched.warnings];
+
+    const linearTrackerItems = fetched.itemsByKind.linear;
+    const githubTrackerItems = fetched.itemsByKind.github;
+    const localTrackerItems = fetched.itemsByKind.local;
+
+    const linearRequested = Boolean(input.config.linearTeamKey && compositeTracker.adapters.linear);
+    const linearFailedHard = linearRequested && !fetched.succeededByKind.linear;
+    if (linearFailedHard) {
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
     }
 
-    let linearIssues: HydratedLinearIssue[] = [];
-    let teamStatuses: LinearWorkflowStatus[] | undefined;
-    let linearSyncSucceeded = false;
-    if (input.config.linearTeamKey && deps.linearClient) {
-      try {
-        if (deps.linearClient.fetchTeamSyncData) {
-          const syncData = await deps.linearClient.fetchTeamSyncData({
-            teamKey: input.config.linearTeamKey,
-            projectId: input.config.linearProjectId,
-            signal: input.signal,
-          });
-          linearIssues = syncData.issues;
-          teamStatuses = syncData.teamStatuses;
-          if (syncData.warnings && syncData.warnings.length > 0) {
-            warnings.push(...syncData.warnings);
-          }
-        } else {
-          linearIssues = await deps.linearClient.fetchTeamIssues({
-            teamKey: input.config.linearTeamKey,
-            projectId: input.config.linearProjectId,
-            signal: input.signal,
-          });
-        }
-        linearSyncSucceeded = true;
-      } catch (error) {
-        if (input.signal.aborted) throw error;
-        warnings.push(`Linear sync failed: ${error instanceof Error ? error.message : String(error)}`);
-        return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
-      }
-      if (input.signal.aborted) {
-        const abortError = new Error("Factory delivery loop sync aborted.");
-        abortError.name = "AbortError";
-        throw abortError;
-      }
-
-      if (!teamStatuses && deps.linearClient.fetchTeamStatuses) {
-        try {
-          teamStatuses = await deps.linearClient.fetchTeamStatuses({
-            teamKey: input.config.linearTeamKey,
-            signal: input.signal,
-          });
-        } catch (error) {
-          if (input.signal.aborted) throw error;
-        }
-      }
-    }
-
-    let githubIssues: HydratedGithubIssue[] = [];
-    let githubFullSync = false;
-    if (deps.githubIssuesClient) {
-      try {
-        const ghSync = await deps.githubIssuesClient.fetchIssuesWithRelations({
-          projectKey: input.projectKey,
-          signal: input.signal,
-        });
-        githubIssues = ghSync.issues;
-        githubFullSync = ghSync.complete;
-      } catch (error) {
-        if (input.signal.aborted) throw error;
-        warnings.push(`GitHub issue relation hydration failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      if (input.signal.aborted) {
-        const abortError = new Error("Factory delivery loop sync aborted.");
-        abortError.name = "AbortError";
-        throw abortError;
-      }
-    }
+    const linearIssues = linearTrackerItems.map(trackerItemToHydratedLinearIssue);
+    const localWorkItems = localTrackerItems.map(trackerItemToHydratedLocalWorkItem);
+    const githubWorkItems = githubTrackerItems.length > 0
+      ? githubTrackerItems.map(trackerItemToHydratedGithubWorkItem)
+      : undefined;
+    const teamStatuses = fetched.linearWorkflowStatuses;
+    const linearSyncSucceeded = linearRequested && fetched.succeededByKind.linear;
+    const githubFullSync = fetched.completeByKind.github;
 
     const hasPersistedLocal = input.persistedIssues.some(
       (issue) => issue.source === "local_todo" || issue.source === "local_brief",
@@ -932,7 +913,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const hasAnyToHydrate = linearSyncSucceeded
       || localWorkItems.length > 0
       || hasPersistedLocal
-      || githubIssues.length > 0
+      || githubTrackerItems.length > 0
       || hasPersistedGithub;
     if (!hasAnyToHydrate) {
       return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
@@ -961,7 +942,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const activeIds = new Set<string>([
       ...linearIssues.map((issue) => issue.id),
       ...localWorkItems.map((item) => item.id),
-      ...githubIssues.map((issue) => issue.id),
+      ...githubTrackerItems.map((issue) => issue.id),
     ]);
     const taskStatuses = new Map<string, ObservedDeliveryLoopTaskStatus>();
     if (deps.readTaskStatus) {
@@ -1039,9 +1020,6 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     }
 
     const syncNow = now();
-    const githubWorkItems = githubIssues.length > 0
-      ? convertGithubIssuesToWorkItems(githubIssues)
-      : undefined;
     const mergedIssues = mergeHydratedDeliveryLoopIssues({
       linearIssues,
       localWorkItems,
@@ -1055,11 +1033,11 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       now: syncNow,
     });
 
-    const fullLinearSync = linearSyncSucceeded && linearIssues.length < MAX_LINEAR_ISSUES_PER_TEAM;
+    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear;
     const shouldHydrateDag = Boolean(
       deps.dagStore
-      || githubIssues.length > 0
-      || linearIssues.some((issue) => Boolean(issue.parent || (issue.blocks && issue.blocks.length > 0))),
+      || githubTrackerItems.length > 0
+      || linearTrackerItems.some((item) => Boolean(item.parent || (item.blocks && item.blocks.length > 0))),
     );
     if (!shouldHydrateDag) {
       return {
@@ -1079,11 +1057,11 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       projectKey: input.projectKey,
       dagStore: deps.dagStore,
       persist: shouldPersistImmediately,
-      linearIssues,
+      linearTrackerItems,
       linearFullSync: fullLinearSync,
-      githubIssues,
+      githubTrackerItems,
       githubFullSync,
-      localWorkItems,
+      localTrackerItems,
       mergedIssues,
       now: syncNow,
     });
@@ -1109,11 +1087,11 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
               projectKey: input.projectKey,
               dagStore: deps.dagStore,
               persist: true,
-              linearIssues,
+              linearTrackerItems,
               linearFullSync: fullLinearSync,
-              githubIssues,
+              githubTrackerItems,
               githubFullSync,
-              localWorkItems,
+              localTrackerItems,
               mergedIssues,
               now: syncNow,
             });
@@ -1197,100 +1175,55 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       nextState,
       reason,
     }) => {
-      if (source === "local_todo" || source === "local_brief") {
-        await deps.onLocalIssueTransition?.({
-          projectKey,
-          issueId,
-          issueKey,
-          source,
-          ...(sourceTodoId ? { sourceTodoId } : {}),
-          previousState,
-          nextState,
-          reason,
-        });
-        return;
-      }
-      if (source === "github") {
-        // GitHub Issues only has open/closed states; delivery-loop sub-states are
-        // tracked in persisted delivery-loop state and the work-item DAG rather
-        // than calling the Linear MCP client with a GitHub node ID.
-        return;
-      }
-      if (!deps.linearClient) return;
       const controller = new AbortController();
-      await deps.linearClient.transitionIssueState({
+      await compositeTracker.transitionState({
+        projectKey,
         issueId,
         issueKey,
-        teamKey,
-        previousState,
+        ...(source ? { source } : {}),
+        ...(sourceTodoId ? { sourceTodoId } : {}),
+        ...(teamKey ? { teamKey } : {}),
+        ...(previousState ? { previousState } : {}),
         nextState,
+        reason,
         signal: controller.signal,
       });
     },
     postEscalationComment: async ({ projectKey, issueId, issueKey, source, sourceTodoId, reason }) => {
-      if (source === "local_todo" || source === "local_brief") {
-        await deps.onLocalIssueEscalation?.({
-          projectKey,
-          issueId,
-          issueKey,
-          source,
-          ...(sourceTodoId ? { sourceTodoId } : {}),
-          reason,
-        });
-        return;
-      }
-      if (source === "github") {
-        return;
-      }
-      if (!deps.linearClient) return;
       const controller = new AbortController();
-      await deps.linearClient.postIssueComment({
+      await compositeTracker.postComment({
+        projectKey,
         issueId,
         issueKey,
+        ...(source ? { source } : {}),
+        ...(sourceTodoId ? { sourceTodoId } : {}),
         body: buildDeliveryLoopEscalationComment({ issueKey, reason }),
+        isEscalation: true,
+        escalationReason: reason,
         signal: controller.signal,
       });
     },
     postIssueComment: async ({ projectKey, issueId, issueKey, source, sourceTodoId, body }) => {
-      if (source === "local_todo" || source === "local_brief") {
-        await deps.onLocalIssueComment?.({
-          projectKey,
-          issueId,
-          issueKey,
-          source,
-          ...(sourceTodoId ? { sourceTodoId } : {}),
-          body,
-        });
-        return;
-      }
-      if (!deps.linearClient) return;
       const controller = new AbortController();
-      await deps.linearClient.postIssueComment({
+      await compositeTracker.postComment({
+        projectKey,
         issueId,
         issueKey,
+        ...(source ? { source } : {}),
+        ...(sourceTodoId ? { sourceTodoId } : {}),
         body,
         signal: controller.signal,
       });
     },
     applyIssueLabel: async ({ projectKey, issueId, issueKey, source, sourceTodoId, label, duplicateOf }) => {
       if (!label && !duplicateOf) return;
-      if (source === "local_todo" || source === "local_brief") {
-        await deps.onLocalIssueLabel?.({
-          projectKey,
-          issueId,
-          issueKey,
-          source,
-          ...(sourceTodoId ? { sourceTodoId } : {}),
-          ...(label ? { label } : {}),
-          ...(duplicateOf ? { duplicateOf } : {}),
-        });
-        return;
-      }
-      if (!deps.linearClient?.applyIssueLabel) return;
       const controller = new AbortController();
-      await deps.linearClient.applyIssueLabel({
+      await compositeTracker.applyLabel({
+        projectKey,
         issueId,
         issueKey,
+        ...(source ? { source } : {}),
+        ...(sourceTodoId ? { sourceTodoId } : {}),
         ...(label ? { label } : {}),
         ...(duplicateOf ? { duplicateOf } : {}),
         signal: controller.signal,
@@ -1313,7 +1246,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           subtasks,
         }),
     } : {}),
-    dispatchTask: async ({ projectKey, action, issue }) => {
+    dispatchTask: async ({ projectKey, action, issue, policy }) => {
       const projectDir = projectDirFromKey(projectKey);
       if (!projectDir) {
         throw new Error(`Cannot dispatch delivery loop task: projectKey '${projectKey}' has no local directory.`);
@@ -1324,7 +1257,11 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         ? (action.reuseOwningThreadId ?? issue.owningThreadId)
         : undefined;
       const existingWorktreePath = isWorktreeAction ? issue.owningWorktreePath : undefined;
-      const prompt = buildDeliveryLoopDispatchPrompt({ action, issue });
+      const prompt = buildDeliveryLoopDispatchPrompt({
+        action,
+        issue,
+        ...(policy ? { policy } : {}),
+      });
       const result = await deps.dispatchThread({
         projectKey,
         projectDir,
@@ -1349,5 +1286,10 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     },
   };
 
-  return { syncProjectIssues, ports };
+  return {
+    tracker: compositeTracker,
+    checkTrackerAvailability: (input) => compositeTracker.checkAvailability(input),
+    syncProjectIssues,
+    ports,
+  };
 }

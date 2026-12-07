@@ -3117,12 +3117,15 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
     expect(within(screen.getByTestId("factory-delivery-loop")).getByDisplayValue("CDR")).toBeVisible();
   });
 
-  // Switch to non-Linear project (Birch): Delivery loop shows not-connected state cleanly.
+  // Switch to non-Linear project (Birch): hides Linear team selector while allowing enrollment against Local to-dos / GitHub.
   await selectScopeProject(/^Birch\b/);
   await waitFor(() => {
     expect(within(screen.getByTestId("factory-delivery-loop")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
   });
-  expect(within(screen.getByTestId("factory-delivery-loop")).getByText(/Linear isn't connected/)).toBeVisible();
+  const birchLoop = screen.getByTestId("factory-delivery-loop");
+  expect(within(birchLoop).queryByLabelText("Linear team")).not.toBeInTheDocument();
+  expect(within(birchLoop).getByRole("switch", { name: "Enrolled" })).toBeVisible();
+  expect(within(birchLoop).getByText(/Local to-dos/)).toBeVisible();
 });
 
 it("updates a pending review-coverage row to covered when the verdict notification arrives, without a manual refresh", async () => {

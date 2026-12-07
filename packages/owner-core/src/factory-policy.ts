@@ -44,6 +44,39 @@ const MAX_POLICY_MARKDOWN_BYTES = 128 * 1024;
 const MAX_FACTORY_INSTRUCTIONS_LENGTH = 64 * 1024;
 const MAX_YAML_DEPTH = 16;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_INTAKE_TRACKERS = new Set(["local", "github", "linear"]);
+const REPO_FORBIDDEN_AUTHORITY_KEYS = [
+  "standing_merge",
+  "standing_authority",
+  "auto_merge",
+  "enrolled",
+  "credentials",
+  "connections",
+  "host_placement",
+  "live_mode",
+] as const;
+const AUTOPILOT_MODE_RANK: Record<FactoryAutopilotMode, number> = {
+  off: 0,
+  observe: 1,
+  semi_auto: 2,
+  enforce: 3,
+};
+
+function warnForbiddenRepoAuthorityKeys(
+  mapping: YamlMapping | undefined,
+  prefix: string,
+  warnings: string[],
+): void {
+  if (!mapping) return;
+  for (const key of REPO_FORBIDDEN_AUTHORITY_KEYS) {
+    if (Object.hasOwn(mapping, key) && mapping[key] !== undefined) {
+      const qualified = prefix ? `${prefix}.${key}` : key;
+      warnings.push(
+        `${FACTORY_POLICY_PATH} cannot grant profile-local authority ('${qualified}'); configure it in ~/.pwragent profile settings.`,
+      );
+    }
+  }
+}
 
 export interface ParsedFactoryPolicy {
   policy: FactoryPolicy;
@@ -116,7 +149,15 @@ export function parseFactoryPolicy(
   base.riskRouting = { ...base.riskRouting, ...local?.riskRouting };
   base.preferredBackend = local?.preferredBackend;
   if (local?.autopilotMode) base.autopilot.mode = local.autopilotMode;
+  if (local?.dailySpendUsd !== undefined) base.autopilot.dailySpendUsd = local.dailySpendUsd;
+  if (local?.maxConcurrentRuns !== undefined) base.autopilot.maxConcurrentRuns = local.maxConcurrentRuns;
   if (local?.linearTeam) base.intake.linearTeam = local.linearTeam;
+  if (local?.enabledTrackers) {
+    const normalizedLocalTrackers = local.enabledTrackers.filter((entry) => VALID_INTAKE_TRACKERS.has(entry));
+    if (normalizedLocalTrackers.length > 0) {
+      base.intake.trackers = [...new Set(normalizedLocalTrackers)];
+    }
+  }
   if (local?.reviewPolicy) {
     const { requiredReviewers, ...review } = local.reviewPolicy;
     Object.assign(base.review, review);
@@ -156,7 +197,10 @@ export function parseFactoryPolicy(
     }
   }
 
+  warnForbiddenRepoAuthorityKeys(root, "", warnings);
+
   const autopilot = asMapping(root.autopilot);
+  warnForbiddenRepoAuthorityKeys(autopilot, "autopilot", warnings);
   if (typeof autopilot?.preferred_backend === "string" && autopilot.preferred_backend.trim()) {
     base.preferredBackend = autopilot.preferred_backend.trim();
   }
@@ -171,21 +215,49 @@ export function parseFactoryPolicy(
   }
   if (autopilot) {
     const mode = parseMode(autopilot.mode, warnings);
-    if (autopilot.mode !== undefined) base.autopilot.mode = mode ?? "observe";
+    if (autopilot.mode !== undefined) {
+      const repoMode = mode ?? "observe";
+      if (local?.autopilotMode && AUTOPILOT_MODE_RANK[repoMode] > AUTOPILOT_MODE_RANK[local.autopilotMode]) {
+        warnings.push(
+          `autopilot.mode '${repoMode}' in ${FACTORY_POLICY_PATH} cannot exceed profile-local mode '${local.autopilotMode}'.`,
+        );
+        base.autopilot.mode = local.autopilotMode;
+      } else {
+        base.autopilot.mode = repoMode;
+      }
+    }
     if (typeof autopilot.daily_spend_usd === "number" && Number.isFinite(autopilot.daily_spend_usd) && autopilot.daily_spend_usd >= 0) {
-      base.autopilot.dailySpendUsd = Math.round(autopilot.daily_spend_usd * 100) / 100;
+      const repoSpend = Math.round(autopilot.daily_spend_usd * 100) / 100;
+      if (local?.dailySpendUsd !== undefined && repoSpend > local.dailySpendUsd) {
+        warnings.push(
+          `autopilot.daily_spend_usd (${repoSpend}) in ${FACTORY_POLICY_PATH} exceeds profile-local ceiling (${local.dailySpendUsd}); clamping to local ceiling.`,
+        );
+        base.autopilot.dailySpendUsd = local.dailySpendUsd;
+      } else {
+        base.autopilot.dailySpendUsd = repoSpend;
+      }
     } else if (autopilot.daily_spend_usd !== undefined) {
       warnings.push("autopilot.daily_spend_usd must be a non-negative number; using default.");
     }
     if (typeof autopilot.max_concurrent_runs === "number" && Number.isInteger(autopilot.max_concurrent_runs)
       && autopilot.max_concurrent_runs >= 1 && autopilot.max_concurrent_runs <= 20) {
-      base.autopilot.maxConcurrentRuns = autopilot.max_concurrent_runs;
+      if (local?.maxConcurrentRuns !== undefined && autopilot.max_concurrent_runs > local.maxConcurrentRuns) {
+        warnings.push(
+          `autopilot.max_concurrent_runs (${autopilot.max_concurrent_runs}) in ${FACTORY_POLICY_PATH} exceeds profile-local ceiling (${local.maxConcurrentRuns}); clamping to local ceiling.`,
+        );
+        base.autopilot.maxConcurrentRuns = local.maxConcurrentRuns;
+      } else {
+        base.autopilot.maxConcurrentRuns = autopilot.max_concurrent_runs;
+      }
     } else if (autopilot.max_concurrent_runs !== undefined) {
       warnings.push("autopilot.max_concurrent_runs must be an integer between 1 and 20; using default.");
     }
   }
 
+  warnForbiddenRepoAuthorityKeys(asMapping(root.landing), "landing", warnings);
+
   const intake = asMapping(root.intake);
+  warnForbiddenRepoAuthorityKeys(intake, "intake", warnings);
   if (intake) {
     if (typeof intake.linear_team === "string" && intake.linear_team.trim()) {
       base.intake.linearTeam = intake.linear_team.trim();
@@ -195,6 +267,35 @@ export function parseFactoryPolicy(
     }
     if (typeof intake.red_main === "boolean") {
       base.intake.redMain = intake.red_main;
+    }
+    if (intake.trackers !== undefined) {
+      const rawTrackers = asStringArray(intake.trackers);
+      if (rawTrackers) {
+        const validTrackers: Array<"local" | "github" | "linear"> = [];
+        for (const entry of rawTrackers) {
+          const normalized = entry.trim().toLowerCase();
+          if (VALID_INTAKE_TRACKERS.has(normalized)) {
+            if (!validTrackers.includes(normalized as "local" | "github" | "linear")) {
+              validTrackers.push(normalized as "local" | "github" | "linear");
+            }
+          } else {
+            warnings.push(`intake.trackers entry '${entry}' is not recognized (expected local, github, or linear).`);
+          }
+        }
+        if (validTrackers.length > 0 && !local?.enabledTrackers) {
+          base.intake.trackers = validTrackers;
+        }
+      } else {
+        warnings.push("intake.trackers must be a list of tracker names (local, github, linear).");
+      }
+    }
+    if (intake.github_labels !== undefined) {
+      const githubLabels = asStringArray(intake.github_labels);
+      if (githubLabels) {
+        base.intake.githubLabels = [...new Set(githubLabels.map((entry) => entry.trim()).filter(Boolean))];
+      } else {
+        warnings.push("intake.github_labels must be a list of label strings.");
+      }
     }
   }
 
@@ -299,6 +400,7 @@ export function parseFactoryPolicy(
   }
 
   const seats = asMapping(root.seats);
+  warnForbiddenRepoAuthorityKeys(seats, "seats", warnings);
   if (seats) {
     const byBand = asMapping(seats.by_band) ?? seats;
     for (const band of ["low", "medium", "high"] as const) {
