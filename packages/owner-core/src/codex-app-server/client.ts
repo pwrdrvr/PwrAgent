@@ -1986,10 +1986,10 @@ function normalizeServerNotification(
   // extraction all already key on `turn/failed`. Doing the alias here keeps the
   // Codex-specific shape out of every downstream consumer.
   const turnRecord = asRecord(record.turn);
-  const turnWithSafeItems = turnRecord && projectNotificationTurn(turnRecord);
+  const turnWithSafeItems = turnRecord && projectNotificationTurn(asRecord(reconcileAnswerCopies([turnRecord])[0])!);
   const thread = asRecord(record.thread);
   const threadWithSafeTurns = thread && Array.isArray(thread.turns)
-    ? { ...thread, turns: thread.turns.map((turn) => {
+    ? { ...thread, turns: reconcileAnswerCopies(thread.turns).map((turn) => {
       const wrapped = asRecord(turn);
       return wrapped ? projectNotificationTurn(wrapped) : turn;
     }) }
@@ -2173,32 +2173,65 @@ function hasTypedAnswerDecision(value: unknown): boolean {
   return item?.type === "agentMessage" && item.moderation != null;
 }
 
-function isUnkeyedAssistantMirror(item: Record<string, unknown>): boolean {
-  if (item.type === "agentMessage") return false;
-  const role = normalizeConversationRole(pickString(item, ["role", "author", "speaker", "source", "type"]));
-  return role === "assistant" && !pickString(item, ["id", "messageId", "message_id", "itemId", "item_id"]);
+type ReviewAnswerDisplay = { text: string; restricted: boolean };
+
+function reviewRoot(turn: Record<string, unknown>): string | Record<string, unknown> {
+  return pickString(turn, ["rootTurnId", "root_turn_id", "id", "turnId", "turn_id"]) ?? turn;
 }
 
-/** Resolve copies against the authoritative answers in this turn, independent of item order. */
-function reconcileTurnAnswerCopies(items: unknown[]): unknown[] {
-  if (!items.some(hasTypedAnswerDecision)) return items;
-  const mirrorsRemoved = items.filter((value) => {
-    const item = asRecord(value);
-    if (!item) return true;
-    const message = item.type === "event_msg" || item.type === "response_item" ? asRecord(item.payload) : item;
-    return !message || !isUnkeyedAssistantMirror(message);
+/** Resolve copies before either replay reader or a live snapshot can traverse their bodies.
+ * Native review answers and exits may occupy separate turns with the same root. */
+function reconcileAnswerCopies(turns: unknown[]): unknown[] {
+  const groups = new Map<ReturnType<typeof reviewRoot>, {
+    ids: Set<string>;
+    answers: Record<string, unknown>[];
+    reviews?: Map<string, ReviewAnswerDisplay>;
+  }>();
+  for (const value of turns) {
+    const turn = asRecord(value);
+    if (!Array.isArray(turn?.items)) continue;
+    for (const candidate of turn.items) {
+      if (!hasTypedAnswerDecision(candidate)) continue;
+      const item = asRecord(candidate)!;
+      const root = reviewRoot(turn);
+      let group = groups.get(root);
+      if (!group) {
+        group = { ids: new Set(), answers: [] };
+        groups.set(root, group);
+      }
+      if (typeof item.id === "string") group.ids.add(item.id);
+      group.answers.push(item);
+    }
+  }
+  if (!groups.size) return turns;
+  return turns.map((value) => {
+    const turn = asRecord(value);
+    if (!Array.isArray(turn?.items)) return value;
+    const group = groups.get(reviewRoot(turn));
+    if (!group) return value;
+    const items = turn.items.flatMap((candidate: unknown) => {
+      const item = asRecord(candidate);
+      if (!item) return [candidate];
+      const message = item.type === "event_msg" || item.type === "response_item" ? asRecord(item.payload) : item;
+      if (message && !hasTypedAnswerDecision(message)) {
+        const role = normalizeConversationRole(pickString(message, ["role", "author", "speaker", "source", "type"]));
+        const id = pickString(message, ["id", "messageId", "message_id", "itemId", "item_id"]);
+        if (role === "assistant" && (id ? group.ids.has(id) : message.type !== "agentMessage")) return [];
+      }
+      const review = normalizeReviewEventItem(item);
+      if (review?.event !== "exitedreviewmode") return [item];
+      group.reviews ??= indexReviewAnswers(group.answers);
+      return [presentReviewCopy(item, review.item, group.reviews)];
+    });
+    return { ...turn, items };
   });
-  if (!mirrorsRemoved.some((value) => {
-    const item = asRecord(value);
-    return item && normalizeReviewEventItem(item)?.event === "exitedreviewmode";
-  })) return mirrorsRemoved;
+}
 
+function indexReviewAnswers(answers: Record<string, unknown>[]): Map<string, ReviewAnswerDisplay> {
   // A review artifact can carry the answer, just its summary, or both plain
   // and structured copies. A restriction wins when two source texts coincide.
-  const decisions = new Map<string, { text: string; restricted: boolean }>();
-  for (const value of mirrorsRemoved) {
-    const item = asRecord(value);
-    if (item?.type !== "agentMessage" || item.moderation == null) continue;
+  const decisions = new Map<string, ReviewAnswerDisplay>();
+  for (const item of answers) {
     const { moderation, ...ordinary } = item;
     const decision = readAnswerDisplay(moderation);
     if (!decision) continue;
@@ -2212,32 +2245,34 @@ function reconcileTurnAnswerCopies(items: unknown[]): unknown[] {
       if (shown.restricted || !decisions.has(key)) decisions.set(key, shown);
     }
   }
-  if (!decisions.size) return mirrorsRemoved;
-  return mirrorsRemoved.map((value) => {
-    const item = asRecord(value);
-    const review = item && normalizeReviewEventItem(item);
-    if (!item || review?.event !== "exitedreviewmode") return value;
-    const rawText = pickRawString(review.item, ["review", "text"]) ?? "";
-    const fields = reviewFieldsFromItem(review.item, rawText);
-    const matches = [rawText, fields.review, fields.output?.overall_explanation].map((text) =>
-      text ? decisions.get(normalizeSuppressionText(text)) : undefined);
-    const shown = matches.find((match) => match?.restricted) ?? matches.find((match) => match !== undefined);
-    if (shown === undefined) return value;
-    return {
-      ...withAnswerText(item, shown.text),
-      type: "exitedReviewMode",
-      id: pickString(item, ["id", "itemId", "item_id"]) ?? pickString(review.item, ["id", "itemId", "item_id"]),
-      review: shown.text,
-      ...(!shown.restricted && fields.output ? { reviewOutput: fields.output } : {}),
-      ...(!shown.restricted && fields.couldNotRun ? { data: { couldNotRun: fields.couldNotRun } } : {}),
-    };
-  });
+  return decisions;
+}
+
+function presentReviewCopy(
+  item: Record<string, unknown>,
+  review: Record<string, unknown>,
+  decisions: Map<string, ReviewAnswerDisplay>,
+): Record<string, unknown> {
+  const rawText = pickRawString(review, ["review", "text"]) ?? "";
+  const fields = reviewFieldsFromItem(review, rawText);
+  const matches = [rawText, fields.review, fields.output?.overall_explanation].map((text) =>
+    text ? decisions.get(normalizeSuppressionText(text)) : undefined);
+  const shown = matches.find((match) => match?.restricted) ?? matches.find((match) => match !== undefined);
+  if (shown === undefined) return item;
+  return {
+    ...withAnswerText(item, shown.text),
+    type: "exitedReviewMode",
+    id: pickString(item, ["id", "itemId", "item_id"]) ?? pickString(review, ["id", "itemId", "item_id"]),
+    review: shown.text,
+    ...(!shown.restricted && fields.output ? { reviewOutput: fields.output } : {}),
+    ...(!shown.restricted && fields.couldNotRun ? { data: { couldNotRun: fields.couldNotRun } } : {}),
+  };
 }
 
 function projectNotificationTurn(turn: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(turn.items)) return turn;
   let hasDisplayDecision = false;
-  const items = reconcileTurnAnswerCopies(turn.items).map((value) => {
+  const items = turn.items.map((value) => {
     const item = asRecord(value);
     if (!item) return value;
     const presented = presentCodexAgentMessage(item);
@@ -3567,7 +3602,7 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
     if (
       role && content &&
       (content.text || content.parts?.length) &&
-      !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn)
+      (answer && readAnswerDisplay(raw.moderation) || !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn))
     ) {
       const message: AppServerThreadMessage = {
         id: messageId ?? `message-${output.length + 1}`,
@@ -6282,7 +6317,7 @@ function extractThreadEntries(
       pickNumber(turn, ["startedAt", "createdAt", "timestamp", "time"])
     );
     const rawItems = Array.isArray(turn.items)
-      ? reconcileTurnAnswerCopies(turn.items)
+      ? turn.items
           .map((entry) => asRecord(entry))
           .filter((entry): entry is Record<string, unknown> => entry !== null)
           .map(presentCodexAgentMessage)
@@ -6684,6 +6719,12 @@ export function extractThreadReplayFromReadResult(
   value: unknown,
   options: { threadId?: string } = {}
 ): AppServerThreadReplay {
+  const record = asRecord(value);
+  const thread = asRecord(record?.thread);
+  if (thread && Array.isArray(thread.turns)) {
+    const turns = reconcileAnswerCopies(thread.turns);
+    if (turns !== thread.turns) value = { ...record, thread: { ...thread, turns } };
+  }
   const entries = extractThreadEntries(value, options);
   const messages = mergeEntryMetadataIntoReplayMessages(
     extractConversationMessages(value),

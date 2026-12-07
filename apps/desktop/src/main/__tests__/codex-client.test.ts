@@ -1975,6 +1975,60 @@ describe("CodexAppServerClient", () => {
     expect(extractThreadReplayFromReadResult({ events }).lastAssistantMessage).toBe(text);
   });
 
+  it.each([false, true])("discards keyed answer mirrors before reading their parts (mirror first: %s)", async (mirrorFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper keyed copy";
+    const readText = vi.fn(() => text);
+    const mirror = { type: "agent_message", itemId: "answer", parts: [{ type: "text", get text() { return readText(); } }] };
+    const answer = { type: "agentMessage", id: "answer", text, moderation: { moderated: true } };
+    const items = mirrorFirst ? [mirror, answer] : [answer, mirror];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(JSON.stringify(replay)).not.toContain(text);
+    expect(replay.entries.map((entry) => entry.id)).toEqual(["answer"]);
+    expect(replay.messages.map((message) => message.text)).toEqual(["Codex withheld this answer."]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("applies a split review answer decision only within its root (inner first: %s)", async (innerFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper split review";
+    const exit = { type: "exitedReviewMode", id: "exit", review: text };
+    const outer = { id: "root", items: [exit] };
+    const inner = { id: "child", rootTurnId: "root", items: [
+      { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+    ] };
+    const unrelated = { id: "other", items: [{ ...exit, id: "other-exit" }] };
+    const turns = [...(innerFirst ? [inner, outer] : [outer, inner]), unrelated];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns } });
+    expect(replay.entries.find((entry) => entry.id === "exit")).toMatchObject({ review: "Codex withheld this answer." });
+    expect(replay.entries.find((entry) => entry.id === "other-exit")).toMatchObject({ review: text });
+  });
+
+  it("reconciles keyed copies and split native reviews in a live thread snapshot", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper snapshot";
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      MockTransport.instances.at(-1)!.emitInbound({ method: "thread/started", params: { thread: {
+        id: "thread", turns: [
+          { id: "outer", items: [{ type: "exitedReviewMode", id: "review", review: text }] },
+          { id: "inner", rootTurnId: "outer", items: [
+            { type: "agent_message", id: "answer", message: text },
+            { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+          ] },
+        ],
+      } } });
+      await vi.waitFor(() => expect(notifications.some((event) => event.method === "thread/started")).toBe(true));
+      expect(JSON.stringify(notifications)).toContain("Codex withheld this answer.");
+      expect(JSON.stringify(notifications)).not.toContain(text);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("keeps legacy answers in their own turn when a different turn has a display decision", async () => {
     const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const legacy = { type: "event_msg", payload: { type: "agent_message", message: "Earlier answer" } };
