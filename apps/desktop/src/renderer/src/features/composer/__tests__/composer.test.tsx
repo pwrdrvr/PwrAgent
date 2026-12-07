@@ -2091,6 +2091,9 @@ describe("Composer", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
 
+      // Its rows' density is the menu's own class; composer-menu-density.test
+      // holds every other action menu to the rows this class gives.
+      expect(screen.getByRole("menu")).toHaveClass("composer-dropdown__menu--dense");
       expect(screen.getByRole("menu")).toHaveStyle({
         transform: "translateX(208px)",
       });

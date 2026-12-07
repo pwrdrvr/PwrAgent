@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ComposerRunSplit } from "../../features/composer/ComposerRunSplit";
+import { ComposerMenuCascade } from "../../features/composer/ComposerMenuCascade";
+import { ComposerRunMenuItems, ComposerRunSplit } from "../../features/composer/ComposerRunSplit";
 import { LaunchpadWorkspaceBar } from "../../features/composer/LaunchpadWorkspaceBar";
 import { cssWithOnlyProperties } from "./css-property-cascade";
 
@@ -22,7 +23,10 @@ const densityCss = cssWithOnlyProperties(
   DENSITY_PROPERTIES,
 );
 
-/** The ⋮ menu's own class list, from `ComposerThreadOptionsMenu`. */
+/**
+ * The ⋮ menu's own class list, from `ComposerThreadOptionsMenu`. composer.test
+ * asserts the real ⋮ menu carries `composer-dropdown__menu--dense`.
+ */
 const THREAD_OPTIONS_MENU = "composer-dropdown__menu composer-dropdown__menu--dense composer-thread-options__menu";
 
 function rowMetrics(row: HTMLElement) {
@@ -83,6 +87,36 @@ describe("composer menu density", () => {
     const menu = screen.getByRole("menu", { name: "Environment and commands" });
     const rows = [...menu.querySelectorAll<HTMLElement>(".composer-dropdown__option")];
     expect(rows.map((row) => row.textContent)).toEqual(["No environment", "✓PwrTrader", "✓Build", "Test"]);
+    for (const row of rows) expect({ row: row.textContent, ...rowMetrics(row) }).toEqual({ row: row.textContent, ...oracle });
+  });
+
+  it("gives a ⋮ submenu the ⋮ menu's rows", () => {
+    const oracle = threadOptionsRowMetrics();
+    render(
+      <ComposerMenuCascade closeMenu={vi.fn()} label="Environment" menuLabel="Environment and commands">
+        {(close) => (
+          <ComposerRunMenuItems
+            close={close}
+            commands={[{ id: "build", name: "Build" }]}
+            environmentId="trader"
+            environments={[{ id: "trader", name: "PwrTrader" }]}
+            selectedCommandId="build"
+            onRun={vi.fn()}
+            onSelectCommand={vi.fn()}
+            onSelectEnvironment={vi.fn()}
+          />
+        )}
+      </ComposerMenuCascade>,
+    );
+    const row = screen.getByRole("menuitem", { name: "Environment" });
+    fireEvent.click(row);
+    // jsdom cannot place the portalled submenu, and it stays hidden from the
+    // accessibility tree until placed; reach it through the row instead.
+    const submenu = document.getElementById(row.getAttribute("aria-controls") ?? "");
+    expect(submenu).toHaveClass("composer-menu-cascade__flyout");
+    if (!submenu) return;
+    const rows = [...submenu.querySelectorAll<HTMLElement>(".composer-dropdown__option")];
+    expect(rows.map((row) => row.textContent)).toEqual(["No environment", "✓PwrTrader", "✓Build"]);
     for (const row of rows) expect({ row: row.textContent, ...rowMetrics(row) }).toEqual({ row: row.textContent, ...oracle });
   });
 

@@ -56648,11 +56648,17 @@ button.composer__subthread-source-parent:hover {
    painted outside the row. A menu that renders action rows takes
    `composer-dropdown__menu--dense` itself.
 
-   Placed before `--below`, `--other`, and `.composer-thread-options__menu`,
-   so their own widths still win at equal specificity. */
+   Width is not part of the density: the ⋮ menu and its submenus size
+   themselves under `.composer-thread-options__menu`, and a submenu is
+   position: fixed, where 100% would be the whole window. Only the menus
+   anchored under their trigger take the trigger-relative floor. */
 .composer-dropdown__menu--dense {
-  min-width: max(100%, 204px);
   padding: 4px;
+}
+
+.composer-run__menu,
+.composer-dropdown > .composer-dropdown__menu--dense:not(.composer-dropdown__menu--below) {
+  min-width: max(100%, 204px);
 }
 
 .composer-dropdown__menu--dense .composer-dropdown__option {
@@ -66669,6 +66675,17 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* A form field's picker in Settings and Automations, not a composer menu: it
+   keeps the 38px, 14px rows its design sheet
+   (docs/design/automation-surfaces-v1) was measured against, while the
+   composer pickers it shares `.project-picker__row` with use 30px rows. */
+.messaging-surface-picker__panel .project-picker__row {
+  min-height: 38px;
+  padding: 7px 10px;
+  font-size: 14px;
+  line-height: 1.35;
 }
 
 /* Kind mark (#, @, topic caret) in the leading glyph column. Sized to sit on
