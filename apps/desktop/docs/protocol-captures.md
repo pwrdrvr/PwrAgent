@@ -810,5 +810,17 @@ events stay off the public notification bus.
 PwrAgent releases 0.174 answer text at item completion. A raw start, an
 unphased delta and the opaque turn envelope cannot authorize its display.
 Each completed commentary or partial answer is still delivered at its own
-item boundary. Older servers retain their streaming behavior. Raw captures
+item boundary. Older servers retain their streaming behavior.
+
+An inline `review/start` against the same loopback fixture emitted both exit
+item notifications with the summary before completing a generated assistant
+item. The terminal snapshot contained the assistant item alone. History
+contained the exit and assistant copies in the outer review turn. In this
+capture Codex assigned the generated item a new ID and null moderation even
+though metadata had targeted the original model item. PwrAgent uses the
+display decision attached to a completed answer. It holds the live exit copy
+until the root turn settles so an attached decision also governs its summary.
+The split-root tests additionally model a decision on the child answer.
+
+Raw captures
 and the loopback driver are in the ignored `.local/moderation/` directory.

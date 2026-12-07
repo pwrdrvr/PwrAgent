@@ -1986,7 +1986,7 @@ function normalizeServerNotification(
   // extraction all already key on `turn/failed`. Doing the alias here keeps the
   // Codex-specific shape out of every downstream consumer.
   const turnRecord = asRecord(record.turn);
-  const turnWithSafeItems = turnRecord && projectNotificationTurn(asRecord(reconcileAnswerCopies([turnRecord])[0])!);
+  const turnWithSafeItems = turnRecord && projectNotificationTurn(reconcileAnswerCopies([turnRecord])[0]!);
   const thread = asRecord(record.thread);
   const threadWithSafeTurns = thread && Array.isArray(thread.turns)
     ? { ...thread, turns: reconcileAnswerCopies(thread.turns).map((turn) => {
@@ -2168,7 +2168,7 @@ function extractConfigWarningMetadata(
   };
 }
 
-function hasTypedAnswerDecision(value: unknown): boolean {
+function hasTypedAnswerDecision(value: unknown): value is Record<string, unknown> & { type: "agentMessage" } {
   const item = asRecord(value);
   return item?.type === "agentMessage" && item.moderation != null;
 }
@@ -2181,6 +2181,8 @@ function reviewRoot(turn: Record<string, unknown>): string | Record<string, unkn
 
 /** Resolve copies before either replay reader or a live snapshot can traverse their bodies.
  * Native review answers and exits may occupy separate turns with the same root. */
+function reconcileAnswerCopies(turns: Record<string, unknown>[]): Record<string, unknown>[];
+function reconcileAnswerCopies(turns: unknown[]): unknown[];
 function reconcileAnswerCopies(turns: unknown[]): unknown[] {
   const groups = new Map<ReturnType<typeof reviewRoot>, {
     ids: Set<string>;
@@ -2192,7 +2194,7 @@ function reconcileAnswerCopies(turns: unknown[]): unknown[] {
     if (!Array.isArray(turn?.items)) continue;
     for (const candidate of turn.items) {
       if (!hasTypedAnswerDecision(candidate)) continue;
-      const item = asRecord(candidate)!;
+      const item = candidate;
       const root = reviewRoot(turn);
       let group = groups.get(root);
       if (!group) {
@@ -2223,7 +2225,10 @@ function reconcileAnswerCopies(turns: unknown[]): unknown[] {
       group.reviews ??= indexReviewAnswers(group.answers);
       return [presentReviewCopy(item, review.item, group.reviews)];
     });
-    return { ...turn, items };
+    // An output alias can also be on the outer half of a split review.
+    const result: Record<string, unknown> = { ...turn, items };
+    delete result.output;
+    return result;
   });
 }
 
@@ -2271,18 +2276,12 @@ function presentReviewCopy(
 
 function projectNotificationTurn(turn: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(turn.items)) return turn;
-  let hasDisplayDecision = false;
   const items = turn.items.map((value) => {
     const item = asRecord(value);
     if (!item) return value;
-    const presented = presentCodexAgentMessage(item);
-    if (presented !== item) hasDisplayDecision = true;
-    return withoutAgentMemoryInput(presented);
+    return withoutAgentMemoryInput(presentCodexAgentMessage(item));
   });
-  const result: Record<string, unknown> = { ...turn, items };
-  // Codex supplies its answer in items. A compatibility output must never supersede that decision.
-  if (hasDisplayDecision) delete result.output;
-  return result;
+  return { ...turn, items };
 }
 
 function normalizeLiveNotificationItem(
@@ -3602,7 +3601,8 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
     if (
       role && content &&
       (content.text || content.parts?.length) &&
-      (answer && readAnswerDisplay(raw.moderation) || !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn))
+      ((answer && readAnswerDisplay(raw.moderation))
+        || !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn))
     ) {
       const message: AppServerThreadMessage = {
         id: messageId ?? `message-${output.length + 1}`,
@@ -9267,6 +9267,10 @@ export class CodexAppServerClient {
   /** Unknown notification methods already warned about on this connection. */
   private readonly reportedUnknownNotificationMethods = new Set<string>();
   private readonly liveMessagePhases = new Map<string, LiveAgentMessagePhase>();
+  private readonly liveReviewCopies = new Map<string, Map<string, {
+    answers: Map<string, Record<string, unknown>>;
+    exits: Map<string, Record<string, unknown>>;
+  }>>();
 
   constructor(private readonly options: CodexClientOptions, private readonly host: CodexClientHost) {
     this.restartPolicy = new CodexAppServerRestartPolicy(options.appServerRestartPolicy);
@@ -9458,9 +9462,14 @@ export class CodexAppServerClient {
         ? normalizeGoalNotification(method, params)
         : undefined;
       if (goalEvent === null) return;
+      const review = this.holdProvisionalAgentText ? this.reconcileLiveReview(method, params) : undefined;
+      if (review === null) {
+        this.noteLiveTurnActivity();
+        return;
+      }
       const normalized = goalEvent ?? modelRouting ?? normalizeServerNotification(
         method,
-        params,
+        review?.params ?? params,
         this.liveMessagePhases,
         this.holdProvisionalAgentText,
         this.takeGuardianDenialLimitMessage(method, params),
@@ -9474,6 +9483,7 @@ export class CodexAppServerClient {
           this.keptSubAgentThreads.delete(helperThreadId);
           this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         }
+        for (const exit of review?.exits ?? []) this.handleHelperThreadNotification(exit.method, exit);
         this.handleHelperThreadNotification(normalized.method, normalized);
         if (isLiveTurnActivityMethod(method, normalized.method)) {
           this.noteLiveTurnActivity();
@@ -9597,6 +9607,9 @@ export class CodexAppServerClient {
         await this.recordThreadNameWithCodex(params);
       }
 
+      for (const exit of review?.exits ?? []) {
+        for (const listener of this.notificationListeners) await listener(exit);
+      }
       for (const listener of this.notificationListeners) {
         await listener(normalized);
       }
@@ -10355,6 +10368,72 @@ export class CodexAppServerClient {
     });
   }
 
+  /** An inline review can finish its exit item before the corresponding answer.
+   * Keep that copy at the owner until the root turn settles. */
+  private reconcileLiveReview(method: string, params: unknown): {
+    params: unknown;
+    exits: AppServerNotification[];
+  } | null | undefined {
+    const record = asRecord(params);
+    if (!record) return;
+    if (method === "thread/closed" || (method === "thread/status/changed" && readThreadStatus(record) === "notLoaded")) {
+      const { threadId } = extractRequestMetadata(record);
+      if (threadId) this.liveReviewCopies.delete(threadId);
+      return;
+    }
+    const item = asRecord(record.item);
+    const exit = item?.type === "exitedReviewMode";
+    const completedItem = method === "item/completed";
+    const decision = completedItem && hasTypedAnswerDecision(item) && readAnswerDisplay(item.moderation);
+    const terminal = method === "turn/completed" || method === "turn/failed" || method === "turn/cancelled";
+    if (!terminal && !decision && !(exit && (method === "item/started" || completedItem))) return;
+    if (exit && method === "item/started") return null;
+
+    const { threadId, turnId } = extractRequestMetadata(record);
+    if (!threadId || !turnId) return exit ? null : undefined;
+    const turn = asRecord(record.turn);
+    const root = pickString(turn ?? {}, ["rootTurnId", "root_turn_id"])
+      ?? this.turnRoots.get(`${threadId}:${turnId}`) ?? turnId;
+    let roots = this.liveReviewCopies.get(threadId);
+    let state = roots?.get(root);
+    if (!terminal && item && typeof item.id === "string") {
+      if (!roots) {
+        roots = new Map();
+        this.liveReviewCopies.set(threadId, roots);
+      }
+      if (!state) {
+        state = { answers: new Map(), exits: new Map() };
+        roots.set(root, state);
+      }
+      if (exit) state.exits.set(item.id, record);
+      else state.answers.set(item.id, item);
+      return exit ? null : undefined;
+    }
+    if (!terminal || !state || !roots) return exit ? null : undefined;
+    if (turnId === root) {
+      roots.delete(root);
+      if (!roots.size) this.liveReviewCopies.delete(threadId);
+    }
+    const pending = turnId === root ? [...state.exits.values()] : [];
+    if (!pending.length && !(Array.isArray(turn?.items) && turn.items.some((value) => {
+      const item = asRecord(value);
+      return item && normalizeReviewEventItem(item)?.event === "exitedreviewmode";
+    }))) return;
+    // 0.174 can omit the exit or an earlier completed item from the terminal
+    // snapshot. Project all three sources together, then emit only the original rows.
+    const [snapshot, , projected] = reconcileAnswerCopies([
+      { ...turn, rootTurnId: root },
+      { rootTurnId: root, items: [...state.answers.values()] },
+      { rootTurnId: root, items: pending.map((entry) => entry.item) },
+    ]);
+    const items = projected!.items as unknown[];
+    return {
+      params: turn ? { ...record, turn: snapshot } : record,
+      exits: pending.map((entry, index) => normalizeServerNotification("item/completed",
+        { ...entry, item: items[index] }, this.liveMessagePhases, true)),
+    };
+  }
+
   private async closeConnection(): Promise<void> {
     this.resetConnectionState(new Error("codex app server client closed"));
     await this.stopTransport();
@@ -10369,6 +10448,7 @@ export class CodexAppServerClient {
     this.guardianDenialLimitsByThread.clear();
     this.liveUsageSnapshots.clear();
     this.liveMessagePhases.clear();
+    this.liveReviewCopies.clear();
     this.initializationPromise = null;
     this.initializeResult = null;
     this.holdProvisionalAgentText = true;

@@ -2004,6 +2004,45 @@ describe("CodexAppServerClient", () => {
     expect(replay.entries.find((entry) => entry.id === "other-exit")).toMatchObject({ review: text });
   });
 
+  it.each([
+    { restricted: false, answerFirst: false },
+    { restricted: true, answerFirst: false },
+    { restricted: true, answerFirst: true },
+  ])("settles a live native review exit with its completed answer ($restricted, answer first: $answerFirst)", async ({ restricted, answerFirst }) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper live review";
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "thread", turnId: "turn" };
+      const review = { type: "exitedReviewMode", id: "exit", review: text };
+      const answer = { type: "agentMessage", id: "answer", text, moderation: restricted ? { moderated: true } : null };
+      const completeAnswer = () => transport.emitInbound({ method: "item/completed", params: { ...ids, item: answer } });
+      if (answerFirst) completeAnswer();
+      for (const method of ["item/started", "item/completed"]) {
+        transport.emitInbound({ method, params: { ...ids, item: review } });
+      }
+      if (!answerFirst) completeAnswer();
+      // The native review capture omitted the exit from the terminal turn snapshot.
+      transport.emitInbound({ method: "turn/completed", params: { threadId: ids.threadId, turn: {
+        id: ids.turnId, status: "completed", items: answerFirst ? [review] : [answer],
+      } } });
+      await vi.waitFor(() => expect(notifications.at(-1)?.method).toBe("turn/completed"));
+      const firstCompletion = notifications.findIndex((event) => event.method === "item/completed");
+      expect(JSON.stringify(notifications.slice(0, firstCompletion))).not.toContain(text);
+      expect(JSON.stringify(notifications).includes(text)).toBe(!restricted);
+      expect(notifications.filter((event) => event.method === "item/completed")).toMatchObject([
+        { params: { item: { id: answer.id } } },
+        { params: { item: { id: review.id, review: restricted ? "Codex withheld this answer." : text } } },
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("reconciles keyed copies and split native reviews in a live thread snapshot", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const text = "Blue paper snapshot";
@@ -2014,7 +2053,7 @@ describe("CodexAppServerClient", () => {
       await client.readRateLimits();
       MockTransport.instances.at(-1)!.emitInbound({ method: "thread/started", params: { thread: {
         id: "thread", turns: [
-          { id: "outer", items: [{ type: "exitedReviewMode", id: "review", review: text }] },
+          { id: "outer", output: text, items: [{ type: "exitedReviewMode", id: "review", review: text }] },
           { id: "inner", rootTurnId: "outer", items: [
             { type: "agent_message", id: "answer", message: text },
             { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
