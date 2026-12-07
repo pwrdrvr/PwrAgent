@@ -1,0 +1,32 @@
+name: Linux status-dot attribution
+on:
+  push:
+    branches: [probe/linux-status-dot-attribution-20261207]
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Install Linux window manager
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y openbox x11-utils
+      - name: Build Electron app
+        run: pnpm --filter @pwragent/desktop build
+      - name: Compare motion restoration with its settled state
+        env:
+          PWRAGENT_E2E_PREBUILT: "1"
+        run: |
+          for variant in original settled; do
+            if [ "$variant" = settled ]; then export DOT_PROBE_SETTLE=1; fi
+            xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24 -noreset" bash .github/scripts/run-linux-desktop-e2e.sh rendering-diagnostics.spec.ts --grep "status dots dip" --workers=1 --retries=0 || echo "$variant failed"
+          done

@@ -532,9 +532,25 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
       elements.flatMap((element) => element.getAnimations())
         .filter((animation) => animation instanceof CSSAnimation
           && animation.animationName === "former-status-blink").length)).toBe(0);
+    await app.window.evaluate(() => {
+      const log: unknown[] = [];
+      Object.assign(window, { dotProbeEvents: log });
+      for (const type of ["animationstart", "animationend", "animationcancel", "transitionrun", "transitionend", "transitioncancel"]) {
+        document.addEventListener(type, (event) => {
+          log.push([Math.round(performance.now()), type, (event as AnimationEvent).animationName ?? (event as TransitionEvent).propertyName, (event.target as Element)?.className, (event as AnimationEvent).pseudoElement]);
+        }, true);
+      }
+    });
     await app.window.emulateMedia({ reducedMotion: "no-preference" });
     await app.window.evaluate(() => new Promise<void>((resolve) =>
       requestAnimationFrame(() => resolve())));
+    const listAnimations = () => app.window.evaluate(() => document.getAnimations().map(a => [a instanceof CSSAnimation ? a.animationName : a instanceof CSSTransition ? a.transitionProperty : a.id, (a.effect as KeyframeEffect)?.target?.className, a.playState, a.currentTime, a.effect?.getComputedTiming().endTime]));
+    console.log("DOTPROBE at motion restore", JSON.stringify(await listAnimations()));
+    if (process.env.DOT_PROBE_SETTLE) {
+      await app.window.evaluate(() => Promise.all(document.getAnimations()
+        .filter(a => a instanceof CSSAnimation && Number.isFinite(a.effect?.getComputedTiming().endTime) && a.animationName !== "former-status-blink")
+        .map(a => a.finished.catch(() => {}))).then(() => {}));
+    }
     const pulsesOffscreen = await capture(5);
     expect(await takePulseStarts()).toEqual([]);
 
@@ -542,6 +558,7 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     // motion enabled, then take only these six dots out of the pulse scan.
     await dots.evaluateAll((elements) => elements.forEach((dot) => dot.classList.remove("status-dot--blink")));
     const offscreenBaseline = await capture(5);
+    console.log("DOTPROBE events", JSON.stringify(await app.window.evaluate(() => (window as Window & { dotProbeEvents?: unknown[] }).dotProbeEvents)));
     await expect(dots).toHaveCount(0);
 
     console.log(JSON.stringify({ statusPulseFramesPerSecond: {
