@@ -126,7 +126,7 @@ describe("ThreadEvacuationService", () => {
     expect(snapshot.phase).toBe("cancelled");
   });
 
-  it("retries only failed threads, keeping summaries already written", async () => {
+  it("retries only failed threads, refreshing summaries after releasing their move holds", async () => {
     const plans = [
       { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: false },
       { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: true },
@@ -141,7 +141,7 @@ describe("ThreadEvacuationService", () => {
     const second = await settled();
     expect(second.phase).toBe("done");
     expect(second.threads[1]!.handoffId).not.toBe(failedHandoff);
-    expect(deps.summarize).toHaveBeenCalledTimes(2);
+    expect(deps.summarize).toHaveBeenCalledTimes(3);
     expect(deps.send).toHaveBeenCalledTimes(3);
   });
 
@@ -330,5 +330,230 @@ describe("ThreadEvacuationService", () => {
     const small = await measure(10);
     const large = await measure(200);
     expect(large).toBe(small);
+  });
+
+  // Rule: from the moment a thread's summary is written until its transfer
+  // settles, every turn that arrives is refused, so nothing the summary does
+  // not describe happens before the move. A cancel releases a summarized
+  // thread that has not started transferring. When the run ends, no thread
+  // is still held. Turns arrive as their own tasks (IPC, queue drains,
+  // messaging), modelled here as macrotasks between the service's steps.
+  it("holds every summarized thread against turns until its transfer settles (model)", async () => {
+    const macrotask = () => new Promise<void>((resolve) => setImmediate(resolve));
+    await fc.assert(fc.asyncProperty(
+      fc.array(planArbitrary, { minLength: 1, maxLength: 5 }),
+      fc.array(fc.record({ thread: fc.nat({ max: 4 }), afterTasks: fc.nat({ max: 8 }) }), { maxLength: 10 }),
+      fc.option(fc.nat({ max: 6 }), { nil: undefined }),
+      async (plans, attempts, cancelAfterTasks) => {
+        const held = new Set<string>();
+        const written = new Set<string>();
+        const transferring = new Set<string>();
+        const released = new Set<string>();
+        const violations: string[] = [];
+        let cancelled = false;
+        let id = 0;
+        const plan = (threadId: string) => plans[Number(threadId.slice(1))]!;
+        // A cancel releases every thread that has not reached its transfer,
+        // including one whose summary lands after the cancel.
+        const shouldHold = (threadId: string) => written.has(threadId) && !released.has(threadId)
+          && !(cancelled && !transferring.has(threadId));
+        const service = new ThreadEvacuationService({
+          newId: () => `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+          now: () => 1,
+          onUpdate: () => {},
+          hold: ({ threadId, machine }) => {
+            if (machine !== "Studio") violations.push(`hold named ${machine}`);
+            held.add(threadId);
+            return () => {
+              held.delete(threadId);
+            };
+          },
+          summarize: async ({ threadId }) => {
+            for (let index = 0; index < plan(threadId).summaryTicks; index += 1) await macrotask();
+            if (plan(threadId).summaryFails) throw new Error("summary failed");
+            written.add(threadId);
+            return { summary: `summary of ${threadId}`, source: "agent" as const, warnings: [] };
+          },
+          send: async (request, options) => {
+            const threadId = request.sourceThreadId;
+            transferring.add(threadId);
+            if (!held.has(threadId)) violations.push(`${threadId} packaged without a hold`);
+            try {
+              for (let index = 0; index < plan(threadId).sendTicks; index += 1) await macrotask();
+              options.signal?.throwIfAborted();
+              if (plan(threadId).sendFails) throw new Error("send failed");
+              return {
+                handoffId: request.handoffId!, sourceThreadId: threadId, instanceId: "pwr_studio",
+                backend: "codex" as const, threadId: `moved-${threadId}`, directoryPath: "/w",
+                sourceArchived: false, sourceLocked: true, warnings: [],
+              };
+            } finally {
+              released.add(threadId);
+            }
+          },
+        });
+        const { evacuationId } = service.start({
+          targetInstanceId: "pwr_studio", targetLabel: "Studio", quitWhenDone: false,
+          defaults: { summaryMode: "agent" },
+          threads: plans.map((_, index) => ({ backend: "codex" as const, threadId: `t${index}` })),
+        });
+        const turnAttempts = attempts.map(async ({ thread, afterTasks }) => {
+          // A turn is its own task: it never lands inside the task that started the run.
+          for (let index = 0; index <= afterTasks; index += 1) await macrotask();
+          const threadId = `t${thread % plans.length}`;
+          if (shouldHold(threadId) && !held.has(threadId)) violations.push(`turn admitted on summarized ${threadId}`);
+        });
+        const cancel = (async () => {
+          if (cancelAfterTasks === undefined) return;
+          for (let index = 0; index < cancelAfterTasks; index += 1) await macrotask();
+          cancelled = true;
+          service.cancel(evacuationId);
+        })();
+        await Promise.all([...turnAttempts, cancel]);
+        for (let index = 0; index < 200 && service.snapshot()?.phase === "running"; index += 1) await macrotask();
+        expect(violations).toEqual([]);
+        expect(service.snapshot()?.phase).not.toBe("running");
+        expect([...held]).toEqual([]);
+      },
+    ), { numRuns: 60 });
+  });
+
+  it("refreshes the summary and re-acquires the hold on retryFailed after a failed transfer", async () => {
+    const held = new Set<string>();
+    let summaryVersion = 0;
+    let attempt = 0;
+    const sentSummaries: string[] = [];
+    const heldAtSummarize: boolean[] = [];
+    const heldAtSend: boolean[] = [];
+    const service = new ThreadEvacuationService({
+      newId: (() => {
+        let n = 0;
+        return () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+      })(),
+      now: () => 1,
+      onUpdate: () => {},
+      hold: ({ threadId }) => {
+        held.add(threadId);
+        return () => {
+          held.delete(threadId);
+        };
+      },
+      summarize: async ({ threadId }) => {
+        heldAtSummarize.push(held.has(threadId));
+        summaryVersion += 1;
+        return { summary: `summary-v${summaryVersion}`, source: "agent", warnings: [] };
+      },
+      send: async (request, options) => {
+        attempt += 1;
+        heldAtSend.push(held.has(request.sourceThreadId));
+        sentSummaries.push(options.summary!.summary);
+        if (attempt === 1) throw new Error("network blip");
+        return {
+          handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+          backend: "codex", threadId: "moved-t0", directoryPath: "/w",
+          sourceArchived: false, sourceLocked: true, warnings: [],
+        };
+      },
+    });
+    const { evacuationId } = service.start({
+      targetInstanceId: "pwr_studio", targetLabel: "Studio", quitWhenDone: false,
+      defaults: { summaryMode: "agent" },
+      threads: [{ backend: "codex", threadId: "t0" }],
+    });
+    for (let index = 0; index < 30 && service.snapshot()?.phase === "running"; index += 1) await Promise.resolve();
+    expect(service.snapshot()?.phase).toBe("partial");
+    expect([...held]).toEqual([]);
+
+    service.retryFailed(evacuationId);
+    for (let index = 0; index < 30 && service.snapshot()?.phase === "running"; index += 1) await Promise.resolve();
+    expect(service.snapshot()?.phase).toBe("done");
+    expect([...held]).toEqual([]);
+    expect(heldAtSummarize).toEqual([false, false]);
+    expect(heldAtSend).toEqual([true, true]);
+    expect(sentSummaries).toEqual(["summary-v1", "summary-v2"]);
+  });
+
+  it("coalesces in-run thread transitions so snapshot clones stay O(N) per throttle window", async () => {
+    // Scaling regression: immediate publish() on every phase/settlement cloned all N rows
+    // ~6*N times (240,200 cloned rows at N=200), even when progressThrottleMs was set.
+    const measure = async (n: number) => {
+      let updates = 0;
+      let clonedRows = 0;
+      let id = 0;
+      const service = new ThreadEvacuationService({
+        newId: () => `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+        now: () => 1,
+        progressThrottleMs: 250,
+        onUpdate: (snapshot) => {
+          updates += 1;
+          clonedRows += snapshot.threads.length;
+        },
+        summarize: async ({ threadId, onState }) => {
+          onState("wrap_up");
+          onState("agent");
+          return { summary: `s ${threadId}`, source: "agent", warnings: [] };
+        },
+        send: async (request, options) => {
+          options.onProgress?.({
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId,
+            phase: "send", bytesCommitted: 1024, bytesSent: 1024, bytesTotal: 2048,
+            link: "connected", cancelable: true, transport: "resumable",
+          });
+          options.onProgress?.({
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId,
+            phase: "import", link: "connected", cancelable: false, transport: "resumable",
+          });
+          return {
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+            backend: "codex", threadId: `moved-${request.sourceThreadId}`, directoryPath: "/w",
+            sourceArchived: false, sourceLocked: true, warnings: [],
+          };
+        },
+      });
+      service.start({
+        targetInstanceId: "pwr_studio", quitWhenDone: false, defaults: { summaryMode: "agent" },
+        threads: Array.from({ length: n }, (_, index) => ({ backend: "codex" as const, threadId: `t${index}` })),
+      });
+      for (let index = 0; index < 1_000 && service.isRunning(); index += 1) await Promise.resolve();
+      service.dispose();
+      return { updates, clonedRows };
+    };
+    const large = await measure(100);
+    expect(large.updates).toBeLessThanOrEqual(4);
+    expect(large.clonedRows).toBeLessThanOrEqual(400);
+  });
+
+  it("aborts active work and releases move holds on dispose()", async () => {
+    const held = new Set<string>();
+    let capturedSignal: AbortSignal | undefined;
+    const service = new ThreadEvacuationService({
+      newId: (() => {
+        let n = 0;
+        return () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+      })(),
+      onUpdate: () => {},
+      hold: ({ threadId }) => {
+        held.add(threadId);
+        return () => {
+          held.delete(threadId);
+        };
+      },
+      summarize: async () => ({ summary: "brief", source: "agent", warnings: [] }),
+      send: async (_request, options) => {
+        capturedSignal = options.signal;
+        return await new Promise(() => undefined);
+      },
+    });
+    service.start({
+      targetInstanceId: "pwr_studio", targetLabel: "Studio", quitWhenDone: false,
+      defaults: { summaryMode: "agent" },
+      threads: [{ backend: "codex", threadId: "t0" }],
+    });
+    await ticks(5);
+    expect([...held]).toEqual(["t0"]);
+    expect(capturedSignal?.aborted).toBe(false);
+    service.dispose();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect([...held]).toEqual([]);
   });
 });

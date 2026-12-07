@@ -928,6 +928,7 @@ import type {
   CancelThreadHandoffRequest,
   RetryThreadHandoffNowRequest,
   StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
   ThreadEvacuationIdRequest,
   ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
@@ -1280,6 +1281,7 @@ import {
   FEDERATION_COMPOSER_FILE_PUSH_PROGRESS_CHANNEL,
   FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
+  FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
   FEDERATION_EVACUATION_CANCEL_CHANNEL,
   FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL,
   FEDERATION_EVACUATION_SNAPSHOT_CHANNEL,
@@ -2248,6 +2250,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL, request),
   retryThreadHandoffNow: async (request: RetryThreadHandoffNowRequest): Promise<void> =>
     await ipcRenderer.invoke(FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL, request),
+  stopThreadHandoffWait: async (request: StopThreadHandoffWaitRequest): Promise<void> =>
+    await ipcRenderer.invoke(FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL, request),
   onThreadHandoffProgress: (
     callback: (progress: ThreadHandoffProgress) => void,
   ): (() => void) => {

@@ -23,6 +23,9 @@ export const FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL =
   "federation:handoff-thread-cancel";
 export const FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL =
   "federation:handoff-thread-retry-now";
+/** Stops the source turn a send waits on, and sends a transcript digest instead. */
+export const FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL =
+  "federation:handoff-thread-stop-wait";
 export const FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL =
   "federation:handoff-thread-progress";
 /**

@@ -175,6 +175,19 @@ function machine(label: string): HTMLElement {
 }
 
 describe("SendThreadToMachineDialog", () => {
+  it("says a repository with no remote sends its full history", async () => {
+    renderDialog({
+      source: { ...GIT_SOURCE, project: { kind: "directory", label: "PwrAgent", path: "C:/src/PwrAgent" } },
+    });
+    expect(await screen.findByText("This repository has no remote. Its full history travels with the thread."))
+      .toBeInTheDocument();
+    cleanup();
+    renderDialog();
+    // A project with an origin settles its lookup without the hint.
+    await screen.findByText(/has no project with this origin|Matched by origin/);
+    expect(screen.queryByText(/has no remote/)).toBeNull();
+  });
+
   it("lists connected machines and disables the ones that cannot receive, with the reason", async () => {
     renderDialog();
     // An offline machine is not a choice, as in every other machine picker.

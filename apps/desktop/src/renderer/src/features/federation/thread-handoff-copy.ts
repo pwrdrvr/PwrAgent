@@ -1,4 +1,5 @@
 import { formatByteCount } from "../../lib/format-bytes";
+import type { ThreadHandoffGitStats } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { formatElapsedMs } from "../../lib/format-duration";
 import {
   threadHandoffBytesSent,
@@ -76,6 +77,30 @@ export function threadHandoffSteps(transfer: ThreadHandoffTransfer): ThreadHando
   });
 }
 
+/** How long a send waits on a running turn before it offers Stop Now. */
+export const THREAD_HANDOFF_STOP_WAIT_AFTER_MS = 120_000;
+
+/** Whether a send waiting on a running turn now offers Stop Now. */
+export function threadHandoffStopWaitDue(transfer: ThreadHandoffTransfer, wallNow: number): boolean {
+  return transfer.status === "running" && transfer.phase === "summarize" && transfer.summarize === "wait"
+    && transfer.waitingSince !== undefined && !transfer.cancelRequested
+    && wallNow - transfer.waitingSince >= THREAD_HANDOFF_STOP_WAIT_AFTER_MS;
+}
+
+function countOf(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** "Bundling 2 commits and 6 changed files": what the Git bundle carries. */
+export function threadHandoffBundleMeter(stats: ThreadHandoffGitStats): string {
+  const files = stats.stagedFiles + stats.unstagedFiles + stats.untrackedFiles;
+  const parts = [
+    ...(stats.unpushedCommits ? [countOf(stats.unpushedCommits, "commit", "commits")] : []),
+    ...(files ? [countOf(files, "changed file", "changed files")] : []),
+  ];
+  return parts.length ? `Bundling ${parts.join(" and ")}` : "Packaging the handoff summary";
+}
+
 /** What the summarize step is doing, as its meter line. */
 function summarizeMeter(transfer: ThreadHandoffTransfer): string {
   const agent = transfer.agentLabel ?? "The agent";
@@ -103,6 +128,7 @@ export function threadHandoffMeter(
     case "summarize":
       return summarizeMeter(transfer);
     case "package":
+      if (transfer.packageStats) return threadHandoffBundleMeter(transfer.packageStats);
       return isContinuation(transfer)
         ? "Packaging the handoff summary and changes"
         : "Reading the thread's history";

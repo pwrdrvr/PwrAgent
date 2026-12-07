@@ -11,6 +11,7 @@ import {
   FEDERATION_EVACUATION_START_CHANNEL,
   FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
 } from "../../../shared/ipc";
+import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { ThreadEvacuationService } from "../../federation/thread-evacuation-service";
 import { isFederationWindowWebContents } from "../federation-window-registry";
@@ -56,6 +57,7 @@ export function registerThreadEvacuationIpc(): void {
   const active = new ThreadEvacuationService({
     summarize: async (params) => await getDesktopFederationRuntime().summarizeForHandoff(params),
     send: async (request, options) => await getDesktopFederationRuntime().handoffInstanceThread(request, undefined, options),
+    hold: (params) => getDesktopBackendRegistry().holdThreadForMove(params),
     onUpdate: publish,
     progressThrottleMs: UPDATE_INTERVAL_MS,
   });
@@ -86,5 +88,5 @@ export function disposeThreadEvacuationIpc(): void {
 
 /** Whether a move is running, so quitting can say so. */
 export function isThreadEvacuationRunning(): boolean {
-  return service?.snapshot()?.phase === "running";
+  return service?.isRunning() ?? false;
 }

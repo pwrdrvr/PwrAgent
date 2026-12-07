@@ -77,12 +77,23 @@ export function threadLockRefusalMessage(lock: Pick<ThreadLock, "note">): string
   return `${THREAD_LOCK_REFUSAL_PREFIX}: ${note} Unlock it before starting a turn.`;
 }
 
+const THREAD_MOVING_REFUSAL_PREFIX = "This thread is moving to ";
+
 /**
- * Whether an error message is a lock refusal. The refusal crosses IPC and
- * federation as text, and its note is free text that can read like any other
- * error ("repair in progress"), so callers that classify errors by wording
- * must ask this first.
+ * The refusal while a bulk move holds a thread between writing its summary
+ * and transferring it. It is a short lock: every caller that holds work on a
+ * lock refusal holds it on this one too, and releases it with the hold.
+ */
+export function threadMovingRefusalMessage(machine: string): string {
+  return `${THREAD_MOVING_REFUSAL_PREFIX}${machine.trim() || "another machine"}.`;
+}
+
+/**
+ * Whether an error message is a lock refusal, including a bulk move's hold.
+ * The refusal crosses IPC and federation as text, and its note is free text
+ * that can read like any other error ("repair in progress"), so callers that
+ * classify errors by wording must ask this first.
  */
 export function isThreadLockRefusal(message: string): boolean {
-  return message.includes(THREAD_LOCK_REFUSAL_PREFIX);
+  return message.includes(THREAD_LOCK_REFUSAL_PREFIX) || message.includes(THREAD_MOVING_REFUSAL_PREFIX);
 }

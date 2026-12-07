@@ -510,6 +510,10 @@ export function SendThreadToMachineDialog(props: {
         : `${target.label} has no project ${
           project?.repositoryKey ? "with this origin" : `named ${project?.label ?? "like this one"}`
         }. Enter the path of a clone there that shares this repository's history.`;
+  // A Git project with no known remote bundles its whole history.
+  const noRemoteHint = project && !project.repositoryKey && !project.repositoryKeys?.length
+    ? "This repository has no remote. Its full history travels with the thread."
+    : undefined;
 
   // Why Send is off, under the actions.
   const blockedReason = sending
@@ -563,7 +567,12 @@ export function SendThreadToMachineDialog(props: {
             until the {noun.toLowerCase()} finishes.
           </p>
           <div role="status" aria-live="polite">
-            <ThreadHandoffSteps transfer={transfer} />
+            <ThreadHandoffSteps
+              transfer={transfer}
+              {...(props.desktopApi?.stopThreadHandoffWait
+                ? { onStopWait: () => void props.desktopApi?.stopThreadHandoffWait?.({ handoffId: transfer.handoffId }) }
+                : {})}
+            />
           </div>
           {transfer.link === "waiting" ? (
             <p className="workspace-handoff-dialog__note">
@@ -706,6 +715,9 @@ export function SendThreadToMachineDialog(props: {
               >
                 {repositoryHint}
               </span>
+            ) : null}
+            {noRemoteHint ? (
+              <span className="thread-handoff-dialog__hint">{noRemoteHint}</span>
             ) : null}
           </div>
         ) : null}

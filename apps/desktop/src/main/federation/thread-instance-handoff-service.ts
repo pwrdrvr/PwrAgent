@@ -3,7 +3,7 @@ import { createGitHandoffService } from "@pwragent/federation/git-instance-hando
 import { runGitCommand } from "../app-server/git-executable";
 import { computeWorktreePath, releaseWorktreePathReservation } from "../app-server/git-directory-service";
 import { lockExternallyAddedWorktree, unlockBeforeExternalRemoval } from "../app-server/managed-worktree";
-export { THREAD_HANDOFF_METHODS, THREAD_HANDOFF_RETRY_NOW_EVENT } from "@pwragent/federation/thread-instance-handoff-service";
+export { THREAD_HANDOFF_METHODS, THREAD_HANDOFF_RETRY_NOW_EVENT, THREAD_HANDOFF_STOP_NOW_EVENT } from "@pwragent/federation/thread-instance-handoff-service";
 export type { ImportInstanceThreadRequest, ThreadHandoffSendOptions, ThreadHandoffSummary } from "@pwragent/federation/thread-instance-handoff-service";
 
 type Options = ConstructorParameters<typeof SharedHandoffService>[0];

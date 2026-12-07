@@ -30,10 +30,18 @@ export const THREAD_HANDOFF_METHODS = {
 } as const;
 
 export const THREAD_HANDOFF_RETRY_NOW_EVENT = "retry-now";
+/** Dispatched on `stopNow`: stop the source turn being waited on and send a digest. */
+export const THREAD_HANDOFF_STOP_NOW_EVENT = "stop-now";
 export type ThreadHandoffSendOptions = {
   onProgress?: (progress: ThreadHandoffProgress) => void;
   signal?: AbortSignal;
   retryNow?: EventTarget;
+  /**
+   * The operator's Stop Now for a send that waits on a running turn. With
+   * it, a Wait has no deadline: it ends when the turn does or on Stop Now.
+   * Without it (agent tools, peers), every wait stays bounded.
+   */
+  stopNow?: EventTarget;
   /**
    * A summary already written for this handoff, as a bulk move writes them
    * ahead of the transfers. Local only: never part of a peer's request.
@@ -84,6 +92,11 @@ export type ContinuationHandoffBackend = {
     runningPolicy: ThreadHandoffRunningPolicy;
     signal?: AbortSignal;
     onState: (state: ThreadHandoffSummarizeState) => void;
+    /**
+     * Stop Now: stop the running turn and use a transcript digest. Present
+     * only for an operator's send, whose Wait then has no deadline.
+     */
+    stopNow?: EventTarget;
   }): Promise<{ summary: string; source: ThreadHandoffSummaryMode; warnings: string[] }>;
   /** Receiver: backends a continuation can start on here. */
   listContinuationBackends(): Promise<AppServerBackendKind[]>;
@@ -433,10 +446,16 @@ export class ThreadInstanceHandoffService {
     sendOptions.retryNow?.addEventListener(THREAD_HANDOFF_RETRY_NOW_EVENT, retryNow);
     try {
       if (request.operation === "move") await this.options.assertMovable?.(request.sourceThreadId, sourceBackend);
+      let waitingSince: number | undefined;
       const summarized = sendOptions.summary ?? await continuation.summarize({
         backend: sourceBackend, threadId: request.sourceThreadId, handoffId,
         mode: choice.summaryMode ?? "agent", runningPolicy: choice.runningPolicy ?? "wrap_up", signal,
-        onState: (state) => progress("summarize", { summarize: state }),
+        ...(sendOptions.stopNow ? { stopNow: sendOptions.stopNow } : {}),
+        onState: (state) => {
+          const waiting = state === "wait" || state === "wrap_up";
+          if (waiting) waitingSince ??= Date.now();
+          progress("summarize", { summarize: state, ...(waiting && waitingSince !== undefined ? { waitingSince } : {}) });
+        },
       });
       const summary = boundThreadHandoffSummary(summarized.summary);
       if (!summary) throw new Error("The handoff summary was empty.");
@@ -463,6 +482,7 @@ export class ThreadInstanceHandoffService {
             const relative = path.relative(await realpath(repository), await realpath(source.cwd!)).split(path.sep).join("/");
             if (relative) git.cwdRelative = relative;
             bundle = await readFile(bundlePath);
+            progress("package", { packageStats: git.stats });
           }
           const { stats: _stats, ...gitMetadata } = git ?? { stats: undefined };
           const prepared = await this.options.prepareTarget(request.targetInstanceId, {

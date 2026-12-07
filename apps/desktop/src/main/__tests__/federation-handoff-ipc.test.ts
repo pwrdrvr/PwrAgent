@@ -8,6 +8,7 @@ import {
   FEDERATION_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
   FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL,
+  FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
   THREAD_HANDOFF_CANCELLED_MESSAGE,
 } from "../../shared/ipc";
 import type { ThreadHandoffSendOptions } from "../federation/thread-instance-handoff-service";
@@ -119,6 +120,71 @@ describe("federation handoff-thread ipc", () => {
       handoffId: HANDOFF_ID,
       targetRepositoryPath: "/Users/operator/src/PwrAgent",
     }, undefined, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  });
+
+  it("passes a continuation and its source backend through, rebuilt from known fields", async () => {
+    // Regression: the controller rebuilt the request without these, so every
+    // dialog send fell back to the Codex history fork and a non-Codex thread
+    // was refused.
+    await invokeHandoff({
+      sourceThreadId: "thread-1", targetInstanceId: "pwr_studio", operation: "move", handoffId: HANDOFF_ID,
+      sourceBackend: "acp:antigravity",
+      continuation: {
+        backend: "claude", model: "opus", reasoningEffort: "high", executionMode: "auto",
+        summaryMode: "digest", runningPolicy: "wait", instructions: "Run the e2e suite first.", extra: "dropped",
+      },
+    });
+    expect(runtime.handoffInstanceThread).toHaveBeenCalledWith({
+      sourceThreadId: "thread-1", targetInstanceId: "pwr_studio", operation: "move", handoffId: HANDOFF_ID,
+      sourceBackend: "acp:antigravity",
+      continuation: {
+        backend: "claude", model: "opus", reasoningEffort: "high", executionMode: "auto",
+        summaryMode: "digest", runningPolicy: "wait", instructions: "Run the e2e suite first.",
+      },
+    }, undefined, expect.objectContaining({ stopNow: expect.any(EventTarget) }));
+  });
+
+  it.each([
+    ["an unknown source backend", { sourceBackend: "gemini" }],
+    ["an unknown summary mode", { continuation: { summaryMode: "fast" } }],
+    ["oversized instructions", { continuation: { instructions: "x".repeat(2_001) } }],
+    ["a continuation that is not an object", { continuation: "claude" }],
+  ])("refuses %s", async (_name, extra) => {
+    await expect(invokeHandoff({
+      sourceThreadId: "thread-1", targetInstanceId: "pwr_studio", operation: "copy", handoffId: HANDOFF_ID, ...extra,
+    })).rejects.toThrow("Invalid thread handoff request");
+    expect(runtime.handoffInstanceThread).not.toHaveBeenCalled();
+  });
+
+  it("lets only the owning window stop a continuation's wait", async () => {
+    let stops = 0;
+    let finish!: () => void;
+    runtime.handoffInstanceThread.mockImplementation(async (
+      _request: unknown,
+      _source: unknown,
+      options: ThreadHandoffSendOptions,
+    ) => {
+      options.stopNow?.addEventListener("stop-now", () => {
+        stops += 1;
+      });
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return result;
+    });
+    const owner = windowSender(1);
+    await register();
+    const running = handlers.get(FEDERATION_HANDOFF_THREAD_CHANNEL)!({ sender: owner }, {
+      sourceThreadId: "thread-1", targetInstanceId: "pwr_studio", operation: "copy", handoffId: HANDOFF_ID,
+      continuation: {},
+    });
+    await vi.waitFor(() => expect(runtime.handoffInstanceThread).toHaveBeenCalled());
+    await handlers.get(FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL)!({ sender: { id: 2 } }, { handoffId: HANDOFF_ID });
+    expect(stops).toBe(0);
+    await handlers.get(FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL)!({ sender: owner }, { handoffId: HANDOFF_ID });
+    expect(stops).toBe(1);
+    finish();
+    await expect(running).resolves.toEqual(result);
   });
 
   it("omits a blank repository path, as a Workspaces thread sends none", async () => {

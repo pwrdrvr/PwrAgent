@@ -1,6 +1,7 @@
 import type {
   HandoffInstanceThreadResult,
   ThreadHandoffContinuationChoice,
+  ThreadHandoffGitStats,
   ThreadHandoffPhase,
   ThreadHandoffProgress,
   ThreadHandoffSummarizeState,
@@ -45,6 +46,10 @@ export type ThreadHandoffTransfer = {
   phase: ThreadHandoffPhase;
   /** What the summarize step is doing, for its meter. */
   summarize?: ThreadHandoffSummarizeState;
+  /** While the summarize step waits on a running turn: since when (epoch ms). */
+  waitingSince?: number;
+  /** What the Git bundle carries, once written. */
+  packageStats?: ThreadHandoffGitStats;
   bytesCommitted?: number;
   /**
    * Bytes the receiver has acknowledged, which the bar draws. It can fall back
@@ -152,9 +157,15 @@ function applyProgress(
   // The summarize step's state belongs to that step alone.
   if (progress.phase !== "summarize") {
     delete next.summarize;
-  } else if (progress.summarize !== undefined) {
-    next.summarize = progress.summarize;
+    delete next.waitingSince;
+  } else {
+    if (progress.summarize !== undefined) next.summarize = progress.summarize;
+    if (progress.waitingSince !== undefined) next.waitingSince = progress.waitingSince;
+    else if (progress.summarize !== undefined && progress.summarize !== "wait" && progress.summarize !== "wrap_up") {
+      delete next.waitingSince;
+    }
   }
+  if (progress.packageStats !== undefined) next.packageStats = progress.packageStats;
   if (waiting && progress.disconnectedAt !== undefined) {
     next.disconnectedAt = progress.disconnectedAt;
   } else if (!waiting) {
