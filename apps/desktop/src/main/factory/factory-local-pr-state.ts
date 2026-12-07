@@ -468,24 +468,34 @@ export async function collectFactoryLocalPrStates(
         && snoozedUntil !== undefined
         && Number.isFinite(snoozedUntil)
         && now < snoozedUntil;
-      const meta = getCachedThreadMeta(identity);
       const summary: FactoryLinkedThreadSummary = {
         threadRef: buildThreadUrl({ backend: identity.backend, threadId: identity.threadId }),
-        ...(meta?.updatedAt !== undefined ? { updatedAt: meta.updatedAt } : {}),
         running: identity.running,
         snoozed,
         ...(snoozed ? { snoozedUntil } : {}),
         settled,
       };
-      return { identity, overlay, meta, locked, summary };
+      return { identity, overlay, locked, summary };
+    });
+    // Sort all linked threads (active/running/unsettled before settled, unlocked
+    // before idle-locked, newest UUIDv7 threadRef first) BEFORE bounding review
+    // scans and cachedThreadMeta lookups so O(MAX_THREADS_PER_PR) bounds hold
+    // while active unsettled threads always enter the top slice ahead of settled ones.
+    pairedSummaries.sort((left, right) => {
+      const leftIdleLocked = left.locked && !left.identity.running ? 1 : 0;
+      const rightIdleLocked = right.locked && !right.identity.running ? 1 : 0;
+      if (leftIdleLocked !== rightIdleLocked) return leftIdleLocked - rightIdleLocked;
+      return compareThreadSummaries(left.summary, right.summary);
     });
     // Exclude idle locked threads from active Factory display while keeping them in
     // review scanning so existing managed reviews on the PR head are preserved.
     const visiblePairedSummaries = pairedSummaries.filter((entry) => !entry.locked || entry.identity.running);
-    visiblePairedSummaries.sort((left, right) => compareThreadSummaries(left.summary, right.summary));
-    // Only enrich title/harness for the bounded top MAX_THREADS_PER_PR threads that can survive slicing.
-    for (const entry of visiblePairedSummaries.slice(0, MAX_THREADS_PER_PR)) {
-      const meta = entry.meta;
+    // Only call cachedThreadMeta for the bounded top MAX_THREADS_PER_PR visible
+    // threads that can survive slicing, then re-sort that bounded slice with updatedAt.
+    const topVisible = visiblePairedSummaries.slice(0, MAX_THREADS_PER_PR);
+    for (const entry of topVisible) {
+      const meta = getCachedThreadMeta(entry.identity);
+      if (meta?.updatedAt !== undefined) entry.summary.updatedAt = meta.updatedAt;
       const overlayTitle = cleanCachedThreadTitle(
         entry.overlay?.title,
         entry.overlay?.titleSource,
@@ -500,7 +510,11 @@ export async function collectFactoryLocalPrStates(
       if (title) entry.summary.title = title;
       if (harnessLabel) entry.summary.harnessLabel = harnessLabel;
     }
-    const localSummaries = visiblePairedSummaries.map((entry) => entry.summary);
+    topVisible.sort((left, right) => compareThreadSummaries(left.summary, right.summary));
+    const localSummaries = [
+      ...topVisible.map((entry) => entry.summary),
+      ...visiblePairedSummaries.slice(MAX_THREADS_PER_PR).map((entry) => entry.summary),
+    ];
     const seenRefs = new Set(localSummaries.map((entry) => entry.threadRef));
     const combinedSummaries = [
       ...localSummaries,

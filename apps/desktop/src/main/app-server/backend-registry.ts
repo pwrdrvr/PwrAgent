@@ -23139,7 +23139,11 @@ export class DesktopBackendRegistry {
             const initialTools = overlay?.codexAgentToolsMcp ? [] : await this.buildCodexParentDynamicTools(
               this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
               {
-                eagerTools: await this.resolveEagerPwrAgentTools(threadId),
+                // Match startThread's creation-time eager set so prepareFreshNativeVoiceThread
+                // verifies the exact catalog registered when this thread started.
+                eagerTools: overlay?.agent?.name === VOICE_MANAGER_AGENT_NAME
+                  ? VOICE_MANAGER_EAGER_TOOLS
+                  : undefined,
                 caller: { backend: "codex", threadId },
                 tokenMiserOverride: overlay?.tokenMiserEnabled,
                 jobMonitorCreationEnabled: overlay?.jobMonitorCreationEnabled !== false

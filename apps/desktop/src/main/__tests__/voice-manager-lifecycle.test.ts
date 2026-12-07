@@ -207,7 +207,7 @@ describe("Voice manager tool catalog refresh, rotation, and tool contracts", () 
     const createTool = buildPwrAgentFederationToolDefinitions(undefined)
       .find((tool) => tool.name === "create_instance_thread")!;
     expect(createTool.description).not.toContain("Read ~/.pwragent/AGENTS.md for startup preferences when it exists.");
-    expect(createTool.description).toContain("never run shell commands");
+    expect(createTool.description.toLowerCase()).toContain("never run shell commands");
     const branchDesc = ((createTool.inputSchema.properties as Record<string, { description?: string }>).branchName?.description) ?? "";
     expect(branchDesc).toContain("head branch");
     expect(branchDesc).toContain("raw commit SHA");
