@@ -17,6 +17,7 @@ import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { PluginsSettings as PluginsSettingsComponent } from "../PluginsSettings";
+import { McpServerIconBadge } from "../McpServerIconBadge";
 import { hasFlaggedRemoteHeaders, inspectRemoteHeaderRow } from "../RemoteConnectionFields";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
@@ -2561,5 +2562,48 @@ describe("Remote MCP gateway UI review regressions", () => {
     fireEvent.click(within(oauthRow).getByRole("button", { name: "Edit" }));
     const oauthDialog = await screen.findByRole("dialog", { name: "Edit connection" });
     expect(within(oauthDialog).getByRole("button", { name: /Custom OAuth client/i })).toBeInTheDocument();
+  });
+
+  it("shares one MutationObserver across many McpServerIconBadge instances and creates none for monograms", () => {
+    const originalObserver = globalThis.MutationObserver;
+    let observerCount = 0;
+    class CountingMutationObserver {
+      observe = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+      constructor(_cb: MutationCallback) {
+        observerCount += 1;
+      }
+    }
+    vi.stubGlobal("MutationObserver", CountingMutationObserver);
+    try {
+      // 15 monogram badges without iconDataUrl create 0 theme observers.
+      const monogramView = render(
+        <>
+          {Array.from({ length: 15 }, (_, idx) => (
+            <McpServerIconBadge key={idx} displayName={`Server ${idx}`} />
+          ))}
+        </>,
+      );
+      expect(observerCount).toBe(0);
+      monogramView.unmount();
+
+      // 20 image icon badges share a single document theme MutationObserver.
+      const iconView = render(
+        <>
+          {Array.from({ length: 20 }, (_, idx) => (
+            <McpServerIconBadge
+              key={idx}
+              displayName={`Icon Server ${idx}`}
+              iconDataUrl={`data:image/png;base64,iVBORw0KGgo=${idx}`}
+            />
+          ))}
+        </>,
+      );
+      expect(observerCount).toBe(1);
+      iconView.unmount();
+    } finally {
+      vi.stubGlobal("MutationObserver", originalObserver);
+    }
   });
 });

@@ -2185,12 +2185,17 @@ export class McpConnectionGatewayService {
     if (targetIpc && (request.headers?.length || request.oauthClient)) {
       throw new Error("Local IPC connections do not support HTTP headers or OAuth clients.");
     }
-    const previousRemoteSecrets: McpRemoteConnectionSecrets = hasStoredRemoteSecrets(existing)
-      ? await this.remoteSecrets.read(existing.id).catch((): McpRemoteConnectionSecrets => ({ headers: {} }))
-      : { headers: {} };
     // Never carry stored remote secrets (API-key headers or OAuth client secret)
     // across an origin change.
     const originChanged = !targetIpc && !hasSameRemoteOrigin(existing.serverUrl, targetUrl);
+    // Only tolerate a vault read failure when old secrets are being discarded
+    // anyway (origin change or switch to IPC); otherwise failing closed prevents
+    // an unrelated edit from silently overwriting stored secrets with `{}`.
+    const previousRemoteSecrets: McpRemoteConnectionSecrets = hasStoredRemoteSecrets(existing)
+      ? (targetIpc || originChanged
+          ? await this.remoteSecrets.read(existing.id).catch((): McpRemoteConnectionSecrets => ({ headers: {} }))
+          : await this.remoteSecrets.read(existing.id))
+      : { headers: {} };
     const reusableRemoteSecrets: McpRemoteConnectionSecrets = originChanged
       ? { headers: {} }
       : previousRemoteSecrets;
@@ -2246,7 +2251,8 @@ export class McpConnectionGatewayService {
               : {})
         : {}),
     };
-    const remoteSecretsChanged = !sameRemoteSecrets(previousRemoteSecrets, nextRemoteSecrets);
+    const mustClearOldSecrets = hasStoredRemoteSecrets(existing) && (originChanged || targetIpc);
+    const remoteSecretsChanged = mustClearOldSecrets || !sameRemoteSecrets(previousRemoteSecrets, nextRemoteSecrets);
 
     const {
       connection,
@@ -2290,17 +2296,7 @@ export class McpConnectionGatewayService {
       try {
         await this.remoteSecrets.write(connection.id, nextRemoteSecrets);
       } catch (error) {
-        this.registry.update({
-          connectionId: existing.id,
-          displayName: existing.displayName,
-          serverUrl: existing.serverUrl,
-          autoReauthorize: existing.autoReauthorize,
-          ...(existing.kind === "remote" && (existing.authMode === "oauth" || existing.authMode === "none")
-            ? { authMode: existing.authMode }
-            : {}),
-          headers: existing.headers ?? [],
-          oauthClient: existing.oauthClient ?? null,
-        });
+        this.registry.restore(existing);
         throw error;
       }
     }

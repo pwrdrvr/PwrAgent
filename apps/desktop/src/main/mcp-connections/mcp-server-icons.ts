@@ -108,6 +108,7 @@ export function extractServerInfoIconSrc(serverInfo: unknown): string | undefine
 type CacheEntry = {
   at: number;
   icon?: string;
+  advertisedSrc?: string;
 };
 
 /**
@@ -119,6 +120,10 @@ type CacheEntry = {
 export class McpServerIconCache {
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, Promise<string | undefined>>();
+  private readonly advertisedInFlight = new Map<string, Promise<string | undefined>>();
+  private readonly candidateCache = new Map<string, CacheEntry>();
+  private readonly candidateInFlight = new Map<string, Promise<string | undefined>>();
+  private readonly keyEpochs = new Map<string, number>();
   private readonly fetchFn: FetchLike;
   private readonly now: () => number;
   private readonly timeoutMs: number;
@@ -135,13 +140,13 @@ export class McpServerIconCache {
 
   /** Return a fresh cached icon synchronously without starting network I/O. */
   peek(serverUrl: string): string | undefined {
-    const entry = this.readFresh(serverUrl);
+    const entry = this.readFresh(this.cache, serverUrl);
     return entry?.icon;
   }
 
   /** Whether a fresh hit or miss is already cached for `serverUrl`. */
   hasFresh(serverUrl: string): boolean {
-    return this.readFresh(serverUrl) !== undefined;
+    return this.readFresh(this.cache, serverUrl) !== undefined;
   }
 
   /**
@@ -155,33 +160,54 @@ export class McpServerIconCache {
     advertisedSrc: string,
     headers?: Readonly<Record<string, string>>,
   ): Promise<string | undefined> {
-    const inline = sanitizeInlineIconDataUrl(advertisedSrc);
+    const trimmedSrc = advertisedSrc.trim();
+    const fresh = this.readFresh(this.cache, serverUrl);
+    if (fresh?.icon && fresh.advertisedSrc === trimmedSrc) {
+      return fresh.icon;
+    }
+    const inline = sanitizeInlineIconDataUrl(trimmedSrc);
     if (inline) {
-      this.store(serverUrl, inline);
+      this.store(this.cache, serverUrl, inline, trimmedSrc);
       return inline;
     }
     const base = parseTrustedOAuthUrl(serverUrl);
     if (!base) return undefined;
     let resolved: URL;
     try {
-      resolved = new URL(advertisedSrc, base.href);
+      resolved = new URL(trimmedSrc, base.href);
     } catch {
       return undefined;
     }
     if (resolved.origin !== base.origin) return undefined;
-    const icon = await this.fetchImageDataUrl(resolved, headers);
-    if (icon) {
-      this.store(serverUrl, icon);
+    const flightKey = `${serverUrl}\0${resolved.href}`;
+    const existing = this.advertisedInFlight.get(flightKey);
+    if (existing) return await existing;
+
+    const epoch = this.keyEpoch(serverUrl);
+    const promise = (async () => {
+      const icon = await this.fetchImageDataUrl(resolved, headers);
+      if (icon && this.keyEpoch(serverUrl) === epoch) {
+        this.store(this.cache, serverUrl, icon, trimmedSrc);
+      }
+      return this.keyEpoch(serverUrl) === epoch ? icon : undefined;
+    })();
+    this.advertisedInFlight.set(flightKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.advertisedInFlight.get(flightKey) === promise) {
+        this.advertisedInFlight.delete(flightKey);
+      }
     }
-    return icon;
   }
 
   /**
    * Look up a cached icon or fetch the server's favicon. Deduplicates
-   * concurrent requests for the same URL and bounds total runtime.
+   * concurrent requests for the same URL and across endpoints sharing the same
+   * favicon host, and bounds total runtime.
    */
   async resolveFavicon(serverUrl: string): Promise<string | undefined> {
-    const fresh = this.readFresh(serverUrl);
+    const fresh = this.readFresh(this.cache, serverUrl);
     if (fresh !== undefined) return fresh.icon;
     const existing = this.inFlight.get(serverUrl);
     if (existing) return await existing;
@@ -189,51 +215,109 @@ export class McpServerIconCache {
     const destination = parseTrustedOAuthUrl(serverUrl);
     if (!destination) return undefined;
 
+    const epoch = this.keyEpoch(serverUrl);
     const promise = (async () => {
       try {
         for (const candidate of mcpFaviconCandidates(destination)) {
-          const icon = await this.fetchImageDataUrl(new URL(candidate));
+          const icon = await this.resolveCandidateFavicon(candidate);
           if (icon) {
-            this.store(serverUrl, icon);
-            return icon;
+            if (this.keyEpoch(serverUrl) === epoch) {
+              this.store(this.cache, serverUrl, icon);
+            }
+            return this.keyEpoch(serverUrl) === epoch ? icon : undefined;
           }
         }
-        this.store(serverUrl, undefined);
+        if (this.keyEpoch(serverUrl) === epoch) {
+          this.store(this.cache, serverUrl, undefined);
+        }
         return undefined;
       } catch {
-        this.store(serverUrl, undefined);
+        if (this.keyEpoch(serverUrl) === epoch) {
+          this.store(this.cache, serverUrl, undefined);
+        }
         return undefined;
-      } finally {
-        this.inFlight.delete(serverUrl);
       }
     })();
     this.inFlight.set(serverUrl, promise);
-    return await promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlight.get(serverUrl) === promise) {
+        this.inFlight.delete(serverUrl);
+      }
+    }
   }
 
   forget(serverUrl: string): void {
+    this.keyEpochs.set(serverUrl, this.keyEpoch(serverUrl) + 1);
     this.cache.delete(serverUrl);
+    this.inFlight.delete(serverUrl);
+    const parsed = parseTrustedOAuthUrl(serverUrl);
+    if (parsed) {
+      for (const candidate of mcpFaviconCandidates(parsed)) {
+        this.candidateCache.delete(candidate);
+      }
+    }
   }
 
-  private readFresh(key: string): CacheEntry | undefined {
-    const entry = this.cache.get(key);
+  private keyEpoch(key: string): number {
+    return this.keyEpochs.get(key) ?? 0;
+  }
+
+  private async resolveCandidateFavicon(candidateUrl: string): Promise<string | undefined> {
+    const fresh = this.readFresh(this.candidateCache, candidateUrl);
+    if (fresh !== undefined) return fresh.icon;
+    const existing = this.candidateInFlight.get(candidateUrl);
+    if (existing) return await existing;
+
+    const promise = (async () => {
+      try {
+        const icon = await this.fetchImageDataUrl(new URL(candidateUrl));
+        this.store(this.candidateCache, candidateUrl, icon);
+        return icon;
+      } catch {
+        this.store(this.candidateCache, candidateUrl, undefined);
+        return undefined;
+      }
+    })();
+    this.candidateInFlight.set(candidateUrl, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.candidateInFlight.get(candidateUrl) === promise) {
+        this.candidateInFlight.delete(candidateUrl);
+      }
+    }
+  }
+
+  private readFresh(store: Map<string, CacheEntry>, key: string): CacheEntry | undefined {
+    const entry = store.get(key);
     if (!entry) return undefined;
     const ttl = entry.icon !== undefined ? FOUND_TTL_MS : MISSING_TTL_MS;
     if (this.now() - entry.at >= ttl) {
-      this.cache.delete(key);
+      store.delete(key);
       return undefined;
     }
     return entry;
   }
 
-  private store(key: string, icon: string | undefined): void {
-    if (this.cache.has(key)) {
-      this.cache.delete(key);
-    } else if (this.cache.size >= MAX_CACHE_ENTRIES) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) this.cache.delete(oldest);
+  private store(
+    store: Map<string, CacheEntry>,
+    key: string,
+    icon: string | undefined,
+    advertisedSrc?: string,
+  ): void {
+    if (store.has(key)) {
+      store.delete(key);
+    } else if (store.size >= MAX_CACHE_ENTRIES) {
+      const oldest = store.keys().next().value;
+      if (oldest !== undefined) store.delete(oldest);
     }
-    this.cache.set(key, { at: this.now(), icon });
+    store.set(key, {
+      at: this.now(),
+      icon,
+      ...(advertisedSrc !== undefined ? { advertisedSrc } : {}),
+    });
   }
 
   private async fetchImageDataUrl(

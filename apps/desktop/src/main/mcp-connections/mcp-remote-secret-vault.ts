@@ -30,6 +30,8 @@ export type McpRemoteSecretSettings = Pick<
 export class McpRemoteSecretVault {
   private resolvedSettings?: McpRemoteSecretSettings;
   private writeQueue: Promise<void> = Promise.resolve();
+  private cachedEnvelope?: RemoteSecretEnvelope;
+  private readInFlight?: Promise<RemoteSecretEnvelope>;
 
   constructor(private readonly options: { settings?: McpRemoteSecretSettings } = {}) {}
 
@@ -40,7 +42,7 @@ export class McpRemoteSecretVault {
 
   /** Stored secret headers and OAuth client secret for one connection. */
   async read(connectionId: string): Promise<McpRemoteConnectionSecrets> {
-    const connections = (await this.readEnvelope()).connections;
+    const connections = (await this.readCachedEnvelope()).connections;
     if (!Object.hasOwn(connections, connectionId)) {
       return { headers: dictionary<string>() };
     }
@@ -58,20 +60,30 @@ export class McpRemoteSecretVault {
   async write(connectionId: string, value: McpRemoteConnectionSecrets): Promise<void> {
     const normalized = normalizeSecretEntry(value);
     await this.enqueue(async () => {
-      const envelope = await this.readEnvelope();
-      if (isEmptySecretEntry(normalized)) {
-        if (!Object.hasOwn(envelope.connections, connectionId)) return;
-        delete envelope.connections[connectionId];
-      } else {
-        envelope.connections[connectionId] = normalized;
-      }
-      await this.persist(envelope);
-      const after = (await this.readEnvelope()).connections;
-      const saved = Object.hasOwn(after, connectionId) ? after[connectionId]! : {};
-      if (canonicalSecretJson(saved) !== canonicalSecretJson(normalized)) {
-        throw new Error(
-          "PwrAgent could not save this server's secrets. Encrypted storage may be unavailable.",
-        );
+      try {
+        const envelope = await this.readEnvelopeFromStore();
+        if (isEmptySecretEntry(normalized)) {
+          if (!Object.hasOwn(envelope.connections, connectionId)) {
+            this.cachedEnvelope = envelope;
+            return;
+          }
+          delete envelope.connections[connectionId];
+        } else {
+          envelope.connections[connectionId] = normalized;
+        }
+        await this.persist(envelope);
+        const afterEnvelope = await this.readEnvelopeFromStore();
+        const after = afterEnvelope.connections;
+        const saved = Object.hasOwn(after, connectionId) ? after[connectionId]! : {};
+        if (canonicalSecretJson(saved) !== canonicalSecretJson(normalized)) {
+          throw new Error(
+            "PwrAgent could not save this server's secrets. Encrypted storage may be unavailable.",
+          );
+        }
+        this.cachedEnvelope = afterEnvelope;
+      } catch (error) {
+        this.cachedEnvelope = undefined;
+        throw error;
       }
     });
   }
@@ -86,7 +98,22 @@ export class McpRemoteSecretVault {
     await run;
   }
 
-  private async readEnvelope(): Promise<RemoteSecretEnvelope> {
+  private async readCachedEnvelope(): Promise<RemoteSecretEnvelope> {
+    if (this.cachedEnvelope) return this.cachedEnvelope;
+    if (!this.readInFlight) {
+      this.readInFlight = this.readEnvelopeFromStore()
+        .then((envelope) => {
+          this.cachedEnvelope = envelope;
+          return envelope;
+        })
+        .finally(() => {
+          this.readInFlight = undefined;
+        });
+    }
+    return await this.readInFlight;
+  }
+
+  private async readEnvelopeFromStore(): Promise<RemoteSecretEnvelope> {
     const raw = await this.settings.resolveMcpRemoteConnectionSecrets();
     if (!raw) return { version: 1, connections: dictionary() };
     try {

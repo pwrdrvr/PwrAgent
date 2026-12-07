@@ -137,7 +137,7 @@ export class McpOAuthSessionCoordinator {
 
   async configured(): Promise<boolean> {
     await this.ensureLoaded();
-    return Boolean(this.credential?.tokens?.access_token);
+    return Boolean(this.activeCredential()?.tokens?.access_token);
   }
 
   /**
@@ -196,7 +196,7 @@ export class McpOAuthSessionCoordinator {
     this.setState("connecting");
     this.connectingStateVersion = this.stateVersion;
     this.credentialGenerationBeforeAuthorization = this.generation;
-    const previous = this.credential;
+    const previous = this.activeCredential();
     const redirectChanged =
       previous?.redirectUrl !== undefined
       && previous.redirectUrl !== params.redirectUrl.href;
@@ -285,7 +285,7 @@ export class McpOAuthSessionCoordinator {
         // can be replaced by its prior state or a newly committed credential.
         if (this.generation !== this.credentialGenerationBeforeAuthorization) {
           this.setState("ready");
-        } else if (previous?.tokens?.access_token && this.credential === previous) {
+        } else if (previous?.tokens?.access_token && this.activeCredential() === previous) {
           this.setState(
             this.stateBeforeAuthorization ?? "ready",
             this.detailBeforeAuthorization,
@@ -369,7 +369,7 @@ export class McpOAuthSessionCoordinator {
 
   private async tokenSnapshot(): Promise<TokenSnapshot> {
     await this.ensureLoaded();
-    const accessToken = this.credential?.tokens?.access_token;
+    const accessToken = this.activeCredential()?.tokens?.access_token;
     if (!accessToken) {
       this.setState("reauthorization_required");
       throw new McpReauthorizationRequiredError();
@@ -384,7 +384,7 @@ export class McpOAuthSessionCoordinator {
     await this.ensureLoaded();
     if (
       this.generation !== rejected.generation
-      || this.credential?.tokens?.access_token !== rejected.accessToken
+      || this.activeCredential()?.tokens?.access_token !== rejected.accessToken
     ) {
       return false;
     }
@@ -432,7 +432,7 @@ export class McpOAuthSessionCoordinator {
 
   private async refreshNow(expectedGeneration: number, discovery: McpDiscovery, attempt: number): Promise<void> {
     if (this.generation !== expectedGeneration) return;
-    const current = this.credential;
+    const current = this.activeCredential();
     if (!current?.tokens?.refresh_token) {
       this.setState("reauthorization_required");
       throw new McpReauthorizationRequiredError(
@@ -553,6 +553,13 @@ export class McpOAuthSessionCoordinator {
     return response;
   }
 
+  private activeCredential(): McpOAuthCredential | undefined {
+    if (this.unsavedCredential && this.unsavedCredential.epoch === this.revocationEpoch) {
+      return this.unsavedCredential.credential;
+    }
+    return this.credential;
+  }
+
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) {
       await this.flushUnsavedCredential();
@@ -619,11 +626,12 @@ export class McpOAuthSessionCoordinator {
       // for best-effort flush once durable storage recovers, while still
       // surfacing the storage error so callers never treat an unpersisted
       // write as durable.
+      const previousRefreshToken = this.activeCredential()?.tokens?.refresh_token;
       if (
         options.allowInMemoryFallback
         && this.revocationEpoch === expectedEpoch
         && credential.tokens?.refresh_token
-        && credential.tokens.refresh_token !== this.credential?.tokens?.refresh_token
+        && credential.tokens.refresh_token !== previousRefreshToken
       ) {
         this.unsavedCredential = {
           credential: structuredClone(credential),

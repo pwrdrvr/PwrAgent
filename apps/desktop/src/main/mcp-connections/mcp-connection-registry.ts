@@ -761,6 +761,17 @@ export class McpConnectionRegistry {
     };
   }
 
+  /** Restore a prior connection snapshot verbatim when a paired secret write fails. */
+  restore(snapshot: McpConnectionRecord): void {
+    const current = this.readStoredConnections();
+    if (!current.some((connection) => connection.id === snapshot.id)) return;
+    this.writeStoredConnections(
+      current.map((connection) =>
+        connection.id === snapshot.id ? structuredClone(snapshot) : connection,
+      ),
+    );
+  }
+
   remove(connectionId: string): boolean {
     if (isBuiltInMcpConnectionId(connectionId)) {
       throw new Error("Built-in MCP connections cannot be removed.");

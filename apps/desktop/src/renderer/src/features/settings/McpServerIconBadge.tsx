@@ -1,8 +1,37 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
 type IconTone = "dark" | "light" | "mixed" | "opaque";
 
 const iconToneCache = new Map<string, IconTone>();
+const themeSubscribers = new Set<() => void>();
+let sharedThemeObserver: MutationObserver | undefined;
+
+function subscribeDocumentDarkTheme(callback: () => void): () => void {
+  if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
+    return () => undefined;
+  }
+  themeSubscribers.add(callback);
+  if (!sharedThemeObserver) {
+    sharedThemeObserver = new MutationObserver(() => {
+      for (const listener of themeSubscribers) listener();
+    });
+    sharedThemeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+  }
+  return () => {
+    themeSubscribers.delete(callback);
+    if (themeSubscribers.size === 0 && sharedThemeObserver) {
+      sharedThemeObserver.disconnect();
+      sharedThemeObserver = undefined;
+    }
+  };
+}
+
+function noopSubscribe(): () => void {
+  return () => undefined;
+}
 
 function isDocumentDarkTheme(): boolean {
   if (typeof document === "undefined") return true;
@@ -101,7 +130,16 @@ export function McpServerIconBadge(props: {
   const [tone, setTone] = useState<IconTone>(() =>
     props.iconDataUrl ? (iconToneCache.get(props.iconDataUrl) ?? "mixed") : "mixed",
   );
-  const [isDark, setIsDark] = useState<boolean>(isDocumentDarkTheme);
+  const validDataUrl = props.iconDataUrl && failedSrc !== props.iconDataUrl
+    ? props.iconDataUrl
+    : undefined;
+  // Share a single document theme observer across all icon badges, and only
+  // subscribe when this badge actually renders an image that needs tone plating.
+  const isDark = useSyncExternalStore(
+    validDataUrl ? subscribeDocumentDarkTheme : noopSubscribe,
+    isDocumentDarkTheme,
+    () => true,
+  );
 
   useEffect(() => {
     if (!props.iconDataUrl) {
@@ -111,19 +149,6 @@ export function McpServerIconBadge(props: {
     setTone(iconToneCache.get(props.iconDataUrl) ?? "mixed");
   }, [props.iconDataUrl]);
 
-  useEffect(() => {
-    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
-    const observer = new MutationObserver(() => setIsDark(isDocumentDarkTheme()));
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    return () => observer.disconnect();
-  }, []);
-
-  const validDataUrl = props.iconDataUrl && failedSrc !== props.iconDataUrl
-    ? props.iconDataUrl
-    : undefined;
   const inverse = Boolean(validDataUrl) && (
     (tone === "dark" && isDark) || (tone === "light" && !isDark)
   );
