@@ -15,10 +15,9 @@ import {
   type FederationBackendOperations,
 } from "../federation/federation-backend-bridge";
 import type { MaterializeDirectoryLaunchpadRequest } from "@pwragent/shared/contracts/agent";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { CodexEnvironmentStartupError } from "../app-server/codex-environment-runtime";
 import type { ThreadDirectoryService } from "../app-server/thread-directory-service";
-import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createTestDesktopBackendRegistry as createDesktopBackendRegistry, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
 /**
  * The rule a starting row rests on: a start that prepares a workspace is in

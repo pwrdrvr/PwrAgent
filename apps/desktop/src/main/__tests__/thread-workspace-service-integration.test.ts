@@ -15,8 +15,9 @@ import {
   createKimiAcpRegistry,
   callRegistryMcpTool,
   answerAcpSessionCancel,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { registryModules } from "../app-server/backend-registry-wiring";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { launchpadStorageKey } from "@pwragent/shared/contracts/navigation";
 import {

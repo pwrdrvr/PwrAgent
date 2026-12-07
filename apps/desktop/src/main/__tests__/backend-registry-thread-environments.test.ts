@@ -5,8 +5,8 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   createKimiAcpRegistry,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { PendingEnvironmentLaunchStore } from "../app-server/pending-environment-launch-store";
 import type { Options as ClaudeOptions, Query as ClaudeQuery, SDKMessage as ClaudeMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeSessionStore } from "../claude/claude-session-store";

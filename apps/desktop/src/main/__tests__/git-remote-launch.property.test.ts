@@ -131,8 +131,10 @@ it("keeps attachment history and skips forge discovery when a checkout vanishes 
     history: [pr], discovered: [], forgeLookups: 0,
   });
   for (const cwd of ["vanished-history", "vanished-discovery"]) {
+    // The failed HEAD read invalidates the checkout evidence. Guessing a
+    // local default or listing remotes again cannot establish it.
     expect(runner.mock.calls.filter(([path]) => path === cwd).map(([, args]) => args[0]))
-      .toEqual(["config", "symbolic-ref", "for-each-ref", "remote"]);
+      .toEqual(["config", "symbolic-ref"]);
   }
 });
 

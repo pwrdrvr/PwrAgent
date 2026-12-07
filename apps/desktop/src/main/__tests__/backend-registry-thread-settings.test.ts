@@ -13,8 +13,8 @@ import {
   answerAcpSessionCancel,
   emitCompletedTurn,
   discoverCodexBackendForTest,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import fc from "fast-check";
 import type { ClaudeBackend } from "../claude/claude-backend";
 import {

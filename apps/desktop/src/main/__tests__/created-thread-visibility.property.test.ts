@@ -4,12 +4,11 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { createDeferred, expectedDir, MockBackendClient, rememberCollapsedDirectoryWithPinnedThread } from "./helpers/backend-registry-fixture";
+import { createTestDesktopBackendRegistry as createDesktopBackendRegistry, createDeferred, expectedDir, MockBackendClient, rememberCollapsedDirectoryWithPinnedThread } from "./helpers/backend-registry-fixture";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 async function assertWorktreePlacement(options: {

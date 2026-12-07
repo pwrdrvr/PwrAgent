@@ -4,9 +4,8 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { listBackgroundCodexEnvironmentOptions } from "../app-server/codex-environment-config";
-import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createTestDesktopBackendRegistry as createDesktopBackendRegistry, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
