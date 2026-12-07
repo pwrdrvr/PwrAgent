@@ -14,7 +14,7 @@ import type {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { PrChip } from "../PrChip";
-import { PullRequestMergeProvider, type PullRequestMergeService } from "../pull-request-merge-context";
+import { PullRequestMergeProvider, useThreadPullRequestMerge, type PullRequestMergeService } from "../pull-request-merge-context";
 
 /**
  * The sidebar card's merge, as the design has it: the pill runs the
@@ -383,6 +383,39 @@ describe("PullRequestMergeProvider", () => {
     desktopApi.mergeThreadPullRequest.mockRejectedValueOnce(new Error("not mergeable"));
     await service!.merge({ thread: { ...THREAD, federationTarget: owner }, pr: pr(), method: "squash", rememberMethod: false });
     expect(showNotice.mock.lastCall?.[0].threadLink).toMatchObject({ threadId: "thread-a", instanceId: "peer-a" });
+  });
+
+  it("names an off-page peer thread in the merge notice from its PR card", async () => {
+    const owner = { scope: "remote", instanceId: "peer-a" } as const;
+    const thread: NavigationThreadSummary = {
+      source: THREAD.backend, id: THREAD.threadId, title: "Release checklist", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: true },
+      federation: {
+        ref: { ...THREAD, target: owner }, instanceLabel: "Build Mac",
+        capabilities: ["thread_pull_request_merge_v1", "turn_control"],
+      },
+    };
+    const desktopApi = api();
+    const showNotice = vi.fn();
+    function Card() {
+      const merge = useThreadPullRequestMerge(thread);
+      return <PrChip pr={pr()} showRepoPrefix={false} onOpen={vi.fn()} cardActions {...(merge ? { merge } : {})} />;
+    }
+    render(
+      <PullRequestMergeProvider desktopApi={desktopApi as unknown as DesktopApi} showNotice={showNotice}>
+        <Card />
+      </PullRequestMergeProvider>,
+    );
+    const card = await openCard();
+    fireEvent.click(within(card).getByText("Squash merge"));
+    await act(async () => { fireEvent.click(within(card).getByText("Squash merge")); });
+    expect(desktopApi.mergeThreadPullRequest).toHaveBeenCalledWith({
+      ...THREAD, federationTarget: owner, url: pr().url, method: "squash", rememberMethod: false,
+    });
+    expect(showNotice.mock.lastCall?.[0].threadLink).toEqual({
+      ...THREAD, title: thread.title, titleSource: thread.titleSource,
+      instanceId: owner.instanceId, instanceLabel: "Build Mac",
+    });
   });
 
   it("gives a window without the merge API no service", () => {

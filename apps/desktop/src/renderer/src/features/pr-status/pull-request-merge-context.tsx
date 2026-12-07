@@ -9,7 +9,16 @@ import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-to
 import type { DesktopApi } from "../../lib/desktop-api";
 import { isFederationViewerWindow } from "../../lib/federation-window";
 import { ipcErrorMessage } from "../../lib/open-path-failure";
+import type { ResolvedThreadLink } from "../../lib/thread-links";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
+
+export type PullRequestMergeSubject = {
+  thread: ThreadPullRequestMergeTarget;
+  /** Display metadata captured with the PR, for a thread outside the loaded navigation rows. */
+  threadLink?: Pick<ResolvedThreadLink, "title" | "titleSource" | "instanceLabel"> | undefined;
+};
+
+export type PrCardMerge = PullRequestMergeSubject & { service: PullRequestMergeService };
 
 /**
  * What a sidebar PR card needs to merge its PR. The merge runs in main and
@@ -19,8 +28,7 @@ import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 export type PullRequestMergeService = {
   api: DesktopApi;
   /** Resolves `true` once the PR merged or joined its queue. */
-  merge: (request: {
-    thread: ThreadPullRequestMergeTarget;
+  merge: (request: PullRequestMergeSubject & {
     pr: PrSummary;
     method: ThreadTodoMergeMethod;
     rememberMethod: boolean;
@@ -36,7 +44,7 @@ const PullRequestMergeContext = createContext<PullRequestMergeService | undefine
  * peer's thread names its owner, which runs the merge; see
  * `resolvePullRequestMergeRoute`.
  */
-export function threadPullRequestMergeTarget(
+function threadPullRequestMergeTarget(
   thread: Pick<NavigationThreadSummary, "source" | "id" | "federation">,
 ): ThreadPullRequestMergeTarget | undefined {
   const route = resolvePullRequestMergeRoute({
@@ -64,17 +72,18 @@ export function usePullRequestMergeService(): PullRequestMergeService | undefine
  * thread does not have attached, so callers pass this only to those chips.
  */
 export function useThreadPullRequestMerge(
-  thread: Pick<NavigationThreadSummary, "source" | "id" | "federation"> | undefined,
-): { thread: ThreadPullRequestMergeTarget; service: PullRequestMergeService } | undefined {
+  thread: Pick<NavigationThreadSummary, "source" | "id" | "title" | "titleSource" | "federation"> | undefined,
+): PrCardMerge | undefined {
   const service = usePullRequestMergeService();
   const target = service && thread ? threadPullRequestMergeTarget(thread) : undefined;
-  // Keyed on the route, not the thread's federation object, which a
-  // navigation snapshot rebuilds with equal content: memoized chips keep
-  // bailing out.
+  // Fresh navigation snapshots with the same route and display fields can reuse the chip props.
   const owner = target?.federationTarget?.scope === "remote" ? target.federationTarget.instanceId : undefined;
   const routed = target !== undefined;
   const source = thread?.source;
   const id = thread?.id;
+  const title = thread?.title;
+  const titleSource = thread?.titleSource;
+  const instanceLabel = owner ? thread?.federation?.instanceLabel : undefined;
   return useMemo(() => service && routed && source && id
     ? {
         thread: {
@@ -82,9 +91,14 @@ export function useThreadPullRequestMerge(
           threadId: id,
           ...(owner ? { federationTarget: { scope: "remote" as const, instanceId: owner } } : {}),
         },
+        threadLink: {
+          title: title ?? id,
+          ...(titleSource ? { titleSource } : {}),
+          ...(instanceLabel ? { instanceLabel } : {}),
+        },
         service,
       }
-    : undefined, [service, routed, owner, source, id]);
+    : undefined, [service, routed, owner, source, id, title, titleSource, instanceLabel]);
 }
 
 export function PullRequestMergeProvider(props: {
@@ -94,16 +108,15 @@ export function PullRequestMergeProvider(props: {
   children: ReactNode;
 }) {
   const { desktopApi, showNotice } = props;
-  const merge = useCallback<PullRequestMergeService["merge"]>(async ({ thread, pr, method, rememberMethod, mergeOpenLayersBelow }) => {
+  const merge = useCallback<PullRequestMergeService["merge"]>(async ({ thread, threadLink, pr, method, rememberMethod, mergeOpenLayersBelow }) => {
     const label = `#${pr.number}`;
     // The toast names the thread and the PR as chips that open them; their
     // titles come with the chips' hover cards and the copied notice.
     const subjects = {
       threadLink: {
+        ...(threadLink ?? { title: thread.threadId }),
         backend: thread.backend,
         threadId: thread.threadId,
-        // The chip shows the thread's loaded title in place of its id.
-        title: thread.threadId,
         ...(thread.federationTarget?.scope === "remote" ? { instanceId: thread.federationTarget.instanceId } : {}),
       },
       pullRequest: pr,
