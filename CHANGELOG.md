@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.10 - 2026-12-07
+
+- Factory - Set up project workflows from agent threads and intake work from multiple trackers or local sources. Reset delivery-loop sources to repository defaults or change the Linear team without re-enrolling.
+- Thread Handoffs - Continue work on another machine from any backend, move threads in bulk, and use Hold, Minimize, or Stop Now during handoff. Start a thread from the project index.
+- Composer - Save prompts for reuse from the slash picker and attach audio to supported Codex turns. Repeated Agent change errors can reopen the composer notice.
+- Codex - Open MCP apps and files returned by tools, see provider-reported usage in thread pricing, and preserve transcript items across live updates and reloads. Load command output on demand when opening single-turn history.
+- Workspace Tools - Open checkout details from the transcript and opt in to experimental source-file outlines for coding agents.
+
 ## v1.6.9 - 2026-12-07
 
 - Factory - Define repository policy in .pwragent/FACTORY.md and load optional workflow files from the default branch. Triage incoming work and record structured outcomes for finished runs. New briefs support screenshots, model selection, and workspace controls.
