@@ -1,8 +1,10 @@
+export const FILE_OUTLINE = "file_outline";
 export const HANDOFF_TASK = "handoff_task";
 export const CREATE_JOB_MONITOR = "create_monitor_delegation";
 export const READ_TOOL_GUIDE = "read_tool_guide";
 
 export const ORIENTED_PWRAGENT_TOOLS: ReadonlySet<string> = new Set([
+  FILE_OUTLINE,
   HANDOFF_TASK,
   CREATE_JOB_MONITOR,
   READ_TOOL_GUIDE,
@@ -22,11 +24,13 @@ export function buildPwrAgentCapabilityOrientation(
 ): string | undefined {
   const handoff = has(HANDOFF_TASK);
   const monitor = has(CREATE_JOB_MONITOR);
-  if (!handoff && !monitor) return undefined;
+  const outline = has(FILE_OUTLINE);
+  if (!handoff && !monitor && !outline) return undefined;
   return [
     "PwrAgent capabilities.",
     ...(handoff ? ["Delegate scoped work to another PwrAgent thread with handoff_task."] : []),
     ...(monitor ? ["When available, use create_monitor_delegation for an explicit Job Monitor or a long command without a built-in wait."] : []),
+    ...(outline ? ["Use file_outline to locate symbols in a source file before reading selected lines."] : []),
     searchInstructions[route],
     ...(has(READ_TOOL_GUIDE) ? ["Use read_tool_guide for workflow guidance."] : []),
   ].join(" ");

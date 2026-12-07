@@ -98,6 +98,7 @@ export function resolveAgentToolCatalogs(params: {
   tokenMiserFocused?: TokenMiserFocusedSummaries;
   starMapHandler?: PwrAgentStarMapHandler;
   threadTodoHandler?: PwrAgentThreadTodoHandler;
+  fileOutlineTool?: import("./agent-tool-definition").AgentToolDefinition;
   terminalOutputHandler?: TerminalOutputToolHandler;
   openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   factoryHandler?: PwrAgentFactoryHandler;
@@ -122,6 +123,7 @@ export function resolveAgentToolCatalogs(params: {
   const appDynamicTools = appRouter.buildDynamicToolSpecs();
   const threadRouter = new AgentToolRouter([
     ...buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler),
+    ...(params.fileOutlineTool ? [params.fileOutlineTool] : []),
     ...buildTerminalOutputToolDefinitions(params.terminalOutputHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent thread tool." });
   const threadDynamicTools = threadRouter.buildDynamicToolSpecs();

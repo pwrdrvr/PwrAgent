@@ -9,6 +9,7 @@ const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const require = createRequire(path.join(desktop, "package.json"));
 export const headlessEntries = {
   index: "src/main/headless/index.ts",
+  "file-outline-worker": "src/main/file-outline/file-outline-worker.ts",
   "storage-maintenance-worker": "src/main/state/storage-maintenance-worker.ts",
   "claude-session-reader-worker": "src/main/claude/claude-session-reader-worker.ts",
   "mcp-connection-bridge": "src/main/mcp-connections/mcp-connection-bridge-entry.ts",

@@ -1,0 +1,149 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { parser as go } from "@lezer/go";
+import { parser as python } from "@lezer/python";
+import { parser as rust } from "@lezer/rust";
+import ts from "typescript";
+
+type Span = { start: number; end: number; kind: string; name: string };
+type Node = ReturnType<typeof rust.parse>["topNode"];
+
+function typescriptSpans(file: string, source: string): Span[] {
+  const snapshot = ts.ScriptSnapshot.fromString(source);
+  const service = ts.createLanguageService({
+    getScriptFileNames: () => [file],
+    getScriptVersion: () => "0",
+    getScriptSnapshot: (name) => name === file ? snapshot : undefined,
+    getCurrentDirectory: () => path.dirname(file),
+    getCompilationSettings: () => ({ allowJs: true, noLib: true, noResolve: true }),
+    getDefaultLibFileName: () => "",
+    fileExists: (name) => name === file,
+    readFile: (name) => name === file ? source : undefined,
+  });
+  const spans: Span[] = [];
+  const callable = new Set(["function", "method", "constructor", "getter", "setter"]);
+  function collect(items: readonly ts.NavigationTree[] = [], parent = "") {
+    for (const item of items) {
+      if (item.kind === "alias") continue;
+      const name = parent ? parent + "." + item.text : item.text;
+      if (!parent || callable.has(item.kind)) {
+        for (const { start, length } of item.spans) spans.push({ start, end: start + length, kind: item.kind, name });
+      }
+      collect(item.childItems, name);
+    }
+  }
+  try {
+    collect(service.getNavigationTree(file).childItems);
+    return spans;
+  } finally {
+    service.dispose();
+  }
+}
+
+const kinds: Readonly<Record<string, string>> = {
+  // Python
+  ClassDefinition: "class", FunctionDefinition: "function", AssignStatement: "var",
+  // Go
+  FunctionDecl: "function", MethodDecl: "method", MethodElem: "method", TypeSpec: "type", ConstSpec: "const", VarSpec: "var",
+  // Rust
+  ModItem: "mod", StructItem: "struct", EnumItem: "enum", UnionItem: "union", TraitItem: "trait",
+  ImplItem: "impl", FunctionItem: "fn", TypeItem: "type", ConstItem: "const", StaticItem: "static",
+  MacroDefinition: "macro",
+};
+
+function declarationName(node: Node, source: string): string | undefined {
+  const text = (child: Node | null | undefined) => child ? source.slice(child.from, child.to) : undefined;
+  if (node.name === "ImplItem") {
+    // Preserve the trait in a trait impl to distinguish two implementations on the same type.
+    const first = node.getChild("TypeParamList")?.nextSibling ?? node.getChild("impl")?.nextSibling;
+    const last = (node.getChild("WhereClause") ?? node.getChild("DeclarationList"))?.prevSibling;
+    return first && last ? source.slice(first.from, last.to) : undefined;
+  }
+  if (node.name === "MethodDecl") {
+    const method = text(node.getChild("FieldName"));
+    const param = node.getChild("Parameters")?.getChild("Parameter");
+    const receiver = text(param?.lastChild)?.replace(/^\*/, "").split("[")[0];
+    return receiver && method ? receiver + "." + method : method;
+  }
+  if (node.name === "AssignStatement") return node.firstChild?.name === "VariableName" ? text(node.firstChild) : undefined;
+  if (node.name === "MethodElem") return text(node.getChild("FieldName"));
+  return text(node.getChild("DefName") ?? node.getChild("BoundIdentifier") ?? node.getChild("TypeIdentifier")
+    ?? node.getChild("VariableName") ?? node.getChild("Identifier"));
+}
+
+function grammarSpans(parser: typeof rust, source: string): Span[] {
+  const spans: Span[] = [];
+  const parents: string[] = [];
+  const scopeEnds: number[] = [];
+  parser.parse(source).iterate({
+    enter(node) {
+      const kind = kinds[node.name];
+      if (!kind) return;
+      // Go var and const declarations within a function are local implementation details.
+      if ((node.name === "VarSpec" || node.name === "ConstSpec" || node.name === "AssignStatement") && parents.length) return;
+      const syntax = node.node;
+      const names = node.name === "VarSpec" || node.name === "ConstSpec"
+        ? syntax.getChildren("DefName").map((child) => source.slice(child.from, child.to))
+        : [declarationName(syntax, source)];
+      let declaration = syntax;
+      while (declaration.parent?.name === "DecoratedStatement" || declaration.parent?.name === "AttributeItem") {
+        declaration = declaration.parent;
+      }
+      const start = declaration.from;
+      // Python suite nodes may include the newline after the final statement.
+      let end = syntax.to;
+      while (end > start && /\s/.test(source[end - 1])) end--;
+      for (const name of names) {
+        if (name) spans.push({ start, end, kind, name: [...parents, name].join(".") });
+      }
+      if (names.length === 1 && names[0]) {
+        parents.push(names[0]);
+        scopeEnds.push(syntax.from);
+      }
+    },
+    leave(node) {
+      if (kinds[node.name] && scopeEnds.at(-1) === node.from) {
+        parents.pop();
+        scopeEnds.pop();
+      }
+    },
+  });
+  return spans;
+}
+
+export function outlineSource(file: string, source: string, query = "", offset = 0): string {
+  const extension = path.extname(file).toLowerCase();
+  const parser = extension === ".py" || extension === ".pyi" ? python
+    : extension === ".go" ? go : extension === ".rs" ? rust : undefined;
+  if (!parser && !/^\.(?:[cm]?[jt]s|[jt]sx)$/.test(extension)) {
+    throw new Error("Expected a JavaScript, TypeScript, Python, Go, or Rust source file.");
+  }
+  const filter = query.toLowerCase();
+  // Lezer grammars consume LF input. Keep the digest over the original file.
+  const parsedSource = parser ? source.replace(/\r\n?/g, "\n") : source;
+  const spans = (parser ? grammarSpans(parser, parsedSource) : typescriptSpans(file, source))
+    .filter(({ name }) => name.toLowerCase().includes(filter)).sort((a, b) => a.start - b.start);
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > spans.length) throw new Error("Offset exceeds the matching span count.");
+  const starts = [0];
+  for (const newline of parsedSource.matchAll(/\r\n|[\r\n\u2028\u2029]/g)) starts.push(newline.index + newline[0].length);
+  function lineAt(position: number): number {
+    let low = 0;
+    let high = starts.length;
+    while (low + 1 < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (starts[mid] <= position) low = mid;
+      else high = mid;
+    }
+    return low + 1;
+  }
+  const revision = createHash("sha256").update(source).digest("hex").slice(0, 12);
+  let output = `${parsedSource.length ? lineAt(parsedSource.length - 1) : 0} lines | ${spans.length} matching spans | sha256 ${revision}\n`;
+  for (let index = offset; index < spans.length; index++) {
+    const { start, end, kind, name } = spans[index];
+    const row = `${lineAt(start)}-${lineAt(Math.max(start, end - 1))} ${kind} ${name}`.replace(/\s+/g, " ");
+    const label = row.length > 200 ? row.slice(0, 199) + "…" : row;
+    if (Buffer.byteLength(output) + Buffer.byteLength(label) + 32 > 4096) return output + `next --offset ${index}\n`;
+    output += label + "\n";
+  }
+  return output;
+}

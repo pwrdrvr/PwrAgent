@@ -1717,6 +1717,7 @@ export type DesktopSettingsSnapshot = {
     researchEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in Federation and local resource checkout tools for agents. Defaults to off. */
     resourceCheckoutsEnabled?: DesktopSettingsValue<boolean>;
+    fileOutlineEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in focused questions over retained output; independent of ordinary gating. */
     tokenMiserFocusedSummariesEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in helper review for ambiguous poll-shaped parent activity. */
@@ -2170,6 +2171,7 @@ export type DesktopSettingsConfigPatch = {
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
+    fileOutlineEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
     tokenMiserDiagnosticsEnabled?: boolean;

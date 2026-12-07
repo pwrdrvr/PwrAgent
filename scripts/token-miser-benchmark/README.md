@@ -159,9 +159,9 @@ Code Mode matching still checks the complete owner-issued raw or JSON-quoted tex
 
 ## File outline experiment
 
-From the repository root, run `node scripts/token-miser-benchmark/file-map.mjs FILE` in the agent's native shell. The prototype uses the installed TypeScript navigation tree for a single JS, JSX, TS or TSX file. Each row gives an inclusive line range, a declaration kind, and a qualified name. Use the harness's ordinary ranged read to open an interesting body.
+From the repository root, run `node scripts/token-miser-benchmark/file-map.mjs FILE` in the agent's native shell. The CLI shares its parser with the experimental `file_outline` tool. JS/TS (including JSX/TSX) uses the TypeScript navigation tree. Python, Go and Rust use bundled Lezer grammars. Each row gives an inclusive line range, a declaration kind, and a qualified name. Use the harness's ordinary ranged read to open an interesting body.
 
-Pass `--query claimNext` to filter by a case-insensitive substring of the qualified name. Pages are capped at 4 KiB. Use the returned `--offset` with the same file and query for the next page. If the digest changes between reads, refresh the map. The root view includes top-level declarations and nested callables. Imports and ordinary local variables are omitted. This is a developer CLI experiment.
+Pass `--query claimNext` to filter by a case-insensitive substring of the qualified name. Pages are capped at 4 KiB. Use the returned `--offset` with the same file and query for the next page. If the digest changes between reads, refresh the map. The root view includes top-level declarations and nested callables. Imports and ordinary local variables are omitted. The one-shot cost and completeness measurements cover JS/TS navigation only.
 
 [One-shot file outline evaluation](file-outline-eval.md) records the prompt selection, pinned revisions, answer grading, cost and replay procedure.
 

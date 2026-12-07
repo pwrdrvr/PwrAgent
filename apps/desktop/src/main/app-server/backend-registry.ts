@@ -236,6 +236,7 @@ import type {
 } from "../../shared/codex-protocol-capture";
 import {
   resolveActiveProfileName,
+  resolvePwragentRoot,
 } from "../profile";
 import {
   createThreadSearchStorage,
@@ -643,7 +644,8 @@ import {
   toDynamicToolResponse,
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
-import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR, ORIENTED_PWRAGENT_TOOLS } from "../agent-tools/pwragent-capability-orientation";
+import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
+import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR, FILE_OUTLINE, ORIENTED_PWRAGENT_TOOLS } from "../agent-tools/pwragent-capability-orientation";
 import {
   buildPwrAgentToolSearchDefinition,
   MESSAGING_EAGER_TOOLS,
@@ -2818,6 +2820,7 @@ export class DesktopBackendRegistry {
       get threadPrAutoDispatchHandler() { return current().threadPrAutoDispatchHandler; },
       get threadStarts() { return current().threadStarts; },
       get threadTodoHandler() { return current().threadTodoHandler; },
+      get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
@@ -3476,6 +3479,18 @@ export class DesktopBackendRegistry {
     if (!id?.startsWith("checkout:")) return undefined;
     return this.prepareCheckoutWakeup?.(entry, id)
       ?? Promise.resolve([{ type: "text", text: "The resource checkout could not be verified. Do not start the dependent work." }]);
+  }
+
+  private get fileOutlineEnabled(): boolean {
+    return this.configStore?.read("experimental")?.fileOutlineEnabled === true;
+  }
+
+  private get fileOutlineTool() {
+    return this.fileOutlineEnabled ? buildFileOutlineTool({
+      enabled: () => this.fileOutlineEnabled,
+      workspace: ({ backend, threadId }) => this.resolveThreadWorkspaceCwd(backend, threadId),
+      privateStorageRoots: [...this.localFilePrivateStorageRoots, resolvePwragentRoot()],
+    }) : undefined;
   }
 
   setResourceCheckoutHandler(
@@ -11273,6 +11288,7 @@ export class DesktopBackendRegistry {
       boundedCommandCapture: backend === "codex" && this.boundedCommandsEnabled(tokenMiserOverride) ? this.boundedCommandCapture : undefined,
       starMapHandler: this.starMapHandler,
       threadTodoHandler: this.threadTodoHandler,
+      fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
@@ -20539,6 +20555,7 @@ export class DesktopBackendRegistry {
     return buildPwrAgentCapabilityOrientation(
       (name) => isAgentToolAdvertisedLocally(name)
         && (mcp || catalog?.includes(name) === true)
+        && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
       search ? "codex" : "codexDirect",
     );
@@ -20584,6 +20601,7 @@ export class DesktopBackendRegistry {
         boundedCommandCapture: boundedCommandsEnabled ? this.boundedCommandCapture : undefined,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
@@ -24267,6 +24285,7 @@ export class DesktopBackendRegistry {
         boundedCommandCapture: this.boundedCommandCapture,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,

@@ -287,6 +287,7 @@ export type DesktopSettingsConfig = {
     tokenMiserSummarizer?: TokenMiserSummarizerMode;
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
+    fileOutlineEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
@@ -1321,6 +1322,9 @@ export function desktopSettingsPatchToEdits(
   }
   if (patch.experimental?.researchEnabled !== undefined) {
     set(["experimental", "research_enabled"], patch.experimental.researchEnabled);
+  }
+  if (patch.experimental?.fileOutlineEnabled !== undefined) {
+    set(["experimental", "file_outline_enabled"], patch.experimental.fileOutlineEnabled);
   }
   if (patch.experimental?.resourceCheckoutsEnabled !== undefined) {
     set(
@@ -2966,6 +2970,7 @@ function normalizeDesktopConfig(
         readBoolean(experimental?.token_miser_default_enabled),
       codexAgentToolsMcp: readBoolean(experimental?.codex_agent_tools_mcp),
       researchEnabled: readBoolean(experimental?.research_enabled),
+      fileOutlineEnabled: readBoolean(experimental?.file_outline_enabled),
       resourceCheckoutsEnabled: readBoolean(
         experimental?.resource_checkouts_enabled,
       ),
