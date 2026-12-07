@@ -778,6 +778,7 @@ export class AcpAgentClient {
   private readonly normalizerOptions: AcpSessionReplayNormalizerOptions;
   private replayKit?: AcpReplayKit;
   private activeOperations = 0;
+  private readonly activeSessionOperations = new Map<string, number>();
   private disposed = false;
   private idleOperationWaiter?: PromiseWithResolvers<void>;
   private targetedCloseTail = Promise.resolve();
@@ -1114,7 +1115,7 @@ export class AcpAgentClient {
         },
         { forceLoad: true },
       );
-    });
+    }, metadata.sessionId);
   }
 
   /**
@@ -1203,7 +1204,7 @@ export class AcpAgentClient {
       this.rememberSessionModeMenu(forkedProtocolId, result);
       await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
       return metadata;
-    });
+    }, params.sessionId);
   }
 
   /**
@@ -1247,7 +1248,7 @@ export class AcpAgentClient {
       this.sessionAdditionalDirectories.delete(sessionId);
       this.forgetSessionActivity(sessionId, protocolSessionId, false);
       return true;
-    });
+    }, sessionId);
   }
 
   /** Grok vendor RPC: inject a mid-turn interjection (`_x.ai/interject`). */
@@ -1326,6 +1327,7 @@ export class AcpAgentClient {
   }
 
   async listGrokSkills(cwd: string, protocolSessionId?: string): Promise<AppServerSkillSummary[]> {
+    const appSessionId = protocolSessionId ? this.appSessionIdFor(protocolSessionId) : undefined;
     return await this.withOperation(async () => {
       const result = await this.options.transport.request("_x.ai/skills/list", {
         cwd,
@@ -1333,7 +1335,7 @@ export class AcpAgentClient {
         refresh: true,
       }, GROK_SKILLS_LIST_TIMEOUT_MS);
       return grokListedSkills(result);
-    });
+    }, appSessionId);
   }
 
   async refreshGrokSkills(cwd: string, sessionId: string): Promise<boolean> {
@@ -1404,7 +1406,7 @@ export class AcpAgentClient {
   /** Release just this session; never cancel another session on the process. */
   async closeSessionForArchive(sessionId: string): Promise<boolean> {
     this.options.assertSessionOwner?.(sessionId);
-    if (this.activeTurns.has(sessionId) || this.hasActiveOperations()) {
+    if (this.hasActiveSessionWork(sessionId)) {
       throw new Error("An ACP operation is still active; the checkout was kept.");
     }
     return await this.closeOwnedSession(sessionId);
@@ -1423,13 +1425,24 @@ export class AcpAgentClient {
     this.normalizers.delete(sessionId);
   }
 
+  hasActiveSessionWork(sessionId: string): boolean {
+    return (
+      this.activeTurns.has(sessionId)
+      || this.hasActiveSessionOperations(sessionId)
+      || this.hasNativeBackgroundWork(sessionId)
+    );
+  }
+
+  private hasActiveSessionOperations(sessionId: string): boolean {
+    return (this.activeSessionOperations.get(sessionId) ?? 0) > 0;
+  }
+
   private sessionTransferBusy(sessionId: string): boolean {
-    return this.activeTurns.has(sessionId) || this.hasActiveOperations() || this.hasNativeBackgroundWork(sessionId);
+    return this.hasActiveSessionWork(sessionId);
   }
 
   private resolveReadyTransfers(): void {
     const disconnected = this.disconnected;
-    if (!disconnected && this.hasActiveOperations()) return;
     for (const [sessionId, waiter] of this.transferWaiters) {
       if (!disconnected && this.sessionTransferBusy(sessionId)) continue;
       this.transferWaiters.delete(sessionId);
@@ -1476,10 +1489,10 @@ export class AcpAgentClient {
       this.sessionNotificationQueues.delete(sessionId);
       this.forgetSessionActivity(sessionId, protocolSessionId, retainMcpGrants);
       return true;
-    });
+    }, sessionId);
   }
 
-  private supportsSessionClose(): boolean {
+  supportsSessionClose(): boolean {
     return this.runtimeCapabilities?.agentCapabilities?.session?.close === true;
   }
 
@@ -1587,6 +1600,7 @@ export class AcpAgentClient {
       || this.sessionsWithoutFaithfulReload.has(sessionId)
       || this.pendingManagedReviewSessions.has(sessionId)
       || this.activeTurns.has(sessionId)
+      || this.hasActiveSessionOperations(sessionId)
       || this.pendingPermissionRequests.has(sessionId)
       || this.loadingSessions.has(protocolSessionId)
       || this.suppressedControlPromptSessions.has(protocolSessionId)
@@ -1796,12 +1810,28 @@ export class AcpAgentClient {
 
   // Count the whole public operation, including setup before the transport
   // request and state updates after it, so launch replacement cannot dispose
-  // this client at either edge of an in-flight RPC.
-  private async withOperation<T>(operation: () => Promise<T>): Promise<T> {
+  // this client at either edge of an in-flight RPC. Session-scoped operations
+  // also track their own session id so unrelated peer work never blocks a
+  // transfer or archive close.
+  private async withOperation<T>(operation: () => Promise<T>, sessionId?: string): Promise<T> {
     this.activeOperations += 1;
+    if (sessionId) {
+      this.activeSessionOperations.set(
+        sessionId,
+        (this.activeSessionOperations.get(sessionId) ?? 0) + 1,
+      );
+    }
     try {
       return await operation();
     } finally {
+      if (sessionId) {
+        const remaining = (this.activeSessionOperations.get(sessionId) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.activeSessionOperations.delete(sessionId);
+        } else {
+          this.activeSessionOperations.set(sessionId, remaining);
+        }
+      }
       this.activeOperations -= 1;
       if (this.activeOperations === 0) this.wakeIdleOperationWaiter();
       this.resolveReadyTransfers();
@@ -1933,7 +1963,7 @@ export class AcpAgentClient {
             ?? `Prompt ${promptIndex + 1}`,
         }];
       });
-    });
+    }, sessionId);
   }
 
   async rewindSession(params: {
@@ -1975,7 +2005,7 @@ export class AcpAgentClient {
           readStringValue(result, "prompt_text")
           ?? readStringValue(result, "promptText"),
       };
-    });
+    }, params.sessionId);
   }
 
   async steerSession(params: {
@@ -1996,6 +2026,7 @@ export class AcpAgentClient {
     if (this.options.backendId === "acp:antigravity") {
       return await this.withOperation(
         async () => await this.steerAntigravitySession(params),
+        params.sessionId,
       );
     }
     return await this.withOperation(async () => {
@@ -2093,7 +2124,7 @@ export class AcpAgentClient {
         }
       }
       return { delivery: "currentTurn" };
-    });
+    }, params.sessionId);
   }
 
   /**
@@ -2301,7 +2332,7 @@ export class AcpAgentClient {
           this.unboundGrokTrust.clear();
         }
       }
-    });
+    }, params.sessionId);
   }
 
   private async startSessionOperation(
@@ -2561,6 +2592,7 @@ export class AcpAgentClient {
   ): Promise<AppServerThreadReplay> {
     return await this.withOperation(
       async () => await this.loadSessionOperation(metadata, options),
+      metadata.sessionId,
     );
   }
 
@@ -2619,7 +2651,10 @@ export class AcpAgentClient {
   }
 
   async refreshSession(metadata: AcpSessionMetadata): Promise<void> {
-    await this.withOperation(async () => await this.ensureSession(metadata));
+    await this.withOperation(
+      async () => await this.ensureSession(metadata),
+      metadata.sessionId,
+    );
   }
 
   async antigravityWorkspaceMatches(metadata: AcpSessionMetadata): Promise<boolean> {
@@ -2627,7 +2662,10 @@ export class AcpAgentClient {
     const cwd = metadata.cwd;
     const protocolSessionId = protocolSessionIdForMetadata(metadata);
     const primaryCwd = metadata.antigravityPrimaryCwd ?? this.antigravityPrimaryCwds.get(protocolSessionId)
-      ?? (cwd && await this.withOperation(async () => await this.readAntigravityPrimaryCwd(protocolSessionId, cwd)));
+      ?? (cwd && await this.withOperation(
+        async () => await this.readAntigravityPrimaryCwd(protocolSessionId, cwd),
+        metadata.sessionId,
+      ));
     if (!cwd || !primaryCwd) {
       throw new Error("Couldn't verify Antigravity's primary workspace. Try sending the prompt again.");
     }
@@ -2694,6 +2732,7 @@ export class AcpAgentClient {
   ): Promise<void> {
     await this.withOperation(
       async () => await this.ensureSessionOperation(metadata, options),
+      metadata.sessionId,
     );
   }
 
@@ -3204,6 +3243,7 @@ export class AcpAgentClient {
   async cancelSession(sessionId: string): Promise<void> {
     await this.withOperation(
       async () => await this.cancelSessionOperation(sessionId),
+      sessionId,
     );
   }
 
@@ -3231,6 +3271,7 @@ export class AcpAgentClient {
   }> {
     return await this.withOperation(
       async () => await this.sendControlPromptOperation(params),
+      params.sessionId,
     );
   }
 
@@ -3296,6 +3337,7 @@ export class AcpAgentClient {
   async setRuntimeOption(params: AcpRuntimeOptionWrite): Promise<BackendAcpSessionRuntimeState | undefined> {
     return await this.withOperation(
       async () => await this.setRuntimeOptionOperation(params),
+      params.sessionId,
     );
   }
 
