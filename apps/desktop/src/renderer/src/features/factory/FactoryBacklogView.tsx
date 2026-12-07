@@ -8,6 +8,7 @@ import {
   type ThreadTodoStalenessThreadContext,
 } from "@pwragent/shared/thread-todo-staleness";
 import {
+  FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   mapDeliveryStateToColumn,
   type FactoryDeliveryLoopCommand,
   type FactoryDeliveryLoopIssueInput,
@@ -371,17 +372,40 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         ? selectedProjectKeys.has(deliveryLoopSnapshot.projectKey)
         : (scope === "all" || scope === deliveryLoopSnapshot.projectKey);
       if (loopInScope) {
+        const renderedOrDoneTodoIds = new Set<string>([
+          ...backlogTodos.map((card) => card.id),
+          ...Object.keys(doneIds).filter((id) => doneIds[id]),
+        ]);
+        const issueStateById = new Map<string, FactoryDeliveryLoopIssueInput["state"]>();
+        const issueStateByKey = new Map<string, FactoryDeliveryLoopIssueInput["state"]>();
+        for (const candidate of deliveryLoopSnapshot.issues) {
+          issueStateById.set(candidate.id, candidate.state);
+          issueStateByKey.set(candidate.key, candidate.state);
+        }
         for (const issue of deliveryLoopSnapshot.issues) {
           if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
           if (pipelineIssueIds.has(issue.id)) continue;
-          const isGithub = /^#\d+$/.test(issue.key);
-          const origin: "linear" | "github" = isGithub ? "github" : "linear";
-          const firstBlocker = issue.blockedBy?.[0];
+          if (issue.source === "local_todo" && issue.sourceTodoId && renderedOrDoneTodoIds.has(issue.sourceTodoId)) {
+            continue;
+          }
+          const isLocal = issue.source === "local_todo" || issue.source === "local_brief";
+          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key));
+          const origin: "todo" | "linear" | "github" = isLocal ? "todo" : isGithub ? "github" : "linear";
+          const firstBlocker = issue.blockedBy?.find((blocker) => {
+            const effectiveState = issueStateById.get(blocker.id)
+              ?? issueStateByKey.get(blocker.key)
+              ?? blocker.state;
+            return !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(effectiveState);
+          });
           const ready = !firstBlocker;
           list.push({
             id: `loop:${issue.id}`,
             origin,
-            originLabel: isGithub ? `Issue ${issue.key}` : `Linear ${issue.key}`,
+            originLabel: isLocal
+              ? `Local ${issue.key}`
+              : isGithub
+                ? `Issue ${issue.key}`
+                : `Linear ${issue.key}`,
             projectKey: deliveryLoopSnapshot.projectKey,
             projectLabel: loopProjectLabel,
             title: issue.title,
@@ -403,8 +427,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     });
     return list;
   }, [
+    backlogTodos,
     deliveryLoopSnapshot,
     disconnectedInstanceIds,
+    doneIds,
     localMachineLabel,
     peerLabels,
     pipelineIssueIds,
