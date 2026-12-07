@@ -40674,17 +40674,54 @@ ul.transcript-message__list > li::marker {
   list-style: none;
 }
 
+/* Every row in the panel (a connection, the provider policy, a Boat sandbox
+   and its tunnels) is text beside its controls, and wraps the controls onto
+   their own line, right-aligned, once the text would have less than 160px.
+   Without the wrap the controls held their width and the text took what was
+   left: at a 300px thread column a row with Fix in Settings, Reconnect and a
+   switch crushed the name to a letter per line and pushed the switch past
+   the panel's edge. */
 .mcp-access-panel__row,
-.mcp-access-panel__policy {
+.mcp-access-panel__policy,
+.mcp-access-panel__sandbox,
+.mcp-access-panel__forwards li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
+}
+
+.mcp-access-panel__row,
+.mcp-access-panel__policy {
   padding: 6px 0;
 }
 
-.mcp-access-panel__row + .mcp-access-panel__row {
+/* Spelled out rather than `:is(…) > :is(.button, .settings-switch)`: a
+   multi-argument `:is()` on the right is not indexed by class, so Chromium
+   tried that one rule against every element on every style recalc (every
+   streamed transcript message included). */
+.mcp-access-panel__row-actions,
+.mcp-access-panel__row > .button,
+.mcp-access-panel__row > .settings-switch,
+.mcp-access-panel__policy > .settings-switch,
+.mcp-access-panel__forwards li > .button {
+  /* `.settings-switch` is `align-self: flex-start` for Settings' stacked
+     fields, which hung a row's switch off the top of its two-line text. */
+  align-self: center;
+  margin-left: auto;
+}
+
+/* A hairline above every row but the first. Not `.row + .row`: a sibling
+   rule restyles every later row when one is inserted, so adding a
+   connection at the top of a 20-row list restyled all 20. `:first-child`
+   changes only the old and new first rows. */
+.mcp-access-panel__row {
   border-top: 1px solid var(--border-subtle);
+}
+
+.mcp-access-panel__row:first-child {
+  border-top: 0;
 }
 
 /*
@@ -40697,6 +40734,7 @@ ul.transcript-message__list > li::marker {
 
 .mcp-access-panel__row-body {
   display: flex;
+  flex: 1 1 160px;
   flex-direction: column;
   gap: 3px;
   min-width: 0;
@@ -40725,9 +40763,12 @@ ul.transcript-message__list > li::marker {
    switch that can drop it, as one group at the row's end. */
 .mcp-access-panel__row-actions {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  min-width: 0;
 }
 
 /* Its buttons match the 28px switch beside them rather than the 34px
@@ -40751,6 +40792,8 @@ ul.transcript-message__list > li::marker {
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 1.45;
+  /* "<name> is turned off for every thread." carries a connection name. */
+  overflow-wrap: anywhere;
 }
 
 .mcp-access-panel__state--error {
@@ -40779,6 +40822,16 @@ ul.transcript-message__list > li::marker {
   text-transform: uppercase;
 }
 
+/* The lists below are one-column grids. An implicit `auto` column takes its
+   items' min-content width, which a `nowrap` status or tunnel URL set wider
+   than the panel, so every row in the list ran off its right edge. */
+.mcp-access-panel__verify-list,
+.mcp-access-panel__sandboxes,
+.mcp-access-panel__sandboxes > li,
+.mcp-access-panel__forwards {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .mcp-access-panel__verify-list {
   display: grid;
   gap: 4px;
@@ -40787,20 +40840,26 @@ ul.transcript-message__list > li::marker {
   list-style: none;
 }
 
+/* A name and its status share a line while both fit; a narrow column puts
+   the status on the next line, still right-aligned. */
 .mcp-access-panel__verify-list li {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  gap: 2px 10px;
 }
 
 .mcp-access-panel__verify-name {
+  min-width: 0;
   color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .mcp-access-panel__verify-meta {
+  margin-left: auto;
   color: var(--text-muted);
   font-size: 11px;
   white-space: nowrap;
@@ -40817,15 +40876,6 @@ ul.transcript-message__list > li::marker {
 .mcp-access-panel__sandboxes > li {
   display: grid;
   gap: 5px;
-}
-
-/* A sandbox's name and actions, with its open tunnels listed beneath. */
-.mcp-access-panel__sandbox,
-.mcp-access-panel__forwards li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
 }
 
 .mcp-access-panel__forwards {
