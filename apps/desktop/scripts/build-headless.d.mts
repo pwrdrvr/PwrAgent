@@ -6,4 +6,4 @@ export function buildHeadless(options?: {
   portable?: boolean;
   sourcemap?: BuildOptions["sourcemap"];
   logLevel?: BuildOptions["logLevel"];
-}): Promise<BuildResult>;
+}): Promise<BuildResult<{ metafile: true }>>;

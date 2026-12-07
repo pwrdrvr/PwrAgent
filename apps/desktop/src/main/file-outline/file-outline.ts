@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { parser as go } from "@lezer/go";
-import { parser as python } from "@lezer/python";
-import { parser as rust } from "@lezer/rust";
-import ts from "typescript";
+import type { parser as rust } from "@lezer/rust";
+import type ts from "typescript";
 import { outlineLanguage } from "./file-outline-language.ts";
 
 type Span = { start: number; end: number; kind: string; name: string };
@@ -11,7 +9,7 @@ type Node = ReturnType<typeof rust.parse>["topNode"];
 
 // Navigation kinds describe the binding (e.g. property or const). Match the
 // declaration span to its initializer to distinguish named callbacks from data.
-function functionBindingStarts(tree: ts.SourceFile): Set<number> {
+function functionBindingStarts(ts: typeof import("typescript"), tree: ts.SourceFile): Set<number> {
   const starts = new Set<number>();
   function visit(node: ts.Node) {
     if (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node)) {
@@ -28,7 +26,8 @@ function functionBindingStarts(tree: ts.SourceFile): Set<number> {
   return starts;
 }
 
-function typescriptSpans(filename: string, source: string): Span[] {
+async function typescriptSpans(filename: string, source: string): Promise<Span[]> {
+  const { default: ts } = await import("typescript");
   const file = path.resolve(filename).split(path.sep).join("/");
   const snapshot = ts.ScriptSnapshot.fromString(source);
   const service = ts.createLanguageService({
@@ -52,7 +51,7 @@ function typescriptSpans(filename: string, source: string): Span[] {
         if (parent && ["property", "const", "let", "var"].includes(item.kind)) {
           // Stay syntactic: asking the service for a Program would construct a
           // type-checking project just to inspect the initializer.
-          bindings ??= functionBindingStarts(ts.createSourceFile(file, source, ts.ScriptTarget.Latest));
+          bindings ??= functionBindingStarts(ts, ts.createSourceFile(file, source, ts.ScriptTarget.Latest));
         }
         if (!parent || callable.has(item.kind) || bindings?.has(start)) {
           spans.push({ start, end: start + length, kind: item.kind, name });
@@ -71,7 +70,7 @@ function typescriptSpans(filename: string, source: string): Span[] {
 
 const kinds: Readonly<Record<string, string>> = {
   // Python
-  ClassDefinition: "class", FunctionDefinition: "function", AssignStatement: "var",
+  ClassDefinition: "class", FunctionDefinition: "function", TypeDefinition: "type", AssignStatement: "var",
   // Go
   FunctionDecl: "function", MethodDecl: "method", MethodElem: "method", TypeSpec: "type", ConstSpec: "const", VarSpec: "var",
   // Rust
@@ -86,7 +85,7 @@ function declarationName(node: Node, source: string): string | undefined {
     // Preserve the trait in a trait impl to distinguish two implementations on the same type.
     const first = node.getChild("TypeParamList")?.nextSibling ?? node.getChild("impl")?.nextSibling;
     const last = (node.getChild("WhereClause") ?? node.getChild("DeclarationList"))?.prevSibling;
-    return first && last ? source.slice(first.from, last.to) : undefined;
+    return first && last ? source.slice(first.from, last.to).replace(/\s+/g, " ") : undefined;
   }
   if (node.name === "MethodDecl") {
     const method = text(node.getChild("FieldName"));
@@ -116,7 +115,14 @@ function assignmentNames(statement: Node, source: string): string[] {
   return [...names];
 }
 
-function grammarSpans(parser: typeof rust, source: string): Span[] {
+const grammars = {
+  go: () => import("@lezer/go"),
+  python: () => import("@lezer/python"),
+  rust: () => import("@lezer/rust"),
+};
+
+async function grammarSpans(language: keyof typeof grammars, source: string): Promise<Span[]> {
+  const { parser } = await grammars[language]();
   const spans: Span[] = [];
   const parents: string[] = [];
   const scopeEnds: number[] = [];
@@ -127,10 +133,12 @@ function grammarSpans(parser: typeof rust, source: string): Span[] {
       // Only top-level variable and constant bindings belong in the outline.
       if ((node.name === "VarSpec" || node.name === "ConstSpec" || node.name === "AssignStatement") && parents.length) return;
       const syntax = node.node;
-      const names = node.name === "AssignStatement" ? assignmentNames(syntax, source)
+      const found = node.name === "AssignStatement" ? assignmentNames(syntax, source)
         : node.name === "VarSpec" || node.name === "ConstSpec"
         ? syntax.getChildren("DefName").map((child) => source.slice(child.from, child.to))
         : [declarationName(syntax, source)];
+      const names = language === "go" ? found.filter((name) => name !== "_") : found;
+      if (language === "go" && !names.length) return false;
       let declaration = syntax;
       while (declaration.parent?.name === "DecoratedStatement" || declaration.parent?.name === "AttributeItem") {
         declaration = declaration.parent;
@@ -157,9 +165,13 @@ function grammarSpans(parser: typeof rust, source: string): Span[] {
   return spans;
 }
 
-export function outlineSource(file: string, bytes: Uint8Array, query = "", offset = 0): string {
+export type OutlinePage = { offset: number; text: string };
+
+export async function outlinePages(
+  file: string, bytes: Uint8Array, query = "", offset = 0,
+  { maxPages = 64, digest }: { maxPages?: number; digest?: string } = {},
+): Promise<OutlinePage[]> {
   const language = outlineLanguage(file);
-  const parser = { python, go, rust, typescript: undefined }[language];
   let source: string;
   try {
     source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -174,8 +186,8 @@ export function outlineSource(file: string, bytes: Uint8Array, query = "", offse
   }
   const filter = query.toLowerCase();
   // Lezer grammars consume LF input. Keep the digest over the original file.
-  const parsedSource = parser ? source.replace(/\r\n?/g, "\n") : source;
-  const spans = (parser ? grammarSpans(parser, parsedSource) : typescriptSpans(file, source))
+  const parsedSource = language === "typescript" ? source : source.replace(/\r\n?/g, "\n");
+  const spans = (language === "typescript" ? await typescriptSpans(file, source) : await grammarSpans(language, parsedSource))
     .filter(({ name }) => name.toLowerCase().includes(filter)).sort((a, b) => a.start - b.start);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > spans.length) throw new Error("Offset exceeds the matching span count.");
   const starts = [0];
@@ -190,14 +202,31 @@ export function outlineSource(file: string, bytes: Uint8Array, query = "", offse
     }
     return low + 1;
   }
-  const revision = createHash("sha256").update(bytes).digest("hex").slice(0, 12);
-  let output = `${parsedSource.length ? lineAt(parsedSource.length - 1) : 0} lines | ${spans.length} matching spans | sha256 ${revision}\n`;
+  const revision = (digest ?? createHash("sha256").update(bytes).digest("hex")).slice(0, 12);
+  const header = `${parsedSource.length ? lineAt(parsedSource.length - 1) : 0} lines | ${spans.length} matching spans | sha256 ${revision}\n`;
+  const pages: OutlinePage[] = [];
+  let output = header;
+  let pageBytes = Buffer.byteLength(header);
+  let pageStart = offset;
   for (let index = offset; index < spans.length; index++) {
     const { start, end, kind, name } = spans[index];
     const row = `${lineAt(start)}-${lineAt(Math.max(start, end - 1))} ${kind} ${name}`.replace(/\s+/g, " ");
     const label = row.length > 200 ? row.slice(0, 199) + "…" : row;
-    if (Buffer.byteLength(output) + Buffer.byteLength(label) + 32 > 4096) return output + `next --offset ${index}\n`;
+    const size = Buffer.byteLength(label);
+    if (pageBytes + size + 32 > 4096) {
+      pages.push({ offset: pageStart, text: output + `next --offset ${index}\n` });
+      if (pages.length >= maxPages) return pages;
+      pageStart = index;
+      pageBytes = Buffer.byteLength(header);
+      output = header;
+    }
+    pageBytes += size + 1;
     output += label + "\n";
   }
-  return output;
+  pages.push({ offset: pageStart, text: output });
+  return pages;
+}
+
+export async function outlineSource(file: string, bytes: Uint8Array, query = "", offset = 0): Promise<string> {
+  return (await outlinePages(file, bytes, query, offset, { maxPages: 1 }))[0].text;
 }

@@ -1,22 +1,29 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { canonicalFilePathParts } from "../canonical-file-path";
+import type { OutlinePage } from "../file-outline/file-outline";
 import { outlineLanguage } from "../file-outline/file-outline-language";
 import { nativeRelayPath } from "../native-relay-path";
 import { resolveMainEntryPath } from "../runtime-resources";
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 import { FILE_OUTLINE } from "./pwragent-capability-orientation";
 
-type OutlineInput = { file: string; source: Uint8Array; query?: string; offset?: number };
+type OutlineInput = { file: string; source: Uint8Array; digest: string; query?: string; offset?: number };
 
 const runReader = promisify(execFile);
 const maxConcurrent = 2;
 const maxWaiting = 16;
 // Definitions are rebuilt per catalog/transport. Slots belong to the owner.
+// Each cached page is at most 4 KiB. Fingerprints are checked after each
+// authorized native read, including for requests from rebuilt catalogs.
+const cachedPages = new Map<string, string>();
+const maxCachedPages = 128;
+
 let active = 0;
 const waiting = new Set<() => void>();
 
@@ -65,7 +72,7 @@ async function readOutlineSource(file: string, signal?: AbortSignal): Promise<Bu
   }
 }
 
-async function runOutlineWorker(input: OutlineInput, signal?: AbortSignal): Promise<string> {
+async function runOutlineWorker(input: OutlineInput, signal?: AbortSignal): Promise<OutlinePage[]> {
   const timeout = AbortSignal.timeout(15_000);
   const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
   stop.throwIfAborted();
@@ -73,16 +80,44 @@ async function runOutlineWorker(input: OutlineInput, signal?: AbortSignal): Prom
     workerData: input,
     resourceLimits: { maxOldGenerationSizeMb: 192 },
   });
+  const response = Promise.withResolvers<OutlinePage[]>();
+  const abort = () => response.reject(stop.reason);
   try {
-    return await new Promise<string>((resolve, reject) => {
-      stop.addEventListener("abort", () => reject(stop.reason), { once: true });
-      worker.once("message", resolve);
-      worker.once("error", reject);
-      worker.once("exit", () => reject(new Error("File outline worker exited before replying.")));
+    stop.addEventListener("abort", abort, { once: true });
+    worker.once("message", (value: OutlinePage[] | { error: string }) => {
+      if (Array.isArray(value)) response.resolve(value);
+      else response.reject(new Error(value.error));
     });
+    worker.once("error", response.reject);
+    worker.once("exit", () => response.reject(new Error("File outline worker exited before replying.")));
+    return await response.promise;
   } finally {
+    stop.removeEventListener("abort", abort);
     await worker.terminate();
   }
+}
+
+async function readOutlinePage(
+  file: string, source: Uint8Array, query: string, offset: number,
+  run: typeof runOutlineWorker, signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const digest = createHash("sha256").update(source).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify([file, digest, query.toLowerCase()])).digest("hex");
+  const pageKey = key + ":" + offset;
+  const cached = cachedPages.get(pageKey);
+  if (cached !== undefined) {
+    cachedPages.delete(pageKey);
+    cachedPages.set(pageKey, cached);
+    return cached;
+  }
+  const pages = await run({ file, source, digest, query, offset }, signal);
+  signal?.throwIfAborted();
+  for (const page of pages) {
+    cachedPages.set(key + ":" + page.offset, page.text);
+    if (cachedPages.size > maxCachedPages) cachedPages.delete(cachedPages.keys().next().value!);
+  }
+  return pages[0].text;
 }
 
 export function buildFileOutlineTool(options: {
@@ -120,17 +155,27 @@ export function buildFileOutlineTool(options: {
         admitted = true;
         context.signal?.throwIfAborted();
         if (!options.enabled()) throw new Error("File outlines are disabled.");
-        const [cwd, roots] = await Promise.all([options.workspace(context), options.roots(context)]);
-        if (!path.isAbsolute(args.path) && (!cwd || !path.isAbsolute(cwd))) throw new Error("This thread has no local working directory.");
-        const allowedRoots = [...new Set([...roots, ...(cwd ? [cwd] : [])].filter((root) => path.isAbsolute(root)))];
-        const target = path.isAbsolute(args.path) ? args.path : path.resolve(cwd!, args.path);
-        const allowed = await resolveReadableLocalFilePath(target, { allowedRoots, privateStorageRoots: options.privateStorageRoots });
+        const absolute = path.isAbsolute(args.path);
+        const cwd = absolute ? undefined : await options.workspace(context);
+        if (!absolute && (!cwd || !path.isAbsolute(cwd))) throw new Error("This thread has no local working directory.");
+        const target = absolute ? args.path : path.resolve(cwd!, args.path);
+        const authorize = (roots: readonly string[]) => resolveReadableLocalFilePath(target, {
+          allowedRoots: [...new Set(roots.filter((root) => path.isAbsolute(root)))],
+          privateStorageRoots: options.privateStorageRoots,
+        });
+        // The active directory ordinarily suffices for relative reads. Looking
+        // up every linked root can require walking the provider's thread list.
+        let allowed = await authorize(cwd ? [cwd] : await options.roots(context));
+        if (!allowed.ok && allowed.reason === "forbidden") {
+          const otherRoots = cwd ? await options.roots(context) : [await options.workspace(context) ?? ""];
+          allowed = await authorize(otherRoots);
+        }
         if (!allowed.ok) throw new Error("Source file unavailable in this thread’s workspace.");
         outlineLanguage(allowed.path);
         const source = await readOutlineSource(allowed.path, context.signal);
-        const outline = await (options.run ?? runOutlineWorker)({
-          file: allowed.path, source, query: args.query, offset: args.offset,
-        }, context.signal);
+        const outline = await readOutlinePage(
+          allowed.path, source, args.query ?? "", args.offset ?? 0, options.run ?? runOutlineWorker, context.signal,
+        );
         return agentToolSuccess(outline, {
           contentItems: [{ type: "inputText", text: outline }],
           mcpContentItems: [{ type: "text", text: outline }],

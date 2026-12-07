@@ -25,7 +25,7 @@ async function main() {
     await handle.close();
   }
 
-  process.stdout.write(outlineSource(file, source, values.query, Number(values.offset)));
+  process.stdout.write(await outlineSource(file, source, values.query, Number(values.offset)));
 }
 
 main().catch((error) => {

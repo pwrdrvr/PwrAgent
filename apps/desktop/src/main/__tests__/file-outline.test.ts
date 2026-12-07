@@ -7,7 +7,7 @@ import { expect, inject, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { nativeRelayPath } from "../native-relay-path";
 import { canonicalFilePathParts } from "../canonical-file-path";
-import { outlineSource as outlineBytes } from "../file-outline/file-outline";
+import { outlinePages, outlineSource as outlineBytes } from "../file-outline/file-outline";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
 import { buildPwrAgentCapabilityOrientation, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -25,17 +25,17 @@ it.each([
   ["src.py", "class Store:\n    @classmethod\n    async def load(cls):\n        return 1\n\n", "2-4 function Store.load"],
   ["src.go", "package main\ntype Box[T any] struct{}\nfunc (b *Box[T]) Load() {\n}\n", "3-4 method Box.Load"],
   ["src.rs", "mod store {\n  struct Box;\n  impl Read for Box {\n    fn read(&self) {}\n  }\n}", "4-4 fn store.Read for Box.read"],
-])("maps qualified declarations with inclusive ranges in %s", (file, source, row) => {
-  expect(outlineSource(file, source)).toContain(row + "\n");
-  expect(outlineSource(file, source, "missing")).toContain("0 matching spans");
+])("maps qualified declarations with inclusive ranges in %s", async (file, source, row) => {
+  expect(await outlineSource(file, source)).toContain(row + "\n");
+  expect(await outlineSource(file, source, "missing")).toContain("0 matching spans");
 });
 
-it("returns every matching declaration exactly once across bounded pages", () => {
+it("returns every matching declaration exactly once across bounded pages", async () => {
   const source = Array.from({ length: 400 }, (_, i) => `def handler_${i}(): pass`).join("\r\n");
   const rows: string[] = [];
   let offset = 0;
   while (offset < 400) {
-    const page = outlineSource("a.py", source, "HANDLER_", offset);
+    const page = await outlineSource("a.py", source, "HANDLER_", offset);
     expect(Buffer.byteLength(page)).toBeLessThanOrEqual(4096);
     rows.push(...page.split("\n").filter((line) => /^\d+-\d+ /.test(line)));
     const next = /next --offset (\d+)/.exec(page);
@@ -44,8 +44,8 @@ it("returns every matching declaration exactly once across bounded pages", () =>
     offset = Number(next[1]);
   }
   expect(rows).toEqual(Array.from({ length: 400 }, (_, i) => `${i + 1}-${i + 1} function handler_${i}`));
-  expect(() => outlineSource("a.py", source, "missing", 1)).toThrow("Offset");
-  expect(() => outlineSource("a.txt", source)).toThrow("Expected");
+  await expect(outlineSource("a.py", source, "missing", 1)).rejects.toThrow("Offset");
+  await expect(outlineSource("a.txt", source)).rejects.toThrow("Expected");
 });
 
 it("gates the native and MCP catalogs, orientation, workspace access and stale calls", async () => {
@@ -59,7 +59,7 @@ it("gates the native and MCP catalogs, orientation, workspace access and stale c
     let enabled = true;
     const tool = buildFileOutlineTool({
       enabled: () => enabled, workspace: async () => workspace, roots: async () => [workspace], privateStorageRoots: [],
-      run: async ({ file, source, query, offset }) => outlineSource(file, source, query, offset),
+      run: async ({ file, source, query, offset }) => outlinePages(file, source, query, offset),
     });
     const context = { backend: "codex", threadId: "t", transport: "codex_dynamic_tool" } as const;
     const result = await tool.dispatch({ path: "ok.py" }, context);
@@ -83,8 +83,8 @@ it("gates the native and MCP catalogs, orientation, workspace access and stale c
   }
 });
 
-it("retains function-valued fields and local bindings while omitting ordinary nested values", () => {
-  const result = outlineSource("view.ts", [
+it("retains function-valued fields and local bindings while omitting ordinary nested values", async () => {
+  const result = await outlineSource("view.ts", [
     "class View {",
     "  private render = () => 1;",
     "  count = 1;",
@@ -100,8 +100,8 @@ it("retains function-valued fields and local bindings while omitting ordinary ne
   expect(result).not.toContain("View.run.value");
 });
 
-it("lists only Python assignment targets in unpacks, chains and annotations", () => {
-  const result = outlineSource("pairs.py", [
+it("lists only Python assignment targets in unpacks, chains and annotations", async () => {
+  const result = await outlineSource("pairs.py", [
     "LEFT, RIGHT = pair()",
     "(A, [B, *REST]) = make()",
     "obj[INDEX] = C = D = rhs",
@@ -113,22 +113,22 @@ it("lists only Python assignment targets in unpacks, chains and annotations", ()
   ]);
 });
 
-it("indexes the physical lines used by ranged reads", () => {
+it("indexes the physical lines used by ranged reads", async () => {
   for (const separator of ["\u2028", "\u2029"]) {
     for (const newline of ["\r", "\r\n", "\n"]) {
-      const result = outlineSource("example.py", `# before${separator}after${newline}def target(): pass${newline}`);
+      const result = await outlineSource("example.py", `# before${separator}after${newline}def target(): pass${newline}`);
       expect(result).toContain("2 lines |");
       expect(result).toContain("2-2 function target");
     }
   }
 });
 
-it("stamps the original bytes including a BOM and rejects unsupported encodings", () => {
+it("stamps the original bytes including a BOM and rejects unsupported encodings", async () => {
   const source = Buffer.from("\ufeffdef entry(): pass\r\n");
-  expect(outlineSource("example.py", source)).toContain(createHash("sha256").update(source).digest("hex").slice(0, 12));
+  expect(await outlineSource("example.py", source)).toContain(createHash("sha256").update(source).digest("hex").slice(0, 12));
   for (const byte of [0xe8, 0xe9]) {
     const encoded = Buffer.concat([Buffer.from("# coding: latin-1\n# "), Buffer.from([byte])]);
-    expect(() => outlineSource("example.py", encoded)).toThrow(/UTF-8/);
+    await expect(outlineSource("example.py", encoded)).rejects.toThrow(/UTF-8/);
   }
 });
 
@@ -142,13 +142,19 @@ it("reads relative paths in the active directory and absolute paths in other lin
     await writeFile(path.join(cwd, "code.py"), "def first(): pass");
     await writeFile(path.join(linked, "code.py"), "def second(): pass");
     await writeFile(path.join(folder, "outside.py"), "def outside(): pass");
+    const workspace = vi.fn(async () => cwd);
+    const roots = vi.fn(async () => [linked]);
     const tool = buildFileOutlineTool({
-      enabled: () => true, workspace: async () => cwd, roots: async () => [cwd, linked], privateStorageRoots: [],
-      run: async ({ file, source }) => outlineSource(file, source),
+      enabled: () => true, workspace, roots, privateStorageRoots: [],
+      run: async ({ file, source }) => outlinePages(file, source),
     });
     const call = (file: string) => tool.dispatch({ path: file }, { backend: "codex", threadId: "t", transport: "mcp" });
     expect(await call("code.py")).toMatchObject({ ok: true, data: expect.stringContaining("first") });
+    expect(roots).not.toHaveBeenCalled();
     expect(await call(path.join(linked, "code.py"))).toMatchObject({ ok: true, data: expect.stringContaining("second") });
+    expect(workspace).toHaveBeenCalledTimes(1);
+    expect(await call(path.relative(cwd, path.join(linked, "code.py")))).toMatchObject({ ok: true, data: expect.stringContaining("second") });
+    expect(await call(path.join(cwd, "code.py"))).toMatchObject({ ok: true, data: expect.stringContaining("first") });
     expect(await call(path.join(folder, "outside.py"))).toMatchObject({ ok: false });
 
     await writeFile(path.join(cwd, "ignored.db"), "");
@@ -207,6 +213,50 @@ it("reads exact bytes via the native directory walk and rejects links at either 
     for (const alias of [path.join(folder, "alias", "sample.py"), path.join(dir, "alias.py")]) {
       await expect(read(alias)).rejects.toMatchObject({ stdout: Buffer.alloc(0) });
     }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+it("finds the displayed Rust implementation name when its header spans lines", async () => {
+  const source = "impl Read for\n    Store {\n    fn save() {}\n}";
+  expect(await outlineSource("store.rs", source, "read for store.save")).toContain("3-3 fn Read for Store.save\n");
+});
+
+it("maps Python type aliases to their own name and range", async () => {
+  const source = "type Pair[T] = tuple[\n    T, T\n]\n";
+  expect((await outlineSource("alias.py", source)).split("\n").slice(1, -1)).toEqual(["1-3 type Pair"]);
+});
+
+it("omits the Go blank identifier in interface assertions and grouped bindings", async () => {
+  const source = "package p\nvar _ Reader = (*Store)(nil)\nvar _, item = pair()\nfunc _() { var hidden int }";
+  expect((await outlineSource("store.go", source)).split("\n").slice(1, -1)).toEqual(["3-3 var item"]);
+});
+
+it("reuses unchanged pages across catalogs and checks fresh bytes and access on every read", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "outline-pages-"));
+  const file = path.join(folder, "pages.py");
+  let roots = [folder];
+  const run = vi.fn(async ({ file, source, query, offset }: { file: string; source: Uint8Array; query?: string; offset?: number }) =>
+    outlinePages(file, source, query, offset));
+  const call = (offset = 0) => buildFileOutlineTool({
+    enabled: () => true, workspace: async () => undefined, roots: async () => roots, privateStorageRoots: [], run,
+  }).dispatch({ path: file, offset }, { backend: "codex", threadId: "t", transport: "mcp" });
+  try {
+    const original = Array.from({ length: 220 }, (_, i) => "def callback_" + i + "(): pass").join("\n");
+    await writeFile(file, original);
+    const first = await call();
+    expect(first.ok).toBe(true);
+    const offset = Number(/next --offset (\d+)/.exec(first.ok ? String(first.data) : "")?.[1]);
+    expect(offset).toBeGreaterThan(0);
+    expect(await call(offset)).toMatchObject({ ok: true, data: expect.stringContaining("callback_219") });
+    expect(run).toHaveBeenCalledTimes(1);
+    roots = [];
+    expect(await call(offset)).toMatchObject({ ok: false });
+    roots = [folder];
+    await writeFile(file, original.replaceAll("callback_", "modified_"));
+    expect(await call(offset)).toMatchObject({ ok: true, data: expect.stringContaining("modified_219") });
+    expect(run).toHaveBeenCalledTimes(2);
   } finally {
     await rm(folder, { recursive: true, force: true });
   }

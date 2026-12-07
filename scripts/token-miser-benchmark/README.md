@@ -163,6 +163,8 @@ From the repository root, run `node scripts/token-miser-benchmark/file-map.mjs F
 
 Pass `--query claimNext` to filter by a case-insensitive substring of the qualified name. Pages are capped at 4 KiB. Use the returned `--offset` with the same file and query for the next page. Source files must use UTF-8. The digest covers the original file bytes, including any byte-order mark and line endings. If the digest changes between reads, refresh the map. The root view includes top-level declarations and nested callables. Imports and ordinary local variables are omitted. The one-shot cost and completeness measurements cover JS/TS navigation only.
 
+The desktop tool rechecks workspace access and hashes the current file bytes on every call. A worker prepares up to 64 pages for the same query, and the owner keeps up to 128 pages in memory. In a cold-cache probe, reading all pages of Python files with 400, 800, and 1,600 declarations took 3, 6, and 13 parses on commit `9aee02dbd`. The same requests took one parse per file with page reuse. For 1,600 declarations, both versions returned 13 pages. Bytes sent for parsing fell from 526,357 to 40,489.
+
 [One-shot file outline evaluation](file-outline-eval.md) records the prompt selection, pinned revisions, answer grading, cost and replay procedure.
 
 ## Reproduction
