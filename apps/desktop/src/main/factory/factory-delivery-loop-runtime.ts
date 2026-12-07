@@ -88,6 +88,15 @@ export interface FactoryDeliveryLoopSyncResult {
   fullLinearSync?: boolean;
   /** Ordered ready-front node IDs hydrated from the work-item DAG. */
   readyFrontIds?: string[];
+  /**
+   * Deferred DAG persistence callback invoked by the runtime ONLY after
+   * post-sync abort, config re-validation, owner lease, and warning checks pass.
+   */
+  commitDagSync?: () => {
+    issues: FactoryDeliveryLoopIssueInput[];
+    readyFrontIds?: string[];
+    warnings?: string[];
+  };
 }
 
 export interface FactoryDeliveryLoopDispatchResult {
@@ -1017,6 +1026,28 @@ export function createFactoryDeliveryLoopRuntime(
     }
   }
 
+  function projectIssuesWithDag(
+    projectKey: string,
+    issues: FactoryDeliveryLoopIssueInput[],
+  ): { issues: FactoryDeliveryLoopIssueInput[]; readyFrontIds?: string[] } {
+    if (!dagStore) {
+      return { issues };
+    }
+    const dagSnapshot = dagStore.getSnapshot(projectKey);
+    if (dagSnapshot.nodes.length === 0) {
+      return { issues };
+    }
+    const projected = projectDagReadinessOntoIssues({
+      issues,
+      nodes: dagSnapshot.nodes,
+      edges: dagSnapshot.edges,
+    });
+    return {
+      issues: projected.issues,
+      readyFrontIds: dagSnapshot.readyFrontIds,
+    };
+  }
+
   function buildSnapshot(
     projectKey: string,
     config: FactoryDeliveryLoopConfig,
@@ -1028,16 +1059,9 @@ export function createFactoryDeliveryLoopRuntime(
     let enrichedIssues = issues;
     let readyFrontIds = readyFrontIdsOverride;
     if (dagStore && readyFrontIds === undefined) {
-      const dagSnapshot = dagStore.getSnapshot(projectKey);
-      if (dagSnapshot.nodes.length > 0) {
-        const projected = projectDagReadinessOntoIssues({
-          issues,
-          nodes: dagSnapshot.nodes,
-          edges: dagSnapshot.edges,
-        });
-        enrichedIssues = projected.issues;
-        readyFrontIds = dagSnapshot.readyFrontIds;
-      }
+      const projected = projectIssuesWithDag(projectKey, issues);
+      enrichedIssues = projected.issues;
+      readyFrontIds = projected.readyFrontIds;
     }
     return {
       projectKey,
@@ -1064,27 +1088,29 @@ export function createFactoryDeliveryLoopRuntime(
     let hydratedFromSync = false;
     let fullLinearSync = false;
     let syncedReadyFrontIds: string[] | undefined;
+    let commitDagSync: FactoryDeliveryLoopSyncResult["commitDagSync"];
     if (input.issues) {
       currentIssues = [...input.issues];
     } else if (options.syncProjectIssues) {
-      const willBeLive = input.dryRunOverride !== true
-        && initialResolved.config.enrolled
-        && initialResolved.config.mode === "live"
-        && liveExecutionAvailable;
+      // Never persist DAG mutations inside async syncProjectIssues: keep sync
+      // strictly read-only until post-sync abort, config, lease, and warning checks pass.
       const synced = await options.syncProjectIssues({
         projectKey: input.projectKey,
         config: initialResolved.config,
         persistedIssues: persistedIssues ?? [],
         signal: runSignal,
-        persistToDag: willBeLive,
+        persistToDag: false,
       });
       currentIssues = [...synced.issues];
       syncWarnings = synced.warnings ? [...synced.warnings] : [];
       hydratedFromSync = true;
       fullLinearSync = synced.fullLinearSync === true;
       syncedReadyFrontIds = synced.readyFrontIds;
+      commitDagSync = synced.commitDagSync;
     } else {
-      currentIssues = persistedIssues ?? [];
+      const projected = projectIssuesWithDag(input.projectKey, persistedIssues ?? []);
+      currentIssues = projected.issues;
+      syncedReadyFrontIds = projected.readyFrontIds;
     }
 
     // Re-check abort/stop and re-read persisted config after async sync so stop(),
@@ -1146,9 +1172,15 @@ export function createFactoryDeliveryLoopRuntime(
     if (syncWarnings.length > 0) {
       lastTickByProject.set(input.projectKey, tick);
       return {
-        snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick),
+        snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick, syncedReadyFrontIds),
         tick,
       };
+    }
+
+    // Commit hydrated tracker graph to the persisted DAG ONLY after post-sync
+    // abort, config re-validation, active lease, and warning checks all pass.
+    if (commitDagSync) {
+      commitDagSync();
     }
 
     // Build persisted JSON diff index lazily ONLY in live mode so dry-run and degraded
@@ -1485,15 +1517,23 @@ export function createFactoryDeliveryLoopRuntime(
     if (cmd.action === "snapshot") {
       const { config, linearConnected } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey);
       const storedIssues = store.listIssues(cmd.projectKey);
-      const issues = config.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
+      const baseIssues = config.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
         ? lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues
         : storedIssues;
+      const projected = projectIssuesWithDag(cmd.projectKey, baseIssues);
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
-        config.enrolled && issues.length > 0
-          ? evaluateDeliveryLoopTick({ config, issues, now: now(), dryRunOverride: true })
+        config.enrolled && projected.issues.length > 0
+          ? evaluateDeliveryLoopTick({ config, issues: projected.issues, now: now(), dryRunOverride: true })
           : undefined
       );
-      return buildSnapshot(cmd.projectKey, config, linearConnected, issues, cachedTick);
+      return buildSnapshot(
+        cmd.projectKey,
+        config,
+        linearConnected,
+        projected.issues,
+        cachedTick,
+        projected.readyFrontIds,
+      );
     }
 
     if (cmd.action === "evaluate_tick") {
@@ -1702,11 +1742,12 @@ export function createFactoryDeliveryLoopRuntime(
       }
     }
     const storedIssues = store.listIssues(cmd.projectKey);
-    const issues = nextConfig.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
+    const baseIssues = nextConfig.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
       ? lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues
       : storedIssues;
-    const tick = nextConfig.enrolled && issues.length > 0
-      ? evaluateDeliveryLoopTick({ config: nextConfig, issues, now: updatedAt, dryRunOverride: true })
+    const projected = projectIssuesWithDag(cmd.projectKey, baseIssues);
+    const tick = nextConfig.enrolled && projected.issues.length > 0
+      ? evaluateDeliveryLoopTick({ config: nextConfig, issues: projected.issues, now: updatedAt, dryRunOverride: true })
       : undefined;
     if (tick) lastTickByProject.set(cmd.projectKey, tick);
     else lastTickByProject.delete(cmd.projectKey);
@@ -1715,8 +1756,9 @@ export function createFactoryDeliveryLoopRuntime(
       cmd.projectKey,
       nextConfig,
       linearConnected || nextConfig.enrolled,
-      issues,
+      projected.issues,
       tick,
+      projected.readyFrontIds,
     );
   }
 

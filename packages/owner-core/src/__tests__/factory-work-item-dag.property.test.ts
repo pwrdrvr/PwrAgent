@@ -4,7 +4,9 @@ import {
   computeDagFixpoint,
   computeIncrementalDagFixpoint,
   detectDagCycle,
+  detectExternalTrackerCycles,
   getEffectiveForwardNeighbors,
+  isEdgeWithinCyclicScc,
   validateWorkItemDagPlan,
   wouldEdgeCreateCycle,
   type DagEdgeCore,
@@ -433,5 +435,89 @@ describe("factory work-item DAG pure properties and invariants", () => {
       valid.idBySymbolicKey.sub1!,
       makeInMemoryAccessor(new Map(), valid.resolvedEdges),
     )).toContain(valid.idBySymbolicKey.join!);
+
+    // Duplicate identical edge against existingEdges is deduplicated idempotently
+    const deduped = validateWorkItemDagPlan({
+      plan: {
+        projectKey: "directory:/proj",
+        nodes: [{ symbolicKey: "new-leaf", title: "Leaf" }],
+        edges: [
+          { fromExistingId: "ex-1", toExistingId: "ex-2", kind: "blocks", failurePolicy: "hold" },
+          { fromExistingId: "ex-2", toKey: "new-leaf", kind: "blocks" },
+        ],
+      },
+      existingNodeIds: new Set(["ex-1", "ex-2"]),
+      existingEdges: [
+        { fromId: "ex-1", toId: "ex-2", kind: "blocks", failurePolicy: "hold" },
+      ],
+    });
+    expect(deduped.resolvedEdges).toHaveLength(1);
+    expect(deduped.resolvedEdges[0]!.fromId).toBe("ex-2");
+
+    // Conflicting metadata on an existing edge is rejected with typed FactoryWorkItemDagError("invalid_edge")
+    try {
+      validateWorkItemDagPlan({
+        plan: {
+          projectKey: "directory:/proj",
+          nodes: [{ symbolicKey: "new-leaf", title: "Leaf" }],
+          edges: [
+            { fromExistingId: "ex-1", toExistingId: "ex-2", kind: "blocks", failurePolicy: "cascade" },
+          ],
+        },
+        existingNodeIds: new Set(["ex-1", "ex-2"]),
+        existingEdges: [
+          { fromId: "ex-1", toId: "ex-2", kind: "blocks", failurePolicy: "hold" },
+        ],
+      });
+      expect.unreachable("Expected invalid_edge conflict error");
+    } catch (error) {
+      expect(error).toBeInstanceOf(FactoryWorkItemDagError);
+      expect((error as FactoryWorkItemDagError).code).toBe("invalid_edge");
+    }
+  });
+
+  it("property: SCC cycle isolation preserves acyclic bridge edges between distinct cyclic components", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 5 }),
+        fc.integer({ min: 2, max: 5 }),
+        (cycleASize, cycleBSize) => {
+          const edges: DagEdgeCore[] = [];
+          for (let i = 0; i < cycleASize; i += 1) {
+            edges.push({
+              fromId: `a-${i}`,
+              toId: `a-${(i + 1) % cycleASize}`,
+              kind: "blocks",
+            });
+          }
+          for (let i = 0; i < cycleBSize; i += 1) {
+            edges.push({
+              fromId: `b-${i}`,
+              toId: `b-${(i + 1) % cycleBSize}`,
+              kind: "blocks",
+            });
+          }
+          // Acyclic bridge edge connecting cycle A to cycle B
+          const bridgeEdge: DagEdgeCore = {
+            fromId: `a-${cycleASize - 1}`,
+            toId: "b-0",
+            kind: "blocks",
+          };
+          edges.push(bridgeEdge);
+
+          const { cycleGroups, cyclicComponentByNodeId } = detectExternalTrackerCycles(edges);
+          expect(cycleGroups).toHaveLength(2);
+          expect(cyclicComponentByNodeId.get(bridgeEdge.fromId)).not.toBe(
+            cyclicComponentByNodeId.get(bridgeEdge.toId),
+          );
+          expect(isEdgeWithinCyclicScc(bridgeEdge, cyclicComponentByNodeId)).toBe(false);
+
+          const kept = edges.filter((edge) => !isEdgeWithinCyclicScc(edge, cyclicComponentByNodeId));
+          expect(kept).toEqual([bridgeEdge]);
+          expect(detectDagCycle(kept).hasCycle).toBe(false);
+        },
+      ),
+      { numRuns: 50 },
+    );
   });
 });

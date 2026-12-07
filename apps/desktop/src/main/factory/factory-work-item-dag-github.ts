@@ -35,11 +35,21 @@ export interface FactoryWorkItemDagGithubClientOptions {
   isGithubEnabled?: () => boolean;
 }
 
+export const MAX_GITHUB_OPEN_ISSUES_PER_SYNC = 50;
+export const MAX_GITHUB_CLOSED_ISSUES_PER_SYNC = 25;
+export const MAX_GITHUB_RELATIONS_PER_ISSUE = 50;
+
+export interface HydratedGithubIssuesSyncResult {
+  issues: HydratedGithubIssue[];
+  /** True only when open/closed issue lists and per-issue relation pages were not truncated. */
+  complete: boolean;
+}
+
 export interface FactoryWorkItemDagGithubClient {
   fetchIssuesWithRelations(input: {
     projectKey: string;
     signal?: AbortSignal;
-  }): Promise<HydratedGithubIssue[]>;
+  }): Promise<HydratedGithubIssuesSyncResult>;
 }
 
 const GITHUB_ISSUE_REF_FIELDS = `
@@ -57,6 +67,9 @@ const GITHUB_ISSUE_REF_FIELDS = `
 const FETCH_GITHUB_ISSUES_WITH_RELATIONS_QUERY = `query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     openIssues: issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo {
+        hasNextPage
+      }
       nodes {
         id
         number
@@ -73,14 +86,23 @@ const FETCH_GITHUB_ISSUES_WITH_RELATIONS_QUERY = `query($owner: String!, $name: 
         }
         parent {${GITHUB_ISSUE_REF_FIELDS}}
         subIssues(first: 50) {
+          pageInfo {
+            hasNextPage
+          }
           nodes {${GITHUB_ISSUE_REF_FIELDS}}
         }
         blockedBy(first: 50) {
+          pageInfo {
+            hasNextPage
+          }
           nodes {${GITHUB_ISSUE_REF_FIELDS}}
         }
       }
     }
     closedIssues: issues(first: 25, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo {
+        hasNextPage
+      }
       nodes {
         id
         number
@@ -102,6 +124,9 @@ const FETCH_GITHUB_ISSUES_WITH_RELATIONS_QUERY = `query($owner: String!, $name: 
 const FETCH_GITHUB_ISSUES_FALLBACK_QUERY = `query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     openIssues: issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo {
+        hasNextPage
+      }
       nodes {
         id
         number
@@ -119,6 +144,9 @@ const FETCH_GITHUB_ISSUES_FALLBACK_QUERY = `query($owner: String!, $name: String
       }
     }
     closedIssues: issues(first: 25, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo {
+        hasNextPage
+      }
       nodes {
         id
         number
@@ -298,15 +326,31 @@ export function extractMarkdownGithubIssueRelations(
   };
 }
 
-export function parseGithubIssuesGraphqlPayload(
+function isConnectionTruncated(conn: Record<string, unknown> | undefined, limit: number): boolean {
+  if (!conn) return false;
+  const pageInfo = asRecord(conn.pageInfo);
+  if (typeof pageInfo?.hasNextPage === "boolean") {
+    return pageInfo.hasNextPage;
+  }
+  const nodes = conn.nodes;
+  return Array.isArray(nodes) && nodes.length >= limit;
+}
+
+export function parseGithubIssuesGraphqlResponse(
   raw: unknown,
   defaultRepoNameWithOwner: string,
   options: { parseBodyFallback?: boolean } = {},
-): HydratedGithubIssue[] {
+): HydratedGithubIssuesSyncResult {
   const data = asRecord(asRecord(raw)?.data);
   const repository = asRecord(data?.repository);
-  const openNodes = (asRecord(repository?.openIssues)?.nodes as unknown[] | undefined) ?? [];
-  const closedNodes = (asRecord(repository?.closedIssues)?.nodes as unknown[] | undefined) ?? [];
+  const openConn = asRecord(repository?.openIssues);
+  const closedConn = asRecord(repository?.closedIssues);
+  const openNodes = (openConn?.nodes as unknown[] | undefined) ?? [];
+  const closedNodes = (closedConn?.nodes as unknown[] | undefined) ?? [];
+
+  let truncated = !repository
+    || isConnectionTruncated(openConn, MAX_GITHUB_OPEN_ISSUES_PER_SYNC)
+    || isConnectionTruncated(closedConn, MAX_GITHUB_CLOSED_ISSUES_PER_SYNC);
 
   const parsed: HydratedGithubIssue[] = [];
   const seenIds = new Set<string>();
@@ -340,9 +384,13 @@ export function parseGithubIssuesGraphqlPayload(
     }
 
     let parent = parseIssueRef(node.parent, defaultRepoNameWithOwner);
+    const subIssuesConn = asRecord(node.subIssues);
+    if (isConnectionTruncated(subIssuesConn, MAX_GITHUB_RELATIONS_PER_ISSUE)) {
+      truncated = true;
+    }
     const subIssues: HydratedGithubIssueRef[] = [];
     const seenSub = new Set<string>();
-    for (const rawSub of ((asRecord(node.subIssues)?.nodes as unknown[] | undefined) ?? [])) {
+    for (const rawSub of ((subIssuesConn?.nodes as unknown[] | undefined) ?? [])) {
       const ref = parseIssueRef(rawSub, defaultRepoNameWithOwner);
       if (ref && ref.id !== id && !seenSub.has(ref.id)) {
         seenSub.add(ref.id);
@@ -350,9 +398,13 @@ export function parseGithubIssuesGraphqlPayload(
       }
     }
 
+    const blockedByConn = asRecord(node.blockedBy);
+    if (isConnectionTruncated(blockedByConn, MAX_GITHUB_RELATIONS_PER_ISSUE)) {
+      truncated = true;
+    }
     const blockedBy: HydratedGithubIssueRef[] = [];
     const seenBlocked = new Set<string>();
-    for (const rawBlocker of ((asRecord(node.blockedBy)?.nodes as unknown[] | undefined) ?? [])) {
+    for (const rawBlocker of ((blockedByConn?.nodes as unknown[] | undefined) ?? [])) {
       const ref = parseIssueRef(rawBlocker, defaultRepoNameWithOwner);
       if (ref && ref.id !== id && !seenBlocked.has(ref.id)) {
         seenBlocked.add(ref.id);
@@ -414,12 +466,23 @@ export function parseGithubIssuesGraphqlPayload(
     };
   };
 
-  return parsed.map((issue) => ({
-    ...issue,
-    ...(issue.parent ? { parent: reconcileRef(issue.parent) } : {}),
-    subIssues: issue.subIssues.map(reconcileRef),
-    blockedBy: issue.blockedBy.map(reconcileRef),
-  }));
+  return {
+    issues: parsed.map((issue) => ({
+      ...issue,
+      ...(issue.parent ? { parent: reconcileRef(issue.parent) } : {}),
+      subIssues: issue.subIssues.map(reconcileRef),
+      blockedBy: issue.blockedBy.map(reconcileRef),
+    })),
+    complete: !truncated,
+  };
+}
+
+export function parseGithubIssuesGraphqlPayload(
+  raw: unknown,
+  defaultRepoNameWithOwner: string,
+  options: { parseBodyFallback?: boolean } = {},
+): HydratedGithubIssue[] {
+  return parseGithubIssuesGraphqlResponse(raw, defaultRepoNameWithOwner, options).issues;
 }
 
 function extractGraphqlErrors(raw: unknown): string[] {
@@ -433,20 +496,21 @@ function extractGraphqlErrors(raw: unknown): string[] {
 export function createFactoryWorkItemDagGithubClient(
   options: FactoryWorkItemDagGithubClientOptions,
 ): FactoryWorkItemDagGithubClient {
-  let useSchemaFallback = false;
+  const fallbackHosts = new Set<string>();
 
   return {
-    async fetchIssuesWithRelations({ projectKey, signal }): Promise<HydratedGithubIssue[]> {
+    async fetchIssuesWithRelations({ projectKey, signal }): Promise<HydratedGithubIssuesSyncResult> {
       if (options.isGithubEnabled && !options.isGithubEnabled()) {
-        return [];
+        return { issues: [], complete: false };
       }
       const repo = await options.resolveRepository(projectKey);
       if (!repo) {
-        return [];
+        return { issues: [], complete: false };
       }
       const defaultRepoName = `${repo.owner}/${repo.repo}`;
+      const hostKey = (repo.host || "github.com").trim().toLowerCase();
 
-      if (!useSchemaFallback) {
+      if (!fallbackHosts.has(hostKey)) {
         try {
           const raw = await options.requestGithub(
             repo,
@@ -463,10 +527,10 @@ export function createFactoryWorkItemDagGithubClient(
           );
           const errors = extractGraphqlErrors(raw);
           if (errors.length === 0) {
-            return parseGithubIssuesGraphqlPayload(raw, defaultRepoName, { parseBodyFallback: false });
+            return parseGithubIssuesGraphqlResponse(raw, defaultRepoName, { parseBodyFallback: false });
           }
           if (errors.some((message) => SCHEMA_FIELD_ERROR_RE.test(message))) {
-            useSchemaFallback = true;
+            fallbackHosts.add(hostKey);
           } else {
             throw new Error(errors.join("; "));
           }
@@ -474,7 +538,7 @@ export function createFactoryWorkItemDagGithubClient(
           if (signal?.aborted) throw error;
           const message = error instanceof Error ? error.message : String(error ?? "");
           if (SCHEMA_FIELD_ERROR_RE.test(message)) {
-            useSchemaFallback = true;
+            fallbackHosts.add(hostKey);
           } else {
             throw error;
           }
@@ -498,7 +562,7 @@ export function createFactoryWorkItemDagGithubClient(
       if (fallbackErrors.length > 0) {
         throw new Error(fallbackErrors.join("; "));
       }
-      return parseGithubIssuesGraphqlPayload(fallbackRaw, defaultRepoName, { parseBodyFallback: true });
+      return parseGithubIssuesGraphqlResponse(fallbackRaw, defaultRepoName, { parseBodyFallback: true });
     },
   };
 }

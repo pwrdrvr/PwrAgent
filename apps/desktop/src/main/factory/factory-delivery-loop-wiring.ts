@@ -39,7 +39,7 @@ import type {
   HydratedGithubIssue,
 } from "./factory-work-item-dag-github";
 import {
-  convertGithubIssuesToDeliveryLoopItems,
+  convertGithubIssuesToWorkItems,
   hydrateDeliveryLoopGraphToDag,
 } from "./factory-work-item-dag-hydration";
 
@@ -178,7 +178,9 @@ export function buildDeliveryLoopDispatchPrompt(input: {
     ? "local to-do"
     : issue.source === "local_brief"
       ? "local work item"
-      : "Linear issue";
+      : issue.source === "github"
+        ? "GitHub issue"
+        : "Linear issue";
   const issueHeader = `${issue.key}: ${issue.title}`;
   const descriptionBlock = issue.description?.trim()
     ? `\n\nIssue description:\n${issue.description.trim()}`
@@ -617,14 +619,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     }
 
     let githubIssues: HydratedGithubIssue[] = [];
-    let githubIssuesSucceeded = false;
+    let githubFullSync = false;
     if (deps.githubIssuesClient) {
       try {
-        githubIssues = await deps.githubIssuesClient.fetchIssuesWithRelations({
+        const ghSync = await deps.githubIssuesClient.fetchIssuesWithRelations({
           projectKey: input.projectKey,
           signal: input.signal,
         });
-        githubIssuesSucceeded = true;
+        githubIssues = ghSync.issues;
+        githubFullSync = ghSync.complete;
       } catch (error) {
         if (input.signal.aborted) throw error;
         warnings.push(`GitHub issue relation hydration failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -639,10 +642,14 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const hasPersistedLocal = input.persistedIssues.some(
       (issue) => issue.source === "local_todo" || issue.source === "local_brief",
     );
+    const hasPersistedGithub = input.persistedIssues.some(
+      (issue) => issue.source === "github",
+    );
     const hasAnyToHydrate = linearSyncSucceeded
       || localWorkItems.length > 0
       || hasPersistedLocal
-      || githubIssues.length > 0;
+      || githubIssues.length > 0
+      || hasPersistedGithub;
     if (!hasAnyToHydrate) {
       return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
     }
@@ -670,12 +677,14 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const activeIds = new Set<string>([
       ...linearIssues.map((issue) => issue.id),
       ...localWorkItems.map((item) => item.id),
+      ...githubIssues.map((issue) => issue.id),
     ]);
     const taskStatuses = new Map<string, ObservedDeliveryLoopTaskStatus>();
     if (deps.readTaskStatus) {
       for (const persisted of input.persistedIssues) {
         const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
-        if (!activeIds.has(persisted.id) && !isPersistedLocal) continue;
+        const isPersistedGithub = persisted.source === "github" && !githubFullSync;
+        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub) continue;
         const liveTask = persisted.liveTask;
         if (!liveTask || liveTask.status !== "running") continue;
         if (input.signal.aborted) {
@@ -706,27 +715,20 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     }
 
     const syncNow = now();
-    const mergedBase = mergeHydratedDeliveryLoopIssues({
+    const githubWorkItems = githubIssues.length > 0
+      ? convertGithubIssuesToWorkItems(githubIssues)
+      : undefined;
+    const mergedIssues = mergeHydratedDeliveryLoopIssues({
       linearIssues,
       localWorkItems,
+      ...(githubWorkItems ? { githubWorkItems } : {}),
+      githubFullSync,
       pullRequests,
       persistedIssues: input.persistedIssues,
       taskStatuses,
       ...(teamStatuses ? { teamStatuses } : {}),
       now: syncNow,
     });
-
-    const mergedWithGithub = githubIssues.length > 0
-      ? (() => {
-        const existingIds = new Set(mergedBase.map((item) => item.id));
-        const ghItems = convertGithubIssuesToDeliveryLoopItems({
-          githubIssues,
-          persistedIssues: input.persistedIssues,
-          now: syncNow,
-        }).filter((item) => !existingIds.has(item.id));
-        return [...mergedBase, ...ghItems];
-      })()
-      : mergedBase;
 
     const fullLinearSync = linearSyncSucceeded && linearIssues.length < MAX_LINEAR_ISSUES_PER_TEAM;
     const shouldHydrateDag = Boolean(
@@ -736,38 +738,68 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     );
     if (!shouldHydrateDag) {
       return {
-        issues: mergedWithGithub,
+        issues: mergedIssues,
         warnings,
         fullLinearSync,
       };
     }
 
-    const shouldPersistToDag = Boolean(
+    const fetchWarningsCount = warnings.length;
+    const shouldPersistImmediately = Boolean(
       deps.dagStore
       && input.persistToDag === true
-      && warnings.length === 0,
+      && fetchWarningsCount === 0,
     );
     const dagHydrated = hydrateDeliveryLoopGraphToDag({
       projectKey: input.projectKey,
       dagStore: deps.dagStore,
-      persist: shouldPersistToDag,
+      persist: shouldPersistImmediately,
       linearIssues,
       linearFullSync: fullLinearSync,
       githubIssues,
-      githubFullSync: githubIssuesSucceeded,
+      githubFullSync,
       localWorkItems,
-      mergedIssues: mergedWithGithub,
+      mergedIssues,
       now: syncNow,
     });
     if (dagHydrated.cycleWarnings.length > 0) {
       warnings.push(...dagHydrated.cycleWarnings);
     }
 
+    const canDeferCommit = Boolean(
+      deps.dagStore
+      && !shouldPersistImmediately
+      && fetchWarningsCount === 0,
+    );
+
     return {
       issues: dagHydrated.issues,
       warnings,
       fullLinearSync,
       readyFrontIds: dagHydrated.readyFrontIds,
+      ...(canDeferCommit
+        ? {
+          commitDagSync: () => {
+            const committed = hydrateDeliveryLoopGraphToDag({
+              projectKey: input.projectKey,
+              dagStore: deps.dagStore,
+              persist: true,
+              linearIssues,
+              linearFullSync: fullLinearSync,
+              githubIssues,
+              githubFullSync,
+              localWorkItems,
+              mergedIssues,
+              now: syncNow,
+            });
+            return {
+              issues: committed.issues,
+              readyFrontIds: committed.readyFrontIds,
+              ...(committed.cycleWarnings.length > 0 ? { warnings: committed.cycleWarnings } : {}),
+            };
+          },
+        }
+        : {}),
     };
   }
 
@@ -853,6 +885,12 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         });
         return;
       }
+      if (source === "github") {
+        // GitHub Issues only has open/closed states; delivery-loop sub-states are
+        // tracked in persisted delivery-loop state and the work-item DAG rather
+        // than calling the Linear MCP client with a GitHub node ID.
+        return;
+      }
       if (!deps.linearClient) return;
       const controller = new AbortController();
       await deps.linearClient.transitionIssueState({
@@ -874,6 +912,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           ...(sourceTodoId ? { sourceTodoId } : {}),
           reason,
         });
+        return;
+      }
+      if (source === "github") {
         return;
       }
       if (!deps.linearClient) return;

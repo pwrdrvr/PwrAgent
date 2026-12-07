@@ -46,7 +46,10 @@ export type DagNodeCore = Pick<
   | "isBlocked"
   | "blockedReason"
   | "blockerIds"
->;
+> & {
+  /** Peer node IDs from isolated external tracker blocking cycles (persisted in metadata, never as cyclic DAG edges). */
+  externalCycleBlockerIds?: readonly string[];
+};
 
 export interface DagCycleCheckResult {
   hasCycle: boolean;
@@ -132,6 +135,7 @@ export interface FactoryWorkItemDagStore {
     nodes: readonly Omit<FactoryWorkItemDagNodeInput, "projectKey">[];
     edges: readonly Omit<FactoryWorkItemDagEdgeInput, "projectKey" | "source">[];
     pruneMissingEdgesForSource?: boolean;
+    pruneMissingEdgesForTargetIds?: readonly string[];
     now?: number;
   }): FactoryWorkItemDagSyncResult;
   subscribe(listener: (event: FactoryWorkItemDagEvent) => void): () => void;
@@ -537,6 +541,14 @@ export function evaluateNodeFixpointState(input: {
     seenBlockerIds.add(id);
     blockerEntries.push({ id, key, reason });
   };
+
+  if (node.externalCycleBlockerIds && node.externalCycleBlockerIds.length > 0) {
+    const sortedCyclePeers = [...node.externalCycleBlockerIds].sort();
+    for (const peerId of sortedCyclePeers) {
+      const peerKey = getNode(peerId)?.key ?? peerId;
+      pushBlocker(peerId, peerKey, `External tracker blocking cycle with ${peerKey}`);
+    }
+  }
 
   for (const edge of sortedIncoming) {
     const policy: FactoryWorkItemDagFailurePolicy = edge.failurePolicy ?? node.failurePolicy;
@@ -1109,10 +1121,25 @@ export function validateWorkItemDagPlan(input: {
     });
   }
 
+  const existingEdgeByKey = new Map<string, DagEdgeCore>();
+  for (const edge of existingEdges) {
+    existingEdgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, edge);
+  }
+
   const edgeMap = new Map<string, ValidatedWorkItemDagPlan["resolvedEdges"][number]>();
   const addPlanEdge = (edge: ValidatedWorkItemDagPlan["resolvedEdges"][number]) => {
     validateDagEdgeShape(edge);
     const dedupeKey = `${edge.fromId}\0${edge.toId}\0${edge.kind}`;
+    const persistedExisting = existingEdgeByKey.get(dedupeKey);
+    if (persistedExisting) {
+      if (persistedExisting.waitGate !== edge.waitGate || persistedExisting.failurePolicy !== edge.failurePolicy) {
+        throw new FactoryWorkItemDagError(
+          "invalid_edge",
+          `Plan edge (${edge.fromId} -> ${edge.toId}, ${edge.kind}) conflicts with existing edge metadata.`,
+        );
+      }
+      return;
+    }
     const existing = edgeMap.get(dedupeKey);
     if (existing) {
       if (existing.waitGate !== edge.waitGate || existing.failurePolicy !== edge.failurePolicy) {
@@ -1232,6 +1259,16 @@ export function validateWorkItemDagPlan(input: {
   };
 }
 
+export function isEdgeWithinCyclicScc(
+  edge: Pick<DagEdgeCore, "fromId" | "toId" | "kind">,
+  cyclicComponentByNodeId: ReadonlyMap<string, number>,
+): boolean {
+  if (!isBlockingDagEdgeKind(edge.kind)) return false;
+  const fromScc = cyclicComponentByNodeId.get(edge.fromId);
+  if (fromScc === undefined) return false;
+  return cyclicComponentByNodeId.get(edge.toId) === fromScc;
+}
+
 /**
  * Strictly O(V + E) Tarjan SCC cycle detector over incoming external tracker
  * edges so external tracker sync can isolate human-authored Linear/GitHub
@@ -1239,7 +1276,11 @@ export function validateWorkItemDagPlan(input: {
  */
 export function detectExternalTrackerCycles(
   edges: readonly DagEdgeCore[],
-): { cycleGroups: string[][]; cyclicNodeIds: Set<string> } {
+): {
+  cycleGroups: string[][];
+  cyclicNodeIds: Set<string>;
+  cyclicComponentByNodeId: Map<string, number>;
+} {
   const forward = buildEffectiveDependencyAdjacency(edges);
   const allNodes = new Set<string>();
   const selfLoops = new Set<string>();
@@ -1253,12 +1294,14 @@ export function detectExternalTrackerCycles(
   }
 
   let nextIndex = 0;
+  let nextCyclicComponentId = 0;
   const indexById = new Map<string, number>();
   const lowlinkById = new Map<string, number>();
   const onStack = new Set<string>();
   const stack: string[] = [];
   const cycleGroups: string[][] = [];
   const cyclicNodeIds = new Set<string>();
+  const cyclicComponentByNodeId = new Map<string, number>();
 
   function strongConnect(startId: string): void {
     // Iterative Tarjan SCC to stay stack-safe on large graphs.
@@ -1311,9 +1354,12 @@ export function detectExternalTrackerCycles(
         }
         if (component.length > 1 || selfLoops.has(frame.id)) {
           const canonical = [...component].sort();
+          const componentId = nextCyclicComponentId;
+          nextCyclicComponentId += 1;
           cycleGroups.push([...canonical, canonical[0]!]);
           for (const member of canonical) {
             cyclicNodeIds.add(member);
+            cyclicComponentByNodeId.set(member, componentId);
           }
         }
       }
@@ -1327,5 +1373,5 @@ export function detectExternalTrackerCycles(
   }
 
   cycleGroups.sort((a, b) => (a[0] ?? "").localeCompare(b[0] ?? ""));
-  return { cycleGroups, cyclicNodeIds };
+  return { cycleGroups, cyclicNodeIds, cyclicComponentByNodeId };
 }

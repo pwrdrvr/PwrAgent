@@ -443,4 +443,241 @@ describe("SqliteFactoryWorkItemDagStore transactional MBT, ClaimNext, and scalin
     expect(measurements[2]!.transitionRowsUpdated).toBe(measurements[0]!.transitionRowsUpdated);
     expect(measurements[2]!.cycleCheckRowsRead).toBe(measurements[0]!.cycleCheckRowsRead);
   });
+
+  it("preserves cross-source edge ownership, clears claims on open/backlog reversion, guards releaseClaim against concurrent reclaim, isolates external cycles as blocked, deduplicates existing plan edges, and keeps inter-SCC bridge edges", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-dag-review-fixes-"));
+    const dbPath = path.join(dir, "state.db");
+    const dbA = StateDb.open(dbPath);
+    const dbB = StateDb.open(dbPath);
+    cleanups.push(async () => {
+      dbA.close();
+      dbB.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const storeA = new SqliteFactoryWorkItemDagStore(dbA);
+    const storeB = new SqliteFactoryWorkItemDagStore(dbB);
+    const projectKey = "directory:/proj-review-fixes";
+
+    // Finding 5: syncTrackerGraph never steals edge ownership or overwrites failure_policy from another source,
+    // and alternating syncs between sources emitting the same edge remain 0-change idempotent.
+    storeA.upsertNodesBatch(projectKey, [
+      { id: "n1", key: "N-1", title: "Node 1", source: "linear", status: "open" },
+      { id: "n2", key: "N-2", title: "Node 2", source: "linear", status: "open" },
+    ]);
+    storeA.addEdge({
+      projectKey,
+      fromId: "n1",
+      toId: "n2",
+      kind: "blocks",
+      failurePolicy: "cascade",
+      source: "plan",
+    });
+
+    const syncFromLinear = storeA.syncTrackerGraph({
+      projectKey,
+      edgeSource: "linear",
+      nodes: [
+        { id: "n1", key: "N-1", title: "Node 1", source: "linear", status: "open" },
+        { id: "n2", key: "N-2", title: "Node 2", source: "linear", status: "open" },
+      ],
+      edges: [{ fromId: "n1", toId: "n2", kind: "blocks" }],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(syncFromLinear.changedCount).toBe(0);
+    const preservedEdge = storeA.listEdges(projectKey).find((e) => e.fromId === "n1" && e.toId === "n2");
+    expect(preservedEdge?.source).toBe("plan");
+    expect(preservedEdge?.failurePolicy).toBe("cascade");
+
+    // Subsequent prune with empty linear edges must NOT delete the plan-owned edge!
+    const pruneFromLinear = storeA.syncTrackerGraph({
+      projectKey,
+      edgeSource: "linear",
+      nodes: [],
+      edges: [],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(pruneFromLinear.removedEdgeCount).toBe(0);
+    expect(storeA.listEdges(projectKey)).toHaveLength(1);
+
+    // Finding 10: createPlan deduplicates identical existing edges without raw SQLite PK error,
+    // and rejects conflicting metadata with typed FactoryWorkItemDagError("invalid_edge").
+    const planOk = storeA.createPlan({
+      projectKey,
+      idPrefix: "plan-dedupe",
+      nodes: [{ symbolicKey: "leaf", title: "Leaf Task" }],
+      edges: [
+        { fromExistingId: "n1", toExistingId: "n2", kind: "blocks", failurePolicy: "cascade" },
+        { fromExistingId: "n2", toKey: "leaf", kind: "blocks" },
+      ],
+    });
+    expect(planOk.nodes).toHaveLength(1);
+    expect(planOk.edges).toHaveLength(1);
+
+    try {
+      storeA.createPlan({
+        projectKey,
+        idPrefix: "plan-conflict",
+        nodes: [{ symbolicKey: "leaf2", title: "Leaf 2" }],
+        edges: [
+          { fromExistingId: "n1", toExistingId: "n2", kind: "blocks", failurePolicy: "hold" },
+        ],
+      });
+      expect.unreachable("Expected invalid_edge conflict error");
+    } catch (error) {
+      expect(error).toBeInstanceOf(FactoryWorkItemDagError);
+      expect((error as FactoryWorkItemDagError).code).toBe("invalid_edge");
+    }
+
+    // Finding 6: claimed node (without leaseMs, so claim_lease_until IS NULL) reverted to open/backlog
+    // via upsertNodesBatch or syncTrackerGraph clears claim and returns to readyFront & claimNext.
+    const claimedNoLease = storeA.claimNext({
+      projectKey,
+      claimantId: "worker-nolease",
+      includeIds: ["n1"],
+      now: 1000,
+    });
+    expect(claimedNoLease?.id).toBe("n1");
+    expect(claimedNoLease?.claimLeaseUntil).toBeUndefined();
+
+    storeA.upsertNodesBatch(projectKey, [
+      { id: "n1", key: "N-1", title: "Node 1", source: "linear", status: "open" },
+    ]);
+    const reverted1 = storeA.getNode(projectKey, "n1");
+    expect(reverted1?.status).toBe("open");
+    expect(reverted1?.claimedBy).toBeUndefined();
+    expect(storeA.listReadyFront(projectKey).map((n) => n.id)).toContain("n1");
+
+    const claimedAgain = storeA.claimNext({
+      projectKey,
+      claimantId: "worker-nolease-2",
+      includeIds: ["n1"],
+      now: 2000,
+    });
+    expect(claimedAgain?.claimedBy).toBe("worker-nolease-2");
+
+    storeA.syncTrackerGraph({
+      projectKey,
+      edgeSource: "linear",
+      nodes: [{ id: "n1", key: "N-1", title: "Node 1", source: "linear", status: "open" }],
+      edges: [],
+      pruneMissingEdgesForSource: false,
+    });
+    expect(storeA.getNode(projectKey, "n1")?.claimedBy).toBeUndefined();
+    expect(storeA.listReadyFront(projectKey).map((n) => n.id)).toContain("n1");
+
+    // Finding 7: guarded releaseClaim under concurrent WAL writers never clobbers another worker's reclaim.
+    const claimedA = storeA.claimNext({
+      projectKey,
+      claimantId: "worker-A",
+      includeIds: ["n1"],
+      leaseMs: 1_000,
+      now: 3_000,
+    });
+    expect(claimedA?.claimedBy).toBe("worker-A");
+    // Lease expires at 4_000; worker-B reclaims atomically on connection B
+    const claimedB = storeB.claimNext({
+      projectKey,
+      claimantId: "worker-B",
+      includeIds: ["n1"],
+      leaseMs: 5_000,
+      now: 4_500,
+    });
+    expect(claimedB?.claimedBy).toBe("worker-B");
+    // Stale release by worker-A must return undefined and keep worker-B's claim intact!
+    const staleRelease = storeA.releaseClaim({
+      projectKey,
+      id: "n1",
+      claimantId: "worker-A",
+      nextStatus: "open",
+      now: 4_600,
+    });
+    expect(staleRelease).toBeUndefined();
+    expect(storeB.getNode(projectKey, "n1")?.claimedBy).toBe("worker-B");
+    expect(storeB.getNode(projectKey, "n1")?.status).toBe("in_progress");
+
+    // Finding 9 & 12: external tracker sync with two separate cycles (c1 <-> c2 and c3 <-> c4) connected by
+    // an acyclic bridge edge c2 -> c3, plus child c1-child under c1:
+    // - Keeps acyclic bridge c2 -> c3 in SQLite
+    // - Marks c1, c2, c3, c4 AND child c1-child as isBlocked=true (excluded from readyFront & claimNext)
+    // - Unblocks them automatically when the cycle is broken on a subsequent sync
+    const projCyc = "directory:/proj-scc-cycles";
+    const cycRes = storeA.syncTrackerGraph({
+      projectKey: projCyc,
+      edgeSource: "linear",
+      nodes: [
+        { id: "c1", key: "C-1", title: "Cycle 1A", source: "linear", status: "open" },
+        { id: "c2", key: "C-2", title: "Cycle 1B", source: "linear", status: "open" },
+        { id: "c1-child", key: "C-1A", title: "Child of C1", source: "linear", status: "open" },
+        { id: "c3", key: "C-3", title: "Cycle 2A", source: "linear", status: "open" },
+        { id: "c4", key: "C-4", title: "Cycle 2B", source: "linear", status: "open" },
+        { id: "ok", key: "OK-1", title: "Ready Item", source: "linear", status: "open" },
+      ],
+      edges: [
+        { fromId: "c1", toId: "c2", kind: "blocks" },
+        { fromId: "c2", toId: "c1", kind: "blocks" },
+        { fromId: "c1", toId: "c1-child", kind: "parent-child" },
+        { fromId: "c2", toId: "c3", kind: "blocks" }, // Valid acyclic bridge between SCC 1 and SCC 2!
+        { fromId: "c3", toId: "c4", kind: "blocks" },
+        { fromId: "c4", toId: "c3", kind: "blocks" },
+      ],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(cycRes.externalCycleGroups).toHaveLength(2);
+    const persistedEdges = storeA.listEdges(projCyc);
+    expect(persistedEdges.some((e) => e.fromId === "c2" && e.toId === "c3" && e.kind === "blocks")).toBe(true);
+    expect(persistedEdges.some((e) => e.fromId === "c1" && e.toId === "c1-child" && e.kind === "parent-child")).toBe(true);
+    expect(storeA.getNode(projCyc, "c1")?.isBlocked).toBe(true);
+    expect(storeA.getNode(projCyc, "c2")?.isBlocked).toBe(true);
+    expect(storeA.getNode(projCyc, "c1-child")?.isBlocked).toBe(true);
+    expect(storeA.getNode(projCyc, "c3")?.isBlocked).toBe(true);
+    expect(storeA.getNode(projCyc, "c4")?.isBlocked).toBe(true);
+    expect(storeA.listReadyFront(projCyc).map((n) => n.id)).toEqual(["ok"]);
+    expect(storeA.claimNext({ projectKey: projCyc, claimantId: "w-1" })?.id).toBe("ok");
+    expect(storeA.claimNext({ projectKey: projCyc, claimantId: "w-2" })).toBeUndefined();
+
+    // Idle re-sync with same cycles performs 0 writes!
+    const idleCycRes = storeA.syncTrackerGraph({
+      projectKey: projCyc,
+      edgeSource: "linear",
+      nodes: [
+        { id: "c1", key: "C-1", title: "Cycle 1A", source: "linear", status: "open" },
+        { id: "c2", key: "C-2", title: "Cycle 1B", source: "linear", status: "open" },
+        { id: "c1-child", key: "C-1A", title: "Child of C1", source: "linear", status: "open" },
+        { id: "c3", key: "C-3", title: "Cycle 2A", source: "linear", status: "open" },
+        { id: "c4", key: "C-4", title: "Cycle 2B", source: "linear", status: "open" },
+      ],
+      edges: [
+        { fromId: "c1", toId: "c2", kind: "blocks" },
+        { fromId: "c2", toId: "c1", kind: "blocks" },
+        { fromId: "c1", toId: "c1-child", kind: "parent-child" },
+        { fromId: "c2", toId: "c3", kind: "blocks" },
+        { fromId: "c3", toId: "c4", kind: "blocks" },
+        { fromId: "c4", toId: "c3", kind: "blocks" },
+      ],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(idleCycRes.changedCount).toBe(0);
+
+    // Breaking the c1 <-> c2 cycle unblocks c1 and c1-child immediately!
+    const unbrokenRes = storeA.syncTrackerGraph({
+      projectKey: projCyc,
+      edgeSource: "linear",
+      nodes: [
+        { id: "c1", key: "C-1", title: "Cycle 1A", source: "linear", status: "open" },
+        { id: "c2", key: "C-2", title: "Cycle 1B", source: "linear", status: "open" },
+        { id: "c1-child", key: "C-1A", title: "Child of C1", source: "linear", status: "open" },
+      ],
+      edges: [
+        { fromId: "c1", toId: "c2", kind: "blocks" },
+        { fromId: "c1", toId: "c1-child", kind: "parent-child" },
+      ],
+      pruneMissingEdgesForSource: false,
+    });
+    expect(unbrokenRes.unblockedNodeIds).toContain("c1");
+    expect(unbrokenRes.unblockedNodeIds).toContain("c1-child");
+    expect(storeA.getNode(projCyc, "c1")?.isBlocked).toBe(false);
+    expect(storeA.getNode(projCyc, "c1-child")?.isBlocked).toBe(false);
+    expect(storeA.getNode(projCyc, "c2")?.isBlocked).toBe(true); // now legitimately blocked by c1
+  });
 });

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { evaluateDeliveryLoopTick } from "@pwragent/owner-core/factory-delivery-loop";
 import {
+  createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
@@ -16,6 +17,10 @@ import {
   createFactoryWorkItemDagGithubClient,
   githubIssueDagNodeId,
 } from "../factory/factory-work-item-dag-github";
+import {
+  hydrateDeliveryLoopGraphToDag,
+  syncMutatedDeliveryLoopIssuesToDag,
+} from "../factory/factory-work-item-dag-hydration";
 import { StateDb } from "../state/state-db";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -348,36 +353,124 @@ describe("live tracker DAG hydration (Linear + GitHub) and delivery loop integra
         };
       },
     });
-    const fallbackIssues = await fallbackClient.fetchIssuesWithRelations({ projectKey });
+    const fallbackRes = await fallbackClient.fetchIssuesWithRelations({ projectKey });
     expect(fallbackAttempts).toBe(2);
-    expect(fallbackIssues).toHaveLength(1);
-    expect(fallbackIssues[0]!.blockedBy.map((b) => b.key)).toEqual(["#10"]);
-    expect(fallbackIssues[0]!.parent?.key).toBe("#20");
+    expect(fallbackRes.complete).toBe(true);
+    expect(fallbackRes.issues).toHaveLength(1);
+    expect(fallbackRes.issues[0]!.blockedBy.map((b) => b.key)).toEqual(["#10"]);
+    expect(fallbackRes.issues[0]!.parent?.key).toBe("#20");
   });
 
   it("isolates external tracker blocking cycles without breaking DAG acyclicity or dispatching cyclic issues", async () => {
     const { dagStore } = await openTempStores("pwragent-dag-ext-cycle-");
     const projectKey = "directory:/repo/cyclic";
+    const config = { ...defaultFactoryDeliveryLoopConfig(projectKey), enrolled: true, mode: "live" as const };
+    const mergedIssues: FactoryDeliveryLoopIssueInput[] = [
+      {
+        id: "cyc-a",
+        key: "PWR-1",
+        title: "Cycle A",
+        source: "linear",
+        state: "todo",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "cyc-b", key: "PWR-2", state: "todo" }],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+      {
+        id: "cyc-b",
+        key: "PWR-2",
+        title: "Cycle B",
+        source: "linear",
+        state: "todo",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "cyc-a", key: "PWR-1", state: "todo" }],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+      {
+        id: "clean",
+        key: "PWR-3",
+        title: "Clean Ready",
+        source: "linear",
+        state: "todo",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+    ];
+    const linearIssues = [
+      {
+        id: "cyc-a",
+        key: "PWR-1",
+        title: "Cycle A",
+        state: "todo" as const,
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "cyc-b", key: "PWR-2", state: "todo" as const }],
+      },
+      {
+        id: "cyc-b",
+        key: "PWR-2",
+        title: "Cycle B",
+        state: "todo" as const,
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "cyc-a", key: "PWR-1", state: "todo" as const }],
+      },
+      {
+        id: "clean",
+        key: "PWR-3",
+        title: "Clean Ready",
+        state: "todo" as const,
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [],
+      },
+    ];
 
-    const syncRes = dagStore.syncTrackerGraph({
+    // Dry-run and persist modes must agree on readyFrontIds and blocked state!
+    const dryRunRes = hydrateDeliveryLoopGraphToDag({
       projectKey,
-      edgeSource: "linear",
-      nodes: [
-        { id: "cyc-a", key: "PWR-1", title: "Cycle A", source: "linear", status: "open" },
-        { id: "cyc-b", key: "PWR-2", title: "Cycle B", source: "linear", status: "open" },
-        { id: "clean", key: "PWR-3", title: "Clean Ready", source: "linear", status: "open" },
-      ],
-      edges: [
-        { fromId: "cyc-a", toId: "cyc-b", kind: "blocks" },
-        { fromId: "cyc-b", toId: "cyc-a", kind: "blocks" },
-      ],
+      dagStore,
+      persist: false,
+      linearIssues,
+      linearFullSync: true,
+      mergedIssues,
+      now: 1000,
+    });
+    const persistRes = hydrateDeliveryLoopGraphToDag({
+      projectKey,
+      dagStore,
+      persist: true,
+      linearIssues,
+      linearFullSync: true,
+      mergedIssues,
+      now: 1000,
     });
 
-    expect(syncRes.externalCycleGroups.length).toBeGreaterThan(0);
-    expect(syncRes.rejectedCyclicEdges.length).toBeGreaterThan(0);
-    // Persisted DAG contains zero cycles!
+    expect(dryRunRes.readyFrontIds).toEqual(["clean"]);
+    expect(persistRes.readyFrontIds).toEqual(["clean"]);
+    expect(persistRes.syncResults[0]?.externalCycleGroups.length).toBeGreaterThan(0);
+    expect(persistRes.syncResults[0]?.rejectedCyclicEdges.length).toBeGreaterThan(0);
+    // Persisted DAG contains zero cyclic edges, AND cyclic nodes stay persisted as blocked & unclaimable!
     expect(dagStore.listEdges(projectKey)).toHaveLength(0);
+    expect(dagStore.getNode(projectKey, "cyc-a")?.isBlocked).toBe(true);
+    expect(dagStore.getNode(projectKey, "cyc-b")?.isBlocked).toBe(true);
     expect(dagStore.getNode(projectKey, "clean")?.isBlocked).toBe(false);
+    expect(dagStore.listReadyFront(projectKey).map((n) => n.id)).toEqual(["clean"]);
+    expect(dagStore.claimNext({ projectKey, claimantId: "w-1" })?.id).toBe("clean");
+    expect(dagStore.claimNext({ projectKey, claimantId: "w-2" })).toBeUndefined();
+
+    // Delivery loop tick holds both cyclic issues and only dispatches clean.
+    const tick = evaluateDeliveryLoopTick({ config, issues: persistRes.issues, now: 1000 });
+    expect(tick.actions.find((a) => a.issueId === "cyc-a")?.action).toBe("hold");
+    expect(tick.actions.find((a) => a.issueId === "cyc-b")?.action).toBe("hold");
+    expect(tick.actions.find((a) => a.issueId === "clean")?.action).toBe("dispatch_implement");
   });
 
   it("exposes unblocked dependents cleanly via event-driven cache invalidation when local prerequisite closes", async () => {
@@ -431,5 +524,449 @@ describe("live tracker DAG hydration (Linear + GitHub) and delivery loop integra
     const depAfter = snapAfter.issues.find((i: FactoryDeliveryLoopIssueInput) => i.id === "local-2");
     expect(depAfter?.dagBlocked).toBe(false);
     expect(snapAfter.readyFrontIds).toEqual(["local-2"]);
+  });
+
+  it("routes GitHub issues cleanly through merge, PR/task reconciliation, persisted state preservation, and non-Linear ports", async () => {
+    const { dagStore } = await openTempStores("pwragent-dag-gh-lifecycle-");
+    const projectKey = "directory:/repo/gh-lifecycle";
+    const repo = { provider: "github" as const, host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" };
+    const id42 = githubIssueDagNodeId("pwrdrvr/PwrAgent", 42);
+
+    let linearTransitionCalls = 0;
+    let linearCommentCalls = 0;
+    const polledTaskIds: string[] = [];
+
+    const ghClient = createFactoryWorkItemDagGithubClient({
+      resolveRepository: async () => repo,
+      requestGithub: async () => ({
+        data: {
+          repository: {
+            openIssues: {
+              pageInfo: { hasNextPage: false },
+              nodes: [
+                {
+                  id: "GH_42",
+                  number: 42,
+                  title: "Fix widget",
+                  url: "https://github.com/pwrdrvr/PwrAgent/issues/42",
+                  state: "OPEN",
+                  updatedAt: "2026-12-06T20:00:00Z",
+                  labels: { nodes: [] },
+                  parent: null,
+                  subIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+              ],
+            },
+            closedIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+          },
+        },
+      }),
+    });
+
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      dagStore,
+      githubIssuesClient: ghClient,
+      linearClient: {
+        hasLinearConnection: async () => true,
+        fetchTeamIssues: async () => [],
+        transitionIssueState: async () => {
+          linearTransitionCalls += 1;
+        },
+        postIssueComment: async () => {
+          linearCommentCalls += 1;
+        },
+      },
+      githubClient: {
+        fetchPullRequests: async () => [
+          {
+            number: 99,
+            url: "https://github.com/pwrdrvr/PwrAgent/pull/99",
+            title: "Fix #42 widget",
+            state: "open",
+            headBranch: "fix/issue-42",
+            headOid: "abc1234",
+            mergeableState: "clean",
+            autoMergeArmed: false,
+            checks: [],
+            reviews: [],
+            reviewThreads: [],
+          },
+        ],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      readTaskStatus: async (taskId) => {
+        polledTaskIds.push(taskId);
+        return { taskId, status: "completed", madeProgress: true };
+      },
+      dispatchThread: async () => ({ threadId: "t-gh" }),
+    });
+
+    const persistedGithubIssue: FactoryDeliveryLoopIssueInput = {
+      id: id42,
+      key: "#42",
+      title: "Fix widget",
+      source: "github",
+      state: "pending_ci",
+      branchName: "fix/issue-42",
+      labels: [],
+      updatedAt: 1_790_000_000_000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      liveTask: {
+        taskId: "task-gh-42",
+        role: "builder",
+        category: "implement",
+        status: "running",
+        startedAt: 1_790_000_000_000,
+        lastUpdatedAt: 1_790_000_000_000,
+      },
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+    };
+
+    const synced = await wiring.syncProjectIssues({
+      projectKey,
+      config: { ...defaultFactoryDeliveryLoopConfig(projectKey), enrolled: true, mode: "live" },
+      persistedIssues: [persistedGithubIssue],
+      signal: new AbortController().signal,
+      persistToDag: true,
+    });
+
+    expect(polledTaskIds).toEqual(["task-gh-42"]);
+    const merged42 = synced.issues.find((i) => i.id === id42);
+    expect(merged42?.state).toBe("pending_ci");
+    expect(merged42?.pr?.number).toBe(99);
+    expect(merged42?.liveTask).toBeUndefined();
+    expect(merged42?.lastCompletedTask?.status).toBe("completed");
+    // DAG node reflects persisted state ("pending_ci" -> "in_progress"), not overwritten to "open".
+    expect(dagStore.getNode(projectKey, id42)?.status).toBe("in_progress");
+
+    // Ports never invoke linearClient for source === "github".
+    await wiring.ports.transitionIssueState?.({
+      projectKey,
+      issueId: id42,
+      issueKey: "#42",
+      source: "github",
+      previousState: "todo",
+      nextState: "in_progress",
+      reason: "dispatch",
+    });
+    await wiring.ports.postEscalationComment?.({
+      projectKey,
+      issueId: id42,
+      issueKey: "#42",
+      source: "github",
+      reason: "stalled",
+    });
+    expect(linearTransitionCalls).toBe(0);
+    expect(linearCommentCalls).toBe(0);
+  });
+
+  it("preserves tracker metadata and edge ownership on mutated-issue DAG sync, and prunes removed local blockers", async () => {
+    const { loopStore, dagStore } = await openTempStores("pwragent-dag-mutated-sync-");
+    const projectKey = "directory:/repo/mutated-sync";
+
+    // Seed Linear nodes & edge with Linear priority/URL and source='linear'
+    dagStore.syncTrackerGraph({
+      projectKey,
+      edgeSource: "linear",
+      nodes: [
+        { id: "lin-1", key: "PWR-1", title: "Blocker", source: "linear", status: "open", priority: 0, externalUrl: "https://linear.app/issue/PWR-1" },
+        { id: "lin-2", key: "PWR-2", title: "Dependent", source: "linear", status: "open", priority: 1, externalUrl: "https://linear.app/issue/PWR-2" },
+      ],
+      edges: [{ fromId: "lin-1", toId: "lin-2", kind: "blocks" }],
+      pruneMissingEdgesForSource: true,
+    });
+
+    // Mutate lin-2 status during a live tick -> must preserve priority, externalUrl, and source='linear' on edge!
+    syncMutatedDeliveryLoopIssuesToDag({
+      projectKey,
+      dagStore,
+      issues: [
+        {
+          id: "lin-2",
+          key: "PWR-2",
+          title: "Dependent",
+          source: "linear",
+          state: "in_progress",
+          labels: [],
+          updatedAt: 2000,
+          blockedBy: [{ id: "lin-1", key: "PWR-1", state: "todo" }],
+          preflightStatus: "skipped",
+          attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+        },
+      ],
+      now: 2000,
+    });
+
+    const lin2After = dagStore.getNode(projectKey, "lin-2");
+    expect(lin2After?.status).toBe("in_progress");
+    expect(lin2After?.priority).toBe(1);
+    expect(lin2After?.externalUrl).toBe("https://linear.app/issue/PWR-2");
+    const linearEdge = dagStore.listEdges(projectKey).find((e) => e.fromId === "lin-1" && e.toId === "lin-2");
+    expect(linearEdge?.source).toBe("linear");
+
+    // Local work item blocker removal via transition_local_item immediately prunes stale 'local' edge in SQLite!
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: loopStore,
+      dagStore,
+      leaseHeld: () => true,
+      ports: { dispatchTask: async () => undefined, transitionIssueState: async () => undefined },
+    });
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: { id: "loc-1", key: "LOC-1", title: "Local Blocker", source: "local_brief", state: "todo" },
+    });
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: {
+        id: "loc-2",
+        key: "LOC-2",
+        title: "Local Dependent",
+        source: "local_brief",
+        state: "todo",
+        blockedBy: [{ id: "loc-1", key: "LOC-1", state: "todo" }],
+      },
+    });
+    expect(dagStore.getNode(projectKey, "loc-2")?.isBlocked).toBe(true);
+
+    // Remove blocker from loc-2 via transition_local_item
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "loc-2",
+      nextState: "todo",
+      blockedBy: [],
+    });
+    expect(dagStore.listEdges(projectKey).some((e) => e.fromId === "loc-1" && e.toId === "loc-2")).toBe(false);
+    expect(dagStore.getNode(projectKey, "loc-2")?.isBlocked).toBe(false);
+    // Linear edge must remain completely untouched!
+    expect(dagStore.listEdges(projectKey).some((e) => e.fromId === "lin-1" && e.toId === "lin-2" && e.source === "linear")).toBe(true);
+  });
+
+  it("defers DAG persistence in evaluateTickInternal until after lease and post-sync config validation", async () => {
+    const { loopStore, dagStore } = await openTempStores("pwragent-dag-lease-gate-");
+    const projectKey = "directory:/repo/lease-gate";
+
+    let hasLease = true;
+    let switchToDryRunMidSync = false;
+
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      dagStore,
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      listLocalWorkItems: async () => {
+        if (switchToDryRunMidSync) {
+          const cfg = loopStore.readConfig(projectKey);
+          if (cfg) {
+            loopStore.saveConfig({ ...cfg, mode: "dry_run" });
+          }
+        }
+        return [
+          {
+            id: "local-a",
+            key: "LOC-A",
+            title: "Local A",
+            source: "local_brief",
+            state: "todo",
+            labels: [],
+            updatedAt: 1000,
+            blockedBy: [],
+          },
+        ];
+      },
+      dispatchThread: async () => ({ threadId: "t-1" }),
+    });
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: loopStore,
+      dagStore,
+      leaseHeld: () => hasLease,
+      syncProjectIssues: wiring.syncProjectIssues,
+      ports: wiring.ports,
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    // Case 1: lease NOT held -> evaluate_tick throws AND persists zero DAG nodes!
+    hasLease = false;
+    await expect(runtime.command({ action: "evaluate_tick", projectKey })).rejects.toThrow(/lease/i);
+    expect(dagStore.listNodes(projectKey)).toHaveLength(0);
+
+    // Case 2: lease held, but config switches to dry_run while async sync is in flight -> zero DAG writes!
+    hasLease = true;
+    switchToDryRunMidSync = true;
+    const res = await runtime.command({ action: "evaluate_tick", projectKey });
+    expect(res.lastTick?.dryRun).toBe(true);
+    expect(dagStore.listNodes(projectKey)).toHaveLength(0);
+  });
+
+  it("does not prune persisted GitHub DAG edges when GitHub sync is truncated, and scopes schema fallback per host", async () => {
+    const { dagStore } = await openTempStores("pwragent-dag-gh-trunc-host-");
+    const projectKey = "directory:/repo/gh-trunc";
+    const repoDotCom = { provider: "github" as const, host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" };
+    const repoGhes = { provider: "github" as const, host: "ghes.corp.example", owner: "corp", repo: "legacy" };
+
+    // Pre-populate an older persisted GitHub DAG edge (#1 -> #2) outside the top page
+    const id1 = githubIssueDagNodeId("pwrdrvr/PwrAgent", 1);
+    const id2 = githubIssueDagNodeId("pwrdrvr/PwrAgent", 2);
+    dagStore.syncTrackerGraph({
+      projectKey,
+      edgeSource: "github",
+      nodes: [
+        { id: id1, key: "#1", title: "Older blocker", source: "github", status: "open" },
+        { id: id2, key: "#2", title: "Older dependent", source: "github", status: "open" },
+      ],
+      edges: [{ fromId: id1, toId: id2, kind: "blocks" }],
+      pruneMissingEdgesForSource: true,
+    });
+
+    // Truncated sync (pageInfo.hasNextPage: true) returning only #99 must NOT prune #1 -> #2!
+    const truncatedClient = createFactoryWorkItemDagGithubClient({
+      resolveRepository: async () => repoDotCom,
+      requestGithub: async () => ({
+        data: {
+          repository: {
+            openIssues: {
+              pageInfo: { hasNextPage: true },
+              nodes: [
+                {
+                  id: "GH_99",
+                  number: 99,
+                  title: "Newest issue",
+                  url: "https://github.com/pwrdrvr/PwrAgent/issues/99",
+                  state: "OPEN",
+                  updatedAt: "2026-12-06T20:00:00Z",
+                  labels: { nodes: [] },
+                  parent: null,
+                  subIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                },
+              ],
+            },
+            closedIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+          },
+        },
+      }),
+    });
+
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      dagStore,
+      githubIssuesClient: truncatedClient,
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      dispatchThread: async () => ({ threadId: "t-1" }),
+    });
+
+    await wiring.syncProjectIssues({
+      projectKey,
+      config: { ...defaultFactoryDeliveryLoopConfig(projectKey), enrolled: true, mode: "live" },
+      persistedIssues: [],
+      signal: new AbortController().signal,
+      persistToDag: true,
+    });
+    expect(dagStore.listEdges(projectKey).some((e) => e.fromId === id1 && e.toId === id2)).toBe(true);
+
+    // Per-host schema fallback: GHES schema error must NOT disable native GraphQL on github.com!
+    const queriesByHost: Array<{ host: string; hasNativeBlockedBy: boolean }> = [];
+    const multiHostClient = createFactoryWorkItemDagGithubClient({
+      resolveRepository: async (key) => (key.includes("ghes") ? repoGhes : repoDotCom),
+      requestGithub: async (repo, req) => {
+        const query = String((req.body as { query?: string })?.query ?? "");
+        const hasNative = query.includes("blockedBy");
+        queriesByHost.push({ host: repo.host, hasNativeBlockedBy: hasNative });
+        if (repo.host === "ghes.corp.example" && hasNative) {
+          return { errors: [{ message: "Field 'blockedBy' doesn't exist on type 'Issue'" }] };
+        }
+        return {
+          data: {
+            repository: {
+              openIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+              closedIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          },
+        };
+      },
+    });
+
+    await multiHostClient.fetchIssuesWithRelations({ projectKey: "directory:/ghes" });
+    await multiHostClient.fetchIssuesWithRelations({ projectKey: "directory:/dotcom" });
+    await multiHostClient.fetchIssuesWithRelations({ projectKey: "directory:/ghes" });
+
+    expect(queriesByHost).toEqual([
+      { host: "ghes.corp.example", hasNativeBlockedBy: true },
+      { host: "ghes.corp.example", hasNativeBlockedBy: false },
+      { host: "github.com", hasNativeBlockedBy: true },
+      { host: "ghes.corp.example", hasNativeBlockedBy: false },
+    ]);
+  });
+
+  it("projects fresh DAG readiness before computing fallback tick in snapshot after DAG event invalidation", async () => {
+    const { loopStore, dagStore } = await openTempStores("pwragent-dag-snapshot-tick-");
+    const projectKey = "directory:/repo/snapshot-tick";
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: loopStore,
+      dagStore,
+      leaseHeld: () => true,
+      ports: { dispatchTask: async () => undefined, transitionIssueState: async () => undefined },
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+    // Store two issues where issue-2 has NO direct blockedBy in delivery-loop store,
+    // only a transitive parent-child or DAG edge in dagStore.
+    loopStore.saveIssuesBatch(projectKey, [
+      {
+        id: "p-1",
+        key: "PWR-1",
+        title: "Blocker",
+        source: "linear",
+        state: "todo",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+      {
+        id: "p-2",
+        key: "PWR-2",
+        title: "DAG Dependent",
+        source: "linear",
+        state: "todo",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+    ]);
+    dagStore.upsertNodesBatch(projectKey, [
+      { id: "p-1", key: "PWR-1", title: "Blocker", source: "linear", status: "open" },
+      { id: "p-2", key: "PWR-2", title: "DAG Dependent", source: "linear", status: "open" },
+    ]);
+
+    // Adding a DAG edge blocks p-2 and invalidates lastTickByProject via subscription
+    dagStore.addEdge({ projectKey, fromId: "p-1", toId: "p-2", kind: "blocks" });
+
+    const snapBlocked = await runtime.command({ action: "snapshot", projectKey });
+    expect(snapBlocked.issues.find((i) => i.id === "p-2")?.dagBlocked).toBe(true);
+    expect(snapBlocked.lastTick?.actions.find((a) => a.issueId === "p-2")?.action).toBe("hold");
+
+    // Completing p-1 in DAG unblocks p-2 and invalidates lastTickByProject -> snapshot fallback tick now dispatches!
+    dagStore.transitionNodeStatus({ projectKey, id: "p-1", nextStatus: "done" });
+    const snapUnblocked = await runtime.command({ action: "snapshot", projectKey });
+    expect(snapUnblocked.issues.find((i) => i.id === "p-2")?.dagBlocked).toBe(false);
+    expect(snapUnblocked.lastTick?.actions.find((a) => a.issueId === "p-2")?.action).toBe("dispatch_implement");
   });
 });
