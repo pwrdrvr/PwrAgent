@@ -314,6 +314,31 @@ it.each([
   }
 });
 
+it("honors a slash request while a Grok draft skill list is pending", async () => {
+  const draft = { ...launchpad(0, false), backend: "acp:grok" as const };
+  const gate = Promise.withResolvers<void>();
+  const calls: Array<string | undefined> = [];
+  const desktopApi: DesktopApi = { listSkills: async (request) => {
+    calls.push(request?.catalog);
+    if (request?.catalog === "skills") await gate.promise;
+    return { backend: draft.backend, fetchedAt: 1, data: [{ skills: [], commands: request?.catalog ? [] : [{ name: "compact" }] }] };
+  } };
+  const { result, unmount } = renderHook(() => useThreadSkills({ desktopApi, launchpad: draft }));
+  try {
+    await act(async () => {
+      const skills = result.current.ensureLoaded();
+      const slash = result.current.ensureLoaded({ includeCommands: true });
+      const again = result.current.ensureLoaded({ includeCommands: true });
+      gate.resolve();
+      await Promise.all([skills, slash, again]);
+    });
+    expect(calls).toEqual(["skills", undefined]);
+    expect(result.current.providerCommands.map(({ name }) => name)).toEqual(["compact"]);
+  } finally {
+    unmount();
+  }
+});
+
 it("rereads a Grok draft after workspace trust changes in a thread", async () => {
   const draft = { ...launchpad(0, false), backend: "acp:grok" as const };
   const file = { name: "loc-accounting", path: `${draft.directoryPath}/.agents/skills/loc-accounting/SKILL.md` };
@@ -364,6 +389,16 @@ it("reopens a background Grok thread with its latest owner catalog", async () =>
       method: "thread/availableCommands/updated", params: { threadId: first.id, skills: [], commands: [] },
     } }));
     expect(result.current.skills.map(({ name }) => name)).toEqual(["remote"]);
+    const target = { scope: "remote" as const, instanceId: "peer" };
+    const reload = vi.spyOn(desktopApi, "listSkills");
+    await act(async () => { emit({ backend: first.source, federationTarget: target, notification: {
+      method: "skills/changed", params: { threadId: "other" },
+    } }); });
+    expect(reload).not.toHaveBeenCalled();
+    await act(async () => { emit({ backend: first.source, federationTarget: target, notification: {
+      method: "skills/changed", params: { threadId: first.id },
+    } }); });
+    expect(reload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ federationTarget: target, threadId: first.id }));
     rerender(first);
     await act(async () => { await result.current.ensureLoaded(); });
     expect(result.current.skills).toEqual([]);

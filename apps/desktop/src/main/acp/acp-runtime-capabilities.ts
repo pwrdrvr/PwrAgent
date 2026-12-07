@@ -39,7 +39,7 @@ export function normalizeAcpRuntimeCapabilities(params: {
   const modes = readModes(record.modes);
   const meta = asRecord(record._meta);
   const grokModelState = params.source === "initialize" && meta?.grokShell === true ? meta.modelState : undefined;
-  const models = readAcpModels(record.models) ?? readAcpModels(grokModelState);
+  const models = readAcpModels(record.models) ?? readGrokModelMenu(grokModelState);
   const agentCapabilities = parsedInit
     ? {
         ...parsedInit.agentCapabilities,
@@ -404,6 +404,11 @@ function readMode(value: unknown): BackendAcpRuntimeMode[] {
       description: readString(record, "description"),
     },
   ];
+}
+
+export function readGrokModelMenu(value: unknown): BackendAcpRuntimeCapabilities["models"] {
+  const menu = asRecord(value)?.availableModels;
+  return Array.isArray(menu) && menu.length === 0 ? { availableModels: [] } : readAcpModels(value);
 }
 
 export function readAcpModels(value: unknown): BackendAcpRuntimeCapabilities["models"] {

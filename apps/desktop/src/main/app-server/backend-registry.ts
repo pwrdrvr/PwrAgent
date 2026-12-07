@@ -7218,9 +7218,11 @@ export class DesktopBackendRegistry {
     // An empty update is treated as "no news", not as "this repo has no
     // commands": agents emit one during session setup before their command
     // registry is populated, and letting that clobber a good cache would empty
-    // the launchpad menu until the next real session. The probe is the only
-    // path that records an empty list, and only after waiting one out.
-    if (!Array.isArray(commands) || commands.length === 0) {
+    // the launchpad menu until the next real session. Revocation is an
+    // authoritative replacement, including when it removes the last command.
+    if (!Array.isArray(commands) || (commands.length === 0 && backend !== "acp:grok")) return;
+    const session = this.acpBackend.getSession(backend, threadId);
+    if (commands.length === 0 && !session?.grokProjectTrustRevoked) {
       return;
     }
 
@@ -7230,7 +7232,7 @@ export class DesktopBackendRegistry {
       waiter(commands);
     }
 
-    const cwd = this.acpBackend.getSession(backend, threadId)?.cwd;
+    const cwd = session?.cwd;
     if (!cwd) {
       return;
     }
@@ -7239,6 +7241,13 @@ export class DesktopBackendRegistry {
       .then((repositoryPath) => {
         if (!repositoryPath) {
           return;
+        }
+        if (backend === "acp:grok") {
+          // Directory resolution is asynchronous. A newer advertisement or
+          // revocation may have replaced this one before the cache write.
+          const latest = this.acpBackend.getSession(backend, threadId);
+          if (!isDeepStrictEqual(latest?.availableCommands, commands)
+            || isDeepStrictEqual(this.acpAvailableCommandsStore?.get(backend, repositoryPath)?.commands, commands)) return;
         }
         this.acpAvailableCommandsStore?.upsert({
           backendId: backend,
@@ -7266,7 +7275,7 @@ export class DesktopBackendRegistry {
     cwd?: string;
     cwds?: string[];
     threadId?: string;
-    antigravityWorkspace?: {
+    authorizedSkillWorkspace?: {
       cwds: string[];
       resolvePath?: (file: string) => Promise<string | undefined>;
     };
@@ -7276,7 +7285,12 @@ export class DesktopBackendRegistry {
       const session = params.threadId
         ? this.acpBackend.getSession(backend, params.threadId)
         : undefined;
-      const authorized = backend === "acp:antigravity" ? params.antigravityWorkspace : undefined;
+      const authorized = params.authorizedSkillWorkspace;
+      if (authorized && backend === "acp:grok") {
+        const cwd = session?.cwd ?? authorized.cwds[0];
+        if (!cwd || (params.threadId && !session) || !authorized.cwds.some((root) => path.relative(root, cwd) === "")
+          || (authorized.resolvePath && !await authorized.resolvePath(cwd))) return { data: [] };
+      }
       let cwds: Array<string | undefined> = authorized?.cwds ?? [session?.cwd, params.cwd, ...(params.cwds ?? [])];
       let commandSession = session;
       if (backend === "acp:antigravity" && params.threadId) {
@@ -7303,11 +7317,20 @@ export class DesktopBackendRegistry {
         if (!commandSession?.availableCommands?.length) {
           // The provider's own loader cannot honor a directory-limited file
           // pull. A remote restricted request may only use live commands.
-          if (authorized?.resolvePath) return { commands: [], skills: [] };
+          if (authorized?.resolvePath || commandSession?.grokProjectTrustRevoked) return { commands: [], skills: [] };
           if (backend === "acp:antigravity") {
             return { ...await this.resolveAcpAvailableCommandCatalog({ backend, cwds }), skills: [] };
           }
           return { commands: await this.resolveAcpAvailableCommands({ backend, cwds }), skills: [] };
+        }
+        if (backend === "acp:grok" && authorized?.resolvePath) {
+          // Legacy rows cannot distinguish file-derived descriptions from built-ins.
+          if (!commandSession.grokCommandFiles) return { commands: [], skills: [] };
+          const denied = new Set<string>();
+          for (const file of commandSession.grokCommandFiles) {
+            if (!path.isAbsolute(file.path) || !await authorized.resolvePath(file.path)) denied.add(file.name);
+          }
+          return { commands: commandSession.availableCommands.filter(({ name }) => !denied.has(name)), skills: [] };
         }
         const cwd = backend === "acp:antigravity" && !commandSession.requiresAgentSessionRebind
           ? commandSession.antigravityPrimaryCwd ?? commandSession.cwd

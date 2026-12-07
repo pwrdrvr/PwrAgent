@@ -24,6 +24,7 @@ type SkillState = {
   error?: string;
   loadedAt?: number;
   loading: boolean;
+  pendingSkillsOnly?: boolean;
   response?: AppServerListSkillsResponse;
 };
 
@@ -194,7 +195,8 @@ export function useThreadSkills(params: {
       const needsCommands = options.commandsOnly || (skillTarget.backend === "acp:grok" && options.includeCommands);
       const hasCachedResult = currentState?.response && (!needsCommands
         || currentState.response.data.some(({ commands }) => commands?.length));
-      if ((currentState?.loading && !options.replacePending) || (!options.force && hasCachedResult)) {
+      const upgradeLookup = needsCommands && currentState?.pendingSkillsOnly;
+      if ((currentState?.loading && !options.replacePending && !upgradeLookup) || (!options.force && hasCachedResult)) {
         return;
       }
 
@@ -202,6 +204,7 @@ export function useThreadSkills(params: {
         (requestVersionsRef.current[key] ?? 0) + 1;
       requestVersionsRef.current[key] = requestVersion;
       const cwds = skillTarget.cwds;
+      const skillsOnly = skillTarget.backend === "acp:grok" && !skillTarget.threadId && !options.includeCommands;
 
       commitState((current) => ({
         ...current,
@@ -209,6 +212,7 @@ export function useThreadSkills(params: {
           ...(currentState ?? createEmptySkillState()),
           error: undefined,
           loading: true,
+          pendingSkillsOnly: skillsOnly,
         },
       }));
 
@@ -218,7 +222,7 @@ export function useThreadSkills(params: {
           ...(skillTarget.backend === "acp:grok" && options.force ? { refresh: true } : {}),
           // A draft's slash-command fallback may start a provider session to
           // discover commands. The dollar picker only needs the list extension.
-          ...(skillTarget.backend === "acp:grok" && !skillTarget.threadId && !options.includeCommands ? { catalog: "skills" } : {}),
+          ...(skillsOnly ? { catalog: "skills" } : {}),
           ...(skillTarget.backend === "acp:antigravity"
             ? { catalog: options.commandsOnly ? "commands" : "skills" }
             : {}),
@@ -278,6 +282,12 @@ export function useThreadSkills(params: {
       if (event.notification.method === "skills/changed") {
         const currentState = stateByThreadKeyRef.current[key];
         if (!currentState?.loading && !currentState?.response) {
+          return;
+        }
+        if (backend === "acp:grok" && typeof event.notification.params.threadId === "string") {
+          if (!thread || !agentEventMatchesThread(event, thread, event.notification.params.threadId)) return;
+          commitState((current) => ({ ...current, [key]: createEmptySkillState() }));
+          void loadTarget({ replacePending: true });
           return;
         }
         const staleKeyPrefixes = [`${backend}:`, `launchpad:${backend}:`];

@@ -1,4 +1,5 @@
 {
+  "revoked-grok-workspace": {"commits": 2, "note": "Revocation removes the stored session catalog and its cached repository commands.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "repeated-grok-skill-advertisements": {"commits": 0, "note": "Redelivering an unchanged native catalog costs zero commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "obsolete-and-unchanged-grok-rescan": {"commits": 0, "note": "An older reply followed by an unchanged refresh costs zero commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "changed-grok-skill-rescan": {"commits": 1, "note": "One changed explicit refresh replaces the session catalog in one commit.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1}

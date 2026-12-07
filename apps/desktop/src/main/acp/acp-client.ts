@@ -73,7 +73,7 @@ import {
   acpSessionRuntimeStateFromResponse,
   acpSessionRuntimeStateFromUpdate,
   normalizeAcpRuntimeCapabilities,
-  readAcpModels,
+  readGrokModelMenu,
   replyReportsAcpModelMenu,
 } from "./acp-runtime-capabilities.js";
 import {
@@ -863,8 +863,7 @@ export class AcpAgentClient {
           return;
         }
         if (name === "x.ai/models/update") {
-          const models = Array.isArray(params.availableModels) && params.availableModels.length === 0
-            ? { availableModels: [] } : readAcpModels(params);
+          const models = readGrokModelMenu(params);
           if (models && !isDeepStrictEqual(models, this.runtimeCapabilities?.models)) {
             const now = this.now();
             this.runtimeCapabilities = {
@@ -1327,12 +1326,14 @@ export class AcpAgentClient {
   }
 
   async listGrokSkills(cwd: string, protocolSessionId?: string): Promise<AppServerSkillSummary[]> {
-    const result = await this.options.transport.request("_x.ai/skills/list", {
-      cwd,
-      ...(protocolSessionId ? { sessionId: protocolSessionId } : {}),
-      refresh: true,
-    }, GROK_SKILLS_LIST_TIMEOUT_MS);
-    return grokListedSkills(result);
+    return await this.withOperation(async () => {
+      const result = await this.options.transport.request("_x.ai/skills/list", {
+        cwd,
+        ...(protocolSessionId ? { sessionId: protocolSessionId } : {}),
+        refresh: true,
+      }, GROK_SKILLS_LIST_TIMEOUT_MS);
+      return grokListedSkills(result);
+    });
   }
 
   async refreshGrokSkills(cwd: string, sessionId: string): Promise<boolean> {
@@ -1343,10 +1344,9 @@ export class AcpAgentClient {
     scans.pending++;
     try {
       const listed = await this.listGrokSkills(cwd, protocolSessionId);
-      const skills = this.grokProjectTrust.get(protocolSessionId) === false
-        ? listed.filter((skill) => skill.scope !== "repo") : listed;
       const session = this.options.store.getSession(this.options.backendId, sessionId);
       if (!session || protocolSessionIdForMetadata(session) !== protocolSessionId || session.cwd !== cwd) return false;
+      const skills = session.grokProjectTrustRevoked ? listed.filter((skill) => skill.scope !== "repo") : listed;
       // A newer successful scan or any command advertisement supersedes this reply.
       if (this.grokSkillScans.get(sessionId) !== scans || sequence < scans.applied) return false;
       scans.applied = sequence;
@@ -2738,7 +2738,10 @@ export class AcpAgentClient {
         ? { additionalDirectories: [...stored.additionalDirectories] }
         : {}),
       ...(stored?.availableSkills && protocolSessionIdForMetadata(stored) === protocolSessionIdForMetadata(metadata)
-        ? { availableSkills: stored.availableSkills, availableCommands: stored.availableCommands }
+        ? {
+            availableSkills: stored.availableSkills, availableCommands: stored.availableCommands,
+            grokCommandFiles: stored.grokCommandFiles, grokProjectTrustRevoked: stored.grokProjectTrustRevoked,
+          }
         : {}),
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
@@ -4632,7 +4635,26 @@ export class AcpAgentClient {
     if (!threadId || this.grokProjectTrust.get(protocolId) === trusted) return false;
     this.grokProjectTrust.set(protocolId, trusted);
     this.grokSkillScans.delete(threadId);
-    if (!trusted) this.grokTrustReloads.delete(protocolId);
+    const session = this.options.store.getSession(this.options.backendId, threadId);
+    if (!trusted) {
+      this.grokTrustReloads.delete(protocolId);
+      if (session && !session.grokProjectTrustRevoked) {
+        const revoked = new Set(session.grokCommandFiles?.filter((file) => file.scope === "repo").map((file) => file.name));
+        // Older rows have no slash-name provenance. Wait for a fresh advertisement
+        // before offering those commands under the new trust policy.
+        this.options.store.upsertSession({
+          ...session, grokProjectTrustRevoked: true,
+          availableSkills: session.availableSkills?.filter((skill) => skill.scope !== "repo") ?? [],
+          availableCommands: session.grokCommandFiles ? session.availableCommands?.filter(({ name }) => !revoked.has(name)) : [],
+          grokCommandFiles: session.grokCommandFiles?.filter((file) => !revoked.has(file.name)),
+        });
+        void this.notifySessionUpdate({
+          sessionId: threadId, update: { sessionUpdate: "available_commands_update" }, replay: this.readReplay(threadId),
+        });
+      }
+    } else if (session?.grokProjectTrustRevoked) {
+      this.options.store.upsertSession({ ...session, grokProjectTrustRevoked: undefined });
+    }
     // An approved prompt gets its scan when Grok finishes reloading plugins.
     return !this.grokTrustReloads.has(protocolId);
   }
@@ -4671,6 +4693,12 @@ export class AcpAgentClient {
       const threadId = this.appSessionIdsByAgentSessionId.get(protocolId);
       const session = threadId ? this.options.store.getSession(this.options.backendId, threadId) : undefined;
       if (!threadId || !session || session.hidden || session.approvalPolicy === "deny-all" || controller.signal.aborted) return reject;
+
+      if (!session.cwd || !path.isAbsolute(session.cwd)) return reject;
+      if (path.relative(session.cwd, cwd) !== "") {
+        const [ownerPath, requestedPath] = await Promise.all([session.cwd, cwd].map((dir) => realpath(dir).catch(() => undefined)));
+        if (!ownerPath || !requestedPath || path.relative(ownerPath, requestedPath) !== "" || controller.signal.aborted) return reject;
+      }
 
       const details = [
         `Trust this workspace in Grok?\n${workspace}`,
@@ -5238,11 +5266,12 @@ export class AcpAgentClient {
       return;
     }
     const catalog = normalizeAvailableCommandsUpdate(
-      update, this.options.backendId, this.grokProjectTrust.get(protocolSessionIdForMetadata(metadata)),
+      update, this.options.backendId, metadata.grokProjectTrustRevoked ? false : undefined,
     );
     if (this.options.backendId === "acp:grok" && options.touchActivity === false
       && isDeepStrictEqual(catalog.availableCommands, metadata.availableCommands)
-      && isDeepStrictEqual(catalog.availableSkills, metadata.availableSkills)) return;
+      && isDeepStrictEqual(catalog.availableSkills, metadata.availableSkills)
+      && isDeepStrictEqual(catalog.grokCommandFiles, metadata.grokCommandFiles)) return;
     this.options.store.upsertSession({
       ...metadata,
       ...catalog,
@@ -6478,7 +6507,7 @@ function normalizeAvailableCommandsUpdate(
   update: Record<string, unknown>,
   backend: AcpBackendId,
   projectTrusted?: boolean,
-): Pick<AcpSessionMetadata, "availableCommands" | "availableSkills"> {
+): Pick<AcpSessionMetadata, "availableCommands" | "availableSkills" | "grokCommandFiles"> {
   const rawCommands = Array.isArray(update.availableCommands)
     ? update.availableCommands
     : Array.isArray(update.available_commands)
@@ -6487,6 +6516,7 @@ function normalizeAvailableCommandsUpdate(
   const commands = new Map<string, AppServerAvailableCommandSummary>();
 
   const skills = backend === "acp:grok" ? new Map<string, AppServerSkillSummary>() : undefined;
+  const files = new Map<string, NonNullable<AcpSessionMetadata["grokCommandFiles"]>[number]>();
   for (const rawCommand of rawCommands) {
     const command = asRecord(rawCommand);
     const name = readNonEmptyString(command, "name");
@@ -6501,7 +6531,13 @@ function normalizeAvailableCommandsUpdate(
     if (skills && command) {
       const skill = grokAdvertisedSkill(command);
       if (projectTrusted === false && skill?.scope === "repo") continue;
-      if (skill?.path) skills.set(skill.path, skill);
+      const workflowPath = readNonEmptyString(asRecord(command._meta), "workflowPath");
+      if (skill?.path) {
+        skills.set(skill.path, skill);
+        files.set(name, { name, path: skill.path, ...(skill.scope ? { scope: skill.scope } : {}) });
+      } else if (workflowPath) {
+        files.set(name, { name, path: workflowPath });
+      }
     }
     commands.set(name, {
       name,
@@ -6516,7 +6552,7 @@ function normalizeAvailableCommandsUpdate(
 
   return {
     availableCommands: [...commands.values()],
-    ...(skills ? { availableSkills: [...skills.values()] } : {}),
+    ...(skills ? { availableSkills: [...skills.values()], grokCommandFiles: [...files.values()] } : {}),
   };
 }
 

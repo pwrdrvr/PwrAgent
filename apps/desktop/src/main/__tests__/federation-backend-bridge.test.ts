@@ -98,17 +98,17 @@ describe("federation backend bridge", () => {
     expect(mergeThreadPullRequestV1).toHaveBeenCalledExactlyOnceWith(request, { deadlineAt: now + 180_000 });
   });
 
-  it("requires file-pull capability for Antigravity skill discovery on the owner", async () => {
+  it.each(["acp:antigravity", "acp:grok"] as const)("requires file-pull capability for %s skill discovery on the owner", async (backend) => {
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
       additionalRequiredCapabilities: additionalFederationBackendCapabilities });
     const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
       sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
     const connect = (capabilities: FederationCapability[]) => router.registerConnection({ peerId: "viewer", capabilities,
       sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
-    const listSkills = vi.fn(async () => ({ backend: "acp:antigravity", fetchedAt: 1, data: [] }));
+    const listSkills = vi.fn(async () => ({ backend, fetchedAt: 1, data: [] }));
     registerFederationBackendHandlers({ router, backend: { listSkills } as unknown as FederationBackendOperations });
     const client = new FederationRemoteBackendClient(rpc);
-    const request = { backend: "acp:antigravity", catalog: "skills" } as const;
+    const request = { backend, catalog: "skills" } as const;
 
     connect(["thread_detail"]);
     await expect(client.listSkills(request)).rejects.toMatchObject({ code: "capability_denied" });

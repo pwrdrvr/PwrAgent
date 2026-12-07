@@ -2804,24 +2804,21 @@ export class AcpSessionReplayNormalizer {
     const index = this.typedEntryIndexes.get(`activity:${id}`);
     const existing = index === undefined ? undefined : this.entries[index];
     if (existing?.type === "activity" && existing.status !== "in_progress") return;
-    const hasDistinctDetail = Boolean(
-      task.detail && task.detail.trim() && task.detail.trim() !== task.title.trim(),
-    );
     const activity: AppServerThreadActivityEntry = {
       type: "activity",
       id,
       createdAt: existing?.createdAt ?? createdAt,
       summary: task.title,
       status: task.status,
-      details: task.command || hasDistinctDetail ? [{
-        id: `${id}:detail`,
+      details: [{
+        id,
         kind: "command",
-        label: task.command ?? task.detail!,
+        label: task.command ?? task.detail ?? task.title,
         status: task.status,
         ...(task.command ? { command: {
           displayCommand: task.command, cwd: task.cwd, output: task.detail, exitCode: task.exitCode,
         } } : {}),
-      }] : [],
+      }],
     };
     if (existing?.type === "activity" && index !== undefined) {
       if (existing.status === activity.status && existing.summary === activity.summary

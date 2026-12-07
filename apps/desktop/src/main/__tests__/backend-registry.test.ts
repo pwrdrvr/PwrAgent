@@ -116,6 +116,9 @@ import { GitDirectoryService } from "../app-server/git-directory-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { AcpSessionStore } from "../storage/acp-session-store";
+import { AcpAvailableCommandsStore } from "../storage/acp-available-commands-store";
+import { readFederatedAcpSkills } from "../federation/federation-file-pull";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
@@ -3356,6 +3359,103 @@ describe("DesktopBackendRegistry", () => {
       ).toBe(false);
     } finally {
       await registry.close();
+    }
+  });
+
+  it("measures repeated Grok advertisements through the repository cache", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const temp = createTempStateDb("pwragent-grok-commands-");
+    const db = StateDb.open(temp.dbPath);
+    const cache = new AcpAvailableCommandsStore(db);
+    const backend = "acp:grok" as const;
+    const cwd = temp.tempDir;
+    const transport = new FakeAcpAgentTransport({ "session/new": { sessionId: "catalog" } });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok" }]),
+      acpSessionStore: new AcpSessionStore(db), acpAvailableCommandsStore: cache,
+      acpWorktreeRepositoryResolver: async () => ({ id: "repo", path: cwd, label: "Repo", kind: "local" }),
+      createAcpTransport: () => transport, threadTitleGenerationService: null,
+    });
+    try {
+      await registry.startThread({ backend, cwd, executionMode: "default" });
+      const advertise = () => transport.emitSessionUpdate("catalog", { sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "release", _meta: { path: path.join(cwd, "SKILL.md"), bareName: "release", scope: "local" } }],
+      });
+      advertise();
+      await vi.waitFor(() => expect(cache.get(backend, cwd)?.commands).toHaveLength(1));
+      const repeated = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 4; i++) advertise();
+        // The injected directory resolver and notification callbacks use only microtasks.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      });
+      expectSqliteWriteBudget({ budgetFile: "grok-skill-scan-write-budgets.json", scenario: "repeated-grok-skill-advertisements",
+        writes: repeated.writes, note: "Redelivering an unchanged native catalog costs zero commits." });
+      const revocation = await measureSqliteWrites(async () => {
+        transport.emitNotification("_x.ai/session_notification", {
+          sessionId: "catalog", update: { sessionUpdate: "hooks_changed", project_trusted: false },
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      });
+      expect(cache.get(backend, cwd)?.commands).toEqual([]);
+      expect((await registry.listSkills({ backend, threadId: "catalog" })).data[0]).toMatchObject({ skills: [], commands: [] });
+      expectSqliteWriteBudget({ budgetFile: "grok-skill-scan-write-budgets.json", scenario: "revoked-grok-workspace",
+        writes: revocation.writes, note: "Revocation removes the stored session catalog and its cached repository commands." });
+    } finally {
+      await registry.close();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("limits peer Grok files and commands to the owner's launchpad or thread directories", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-grok-peer-"));
+    const cwd = path.join(root, "project");
+    const personal = path.join(root, "personal");
+    await Promise.all([mkdir(cwd), mkdir(personal)]);
+    const inside = path.join(cwd, "SKILL.md");
+    const outside = path.join(personal, "SKILL.md");
+    await Promise.all([writeFile(inside, "# Project"), writeFile(outside, "# Personal")]);
+    const backend = "acp:grok" as const;
+    const list = { result: { skills: [
+      { name: "inside", path: inside }, { name: "personal", path: outside },
+    ] } };
+    const transport = new FakeAcpAgentTransport({ "_x.ai/skills/list": list, "session/new": { sessionId: "catalog" } });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]), createAcpTransport: () => transport,
+    });
+    try {
+      const permissions = { filePull: false, filePullOutsideThreadDirectories: false };
+      const options = {
+        permissions: () => permissions,
+        resolveThread: (backend: Parameters<typeof registry.resolveThread>[0]["backend"], threadId: string) =>
+          registry.resolveThread({ backend, threadId }),
+        listLaunchpads: async () => [{ directoryPath: cwd, registeredAt: 1 }],
+        listSkills: (params: Parameters<typeof registry.listSkills>[0]) => registry.listSkills(params),
+      };
+      const request = { backend, cwd, catalog: "skills" as const, refresh: true };
+      expect((await readFederatedAcpSkills(request, options)).data).toEqual([]);
+      permissions.filePull = true;
+      expect((await readFederatedAcpSkills({ ...request, cwd: path.dirname(cwd) }, options)).data).toEqual([]);
+      expect(transport.requests).toHaveLength(0);
+      const catalog = await readFederatedAcpSkills(request, options);
+      expect(catalog.data.flatMap(({ skills }) => skills.map(({ name }) => name))).toEqual(["inside"]);
+      expect(transport.requests.filter(({ method }) => method === "_x.ai/skills/list").map(({ params }) => params?.cwd)).toEqual([cwd]);
+      await registry.startThread({ backend, cwd, executionMode: "default" });
+      transport.emitSessionUpdate("catalog", { sessionUpdate: "available_commands_update", availableCommands: [
+        { name: "compact" },
+        ...list.result.skills.map((skill) => ({ name: `run-${skill.name}`, description: skill.name,
+          _meta: { bareName: skill.name, path: skill.path } })),
+      ] });
+      const thread = await readFederatedAcpSkills({ backend, threadId: "catalog", cwd: personal }, options);
+      expect(thread.data[0]?.skills.map(({ name }) => name)).toEqual(["inside"]);
+      expect(thread.data[0]?.commands?.map(({ name }) => name)).toEqual(["compact", "run-inside"]);
+    } finally {
+      await registry.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 

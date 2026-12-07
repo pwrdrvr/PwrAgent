@@ -42,6 +42,9 @@ export type AcpSessionMetadata = {
   availableCommands?: AppServerAvailableCommandSummary[];
   /** Grok’s invocable skills from this session’s most recent command advertisement. */
   availableSkills?: AppServerSkillSummary[];
+  /** Source files keyed by the advertised slash name, which can differ from the skill's bare name. */
+  grokCommandFiles?: Array<{ name: string; path: string; scope?: string }>;
+  grokProjectTrustRevoked?: true;
   status: "active" | "idle" | "failed" | "unknown";
   hidden?: boolean;
   hasConversationHistory?: boolean;

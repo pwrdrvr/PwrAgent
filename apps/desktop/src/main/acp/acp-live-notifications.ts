@@ -482,7 +482,7 @@ export function acpLiveUpdateNotifications(params: {
   if (task) {
     const detail = task.details[0];
     const command = detail?.command;
-    const output = command ? command.output : detail?.label;
+    const output = command ? command.output : detail?.label !== task.summary ? detail?.label : undefined;
     return [{
       method: task.status === "in_progress" ? "item/started" : "item/completed",
       params: {
