@@ -35335,6 +35335,16 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   opacity: 1;
 }
 
+.transcript-message__memory-citation {
+  color: var(--text-secondary);
+  font-size: var(--control-text-size);
+  overflow-wrap: anywhere;
+}
+
+.transcript-message__memory-citation > summary {
+  cursor: pointer;
+}
+
 .transcript-message__role--hidden {
   position: absolute;
   width: 1px;

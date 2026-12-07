@@ -849,7 +849,18 @@ export type AppServerThreadSummary = {
   codexNativeSubAgents?: CodexNativeSubAgentSummary[];
 };
 
-export type AppServerThreadMessage = {
+export type AppServerItemTimes = {
+  startedAtMs?: number;
+  completedAtMs?: number;
+};
+
+export type AppServerMemoryCitation = {
+  entries: Array<{ path: string; lineStart: number; lineEnd: number; note: string }>;
+  threadIds: string[];
+};
+
+export type AppServerThreadMessage = AppServerItemTimes & {
+  memoryCitation?: AppServerMemoryCitation;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -1265,7 +1276,8 @@ export type AppServerThreadOutputFile =
   | (AppServerResourceOwner & { kind: "resource"; uri: string; name: string; mimeType?: string; title?: string })
   | { kind: "projectDocument"; documentId: string; name: string };
 
-export type AppServerThreadActivityDetail = {
+export type AppServerThreadActivityDetail = AppServerItemTimes & {
+  hookRunId?: string;
   id: string;
   kind: "read" | "write" | "command";
   label: string;
@@ -1286,7 +1298,8 @@ export type AppServerThreadActivityDetail = {
   outputFiles?: AppServerThreadOutputFile[];
 };
 
-export type AppServerThreadActivityEntry = {
+export type AppServerThreadActivityEntry = AppServerItemTimes & {
+  hookPrompt?: true;
   type: "activity";
   id: string;
   summary: string;
@@ -1332,7 +1345,7 @@ export type AppServerThreadPlanStep = {
   status: AppServerThreadPlanStepStatus;
 };
 
-export type AppServerThreadPlanEntry = {
+export type AppServerThreadPlanEntry = AppServerItemTimes & {
   type: "plan";
   id: string;
   createdAt?: number;
@@ -1344,7 +1357,7 @@ export type AppServerThreadPlanEntry = {
 
 export type PinnedBranchReviewVerdict = "clear" | "findings" | "inconclusive";
 
-export type AppServerThreadReviewEntry = {
+export type AppServerThreadReviewEntry = AppServerItemTimes & {
   type: "review";
   id: string;
   createdAt?: number;
@@ -1383,7 +1396,7 @@ export type AppServerThreadReasoningBodyRef = {
   revision: string;
 };
 
-export type AppServerThreadReasoningEntry = {
+export type AppServerThreadReasoningEntry = AppServerItemTimes & {
   type: "reasoning";
   id: string;
   createdAt?: number;
@@ -2736,6 +2749,7 @@ export type AppServerNotification =
   | {
       method: "item/agentMessage/delta";
       params: {
+        startedAtMs?: number;
         threadId: string;
         turnId?: string;
         itemId: string;
@@ -2935,6 +2949,8 @@ export type AppServerNotification =
   | {
       method: "item/started" | "item/completed";
       params: {
+        startedAtMs?: number;
+        completedAtMs?: number;
         threadId: string;
         turnId?: string;
         /** Server- or owner-correlated root turn ID when this item runs inside a child turn (e.g. inline Codex review). */
@@ -2943,6 +2959,10 @@ export type AppServerNotification =
           id: string;
           type: string;
           text?: string;
+          startedAtMs?: number | null;
+          completedAtMs?: number | null;
+          memoryCitation?: AppServerMemoryCitation | null;
+          fragments?: Array<{ hookRunId: string; text: string }>;
           origin?: AppServerThreadMessageOrigin;
           /**
            * A `userMessage` the owner accepted into a turn that was already
