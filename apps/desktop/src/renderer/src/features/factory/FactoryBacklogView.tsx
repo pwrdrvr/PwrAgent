@@ -910,20 +910,22 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               })}
             </div>
             {sourceProvenance ? (
-              <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
-                {sourceProvenance.label}
+              <span className="factory-loop-card__provenance-group">
+                <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
+                  {sourceProvenance.label}
+                </span>
+                {deliveryLoopSnapshot.configSources?.overridesRepo ? (
+                  <button
+                    type="button"
+                    className="button button--ghost factory-btn--sm"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    title="Clear the choices saved to this profile and use .pwragent/FACTORY.md."
+                    onClick={handleResetToRepoDefaults}
+                  >
+                    Reset to repo defaults
+                  </button>
+                ) : null}
               </span>
-            ) : null}
-            {deliveryLoopSnapshot.configSources?.overridesRepo ? (
-              <button
-                type="button"
-                className="button button--ghost factory-btn--sm"
-                disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                title="Clear the choices saved to this profile and use .pwragent/FACTORY.md."
-                onClick={handleResetToRepoDefaults}
-              >
-                Reset to repo defaults
-              </button>
             ) : null}
           </div>
 
