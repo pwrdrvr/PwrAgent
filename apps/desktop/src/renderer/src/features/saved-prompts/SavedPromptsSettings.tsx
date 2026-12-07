@@ -35,6 +35,12 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi }) {
   const [editing, setEditing] = useState<SavedPrompt>();
   const [deleting, setDeleting] = useState<SavedPrompt>();
   const returnFocus = useRef<HTMLButtonElement | null>(null);
+  // Each of your prompts' first action button, by prompt id.
+  const rowButtons = useRef(new Map<string, HTMLButtonElement>());
+  // Where focus goes once the list reloads after a delete or a rename, whose
+  // row (and its focused button) the reload removes: a prompt's row, else
+  // the pane itself.
+  const focusAfterLoad = useRef<{ id?: string; fallback: HTMLElement | null } | undefined>(undefined);
 
   // Project names and repository folders come from the sidebar's
   // directories. Without them, prompts still list under their paths.
@@ -78,6 +84,28 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi }) {
     [loaded, projects],
   );
   const personalCount = loaded?.prompts.filter((prompt) => prompt.source === "personal").length ?? 0;
+
+  useEffect(() => {
+    const pending = focusAfterLoad.current;
+    if (!pending) return;
+    focusAfterLoad.current = undefined;
+    // Only when focus was lost with the removed row; never take it from
+    // wherever the operator has moved on to.
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const button = pending.id ? rowButtons.current.get(pending.id) : undefined;
+    (button?.isConnected ? button : pending.fallback)?.focus();
+  }, [loaded]);
+
+  /** The prompt whose row takes focus when `prompt`'s row goes: the next of yours, else the one before. */
+  const neighborOf = (prompt: SavedPrompt): string | undefined => {
+    const ids = groups.flatMap((group) => group.prompts)
+      .filter((each) => each.source === "personal")
+      .map((each) => each.id);
+    const index = ids.indexOf(prompt.id);
+    return index < 0 ? undefined : ids[index + 1] ?? ids[index - 1];
+  };
+  const paneOf = (element: HTMLElement | null) => element?.closest<HTMLElement>(".settings-stack") ?? null;
 
   return (
     <SettingsSectionStack paneId="saved-prompts" aria-label="Saved prompts">
@@ -128,6 +156,9 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi }) {
                 prompt={prompt}
                 canEdit={Boolean(saveSavedPrompt)}
                 canDelete={Boolean(deleteSavedPrompt)}
+                firstButtonRef={(button) => {
+                  if (button) rowButtons.current.set(prompt.id, button);
+                }}
                 onEdit={(button) => {
                   returnFocus.current = button;
                   setEditing(prompt);
@@ -156,7 +187,11 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi }) {
             setEditing(undefined);
             returnFocus.current?.focus();
           }}
-          onSaved={() => void load()}
+          onSaved={(saved) => {
+            // A rename gives the prompt a new id, and so a new row.
+            focusAfterLoad.current = { id: saved.id, fallback: paneOf(returnFocus.current) };
+            void load();
+          }}
         />
       ) : null}
       {deleting && deleteSavedPrompt ? (
@@ -166,6 +201,7 @@ export function SavedPromptsSettings(props: { desktopApi?: DesktopApi }) {
           onCancel={() => setDeleting(undefined)}
           onDelete={async () => {
             await deleteSavedPrompt({ id: deleting.id });
+            focusAfterLoad.current = { id: neighborOf(deleting), fallback: paneOf(returnFocus.current) };
             setDeleting(undefined);
             await load();
           }}
@@ -179,6 +215,8 @@ function SavedPromptRow(props: {
   prompt: SavedPrompt;
   canEdit: boolean;
   canDelete: boolean;
+  /** The row's first action button, where focus lands when a neighbor's row goes. */
+  firstButtonRef: (button: HTMLButtonElement | null) => void;
   onEdit: (button: HTMLButtonElement) => void;
   onDelete: (button: HTMLButtonElement) => void;
 }) {
@@ -197,6 +235,7 @@ function SavedPromptRow(props: {
         <span className="saved-prompts-settings__actions">
           {props.canEdit ? (
             <button
+              ref={props.firstButtonRef}
               aria-haspopup="dialog"
               aria-label={`Edit /${prompt.name}`}
               className="button button--secondary"
@@ -208,6 +247,7 @@ function SavedPromptRow(props: {
           ) : null}
           {props.canDelete ? (
             <button
+              ref={props.canEdit ? undefined : props.firstButtonRef}
               aria-haspopup="dialog"
               aria-label={`Delete /${prompt.name}`}
               className="button button--secondary"

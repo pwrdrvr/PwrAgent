@@ -90,6 +90,51 @@ describe("Settings › Saved Prompts", () => {
     expect(screen.getByText("/review")).toBeInTheDocument();
   });
 
+  async function deleteByKeyboardPath(name: string) {
+    const button = screen.getByRole("button", { name: `Delete /${name}` });
+    button.focus();
+    fireEvent.click(button);
+    const dialog = screen.getByRole("dialog", { name: `Delete /${name}?` });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete Prompt" }));
+    });
+    await waitFor(() => expect(screen.queryByText(`/${name}`)).not.toBeInTheDocument());
+  }
+
+  it("moves focus to the next prompt's row after a delete, or the one before for the last", async () => {
+    renderSettings([prompt("audit"), prompt("review"), prompt("ship")]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete /review" })).toBeInTheDocument());
+    await deleteByKeyboardPath("review");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit /ship" }));
+    await deleteByKeyboardPath("ship");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit /audit" }));
+  });
+
+  it("keeps focus in the pane after deleting the only prompt", async () => {
+    renderSettings([prompt("audit")]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete /audit" })).toBeInTheDocument());
+    await deleteByKeyboardPath("audit");
+    expect(await screen.findByText("No saved prompts")).toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByRole("region", { name: "Saved prompts" }));
+  });
+
+  it("moves focus to the renamed prompt's row", async () => {
+    renderSettings([prompt("audit"), prompt("ship")]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Edit /audit" })).toBeInTheDocument());
+    const edit = screen.getByRole("button", { name: "Edit /audit" });
+    edit.focus();
+    await act(async () => {
+      fireEvent.click(edit);
+    });
+    const dialog = screen.getByRole("dialog", { name: "Edit /audit" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "deep-audit" } });
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Save changes" })).toBeEnabled());
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save changes" }));
+    });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit /deep-audit" })));
+  });
+
   it("says where prompts come from when there are none", async () => {
     renderSettings([]);
     expect(await screen.findByText("No saved prompts")).toBeInTheDocument();
