@@ -2831,11 +2831,11 @@ export class ThreadArchiveCoordinator {
     // Only a complete read can forget IDs. Every returned row, including a
     // partial first page, can protect its binding against older archive reads.
     const active = params.completeInventory || !previous ? new Map<string, number>() : previous;
-    const addedActiveThreadIds: string[] = [];
+    let addedActiveThread = false;
     for (const thread of params.threads) {
       const lastSeen = previous?.get(thread.id);
       if (previous && lastSeen === undefined) {
-        addedActiveThreadIds.push(thread.id);
+        addedActiveThread = true;
         this.recordArchiveWorkspaceChange(buildThreadIdentityKey(params.backend, thread.id), archiveWorkspacePaths(thread));
       }
       active.set(thread.id, Math.max(lastSeen ?? 0, params.observationSequence));
@@ -2848,11 +2848,11 @@ export class ThreadArchiveCoordinator {
       }
     }
     this.activeObservationsByBackend.set(params.backend, active);
-    if (addedActiveThreadIds.length > 0 || missingThreadIds.size > 0) {
+    if (addedActiveThread || missingThreadIds.size > 0) {
       this.archiveCleanupReads.invalidate(params.backend);
       if (params.backend === "codex") {
         this.context.providers.codex.invalidateThreadListings?.(undefined,
-          params.completeInventory && missingThreadIds.size === 0 ? { addedActiveThreadIds } : "all");
+          params.completeInventory && missingThreadIds.size === 0 ? { activeThreadIds: active.keys() } : "all");
       }
     }
     if (!params.completeInventory) return;

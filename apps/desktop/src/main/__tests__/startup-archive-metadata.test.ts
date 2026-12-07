@@ -327,22 +327,25 @@ it.each(["completed", "in flight"] as const)("shares a sidebar archive walk acro
   } finally { await f.close(); }
 });
 
-it.each(["new", "restored"] as const)("refreshes a warm local sidebar after observing a %s active ID", async (kind) => {
+it.each(["new", "restored", "unobserved restore"] as const)("checks archive overlap after an active addition (%s)", async (kind) => {
   const f = await startupFixture();
   const service = initializeDesktopAppServerService();
   const display = () => service.getNavigationQueryWirePage({
     protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" },
   });
-  let appeared = false;
+  let phase: "initial" | "archive walk" | "after restore" = "initial";
   f.transport.listReply = ({ archived, cursor, sourceKinds }) => {
     if (sourceKinds?.includes("subAgentThreadSpawn")) return { result: { data: [], nextCursor: null } };
     if (archived) {
       f.pages.archive++;
-      const id = kind === "restored" && !appeared && cursor ? "appeared" : `archive-${cursor ?? "1"}`;
+      const mate = kind === "restored" ? "appeared" : kind === "unobserved restore" ? "live" : undefined;
+      const id = phase === "archive walk" && cursor && mate ? mate : `archive-${cursor ?? "1"}`;
       return { result: { data: [{ id, name: "Old archive name", source: "cli", updatedAt: 3 }],
         nextCursor: cursor ? null : "2" } };
     }
-    const ids = appeared ? ["live", "appeared"] : ["live"];
+    f.pages.active++;
+    const ids = phase === "after restore" ? ["live", "appeared"]
+      : phase === "archive walk" && kind === "unobserved restore" ? [] : ["live"];
     return { result: { data: ids.map(id => ({ id, name: id, source: "cli", updatedAt: 2 })), nextCursor: null } };
   };
   try {
@@ -350,21 +353,24 @@ it.each(["new", "restored"] as const)("refreshes a warm local sidebar after obse
     const startup = f.start();
     await f.transport.whenListing(false);
     expect((await display()).coverage.state).toBe("checking");
+    // The held active reply has already observed "live". An external
+    // archive and restore can happen between active listings.
+    phase = "archive walk";
     f.transport.releaseListings(false);
     await waitForCondition(() => f.pages.archive === 2);
     await flushAsync();
     f.publish.resolve();
     await startup;
-    appeared = true;
+    expect(f.pages.active).toBe(1);
+    phase = "after restore";
     expect((await listLocalTodoOwnerThreads()).map(row => row.id).sort()).toEqual(["appeared", "live"]);
     await vi.waitFor(async () => expect((await display()).coverage.state).toBe("complete"));
     await flushAsync();
     await flushAsync();
-    // A fresh inventory can still decorate existing active rows. The only
-    // new ID must not pick up a stale title from the archive.
+    const rows = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+    const restoredId = kind === "unobserved restore" ? "live" : "appeared";
+    expect(rows.find(row => row.id === restoredId)?.title).toBe(restoredId);
     expect(f.pages.archive).toBe(kind === "new" ? 2 : 4);
-    expect((await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false }))
-      .find(row => row.id === "appeared")?.title).toBe("appeared");
   } finally {
     await service.close();
     disposeDesktopAppServerService();

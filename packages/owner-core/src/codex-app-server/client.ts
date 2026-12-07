@@ -11123,7 +11123,7 @@ export class CodexAppServerClient {
    */
   invalidateThreadListings(
     notification?: AppServerNotification,
-    scope: "active" | "all" | { addedActiveThreadIds: readonly string[] } = "all",
+    scope: "active" | "all" | { activeThreadIds: Iterable<string> } = "all",
   ): void {
     if (notification) {
       if (this.threadListingInvalidations.has(notification)) return;
@@ -11145,15 +11145,15 @@ export class CodexAppServerClient {
       this.archivedThreadListingGeneration += 1;
       const unfiltered = this.archivedThreadMetadataByFilter.get("");
       this.archivedThreadMetadataByFilter.clear();
-      // A newly observed active ID could be a restore. Fence pending walks,
-      // but keep fresh, complete unfiltered display metadata when none of the
-      // added IDs could pick up an older archived row from it.
-      if (typeof scope === "object" && unfiltered && this.isArchivedThreadMetadataFresh(unfiltered.refreshedAt)
-        && !scope.addedActiveThreadIds.some((id) => unfiltered.rows.has(id))) {
-        this.archivedThreadMetadataByFilter.set("", unfiltered);
-      }
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
+      // A thread can be archived and restored between active observations.
+      // Reuse fresh display metadata only if it overlaps no current active ID.
+      if (typeof scope !== "object" || !unfiltered || !this.isArchivedThreadMetadataFresh(unfiltered.refreshedAt)) return;
+      for (const id of scope.activeThreadIds) {
+        if (unfiltered.rows.has(id)) return;
+      }
+      this.archivedThreadMetadataByFilter.set("", unfiltered);
     }
   }
 
