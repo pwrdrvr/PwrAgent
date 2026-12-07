@@ -19,7 +19,7 @@ export type ResourceCheckoutsRead = () => Promise<ResourceCheckoutsSnapshot>;
 export type ResourceSnapshotState =
   | { status: "idle" | "loading" }
   | { status: "ready"; snapshot: ResourceCheckoutsSnapshot; readRevision: number; failedRevision?: number }
-  | { status: "error" };
+  | { status: "error"; failedRevision: number };
 
 const IDLE: ResourceSnapshotState = { status: "idle" };
 
@@ -49,7 +49,7 @@ export function useResourceCheckoutsSnapshot(
         (snapshot) => { if (!cancelled) setState({ status: "ready", snapshot, readRevision: next }); },
         () => {
           if (!cancelled) setState((current) => {
-            if (current.status !== "ready") return { status: "error" };
+            if (current.status !== "ready") return { status: "error", failedRevision: next };
             return current.failedRevision === next ? current : { ...current, failedRevision: next };
           });
         },

@@ -1169,6 +1169,37 @@ describe("TranscriptList", () => {
     expect(screen.getByRole("button", { name: "Checkout verification failed" })).toBeVisible();
   });
 
+  it("reuses the catalog for prepended checkouts and refreshes a live append even with an older timestamp", async () => {
+    const snapshot = buildPreviewSnapshot(100);
+    const resource = snapshot.resources[0]!;
+    const unrelated = snapshot.resources[1]!;
+    const visits = vi.fn(() => "unrelated-allocation");
+    unrelated.allocations = [{ ...resource.allocations[0]!, get allocationId() { return visits(); } }];
+    const read = vi.fn(async () => snapshot);
+    const api = { readResourceCheckouts: read } as unknown as DesktopApi;
+    const message = (id: string, createdAt: number) => ({
+      type: "message" as const, id, role: "user" as const, createdAt, origin: { kind: "pwragent" as const, dependencyId: id },
+      text: [
+        "PwrAgent resumed this thread because its prerequisites were met (all of 1).",
+        `- "Resource checkout" is granted: Allocation ${id}, generation 2, authority epoch 1.`,
+        `Before using the resource, verify the current grant with resource_checkout_status for resource "${resource.resourceId}" and request key "${id}".`,
+        `Dependency ${id} (mode all, outcome success); prerequisites: codex: (resource_checkout).`,
+      ].join("\n"),
+    });
+    const list = (entries: ReturnType<typeof message>[]) => <TranscriptList entries={entries} desktopApi={api}
+      loading={false} loadingMore={false} onLoadOlder={async () => undefined} />;
+    const current = message("current", 200);
+    const older = message("older", 200);
+    const view = render(list([current]));
+    await act(async () => {});
+    await act(async () => view.rerender(list([older, current])));
+    expect(screen.getAllByRole("button", { name: new RegExp(resource.displayName) })).toHaveLength(2);
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => view.rerender(list([older, current, message("late", 100)])));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(visits).not.toHaveBeenCalled();
+  });
+
   it("opens the exact checkout from a replayed continuation without expanding the prompt or rereading the catalog for each click", async () => {
     const snapshot = buildPreviewSnapshot(1);
     const resource = snapshot.resources[1]!;

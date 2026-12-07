@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerThreadMessageEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TranscriptResourceCheckout } from "@pwragent/shared/contracts/thread-system-messages";
 import type { ResourceAllocation, ResourceAuthority, ResourceDomain } from "@pwragent/shared/contracts/resource-checkouts";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -19,7 +19,7 @@ type CheckoutApi = Pick<DesktopApi, "readResourceCheckouts" | "openResourceCheck
 type ChipProps = {
   checkout: TranscriptResourceCheckout;
   failed: boolean;
-  recordedAt?: number;
+  message?: AppServerThreadMessageEntry;
   /** Omitted when the thread's owner is a peer: Resources shows only this machine. */
   api?: CheckoutApi;
   /** The peer that owns the thread, when it is remote. */
@@ -39,7 +39,7 @@ type LiveGrant =
   | { kind: "unreadable" }
   | { kind: "unlisted" }
   | { kind: "unavailable"; label: string }
-  | { kind: "held"; allocation: ResourceAllocation; again: boolean; observedAt: number }
+  | { kind: "held"; allocation: ResourceAllocation; relation: "recorded" | "newer" | "other"; observedAt: number }
   | { kind: "releasing"; allocation: ResourceAllocation }
   | { kind: "recovery"; allocation: ResourceAllocation }
   | { kind: "ended"; label: string; available: boolean; queued: number };
@@ -111,7 +111,11 @@ function liveGrant(params: {
         if (same) return { kind: "recovery", allocation: same };
         break;
       default:
-        return { kind: "held", allocation: mine, again: !same, observedAt: params.observedAt };
+        return {
+          kind: "held", allocation: mine, observedAt: params.observedAt,
+          relation: same ? "recorded" : recorded && (mine.authorityEpoch > recorded.epoch
+            || mine.authorityEpoch === recorded.epoch && mine.generation > recorded.generation) ? "newer" : "other",
+        };
     }
   }
   return { kind: "ended", label, available: condition === "available", queued: resource.queue.length };
@@ -121,7 +125,7 @@ function markOf(live: LiveGrant, failed: boolean): Mark {
   // A lost checkout keeps its diamond: the chip records what happened.
   if (failed) return "failed";
   switch (live.kind) {
-    case "held": return live.again ? "released" : "held";
+    case "held": return live.relation === "recorded" ? "held" : "released";
     case "releasing": return "releasing";
     case "recovery": return "failed";
     case "ended": return "released";
@@ -147,7 +151,7 @@ export function TranscriptResourceChip(props: ChipProps) {
   // checkout API is a different state and says so.
   const remote = props.ownerLabel !== undefined;
   const readable = Boolean(props.api?.readResourceCheckouts);
-  const state = useTranscriptResourceSnapshot(checkout, open, remote || !readable);
+  const state = useTranscriptResourceSnapshot(checkout, open, remote || !readable, props.message);
   const snapshot = state.status === "ready" ? state.snapshot : undefined;
   const live = liveGrant({
     checkout,
@@ -251,9 +255,9 @@ function LiveState({ live, resource, failed }: { live: LiveGrant; resource?: Res
       const elapsed = formatDuration(Math.max(0, observedAt - allocation.grantedAt));
       const expected = formatDuration(Math.max(0, allocation.deadlineAt - allocation.grantedAt));
       const timing = `Held ${elapsed} of ${expected} expected · ${formatDeadline(allocation.deadlineAt, observedAt)}`;
-      return live.again
-        ? <>{heading("held", "Held again", <small>· generation {allocation.generation}</small>)}
-          <p className="transcript-resource-popover__sub">This thread holds a newer grant. {timing}</p></>
+      return live.relation !== "recorded"
+        ? <>{heading("held", live.relation === "newer" ? "Held again" : "Another grant held", <small>· generation {allocation.generation}</small>)}
+          <p className="transcript-resource-popover__sub">This thread holds a different grant. {timing}</p></>
         : <>{heading("held", "Held by this thread", units(allocation))}
           <p className="transcript-resource-popover__sub">{timing}</p></>;
     }
@@ -275,7 +279,7 @@ function LiveState({ live, resource, failed }: { live: LiveGrant; resource?: Res
   }
 }
 
-function CheckoutDetails({ checkout, name, failed, recordedAt, api, ownerLabel, live, staleAt, resource, headingId, onOpened }: ChipProps & {
+function CheckoutDetails({ checkout, name, failed, message, api, ownerLabel, live, staleAt, resource, headingId, onOpened }: ChipProps & {
   name: string;
   live: LiveGrant;
   resource?: ResourceDomain;
@@ -315,7 +319,7 @@ function CheckoutDetails({ checkout, name, failed, recordedAt, api, ownerLabel, 
     <div className="transcript-resource-popover__section">
       <div className="transcript-resource-popover__kicker">
         At checkout
-        {recordedAt ? <span className="transcript-resource-popover__aside">recorded {formatTranscriptTime(recordedAt)}</span> : null}
+        {message?.createdAt !== undefined ? <span className="transcript-resource-popover__aside">recorded {formatTranscriptTime(message.createdAt)}</span> : null}
       </div>
       <dl className="transcript-resource-popover__facts">
         {grant ? <>

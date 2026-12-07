@@ -2154,7 +2154,7 @@ export function TranscriptList(props: TranscriptListProps) {
     <TranscriptPrContextProvider thread={props.prContextThread}>
       <ViewerQuestionDrafts.Provider value={questionDrafts}>
         <McpAppThread.Provider value={appThread}>
-          <TranscriptResourceProvider read={props.desktopApi?.readResourceCheckouts}>
+          <TranscriptResourceProvider read={props.desktopApi?.readResourceCheckouts} entries={props.entries} threadScope={threadScope}>
             <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
           </TranscriptResourceProvider>
         </McpAppThread.Provider>

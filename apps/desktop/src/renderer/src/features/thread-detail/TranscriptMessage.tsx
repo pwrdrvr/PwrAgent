@@ -510,7 +510,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
         backend={props.parentThreadBackend}
         ownerLabel={props.threadLinkSource?.instanceLabel ?? props.threadLinkSource?.instanceId ?? readRendererFederationTarget()?.instanceId}
         failed={failed}
-        recordedAt={props.message.createdAt}
+        message={props.message}
         checkout={dependencyPrompt.resourceCheckout}
         api={props.threadLinkSource || readRendererFederationTarget() ? undefined : props.desktopApi}
       /> : undefined,

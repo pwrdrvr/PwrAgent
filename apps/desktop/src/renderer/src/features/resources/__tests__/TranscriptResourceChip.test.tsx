@@ -15,8 +15,8 @@ function setup() {
   const resource = snapshot.resources[0]!;
   const first = resource.allocations[0]!;
   const second = { ...first, allocationId: "a-second-allocation-for-the-same-thread", generation: first.generation + 1 };
-  const catalog = (grant: ResourceAllocation) => ({
-    ...snapshot, resources: [{ ...resource, allocations: [grant] }],
+  const catalog = (...grants: ResourceAllocation[]) => ({
+    ...snapshot, resources: [{ ...resource, allocations: grants }],
   });
   const read = vi.fn(async () => catalog(first));
   const api = { readResourceCheckouts: read, openResourceCheckoutsWindow: vi.fn(async () => {}) };
@@ -68,6 +68,21 @@ it("coalesces arrivals during a read and never confirms a new notification from 
   expect(read).toHaveBeenCalledTimes(2);
 });
 
+it("keeps a previous notification’s first-read failure off a newly arriving grant", async () => {
+  const { first, second, read, catalog, thread } = setup();
+  read.mockRejectedValueOnce(new Error("offline"));
+  const view = render(thread(first));
+  await act(async () => {});
+  let finish!: () => void;
+  read.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(catalog(second)); }));
+  view.rerender(thread(first, second));
+  const chip = screen.getAllByRole("button")[1]!;
+  fireEvent.click(chip);
+  expect(within(screen.getByRole("dialog")).getByText("Reading current status…")).toBeVisible();
+  await act(async () => finish());
+  expect(chip).toHaveAccessibleName(/resource held$/);
+});
+
 it("marks a cached observation with its time after a failed poll, then clears the warning on success", async () => {
   vi.useFakeTimers();
   const { snapshot, first, read, thread } = setup();
@@ -103,6 +118,26 @@ it.each([
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
   fireEvent.click(newer!);
   expect(within(screen.getByRole("dialog")).getByText(title)).toBeVisible();
+});
+
+it.each(["active", "draining"] as const)("shows the latest live generation even when the catalog lists an earlier %s grant first", async (state) => {
+  const { first, second, read, catalog, thread } = setup();
+  const third = { ...second, allocationId: "third", generation: second.generation + 1 };
+  read.mockResolvedValue(catalog({ ...second, state }, third));
+  render(thread(first));
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: /resource released$/ }));
+  const popup = within(screen.getByRole("dialog"));
+  expect(popup.getByText("Held again")).toBeVisible();
+  expect(popup.getByText(`· generation ${third.generation}`)).toBeVisible();
+});
+
+it("distinguishes an earlier surviving hold from a reacquisition", async () => {
+  const { second, thread } = setup();
+  render(thread(second));
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: /resource released$/ }));
+  expect(within(screen.getByRole("dialog")).getByText("Another grant held")).toBeVisible();
 });
 
 it("uses both directions of document tab order at the portal boundaries", async () => {
