@@ -510,6 +510,8 @@ export type BackendClient = {
     reasoningEffort?: string;
     fastMode?: boolean;
   }): Promise<{ threadId: string; turnId: string; itemId?: string }>;
+  readMcpApp?: CodexAppServerClient["readMcpApp"];
+  callMcpAppTool?: CodexAppServerClient["callMcpAppTool"];
   listMcpServers?(params: {
     threadId?: string;
     detail: ListThreadMcpServersResponse["detail"];

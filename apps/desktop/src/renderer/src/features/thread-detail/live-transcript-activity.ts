@@ -1,3 +1,4 @@
+import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { isThreadOutputFile, outputFileKey } from "./thread-output-files";
 import {
   buildSubAgentActivityDetail,
@@ -831,6 +832,7 @@ export function buildLiveToolDetails(
           : itemType === "dynamictoolcall" && !usesDedicatedArtifactRow
             ? buildLiveDynamicToolCommandDetail(item, toolName, elapsedMs)
         : undefined;
+  const mcpAppResourceUri = codexMcpAppResourceUri(item);
   const browserUse =
     itemType === "mcptoolcall"
       ? extractCodexBrowserUseDetail(item)
@@ -871,6 +873,7 @@ export function buildLiveToolDetails(
       ...(outputFiles?.length ? { outputFiles } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(commandDetail ? { command: commandDetail } : {}),
+      ...(mcpAppResourceUri ? { mcpAppResourceUri } : {}),
       ...(browserUse ? { browserUse } : {}),
       status,
     },

@@ -71,6 +71,7 @@ export type ThreadSubAgentPanel = {
 
 /** The cards a display read needs, already narrowed by the owner. None of them is every card. */
 export type ThreadDisplayCards = {
+  nativeUsageUsdMicros?: number;
   pricingHistoryPage?: PricingHistoryPage;
   /** The cards the pricing ledger's lines name, with live state merged in. */
   pricingSubAgents?: ThreadSubAgentSummary[];
@@ -219,7 +220,8 @@ export function projectThreadDisplay(
     || typeof demand.pricingGateGroup.usageLineId !== "string" || !demand.pricingGateGroup.usageLineId
     || !["primary", "small"].includes(demand.pricingGateGroup.filter))) throw new Error("Invalid pricing gate group.");
   const panel = thread?.subAgentPanel;
-  const revisionSource = demand.resource === "tools" ? response.toolAccounting
+  const revisionSource = demand.resource === "native-usage" ? thread?.nativeUsageUsdMicros
+    : demand.resource === "tools" ? response.toolAccounting
     : demand.resource === "subagents" ? panel?.revisionSource
       : demand.resource === "subagent" ? thread?.subAgent
         : { pricing: thread?.pricingHistoryPage?.revision ?? response.pricing, tokenMiser: response.toolAccounting?.tokenMiser,
@@ -399,7 +401,7 @@ export function projectThreadDisplay(
       agentName: response.replay.agentName,
     },
     display: {
-      pricing: pricingSummary,
+      pricing: thread?.nativeUsageUsdMicros === undefined ? pricingSummary : { ...pricingSummary, nativeUsageUsdMicros: thread.nativeUsageUsdMicros },
       ...(demand.resource === "subagents" ? {
         subAgents: panel?.subAgents ?? [],
         subAgentCounts: panel?.subAgentCounts ?? { harness: 0, "token-miser": 0, pwragent: 0 },
@@ -411,7 +413,10 @@ export function projectThreadDisplay(
         usageLines: response.pricing?.lines, firstWarningAt: demand.firstWarningAt,
         largeOutputThresholdChars: demand.largeOutputThresholdChars,
       }) } : {}),
-      ...(demand.resource === "pricing" ? { pricingPage: pricing } : {}),
+      ...(demand.resource === "pricing" ? {
+        pricingPage: response.backend === "codex" && pricing.summary && !demand.pricingGateGroup
+          ? { ...pricing, nativeUsageDeferred: true } : pricing,
+      } : {}),
       ...(toolsPage ? { toolsPage, toolTotals: aggregateToolAccounting(tools) } : {}),
       ...((demand.resource === "pricing" || demand.resource === "tools" || demand.resource === "subagents") && offset + limit < totalRows
         ? { nextCursor: `${revision}:${offset + limit}` } : {}),

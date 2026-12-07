@@ -395,6 +395,9 @@ import {
   type LatestCodexConfigWarningResponse,
   type ListCodexMcpServersRequest,
   type ListCodexMcpServersResponse,
+  type ReadMcpAppRequest,
+  type ReadMcpAppResponse,
+  type CallMcpAppToolRequest,
   type ListThreadMcpServersRequest,
   type ListThreadMcpServersResponse,
   type ReloadCodexMcpServersResponse,
@@ -9490,6 +9493,11 @@ export class DesktopBackendRegistry {
     return response;
   }
 
+  private readCodexPricingSnapshot(threadId: string, scope: "full" | "native-usage" = "full") {
+    return this.withCodexThreadClient(threadId, async (client) =>
+      await client.readThreadPricingSnapshot?.(threadId, scope), undefined, false);
+  }
+
   private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
     if (!request.display) return await this.readThreadData(request);
     const backend = request.backend ?? "codex";
@@ -9577,6 +9585,15 @@ export class DesktopBackendRegistry {
         },
       };
     }
+    if (request.display.resource === "native-usage") {
+      this.assertNotBootstrap("readThread");
+      if (backend !== "codex") throw new Error("Native usage is available only for Codex threads.");
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId, "native-usage");
+      return projectThreadDisplay({
+        backend, threadId: request.threadId, fetchedAt: Date.now(),
+        replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      }, request, { nativeUsageUsdMicros: snapshot?.nativeUsageUsdMicros });
+    }
     if (request.display.resource === "accounting") {
       this.assertNotBootstrap("readThread");
       const thread = { backend, threadId: request.threadId };
@@ -9633,10 +9650,9 @@ export class DesktopBackendRegistry {
       });
     }
     const pricing = await this.threadUsageLedger.readThreadPricingWithLiveTokenMiser({ backend, threadId: request.threadId });
-    if (backend === "codex" && request.display.resource === "pricing"
+    if (backend === "codex" && resource === "pricing" && !request.display.pricingGateGroup
       && pricing.summaries.length === 0 && !pricing.lines.some((line) => line.status !== "superseded")) {
-      const snapshot = await this.withCodexThreadClient(request.threadId, async (client) =>
-        await client.readThreadPricingSnapshot?.(request.threadId), undefined, false);
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId);
       if (snapshot) {
         const modelLabel = this.codexBackendSummary?.launchpadOptions?.models?.find((model) => model.id === snapshot.model)?.label;
         const localModel = Boolean(snapshot.model && this.resolveCodexLocalModelIdsFn().includes(snapshot.model));
@@ -14988,18 +15004,9 @@ export class DesktopBackendRegistry {
           : Promise.resolve(undefined);
         // Re-read per turn so a mid-thread change to the selection or the
         // provider policy lands on the operator's next message.
-        const isolateFromInherited =
-          params.backend === "codex"
-          && overlay?.mcpProviderServersEnabled === false;
-        const connectionPreparation = (async () => {
-          if (params.backend !== "codex" || !(overlay?.mcpConnectionIds?.length || isolateFromInherited)) return undefined;
-          const [registrations, inheritedNames] = await joinConcurrent([
-            this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds ?? [], params.threadId, params.backend),
-            cwdPreparation.then((resolvedCwd) => this.threadMcpConnections.readConfiguredCodexMcpServerNames(resolvedCwd)),
-          ]);
-          if (isolateFromInherited && inheritedNames === undefined) throw codexMcpIsolationUnavailableError();
-          return buildCodexConnectionMcpConfig(registrations, inheritedNames, { isolateFromInherited });
-        })();
+        const connectionPreparation = params.backend === "codex"
+          ? this.prepareCodexMcpConnections(params.threadId, overlay, cwdPreparation)
+          : Promise.resolve(undefined);
         const inputPreparation = listingDiagnostics.trace("workflow", { query: "input-preparation" }, async () => {
           const registration = await pdfPreparation;
           const preparedPdfInput = await preparePdfTurnInput({
@@ -16723,8 +16730,46 @@ export class DesktopBackendRegistry {
     }
   }
 
+  private async prepareCodexMcpConnections(threadId: string, overlay: ThreadOverlayState | undefined, cwd: Promise<string | undefined>) {
+    const isolateFromInherited = overlay?.mcpProviderServersEnabled === false;
+    if (!overlay?.mcpConnectionIds?.length && !isolateFromInherited) return undefined;
+    const [registrations, inheritedNames] = await joinConcurrent([
+      this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds ?? [], threadId, "codex"),
+      cwd.then(path => this.threadMcpConnections.readConfiguredCodexMcpServerNames(path)),
+    ]);
+    if (isolateFromInherited && inheritedNames === undefined) throw codexMcpIsolationUnavailableError();
+    return buildCodexConnectionMcpConfig(registrations, inheritedNames, { isolateFromInherited });
+  }
+
   // MCP members the registry's importers use. ThreadMcpConnections owns the
   // state; each member delegates to it.
+  private async mcpAppResumeSettings(threadId: string, mode: ThreadExecutionMode) {
+    const overlay = await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId });
+    const cwd = this.resolveCodexTurnCwd(threadId, overlay);
+    const tokenMiser = this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled);
+    const [resolvedCwd, connections, agentTools] = await joinConcurrent([
+      cwd, this.prepareCodexMcpConnections(threadId, overlay, cwd),
+      overlay?.codexAgentToolsMcp ? this.buildCodexAgentToolsMcpConfigForThread(threadId, tokenMiser) : Promise.resolve(undefined),
+    ]);
+    return { ...executionModeSettings(mode), cwd: resolvedCwd, codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
+      config: mergeCodexThreadConfigs(connections, agentTools),
+    };
+  }
+
+  async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
+    return await this.withCodexThreadClient(request.threadId, async (client, mode) => {
+      if (!client.readMcpApp) throw new Error("This owner does not support MCP apps.");
+      return await client.readMcpApp(request, () => this.mcpAppResumeSettings(request.threadId, mode));
+    });
+  }
+
+  async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
+    return await this.withCodexThreadClient(request.threadId, async (client, mode) => {
+      if (!client.callMcpAppTool) throw new Error("This owner does not support MCP apps.");
+      return await client.callMcpAppTool(request, () => this.mcpAppResumeSettings(request.threadId, mode));
+    });
+  }
+
   listThreadMcpServers(
     params: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse> {

@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
+import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
+import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { isAgentMemoryContext, stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
 import type {
@@ -291,6 +294,9 @@ const CODEX_APP_SERVER_EXITED_MID_TURN =
 // 30-second startup budgets. Full inventory also lists resources with a
 // 300-second request budget. Leave headroom for auth discovery and processing.
 // These are bounded defaults, not a ceiling on configurable/paginated MCP work.
+// Codex enforces each MCP server's configured tool timeout. The JSON-RPC
+// transport requires a timer, so give execution the longest Node supports.
+const MCP_TOOL_TRANSPORT_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_MCP_INVENTORY_TIMEOUT_MS = 120_000;
 const DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS = 420_000;
 const ARCHIVED_THREAD_METADATA_REFRESH_INTERVAL_MS = 60_000;
@@ -1530,6 +1536,10 @@ function pickStringAllowEmpty(
     }
   }
   return undefined;
+}
+
+function usageCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function pickNumber(
@@ -3935,6 +3945,7 @@ function pushActivityDetail(
 ): void {
   const key = JSON.stringify(
     byInvocation ? ["invocation", detail.id]
+    : detail.mcpAppResourceUri ? ["mcpApp", detail.id]
     : detail.images?.length
       ? ["image", detail.id]
       : detail.browserUse
@@ -5648,6 +5659,7 @@ function summarizeActivityItems(
       normalizedItemType === "websearch" ||
       normalizedItemType === "imageview"
     ) {
+      const mcpAppResourceUri = codexMcpAppResourceUri(item);
       const browserUse =
         normalizedItemType === "mcptoolcall"
           ? extractCodexBrowserUseDetail(item)
@@ -5722,6 +5734,7 @@ function summarizeActivityItems(
         ...(mcpCommandDetail || dynamicCommandDetail
           ? { command: mcpCommandDetail ?? dynamicCommandDetail }
           : {}),
+        ...(mcpAppResourceUri ? { mcpAppResourceUri } : {}),
         ...(browserUse ? { browserUse } : {}),
         status: itemStatus
       });
@@ -8508,14 +8521,17 @@ function threadReadResultIncludesTurns(value: unknown): boolean {
   return Array.isArray(thread?.turns) && thread.turns.length > 0;
 }
 
+type ListedCodexThreadItem = CodexThreadItem & { outputDeferred?: true };
+
 async function listCodexThreadItems(params: {
   client: Pick<JsonRpcConnection, "request">;
   threadId: string;
   timeoutMs: number;
   turnId: string;
+  itemId?: string;
   deferCommandOutput?: boolean;
-}): Promise<CodexThreadItem[]> {
-  const items: CodexThreadItem[] = [];
+}): Promise<ListedCodexThreadItem[]> {
+  const items: ListedCodexThreadItem[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   let method: "thread/items/list" | "thread/turns/items/list" = "thread/items/list";
@@ -8549,21 +8565,26 @@ async function listCodexThreadItems(params: {
     // the legacy turn-items endpoint (and older servers) return items directly.
     // Unwrap at this protocol boundary so message boundaries still split tool
     // activity groups exactly as they do in thread/turns/list's full view.
-    items.push(...page.data.map((value) => {
+    for (const value of page.data) {
       const record = asRecord(value);
       const item = typeof record?.type === "string" ? record : asRecord(record?.item);
       if (!item || typeof item.type !== "string") throw new Error("Invalid Codex thread item page.");
+      if (params.itemId !== undefined && typeof record?.type !== "string" && record?.turnId !== params.turnId) {
+        throw new Error("Codex returned an app item outside the requested turn.");
+      }
       if (record?.turnId !== undefined && record.turnId !== params.turnId) throw new Error("Invalid Codex item turn.");
+      if (params.itemId !== undefined && item.id !== params.itemId) continue;
       if (record?.outputDeferred === true) {
         if (!deferCommandOutput || record.turnId !== params.turnId || item.type !== "commandExecution"
           || item.status !== "completed" || (typeof item.exitCode === "number" && item.exitCode !== 0)
           || typeof item.id !== "string" || !item.id) {
           throw new Error("Codex returned an unresolved item output.");
         }
-        return { ...(item as CodexThreadItem), outputDeferred: true };
+        items.push({ ...(item as CodexThreadItem), outputDeferred: true });
+      } else {
+        items.push(item as CodexThreadItem);
       }
-      return item as CodexThreadItem;
-    }));
+    }
     const nextCursor = page.nextCursor ?? undefined;
     if (!nextCursor) break;
     if (seenCursors.has(nextCursor)) throw new Error("Codex repeated a thread item cursor before the turn was complete.");
@@ -11760,6 +11781,69 @@ export class CodexAppServerClient {
     return extractSkillCatalog(result);
   }
 
+  private async resolveMcpApp(
+    request: ReadMcpAppRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { backend, threadId, turnId, itemId } = request;
+    if (backend !== "codex" || ![threadId, turnId, itemId].every(id => typeof id === "string" && id.trim())) {
+      throw new Error("Missing Codex app invocation.");
+    }
+    await this.ensureInitialized();
+    if (!this.getProtocolCompatibility().supportsThreadScopedMcpServerStatus) {
+      throw new Error("Update Codex to open apps with thread-scoped permissions.");
+    }
+    const timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const rpc = (method: string, params: object) => {
+      let deadline = timeoutMs;
+      if (method === "mcpServerStatus/list") deadline = this.options.mcpInventoryTimeoutMs ?? DEFAULT_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/resource/read") deadline = DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/tool/call") deadline = MCP_TOOL_TRANSPORT_TIMEOUT_MS;
+      return this.connection.request(method, params, deadline);
+    };
+    const preflight = async () => {
+      let item: CodexThreadItem | undefined;
+      try {
+        const response = await rpc("thread/items/read", { threadId, turnId, itemIds: [itemId] } satisfies CodexThreadItemsReadParams) as CodexThreadItemsReadResponse;
+        const entry = response.data.length === 1 ? response.data[0] : undefined;
+        if (entry?.turnId === turnId && entry.item.id === itemId) item = entry.item;
+      } catch (error) {
+        if (!isMethodUnavailableError(error, "thread/items/read")) throw error;
+        const matches = await listCodexThreadItems({ client: this.connection, threadId, turnId, itemId, timeoutMs });
+        if (matches.length === 1) item = matches[0];
+      }
+      const app = resolveMcpAppItem(item);
+      const registration = await readMcpAppRegistration(rpc, threadId, app.item);
+      return { ...app, registration, rpc };
+    };
+    try {
+      return await preflight();
+    } catch (error) {
+      if (!isThreadNotFoundError(error)) throw error;
+      await requestWithFallbacks({
+        client: this.createThreadOperationConnection(), methods: ["thread/resume"],
+        payloads: buildThreadResumePayloads({ ...await resume(), threadId }, this.getProtocolCompatibility()), timeoutMs,
+      });
+      return await preflight();
+    }
+  }
+
+  async readMcpApp(
+    request: ReadMcpAppRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { item, uri, registration, rpc } = await this.resolveMcpApp(request, resume);
+    return await readMcpAppDocument(rpc, request, item, uri, registration);
+  }
+
+  async callMcpAppTool(
+    request: CallMcpAppToolRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { item, registration, rpc } = await this.resolveMcpApp(request, resume);
+    return await callMcpAppTool(rpc, request, item, registration);
+  }
+
   async listMcpServers(params: {
     threadId?: string;
     detail: CodexMcpInventoryDetail;
@@ -12058,11 +12142,29 @@ export class CodexAppServerClient {
     return this.modelProviderTranslator?.reportedProviderForThread(threadId);
   }
 
-  async readThreadPricingSnapshot(threadId: string): Promise<ThreadPricingSnapshot> {
+  private async readReportedThreadUsage(threadId: string) {
+    let usage: Record<string, unknown> | undefined;
+    try {
+      const result = asRecord(await this.connection.request("account/usage/read", { threadId },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+      const reported = asRecord(result?.threadUsage);
+      if (reported?.threadId === threadId) usage = reported;
+    } catch (error) {
+      this.host.logger.debug("thread pricing snapshot unavailable", { threadId, error: String(error) });
+    }
+    return { usage, nativeUsageUsdMicros: usageCount(usage?.nativeUsageUsdMicros) };
+  }
+
+  async readThreadPricingSnapshot(threadId: string, scope: "full" | "native-usage" = "full"): Promise<ThreadPricingSnapshot> {
     await this.ensureInitialized();
-    const existing = this.pricingSnapshotReads.get(threadId);
+    const key = `${scope}:${threadId}`;
+    const existing = this.pricingSnapshotReads.get(key);
     if (existing) return await existing;
     const pending = this.runAdmittedRequest(async () => {
+      if (scope === "native-usage") {
+        const { nativeUsageUsdMicros } = await this.readReportedThreadUsage(threadId);
+        return nativeUsageUsdMicros === undefined ? {} : { nativeUsageUsdMicros };
+      }
       const result = await this.connection.request("thread/read", { threadId, includeTurns: false },
         this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       const thread = asRecord(asRecord(result)?.thread);
@@ -12072,74 +12174,56 @@ export class CodexAppServerClient {
         model && modelProvider && modelProvider !== "openai" && !model.startsWith("@")
           ? formatCodexProviderModelId(modelProvider, model) : model;
       const model = qualifyModel(pickString(thread, ["model"]));
+      const { usage, nativeUsageUsdMicros } = await this.readReportedThreadUsage(threadId);
+      const estimatedCostMicros = usageCount(usage?.estimatedUsageUsdMicros);
+      const snapshot: ThreadPricingSnapshot = {
+        model,
+        ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),
+        ...(estimatedCostMicros !== undefined ? { estimatedCostMicros, pricingSource: "provider" } : {}),
+      };
+      // A live notification may arrive (or invalidate the tokens) during the read.
       const live = this.liveUsageSnapshots.get(threadId);
       if (live?.tokens) return {
-        model: model ?? live.model, tokens: live.tokens,
+        ...snapshot, model: model ?? live.model, tokens: live.tokens,
         ...(live.serviceTier ? { serviceTier: live.serviceTier } : {}),
       };
-
-      // account/usage/read supports thread estimates without loading a thread
-      // or acquiring its writer. Some billing routes/older servers supply no
-      // threadUsage; keep unknown counts unknown instead of resuming to get it.
-      try {
-        const usageResult = asRecord(await this.connection.request("account/usage/read", { threadId },
-          this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
-        // A live notification may arrive while the read is in flight.
-        const latest = this.liveUsageSnapshots.get(threadId);
-        if (latest?.tokens) return {
-          model: model ?? latest.model, tokens: latest.tokens,
-          ...(latest.serviceTier ? { serviceTier: latest.serviceTier } : {}),
-        };
-        const usage = asRecord(usageResult?.threadUsage);
-        if (usage?.threadId !== threadId || !Array.isArray(usage.groups) || usage.groups.length === 0) return { model };
-        const groups = usage.groups.map((group) => asRecord(group) ?? {});
-        const sum = (key: string): number | undefined => {
-          let total = 0;
-          for (const group of groups) {
-            const count = pickNumber(group, [key]);
-            if (count === undefined || !Number.isSafeInteger(count) || count < 0) return undefined;
-            total += count;
-          }
-          return Number.isSafeInteger(total) ? total : undefined;
-        };
-        const tokens: ThreadUsageTokenBreakdown = {
-          inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
-          uncachedInputTokens: sum("netNewInputTokens"), outputTokens: sum("outputTokens"), totalTokens: sum("totalTokens"),
-        };
-        const estimatedCostMicros = pickNumber(usage, ["estimatedUsageUsdMicros"]);
-        const hasEstimate = estimatedCostMicros !== undefined && Number.isSafeInteger(estimatedCostMicros) && estimatedCostMicros >= 0;
-        const count = (group: Record<string, unknown>, key: string): number | undefined => {
-          const value = pickNumber(group, [key]);
-          return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-        };
-        return { model, tokens, pricingSource: "provider" as const,
-          ...(hasEstimate
-            ? { estimatedCostMicros } : {}),
-          ...(!hasEstimate ? { groups: groups.map((group) => {
-            const recordedModel = pickString(group, ["model"]);
-            const speed = pickString(group, ["speed"]);
-            return {
-              // A provider's plain model id must not borrow OpenAI's price.
-              model: qualifyModel(recordedModel),
-              serviceTier: speed === "fast" ? "priority" : speed,
-              tokens: {
-                inputTokens: count(group, "inputTokens"), cachedInputTokens: count(group, "cachedInputTokens"),
-                uncachedInputTokens: count(group, "netNewInputTokens"), outputTokens: count(group, "outputTokens"),
-                totalTokens: count(group, "totalTokens"),
-              },
-            };
-          }) } : {}),
-        };
-      } catch (error) {
-        this.host.logger.debug("historical pricing snapshot unavailable", { threadId, error: String(error) });
-        return { model };
-      }
+      if (!Array.isArray(usage?.groups) || !usage.groups.length) return snapshot;
+      const groups = usage.groups.map((group) => asRecord(group) ?? {});
+      const sum = (key: string): number | undefined => {
+        let total = 0;
+        for (const group of groups) {
+          const value = usageCount(group[key]);
+          if (value === undefined) return undefined;
+          total += value;
+        }
+        return usageCount(total);
+      };
+      const tokens: ThreadUsageTokenBreakdown = {
+        inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
+        uncachedInputTokens: sum("netNewInputTokens"), outputTokens: sum("outputTokens"), totalTokens: sum("totalTokens"),
+      };
+      return { ...snapshot, tokens, pricingSource: "provider" as const,
+        ...(estimatedCostMicros === undefined ? { groups: groups.map((group) => {
+          const recordedModel = pickString(group, ["model"]);
+          const speed = pickString(group, ["speed"]);
+          return {
+            // A provider's plain model id must not borrow OpenAI's price.
+            model: qualifyModel(recordedModel),
+            serviceTier: speed === "fast" ? "priority" : speed,
+            tokens: {
+              inputTokens: usageCount(group.inputTokens), cachedInputTokens: usageCount(group.cachedInputTokens),
+              uncachedInputTokens: usageCount(group.netNewInputTokens), outputTokens: usageCount(group.outputTokens),
+              totalTokens: usageCount(group.totalTokens),
+            },
+          };
+        }) } : {}),
+      };
     });
-    this.pricingSnapshotReads.set(threadId, pending);
+    this.pricingSnapshotReads.set(key, pending);
     try {
       return await pending;
     } finally {
-      this.pricingSnapshotReads.delete(threadId);
+      this.pricingSnapshotReads.delete(key);
     }
   }
 
