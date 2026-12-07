@@ -2294,18 +2294,26 @@ function getActivityDetailIndex(
   return index;
 }
 
-function replayCandidateHasUnsettledTerminalDetail(
+function replayCandidateLacksLiveDetail(
   candidate: AppServerThreadActivityEntry,
   optimistic: AppServerThreadActivityEntry,
 ): boolean {
-  const { inProgressIds } = getActivityDetailIndex(candidate);
-  if (inProgressIds.size === 0) {
-    return false;
-  }
+  if (candidate.details === optimistic.details) return false;
+  const { inProgressIds, detailById } = getActivityDetailIndex(candidate);
+  const sameRow = candidate.id === optimistic.id;
+  if (inProgressIds.size === 0 && !sameRow) return false;
   for (const detail of optimistic.details) {
-    if (!isTerminalActivityStatus(detail.status)) {
-      continue;
+    // An undated replay item can arrive before either lifecycle notification.
+    // Keep its override until the read carries the observed status and dates.
+    const saved = sameRow ? detailById.get(detail.id) : undefined;
+    if (saved && (
+      (saved.status === undefined && detail.status !== undefined)
+      || (saved.startedAtMs === undefined && detail.startedAtMs !== undefined)
+      || (saved.completedAtMs === undefined && detail.completedAtMs !== undefined)
+    )) {
+      return true;
     }
+    if (!isTerminalActivityStatus(detail.status)) continue;
     if (
       inProgressIds.has(detail.id)
       || inProgressIds.has(firstReplayDetailId(detail))
@@ -2362,7 +2370,7 @@ function hasExactReplayActivity(
   let matched = false;
   const replayEntry = index.activityById.get(optimistic.id);
   if (replayEntry) {
-    matched = !replayCandidateHasUnsettledTerminalDetail(replayEntry, optimistic);
+    matched = !replayCandidateLacksLiveDetail(replayEntry, optimistic);
   } else if (
     optimistic.details.length > 0
     && optimistic.details.every((detail) => replayDetailMatchesOptimisticDetail(index, detail))
@@ -2396,7 +2404,7 @@ function hasMatchingReplayActivity(
     );
   } else if (index.activityById.has(optimistic.id)) {
     const replayEntry = index.activityById.get(optimistic.id)!;
-    matched = !replayCandidateHasUnsettledTerminalDetail(replayEntry, optimistic);
+    matched = !replayCandidateLacksLiveDetail(replayEntry, optimistic);
   } else if (optimistic.details.length > 0) {
     const firstDetail = optimistic.details[0]!;
     const exactById = index.byDetailId.get(firstDetail.id);
@@ -2408,7 +2416,7 @@ function hasMatchingReplayActivity(
         : undefined;
     const matchesCandidate = (candidate: AppServerThreadActivityEntry): boolean =>
       activityEntriesMatch(candidate, optimistic)
-      && !replayCandidateHasUnsettledTerminalDetail(candidate, optimistic);
+      && !replayCandidateLacksLiveDetail(candidate, optimistic);
     if (
       exactById?.some(matchesCandidate)
       || expandedById?.some(matchesCandidate)
@@ -5060,6 +5068,7 @@ function upsertLiveActivityEntry(
   params: {
     details: AppServerThreadActivityDetail[];
     now: number;
+    protocolItemId?: string;
     threadId: string;
     turn?: AppServerThreadTurnMetadata;
   }
@@ -5108,10 +5117,8 @@ function upsertLiveActivityEntry(
     };
   }
 
-  // Update a hydrated replay activity in place (in O(1) via the replay index)
-  // when a Guardian review override arrives OR when an in-progress tool from
-  // this turn was already captured by a mid-turn read and now completes (for
-  // example a background command finishing after intervening commentary).
+  // An identified item keeps its replay position even when the read omitted
+  // its status or the provider repeats a completion after a revision hook.
   const responseEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
   if (responseEntries.length > 0) {
     const isGuardianUpdate = params.details.some((detail) => detail.guardianReview !== undefined);
@@ -5132,7 +5139,8 @@ function upsertLiveActivityEntry(
         if (
           params.turn?.id
           && candidate.turn?.id === params.turn.id
-          && getActivityDetailIndex(candidate).inProgressIds.has(detailId)
+          && (detailId === params.protocolItemId
+            || getActivityDetailIndex(candidate).inProgressIds.has(detailId))
         ) {
           return candidate;
         }
@@ -9906,6 +9914,7 @@ export function useThreadSessionState(params: {
           });
           return upsertLiveActivityEntry(activeItemSession, {
             details,
+            protocolItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
             now: nextLastTouchedAt,
             threadId: notificationThreadId,
             turn,
@@ -10644,6 +10653,7 @@ export function useThreadSessionState(params: {
             }
             return upsertLiveActivityEntry(current, {
               details,
+              protocolItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
               now: nextLastTouchedAt,
               threadId: notificationThreadId,
               turn,
