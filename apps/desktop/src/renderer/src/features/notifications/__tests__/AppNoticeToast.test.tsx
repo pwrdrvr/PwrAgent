@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { AppNoticeToast } from "../AppNoticeToast";
 
 afterEach(() => {
@@ -247,6 +248,63 @@ describe("AppNoticeToast", () => {
     expect(screen.getByRole("menu")).toHaveClass(
       "app-notice-toast__thread-menu",
     );
+  });
+
+  it("names its thread and pull request as chips that open them, and copies their titles and links", () => {
+    const copyText = vi.fn(async () => undefined);
+    const onOpenThread = vi.fn();
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const threadLink = {
+      backend: "codex" as const,
+      threadId: "thread-1",
+      title: "Fix the flaky test",
+    };
+    const pullRequest = {
+      provider: "github.com" as const,
+      number: 11,
+      org: "acme",
+      repo: "orbit",
+      title: "Change 11",
+      url: "https://github.com/acme/orbit/pull/11",
+      state: "failing" as const,
+    };
+    try {
+      const { container } = render(
+        <AppNoticeToast
+          desktopApi={{ copyText }}
+          notice={{
+            id: "merge",
+            tone: "error",
+            title: "Could not merge #11",
+            message: "gh pr merge failed: not mergeable",
+            threadLink,
+            pullRequest,
+          }}
+          onDismiss={vi.fn()}
+          onOpenThread={onOpenThread}
+        />,
+      );
+
+      // The chips name the repository; no prose line repeats it.
+      expect(container.querySelector(".app-notice-toast__detail")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Open thread Fix the flaky test" }));
+      expect(onOpenThread).toHaveBeenCalledWith(threadLink);
+      fireEvent.click(screen.getByRole("button", { name: /^Open acme\/orbit#11 / }));
+      expect(open).toHaveBeenCalledWith(pullRequest.url, "_blank", "noopener,noreferrer");
+
+      fireEvent.click(screen.getByRole("button", { name: "Copy notice" }));
+      expect(copyText).toHaveBeenCalledWith([
+        "Could not merge #11",
+        "gh pr merge failed: not mergeable",
+        "",
+        "Thread: Fix the flaky test",
+        `Thread URL: ${buildThreadUrl(threadLink)}`,
+        "PR: acme/orbit#11 Change 11",
+        `PR URL: ${pullRequest.url}`,
+      ].join("\n"));
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it("marks warning notices for high-contrast styling", () => {

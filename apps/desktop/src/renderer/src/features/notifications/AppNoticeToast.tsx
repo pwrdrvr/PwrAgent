@@ -16,11 +16,14 @@ import {
   CloseIcon,
   CopyIcon,
 } from "../../icons";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { copyTextAsCodeBlock } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
-import type { ResolvedThreadLink } from "../../lib/thread-links";
+import { useThreadLinks, type ResolvedThreadLink } from "../../lib/thread-links";
 import { statusPulseRef } from "../../lib/status-pulse";
-import { ThreadChip } from "../thread-detail/ThreadChip";
+import { PullRequestLinkChip } from "../pr-status/PullRequestLinkChip";
+import { ThreadChip, threadChipLabel } from "../thread-detail/ThreadChip";
 import { TodoSplitButton, type TodoSplitMenuEntry } from "../thread-todos/TodoSplitButton";
 
 const AUTO_DISMISS_MS = 9_000;
@@ -157,7 +160,17 @@ export type AppNoticeToastNotice = {
    * and shown in full in a tooltip.
    */
   fixedShape?: { factRows: number; texts?: readonly string[] };
+  /**
+   * The thread the notice is about, as a chip that opens it. `detail` is the
+   * chip's label until the thread's own title loads, so it is not shown too.
+   */
   threadLink?: ResolvedThreadLink;
+  /** The pull request the notice is about, as a chip beside the thread's. */
+  pullRequest?: PrSummary;
+  /**
+   * Replaces the copied text. Without it a copy carries the notice's text
+   * and the thread's and pull request's names and links.
+   */
   copyText?: string;
   tone?: "neutral" | "warning" | "success" | "error";
   status?: {
@@ -189,6 +202,7 @@ export function AppNoticeToast(props: {
   onSuppressSkillQuestionsWarning?: () => Promise<boolean>;
   onSuppressCodexWarning?: (id: string) => Promise<boolean>;
 }) {
+  const threadLinks = useThreadLinks();
   const [hovered, setHovered] = useState(false);
   const [keyboardFocused, setKeyboardFocused] = useState(false);
   const pointerInitiated = useRef(false);
@@ -307,19 +321,40 @@ export function AppNoticeToast(props: {
   }
 
   const navigation = props.navigation ?? props.notice.navigation;
-  const copyValue =
-    props.notice.copyText ??
-    [
-      props.notice.title,
-      props.notice.status?.label,
-      props.notice.message,
-      props.notice.detail,
-      ...(props.notice.facts ?? []).map(
+  const notice = props.notice;
+  const threadLink = notice.threadLink;
+  const openThread = props.onOpenThread;
+  const threadChip = threadLink && openThread ? { link: threadLink, onOpen: openThread } : undefined;
+  const pullRequest = notice.pullRequest;
+  // Read when copied: the thread chip may have loaded the thread's title
+  // since the notice arrived.
+  const copyValue = (): string => {
+    if (notice.copyText !== undefined) return notice.copyText;
+    const liveThread = threadLink ? threadLinks?.getSnapshot(threadLink) ?? threadLink : undefined;
+    const links = [
+      ...(liveThread ? [
+        `Thread: ${threadChipLabel(liveThread, notice.detail)}`,
+        `Thread URL: ${buildThreadUrl(liveThread)}`,
+      ] : []),
+      ...(pullRequest ? [
+        `PR: ${pullRequest.org}/${pullRequest.repo}#${pullRequest.number}${pullRequest.title ? ` ${pullRequest.title}` : ""}`,
+        `PR URL: ${pullRequest.url}`,
+      ] : []),
+    ];
+    const text = [
+      notice.title,
+      notice.status?.label,
+      notice.message,
+      // With a thread, `detail` is its chip's label, which the links name.
+      liveThread ? undefined : notice.detail,
+      ...(notice.facts ?? []).map(
         (fact) => `${fact.label}: ${fact.value}`,
       ),
     ]
       .filter(Boolean)
       .join("\n");
+    return links.length > 0 ? `${text}\n\n${links.join("\n")}` : text;
+  };
   const customActions = props.notice.actions ?? [];
   const hasFooterActions = customActions.length > 0
     || navigation?.dismissAll !== undefined;
@@ -408,7 +443,7 @@ export function AppNoticeToast(props: {
             aria-label="Copy notice"
             title="Copy notice"
             onClick={() => {
-              void copyTextAsCodeBlock(copyValue, props.desktopApi);
+              void copyTextAsCodeBlock(copyValue(), props.desktopApi);
             }}
           >
             <CopyIcon size={13} aria-hidden="true" />
@@ -449,17 +484,21 @@ export function AppNoticeToast(props: {
             <p className="app-notice-toast__message">{props.notice.messageContent ?? props.notice.message}</p>
           </>
         )}
-        {props.notice.threadLink && props.onOpenThread ? (
-          <div className="app-notice-toast__thread-link">
-            <ThreadChip
-              contextMenuClassName="app-notice-toast__thread-menu"
-              fallbackLabel={props.notice.detail}
-              link={props.notice.threadLink}
-              onOpen={props.onOpenThread}
-            />
-          </div>
-        ) : props.notice.detail ? (
+        {!threadChip && props.notice.detail ? (
           <p className="app-notice-toast__detail">{props.notice.detail}</p>
+        ) : null}
+        {threadChip || pullRequest ? (
+          <div className="app-notice-toast__thread-link">
+            {threadChip ? (
+              <ThreadChip
+                contextMenuClassName="app-notice-toast__thread-menu"
+                fallbackLabel={props.notice.detail}
+                link={threadChip.link}
+                onOpen={threadChip.onOpen}
+              />
+            ) : null}
+            {pullRequest ? <PullRequestLinkChip pr={pullRequest} /> : null}
+          </div>
         ) : null}
         {facts.length > 0 || fixedShape ? (
           <dl

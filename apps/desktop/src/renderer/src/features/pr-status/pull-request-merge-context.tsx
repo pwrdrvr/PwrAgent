@@ -96,7 +96,18 @@ export function PullRequestMergeProvider(props: {
   const { desktopApi, showNotice } = props;
   const merge = useCallback<PullRequestMergeService["merge"]>(async ({ thread, pr, method, rememberMethod, mergeOpenLayersBelow }) => {
     const label = `#${pr.number}`;
-    const context = `${pr.org}/${pr.repo}${pr.title ? ` · ${pr.title}` : ""}`;
+    // The toast names the thread and the PR as chips that open them; their
+    // titles come with the chips' hover cards and the copied notice.
+    const subjects = {
+      threadLink: {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        // The chip shows the thread's loaded title in place of its id.
+        title: thread.threadId,
+        ...(thread.federationTarget?.scope === "remote" ? { instanceId: thread.federationTarget.instanceId } : {}),
+      },
+      pullRequest: pr,
+    };
     try {
       if (!desktopApi?.mergeThreadPullRequest) throw new Error("Merging is not available in this window.");
       const result = await desktopApi.mergeThreadPullRequest({
@@ -109,7 +120,8 @@ export function PullRequestMergeProvider(props: {
         tone: "success",
         autoDismiss: true,
         title: result.summary,
-        message: context,
+        message: pr.title ?? `${pr.org}/${pr.repo}`,
+        ...subjects,
       });
       return true;
     } catch (error) {
@@ -119,7 +131,7 @@ export function PullRequestMergeProvider(props: {
         autoDismiss: false,
         title: `Could not merge ${label}`,
         message: ipcErrorMessage(error),
-        detail: context,
+        ...subjects,
       });
       return false;
     }

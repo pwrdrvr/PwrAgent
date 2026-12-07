@@ -29,6 +29,18 @@ type ThreadChipProps = {
   onOpen: (link: ResolvedThreadLink) => void;
 };
 
+/** The name a thread chip shows for `link`, which a copy of the chip's notice repeats. */
+export function threadChipLabel(
+  link: Pick<ResolvedThreadLink, "threadId" | "title" | "titleSource">,
+  fallbackLabel: string | undefined,
+): string {
+  const liveTitle = link.title.trim();
+  const fallback = fallbackLabel?.trim();
+  return link.titleSource === "fallback" && fallback
+    ? fallback
+    : liveTitle || fallback || link.threadId;
+}
+
 export function ThreadChip(props: ThreadChipProps) {
   const link = useLiveThreadLink(props.link);
   const threadLinks = useThreadLinks();
@@ -41,11 +53,7 @@ export function ThreadChip(props: ThreadChipProps) {
     className: "viewport-tooltip",
   });
 
-  const liveTitle = link.title.trim();
-  const fallbackLabel = props.fallbackLabel?.trim();
-  const label = link.titleSource === "fallback" && fallbackLabel
-    ? fallbackLabel
-    : liveTitle || fallbackLabel || link.threadId;
+  const label = threadChipLabel(link, props.fallbackLabel);
   const threadInfo = useThreadInfo(link);
   const card = <ThreadInfoCard info={threadInfo.info} label={label} link={link} />;
   const latestCardRef = useRef(card);
