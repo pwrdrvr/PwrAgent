@@ -71,7 +71,7 @@ import {
 } from "./placed-image-store";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
-import { TranscriptTime, TranscriptTuckedTime } from "./TranscriptTime";
+import { TranscriptTime } from "./TranscriptTime";
 import { codexBrowserCompletionActivity } from "./codex-browser-completion";
 import { SubAgentDetailsModal } from "./context-panels/SubAgentDetailsModal";
 import { RailStatusChip, type RailChipTone } from "./context-panels/RailStatusChip";
@@ -321,9 +321,14 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
       }
     : undefined;
 
-  // Your side of the transcript: rewind and copy float beside the bubble
-  // instead of sitting in its header.
+  // Your side of the transcript: time, rewind and copy sit in a row under the
+  // bubble instead of in its header.
   const onYourSide = props.message.role === "user" && !props.insideCombinedDelivery;
+  // An answer shows no label. Its copy and time sit in a row under its last
+  // line, clear of the controls a table, code block or quote keeps at its top
+  // corner.
+  const plainAnswer = props.message.role === "assistant" && !props.message.origin;
+  const segmentReveal = useSegmentReveal();
 
   if (origin?.systemReason === "stack-notice" && origin.stackNotice) {
     return <StackNoticeCard notice={origin.stackNotice} />;
@@ -762,7 +767,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           continuation: false,
           desktopApi: props.desktopApi,
           message: props.message,
-          roleHidden: props.message.role === "assistant" && !props.message.origin,
+          roleHidden: plainAnswer,
           sourceThreadLink,
           threadLinks,
           text: messageCopyText,
@@ -789,6 +794,13 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             />
           )}
         />
+        {plainAnswer
+          ? renderAnswerActions({
+              desktopApi: props.desktopApi,
+              message: props.message,
+              text: messageCopyText,
+            })
+          : null}
       </article>
     );
   }
@@ -803,25 +815,21 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           desktopApi: props.desktopApi,
           message: props.message,
           side: onYourSide ? "user" : undefined,
-          time: onYourSide && !props.message.origin && props.message.createdAt ? "tucked" : undefined,
           sourceThreadLink,
           threadLinks,
           text: messageCopyText,
         })}
-        {withTuckedTime(
-          onYourSide && !props.message.origin ? props.message.createdAt : undefined,
-          <div className="transcript-message__text transcript-question-replies">
-            {questionReplies.map((reply, index) => (
-              <div
-                className="transcript-question-replies__item"
-                key={`${reply.questionItemId}:${index}`}
-              >
-                <p className="transcript-question-replies__question">{reply.question}</p>
-                <p className="transcript-question-replies__answer">{reply.answer}</p>
-              </div>
-            ))}
-          </div>,
-        )}
+        <div className="transcript-message__text transcript-question-replies">
+          {questionReplies.map((reply, index) => (
+            <div
+              className="transcript-question-replies__item"
+              key={`${reply.questionItemId}:${index}`}
+            >
+              <p className="transcript-question-replies__question">{reply.question}</p>
+              <p className="transcript-question-replies__answer">{reply.answer}</p>
+            </div>
+          ))}
+        </div>
       </article>
     );
   }
@@ -835,14 +843,20 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           continuation: false,
           desktopApi: props.desktopApi,
           message: props.message,
-          roleHidden: props.message.role === "assistant" && !props.message.origin,
+          roleHidden: plainAnswer,
           side: onYourSide ? "user" : undefined,
-          time: onYourSide && !props.message.origin ? "controls" : undefined,
           rewind,
           sourceThreadLink,
           threadLinks,
           text: messageCopyText,
         })}
+        {plainAnswer
+          ? renderAnswerActions({
+              desktopApi: props.desktopApi,
+              message: props.message,
+              text: messageCopyText,
+            })
+          : null}
       </article>
     );
   }
@@ -882,7 +896,6 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
                 desktopApi: props.desktopApi,
                 message: props.message,
                 side: "user",
-                time: injected ? undefined : "controls",
                 rewind,
                 sourceThreadLink,
                 threadLinks,
@@ -930,50 +943,53 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               .filter(Boolean)
               .join(" ")}
             key={`${props.message.id}:${index}`}
+            {...(nonImageSegments.length > 1
+              ? segmentReveal(index, index === nonImageSegments.length - 1)
+              : undefined)}
           >
             {renderMessageHeader({
               continuation: index > 0,
               desktopApi: props.desktopApi,
               message: props.message,
               side: "user",
-              time: props.message.origin ? undefined : "tucked",
               rewind,
               sourceThreadLink,
               threadLinks,
               text: messageCopyText,
+              controlsHere: nonImageSegments.length === 1,
             })}
-            {withTuckedTime(
-              !props.message.origin && index === nonImageSegments.length - 1
-                ? props.message.createdAt
-                : undefined,
-              <div className="transcript-message__text">
-                {renderMessageSegment({
-                  segment,
-                  index,
-                  applications: props.applications,
+            <div className="transcript-message__text">
+              {renderMessageSegment({
+                segment,
+                index,
+                applications: props.applications,
+                desktopApi: props.desktopApi,
+                fileViewerContext: props.fileViewerContext,
+                imageAlign: "end",
+                imageParts,
+                onOpenImage: props.onOpenImage,
+                skills: props.skills,
+                threadLinkSource: props.threadLinkSource,
+              })}
+            </div>
+            {nonImageSegments.length > 1 && index === nonImageSegments.length - 1
+              ? renderOutsideControls({
                   desktopApi: props.desktopApi,
-                  fileViewerContext: props.fileViewerContext,
-                  imageAlign: "end",
-                  imageParts,
-                  onOpenImage: props.onOpenImage,
-                  skills: props.skills,
-                  threadLinkSource: props.threadLinkSource,
-                })}
-              </div>,
-            )}
+                  message: props.message,
+                  rewind,
+                  text: messageCopyText,
+                })
+              : null}
           </article>
         ))}
       </div>
     );
   }
 
-  // An answer shows no label. Its time and copy float in the gap under it on
-  // hover, clear of the controls a table, code block or quote keeps at its
-  // top corner.
-  const plainAnswer = props.message.role === "assistant" && !props.message.origin;
-  // A message you typed tucks its time into its last line.
-  const tuckedAt = onYourSide && !props.message.origin ? props.message.createdAt : undefined;
   const lastIndex = messageSegments.length - 1;
+  // A message on your side split around a wide table keeps its time, rewind
+  // and copy under its last segment, as an answer keeps its row.
+  const splitControls = onYourSide && lastIndex > 0;
 
   return (
     <>
@@ -1010,6 +1026,9 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               .filter(Boolean)
               .join(" ")}
             key={`${props.message.id}:${index}`}
+            {...((plainAnswer || onYourSide) && lastIndex > 0
+              ? segmentReveal(index, index === lastIndex)
+              : undefined)}
           >
             {renderMessageHeader({
               continuation: index > 0,
@@ -1021,9 +1040,24 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               sourceThreadLink,
               threadLinks,
               text: messageCopyText,
-              time: tuckedAt ? "tucked" : undefined,
+              controlsHere: !splitControls,
             })}
-            {withTuckedTime(index === lastIndex ? tuckedAt : undefined, text)}
+            {text}
+            {index === lastIndex && splitControls
+              ? renderOutsideControls({
+                  desktopApi: props.desktopApi,
+                  message: props.message,
+                  rewind,
+                  text: messageCopyText,
+                })
+              : null}
+            {index === lastIndex && plainAnswer
+              ? renderAnswerActions({
+                  desktopApi: props.desktopApi,
+                  message: props.message,
+                  text: messageCopyText,
+                })
+              : null}
           </article>
         );
       })}
@@ -1032,6 +1066,58 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
 }
 
 TranscriptMessage.displayName = "TranscriptMessage";
+
+/**
+ * A message split around a wide table draws one article per segment, and
+ * only the last carries the action row (an answer's copy and time, or your
+ * time, rewind and copy). While any segment is hovered or focused, the last
+ * one gets `data-segment-active`, so the row shows from every segment, in
+ * the main list and inside a work group alike. It is a DOM attribute rather
+ * than state: hovering must not re-render the message's Markdown. A segment
+ * that unmounts while hovered sends no leave, so its ref callback clears it.
+ */
+function useSegmentReveal() {
+  const lastSegment = useRef<HTMLElement | null>(null);
+  const active = useRef(new Set<string>());
+  return useMemo(() => {
+    const sync = () => {
+      const last = lastSegment.current;
+      if (!last) return;
+      if (active.current.size > 0) {
+        last.dataset.segmentActive = "true";
+      } else {
+        delete last.dataset.segmentActive;
+      }
+    };
+    const set = (key: string, on: boolean) => {
+      if (on) active.current.add(key);
+      else active.current.delete(key);
+      sync();
+    };
+    return (index: number, isLast: boolean) => ({
+      ref: (element: HTMLElement | null) => {
+        if (isLast) {
+          if (!element) delete lastSegment.current?.dataset.segmentActive;
+          lastSegment.current = element;
+        }
+        if (!element) {
+          active.current.delete(`hover:${index}`);
+          active.current.delete(`focus:${index}`);
+        }
+        sync();
+      },
+      onPointerEnter: () => set(`hover:${index}`, true),
+      onPointerLeave: () => set(`hover:${index}`, false),
+      onFocus: () => set(`focus:${index}`, true),
+      onBlur: (event: FocusEvent<HTMLElement>) => {
+        const next = event.relatedTarget;
+        if (!(next instanceof Node && event.currentTarget.contains(next))) {
+          set(`focus:${index}`, false);
+        }
+      },
+    });
+  }, []);
+}
 
 export type MessagePartSegment =
   | { type: "linear"; layout: LinearPasteLayout }
@@ -1450,32 +1536,41 @@ function renderMessageHeader(params: {
   message: AppServerThreadMessageEntry;
   label?: string;
   rewind?: MessageRewindControl;
-  /** Keeps the label for screen readers only; time and copy float on hover. */
+  /**
+   * Keeps the label for screen readers only and draws no header; the caller
+   * puts copy and time in the row under the answer (renderAnswerActions).
+   */
   roleHidden?: boolean;
   /**
    * "user": the message sits on your side of the transcript. Rewind and copy
-   * leave the header and float beside the bubble on hover, so they never set
-   * the header's height or alignment.
+   * leave the header for a row under the bubble, shown on hover, so they
+   * never set the header's height or alignment.
    */
   side?: "user";
   sourceThreadLink?: ResolvedThreadLink;
   threadLinks: ReturnType<typeof useThreadLinks>;
   /** Thread chip label before the link resolves; defaults to the source thread title. */
   threadTitle?: string;
-  text: string;
   /**
-   * Where the time goes on your side: at the end of the header (default),
-   * tucked into the text's last line by the caller, or with the floating
-   * controls when there is no text to tuck it into.
+   * Your side only: false when the caller puts rewind and copy under a
+   * later segment of the same message.
    */
-  time?: "header" | "tucked" | "controls";
+  controlsHere?: boolean;
+  text: string;
 }): ReactNode {
   // A split-off table segment has no header of its own: its table carries
   // Copy, Pin, and Expand in the toolbar above it.
   if (params.continuation) {
     return null;
   }
-  const outsideControls = params.side === "user"
+  if (params.roleHidden) {
+    return (
+      <span className="transcript-message__role transcript-message__role--hidden">
+        {params.label ?? labelForMessage(params.message)}
+      </span>
+    );
+  }
+  const outsideControls = params.side === "user" && params.controlsHere !== false
     ? renderOutsideControls(params)
     : null;
   // A message you typed here needs no label: the bubble says it is yours.
@@ -1533,11 +1628,7 @@ function renderMessageHeader(params: {
             {roleLabel}
           </span>
         ) : (
-          <span
-            className={params.roleHidden
-              ? "transcript-message__role transcript-message__role--hidden"
-              : "transcript-message__role"}
-          >
+          <span className="transcript-message__role">
             {roleLabel}
           </span>
         )}
@@ -1564,7 +1655,7 @@ function renderMessageHeader(params: {
       </span>
       <span className="transcript-message__header-actions">
         {params.side === "user" ? null : renderMessageButtons(params)}
-        {params.message.createdAt && (params.time ?? "header") === "header" ? (
+        {params.message.createdAt && params.side !== "user" ? (
           <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
         ) : null}
       </span>
@@ -1575,13 +1666,6 @@ function renderMessageHeader(params: {
 
 function sameMinute(left: number, right: number | undefined): boolean {
   return right !== undefined && Math.floor(left / 60_000) === Math.floor(right / 60_000);
-}
-
-/** Wraps a message's text so its time sits in the last line, when it has one. */
-function withTuckedTime(timestamp: number | undefined, text: ReactNode): ReactNode {
-  return timestamp
-    ? <TranscriptTuckedTime timestamp={timestamp}>{text}</TranscriptTuckedTime>
-    : text;
 }
 
 /** Rewind and copy, in the order the header has always shown them. */
@@ -1608,27 +1692,48 @@ function renderMessageButtons(params: {
 }
 
 /**
- * Rewind and copy for a message on your side, floating in the empty space
- * beside its bubble. They show on hover or focus and take no height. A
- * message with no text to tuck its time into shows the time here too.
+ * Copy and time for an answer, in a row under its last line. While the end
+ * of a long answer is out of view, the row pins to the bottom of the
+ * transcript, so you can copy the answer from wherever you are reading it.
+ */
+function renderAnswerActions(params: {
+  desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
+  message: AppServerThreadMessageEntry;
+  text: string;
+}): ReactNode {
+  if (!params.text && !params.message.createdAt) {
+    return null;
+  }
+  return (
+    <div className="transcript-message__answer-actions">
+      {renderMessageButtons(params)}
+      {params.message.createdAt ? (
+        <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Time, rewind and copy for a message on your side, in a row under its
+ * bubble at the bubble's end edge, as in bb and t3code. The whole row shows
+ * on hover or focus (always on touch), like an answer's row.
  */
 function renderOutsideControls(params: {
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
   message: AppServerThreadMessageEntry;
   rewind?: MessageRewindControl;
   text: string;
-  time?: "header" | "tucked" | "controls";
 }): ReactNode {
-  const time = params.time === "controls" && params.message.createdAt
-    ? <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
-    : null;
-  if (!params.rewind && !params.text && !time) {
+  if (!params.rewind && !params.text && !params.message.createdAt) {
     return null;
   }
   return (
     <span className="transcript-message__controls">
+      {params.message.createdAt ? (
+        <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
+      ) : null}
       {renderMessageButtons(params)}
-      {time}
     </span>
   );
 }

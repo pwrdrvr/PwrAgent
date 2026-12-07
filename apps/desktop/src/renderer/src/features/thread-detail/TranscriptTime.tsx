@@ -1,4 +1,4 @@
-import { useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 import { readLocalDay, subscribeToLocalDay } from "../../lib/transcript-day-clock";
 import { formatTranscriptTime, formatTranscriptTimeTooltip } from "../../lib/transcript-time";
 
@@ -23,30 +23,5 @@ export function TranscriptTime(props: { className: string; timestamp: number }):
     >
       {label}
     </time>
-  );
-}
-
-/**
- * Tucks a message's time into the last line of its text, as Messages and
- * WhatsApp do. The last paragraph ends with an invisible copy of the label
- * (`--transcript-tucked-time`), which reserves its width on that line; the
- * real time sits over that space at the bottom right. When the last line has
- * no room, the reserved space wraps to a line of its own, and so does the
- * time. The label stays out of the text, so copying or finding text never
- * includes it.
- */
-export function TranscriptTuckedTime(props: { children: ReactNode; timestamp: number }): ReactNode {
-  const label = useTranscriptTimeLabel(props.timestamp);
-  return (
-    <div
-      className="transcript-message__tuck"
-      style={{ "--transcript-tucked-time": JSON.stringify(label) } as CSSProperties}
-    >
-      {props.children}
-      <TranscriptTime
-        className="transcript-message__time transcript-message__time--tucked"
-        timestamp={props.timestamp}
-      />
-    </div>
   );
 }

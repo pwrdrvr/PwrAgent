@@ -34857,30 +34857,64 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 /* An answer spends no line on an "Assistant" label (bb, orca, t3code and
-   Claude all leave it out). Its time and copy float in the gap under it and
-   show on hover or keyboard focus, clear of the controls a table, code block
-   or quote keeps at its top corner. */
-.transcript-message--quiet-header {
-  position: relative;
-}
-
-.transcript-message--quiet-header > .transcript-message__header {
-  position: absolute;
-  top: calc(100% + 2px);
-  inset-inline-end: 0;
-  z-index: 1;
-  padding-inline-start: 8px;
-  background: color-mix(in srgb, var(--bg-app) 92%, transparent);
-  opacity: 0;
-}
-
-.transcript-message--quiet-header:hover > .transcript-message__header,
-.transcript-message--quiet-header:focus-within > .transcript-message__header {
-  opacity: 1;
-}
-
+   Claude all leave it out), so its text starts at the top. */
 .transcript-message--quiet-header > .transcript-message__text {
   margin-top: 0;
+}
+
+/* An answer's copy and time sit in a slim row under its last line, at its
+   start edge, as in bb, t3code and Claude, and show on hover or keyboard
+   focus. The row takes 14px: its 20px plus 2px above it, less the answer's
+   4px bottom padding, which it replaces, and 4px of the gap below, which the
+   answer gives back with its margin. The row stays inside the answer's
+   content box: Chromium keeps a sticky box there, so a row hanging out of
+   it is pulled back up over the last line.
+
+   While the answer's end is below the view, the row pins near the
+   transcript's bottom edge, over the text, so copy stays in reach while you
+   read; its backing keeps the icons legible there. Like the other pinned
+   rows it rides above the fades (2) and below the scroll-to-bottom button
+   (7). Chromium counts a sticky inset from the scroller's content box,
+   inside its 10px bottom padding, and a last answer resting at the end
+   reaches 4px into that padding (its -4px margin). A -4px inset leaves that
+   answer's row where it is instead of lifting it over its own last line,
+   and pins a row 6px above the visible edge.
+
+   It pins only while it shows. Hidden, it stays static at the answer's end:
+   a pinned row at opacity 0 still took the pointer over the text beneath
+   it, and on touch, where it always shows, it would cover that text for
+   good. An answer split around a wide table keeps the row under its last
+   segment, and hovering or focusing any segment shows it: the segments mark
+   the last one `data-segment-active` (useAnswerSegmentReveal), in the main
+   list and inside a work group alike. */
+.transcript-message:has(> .transcript-message__answer-actions) {
+  padding-bottom: 0;
+  margin-bottom: -4px;
+}
+
+.transcript-message__answer-actions {
+  position: static;
+  bottom: -4px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  height: 20px;
+  margin-top: 2px;
+  padding-inline-end: 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg-app) 92%, transparent);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.transcript-message:hover > .transcript-message__answer-actions,
+.transcript-message:focus-within > .transcript-message__answer-actions,
+.transcript-message[data-segment-active] > .transcript-message__answer-actions,
+.transcript-message__answer-actions:has(> [data-copied="true"]) {
+  position: sticky;
+  opacity: 1;
 }
 
 .transcript-message__role--hidden {
@@ -34894,18 +34928,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 /* Without hover the header stays in the flow, so its controls are reachable. */
 @media (hover: none) {
-  .transcript-message--quiet-header > .transcript-message__header {
-    position: static;
-    justify-content: flex-end;
-    padding-inline-start: 0;
-    background: transparent;
-    opacity: 1;
-  }
-
-  .transcript-message--quiet-header > .transcript-message__text {
-    margin-top: 4px;
-  }
-
+  .transcript-message__answer-actions,
   .transcript-message__controls > .transcript-message__time {
     opacity: 1;
   }
@@ -35028,74 +35051,59 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   align-items: flex-start;
 }
 
-/* Your side of the transcript: rewind and copy float in the empty space
-   beside the bubble, show on hover or focus, and take no height. Near the
-   top of a tall bubble; centered on a one-line one. */
+/* Your side of the transcript: time, rewind and copy sit in a slim row under
+   the bubble, at its end edge, as in bb and t3code, and show on hover or
+   focus. The bubble is the article, so the row hangs below it and the bubble
+   reserves 14px for it: the row's 20px plus 2px above it, less the 8px gap
+   to the next entry. Nothing the row shows ever covers that entry. */
 .transcript-message--user,
 .transcript-message--injected,
 .transcript-message--user-media-only {
   position: relative;
 }
 
-.transcript-message__controls {
-  position: absolute;
-  top: min(calc(50% - 13px), 9px);
-  inset-inline-end: calc(100% + 6px);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.transcript-message:has(> .transcript-message__controls) {
+  margin-bottom: 14px;
 }
 
+/* The row's box starts at the bubble's border edge and pads its buttons 2px
+   down, so the pointer never crosses a gap that belongs to neither the
+   bubble nor the row on its way to Copy: either one keeps the bubble
+   hovered. */
+.transcript-message__controls {
+  position: absolute;
+  top: calc(100% + 1px);
+  inset-inline-end: 0;
+  display: inline-flex;
+  align-items: center;
+  /* 20px targets 26px apart clear WCAG 2.5.8's 24px spacing. */
+  gap: 6px;
+  padding-top: 2px;
+}
+
+/* Ghost buttons, as in bb and t3code: no frame until you point at one. */
+.transcript-message__controls > .transcript-copy-button,
+.transcript-message__answer-actions > .transcript-copy-button {
+  width: 20px;
+  height: 20px;
+  border-color: transparent;
+  background: transparent;
+}
+
+/* The time leads the row and shows with the buttons, on hover or focus (and
+   always on touch), as an answer's row does. */
 .transcript-message__controls > .transcript-message__time {
-  order: -1;
-  padding-inline-end: 2px;
   opacity: 0;
 }
 
 .transcript-message:hover > .transcript-message__controls > .transcript-message__time,
-.transcript-message:focus-within > .transcript-message__controls > .transcript-message__time {
+.transcript-message:focus-within > .transcript-message__controls > .transcript-message__time,
+.transcript-message[data-segment-active] > .transcript-message__controls > .transcript-message__time {
   opacity: 1;
-}
-
-/* A message you typed tucks its time into its last line (see
-   TranscriptTuckedTime). The last paragraph ends with an invisible copy of
-   the label that reserves its width; the real time sits over that space. A
-   message that ends in something else (a list, code, a table) gives the
-   time a line of its own. */
-.transcript-message__tuck {
-  position: relative;
-}
-
-.transcript-message__tuck .thread-markdown > p:last-child::after {
-  content: var(--transcript-tucked-time);
-  display: inline-block;
-  padding-inline-start: 12px;
-  visibility: hidden;
-  font-size: 12px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.transcript-message__tuck:not(:has(.thread-markdown > p:last-child)) {
-  padding-bottom: 16px;
-}
-
-.transcript-message__time--tucked {
-  position: absolute;
-  inset-inline-end: 0;
-  bottom: calc((var(--transcript-text-size) * 1.6 - 14.4px) / 2);
-  line-height: 1.2;
-}
-
-.transcript-message__tuck:not(:has(.thread-markdown > p:last-child)) > .transcript-message__time--tucked {
-  bottom: 0;
 }
 
 /* A message you typed has no visible header, so its text starts at the
    bubble's padding. */
-.transcript-message__tuck > .transcript-message__text,
 .transcript-message > .transcript-message__role--hidden ~ .transcript-message__text {
   margin-top: 0;
 }
@@ -35323,6 +35331,7 @@ a.transcript-message__messaging-origin:focus-visible {
 
 .transcript-message:hover .transcript-copy-button--message,
 .transcript-message:focus-within .transcript-copy-button--message,
+.transcript-message[data-segment-active] > .transcript-message__controls > .transcript-copy-button--message,
 .transcript-copy-button--message[data-copied="true"],
 .transcript-rewind-button[aria-expanded="true"] {
   opacity: 1;
