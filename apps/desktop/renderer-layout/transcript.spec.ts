@@ -1859,3 +1859,164 @@ for (const useWindow of [false, true]) {
     await expect(lastRow.getByRole("button", { name: "Copy message" })).toHaveCSS("opacity", "1");
   });
 }
+
+// Your prompt, then the open "Working" group of the turn it started. The
+// group's header is sticky and carries an opaque surface; at rest that
+// surface reached 4px up and painted over the foot of your row's buttons
+// (and their focus ring), which hang to the very top of the next entry.
+async function largestPixelDifference(page: Page, left: Buffer, right: Buffer): Promise<number> {
+  return page.evaluate(async (sources) => {
+    const pixels = await Promise.all(sources.map(async (source) => {
+      const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${source}`)).blob());
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const context = canvas.getContext("2d")!;
+      context.drawImage(bitmap, 0, 0);
+      return context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    }));
+    let largest = 0;
+    for (let index = 0; index < pixels[0]!.length; index += 1) {
+      largest = Math.max(largest, Math.abs(pixels[0]![index]! - pixels[1]![index]!));
+    }
+    return largest;
+  }, [left.toString("base64"), right.toString("base64")]);
+}
+
+// The buttons ease their colors in over 120ms; read them once that ends.
+async function settled(button: Locator) {
+  await expect.poll(() => button.evaluate((element) => element.getAnimations().length)).toBe(0);
+}
+
+async function renderPromptBeforeWork(page: Page, useWindow: boolean) {
+  await page.evaluate((useWindow) => {
+    const turn = { id: "turn-live", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "ask", role: "user", text: "Make a PR", turn, createdAt: 1_000 },
+      { type: "message", id: "note", role: "assistant", phase: "commentary", text: "I'll verify the branch first.", turn, createdAt: 2_000 },
+      { type: "activity", id: "cmds", turn, summary: "Ran 3 commands", status: "completed", details: [] },
+    ], {
+      height: 560,
+      activeTurnId: "turn-live",
+      activeTurnStartedAt: 1_000,
+      rewind: { messageIds: ["ask"], disabledReason: "Wait for the active turn to finish before rewinding" },
+      useWindow,
+    });
+  }, useWindow);
+  await expect(page.locator(".transcript-work-phase-group[data-expanded='true']")).toHaveCount(1);
+  return page.locator('[data-entry-id="ask"] article.transcript-message--user');
+}
+
+for (const useWindow of [false, true]) {
+  test(`nothing in the next entry paints over your row's buttons${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    const bubble = await renderPromptBeforeWork(page, useWindow);
+    const row = bubble.locator(":scope > .transcript-message__controls");
+    const next = page.locator(".transcript-work-phase-group");
+    // The oracle: the row's pixels are the same with the next entry hidden.
+    // `visibility` keeps layout, so only what the entry paints can differ.
+    const unchangedWithoutNext = async (button: Locator, state: string) => {
+      await settled(button);
+      const box = (await button.boundingBox())!;
+      // The button's own box, where its frame and (inset) focus ring draw;
+      // past it, the next entry's own top edge is fair game.
+      const clip = { x: box.x, y: box.y, width: box.width, height: box.height };
+      const shown = await page.screenshot({ clip, animations: "disabled" });
+      await next.evaluate((element) => { element.style.visibility = "hidden"; });
+      const hidden = await page.screenshot({ clip, animations: "disabled" });
+      await next.evaluate((element) => { element.style.visibility = ""; });
+      // Rasterizing the SVG icon twice can differ by a level or two; a
+      // surface painted over the frame or ring differs by tens.
+      expect(await largestPixelDifference(page, shown, hidden), `${state}: the next entry paints over it`)
+        .toBeLessThanOrEqual(4);
+    };
+    const copy = row.getByRole("button", { name: "Copy message" });
+    const rewind = row.locator(".transcript-rewind-button");
+    await bubble.hover();
+    await copy.hover();
+    await expect(copy).toHaveCSS("opacity", "1");
+    await unchangedWithoutNext(copy, "hovered Copy");
+    await rewind.hover();
+    await unchangedWithoutNext(rewind, "hovered Rewind");
+    await page.mouse.move(1_500, 1_500);
+    await copy.focus();
+    await expect(copy).toHaveAttribute("data-focus-origin", "keyboard");
+    await unchangedWithoutNext(copy, "focused Copy");
+    // The ring itself stays above the next entry, which paints over it.
+    const ringReach = await copy.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
+    });
+    const copyBox = (await copy.boundingBox())!;
+    const nextTop = (await next.boundingBox())!.y;
+    expect(copyBox.y + copyBox.height + ringReach, "the focus ring ends above the next entry").toBeLessThanOrEqual(nextTop + 0.5);
+  });
+}
+
+// The same reach from an open activity row's pinned header, the other
+// sticky surface that can follow your prompt directly.
+test("an open activity under your prompt does not paint over your row's Copy", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "ask", role: "user", text: "Check the build", createdAt: 1_000 },
+      {
+        type: "activity",
+        id: "build",
+        summary: "Ran the build",
+        status: "completed",
+        details: [{ kind: "command", id: "build-command", label: "pnpm build" }],
+      },
+    ], { height: 560, rewind: { messageIds: ["ask"] } });
+  });
+  const activity = page.locator('[data-entry-id="build"] .transcript-activity').first();
+  await activity.locator(".transcript-activity__toggle").first().click();
+  await expect(activity).toHaveAttribute("data-expanded", "true");
+  const bubble = page.locator('[data-entry-id="ask"] article.transcript-message--user');
+  const copy = bubble.locator(":scope > .transcript-message__controls").getByRole("button", { name: "Copy message" });
+  const activityBox = (await activity.boundingBox())!;
+  await bubble.hover();
+  await copy.hover();
+  await settled(copy);
+  const box = (await copy.boundingBox())!;
+  expect(activityBox.y - (box.y + box.height), "the activity starts right under the row").toBeLessThan(4);
+  const clip = { x: box.x, y: box.y, width: box.width, height: box.height };
+  const shown = await page.screenshot({ clip, animations: "disabled" });
+  await activity.evaluate((element) => { element.style.visibility = "hidden"; });
+  const hidden = await page.screenshot({ clip, animations: "disabled" });
+  expect(await largestPixelDifference(page, shown, hidden), "the activity paints over Copy").toBeLessThanOrEqual(4);
+});
+
+// Rewind waits for the running turn. It stays a ghost beside Copy at rest,
+// and the pointer still finds it, so its reason (the title) has somewhere to
+// come from; the accent is Copy's, for a control that will act. Before, it
+// sat framed at rest and nothing changed under the pointer.
+test("an unavailable rewind is a ghost at rest and answers the pointer without the accent", async ({ page }) => {
+  await open(page);
+  const bubble = await renderPromptBeforeWork(page, false);
+  const row = bubble.locator(":scope > .transcript-message__controls");
+  const copy = row.getByRole("button", { name: "Copy message" });
+  const rewind = row.locator(".transcript-rewind-button");
+  await expect(rewind).toHaveAttribute("aria-disabled", "true");
+  await expect(rewind).toHaveAttribute("title", "Wait for the active turn to finish before rewinding");
+  const look = (locator: Locator) => locator.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { border: style.borderTopColor, background: style.backgroundColor, color: style.color };
+  });
+  await bubble.hover();
+  await settled(copy);
+  await settled(rewind);
+  const copyAtRest = await look(copy);
+  const rewindAtRest = await look(rewind);
+  expect(rewindAtRest.border, "frameless like Copy").toBe(copyAtRest.border);
+  expect(rewindAtRest.background, "frameless like Copy").toBe(copyAtRest.background);
+  expect(rewindAtRest.color, "dimmer than an available control").not.toBe(copyAtRest.color);
+
+  await rewind.hover();
+  await settled(rewind);
+  const rewindHovered = await look(rewind);
+  expect(rewindHovered.border, "a frame under the pointer").not.toBe(rewindAtRest.border);
+  await copy.hover();
+  await settled(copy);
+  const copyHovered = await look(copy);
+  expect(rewindHovered.border, "not Copy's accent").not.toBe(copyHovered.border);
+  expect(rewindHovered.color, "not Copy's accent").not.toBe(copyHovered.color);
+});

@@ -25,6 +25,37 @@ export function formatWebSearchLabel(inProgress: boolean): string {
   return inProgress ? "Searching Web" : "Searched Web";
 }
 
+export function describeWebSearchAction(
+  raw: unknown, fallbackQuery: string | undefined, inProgress: boolean,
+): { label: string; subject?: string; pageOpen?: boolean } {
+  const action = raw && typeof raw === "object" ? raw as Record<string, unknown> : undefined;
+  const text = (value: unknown) => typeof value === "string" ? value.trim() || undefined : undefined;
+  const url = text(action?.url);
+  if (action?.type === "openPage") {
+    return { label: inProgress ? "Opening page" : "Opened page", subject: url ?? fallbackQuery, pageOpen: true };
+  }
+  if (action?.type === "findInPage") {
+    const pattern = text(action.pattern);
+    return {
+      label: inProgress ? "Searching page" : "Searched page",
+      subject: [pattern, url].filter(Boolean).join(" in ") || fallbackQuery,
+    };
+  }
+  const queries = new Set<string>();
+  if (action?.type === "search") {
+    if (Array.isArray(action.queries)) {
+      for (const value of action.queries) {
+        const query = text(value);
+        if (query) queries.add(query);
+      }
+    }
+    const query = text(action.query);
+    if (query) queries.add(query);
+    if (fallbackQuery) queries.add(fallbackQuery);
+  }
+  return { label: formatWebSearchLabel(inProgress), subject: [...queries].join(", ") || fallbackQuery };
+}
+
 export type ExplorationCounts = {
   /** Distinct files read. Reading one file twice is one file. */
   files?: number;

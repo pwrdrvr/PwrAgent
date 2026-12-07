@@ -205,6 +205,175 @@ async function flushReactUpdates(): Promise<void> {
 }
 
 describe("useThreadSessionState", () => {
+  it("projects a live 0.174 image, hook revision boundary and cited reply", async () => {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const readThread = vi.fn().mockResolvedValue(readThreadResponse({ entries: [], hasPreviousPage: false }));
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread,
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const memoryCitation = { entries: [{ path: "MEMORY.md", lineStart: 1, lineEnd: 2, note: "Decision" }], threadIds: ["prior"] };
+    const items = [
+      { id: "image", type: "userMessage", content: [{ type: "image", fileId: "file-A" }] },
+      { id: "draft", type: "agentMessage", text: "Draft" },
+      { id: "hook", type: "hookPrompt", fragments: [{ text: "Revise", hookRunId: "run-A" }] },
+      { id: "revision", type: "agentMessage", text: "Revised", memoryCitation },
+    ];
+    act(() => {
+      for (const [i, item] of items.entries()) {
+        const params = { threadId: "thread-1", turnId: "turn-1", item: { ...item, startedAtMs: 1000 + i * 10 } };
+        emit({ backend: "codex", notification: { method: "item/started", params } });
+        const completed = { ...params, completedAtMs: 1004 + i * 10 };
+        emit({ backend: "codex", notification: { method: "item/completed", params: completed } });
+        emit({ backend: "codex", notification: { method: "item/completed", params: completed } });
+      }
+    });
+    await flushReactUpdates();
+    expect(result.current.entries).toMatchObject([
+      { id: "image", role: "user", createdAt: 1000, parts: [{ type: "image", unavailableReason: expect.stringContaining("file-A") }] },
+      { id: "draft", role: "assistant", createdAt: 1010 },
+      { id: "hook", type: "activity", createdAt: 1020, details: [{ hookRunId: "run-A", markdown: "Revise" }] },
+      { id: "revision", role: "assistant", createdAt: 1030, completedAtMs: 1034, memoryCitation },
+    ]);
+
+    // An older snapshot of the same items can omit lifecycle and citation
+    // fields. Its known start is authoritative when both copies have one.
+    const entries = result.current.entries.map((entry): AppServerThreadEntry => {
+      if (entry.type === "message" && entry.id === "revision") {
+        return { type: "message", id: entry.id, role: entry.role, text: entry.text, turn: entry.turn,
+          createdAt: 1034, completedAtMs: 1034 };
+      }
+      if (entry.type === "message" && entry.id === "draft") {
+        return { ...entry, createdAt: 1009, startedAtMs: 1009 };
+      }
+      return entry;
+    });
+    readThread.mockResolvedValue(readThreadResponse({ entries, hasPreviousPage: false }));
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.entries.find((entry) => entry.id === "draft")).toMatchObject({ createdAt: 1009 });
+    expect(result.current.response?.replay.messages.at(-1)).toMatchObject({
+      id: "revision", createdAt: 1030, startedAtMs: 1030, completedAtMs: 1034, memoryCitation,
+    });
+  });
+
+  it("renders a revision hook and the following live tool as separate entries", async () => {
+    const { buildTranscriptRenderItems } = await import("../../features/thread-detail/transcript-render-items");
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(readThreadResponse({ entries: [], hasPreviousPage: false })),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const ids = { threadId: "thread-1", turnId: "turn-1" };
+    act(() => {
+      for (const item of [
+        { id: "hook", type: "hookPrompt", fragments: [{ text: "Revise", hookRunId: "run-A" }] },
+        { id: "search", type: "webSearch", query: "codex" },
+      ]) {
+        emit({ backend: "codex", notification: { method: "item/completed", params: { ...ids, item } } });
+      }
+    });
+    const rows = buildTranscriptRenderItems({ entries: result.current.entries, backend: "codex" });
+    const entries = rows.flatMap((row) => row.type === "entry" ? [row.entry] : row.type === "workPhaseGroup" ? row.entries : []);
+    expect(entries).toMatchObject([
+      { id: "hook", summary: "Hook prompt", details: [{ hookRunId: "run-A" }] },
+      { type: "activity", details: [{ id: "search" }] },
+    ]);
+  });
+
+  it("clears the previous completion when a hydrated group gains a running tool", async () => {
+    const first: AppServerThreadActivityEntry = {
+      id: "activity-first", type: "activity", summary: "Ran 1 command", status: "completed",
+      turn: { id: "t", status: "in_progress" }, startedAtMs: 10, completedAtMs: 20,
+      details: [{ id: "first", kind: "command", label: "First", status: "completed", startedAtMs: 10, completedAtMs: 20 }],
+    };
+    const next: AppServerThreadActivityEntry = {
+      ...first, status: "in_progress", completedAtMs: undefined,
+      details: [{ id: "first", kind: "command", label: "First", status: "completed" }, { id: "second", kind: "command", label: "Second", status: "in_progress", startedAtMs: 30 }],
+    };
+    const readThread = vi.fn().mockResolvedValueOnce(readThreadResponse({ entries: [first], hasPreviousPage: false }))
+      .mockResolvedValue(readThreadResponse({ entries: [next], hasPreviousPage: false }));
+    const { result } = renderHook(() => useThreadSessionState({ desktopApi: { readThread },
+      thread: buildThread({ id: "thread-1", updatedAt: 1000 }),
+    }));
+    await waitForThreadHydration(result);
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.entries[0]).toMatchObject({ status: "in_progress", startedAtMs: 10, completedAtMs: undefined,
+      details: [{ id: "first", startedAtMs: 10, completedAtMs: 20 }, { id: "second", startedAtMs: 30 }],
+    });
+  });
+
+  it.each(["in_progress", "failed"] as const)("streams output into a %s group after hydration", async (status) => {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const group: AppServerThreadActivityEntry = {
+      type: "activity", id: "activity-first", summary: "Ran 2 commands", status, startedAtMs: 10,
+      turn: { id: "turn-1", status: "in_progress" },
+      details: [
+        { kind: "command", id: "first", label: "First", startedAtMs: 10, completedAtMs: 20,
+          status: status === "failed" ? "failed" : "completed" },
+        { kind: "command", id: "second-1", label: "Second", status: "in_progress",
+          startedAtMs: 15, command: { displayCommand: "second" } },
+      ],
+    };
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(readThreadResponse({ entries: [group], hasPreviousPage: false })),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const ids = { threadId: "thread-1", turnId: "turn-1" };
+    act(() => emit({ backend: "codex", notification: { method: "item/commandExecution/outputDelta",
+      params: { ...ids, itemId: "second", delta: "streamed" },
+    } }));
+    const activity = () => result.current.entries.find((entry) => entry.id === group.id);
+    await waitFor(() => expect(activity()).toMatchObject({ details: [{ id: "first" }, { command: { output: "streamed" } }] }));
+    act(() => emit({ backend: "codex", notification: { method: "item/completed", params: {
+      ...ids, completedAtMs: 30, item: { id: "second", type: "commandExecution", command: "second", status: "completed" },
+    } } }));
+    expect(activity()).toMatchObject({ startedAtMs: 10, completedAtMs: 30, details: [
+      { id: "first" }, { id: "second-1", startedAtMs: 15, completedAtMs: 30 },
+    ] });
+  });
+
+  it.each([true, false])("matches group times at every live edge (overlapping tools: %s)", async (overlap) => {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(readThreadResponse({ entries: [], hasPreviousPage: false })),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const running = new Set<string>();
+    const edges = overlap ? ["+A", "+B", "-B", "-A"] : ["+A", "-A", "+B", "-B"];
+    for (const [index, edge] of edges.entries()) {
+      const start = edge.startsWith("+");
+      const id = edge.slice(1);
+      const at = 1000 + index;
+      if (start) running.add(id);
+      else running.delete(id);
+      const item = { id, type: "webSearch", query: id, ...(start ? { startedAtMs: at } : { completedAtMs: at }) };
+      act(() => emit({ backend: "codex", notification: {
+        method: start ? "item/started" : "item/completed",
+        params: { threadId: "thread-1", turnId: "turn-1", item },
+      } }));
+      const group = result.current.entries[0];
+      expect.soft(group?.type === "activity" && [group.status, group.startedAtMs, group.completedAtMs], edge).toEqual([
+        running.size ? "in_progress" : "completed", 1000, running.size ? undefined : at,
+      ]);
+    }
+  });
+
   it("keeps a completed native image view completed when its turn settles", async () => {
     let emit: (event: AgentEvent) => void = () => undefined;
     const desktopApi: DesktopApi = {
