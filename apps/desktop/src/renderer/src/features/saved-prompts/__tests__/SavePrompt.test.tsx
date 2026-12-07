@@ -73,6 +73,21 @@ describe("Save as prompt", () => {
     expect(saveSavedPrompt).toHaveBeenCalledWith(expect.objectContaining({ id: existing.id, name: "hunt" }));
   });
 
+  it("replaces a hand-edited prompt whose project path ends in a separator", async () => {
+    const existing: SavedPrompt = {
+      id: "personal:/prompts/hunt.md",
+      name: "hunt",
+      body: "old",
+      source: "personal",
+      projectPath: "/repo/",
+      filePath: "/prompts/hunt.md",
+    };
+    renderHost([existing]);
+    await openDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "hunt" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Replace prompt" })).toBeInTheDocument());
+  });
+
   it("offers only All projects for a thread without a project", async () => {
     const { saveSavedPrompt } = renderHost([], false);
     await openDialog();

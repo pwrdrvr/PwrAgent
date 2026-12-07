@@ -212,6 +212,12 @@ export function serializeSavedPromptFile(prompt: {
   return `${lines.join("\n")}\n`;
 }
 
+/** Whether two project checkout paths name the same checkout, ignoring a trailing separator. */
+export function sameSavedPromptProject(left: string | undefined, right: string | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return sameProjectPath(left, right);
+}
+
 function sameProjectPath(left: string, right: string): boolean {
   const trim = (value: string) => value.length > 1 ? value.replace(/[\\/]+$/, "") : value;
   return trim(left) === trim(right);

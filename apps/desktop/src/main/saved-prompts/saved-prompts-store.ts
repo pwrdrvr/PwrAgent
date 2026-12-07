@@ -74,13 +74,16 @@ async function readPromptDirectory(params: {
         return;
       }
       const text = await readFile(filePath, "utf8");
-      prompts.push(parseSavedPromptFile({
+      const prompt = parseSavedPromptFile({
         text,
         filePath,
         source: params.source,
         projectPath: params.projectPath,
         updatedAt: info.mtimeMs,
-      }));
+      });
+      // Nothing to insert. This is also a new prompt's file between being
+      // claimed and being written.
+      if (prompt.body.trim()) prompts.push(prompt);
     } catch (error) {
       // Deleted between the listing and the read: not an error.
       if (!isMissing(error)) errors.push({ filePath, message: errorMessage(error) });
@@ -91,7 +94,14 @@ async function readPromptDirectory(params: {
 
 function optionalProjectPath(value: unknown): string | undefined {
   if (value === undefined || value === null || value === "") return undefined;
-  if (typeof value !== "string" || value.length > 4096 || value.includes("\0") || !path.isAbsolute(value)) {
+  // A remote thread's checkout keeps its owner's path form, so a Windows
+  // peer's `C:\src\app` must pass on a Mac, and the reverse.
+  if (
+    typeof value !== "string"
+    || value.length > 4096
+    || value.includes("\0")
+    || !(path.posix.isAbsolute(value) || path.win32.isAbsolute(value))
+  ) {
     throw new Error("A prompt's project must be an absolute checkout path.");
   }
   return value;

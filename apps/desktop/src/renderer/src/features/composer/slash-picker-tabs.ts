@@ -44,21 +44,30 @@ export type SlashPickerKeyAction =
 
 /**
  * What a key does to the open picker before the list sees it. ←/→ move
- * between tabs (without wrapping) only while the query is empty; at either
- * end the key is still claimed, so the caret never jumps in front of `/`
- * and closes the picker. On an empty tab, Enter would otherwise send the
- * bare `/` and ↑/↓ would recall an old draft, so they do nothing. Tab and
- * Shift+Enter keep their usual meaning, so focus can always leave.
+ * between tabs (without wrapping) only while the query is empty and nothing
+ * follows the caret; at either end the key is still claimed, so the caret
+ * never jumps in front of `/` and closes the picker. With text after the
+ * caret (`/|review foo`) the arrows stay the caret's. On an empty tab,
+ * Enter would otherwise send the bare `/` and ↑/↓ would recall an old
+ * draft, so they do nothing. Tab and Shift+Enter keep their usual meaning,
+ * so focus can always leave.
  */
 export function slashPickerKeyAction(params: {
   event: SlashPickerKey;
   query: string;
+  /** Nothing follows the caret in the draft. */
+  atEnd: boolean;
   tab: SlashPickerTab;
   tabHasOptions: boolean;
 }): SlashPickerKeyAction {
   const { event } = params;
   const plain = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
-  if (plain && params.query === "" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+  if (
+    plain
+    && params.query === ""
+    && params.atEnd
+    && (event.key === "ArrowLeft" || event.key === "ArrowRight")
+  ) {
     const index = SLASH_PICKER_TABS.indexOf(params.tab);
     const next = SLASH_PICKER_TABS[event.key === "ArrowRight"
       ? Math.min(index + 1, SLASH_PICKER_TABS.length - 1)

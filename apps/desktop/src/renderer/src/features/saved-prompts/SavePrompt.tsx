@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useState, typ
 import { createPortal } from "react-dom";
 import {
   SAVED_PROMPT_NAME_MAX_LENGTH,
+  sameSavedPromptProject,
   toSavedPromptName,
   type SavedPrompt,
 } from "@pwragent/shared/saved-prompts";
@@ -113,7 +114,7 @@ function SavePromptDialog(props: {
   const targetProject = scope === "project" ? projectPath : undefined;
   // Saving under a name this scope already has replaces that prompt.
   const replacing = existing.find((prompt) =>
-    prompt.source === "personal" && prompt.name === slug && prompt.projectPath === targetProject);
+    prompt.source === "personal" && prompt.name === slug && sameSavedPromptProject(prompt.projectPath, targetProject));
 
   const save = async () => {
     if (!slug || !body.trim()) return;

@@ -43,28 +43,29 @@ const key = fc.record({
 });
 
 describe("keys on the open / picker", () => {
-  it("moves one tab per arrow only while nothing is typed, and never past either end", () => {
-    fc.assert(fc.property(key, query, tab, fc.boolean(), (event, typed, current, tabHasOptions) => {
-      const action = slashPickerKeyAction({ event, query: typed, tab: current, tabHasOptions });
+  it("moves one tab per arrow only while nothing is typed or follows the caret, and never past either end", () => {
+    fc.assert(fc.property(key, query, fc.boolean(), tab, fc.boolean(), (event, typed, atEnd, current, tabHasOptions) => {
+      const action = slashPickerKeyAction({ event, query: typed, atEnd, tab: current, tabHasOptions });
       const plain = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
       const horizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
       if (action?.type === "switch") {
-        expect(plain && horizontal && typed === "").toBe(true);
+        expect(plain && horizontal && typed === "" && atEnd).toBe(true);
         const step = SLASH_PICKER_TABS.indexOf(action.tab) - SLASH_PICKER_TABS.indexOf(current);
         expect(step).toBe(event.key === "ArrowRight" ? 1 : -1);
       }
-      // With text after `/`, ← and → are the caret's again.
-      if (horizontal && typed !== "") expect(action).toBeUndefined();
-      // Arrows with nothing typed are always claimed, so the caret never
-      // jumps in front of `/` and closes the picker.
-      if (horizontal && plain && typed === "") expect(action).toBeDefined();
+      // With text after `/` or after the caret (`/|review foo`), ← and →
+      // are the caret's again.
+      if (horizontal && (typed !== "" || !atEnd)) expect(action).toBeUndefined();
+      // Arrows with nothing typed or after the caret are always claimed, so
+      // the caret never jumps in front of `/` and closes the picker.
+      if (horizontal && plain && typed === "" && atEnd) expect(action).toBeDefined();
     }));
   });
 
   it("claims Enter, ↑ and ↓ on an empty tab, and leaves Tab and Shift+Enter alone", () => {
     fc.assert(fc.property(key, tab, (event, current) => {
       fc.pre(event.key !== "ArrowLeft" && event.key !== "ArrowRight");
-      const action = slashPickerKeyAction({ event, query: "s", tab: current, tabHasOptions: false });
+      const action = slashPickerKeyAction({ event, query: "s", atEnd: true, tab: current, tabHasOptions: false });
       const modified = event.altKey || event.ctrlKey || event.metaKey;
       const claims = !modified && (
         (event.key === "Enter" && !event.shiftKey) || event.key === "ArrowUp" || event.key === "ArrowDown"
@@ -76,7 +77,7 @@ describe("keys on the open / picker", () => {
   it("leaves every key but the arrows to the list when the tab has rows", () => {
     fc.assert(fc.property(key, query, tab, (event, typed, current) => {
       fc.pre(event.key !== "ArrowLeft" && event.key !== "ArrowRight");
-      expect(slashPickerKeyAction({ event, query: typed, tab: current, tabHasOptions: true })).toBeUndefined();
+      expect(slashPickerKeyAction({ event, query: typed, atEnd: true, tab: current, tabHasOptions: true })).toBeUndefined();
     }));
   });
 });

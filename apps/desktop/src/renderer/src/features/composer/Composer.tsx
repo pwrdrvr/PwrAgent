@@ -13508,6 +13508,8 @@ function useComposerController(props: ComposerProps) {
         const action = slashPickerKeyAction({
           event,
           query: slashTrigger?.query ?? "",
+          atEnd: (inputRef.current?.selectionEnd ?? draft.length)
+            >= (inputRef.current?.value ?? draft).length,
           tab: slashPicker.tab,
           tabHasOptions: hasAutocompleteOptions,
         });

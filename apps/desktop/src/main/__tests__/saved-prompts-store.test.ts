@@ -78,6 +78,13 @@ describe("saved prompts on disk", () => {
     expect(withRepository.prompts).toMatchObject([{ name: "ship", body: "Ship it.", source: "repository", projectPath: project }]);
   });
 
+  it("lists no prompt for a blank file, such as one claimed but not yet written", async () => {
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "claimed.md"), "");
+    await writeFile(path.join(directory, "blank.md"), "---\nname: blank\n---\n  \n");
+    expect((await listSavedPrompts({ directory, request: {} })).prompts).toEqual([]);
+  });
+
   it("reports an oversized file instead of reading it", async () => {
     await mkdir(directory, { recursive: true });
     await writeFile(path.join(directory, "huge.md"), "x".repeat(80 * 1024));
@@ -92,6 +99,13 @@ describe("saved prompt requests from the renderer", () => {
     expect(() => parseSavedPromptsListRequest({ projectPath: "repo" })).toThrow(/absolute/);
     expect(() => parseSavedPromptSaveRequest({ name: "x", body: "  " })).toThrow(/empty/);
     expect(() => parseSavedPromptSaveRequest({ name: "!!!", body: "x" })).toThrow(/name/);
+  });
+
+  it("accepts a checkout path in either platform's absolute form", () => {
+    // A remote thread keeps its owner's path form.
+    expect(parseSavedPromptsListRequest({ projectPath: "C:\\src\\app" }).projectPath).toBe("C:\\src\\app");
+    expect(parseSavedPromptsListRequest({ projectPath: "/home/dev/app" }).projectPath).toBe("/home/dev/app");
+    expect(() => parseSavedPromptsListRequest({ projectPath: "src\\app" })).toThrow(/absolute/);
   });
 
   it("keeps repository reads opt-in", () => {
