@@ -5669,8 +5669,11 @@ describe("Claude transcript fidelity", () => {
       expect(f.events.find((event) => event.notification.method === "warning")?.notification).toMatchObject({
         params: { message: text, presentation: "activity-only" },
       });
-      expect((await f.store.entries(threadId)).find((entry) => entry.id === "notice:00000000-0000-4000-8000-000000000001"))
-        .toMatchObject({ summary: text, status: "completed" });
+      const stored = (await f.store.entries(threadId)).find((entry) => entry.id === "notice:00000000-0000-4000-8000-000000000001");
+      expect(stored).toMatchObject({ summary: text, status: "completed" });
+      // The live transcript shows the stored row itself, not a second form of it.
+      expect(f.events.find((event) => event.notification.method === "warning")?.notification.params)
+        .toMatchObject({ entry: stored });
       expect(f.events.some((event) => event.notification.method === "turn/completed")).toBe(false);
     } finally {
       resume.resolve();
@@ -5792,8 +5795,10 @@ describe("Claude transcript fidelity", () => {
       params: { message: expect.stringContaining("Waiting for Claude to continue"), presentation: "activity-only" },
     });
     expect(f.events.filter((event) => event.notification.method === "warning")).toHaveLength(1);
-    expect((await f.store.entries(threadId)).find((entry) => entry.id === "notice:output-limit:limited"))
-      .toMatchObject({ summary: "Reached output token limit", tone: "warning" });
+    const stored = (await f.store.entries(threadId)).find((entry) => entry.id === "notice:output-limit:limited");
+    expect(stored).toMatchObject({ summary: "Reached output token limit", tone: "warning" });
+    expect(f.events.find((event) => event.notification.method === "warning")?.notification.params)
+      .toMatchObject({ entry: stored });
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 

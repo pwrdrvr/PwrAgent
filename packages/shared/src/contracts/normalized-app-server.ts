@@ -2703,6 +2703,12 @@ export type AppServerNotification =
         message: string;
         /** Keep routine notices in the transcript without a global toast. */
         presentation?: "activity-only";
+        /**
+         * The transcript row that records this warning, when the backend
+         * stores one. The live transcript shows this row under its own id, so
+         * a later read replaces it instead of showing the warning twice.
+         */
+        entry?: AppServerThreadActivityEntry;
       };
     }
   | {
@@ -3344,6 +3350,7 @@ export type AppServerNotification =
         threadId?: string;
         message: string;
         presentation?: "activity-only";
+        entry?: AppServerThreadActivityEntry;
       };
     }
   | {

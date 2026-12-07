@@ -449,3 +449,107 @@ describe("pending protocol activity rows", () => {
     expect(deferred[0]?.summary).toBe(stopped[0]?.summary);
   });
 });
+
+// Rule: a notice the backend stores (Claude's resets, limits, refusals and
+// other notices) shows as exactly one row, and that row is the stored one,
+// whenever the thread is open: before a read, after a mid-turn read, after the
+// turn ends however it ends, and after the read that follows. Reopening the
+// thread shows the stored row alone, so the live view must show it too.
+//
+// Model: the transcript is the last read's snapshot of the store. Turn-end
+// rows are retained by id and pruned by id when a read returns them, and
+// pending rows replace a row with the same id (TranscriptList's
+// insertPendingEntry); each later layer replaces an earlier one by id.
+describe("stored backend notices", () => {
+  type Step =
+    | { kind: "notice"; key: number }
+    | { kind: "read" }
+    | { kind: "end"; end: ProtocolActivityTurnEnd };
+  const stepArb: fc.Arbitrary<Step> = fc.oneof(
+    fc.record({ kind: fc.constant("notice" as const), key: fc.integer({ min: 1, max: 3 }) }),
+    fc.constant({ kind: "read" as const }),
+    fc.record({
+      kind: fc.constant("end" as const),
+      end: fc.constantFrom<ProtocolActivityTurnEnd>("completed", "failed", "cancelled"),
+    }),
+  );
+
+  function layer(
+    rows: AppServerThreadActivityEntry[],
+    over: Iterable<AppServerThreadActivityEntry>,
+  ): AppServerThreadActivityEntry[] {
+    const next = [...rows];
+    for (const entry of over) {
+      const index = next.findIndex((row) => row.id === entry.id);
+      if (index >= 0) next[index] = entry;
+      else next.push(entry);
+    }
+    return next;
+  }
+
+  it("shows each stored notice once, as stored, before and after reads and turn ends", () => {
+    fc.assert(
+      fc.property(fc.array(stepArb, { minLength: 1, maxLength: 24, size: "max" }), (steps) => {
+        const store = new Map<string, AppServerThreadActivityEntry>();
+        const retained = new Map<string, AppServerThreadActivityEntry>();
+        let transcript: AppServerThreadActivityEntry[] = [];
+        let pending: readonly AppServerThreadActivityEntry[] = [];
+        let turnNumber = 1;
+        steps.forEach((step, index) => {
+          const now = 1_000 + index;
+          if (step.kind === "notice") {
+            const text = `Claude notice ${step.key}`;
+            const id = `notice:${step.key}`;
+            // The backend stores the row, then warns with it.
+            const entry: AppServerThreadActivityEntry = {
+              type: "activity",
+              id,
+              summary: `Stored notice ${step.key} (${index})`,
+              status: "completed",
+              tone: "warning",
+              details: [{ id: `${id}:detail`, kind: "read", label: text, status: "completed" }],
+              createdAt: store.get(id)?.createdAt ?? now,
+              turn: { id: `turn-${turnNumber}` },
+            };
+            store.set(id, entry);
+            pending = applyProtocolActivityNotice(
+              pending,
+              { method: "warning", params: { message: text, entry } },
+              { threadId: "thread-1", now },
+            );
+          } else if (step.kind === "read") {
+            transcript = [...store.values()];
+            for (const id of store.keys()) retained.delete(id);
+          } else {
+            const turnId = `turn-${turnNumber}`;
+            const turn = { id: turnId, status: step.end === "completed" ? "completed" : step.end } as const;
+            for (const entry of protocolActivityEntriesAtTurnEnd(pending, step.end, turn)) {
+              retained.set(entry.id, entry);
+            }
+            pending = [];
+            turnNumber += 1;
+          }
+
+          const visible = layer(layer(transcript, retained.values()), pending);
+          for (const [id, stored] of store) {
+            const key = id.slice("notice:".length);
+            const rows = visible.filter((row) =>
+              row.id === id
+              || row.id.includes(`Claude notice ${key}`)
+              || row.summary.includes(`Claude notice ${key}`)
+            );
+            expect(rows).toEqual([stored]);
+          }
+        });
+      }),
+      {
+        examples: [
+          // Pre-fix: the live "Warning: ..." row, then its turn-end copy.
+          [[{ kind: "notice", key: 1 }, { kind: "end", end: "completed" }]],
+          // Pre-fix: a mid-turn read showed the stored row beside the live one.
+          [[{ kind: "notice", key: 1 }, { kind: "read" }]],
+        ],
+      },
+    );
+  });
+});

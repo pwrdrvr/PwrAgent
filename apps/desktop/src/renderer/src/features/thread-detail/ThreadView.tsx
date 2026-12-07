@@ -2941,7 +2941,10 @@ export function ThreadView(props: ThreadViewProps) {
       if (event.notification.method === "warning") {
         const notice: ProtocolActivityNotice = {
           method: "warning",
-          params: { message: event.notification.params.message },
+          params: {
+            message: event.notification.params.message,
+            entry: event.notification.params.entry,
+          },
         };
         updatePendingProtocolActivityEntries((current) =>
           applyProtocolActivityNotice(current, notice, { threadId: selectedThread.id })
