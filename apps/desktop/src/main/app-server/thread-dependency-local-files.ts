@@ -37,7 +37,7 @@ export async function authorizeLocalFile(
 }
 
 async function markerReady(filename: string, since: number): Promise<boolean> {
-  const parts = canonicalFilePathParts(filename);
+  const parts = canonicalFilePathParts(filename, "The watcher marker path is unsafe.");
   try {
     const { stdout } = await runProbe(nativeRelayPath(), ["--local-file-marker", ...parts], {
       env: process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {},
