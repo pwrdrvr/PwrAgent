@@ -1184,11 +1184,11 @@ ISC
 
 MIT
 ~~~
-- @ai-markdown/engine@3.5.1 | https://github.com/ai-markdown/ai-markdown
+- @ai-markdown/engine@3.6.2 | https://github.com/ai-markdown/ai-markdown
 - @ai-markdown/hast-util-from-parse5@8.0.5 | ai-markdown/hast-util-from-parse5
 - @ai-markdown/hast-util-raw@9.1.3 | ai-markdown/hast-util-raw
 - @ai-markdown/rehype-raw@7.0.3 | ai-markdown/rehype-raw
-- @ai-markdown/remark-mark-highlight@1.0.4 | https://github.com/ai-markdown/ai-markdown
+- @ai-markdown/remark-mark-highlight@1.0.5 | https://github.com/ai-markdown/ai-markdown
 - @antfu/install-pkg@2.0.1 | https://github.com/antfu-collective/install-pkg
 - @anthropic-ai/sdk@0.133.0 | github:anthropics/anthropic-sdk-typescript
 - @babel/runtime@7.29.7 | https://github.com/babel/babel
@@ -1206,20 +1206,20 @@ MIT
 - @mattermost/types@11.9.0 | https://github.com/mattermost/mattermost
 - @mermaid-js/parser@1.2.1 | https://github.com/mermaid-js/mermaid
 - @modelcontextprotocol/sdk@1.32.2 | https://github.com/modelcontextprotocol/typescript-sdk
-- @napi-rs/canvas@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-android-arm64@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-darwin-arm64@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-darwin-x64@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-arm-gnueabihf@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-arm64-gnu@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-arm64-musl@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-riscv64-gnu@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-x64-gnu@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-x64-musl@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-win32-arm64-msvc@1.2.0 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-win32-x64-msvc@1.2.0 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-android-arm64@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-darwin-arm64@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-darwin-x64@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-arm-gnueabihf@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-arm64-gnu@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-arm64-musl@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-riscv64-gnu@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-x64-gnu@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-x64-musl@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-win32-arm64-msvc@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-win32-x64-msvc@1.2.1 | https://github.com/Brooooooklyn/canvas
 - @octokit/endpoint@11.0.5 | github:octokit/endpoint.js
-- @octokit/graphql@9.0.5 | github:octokit/graphql.js
+- @octokit/graphql@9.0.6 | github:octokit/graphql.js
 - @octokit/openapi-types@29.0.1 | https://github.com/octokit/openapi-types.ts
 - @octokit/request@10.0.16 | github:octokit/request.js
 - @octokit/request-error@7.1.2 | github:octokit/request-error.js
@@ -1471,7 +1471,6 @@ MIT
 - hast-util-phrasing@3.0.1 | syntax-tree/hast-util-phrasing
 - hast-util-raw@9.2.1 | syntax-tree/hast-util-raw
 - hast-util-sanitize@5.0.2 | syntax-tree/hast-util-sanitize
-- hast-util-to-html@9.0.5 | syntax-tree/hast-util-to-html
 - hast-util-to-html@9.0.7 | syntax-tree/hast-util-to-html
 - hast-util-to-jsx-runtime@2.3.7 | syntax-tree/hast-util-to-jsx-runtime
 - hast-util-to-mdast@10.1.2 | syntax-tree/hast-util-to-mdast
@@ -1525,7 +1524,7 @@ MIT
 - magic-bytes.js@1.13.0 | https://github.com/LarsKoelpin/magic-bytes
 - markdown-table@3.0.4 | wooorm/markdown-table
 - marked@16.4.2 | https://github.com/markedjs/marked
-- marked@18.3.0 | https://github.com/markedjs/marked
+- marked@18.4.0 | https://github.com/markedjs/marked
 - math-intrinsics@1.1.0 | https://github.com/es-shims/math-intrinsics
 - mdast-squeeze-paragraphs@6.0.0 | syntax-tree/mdast-squeeze-paragraphs
 - mdast-util-definition-list@2.0.1 | https://github.com/wataru-chocola/mdast-util-definition-list
@@ -1671,7 +1670,6 @@ MIT
 - remark-pangu@2.2.0 | https://github.com/VincentBel/remark-pangu
 - remark-parse@11.0.0 | https://github.com/remarkjs/remark/tree/main/packages/remark-parse
 - remark-rehype@11.1.2 | remarkjs/remark-rehype
-- remark-smartypants@3.0.3 | https://github.com/silvenon/remark-smartypants
 - remark-squeeze-paragraphs@6.0.0 | remarkjs/remark-squeeze-paragraphs
 - remark-stringify@11.0.0 | https://github.com/remarkjs/remark/tree/main/packages/remark-stringify
 - require-from-string@2.0.2 | floatdrop/require-from-string
@@ -1723,7 +1721,7 @@ MIT
 - tuf-js@6.0.0 | https://github.com/theupdateframework/tuf-js
 - type-is@2.1.0 | jshttp/type-is
 - undici@6.29.1 | https://github.com/nodejs/undici
-- undici@8.13.1 | https://github.com/nodejs/undici
+- undici@8.14.0 | https://github.com/nodejs/undici
 - undici-types@7.24.6 | https://github.com/nodejs/undici
 - unicode-emoji-json@0.9.0 | https://github.com/muan/unicode-emoji-json
 - unicode-emoji-modifier-base@1.0.0 | https://github.com/mathiasbynens/unicode-emoji-modifier-base
@@ -1769,15 +1767,15 @@ Python-2.0
 
 SEE LICENSE IN README.md
 ~~~~~~~~~~~~~~~~~~~~~~~~
-- @anthropic-ai/claude-agent-sdk@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.331 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.332 | https://github.com/anthropics/claude-agent-sdk-typescript
 
 Unlicense
 ~~~~~~~~~
@@ -1986,13 +1984,13 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
-@ai-markdown/engine@3.5.1 (MIT)
+@ai-markdown/engine@3.6.2 (MIT)
 -------------------------------
 
 Applies to:
-- @ai-markdown/engine@3.5.1 (MIT)
+- @ai-markdown/engine@3.6.2 (MIT)
 
-Representative file: @ai-markdown/engine@3.5.1/LICENSE
+Representative file: @ai-markdown/engine@3.6.2/LICENSE
 
 MIT License
 
@@ -2027,7 +2025,6 @@ Applies to:
 - hast-util-from-parse5@8.0.3 (MIT)
 - hast-util-raw@9.2.1 (MIT)
 - hast-util-sanitize@5.0.2 (MIT)
-- hast-util-to-html@9.0.5 (MIT)
 - hast-util-to-html@9.0.7 (MIT)
 - hast-util-to-jsx-runtime@2.3.7 (MIT)
 - hast-util-to-parse5@8.0.1 (MIT)
@@ -2095,13 +2092,13 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-@ai-markdown/remark-mark-highlight@1.0.4 (MIT)
+@ai-markdown/remark-mark-highlight@1.0.5 (MIT)
 ----------------------------------------------
 
 Applies to:
-- @ai-markdown/remark-mark-highlight@1.0.4 (MIT)
+- @ai-markdown/remark-mark-highlight@1.0.5 (MIT)
 
-Representative file: @ai-markdown/remark-mark-highlight@1.0.4/LICENSE
+Representative file: @ai-markdown/remark-mark-highlight@1.0.5/LICENSE
 
 MIT License
 
@@ -2166,21 +2163,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@anthropic-ai/claude-agent-sdk@0.3.331 (SEE LICENSE IN README.md)
+@anthropic-ai/claude-agent-sdk@0.3.332 (SEE LICENSE IN README.md)
 -----------------------------------------------------------------
 
 Applies to:
-- @anthropic-ai/claude-agent-sdk@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.331 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.331 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.332 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.332 (SEE LICENSE IN README.md)
 
-Representative file: @anthropic-ai/claude-agent-sdk@0.3.331/LICENSE.md
+Representative file: @anthropic-ai/claude-agent-sdk@0.3.332/LICENSE.md
 
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
@@ -4489,24 +4486,24 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@napi-rs/canvas@1.2.0 (MIT)
+@napi-rs/canvas@1.2.1 (MIT)
 ---------------------------
 
 Applies to:
-- @napi-rs/canvas@1.2.0 (MIT)
-- @napi-rs/canvas-android-arm64@1.2.0 (MIT)
-- @napi-rs/canvas-darwin-arm64@1.2.0 (MIT)
-- @napi-rs/canvas-darwin-x64@1.2.0 (MIT)
-- @napi-rs/canvas-linux-arm-gnueabihf@1.2.0 (MIT)
-- @napi-rs/canvas-linux-arm64-gnu@1.2.0 (MIT)
-- @napi-rs/canvas-linux-arm64-musl@1.2.0 (MIT)
-- @napi-rs/canvas-linux-riscv64-gnu@1.2.0 (MIT)
-- @napi-rs/canvas-linux-x64-gnu@1.2.0 (MIT)
-- @napi-rs/canvas-linux-x64-musl@1.2.0 (MIT)
-- @napi-rs/canvas-win32-arm64-msvc@1.2.0 (MIT)
-- @napi-rs/canvas-win32-x64-msvc@1.2.0 (MIT)
+- @napi-rs/canvas@1.2.1 (MIT)
+- @napi-rs/canvas-android-arm64@1.2.1 (MIT)
+- @napi-rs/canvas-darwin-arm64@1.2.1 (MIT)
+- @napi-rs/canvas-darwin-x64@1.2.1 (MIT)
+- @napi-rs/canvas-linux-arm-gnueabihf@1.2.1 (MIT)
+- @napi-rs/canvas-linux-arm64-gnu@1.2.1 (MIT)
+- @napi-rs/canvas-linux-arm64-musl@1.2.1 (MIT)
+- @napi-rs/canvas-linux-riscv64-gnu@1.2.1 (MIT)
+- @napi-rs/canvas-linux-x64-gnu@1.2.1 (MIT)
+- @napi-rs/canvas-linux-x64-musl@1.2.1 (MIT)
+- @napi-rs/canvas-win32-arm64-msvc@1.2.1 (MIT)
+- @napi-rs/canvas-win32-x64-msvc@1.2.1 (MIT)
 
-Representative file: @napi-rs/canvas@1.2.0/LICENSE
+Representative file: @napi-rs/canvas@1.2.1/LICENSE
 
 MIT License
 
@@ -4639,7 +4636,7 @@ SOFTWARE.
 
 Applies to:
 - @octokit/endpoint@11.0.5 (MIT)
-- @octokit/graphql@9.0.5 (MIT)
+- @octokit/graphql@9.0.6 (MIT)
 - @octokit/request@10.0.16 (MIT)
 
 Representative file: @octokit/endpoint@11.0.5/LICENSE
@@ -10654,7 +10651,7 @@ marked@16.4.2 (MIT)
 
 Applies to:
 - marked@16.4.2 (MIT)
-- marked@18.3.0 (MIT)
+- marked@18.4.0 (MIT)
 
 Representative file: marked@16.4.2/LICENSE.md
 
@@ -12956,24 +12953,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-remark-smartypants@3.0.3 (MIT)
-------------------------------
-
-Applies to:
-- remark-smartypants@3.0.3 (MIT)
-
-Representative file: remark-smartypants@3.0.3/license
-
-MIT License
-
-Copyright (c) Matija Marohnić <matija.marohnic@gmail.com> (silvenon.com)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 remend@1.3.1 (Apache-2.0)
 -------------------------
 
@@ -13914,7 +13893,7 @@ undici@6.29.1 (MIT)
 
 Applies to:
 - undici@6.29.1 (MIT)
-- undici@8.13.1 (MIT)
+- undici@8.14.0 (MIT)
 - undici-types@7.24.6 (MIT)
 
 Representative file: undici@6.29.1/LICENSE
