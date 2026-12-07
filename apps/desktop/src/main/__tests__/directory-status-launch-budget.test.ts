@@ -1,0 +1,97 @@
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { GitDirectoryService } from "../app-server/git-directory-service";
+import { bundledGitExecutable } from "../bundled-git";
+import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
+import { GitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
+import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
+
+async function trackedWorktree() {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-directory-status-budget-")));
+  const restore = isolateProcessGitEnvironment(root);
+  onTestFinished(async () => {
+    restore();
+    await rm(root, { recursive: true, force: true });
+  });
+  const git = (cwd: string, ...args: string[]) => runIsolatedGitSync(cwd, args).trim();
+  git(root, "init", "-b", "main");
+  git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "base");
+  const base = git(root, "rev-parse", "HEAD");
+  git(root, "remote", "add", "origin", "https://github.com/fixture/project.git");
+  git(root, "update-ref", "refs/remotes/origin/main", base);
+  git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  const checkout = path.join(root, "linked");
+  git(root, "worktree", "add", "-b", "topic", checkout);
+  git(checkout, "branch", "--set-upstream-to=origin/main");
+  git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "ahead");
+  const nested = path.join(checkout, "nested");
+  await mkdir(nested);
+  await writeFile(path.join(nested, "dirty.txt"), "untracked");
+  return { path: checkout };
+}
+
+const runBundledGit = async (cwd: string, args: string[], env?: NodeJS.ProcessEnv) =>
+  execFileSync(bundledGitExecutable(), ["-C", cwd, ...args],
+    { encoding: "utf8", env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+it.skipIf(process.platform === "win32")("observes a tracked directory once per concurrent cold load and preserves native status", async () => {
+  const directory = await trackedWorktree();
+  const direct = new GitDirectoryService({ runGit: runBundledGit });
+  const oracle = await direct.readDirectoryStatus(directory);
+  expect(oracle).toMatchObject({ currentBranch: "topic", defaultBranch: "main", upstreamBranch: "origin/main", ahead: 1, behind: 0, syncState: "ahead" });
+
+  using launches = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+  const service = new GitDirectoryService();
+  await expect(Promise.all([service.readDirectoryStatus(directory), service.readDirectoryStatus(directory)]))
+    .resolves.toEqual([oracle, oracle]);
+  await expect(service.readDirectoryStatus(directory)).resolves.toEqual(oracle);
+  expect(launches.mock.calls.filter(([, , purpose]) => purpose === "directory-status")).toHaveLength(9);
+});
+
+it.skipIf(process.platform === "win32")("retains a selected Git wrapper's checkout and sync authority", async () => {
+  const directory = await trackedWorktree();
+  const wrapper = path.join(directory.path, "git-wrapper");
+  // The wrapper redirects this checkout to the main worktree.
+  await writeFile(wrapper, [
+    "#!/bin/sh",
+    'if [ "$1" = "-C" ] && [ "$2" = "$FIXTURE_CHECKOUT" ]; then shift 2; set -- -C "$FIXTURE_MAIN" "$@"; fi',
+    'exec "$FIXTURE_GIT" "$@"',
+  ].join("\n"), { mode: 0o755 });
+  const env = { ...process.env, PWRAGENT_GIT_PATH: wrapper, FIXTURE_GIT: bundledGitExecutable(),
+    FIXTURE_CHECKOUT: directory.path, FIXTURE_MAIN: path.dirname(directory.path) };
+  const oracle = await new GitDirectoryService({ gitEnv: env, runGit: async (cwd, args) =>
+    execFileSync(wrapper, ["-C", cwd, ...args], { encoding: "utf8", env }).trim(),
+  }).readDirectoryStatus(directory);
+
+  using launches = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+  await expect(new GitDirectoryService({ gitEnv: env }).readDirectoryStatus(directory)).resolves.toEqual(oracle);
+  expect(oracle).toMatchObject({ currentBranch: "main", defaultBranch: "main" });
+  expect(launches.mock.calls.some(([, args]) => args.includes("--path-format=absolute"))).toBe(false);
+});
+
+it.skipIf(process.platform === "win32")("reports unavailable sync and retries when the circuit closes after the upstream read", async () => {
+  const directory = await trackedWorktree();
+  let now = 1;
+  let interrupt = true;
+  const breaker = new GitLaunchCircuitBreaker({ now: () => now, maxLaunches: 1, onLog: () => {} });
+  const service = new GitDirectoryService({
+    cacheTtlMs: 0,
+    runGit: async (cwd, args, env) => {
+      if (interrupt && args.includes("--left-right")) {
+        breaker.admit({ cwd, args });
+        breaker.admit({ cwd, args });
+      }
+      return await runBundledGit(cwd, args, env);
+    },
+  });
+
+  await expect(service.readDirectoryStatus(directory)).resolves.toMatchObject({ syncState: "status-unavailable" });
+  expect(breaker.status().open).toBe(true);
+  now += 5_001;
+  expect(breaker.status().open).toBe(false);
+  interrupt = false;
+  await expect(service.readDirectoryStatus(directory)).resolves.toMatchObject({ syncState: "ahead", ahead: 1, behind: 0 });
+});

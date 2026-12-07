@@ -26,6 +26,10 @@ import { DESKTOP_WORKTREE_STORAGE_DEFAULT } from "@pwragent/shared/contracts/set
 import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
 import { readStatusWithoutNestedWorktrees } from "@pwragent/shared/nested-worktree-pathspec";
 import { WORKTREE_FOLDER_CODEX_SUBFOLDER } from "@pwragent/shared/worktree-paths";
+import { bundledGitExecutable, isPackagedBundledGit } from "../bundled-git";
+import { getSelectedManagedGit } from "../git-command";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
+import { gitCommandPreference } from "../git-runtime";
 import { userHomeWorktreesRoot } from "../settings/desktop-config";
 import { checkWorktreeFolder, markWorktreeFolder } from "../settings/worktree-folder-check";
 import { addManagedWorktree, lockExternallyAddedWorktree, removeManagedWorktree } from "./managed-worktree";
@@ -126,6 +130,41 @@ async function defaultRunGit(
   env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   return (await runGitCommand(cwd, args, { env, purpose: "directory-status" })).stdout.trim();
+}
+
+function emptyUnlessGitCircuitOpen(error: unknown): string {
+  if (isGitLaunchCircuitOpenError(error)) throw error;
+  return "";
+}
+
+async function readBundledDirectoryHead(cwd: string, env = process.env) {
+  const preference = gitCommandPreference(env);
+  if (preference ? !isPackagedBundledGit(preference) : getSelectedManagedGit()) return undefined;
+  const bundled = bundledGitExecutable();
+  try {
+    const { stdout, stderr } = await runGitCommand(cwd, [
+      "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--is-inside-work-tree", "--abbrev-ref", "HEAD",
+    ], {
+      env,
+      purpose: "directory-status",
+      beforeSpawn(executable) {
+        if (executable !== bundled) throw new Error("Git executable changed before the directory status read");
+      },
+    });
+    const [repoRoot, commonGitDir, insideWorktree, branch, ...rest] = stdout.trimEnd().split(/\r?\n/);
+    if (!stderr && path.isAbsolute(repoRoot) && path.isAbsolute(commonGitDir) && branch && rest.length === 0) {
+      // A redirected root may be a different checkout when Git runs there.
+      // Keep the original lookup sequence for paths other than the root.
+      const head = insideWorktree === "true" && path.normalize(repoRoot) === cwd
+        ? { commonGitDir: path.normalize(commonGitDir), branch } : undefined;
+      return { repoRoot, head };
+    }
+  } catch (error) {
+    if (isGitLaunchCircuitOpenError(error)) throw error;
+    if (isNotGitRepositoryError(error)) return null;
+    // Unborn or unusual HEADs still use the workspace inspection below.
+  }
+  return undefined;
 }
 
 function errorText(error: unknown): string {
@@ -1110,12 +1149,15 @@ export class GitDirectoryService {
   ): Promise<NavigationDirectoryGitStatus | undefined> {
     const runGit = this.runGitCommand;
     const gitEnv = this.gitEnv;
-    const repoRoot = await readGitRoot(cwd, runGit, gitEnv);
+    const observation = runGit === defaultRunGit ? await readBundledDirectoryHead(cwd, gitEnv) : undefined;
+    if (observation === null) return undefined;
+    const repoRoot = observation?.repoRoot ?? await readGitRoot(cwd, runGit, gitEnv);
     if (!repoRoot) {
       return undefined;
     }
 
-    const commonGitDir = await readGitCommonDir({
+    const head = observation?.head;
+    const commonGitDir = head?.commonGitDir ?? await readGitCommonDir({
       repoRoot,
       runGit,
       env: gitEnv,
@@ -1131,9 +1173,7 @@ export class GitDirectoryService {
       workspaceInspection,
       rawRemoteUrls,
     ] = await Promise.all([
-      runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"], gitEnv).catch(
-        () => "",
-      ),
+      head?.branch ?? runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"], gitEnv).catch(emptyUnlessGitCircuitOpen),
       this.readBranchInventory({ commonGitDir, repoRoot, userRefresh }),
       runGit(
         repoRoot,
@@ -1143,13 +1183,11 @@ export class GitDirectoryService {
           "--format=%H%x1f%h%x1f%ct%x1f%s",
         ],
         gitEnv,
-      ).catch(() => ""),
-      inspectGitWorkspace(cwd, { env: gitEnv, runGit }),
+      ).catch(emptyUnlessGitCircuitOpen),
+      head ? undefined : inspectGitWorkspace(cwd, { env: gitEnv, runGit }),
       // One local config read, no network. Fetch URLs also link a fork to
       // its upstream; push URLs do not establish project identity.
-      runGit(repoRoot, ["config", "--get-regexp", "^remote\\..*\\.url$"], gitEnv).catch(
-        () => "",
-      ),
+      runGit(repoRoot, ["config", "--get-regexp", "^remote\\..*\\.url$"], gitEnv).catch(emptyUnlessGitCircuitOpen),
     ]);
     const currentBranch =
       rawCurrentBranch.trim() === "HEAD" ? "" : rawCurrentBranch.trim();
@@ -1186,7 +1224,7 @@ export class GitDirectoryService {
         "@{upstream}",
       ],
       gitEnv,
-    ).catch(() => "");
+    ).catch(emptyUnlessGitCircuitOpen);
     const parsedBranchDetailsAll = parseGitBranchDetails(
       branchInventory.branchesOutput,
     );
@@ -1213,12 +1251,16 @@ export class GitDirectoryService {
     });
     const branches = parsedBranchDetails.map((detail) => detail.name);
     const baseBranches = parsedBaseBranchDetails.map((detail) => detail.name);
+    // A successful log confirms that HEAD resolves to a commit. If it did
+    // not, use the full inspection to distinguish unborn from broken refs.
+    const inspection = workspaceInspection ?? (recentCommits.length === 0
+      ? await inspectGitWorkspace(cwd, { env: gitEnv, runGit }) : undefined);
     const unbornWorktreeAvailability =
-      workspaceInspection.kind === "worktree" && !workspaceInspection.headHasCommit
+      inspection?.kind === "worktree" && !inspection.headHasCommit
         ? {
             worktreeCreationAvailable:
-              workspaceInspection.worktreeCreationAvailable,
-            ...(!workspaceInspection.worktreeCreationAvailable
+              inspection.worktreeCreationAvailable,
+            ...(!inspection.worktreeCreationAvailable
               ? {
                   worktreeCreationUnavailableReason:
                     UNPUBLISHED_BASE_BRANCH_WORKTREE_REASON,
@@ -1285,7 +1327,7 @@ export class GitDirectoryService {
       cwd,
       ["rev-list", "--left-right", "--count", `HEAD...${upstreamBranch}`],
       gitEnv,
-    ).catch(() => "");
+    ).catch(emptyUnlessGitCircuitOpen);
     const [aheadValue, behindValue] = counts
       .split(/\s+/)
       .map((value) => Number.parseInt(value, 10));
@@ -1398,9 +1440,9 @@ export class GitDirectoryService {
         repoRoot,
         ["symbolic-ref", "refs/remotes/origin/HEAD", "--short"],
         gitEnv,
-      ).catch(() => ""),
+      ).catch(emptyUnlessGitCircuitOpen),
       runGit(repoRoot, ["worktree", "list", "--porcelain"], gitEnv).catch(
-        () => "",
+        emptyUnlessGitCircuitOpen,
       ),
     ]);
 
