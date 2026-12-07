@@ -16883,6 +16883,35 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([
+    ["0.165.0", true],
+    ["0.166.0-alpha.5", true],
+    ["0.166.0-alpha.6", false],
+    ["0.166.0", false],
+    ["0.174.0", false],
+  ] as const)("uses detached review delivery only on a compatible server (%s)", async (version, acceptsDetached) => {
+    MockTransport.serverVersion = version;
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const review = client.startReview({
+        threadId: "thread-2", target: { type: "uncommittedChanges" }, delivery: "detached",
+      });
+      if (acceptsDetached) {
+        await review;
+        expect(MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message)))
+          .toContainEqual(expect.objectContaining({ method: "review/start", params: expect.objectContaining({ delivery: "detached" }) }));
+      } else {
+        await expect(review).rejects.toThrow("separate review thread");
+        const methods = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message).method);
+        expect(methods).not.toContain("thread/resume");
+        expect(methods).not.toContain("review/start");
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   it("best-effort resumes an existing thread before starting a review", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
 
@@ -17769,7 +17798,7 @@ describe("CodexAppServerClient", () => {
         threadId: "fixture-thread", turnId: "fixture-turn", startedAtMs: 1_700_000_000_000,
         item: {
           type: "mcpToolCall", id: `fixture-call-${index}`, server: "fixture-server", tool: index === 0 ? "lookup" : "write",
-          status: "inProgress", arguments: { id: "fixture" }, appContext: null, mcpAppUi: null,
+          status: "inProgress", arguments: { id: "fixture" }, environmentId: null, appContext: null, mcpAppUi: null,
           pluginId: null, readOnlyHint: null, result: null, error: null, durationMs: null,
         },
       };
