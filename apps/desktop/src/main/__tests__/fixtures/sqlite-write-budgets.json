@@ -1,4 +1,5 @@
 {
+  "factory-delivery-loop-team-change-and-reset": {"commits": 2, "note": "One commit for a Linear team change and one for clearing stored tracker and red-main choices; zero commits when either repeats unchanged.", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "factory-project-setup-assign": {"commits": 1, "note": "Persist one project assignment and its steps in the durable config revision", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-project-setup-enroll": {"commits": 1, "note": "First explicit dry-run enrollment", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
   "factory-project-setup-read": {"commits": 0, "note": "Inspect default-branch policy, profile and delivery-loop configuration", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

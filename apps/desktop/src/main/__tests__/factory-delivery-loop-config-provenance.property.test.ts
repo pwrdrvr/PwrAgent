@@ -338,6 +338,22 @@ describe("Delivery loop config provenance (PWR-242)", () => {
     expect(snapshot.config.redMainEnabled).toBe(false);
   });
 
+  it("example: a stored choice over a config.toml tracker list offers no repo reset, and clearing it restores config.toml", async () => {
+    // config.toml's enabledTrackers suppresses the repo list, so there is no repo value to go back to.
+    const policy = parseFactoryPolicy(
+      "---\nintake:\n  trackers: [local]\n  label: agent-ready\n---\n",
+      SOURCE,
+      { enabledTrackers: ["github"] },
+    );
+    const { store, runtime } = createRuntime(() => policy);
+    const set = await runtime.command({ action: "set_trackers", projectKey: PROJECT_KEY, enabledTrackers: ["linear"] });
+    expect(set.configSources).toEqual({ trackers: "profile", redMain: "default" });
+    const cleared = await runtime.command({ action: "set_trackers", projectKey: PROJECT_KEY, enabledTrackers: null });
+    expect(cleared.configSources).toEqual({ trackers: "profile", redMain: "default" });
+    expect(cleared.config.enabledTrackers).toEqual(["github"]);
+    expect(store.configs.get(PROJECT_KEY)).not.toHaveProperty("enabledTrackers");
+  });
+
   type LoopModel = { enrolled: boolean; mode: "dry_run" | "live"; team: string };
   type LoopStep =
     | { kind: "enroll" }
