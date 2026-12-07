@@ -208,6 +208,7 @@ import {
 import {
   buildLaunchpadSelectionKey,
   DirectoriesList,
+  hasPendingLaunchpadState,
   isPinnableDirectoryKind,
   type ProjectRevealRequest,
 } from "./DirectoriesList";
@@ -1217,6 +1218,72 @@ function useSidebarRowHandlers(
 
 const MemoSidebarContent = memo(SidebarContent);
 
+/**
+ * Where the machine menu hangs from a project index name's machine button:
+ * from the pair's "+", so it reads as the pair's menu, opening rightward
+ * over the list.
+ */
+function projectIndexMenuPosition(anchor: HTMLElement): ThreadContextMenuPosition {
+  const rect = anchor.getBoundingClientRect();
+  const plus = anchor.parentElement?.querySelector("button")?.getBoundingClientRect() ?? rect;
+  return {
+    x: plus.left,
+    y: rect.bottom + 4,
+    anchorTop: rect.top,
+    anchorLeft: plus.left,
+    anchorRight: rect.right,
+  };
+}
+
+/**
+ * The project index's actions, which are its project header's: the hover
+ * card, the "+" and the machine chevron. The machine menu is shared, so this
+ * also says which opener shows it as open, the index's chevron or the
+ * header's.
+ */
+function useProjectIndexActions(
+  directories: readonly NavigationDirectorySummary[],
+  projectCardRef: RefObject<ProjectHeaderCardHandle | null>,
+  startHere: (directory: NavigationDirectorySummary) => void,
+  openMachineMenu: (
+    directory: NavigationDirectorySummary,
+    position: ThreadContextMenuPosition,
+    fromIndex?: boolean,
+  ) => void,
+  hasPeers: boolean,
+  openMenu: { directoryKey: string; fromIndex?: boolean } | undefined,
+) {
+  const directoryFor = useEventCallback((key: string) =>
+    directories.find((directory) => directory.key === key));
+  const projectCard = useMemo(() => ({
+    enter: (key: string, target: HTMLElement): boolean => {
+      const card = projectCardRef.current;
+      const directory = directoryFor(key);
+      if (!card || !directory || !card.applies(directory)) return false;
+      card.enter(target, directory);
+      return true;
+    },
+    leave: (target: HTMLElement): void => projectCardRef.current?.leave(target),
+    hide: (): void => projectCardRef.current?.hide(),
+  }), [directoryFor, projectCardRef]);
+  const onNewThread = useEventCallback((key: string): void => {
+    const directory = directoryFor(key);
+    if (directory) startHere(directory);
+  });
+  const onOpenMachineMenu = useEventCallback((key: string, anchor: HTMLElement): void => {
+    const directory = directoryFor(key);
+    if (directory) openMachineMenu(directory, projectIndexMenuPosition(anchor), true);
+  });
+  const fromIndex = openMenu?.fromIndex === true;
+  return {
+    projectCard,
+    onNewThread,
+    onOpenMachineMenu: hasPeers ? onOpenMachineMenu : undefined,
+    machineMenuKey: fromIndex ? openMenu?.directoryKey : undefined,
+    headerMenuKey: fromIndex ? undefined : openMenu?.directoryKey,
+  };
+}
+
 function SidebarContent(props: SidebarProps) {
   useNativeDragInteractionGuard();
   const pinnedThreadsOnTop = props.pinnedThreadsOnTop ?? true;
@@ -1384,6 +1451,12 @@ function SidebarContent(props: SidebarProps) {
         directoryKey: string;
         directoryLabel: string;
         directory: FederationProjectDirectory;
+        /**
+         * Opened from the project index. Its chevron sits at the sidebar's
+         * left, so the card hangs from the "+"'s left edge and opens over
+         * the list; and only the index's chevron shows it as open.
+         */
+        fromIndex?: boolean;
       }
     | undefined
   >();
@@ -1934,6 +2007,14 @@ function SidebarContent(props: SidebarProps) {
       ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
       ...(isPinnedDirectory(directory) ? { pinned: true } : {}),
       ...(isPinnableDirectoryKind(directory) ? { movable: true } : {}),
+      // The header's "+": a project set up only on a peer starts its
+      // thread there, through the machine menu.
+      ...(directory.localAvailability === "unconfigured"
+        ? { launch: "remote" as const }
+        : {
+            launch: "local" as const,
+            ...(hasPendingLaunchpadState(directory) ? { launchpadDraft: true } : {}),
+          }),
     }));
   }, [indexSelectedItemKey, projectIndexEnabled, renderedDirectories, selectedThreadDirectoryKeys]);
   // One project needs no map.
@@ -2577,12 +2658,16 @@ function SidebarContent(props: SidebarProps) {
     // `requestedPosition.x` is the chevron's right edge. Right-align the card
     // to it now that the card has been measured — the directory row sits at
     // the sidebar's right edge, so a left-aligned card would hang over the
-    // thread pane instead of reading as this row's menu.
+    // thread pane instead of reading as this row's menu. The project index
+    // sits at the left edge instead and asks for the "+"'s left edge, so its
+    // card opens rightward over the list.
     const menuRect = menu.getBoundingClientRect();
     const nextPosition = placeThreadContextMenu(
       {
         ...directoryTargetMenu.requestedPosition,
-        x: directoryTargetMenu.requestedPosition.x - menuRect.width,
+        x: directoryTargetMenu.fromIndex
+          ? directoryTargetMenu.requestedPosition.x
+          : directoryTargetMenu.requestedPosition.x - menuRect.width,
       },
       menuRect,
     );
@@ -2953,10 +3038,24 @@ function SidebarContent(props: SidebarProps) {
     setSubthreadDraftMenu({ requestedPosition: position, draft });
   });
 
+  // A trigger's second click closes the menu it opened. The trigger stops
+  // the click, so the window listener that closes the menu never sees it.
+  // The card's Other machines… always opens (`reopen`).
   const openDirectoryTargetMenu = useEventCallback((
     directory: NavigationDirectorySummary,
     position: ThreadContextMenuPosition,
+    fromIndex?: boolean,
+    reopen?: boolean,
   ): void => {
+    const open = directoryTargetMenu;
+    if (
+      !reopen
+      && open?.directoryKey === directory.key
+      && Boolean(open.fromIndex) === Boolean(fromIndex)
+    ) {
+      setDirectoryTargetMenu(undefined);
+      return;
+    }
     rememberMenuOpener(directoryTargetMenuOpenerRef, directoryTargetMenuRef);
     setContextMenu(undefined);
     setDirectoryContextMenu(undefined);
@@ -2966,6 +3065,7 @@ function SidebarContent(props: SidebarProps) {
       directoryKey: directory.key,
       directoryLabel: formatDirectoryDisplayLabel(directory) ?? directory.label,
       directory: federationProjectDirectory(directory),
+      ...(fromIndex ? { fromIndex: true } : {}),
     });
   });
 
@@ -2974,7 +3074,19 @@ function SidebarContent(props: SidebarProps) {
   const openProjectCardOtherMachines = useEventCallback((
     directory: NavigationDirectorySummary,
     anchor: HTMLElement,
+    trigger?: HTMLElement,
   ): void => {
+    // A card opened from a project index name hangs the menu from that
+    // name's machine button, as the name's own chevron does.
+    const indexMachines = trigger?.closest(".project-index")
+      ? trigger.closest("li")?.querySelector<HTMLElement>(
+        ":scope > .project-index__launch > [aria-haspopup='menu']",
+      )
+      : undefined;
+    if (indexMachines) {
+      openDirectoryTargetMenu(directory, projectIndexMenuPosition(indexMachines), true, true);
+      return;
+    }
     // The card closes as the menu opens, so the menu hangs from the header's
     // own machine button, which shows it as open. A header scrolled out of
     // the lane is still laid out, so it counts only inside the scroll
@@ -2993,7 +3105,7 @@ function SidebarContent(props: SidebarProps) {
       anchorTop: rect.top,
       anchorLeft: rect.left,
       anchorRight: rect.right,
-    });
+    }, false, true);
   });
   const startProjectCardThreadOnPeer = useEventCallback((
     instanceId: string,
@@ -3051,19 +3163,14 @@ function SidebarContent(props: SidebarProps) {
     () => ({ ...projectCard, threads: renderedThreads }),
     [projectCard, renderedThreads],
   );
-  const directoryForProjectCard = useEventCallback((key: string) =>
-    renderedDirectories.find((directory) => directory.key === key));
-  const projectIndexCard = useMemo(() => ({
-    enter: (key: string, target: HTMLElement): boolean => {
-      const card = projectCardRef.current;
-      const directory = directoryForProjectCard(key);
-      if (!card || !directory || !card.applies(directory)) return false;
-      card.enter(target, directory);
-      return true;
-    },
-    leave: (target: HTMLElement): void => projectCardRef.current?.leave(target),
-    hide: (): void => projectCardRef.current?.hide(),
-  }), [directoryForProjectCard]);
+  const indexLaunch = useProjectIndexActions(
+    renderedDirectories,
+    projectCardRef,
+    startProjectCardThreadHere,
+    openDirectoryTargetMenu,
+    listedFederationThreadTargets.length > 0,
+    directoryTargetMenu,
+  );
 
   // One card for every thread row, opened by delegation from the sidebar
   // root. Its actions are the row's context-menu handlers, bound per thread.
@@ -4740,7 +4847,10 @@ function SidebarContent(props: SidebarProps) {
               onOpenContextMenu={openProjectIndexContextMenu}
               onDropProject={projectIndexReorders ? dropProjectFromIndex : undefined}
               onMoveProject={projectIndexReorders ? moveProjectFromIndex : undefined}
-              projectCard={projectIndexCard}
+              projectCard={indexLaunch.projectCard}
+              onNewThread={indexLaunch.onNewThread}
+              onOpenMachineMenu={indexLaunch.onOpenMachineMenu}
+              machineMenuKey={indexLaunch.machineMenuKey}
             />
           ) : null}
           <div
@@ -4813,9 +4923,7 @@ function SidebarContent(props: SidebarProps) {
                     ? openDirectoryTargetMenu
                     : undefined
                 }
-                openFederationTargetMenuDirectoryKey={
-                  directoryTargetMenu?.directoryKey
-                }
+                openFederationTargetMenuDirectoryKey={indexLaunch.headerMenuKey}
                 projectCardRef={projectCardRef}
                 onPrefetchPullRequests={forwardedPrefetchPullRequests}
                 onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}

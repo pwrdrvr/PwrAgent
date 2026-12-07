@@ -54,8 +54,15 @@ export type ProjectHeaderCardOptions = {
   peers: readonly FederationThreadTarget[];
   threads: readonly NavigationThreadSummary[];
   onStartOnPeer?: (instanceId: string, directory: NavigationDirectoryView) => void;
-  /** Opens the full machine menu, anchored to `anchor`. */
-  onOtherMachines?: (directory: NavigationDirectoryView, anchor: HTMLElement) => void;
+  /**
+   * Opens the full machine menu, anchored to `anchor`. `trigger` is what the
+   * card opened from: a project header, or a project index name.
+   */
+  onOtherMachines?: (
+    directory: NavigationDirectoryView,
+    anchor: HTMLElement,
+    trigger?: HTMLElement,
+  ) => void;
 };
 
 export type ProjectHeaderCardHandle = {
@@ -169,6 +176,7 @@ export const ProjectHeaderCardHost = forwardRef<
         <ProjectHeaderCard
           directory={directory}
           options={optionsRef.current}
+          trigger={target}
           onDone={hide}
           onContentResize={relayout}
         />
@@ -234,6 +242,8 @@ export function projectHeaderCardApplies(
 export function ProjectHeaderCard(props: {
   directory: NavigationDirectoryView;
   options: ProjectHeaderCardOptions;
+  /** What the card opened from, for Other machines… to hang its menu on. */
+  trigger?: HTMLElement;
   onDone: () => void;
   /** The card's height changed after it was shown. */
   onContentResize?: () => void;
@@ -390,7 +400,7 @@ export function ProjectHeaderCard(props: {
             className="project-card__target project-card__target--more"
             onClick={(event) => {
               const anchor = event.currentTarget;
-              options.onOtherMachines?.(directory, anchor);
+              options.onOtherMachines?.(directory, anchor, props.trigger);
               onDone();
             }}
           >
