@@ -11,7 +11,7 @@ import { supportsBulkDisplayReads } from "./thread-display-bulk-reads";
 export function useThreadDisplayResource(params: {
   desktopApi?: DesktopApi;
   thread?: Pick<NavigationThreadSummary, "id" | "source" | "federation" | "updatedAt">;
-  resource?: "pricing" | "subagents";
+  resource?: "pricing" | "native-usage" | "subagents";
   subAgentLens?: SubAgentLens;
   pricingGateGroup?: PricingGateSelection;
 }) {
@@ -60,6 +60,7 @@ export function useThreadDisplayResource(params: {
       // collection does not refetch in response to unrelated ledger events.
       if (method === "turn/started" || method === "turn/completed"
         || (resource === "pricing" && ["thread/pricing/updated", "thread/tokenUsage/updated", "thread/toolAccounting/updated", "thread/subAgents/updated"].includes(method))
+        || (resource === "native-usage" && (method === "thread/tokenUsage/updated" || method === "thread/pricing/updated"))
         || (resource === "subagents" && method === "thread/subAgents/updated")) refresh();
     });
   }, [instanceId, key, params.desktopApi, params.resource, params.thread?.id, params.thread?.source]);

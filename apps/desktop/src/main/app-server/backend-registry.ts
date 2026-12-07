@@ -9493,6 +9493,11 @@ export class DesktopBackendRegistry {
     return response;
   }
 
+  private readCodexPricingSnapshot(threadId: string, scope: "full" | "native-usage" = "full") {
+    return this.withCodexThreadClient(threadId, async (client) =>
+      await client.readThreadPricingSnapshot?.(threadId, scope), undefined, false);
+  }
+
   private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
     if (!request.display) return await this.readThreadData(request);
     const backend = request.backend ?? "codex";
@@ -9580,6 +9585,15 @@ export class DesktopBackendRegistry {
         },
       };
     }
+    if (request.display.resource === "native-usage") {
+      this.assertNotBootstrap("readThread");
+      if (backend !== "codex") throw new Error("Native usage is available only for Codex threads.");
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId, "native-usage");
+      return projectThreadDisplay({
+        backend, threadId: request.threadId, fetchedAt: Date.now(),
+        replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      }, request, { nativeUsageUsdMicros: snapshot?.nativeUsageUsdMicros });
+    }
     if (request.display.resource === "accounting") {
       this.assertNotBootstrap("readThread");
       const thread = { backend, threadId: request.threadId };
@@ -9636,10 +9650,9 @@ export class DesktopBackendRegistry {
       });
     }
     const pricing = await this.threadUsageLedger.readThreadPricingWithLiveTokenMiser({ backend, threadId: request.threadId });
-    if (backend === "codex" && request.display.resource === "pricing"
+    if (backend === "codex" && resource === "pricing" && !request.display.pricingGateGroup
       && pricing.summaries.length === 0 && !pricing.lines.some((line) => line.status !== "superseded")) {
-      const snapshot = await this.withCodexThreadClient(request.threadId, async (client) =>
-        await client.readThreadPricingSnapshot?.(request.threadId), undefined, false);
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId);
       if (snapshot) {
         const modelLabel = this.codexBackendSummary?.launchpadOptions?.models?.find((model) => model.id === snapshot.model)?.label;
         const localModel = Boolean(snapshot.model && this.resolveCodexLocalModelIdsFn().includes(snapshot.model));

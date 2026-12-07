@@ -1963,7 +1963,7 @@ export const THREAD_DISPLAY_LEGACY_MAX_PAGE_ROWS = 50;
 /** Display resources have independent pages. Transcript loads never carry accounting ledgers. */
 export type ThreadDisplayRead = {
   subAgentLens?: SubAgentLens;
-  resource: "transcript" | "activity" | "reasoning" | "accounting" | "pricing" | "tools" | "incident" | "subagents" | "subagent";
+  resource: "transcript" | "activity" | "reasoning" | "accounting" | "pricing" | "native-usage" | "tools" | "incident" | "subagents" | "subagent";
   /** Opt in only when the viewer supports resolving collapsed activity details. */
   deferActivityDetails?: boolean;
   /** Opt in only when the viewer supports resolving collapsed reasoning bodies on expand. */
@@ -2000,7 +2000,10 @@ export type ThreadDisplayData = {
   incident?: ThreadIncidentSummary;
   /** The accounting resource carries an empty summary and returns usage activities in replay. */
   pricing: Omit<ThreadPricingDisplay, "rows" | "spendByModel">;
-  pricingPage?: ThreadPricingDisplay;
+  pricingPage?: ThreadPricingDisplay & {
+    /** The owner can serve native usage independently of the recorded ledger. */
+    nativeUsageDeferred?: true;
+  };
   toolsPage?: ThreadToolAccounting;
   toolTotals?: ToolAccountingTotals;
   nextCursor?: string;
