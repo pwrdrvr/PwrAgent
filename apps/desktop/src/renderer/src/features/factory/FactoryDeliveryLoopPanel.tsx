@@ -353,12 +353,17 @@ export function useFactoryDeliveryLoop(options: {
     setError(undefined);
     try {
       let next = await command(cmd);
-      if (refreshOnSync && cmd.action === "set_trackers" && activeKeyRef.current === requestedKey) {
+      if (
+        refreshOnSync
+        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team")
+        && activeKeyRef.current === requestedKey
+      ) {
+        const refreshTeamKey = cmd.action === "set_linear_team" ? cmd.linearTeamKey : linearTeamKey;
         try {
           next = await command({
             action: "snapshot",
             projectKey: requestedKey,
-            ...(linearTeamKey ? { linearTeamKey } : {}),
+            ...(refreshTeamKey ? { linearTeamKey: refreshTeamKey } : {}),
             refresh: true,
           });
         } catch {

@@ -735,14 +735,26 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     });
   };
 
+  const handleResetToRepoDefaults = () => {
+    const overridesRepo = deliveryLoopSnapshot?.configSources?.overridesRepo;
+    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy || !overridesRepo) return;
+    void onDeliveryLoopCommand({
+      action: "set_trackers",
+      projectKey: deliveryLoopSnapshot.projectKey,
+      ...(overridesRepo.trackers ? { enabledTrackers: null } : {}),
+      ...(overridesRepo.redMain ? { redMainEnabled: null } : {}),
+    });
+  };
+
   const handleTeamChange = (nextTeamRaw: string) => {
     const nextTeam = nextTeamRaw.trim().toUpperCase();
     if (!nextTeam || nextTeam === activeTeamKey) return;
     onChangeLinearTeam?.(nextTeam);
     if (onDeliveryLoopCommand && deliveryLoopSnapshot) {
+      // set_linear_team keeps the loop's mode; enroll would drop a Live loop to dry run.
       void onDeliveryLoopCommand(
         loopEnrolled
-          ? { action: "enroll", projectKey: deliveryLoopSnapshot.projectKey, linearTeamKey: nextTeam }
+          ? { action: "set_linear_team", projectKey: deliveryLoopSnapshot.projectKey, linearTeamKey: nextTeam }
           : { action: "snapshot", projectKey: deliveryLoopSnapshot.projectKey, linearTeamKey: nextTeam },
       );
     }
@@ -898,8 +910,21 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               })}
             </div>
             {sourceProvenance ? (
-              <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
-                {sourceProvenance.label}
+              <span className="factory-loop-card__provenance-group">
+                <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
+                  {sourceProvenance.label}
+                </span>
+                {deliveryLoopSnapshot.configSources?.overridesRepo ? (
+                  <button
+                    type="button"
+                    className="button button--ghost factory-btn--sm"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    title="Clear the choices saved to this profile and use .pwragent/FACTORY.md."
+                    onClick={handleResetToRepoDefaults}
+                  >
+                    Reset to repo defaults
+                  </button>
+                ) : null}
               </span>
             ) : null}
           </div>
