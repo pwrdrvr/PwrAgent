@@ -125,6 +125,18 @@ describe("DiscordAdapter", () => {
             },
           ],
         }),
+        createApplicationCommand("cmd-p", {
+          description: "Send a saved prompt to the bound PwrAgent thread.",
+          name: "p",
+          options: [
+            {
+              description: "Prompt name, then any text to add, such as: review focus on auth",
+              name: "args",
+              required: false,
+              type: 3,
+            },
+          ],
+        }),
         createApplicationCommand("cmd-help", {
           description: "Show available PwrAgent commands and how to invoke them.",
           name: "help",
@@ -190,7 +202,7 @@ describe("DiscordAdapter", () => {
         name: "resume",
       }),
     );
-    expect(api.createApplicationCommand).toHaveBeenCalledTimes(9);
+    expect(api.createApplicationCommand).toHaveBeenCalledTimes(10);
     expect(api.createApplicationCommand).toHaveBeenCalledWith(
       DISCORD_APP_ID,
       expect.objectContaining({
@@ -234,7 +246,7 @@ describe("DiscordAdapter", () => {
     await adapter.start(async () => {});
 
     expect(api.listApplicationCommands).toHaveBeenCalledWith(DISCORD_APP_ID);
-    expect(api.createApplicationCommand).toHaveBeenCalledTimes(11);
+    expect(api.createApplicationCommand).toHaveBeenCalledTimes(12);
     expect(api.createApplicationCommand).toHaveBeenCalledWith(
       DISCORD_APP_ID,
       expect.objectContaining({
