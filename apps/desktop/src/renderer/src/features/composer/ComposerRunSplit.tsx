@@ -133,7 +133,7 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
       {open ? (
         <div
           aria-label="Environment and commands"
-          className="composer-dropdown__menu composer-run__menu"
+          className="composer-dropdown__menu composer-dropdown__menu--dense composer-run__menu"
           id={menuId}
           ref={menuRef}
           role="menu"
