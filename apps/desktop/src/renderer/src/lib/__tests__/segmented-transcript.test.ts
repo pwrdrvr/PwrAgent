@@ -747,6 +747,12 @@ it("routes repeated file deliveries without reading unrelated archived calls aga
   const detail = { id: `detail-${size - 1}`, kind: "command" as const, label: "Call", status: "completed" as const,
     outputFiles: [{ kind: "resource" as const, server: "reports", name: "Report", uri: "reports:1" }] };
   history = reviseArchivedOutputFiles(history, index, "old", detail)!;
+  // A repeated result can supply its lifecycle after the file is already visible.
+  const timed = { ...detail, startedAtMs: 100, completedAtMs: 130 };
+  history = reviseArchivedOutputFiles(history, index, "old", timed)!;
+  expect(combineTranscriptEntries(history, index, []).at(-1)).toMatchObject({
+    startedAtMs: 100, completedAtMs: 130, details: [timed],
+  });
   reads = 0;
   for (let i = 0; i < deliveries; i++) {
     expect(reviseArchivedOutputFiles(history, index, "old", detail)).toBe(history);

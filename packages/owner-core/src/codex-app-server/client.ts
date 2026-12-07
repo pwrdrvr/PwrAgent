@@ -70,6 +70,7 @@ import {
   subAgentActivitySummaryParts,
   subAgentTargetLabel,
 } from "@pwragent/shared/subagent-activity";
+import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { formatCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
 import {
@@ -5766,6 +5767,7 @@ function summarizeActivityItems(
       }
       const subject = webAction?.subject ?? query;
       const explicitTitle = pickString(args ?? {}, ["title"]);
+      const outputFiles = normalizedItemType === "mcptoolcall" ? codexMcpOutputFiles(item) : undefined;
       const mcpCommandDetail =
         normalizedItemType === "mcptoolcall" && toolName
           ? buildMcpToolCommandDetail({ item, toolName, elapsedMs })
@@ -5807,13 +5809,14 @@ function summarizeActivityItems(
           subject ? `: ${subject}` : "",
         ].join(""),
         ...(images.length > 0 ? { images } : {}),
+        ...(outputFiles?.length ? { outputFiles } : {}),
         ...(mcpCommandDetail || dynamicCommandDetail
           ? { command: mcpCommandDetail ?? dynamicCommandDetail }
           : {}),
         ...(mcpAppResourceUri ? { mcpAppResourceUri } : {}),
         ...(browserUse ? { browserUse } : {}),
         status: itemStatus
-      });
+      }, normalizedItemType === "mcptoolcall");
     }
   }
 

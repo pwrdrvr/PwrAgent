@@ -967,8 +967,69 @@ it("does not rewrite a mid-turn replayed command that completed live to cancelle
     { kind: "completeTurn" },
   ]));
 
+it("routes a native completion to its own call after a mid-turn read of same-name tools", async () => {
+  const sim = new CodexThreadSimulation();
+  sim.startTurn();
+  sim.startTool("call", "mcp_tool", 0);
+  sim.startTool("call-1", "mcp_tool", 0);
+  const thread = buildThread(sim.now);
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => { sim.emit = listener; return () => undefined; },
+    readThread: async () => sim.read(),
+  };
+  const { result, unmount } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+  try {
+    await waitFor(() => expect(result.current.entries.some((row) => row.id === "activity-call")).toBe(true));
+    await act(async () => sim.emit({ backend: "codex", notification: { method: "item/completed", params: {
+      threadId: thread.id, turnId: ACTIVE_TURN, item: {
+        id: "call", type: "mcpToolCall", server: "pwragent", tool: "tool_0", status: "completed",
+        result: { content: [{ type: "resource_link", name: "Report", uri: "reports:1" }] },
+      },
+    } } }));
+    const details = result.current.entries.flatMap((row) => row.type === "activity" ? row.details : []);
+    expect(details.map(({ id, status, outputFiles }) => [id, status, outputFiles?.map((file) => file.name)]))
+      .toEqual([["call", "completed", ["Report"]], ["call-1", "in_progress", undefined]]);
+  } finally {
+    unmount();
+  }
+});
+
 // Regression for live command output streaming after a mid-turn read captures
 // an in_progress commandActions command as `${id}-1`.
+it("adds late resource links to their reopened Codex call once, after the turn ends", async () => {
+  const sim = new CodexThreadSimulation();
+  sim.startTurn();
+  sim.startTool("call", "mcp_tool", 0);
+  sim.finishTool("call", "completed");
+  sim.completeTurn();
+  const thread = buildThread(sim.now);
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => { sim.emit = listener; return () => undefined; },
+    readThread: async () => sim.read(),
+  };
+  const { result, unmount } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+  const link = (name: string, uri: string) => ({ type: "resource_link", name, uri });
+  const pdf = link("Report", "https://example.org/report.pdf");
+  const job = link("Job", "reports://jobs/42");
+  try {
+    await waitFor(() => expect(result.current.entries.some((row) => row.id === "activity-call")).toBe(true));
+    for (const [delivery, expected] of [[[pdf], [pdf]], [[job], [pdf, job]], [[pdf], [pdf, job]]] as const) {
+      await act(async () => sim.emit({ backend: "codex", notification: { method: "item/completed", params: {
+        threadId: thread.id, turnId: ACTIVE_TURN, item: {
+          type: "mcpToolCall", id: "call", server: "pwragent", environmentId: "dev", tool: "generate",
+          status: "completed", result: { content: delivery },
+        },
+      } } }));
+      const rows = result.current.entries.filter((row) => row.type === "activity" && row.details.some((d) => d.id === "call"));
+      expect(rows).toMatchObject([{ id: "activity-call", turn: { id: ACTIVE_TURN }, details: [{
+        id: "call", outputFiles: expected.map(({ uri, name }) => ({ kind: "resource", server: "pwragent", environmentId: "dev", uri, name })),
+      }] }]);
+    }
+  } finally {
+    unmount();
+  }
+});
+
 it("delivers item/commandExecution/outputDelta to an in_progress replayed commandActions item without touching read actions", async () => {
   let emit: (event: AgentEvent) => void = () => undefined;
   const turn: AppServerThreadTurnMetadata = {

@@ -260,6 +260,24 @@ describe("ThreadView", () => {
     cleanup();
   });
 
+  it("lists a completed native Codex call's returned file in Details and at turn end", () => {
+    const file = { kind: "resource" as const, server: "reports", uri: "reports:42", name: "Inspection record" };
+    const thread = buildTimestampTargetThread("reports", "Inspection report");
+    render(<ThreadView
+      activeContextTab="edits" contextRailPinned
+      addOptimisticUserMessage={() => "prompt"} backends={[]} clearPendingRequest={() => undefined}
+      composerDisabled loading={false} loadingMore={false} messageCount={0}
+      onLoadOlder={async () => undefined} removeOptimisticMessage={() => undefined}
+      selectedThread={{ ...thread, source: "codex" }} skills={[]}
+      transcriptEntries={[{ id: "call", type: "activity", turn: { id: "turn", status: "completed" },
+        summary: "Exported report", details: [{ id: "export", kind: "command", status: "completed",
+          label: "Exported report", outputFiles: [file] }] }]}
+    />);
+    for (const role of ["region", "complementary"] as const) {
+      expect(within(screen.getByRole(role, { name: "Output files" })).getByText(file.name)).toBeVisible();
+    }
+  });
+
   it.each([
     { state: "empty", loading: false },
     { state: "loading", loading: true },
