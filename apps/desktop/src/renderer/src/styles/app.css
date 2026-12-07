@@ -6141,11 +6141,27 @@ textarea,
 .selected-thread-dock-band {
   position: absolute;
   z-index: 7;
-  top: var(--selected-thread-dock-top, 0px);
   right: var(--sidebar-lane-inset);
   left: var(--sidebar-lane-inset);
   height: var(--selected-thread-dock-reserve, 0px);
   background: var(--bg-sidebar);
+}
+
+.selected-thread-dock-band--top {
+  top: var(--selected-thread-dock-top, 0px);
+}
+
+/* The bottom dock is the mirror image: it sits at the list's bottom edge,
+   below the stuck section dividers, and while it is up the region carries
+   `.has-selected-thread-dock-bottom`, which lifts every divider stuck to the
+   bottom by the same reserve. The dock then never moves as Unpinned,
+   Snoozed, and Settled dividers arrive at or leave the bottom edge. */
+.selected-thread-dock-band--bottom {
+  bottom: var(--selected-thread-dock-bottom, 0px);
+}
+
+.sidebar__scroll-region.has-selected-thread-dock-bottom {
+  --selected-thread-dock-lift: var(--selected-thread-dock-reserve, 0px);
 }
 
 .sidebar__scroll-region.has-selected-thread-dock-top .directory-row__header,
@@ -12975,11 +12991,11 @@ button.stack-display__thread,
      the rows' own layers (the sub-thread toggle is z 4). The top offset is
      the header's measured height, published on the section by
      DirectoriesList; 24px is the summary's floor, for the first frame.
-     The selected thread's bottom dock sits above the stuck divider
-     (`stuckBandBottom`). */
+     The selected thread's bottom dock sits below the stuck divider, which
+     sticks higher by `--selected-thread-dock-lift` while it is up. */
   position: sticky;
   top: var(--directory-row-header-height);
-  bottom: calc(-1 * var(--directory-list-end-pad, 0px));
+  bottom: calc(var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
   z-index: 5;
   /* Opaque and as wide as the header: out to the section edges over the
      lane's 8px insets (`.directory-row__threads`), so a selected row's
@@ -12997,15 +13013,15 @@ button.stack-display__thread,
    show through. */
 .directory-row__threads--snoozed .directory-row__thread-divider[data-section="unpinned"],
 .directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
-  bottom: calc(24px - var(--directory-list-end-pad, 0px));
+  bottom: calc(24px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
 .directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
-  bottom: calc(48px - var(--directory-list-end-pad, 0px));
+  bottom: calc(48px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
 .directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="snoozed"] {
-  bottom: calc(24px - var(--directory-list-end-pad, 0px));
+  bottom: calc(24px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
 /* Snoozed and Settled have no `.directory-row__pin-drop-boundary` above them,
