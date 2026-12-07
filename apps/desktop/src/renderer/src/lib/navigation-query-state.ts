@@ -168,6 +168,13 @@ export function navigationRetainedRange(state: NavigationPageState): NavigationQ
     start: page.rangeStart ?? 0, count } : undefined;
 }
 
+/** Revision hashes identify content. Only the serving epoch's observation orders it. */
+export function navigationPagePredates(page: NavigationQueryPage, previous: NavigationQueryPage): boolean {
+  return page.ownerEpoch === previous.ownerEpoch && page.observation !== undefined && previous.observation !== undefined
+    && Number.isSafeInteger(page.observation) && Number.isSafeInteger(previous.observation)
+    && page.observation < previous.observation;
+}
+
 /** A continuation can extend only the precise generation that requested it. */
 export function applyNavigationPage(params: {
   state: NavigationPageState;
@@ -200,7 +207,8 @@ export function applyNavigationPage(params: {
       || page.countsRevision !== previous.countsRevision || page.ownerEpoch !== previous.ownerEpoch) {
       throw new Error("Navigation unchanged response has no complete matching baseline.");
     }
-    return { ...state, acceptedSequence: sequence, stale: false, error: undefined };
+    return { ...state, acceptedSequence: sequence, stale: false, error: undefined,
+      page: navigationPagePredates(previous, page) ? { ...previous, observation: page.observation } : previous };
   }
   if (cursor) {
     if (!previous || previous.nextCursor !== cursor || previous.queryKey !== page.queryKey

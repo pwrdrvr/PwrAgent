@@ -3127,6 +3127,8 @@ export type NavigationQueryPage = {
   generation: string;
   ownerEpoch: string;
   countsRevision: string;
+  /** Serving process's input observation, comparable only within ownerEpoch. */
+  observation?: number;
   coverage: NavigationQueryCoverage;
   counts: NavigationCounts;
   /** Exact item count for the queried collection, distinct from thread facet counts. */

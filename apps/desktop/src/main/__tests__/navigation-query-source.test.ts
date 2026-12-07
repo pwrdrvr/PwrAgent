@@ -432,7 +432,7 @@ it.each(["unchanged", "saved", "directory", "overlay", "claim write", "snooze ex
       expect(verified.entries[0]?.row.pinnedRank).toBe(change === "overlay" ? "fixture" : undefined);
       if (change === "claim write") expect(verified.entries[0]?.row.prAutoDispatchActive).toBe(true);
       if (change === "snooze expiry") expect(verified.entries[0]?.row.inbox.inInbox).toBe(true);
-      expect(joins).toHaveBeenCalledTimes(change === "unchanged" || change === "saved" ? 1 : 2);
+      expect(joins).toHaveBeenCalledTimes(change === "unchanged" || change === "saved" ? 1 : change === "concurrent discovery" ? 3 : 2);
 
       if (change === "unchanged") {
         await loadSidebarNavigationQueryIndex({ registry: source.registry, callerReason: "remove-navigation-directory", requireVerifiedDirectories: true });
@@ -440,7 +440,7 @@ it.each(["unchanged", "saved", "directory", "overlay", "claim write", "snooze ex
         expect(checkout).toHaveBeenLastCalledWith([nested], expect.objectContaining({ fresh: true, verified: true }));
         expect(joins).toHaveBeenCalledTimes(2);
       }
-      if (change === "concurrent discovery") await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(2));
+      if (change === "concurrent discovery") expect(notify).toHaveBeenCalledOnce();
     } finally {
       release.resolve();
       clock.mockRestore();

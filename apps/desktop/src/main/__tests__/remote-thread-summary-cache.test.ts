@@ -2317,3 +2317,97 @@ describe("watched peer threads", () => {
     }
   });
 });
+
+it("keeps an observed mount and its relayed child when the next complete batch omits the root", async () => {
+  const root = { ...stampedThread({ instanceId: "peer-a", threadId: "root", title: "Observed" }),
+    inbox: { inInbox: true } };
+  const child = { ...stampedThread({ instanceId: "peer-b", threadId: "child", title: "Child" }),
+    parentThreadId: "root", parentThreadInstanceId: "peer-a" };
+  const sibling = stampedThread({ instanceId: "peer-a", threadId: "sibling", title: "Sibling" });
+  const mounts = [pin({ instanceId: "peer-a", threadId: "root" }), pin({ instanceId: "peer-a", threadId: "sibling" })];
+  let observed = [root, child, sibling];
+  const fetchPinnedSnapshot = vi.fn(async () => snapshotOf(observed));
+  const cache = new RemoteThreadSummaryCache({
+    peers: () => [peer("peer-a")], fetchSnapshot: vi.fn(), fetchPinnedSnapshot,
+    fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+  });
+  const visible = () => cache.readPinnedThreads(mounts).threads.map(({ id, title, inbox }) => [id, title, inbox.inInbox]);
+  try {
+    visible();
+    await settle();
+    expect(visible()).toEqual([["root", "Observed", true], ["sibling", "Sibling", false], ["child", "Child", false]]);
+    observed = [{ ...sibling, title: "Renamed sibling" }];
+    cache.invalidate("peer-a");
+    await settle();
+    expect(visible()).toEqual([["root", "Observed", true], ["sibling", "Renamed sibling", false], ["child", "Child", false]]);
+    observed = [{ ...root, inbox: { inInbox: false } }, sibling];
+    cache.invalidate("peer-a");
+    await settle();
+    expect(visible()).toEqual([["root", "Observed", false], ["sibling", "Sibling", false]]);
+  } finally { cache.dispose(); }
+});
+
+it("keeps the mounted viewer closure when widening demand and through a peer reconnect", async () => {
+  const root = stampedThread({ instanceId: "peer-a", threadId: "root", title: "Observed root" });
+  const child = { ...stampedThread({ instanceId: "peer-b", threadId: "child", title: "Child" }),
+    parentThreadId: "root", parentThreadInstanceId: "peer-a" };
+  const other = stampedThread({ instanceId: "peer-a", threadId: "other", title: "Observed other" });
+  const mounts = [pin({ instanceId: "peer-a", threadId: "root" })];
+  let connected = true;
+  let next = Promise.resolve(snapshotOf([root, child]));
+  const cache = new RemoteThreadSummaryCache({
+    peers: () => connected ? [peer("peer-a")] : [], fetchSnapshot: vi.fn(), fetchPinnedSnapshot: () => next,
+    fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => connected,
+    peerStatus: () => ({ status: connected ? "connected" : "disconnected" }),
+  });
+  const visible = () => cache.readPinnedThreads(mounts).threads.map(({ id, title }) => [id, title]);
+  const held = [["root", root.title], ["other", "other"], ["child", child.title]];
+  const reply = Promise.withResolvers<NavigationSnapshot>();
+  try {
+    visible();
+    await settle();
+    expect(visible()).toEqual([["root", root.title], ["child", child.title]]);
+    next = reply.promise;
+    mounts.push(pin({ instanceId: "peer-a", threadId: "other" }));
+    expect(visible()).toEqual(held);
+    connected = false;
+    cache.invalidate("peer-a");
+    expect(visible()).toEqual(held);
+    connected = true;
+    cache.invalidate("peer-a");
+    expect(visible()).toEqual(held);
+    reply.resolve(snapshotOf([root, child, other]));
+    await settle();
+    expect(visible()).toEqual([["root", root.title], ["other", other.title], ["child", child.title]]);
+    mounts.shift();
+    expect(visible()).toEqual([["other", other.title]]);
+  } finally { reply.resolve(snapshotOf([])); cache.dispose(); }
+});
+
+it("does not certify sparse membership when a requested mount is absent from the owner batch", async () => {
+  const root = stampedThread({ instanceId: "peer-a", threadId: "root", title: "Root" });
+  const child = { ...stampedThread({ instanceId: "peer-a", threadId: "child", title: "Child" }), parentThreadId: root.id };
+  let observed = [root, child];
+  const fetchPinnedSnapshot = vi.fn(async () => snapshotOf(observed));
+  const onPeerInterestChanged = vi.fn();
+  const cache = new RemoteThreadSummaryCache({
+    peers: () => [{ ...peer("peer-a"), capabilities: ["thread_navigation", "navigation_group_invalidations"] }],
+    fetchSnapshot: vi.fn(), fetchPinnedSnapshot, onPeerInterestChanged,
+    fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+  });
+  try {
+    cache.readPinnedThreads([pin({ instanceId: "peer-a", threadId: root.id })]);
+    await settle();
+    observed = [];
+    cache.invalidate("peer-a");
+    await settle();
+    expect(onPeerInterestChanged).toHaveBeenLastCalledWith([{ instanceId: "peer-a", threadSelection: { kind: "all" } }]);
+    fetchPinnedSnapshot.mockClear();
+    observed = [root, { ...child, title: "Renamed" }];
+    cache.invalidate("peer-a", { backend: "codex", notification: {
+      method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: child.id },
+    } });
+    await settle();
+    expect(fetchPinnedSnapshot).toHaveBeenCalledOnce();
+  } finally { cache.dispose(); }
+});

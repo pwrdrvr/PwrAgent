@@ -183,6 +183,7 @@ export class LiveNavigationIndex {
   private parentIds = new Map<string, number>();
   private changes = new Map<string, RowChange>();
   private readonly gaps = new Set<AppServerBackendScope | "overlay" | "saved" | "checkout" | "geometry">();
+  private providerRefreshRevision = 0;
   private pending?: Promise<void>;
   private archiveObservation?: ArchiveDisplayDemand;
   private drainingArchiveDisplay?: ArchiveDisplayDemand;
@@ -323,7 +324,10 @@ export class LiveNavigationIndex {
     this.visibilityChanged ||= !replayed && navigationInvalidationMayChangeMembership(n.method);
     if (n.method === "navigation/providerThreads/refreshed") {
       const provider = (n.params as { backend?: AppServerBackendKind }).backend;
-      if (!provider || this.source.backend === "all" || this.source.backend === provider) this.gaps.add(provider ?? this.source.backend);
+      if (!provider || this.source.backend === "all" || this.source.backend === provider) {
+        this.providerRefreshRevision++;
+        this.gaps.add(provider ?? this.source.backend);
+      }
     } else if (n.method === "thread/pin/reordered") {
       for (const id of Object.keys(n.params.pinnedRanks ?? {})) {
         const ref = parseThreadIdentityKey(id);
@@ -519,17 +523,24 @@ export class LiveNavigationIndex {
         observation.apply = apply;
         const former = observation.page;
         observation.page = undefined;
-        if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
-        if (serveStale && this.source.retentionChanged && this.viewers.get(viewer.source) === observation) {
-          const index = createNavigationQuerySnapshot(apply(owner), undefined, owner);
-          observation.page = { owner, index };
-          this.viewerBytes = index === owner ? 0 : this.charge(index);
-          this.reportRetention();
-        }
         if (serveStale && this.viewers.get(viewer.source) === observation && !this.disposed) {
+          const currentOwner = this.snapshot ?? owner;
+          const applied = apply(currentOwner);
+          if (former?.owner === currentOwner && applied.localInstanceId === former.index.localInstanceId
+            && isDeepStrictEqual(applied.threads, former.index.threads) && isDeepStrictEqual(applied.directories, former.index.directories)) {
+            observation.page = former;
+            return;
+          }
+          const index = createNavigationQuerySnapshot(applied, undefined, currentOwner);
+          observation.page = { owner: currentOwner, index };
+          if (this.source.retentionChanged) {
+            this.viewerBytes = index === currentOwner ? 0 : this.charge(index);
+            this.reportRetention();
+          }
           // Viewer-mounted remote pins only affect this host's local sidebar projection.
           this.source.notify(undefined, { localOnly: true });
         }
+        if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
       }).catch((error: unknown) => {
         if (this.viewers.get(viewer.source) === observation) {
           if (previous?.apply) this.viewers.set(viewer.source, previous);
@@ -540,6 +551,8 @@ export class LiveNavigationIndex {
       if (serveStale) void observation.prepare.catch((error: unknown) => this.source.failed(error));
     }
     if (!state.serveStale) await state.prepare;
+    const current = this.viewers.get(viewer.source);
+    if (current && current !== state) return this.viewer(this.snapshot ?? owner, viewer, current.version);
     const now = Date.now();
     if (state.page?.owner === owner) {
       if (!this.hasExpiredSnoozeIn(state.page.index, now)) return state.page.index;
@@ -657,6 +670,7 @@ export class LiveNavigationIndex {
     const unannouncedGap = this.unannouncedGap;
     this.unannouncedGap = false;
     const gaps = [...this.gaps];
+    const providerRefreshRevision = this.providerRefreshRevision;
     this.gaps.clear();
     const seedVerification = this.seedVerification;
     this.seedVerification = undefined;
@@ -779,7 +793,8 @@ export class LiveNavigationIndex {
       index = await this.apply(index!, changes, patch);
     }
     if (this.disposed) throw new Error("Navigation source was replaced.");
-    if (prior && this.directoryReconciliation && this.gaps.size) {
+    const overtakenDiscovery = gaps.length > 0 && providerRefreshRevision !== this.providerRefreshRevision;
+    if (prior && this.gaps.size && (this.directoryReconciliation || overtakenDiscovery)) {
       // A gap discovered while staging this observation has no authority to
       // publish a partial result. Rebuild the writer's staged maps as well.
       if (unannouncedGap) this.unannouncedGap = true;
@@ -815,8 +830,12 @@ export class LiveNavigationIndex {
       else {
         const rowsEqual = <T>(left: readonly T[], right: readonly T[]): boolean =>
           left.length === right.length && left.every((item, pos) => item === right[pos] || JSON.stringify(item) === JSON.stringify(right[pos]));
-        const ownerStateChanged = unannouncedGap && index !== undefined && (
-          prior.coverage?.state !== index.coverage?.state
+        const stateChanged = index !== undefined && (
+          !isDeepStrictEqual(prior.coverage, index.coverage)
+          || !isDeepStrictEqual(prior.directoryCaseAliases, index.directoryCaseAliases)
+          || !isDeepStrictEqual(prior.worktreeProjectAliases, index.worktreeProjectAliases)
+          || !isDeepStrictEqual(prior.worktreeRepositorySources, index.worktreeRepositorySources)
+          || (index.evaluatedAt !== undefined && this.hasExpiredSnoozeIn(prior, index.evaluatedAt))
           || !setsEqual(prior.inputRequestThreadKeys, index.inputRequestThreadKeys)
           || !setsEqual(prior.openQuestionThreadKeys, index.openQuestionThreadKeys)
           || !setsEqual(prior.approvalRequestThreadKeys, index.approvalRequestThreadKeys)
@@ -824,7 +843,7 @@ export class LiveNavigationIndex {
           || !rowsEqual(prior.threads, index.threads)
           || !rowsEqual(prior.directories, index.directories)
         );
-        this.source.notify(undefined, { localOnly: !staleServedToFederation && !ownerStateChanged });
+        if (stateChanged) this.source.notify(undefined, { localOnly: !staleServedToFederation && !unannouncedGap });
       }
     }
     this.directoryReconciliation = false;

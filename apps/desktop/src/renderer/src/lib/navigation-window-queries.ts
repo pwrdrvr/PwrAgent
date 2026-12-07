@@ -37,7 +37,7 @@ import {
   failNavigationPageRead, isNavigationAnchorMissing, isNavigationContinuationInvalid,
   isNavigationCursorExpired, navigationAnchorsEqual,
   navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity,
-  navigationReadWasBusy, navigationRetainedRange, type NavigationPageState,
+  navigationPagePredates, navigationReadWasBusy, navigationRetainedRange, type NavigationPageState,
 } from "./navigation-query-state";
 
 // Changes to one owner's threads or checkouts. A PR status can affect a local thread
@@ -1807,6 +1807,15 @@ export class NavigationWindowQueries {
               throw error;
             }
             lastReply = replyDiagnostic(page);
+            const previous = started.page;
+            if (!request.cursor && request.consumer === "main-sidebar" && previous?.coverage.state === "complete"
+              && (page.coverage.state !== "complete" || navigationPagePredates(page, previous))) {
+              // Keep the displayed range until the owner can give it a new
+              // complete observation. Its absence is also a membership claim.
+              resource.membershipUncertain = true;
+              resource.value = { ...resource.value, state: { ...resource.value.state, stale: true } };
+              throw READ_OVERTAKEN;
+            }
             if (this.pageBytes(page) <= NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
             discardReply();
             // One row over the budget is the owner's own error to raise.
@@ -1987,6 +1996,9 @@ export class NavigationWindowQueries {
           nextReply = lastReply;
         }
         const priorState = resource.value.state;
+        if (page.unchanged && priorState.page && next.state.page !== priorState.page) {
+          next.ownerProof = this.ownerPageProofs.get(priorState.page);
+        }
         // applyNavigationPage validated the retained query, epoch, revision
         // and range. Transfer only a proof still admitted for those rows.
         if ((page.rangeUnchanged || cursor) && priorState.page) {

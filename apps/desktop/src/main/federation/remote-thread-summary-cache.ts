@@ -176,6 +176,31 @@ function mergeSelections(
   return threadSelection(refs);
 }
 
+function retainMissingMountRows(
+  instanceId: string,
+  previous: { threads: NavigationThreadSummary[]; retainedMissingMounts?: NavigationThreadSummary[]; mountTokens?: ReadonlyMap<string, RemoteThreadPin["mountToken"]> },
+  threads: NavigationThreadSummary[],
+  mountTokens: ReadonlyMap<string, RemoteThreadPin["mountToken"]>,
+): NavigationThreadSummary[] | undefined {
+  const observed = new Set(threads.map(summaryKey));
+  const missing = new Set<string>();
+  const candidates = [...previous.threads, ...previous.retainedMissingMounts ?? []]
+    .filter((thread) => !observed.has(summaryKey(thread)));
+  const roots = candidates.filter((thread) => {
+    if (!isThreadOwnedByPeer(thread, instanceId)) return false;
+    const key = buildThreadIdentityKey(thread.source, thread.id);
+    if (!mountTokens.has(key) || !previous.mountTokens?.has(key) || previous.mountTokens.get(key) !== mountTokens.get(key)) return false;
+    missing.add(key);
+    return true;
+  });
+  if (!missing.size) return undefined;
+  const relayedChildren = candidates.filter((thread) =>
+    !isThreadOwnedByPeer(thread, instanceId) && thread.parentThreadId
+    && (!thread.parentThreadInstanceId || thread.parentThreadInstanceId === instanceId)
+    && missing.has(buildThreadIdentityKey(thread.parentThreadBackend ?? thread.source, thread.parentThreadId)));
+  return [...roots, ...relayedChildren];
+}
+
 export class RemoteThreadSummaryCache {
   private readonly cache = new Map<
     string,
@@ -185,6 +210,10 @@ export class RemoteThreadSummaryCache {
       descendants?: boolean;
       selection: FederationThreadSelection;
       threads: NavigationThreadSummary[];
+      /** Display fallback only. Never proves owner coverage or refreshes saved summaries. */
+      retainedMissingMounts?: NavigationThreadSummary[];
+      mountTokens?: ReadonlyMap<string, RemoteThreadPin["mountToken"]>;
+      missingPinnedRoots?: readonly string[];
     }
   >();
   private readonly inFlight = new Map<
@@ -805,12 +834,14 @@ export class RemoteThreadSummaryCache {
         cached
         && cached.fetchedAt !== Number.NEGATIVE_INFINITY
         && !this.inFlight.has(owner)
+        && !cached.retainedMissingMounts?.length
         && cached.threads.every((thread) =>
           isThreadOwnedByPeer(thread, owner) && previousKeys!.has(buildThreadIdentityKey(thread.source, thread.id))),
       );
       if (strictlyShrank && flatCachedSnapshot && cached) {
         cached.threads = cached.threads.filter((thread) =>
           currentKeys.has(buildThreadIdentityKey(thread.source, thread.id)));
+        cached.missingPinnedRoots = cached.missingPinnedRoots?.filter((key) => currentKeys.has(key));
         if (cached.selection.kind === "threads") {
           cached.selection = threadSelection(currentRefs);
         }
@@ -853,16 +884,15 @@ export class RemoteThreadSummaryCache {
 
     for (const [instanceId, group] of pinsByInstanceId) {
       const peer = connectedByInstanceId.get(instanceId);
-      let served: NavigationThreadSummary[] | undefined;
-      let snapshotExpired = false;
-      let fetchFailed = false;
-      if (peer) {
-        const satisfies = this.revalidateMountedSnapshot(peer.target, group.map((pin) => pin.ref));
-        const cachedSnapshot = satisfies ? this.cache.get(instanceId) : undefined;
-        served = cachedSnapshot?.threads;
-        snapshotExpired = cachedSnapshot?.fetchedAt === Number.NEGATIVE_INFINITY;
-        fetchFailed = this.refreshFailures.has(instanceId);
-      }
+      const satisfies = peer && this.revalidateMountedSnapshot(peer.target, group.map((pin) => pin.ref));
+      const cached = this.cache.get(instanceId);
+      // Widened demand and a reconnect keep the last verified intersection.
+      // Missing coverage for a new mount says nothing about the existing ones.
+      const cachedSnapshot = satisfies || cached?.descendants ? cached : undefined;
+      const served = cachedSnapshot?.threads;
+      const retained = cachedSnapshot?.retainedMissingMounts;
+      const snapshotExpired = !satisfies || cachedSnapshot?.fetchedAt === Number.NEGATIVE_INFINITY;
+      const fetchFailed = Boolean(peer && this.refreshFailures.has(instanceId));
       const servedByKey = new Map(
         (served ?? []).filter((thread) => isThreadOwnedByPeer(thread, instanceId)).map((thread) => [
           buildThreadIdentityKey(thread.source, thread.id),
@@ -870,6 +900,8 @@ export class RemoteThreadSummaryCache {
         ]),
       );
       const proofs = this.provenArchived.get(instanceId);
+      const retainedByKey = new Map((retained ?? []).filter((thread) => isThreadOwnedByPeer(thread, instanceId))
+        .map((thread) => [buildThreadIdentityKey(thread.source, thread.id), thread]));
       const settledProofs = this.provenSettled.get(instanceId);
       const pinnedParentKeys = new Set<string>();
       for (const pin of group) {
@@ -883,16 +915,24 @@ export class RemoteThreadSummaryCache {
           continue;
         }
         const isNewOrRemounted = !previousTokens.has(pinKey) || previousTokens.get(pinKey) !== pin.mountToken;
-        const servedThread = servedByKey.get(threadKey);
-        if (servedThread && !(snapshotExpired && (isNewOrRemounted || servedThread.settledAt !== undefined))) {
+        const observedThread = servedByKey.get(threadKey);
+        if (!observedThread && proofs?.has(threadKey) && proofs.get(threadKey) === pin.mountToken) {
+          archived.push(pin.ref);
+          continue;
+        }
+        const sameObservedMount = cachedSnapshot?.mountTokens?.has(threadKey)
+          && cachedSnapshot.mountTokens.get(threadKey) === pin.mountToken;
+        const heldMount = sameObservedMount || (!cachedSnapshot?.descendants && !isNewOrRemounted);
+        const servedThread = observedThread ?? (sameObservedMount && !isNewOrRemounted ? retainedByKey.get(threadKey) : undefined);
+        if (servedThread && !(snapshotExpired && (!heldMount || isNewOrRemounted || servedThread.settledAt !== undefined))) {
           pinnedParentKeys.add(threadKey);
           if (!selectedKeys.has(pinKey)) {
             selectedKeys.add(pinKey);
             threads.push(
-              fetchFailed ? this.dimDegraded(servedThread) : servedThread,
+              !peer ? this.heldOfflineThread(servedThread, instanceId) : fetchFailed ? this.dimDegraded(servedThread) : servedThread,
             );
           }
-          if (!fetchFailed && !snapshotExpired) {
+          if (observedThread && !fetchFailed && !snapshotExpired) {
             refreshed.push({
               ref: pin.ref,
               summary: servedThread,
@@ -906,7 +946,7 @@ export class RemoteThreadSummaryCache {
           archived.push(pin.ref);
           continue;
         }
-        pinnedParentKeys.add(threadKey);
+        if (!snapshotExpired || heldMount) pinnedParentKeys.add(threadKey);
         if (!selectedKeys.has(pinKey)) {
           threads.push(this.fallbackThread(pin, fetchFailed));
           selectedKeys.add(pinKey);
@@ -918,7 +958,7 @@ export class RemoteThreadSummaryCache {
       // viewer sees the same nested tree instead of an orphaned parent row.
       // The child's existing federation stamp identifies its true owner and
       // is preserved by DesktopFederationRuntime when snapshots relay.
-      for (const candidate of served ?? []) {
+      for (const candidate of retained ? [...served ?? [], ...retained] : served ?? []) {
         const candidateFederation = candidate.federation;
         const candidateOwner = candidateFederation?.ref.target;
         if (
@@ -959,7 +999,8 @@ export class RemoteThreadSummaryCache {
           },
         };
         threads.push(
-          fetchFailed ? this.dimDegraded(derivedCandidate) : derivedCandidate,
+          !peer ? this.heldOfflineThread(derivedCandidate, candidateOwner.instanceId)
+            : fetchFailed ? this.dimDegraded(derivedCandidate) : derivedCandidate,
         );
       }
     }
@@ -1232,7 +1273,7 @@ export class RemoteThreadSummaryCache {
     const generation = this.generationFor(instanceId);
     const cached = this.cache.get(instanceId);
     if (cached) cached.allMountedRowsObserved = false;
-    const previous = cached?.threads;
+    const previous = cached?.retainedMissingMounts ? [...cached.threads, ...cached.retainedMissingMounts] : cached?.threads;
     const failedBefore = this.refreshFailures.has(instanceId);
     // Watched threads ride the same read. Only pins are proved archived:
     // a watched thread the owner no longer lists simply leaves the lens.
@@ -1254,15 +1295,14 @@ export class RemoteThreadSummaryCache {
         if (generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
         const provedSettled = this.recordSettledPins(target.instanceId, pins, threads);
         const unpublished = this.unpublishedPinnedRows.delete(instanceId);
-        const changed = unpublished
-          || previous === undefined
-          || JSON.stringify(previous) !== JSON.stringify(threads);
         const returned = new Set(threads.filter((thread) => isThreadOwnedByPeer(thread, instanceId))
           .map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
         const accepted = this.cache.get(instanceId);
         if (accepted?.descendants && accepted.threads === threads) {
           accepted.allMountedRowsObserved = refs.every((ref) => returned.has(buildThreadIdentityKey(ref.backend, ref.threadId)));
         }
+        const displayed = accepted?.retainedMissingMounts ? [...threads, ...accepted.retainedMissingMounts] : threads;
+        const changed = unpublished || previous === undefined || JSON.stringify(previous) !== JSON.stringify(displayed);
         const missing = pins.map((pin) => buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId))
           .filter((key) => !returned.has(key) && !this.provenArchived.get(instanceId)?.has(key)).sort();
         const missingSignature = JSON.stringify(missing);
@@ -1272,7 +1312,7 @@ export class RemoteThreadSummaryCache {
             missingCount: missing.length, threadKeys: missing.slice(0, 10).map((key) => key.slice(0, 200)) });
         }
         if (failedBefore || changed || provedArchived || provedSettled) {
-          this.publishPinnedSummaries(instanceId, threads, failedBefore || provedArchived || provedSettled);
+          this.publishPinnedSummaries(instanceId, displayed, failedBefore || provedArchived || provedSettled);
         }
       },
       (error: unknown) => {
@@ -1616,12 +1656,24 @@ export class RemoteThreadSummaryCache {
           this.unpublishedPinnedRows.add(target.instanceId);
         }
       }
-      const knownMembers = this.hasRetainedPinnedMembership(target.instanceId) ? this.pinnedThreadKeys(target.instanceId) : undefined;
+      const previous = this.cache.get(target.instanceId);
+      const knownMembers = !previous?.missingPinnedRoots?.length && this.hasRetainedPinnedMembership(target.instanceId)
+        ? this.pinnedThreadKeys(target.instanceId) : undefined;
+      const pins = descendants ? this.pinnedByInstanceId.get(target.instanceId) ?? [] : [];
+      const mountTokens = new Map(pins.map((pin) => [buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId), pin.mountToken]));
+      const observedRoots = new Set(pins.length ? threads.filter((thread) => isThreadOwnedByPeer(thread, target.instanceId))
+        .map((thread) => buildThreadIdentityKey(thread.source, thread.id)) : []);
+      const missingPinnedRoots = [...mountTokens.keys()].filter((key) => !observedRoots.has(key));
+      const retainedMissingMounts = previous && missingPinnedRoots.length
+        ? retainMissingMountRows(target.instanceId, previous, threads, mountTokens) : undefined;
       this.cache.set(target.instanceId, {
         descendants,
         fetchedAt: this.options.now?.() ?? Date.now(),
         selection,
         threads,
+        mountTokens,
+        retainedMissingMounts,
+        missingPinnedRoots,
       });
       if (interestKey === "pins") {
         this.uncertainPinnedMembership.delete(target.instanceId);
@@ -1781,7 +1833,8 @@ export class RemoteThreadSummaryCache {
   }
 
   private hasCompletePinnedMembership(instanceId: string): boolean {
-    return !this.uncertainPinnedMembership.has(instanceId) && this.hasRetainedPinnedMembership(instanceId);
+    return !this.uncertainPinnedMembership.has(instanceId) && !this.cache.get(instanceId)?.missingPinnedRoots?.length
+      && this.hasRetainedPinnedMembership(instanceId);
   }
 
   private hasRetainedPinnedMembership(instanceId: string): boolean {
@@ -1811,6 +1864,7 @@ export class RemoteThreadSummaryCache {
         // notifications and filter row relevance locally until they upgrade.
         threadSelection: this.hasMountedDemand(instanceId)
           && (!this.hasRetainedPinnedMembership(instanceId)
+            || this.cache.get(instanceId)?.missingPinnedRoots?.length
             || !this.navigationPeers().find((peer) => peer.target.instanceId === instanceId)
               ?.capabilities.includes("navigation_group_invalidations")) ? { kind: "all" } : mergeSelections([
           ...[...(this.peerInterests.get(instanceId)?.values() ?? [])].map((interest) => interest.selection),
