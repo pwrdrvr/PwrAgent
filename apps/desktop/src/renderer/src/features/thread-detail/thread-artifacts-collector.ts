@@ -1,6 +1,8 @@
+import { forEachEntryOutputFile, hasOutputFiles } from "./thread-output-files";
 import type {
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
+  AppServerThreadOutputFile,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   artifactRefsFromEntry,
@@ -13,8 +15,9 @@ import {
   type SegmentedTranscriptDisplay,
 } from "../../lib/segmented-transcript";
 
+import { commonTranscriptPrefixLength } from "../../lib/transcript-append";
+
 const REFOLDED_TAIL_ENTRIES = 32;
-const PREFIX_ANCHOR_SAMPLES = 16;
 
 export type ThreadArtifactsCollectInput = {
   entries: readonly AppServerThreadEntry[];
@@ -51,46 +54,87 @@ function sameEntries(
 }
 
 export function createThreadArtifactsCollector(): ThreadArtifactsCollector {
+  const settled: AppServerThreadEntry[] = [];
+  return createEntryCollector({
+    includes: (entry) => artifactRefsFromEntry(entry).length > 0,
+    reset: () => { settled.length = 0; },
+    fold: (entry) => { settled.push(entry); },
+    collectTail: (tail) => collectThreadArtifacts(tail.length ? [...settled, ...tail] : settled),
+  });
+}
+
+export function createThreadOutputFilesCollector() {
+  const positions = new Map<string, number>();
+  const settled: AppServerThreadOutputFile[] = [];
+  return createEntryCollector({
+    includes: hasOutputFiles,
+    reset: () => {
+      positions.clear();
+      settled.length = 0;
+    },
+    fold: (entry) => forEachEntryOutputFile(entry, (key, file) => {
+      const position = positions.get(key);
+      if (position === undefined) {
+        positions.set(key, settled.length);
+        settled.push(file);
+      } else {
+        settled[position] = file;
+      }
+    }),
+    collectTail: (tail) => {
+      const files = settled.slice();
+      const tailFiles = new Map<string, AppServerThreadOutputFile>();
+      for (const entry of tail) forEachEntryOutputFile(entry, (key, file) => tailFiles.set(key, file));
+      for (const [key, file] of tailFiles) {
+        const position = positions.get(key);
+        if (position === undefined) files.push(file);
+        else files[position] = file;
+      }
+      return files;
+    },
+  });
+}
+
+function createEntryCollector<T>(index: {
+  includes(entry: AppServerThreadEntry): boolean;
+  reset(): void;
+  fold(entry: AppServerThreadEntry): void;
+  collectTail(tail: AppServerThreadEntry[]): T[];
+}) {
   let foldedHistory: SegmentedTranscriptDisplay | undefined;
   let foldedCount = 0;
-  let prefixAnchors: Array<{ index: number; entry: AppServerThreadEntry }> = [];
-  let foldedArtifactEntries: AppServerThreadEntry[] = [];
-  let lastCandidateEntries: AppServerThreadEntry[] = [];
-  let lastRecords: ThreadArtifactRecord[] = [];
+  let previousPlain: readonly AppServerThreadEntry[] | undefined;
+  let settledChanged = true;
+  let lastTail: AppServerThreadEntry[] = [];
+  let lastRecords: T[] = [];
 
   const reset = (): void => {
     foldedHistory = undefined;
     foldedCount = 0;
-    prefixAnchors = [];
-    foldedArtifactEntries = [];
+    previousPlain = undefined;
+    index.reset();
+    settledChanged = true;
   };
 
-  const captureAnchors = (entries: readonly AppServerThreadEntry[]): void => {
-    prefixAnchors = [];
-    if (foldedCount === 0) {
-      return;
+  const prefixUnchanged = (entries: readonly AppServerThreadEntry[]): boolean => {
+    if (!previousPlain || entries.length < foldedCount) return false;
+    const shared = commonTranscriptPrefixLength(previousPlain, entries);
+    // A late notification can replace any historical call, including a row between sampled anchors.
+    for (let index = shared; index < foldedCount; index++) {
+      if (previousPlain[index] !== entries[index]) return false;
     }
-    const step = Math.max(1, Math.floor(foldedCount / PREFIX_ANCHOR_SAMPLES));
-    for (let index = 0; index < foldedCount; index += step) {
-      prefixAnchors.push({ index, entry: entries[index]! });
-    }
-    const last = foldedCount - 1;
-    if (prefixAnchors[prefixAnchors.length - 1]?.index !== last) {
-      prefixAnchors.push({ index: last, entry: entries[last]! });
-    }
+    return true;
   };
-
-  const anchorsHold = (entries: readonly AppServerThreadEntry[]): boolean =>
-    prefixAnchors.every((anchor) => entries[anchor.index] === anchor.entry);
 
   const foldEntry = (entry: AppServerThreadEntry): void => {
-    if (artifactRefsFromEntry(entry).length > 0) {
-      foldedArtifactEntries.push(entry);
+    if (index.includes(entry)) {
+      index.fold(entry);
+      settledChanged = true;
     }
   };
 
   return {
-    collect(input) {
+    collect(input: ThreadArtifactsCollectInput) {
       const segments = segmentedTranscriptDisplay(input.entries);
       const entries = segments?.tail ?? input.entries;
 
@@ -129,8 +173,7 @@ export function createThreadArtifactsCollector(): ThreadArtifactsCollector {
       } else {
         const reusable =
           !foldedHistory
-          && entries.length >= foldedCount
-          && anchorsHold(entries);
+          && prefixUnchanged(entries);
         if (!reusable) {
           reset();
         }
@@ -141,41 +184,31 @@ export function createThreadArtifactsCollector(): ThreadArtifactsCollector {
         for (let offset = foldedCount; offset < commitThrough; offset += 1) {
           foldEntry(entries[offset]!);
         }
-        if (commitThrough > foldedCount) {
-          foldedCount = commitThrough;
-          captureAnchors(entries);
-        }
+        foldedCount = commitThrough;
+        previousPlain = entries;
       }
 
-      const tailArtifactEntries: AppServerThreadEntry[] = [];
+      const tailMatches: AppServerThreadEntry[] = [];
       const tailStart = segments ? 0 : foldedCount;
-      for (let index = tailStart; index < entries.length; index += 1) {
-        const entry = entries[index]!;
-        if (artifactRefsFromEntry(entry).length > 0) {
-          tailArtifactEntries.push(entry);
+      for (let offset = tailStart; offset < entries.length; offset += 1) {
+        const entry = entries[offset]!;
+        if (index.includes(entry)) {
+          tailMatches.push(entry);
         }
       }
       if (
         input.livePendingEntry
-        && artifactRefsFromEntry(input.livePendingEntry).length > 0
+        && index.includes(input.livePendingEntry)
       ) {
-        tailArtifactEntries.push(input.livePendingEntry);
+        tailMatches.push(input.livePendingEntry);
       }
 
-      const candidateEntries =
-        tailArtifactEntries.length === 0
-          ? foldedArtifactEntries
-          : foldedArtifactEntries.length === 0
-            ? tailArtifactEntries
-            : [...foldedArtifactEntries, ...tailArtifactEntries];
-
-      if (sameEntries(lastCandidateEntries, candidateEntries)) {
+      if (!settledChanged && sameEntries(lastTail, tailMatches)) {
         return lastRecords;
       }
-      // Snapshot the array so future pushes into `foldedArtifactEntries` cannot
-      // mutate `lastCandidateEntries` in place.
-      lastCandidateEntries = [...candidateEntries];
-      lastRecords = collectThreadArtifacts(candidateEntries);
+      settledChanged = false;
+      lastTail = tailMatches;
+      lastRecords = index.collectTail(tailMatches);
       return lastRecords;
     },
   };

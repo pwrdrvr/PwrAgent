@@ -1,5 +1,6 @@
 import type {
   AppServerReadThreadResponse,
+  AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -15,6 +16,7 @@ import {
   isTranscriptAppend,
   prependTranscriptHistoryPage,
   segmentedTranscriptDisplay,
+  reviseArchivedOutputFiles,
   type LoadedTranscriptHistory,
   type TranscriptHistoryPage,
 } from "../segmented-transcript";
@@ -730,4 +732,49 @@ describe("segmented transcript history", () => {
       "p-1",
     ]);
   });
+});
+
+it("routes repeated file deliveries without reading unrelated archived calls again", () => {
+  let reads = 0;
+  const size = 64;
+  const deliveries = 8;
+  const entries: AppServerThreadEntry[] = Array.from({ length: size }, (_, i) => ({
+    type: "activity", id: `row-${i}`, turn: { id: "old" }, summary: "Call",
+    details: [{ get id() { if (i < size - 1) reads++; return `detail-${i}`; }, kind: "command", label: "Call", status: "completed" }],
+  }));
+  const index = createTranscriptHistoryIndex();
+  let history = prependTranscriptHistoryPage({ history: undefined, index, tailEntries: [], page: response(entries) });
+  const detail = { id: `detail-${size - 1}`, kind: "command" as const, label: "Call", status: "completed" as const,
+    outputFiles: [{ kind: "resource" as const, server: "reports", name: "Report", uri: "reports:1" }] };
+  history = reviseArchivedOutputFiles(history, index, "old", detail)!;
+  reads = 0;
+  for (let i = 0; i < deliveries; i++) {
+    expect(reviseArchivedOutputFiles(history, index, "old", detail)).toBe(history);
+  }
+  expect(reads).toBe(0);
+  expect(combineTranscriptEntries(history, index, []).at(-1)).toMatchObject({ details: [detail] });
+});
+
+it("resolves archived file completions after the owner regroups calls and an older page arrives", () => {
+  const group = (id: string, ...callIds: string[]): AppServerThreadActivityEntry => ({
+    id, type: "activity", turn: { id: "turn" }, summary: "Reports", status: "in_progress",
+    details: callIds.map((id) => ({ id, kind: "command", label: id, status: "in_progress" })),
+  });
+  const index = createTranscriptHistoryIndex();
+  let history = prependTranscriptHistoryPage({ index, history: undefined, tailEntries: [], page: response([group("row", "a", "b")]) });
+  const finish = (id: string) => reviseArchivedOutputFiles(history, index, "turn", {
+    id, kind: "command", label: id, status: "completed", outputFiles: [{ kind: "resource", server: "reports", name: id, uri: `reports:${id}` }],
+  });
+  history = finish("a")!;
+  const first = combineTranscriptEntries(history, index, []);
+  history = appendTranscriptHistoryPage({ index, history, tailEntries: [], page: response([group("row", "b", "c")]) });
+  expect(finish("a")).toBeUndefined();
+  history = finish("c")!;
+  history = prependTranscriptHistoryPage({ index, history, tailEntries: [], page: response([group("prior", "d")]) });
+  history = finish("d")!;
+  expect([...combineTranscriptEntries(history, index, [])]).toMatchObject([
+    { id: "prior", details: [{ id: "d", outputFiles: [{ name: "d" }] }] },
+    { id: "row", status: "in_progress", details: [{ id: "b", status: "in_progress" }, { id: "c", outputFiles: [{ name: "c" }] }] },
+  ]);
+  expect([...first]).toMatchObject([{ id: "row", details: [{ id: "a", outputFiles: [{ name: "a" }] }, { id: "b", status: "in_progress" }] }]);
 });

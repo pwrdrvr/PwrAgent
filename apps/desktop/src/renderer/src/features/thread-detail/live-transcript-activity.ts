@@ -1,3 +1,4 @@
+import { isThreadOutputFile, outputFileKey } from "./thread-output-files";
 import {
   buildSubAgentActivityDetail,
   isSubAgentActivityDetail,
@@ -816,6 +817,8 @@ export function buildLiveToolDetails(
     && typeof artifactRecord.change === "string"
       ? artifactRecord as AppServerThreadActivityDetail["artifact"]
       : undefined;
+  const outputFiles = itemType === "dynamictoolcall" && Array.isArray(item.outputFiles)
+    ? item.outputFiles.filter(isThreadOutputFile) : undefined;
   const artifactUrl = itemType === "dynamictoolcall" ? readString(item, "artifactUrl") : undefined;
   const usesDedicatedArtifactRow = Boolean(artifact && artifact.change !== "touched");
   const commandDetail =
@@ -865,6 +868,7 @@ export function buildLiveToolDetails(
       ...(itemType === "commandexecution" && typeof item.path === "string" ? { path: item.path } : {}),
       ...(artifactUrl ? { url: artifactUrl } : {}),
       ...(artifact ? { artifact } : {}),
+      ...(outputFiles?.length ? { outputFiles } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(commandDetail ? { command: commandDetail } : {}),
       ...(browserUse ? { browserUse } : {}),
@@ -903,6 +907,32 @@ export function buildMcpProgressDetail(
     label: `MCP ${message}`,
     status: "in_progress",
   };
+}
+
+/** Apply a file-bearing completion to its original call, preserving the hydrated invocation and siblings. */
+export function mergeDetailOutputFiles(
+  row: AppServerThreadActivityEntry,
+  detail: AppServerThreadActivityDetail,
+  index = row.details.findIndex((item) => item.id === detail.id),
+) {
+  if (!detail.outputFiles?.length || detail.status !== "completed") return row;
+  if (index < 0) return row;
+  const previous = row.details[index]!;
+  if (previous.status === "failed" || previous.status === "cancelled") return row;
+  const files = new Map(previous.outputFiles?.map((file) => [outputFileKey(file), file]));
+  const initialSize = files.size;
+  for (const file of detail.outputFiles) {
+    const key = outputFileKey(file);
+    if (!files.has(key)) files.set(key, file);
+  }
+  if (files.size === initialSize && previous.status === "completed") return row;
+  const details = row.details.slice();
+  const command = previous.command && detail.command?.output !== undefined
+    ? { ...previous.command, output: detail.command.output }
+    : previous.command ?? detail.command;
+  details[index] = { ...previous, status: detail.status, outputFiles: [...files.values()],
+    ...(command ? { command } : {}), ...(detail.images?.length ? { images: detail.images } : {}) };
+  return { ...row, details, status: summarizeActivityStatus(details) };
 }
 
 export function summarizeActivityStatus(

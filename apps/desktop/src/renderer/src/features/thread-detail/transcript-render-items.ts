@@ -1,8 +1,10 @@
+import { collectTurnOutputFiles } from "./thread-output-files";
 import type {
   AppServerBackendKind,
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadMessageEntry,
+  AppServerThreadOutputFile,
   AppServerThreadPlanEntry,
   AppServerThreadReasoningEntry,
   AppServerThreadTurnMetadata,
@@ -45,6 +47,7 @@ export type TranscriptRenderItem =
       turnId: string;
       turn?: AppServerThreadTurnMetadata;
       artifacts: TurnArtifactItem[];
+      outputFiles?: AppServerThreadOutputFile[];
     };
 
 export const ACTIVE_WORK_GROUP_THRESHOLD_MS = 60_000;
@@ -75,13 +78,12 @@ export function buildTranscriptRenderItems(params: {
     params.activeTurnId ??
     entries.find((entry) => entry.id === params.activeMessageId)?.turn?.id;
 
+  const attachCards = (items: TranscriptRenderItem[], runningTurn?: string) => attachTurnArtifactCards(
+    items, entries, runningTurn, prefix?.priorArtifactEntries, params.backend,
+  );
+
   if (params.activeMessageId && !activeTurnId) {
-    return attachTurnArtifactCards(
-      entries.map((entry) => ({ type: "entry", entry })),
-      entries,
-      undefined,
-      prefix?.priorArtifactEntries,
-    );
+    return attachCards(entries.map((entry) => ({ type: "entry", entry })));
   }
 
   const { reviewTurnIds, reviewRootByTurnId, reviewTurnsByRootId } =
@@ -134,19 +136,15 @@ export function buildTranscriptRenderItems(params: {
         );
     groups.push(...activeGroups);
     if (groups.length > 0) {
-      return attachTurnArtifactCards(
+      return attachCards(
         renderWithGroups(entries, groups),
-        entries,
         activeTurnId,
-        prefix?.priorArtifactEntries,
       );
     }
 
-    return attachTurnArtifactCards(
+    return attachCards(
       entries.map((entry) => ({ type: "entry", entry })),
-      entries,
       activeTurnId,
-      prefix?.priorArtifactEntries,
     );
   }
 
@@ -160,42 +158,22 @@ export function buildTranscriptRenderItems(params: {
     params.backend,
   );
   if (completedGroups.length > 0) {
-    return attachTurnArtifactCards(
-      renderWithGroups(entries, completedGroups),
-      entries,
-      undefined,
-      prefix?.priorArtifactEntries,
-    );
+    return attachCards(renderWithGroups(entries, completedGroups));
   }
 
   if (prefix?.hasTurnGroups) {
-    return attachTurnArtifactCards(
-      entries.map(entry => ({ type: "entry", entry })),
-      entries,
-      undefined,
-      prefix?.priorArtifactEntries,
-    );
+    return attachCards(entries.map(entry => ({ type: "entry", entry })));
   }
   const fallbackGroups = buildCommentaryOnlyGroups(
     entries,
     params.alwaysVisibleEntryIds,
   );
   if (fallbackGroups.length === 0) {
-    return attachTurnArtifactCards(
-      entries.map((entry) => ({ type: "entry", entry })),
-      entries,
-      undefined,
-      prefix?.priorArtifactEntries,
-    );
+    return attachCards(entries.map((entry) => ({ type: "entry", entry })));
   }
 
   prefix?.onCommentaryFallback();
-  return attachTurnArtifactCards(
-    renderWithGroups(entries, fallbackGroups),
-    entries,
-    undefined,
-    prefix?.priorArtifactEntries,
-  );
+  return attachCards(renderWithGroups(entries, fallbackGroups));
 }
 
 const antigravityEditGroupCache = new WeakMap<
@@ -980,11 +958,16 @@ function attachTurnArtifactCards(
   entries: AppServerThreadEntry[],
   activeTurnId: string | undefined,
   priorArtifactEntries?: readonly AppServerThreadEntry[],
+  backend?: AppServerBackendKind,
 ): TranscriptRenderItem[] {
   const byTurn = collectTurnArtifactsByTurn(entries, {
     priorEntries: priorArtifactEntries,
   });
-  if (byTurn.size === 0) {
+  const filesByTurn = !backend || backend === "claude" ? collectTurnOutputFiles(entries) : undefined;
+  for (const turnId of filesByTurn?.keys() ?? []) {
+    if (!byTurn.has(turnId)) byTurn.set(turnId, []);
+  }
+  if (!byTurn.size) {
     return items;
   }
 
@@ -1061,12 +1044,14 @@ function attachTurnArtifactCards(
       continue;
     }
     const list = insertAfterIndex.get(anchor) ?? [];
+    const files = filesByTurn?.get(turnId);
     list.push({
       type: "turnArtifacts",
       id: `turn-artifacts:${turnId}`,
       turnId,
       turn: turnMetadataById.get(turnId),
       artifacts,
+      ...(files ? { outputFiles: Array.from(files.values()) } : {}),
     });
     insertAfterIndex.set(anchor, list);
   }

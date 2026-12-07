@@ -160,6 +160,7 @@ export function StarMapContextCard(props: {
           desktopApi={props.desktopApi}
           providerHost={providerHost}
           artifacts={cardContext.artifacts}
+          outputFiles={cardContext.outputFiles}
           artifactsRevealKey={cardContext.artifactsRevealKey}
           editedFileGroups={cardContext.editedFileGroups}
           // The rail is the only edits surface a chat card has: the card

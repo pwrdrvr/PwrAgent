@@ -63,6 +63,7 @@ import { getMainLogger } from "../log";
 import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { withRetainedFilePaths } from "../app-server/retained-file-paths";
+import { claudeMcpToolNames, claudeOutputSource, claudeResourceFiles, claudeResultFiles } from "./claude-output-files";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
 import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
@@ -3096,7 +3097,7 @@ export class ClaudeBackend {
       if (!owner || owner.taskId !== message.task_id || owner.runId !== message.run_id) return;
     }
     const status = message.status === "completed" ? "completed" : message.status === "stopped" ? "cancelled" : "failed";
-    await this.settleTaskToolCall(live, toolUseId, status, message.summary);
+    await this.settleTaskToolCall(live, toolUseId, status, message.summary, message.resource_links);
   }
 
   /**
@@ -3199,14 +3200,22 @@ export class ClaudeBackend {
    * can be after the turn that made the call has ended.
    */
   private async settleTaskToolCall(
-    live: LiveSession, toolUseId: string, status: "completed" | "cancelled" | "failed", summary: string,
+    live: LiveSession, toolUseId: string, status: "completed" | "cancelled" | "failed", summary: string, links?: unknown,
   ): Promise<void> {
     live.launchedToolUseIds.delete(toolUseId);
     live.detachedToolUseIds.delete(toolUseId);
-    const row = live.toolRows.get(toolUseId);
-    if (!row || row.entry.status !== "in_progress") return;
-    const { entry } = row;
     const threadId = live.session.thread.id;
+    let row: { entry: AppServerThreadActivityEntry; turnId: string } | undefined = live.toolRows.get(toolUseId);
+    // The owning call may already be archived when its files arrive.
+    if (!row && status === "completed" && Array.isArray(links) && links.length) {
+      const saved = (await this.store.transcript(threadId)).entryById(toolUseId);
+      if (saved?.type === "activity" && saved.turn) row = { entry: { ...saved }, turnId: saved.turn.id };
+    }
+    if (!row) return;
+    const { entry } = row;
+    const files = status === "completed" ? claudeResourceFiles(entry.details[0]?.outputSource, links) : [];
+    if (entry.status !== "in_progress"
+      && (entry.status !== "completed" || !files.length || entry.details[0]?.outputFiles?.length)) return;
     entry.status = status;
     const command = claudeShellCommand(entry.details[0]);
     const toolCall = entry.details[0].command?.source === "tool" ? entry.details[0].command : undefined;
@@ -3226,6 +3235,7 @@ export class ClaudeBackend {
         id: outputId, kind: entry.details[0].kind, label: `${entry.summary} output`, markdown: output, status,
       }];
     }
+    if (files.length) entry.details[0] = { ...entry.details[0], outputFiles: files };
     if (live.turn && row.turnId === live.turn.turnId) {
       await this.appendTurnEntries(threadId, live.turn, [entry]);
     } else {
@@ -3794,6 +3804,7 @@ export class ClaudeBackend {
           }
         }
       }
+      const mcpToolNames = claudeMcpToolNames(message);
       for (const block of message.message.content) {
         if (block.type !== "tool_use") continue;
         const report = block.name === CLAUDE_REPORT_FINDINGS_TOOL ? parseClaudeFindingsReport(block.input) : undefined;
@@ -3833,6 +3844,8 @@ export class ClaudeBackend {
             : { type: "activity" as const, id: block.id, summary: detail!.label, status: "in_progress" as const, details: [detail!] }),
           createdAt: Date.now(), turn: { id: turnId },
         };
+        const source = claudeOutputSource(block.name, input, mcpToolNames?.get(block.id));
+        if (source) activity.details[0].outputSource = source;
         turn.entries.set(block.id, activity);
         if (CLAUDE_ARTIFACT_TOOLS.has(block.name)) {
           turn.artifactCalls.set(block.id, { action: claudeArtifactAction(block.name, input), input });
@@ -3863,8 +3876,10 @@ export class ClaudeBackend {
       }
     }
     if (!Array.isArray(content)) return;
-    for (const block of content) {
-      if (block.type !== "tool_result") continue;
+    const results = content.filter((block) => block.type === "tool_result");
+    // The SDK metadata belongs to the envelope. A batched result has no unique owner.
+    const fileResult = results.length === 1 ? message.tool_use_result : undefined;
+    for (const block of results) {
       const row = live.toolRows.get(block.tool_use_id);
       const detached = live.detachedToolUseIds.has(block.tool_use_id);
       const webCall = row?.toolName === "WebFetch" || row?.toolName === "WebSearch";
@@ -3964,6 +3979,8 @@ export class ClaudeBackend {
           status: entry.status,
         }];
       }
+      const files = !block.is_error && !launchedTask ? claudeResultFiles(entry.details[0].outputSource, fileResult) : [];
+      if (files.length) entry.details[0] = { ...entry.details[0], outputFiles: files };
       if (detached) {
         live.detachedToolUseIds.delete(entry.id);
         live.lastNotificationSeq = live.messageSeq;
@@ -4807,6 +4824,7 @@ function claudeActivityItem(entry: AppServerThreadActivityEntry, output?: string
       : args ? { arguments: args } : {}),
     ...(detail?.url ? { artifactUrl: detail.url } : {}),
     ...(detail?.artifact ? { artifact: detail.artifact } : {}),
+    ...(detail?.outputFiles ? { outputFiles: detail.outputFiles } : {}),
     ...(contentItems.length ? { contentItems } : {}),
   };
 }

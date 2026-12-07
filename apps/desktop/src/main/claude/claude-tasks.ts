@@ -171,7 +171,7 @@ export class ClaudeTaskTracker {
         order: this.tasks.size, taskId: message.task_id, toolUseId: message.tool_use_id, description: "",
         ambient: false, backgrounded: true, status: "running" as const, startedAt: this.now(),
       };
-      task.toolUseId ??= message.tool_use_id;
+      task.toolUseId = message.tool_use_id ?? task.toolUseId;
       task.ambient ||= message.ambient === true || message.skip_transcript === true;
       task.status = message.status;
       if (message.summary) task.summary = message.summary;

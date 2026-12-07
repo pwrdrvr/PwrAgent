@@ -18,6 +18,7 @@ import {
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type {
+  AppServerThreadOutputFile,
   CodexEnvironmentActionRun,
   ThreadCompactionRecord,
   ThreadTokenMiserAccounting,
@@ -241,6 +242,7 @@ type ThreadContextPanelProps = {
   detailsControls?: DetailsThreadControls;
   /** Published, updated, read, and deleted artifacts for the Changes tab (newest first). */
   artifacts?: readonly ThreadArtifactRecord[];
+  outputFiles?: readonly AppServerThreadOutputFile[];
   /** Incremented when a turn-card overflow link asks to reveal Artifacts in Changes. */
   artifactsRevealKey?: number;
   /** Accumulated edited-file groups for the Edits tab (newest first). */
@@ -1195,9 +1197,11 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       prCount ? `${prCount} pull request${prCount === 1 ? "" : "s"}` : undefined,
       prWatchCount ? `${prWatchCount} watch${prWatchCount === 1 ? "" : "es"} waking this thread` : undefined,
     ].filter(Boolean).join(" · ");
-    const changesCount = changedFiles + countedArtifacts;
+    const outputCount = props.outputFiles?.length ?? 0;
+    const changesCount = changedFiles + countedArtifacts + outputCount;
     const changesDescription = [
       changedFiles ? `${changedFiles} file${changedFiles === 1 ? "" : "s"} changed` : undefined,
+      outputCount ? `${outputCount} output file${outputCount === 1 ? "" : "s"}` : undefined,
       countedArtifacts ? `${countedArtifacts} artifact${countedArtifacts === 1 ? "" : "s"}` : undefined,
     ].filter(Boolean).join(" · ") || undefined;
     return (
@@ -1259,6 +1263,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
           <EditsPanel
             backend={thread.source}
             artifacts={artifacts}
+            outputFiles={props.outputFiles}
             artifactsRevealKey={props.artifactsRevealKey}
             groups={editedFileGroups}
             commitStatesByKey={props.editedFileCommitStates}
