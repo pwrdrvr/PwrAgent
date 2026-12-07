@@ -5,6 +5,8 @@ import type {
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { formatTranscriptTime, formatTranscriptTimeTooltip } from "../../../lib/transcript-time";
+import { buildCodexHookPromptEntry, codexFileImagePlaceholder } from "@pwragent/shared/codex-protocol-items";
+import { TranscriptActivity } from "../TranscriptActivity";
 import { TranscriptMessage } from "../TranscriptMessage";
 import { TranscriptTime } from "../TranscriptTime";
 import { TranscriptWorkPhaseGroup } from "../TranscriptWorkPhaseGroup";
@@ -71,6 +73,33 @@ function answerState(container: HTMLElement) {
 }
 
 describe("answers", () => {
+  it("shows an unavailable file image without requesting its opaque ID", () => {
+    const part = codexFileImagePlaceholder({ type: "image", fileId: "file-A" })!;
+    const view = renderMessage({ text: "", parts: [part] });
+    expect(view.getByText(/Image unavailable.*file-A/)).toBeTruthy();
+    expect(view.container.querySelector("img")).toBeNull();
+  });
+
+  it("labels the hook and keeps its run ID next to its prompt", () => {
+    const entry = buildCodexHookPromptEntry({
+      type: "hookPrompt", id: "hook", fragments: [{ hookRunId: "stop:0", text: "Revise the draft" }],
+    })!;
+    const view = render(<TranscriptActivity entry={entry} expanded />);
+    expect(view.getByText("Hook prompt")).toBeTruthy();
+    expect(view.getByText("Revise the draft").closest("li")?.textContent).toContain("Hook run stop:0");
+    expect(view.container.querySelector(".transcript-message--user")).toBeNull();
+  });
+
+  it("discloses memory paths, inclusive lines, notes and thread references separately from answer text", () => {
+    const view = renderMessage({
+      role: "assistant", text: "Revised answer",
+      memoryCitation: { entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 5, note: "Prior decision" }], threadIds: ["earlier-thread"] },
+    });
+    expect(view.getByText("Memory sources").closest("details")?.textContent).toContain("MEMORY.md:2–5 — Prior decision");
+    expect(view.getByText("earlier-thread")).toBeTruthy();
+    expect(view.container.querySelector(".transcript-message__text")?.textContent).toBe("Revised answer");
+  });
+
   it("show no Assistant label, wherever they sit in a work group", () => {
     const { container } = renderOpenGroup([
       commentary("m0"),

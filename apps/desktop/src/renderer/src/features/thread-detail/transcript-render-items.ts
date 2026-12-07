@@ -1,3 +1,4 @@
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { collectTurnOutputFiles, supportsThreadOutputFiles } from "./thread-output-files";
 import type {
   AppServerBackendKind,
@@ -22,7 +23,6 @@ import {
   formatFileEditActivitySummary,
   hasTranscriptFileDiff,
   mergeCoalescedActivityDetails,
-  summarizeActivityStatus,
   summarizeLiveActivity,
 } from "./live-transcript-activity";
 
@@ -331,7 +331,7 @@ function coalesceLiveToolTails(
               turn: entry.turn ?? previous.turn,
               details,
               summary: summarizeLiveActivity(details),
-              status: summarizeActivityStatus(details),
+              ...summarizeActivityLifecycle(details),
             };
       coalescedLiveToolCache.set(previous, { live: entry, merged });
       result[result.length - 1] = merged;

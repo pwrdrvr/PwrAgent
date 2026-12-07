@@ -9,7 +9,8 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import { applyCorrespondenceRevision, isCorrespondenceEntry } from "./transcript-correspondence";
-import { mergeDetailOutputFiles, summarizeActivityStatus } from "../features/thread-detail/live-transcript-activity";
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
+import { mergeDetailOutputFiles } from "../features/thread-detail/live-transcript-activity";
 import { isTurnAnswer, lateWorkBelongsAboveAnswer } from "../features/thread-detail/turn-answer-placement";
 import {
   addTranscriptReviewSegmentToIndex,
@@ -144,7 +145,7 @@ export function reviseArchivedOutputFiles(
   if (updated !== oldDetail) {
     const details = row.details.slice();
     details[location.position] = updated;
-    const revised = { ...row, details, status: summarizeActivityStatus(details) };
+    const revised = { ...row, details, ...summarizeActivityLifecycle(details) };
     index.warmEntryOverrides.set(row.id, { value: revised, previous, version: ++index.warmRevisionVersion });
     index.activityRevision++;
   }

@@ -34,6 +34,8 @@ export type ThreadPricingSnapshot = {
   /** Provider estimate covers the recorded model/speed groups, independently of current settings. */
   pricingSource?: "provider";
   estimatedCostMicros?: number;
+  /** Provider-reported cumulative native USD amount for this thread, in millionths of a dollar. */
+  nativeUsageUsdMicros?: number;
   /** Current model is declared local in PwrAgent and has zero token cost. */
   localModel?: boolean;
   model?: string;

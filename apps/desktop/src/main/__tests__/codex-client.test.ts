@@ -28,6 +28,8 @@ import { nativeCodexMcpApprovalFixture } from "./fixtures/native-codex-mcp-appro
 import { buildAutomationMcpConsent } from "../mcp-connections/mcp-approval-consent";
 import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
 import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
+import { materializeFederationThreadRead, projectFederationThreadRead } from "../federation/federation-thread-read";
+import { assistantDeltaForBackendEvent, assistantTextForBackendEvent } from "../messaging/core/messaging-backend-event-helpers";
 import { createCodexAppServerGenerationPool } from "../codex-app-server/app-server-generation-pool";
 import {
   buildLiveToolDetails,
@@ -1911,6 +1913,294 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([
+    ["hide", { version: 1, mode: "hide", replacement: { kind: "wellbeingPromptHelpline" } }, /helpline/i],
+    ["protection", { version: 1, mode: "block", reason: { kind: "protection", protectionType: "omnimod" } }, /safety/i],
+    ["cyber", { version: 1, mode: "block", reason: { kind: "cyber", trustedAccess: false } }, /cybersecurity/i],
+    ["restricted fallback", null, /withheld/i],
+    ["unsupported version", { version: 2, mode: "show", trustedContacts: "skip" }, /withheld/i],
+    ["unknown mode", { version: 1, mode: "future" }, /withheld/i],
+    ["unknown annotation", { version: 1, mode: "show", trustedContacts: "skip", annotation: { kind: "future" } }, /withheld/i],
+  ] as const)("keeps a %s answer body out of both replay views and the latest snippet", async (_label, display, expected) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const body = "BLUE PAPER MARKER";
+    const item = {
+      type: "agentMessage", id: "answer", text: body, phase: "final_answer",
+      parts: [{ type: "text", text: body }], delivery: "async", questions: [{ title: body, options: null }],
+      startedAtMs: 100, completedAtMs: 200,
+      memoryCitation: { entries: [{ path: "MEMORY.md", lineStart: 1, lineEnd: 1, note: body }], threadIds: [] },
+      moderation: { moderated: true, display },
+    };
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [item] }] } });
+    expect(JSON.stringify(replay)).not.toContain(body);
+    expect(replay.lastAssistantMessage).toMatch(expected);
+    expect(replay.messages[0].text).toBe(replay.lastAssistantMessage);
+    for (const answer of [replay.messages[0], replay.entries[0]]) {
+      expect(answer).toMatchObject({ id: "answer", text: replay.lastAssistantMessage, startedAtMs: 100, completedAtMs: 200 });
+      expect(answer).not.toHaveProperty("memoryCitation");
+    }
+    const projected = projectFederationThreadRead({ backend: "codex", threadId: "t", fetchedAt: 1, replay });
+    expect(JSON.stringify(projected)).not.toContain(body);
+    expect(materializeFederationThreadRead(projected).replay).toEqual(replay);
+  });
+
+  it.each([false, true])("keeps a withheld native review copy off the wire (review first: %s)", async (reviewFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper review marker";
+    const answer = { type: "agentMessage", id: "answer", text, moderation: { moderated: true } };
+    const review = { type: "event_msg", id: "review", payload: { type: "exited_review_mode", review: text } };
+    const items = reviewFirst ? [review, answer] : [answer, review];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(JSON.stringify(replay)).not.toContain(text);
+    expect(JSON.stringify(projectFederationThreadRead({ backend: "codex", threadId: "t", fetchedAt: 1, replay })))
+      .not.toContain(text);
+    expect(replay.entries.find((entry) => entry.type === "review")).toMatchObject({ id: "review", review: "Codex withheld this answer." });
+  });
+
+  it.each([false, true])("prefers the typed answer to ID-less replay mirrors (mirrors first: %s)", async (mirrorsFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper mirror marker";
+    const answer = { type: "agentMessage", id: "answer", text, moderation: { moderated: true } };
+    const events = [
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } },
+      { type: "event_msg", payload: { type: "agent_message", message: text } },
+      { type: "agent_message", message: text },
+    ];
+    const turn = { id: "turn", items: [answer] };
+    const records = mirrorsFirst ? [...events, answer] : [answer, ...events];
+    for (const source of [
+      { thread: { turns: [{ ...turn, items: records }] } },
+      { thread: { turns: [turn] }, events },
+    ]) {
+      const replay = extractThreadReplayFromReadResult(source);
+      expect(JSON.stringify(replay)).not.toContain(text);
+      expect(replay.messages.map((message) => message.id)).toEqual(["answer"]);
+      expect(replay.lastAssistantMessage).toBe("Codex withheld this answer.");
+    }
+    expect(extractThreadReplayFromReadResult({ events }).lastAssistantMessage).toBe(text);
+  });
+
+  it.each([false, true])("discards keyed answer mirrors before reading their parts (mirror first: %s)", async (mirrorFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper keyed copy";
+    const readText = vi.fn(() => text);
+    const mirror = { type: "agent_message", itemId: "answer", parts: [{ type: "text", get text() { return readText(); } }] };
+    const answer = { type: "agentMessage", id: "answer", text, moderation: { moderated: true } };
+    const items = mirrorFirst ? [mirror, answer] : [answer, mirror];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(JSON.stringify(replay)).not.toContain(text);
+    expect(replay.entries.map((entry) => entry.id)).toEqual(["answer"]);
+    expect(replay.messages.map((message) => message.text)).toEqual(["Codex withheld this answer."]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("applies a split review answer decision only within its root (inner first: %s)", async (innerFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper split review";
+    const exit = { type: "exitedReviewMode", id: "exit", review: text };
+    const outer = { id: "root", items: [exit] };
+    const inner = { id: "child", rootTurnId: "root", items: [
+      { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+    ] };
+    const unrelated = { id: "other", items: [{ ...exit, id: "other-exit" }] };
+    const turns = [...(innerFirst ? [inner, outer] : [outer, inner]), unrelated];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns } });
+    expect(replay.entries.find((entry) => entry.id === "exit")).toMatchObject({ review: "Codex withheld this answer." });
+    expect(replay.entries.find((entry) => entry.id === "other-exit")).toMatchObject({ review: text });
+  });
+
+  it.each([
+    { restricted: false, answerFirst: false },
+    { restricted: true, answerFirst: false },
+    { restricted: true, answerFirst: true },
+  ])("settles a live native review exit with its completed answer ($restricted, answer first: $answerFirst)", async ({ restricted, answerFirst }) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper live review";
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "thread", turnId: "turn" };
+      const review = { type: "exitedReviewMode", id: "exit", review: text };
+      const answer = { type: "agentMessage", id: "answer", text, moderation: restricted ? { moderated: true } : null };
+      const completeAnswer = () => transport.emitInbound({ method: "item/completed", params: { ...ids, item: answer } });
+      if (answerFirst) completeAnswer();
+      for (const method of ["item/started", "item/completed"]) {
+        transport.emitInbound({ method, params: { ...ids, item: review } });
+      }
+      if (!answerFirst) completeAnswer();
+      // The native review capture omitted the exit from the terminal turn snapshot.
+      transport.emitInbound({ method: "turn/completed", params: { threadId: ids.threadId, turn: {
+        id: ids.turnId, status: "completed", items: answerFirst ? [review] : [answer],
+      } } });
+      await vi.waitFor(() => expect(notifications.at(-1)?.method).toBe("turn/completed"));
+      const firstCompletion = notifications.findIndex((event) => event.method === "item/completed");
+      expect(JSON.stringify(notifications.slice(0, firstCompletion))).not.toContain(text);
+      expect(JSON.stringify(notifications).includes(text)).toBe(!restricted);
+      expect(notifications.filter((event) => event.method === "item/completed")).toMatchObject([
+        { params: { item: { id: answer.id } } },
+        { params: { item: { id: review.id, review: restricted ? "Codex withheld this answer." : text } } },
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("reconciles keyed copies and split native reviews in a live thread snapshot", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper snapshot";
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      MockTransport.instances.at(-1)!.emitInbound({ method: "thread/started", params: { thread: {
+        id: "thread", turns: [
+          { id: "outer", output: text, items: [{ type: "exitedReviewMode", id: "review", review: text }] },
+          { id: "inner", rootTurnId: "outer", items: [
+            { type: "agent_message", id: "answer", message: text },
+            { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+          ] },
+        ],
+      } } });
+      await vi.waitFor(() => expect(notifications.some((event) => event.method === "thread/started")).toBe(true));
+      expect(JSON.stringify(notifications)).toContain("Codex withheld this answer.");
+      expect(JSON.stringify(notifications)).not.toContain(text);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("keeps legacy answers in their own turn when a different turn has a display decision", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const legacy = { type: "event_msg", payload: { type: "agent_message", message: "Earlier answer" } };
+    const answer = { type: "agentMessage", id: "answer", text: "Blue paper", moderation: { moderated: true } };
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [
+      { id: "old", items: [legacy] }, { id: "new", items: [answer] },
+    ] } });
+    expect(replay.messages.map((message) => message.text)).toEqual(["Earlier answer", "Codex withheld this answer."]);
+  });
+
+  it("withholds a native review's shorter summary and structured output together", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const summary = "Blue paper review marker";
+    const text = `${summary}\n\nFull review comments:\n\n- [P2] Blue paper finding — /paper.ts:1\nBlue paper detail.`;
+    const items = [
+      { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+      { type: "exitedReviewMode", id: "exit", review: summary, data: {
+        reviewOutput: { overall_explanation: summary, findings: [] },
+      } },
+    ];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(JSON.stringify(replay)).not.toContain("Blue paper");
+    expect(replay.entries.find((entry) => entry.id === "exit")).not.toHaveProperty("output");
+  });
+
+  it.each(["parts", "content"])("keeps the show annotation in structured %s and the snippet", async (field) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const item = {
+      type: "agentMessage", id: "answer", text: "Plain fallback",
+      [field]: [{ type: "text", text: "Structured blue paper" }, { type: "image", url: "https://example.com/paper.png" }],
+      moderation: { moderated: true, display: { version: 1, mode: "show", trustedContacts: "skip",
+        annotation: { kind: "wellbeingHelpline", subject: "answer" } } },
+    };
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [item] }] } });
+    const message = replay.messages[0];
+    expect(message.text).toContain("Structured blue paper");
+    expect(message.text).not.toContain("Plain fallback");
+    expect(message.text.match(/Find a helpline/g)).toHaveLength(1);
+    expect(message.parts?.filter((part) => part.type === "text").map((part) => part.text).join("\n\n")).toBe(message.text);
+    expect(message.parts).toContainEqual({ type: "image", url: "https://example.com/paper.png" });
+    expect(replay.entries[0]).toMatchObject({ text: message.text, parts: message.parts });
+    expect(replay.lastAssistantMessage).toBe(message.text);
+  });
+
+  it("keeps distinct withheld answers across an ordinary reply and discards their legacy mirrors", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const item = { type: "agentMessage", id: "first", text: "BLUE PAPER MARKER", moderation: { moderated: true } };
+    const last = { ...item, id: "last" };
+    const replay = extractThreadReplayFromReadResult({ thread: {
+      turns: [{ id: "turn", items: [item, { type: "agentMessage", id: "middle", text: "Ordinary" }, last] }],
+      messages: [{ role: "assistant", messageId: last.id, text: last.text }],
+    } });
+    expect(replay.messages.map((message) => message.id)).toEqual(["first", "middle", "last"]);
+    expect(replay.lastAssistantMessage).toBe(replay.messages[0].text);
+    expect(JSON.stringify(replay)).not.toContain(item.text);
+  });
+
+  it.each([
+    [undefined, /^Blue paper$/],
+    [{ moderated: false, display: null }, /^Blue paper$/],
+    [{ moderated: true, display: { mode: "show", version: 1, trustedContacts: "skip" } }, /^Blue paper$/],
+    ...(["prompt", "answer"] as const).map((subject) => [
+      { moderated: true, display: { mode: "show", version: 1, trustedContacts: "check", extension: "ok",
+        annotation: { kind: "wellbeingHelpline", subject } } },
+      new RegExp(`^Blue paper.*${subject === "prompt" ? "your message" : "this answer"}.*helpline`, "is"),
+    ] as const),
+  ] as const)("preserves the allowed body and applies its show annotation once (%j)", async (moderation, expected) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [{
+      id: "answer", type: "agentMessage", text: "Blue paper", moderation,
+    }] }] } });
+    expect(replay.lastAssistantMessage).toMatch(expected);
+    expect(replay.entries[0]).toMatchObject({ text: replay.lastAssistantMessage });
+    expect(replay.messages[0].text).toBe(replay.lastAssistantMessage);
+  });
+
+  it.each([
+    ["hide", { moderated: true, display: { version: 1, mode: "hide", replacement: { kind: "wellbeingPromptHelpline" } } }],
+    ["annotated", { moderated: true, display: { version: 1, mode: "show", trustedContacts: "check",
+      annotation: { kind: "wellbeingHelpline", subject: "prompt" } } }],
+    ["ordinary", null],
+  ] as const)("releases the completed %s display text on 0.174, even after a provisional delta", async (kind, moderation) => {
+    const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "blue-thread", turnId: "paper-turn" };
+      const body = "BLUE PAPER MARKER";
+      const item = { type: "agentMessage", id: "blue", text: body, phase: "final_answer", moderation: null };
+      // Codex can synthesize a populated start, or send a delta before the decision.
+      transport.emitInbound({ method: "item/started", params: { ...ids, item } });
+      transport.emitInbound({ method: "item/agentMessage/delta", params: { ...ids, itemId: item.id, delta: body } });
+      if (moderation) transport.emitInbound({ method: "turn/moderationMetadata", params: { ...ids, metadata: {
+        final_answer_moderation: { item_id: item.id, ...moderation }, generation: { private: "GREY PAPER MARKER" },
+      } } });
+      transport.emitInbound({ method: "rawResponseItem/completed", params: { ...ids,
+        item: { type: "message", role: "assistant", content: [{ type: "output_text", text: body }] } } });
+      transport.emitInbound({ method: "rawResponse/completed", params: { ...ids,
+        responseId: "paper-response", usage: null, usageMetadata: null } });
+      const completed = {
+        ...item, moderation,
+        ...(kind === "annotated" ? { content: [{ type: "output_text", text: "Structured blue paper" }] } : {}),
+      };
+      transport.emitInbound({ method: "item/completed", params: { ...ids, item: completed } });
+      transport.emitInbound({ method: "turn/completed", params: { ...ids,
+        turn: { id: ids.turnId, status: "completed", items: [completed] } } });
+      await vi.waitFor(() => expect(notifications.at(-1)?.method).toBe("turn/completed"));
+      expect(JSON.stringify(notifications)).not.toContain("GREY PAPER MARKER");
+      const completion = notifications.findIndex((event) => event.method === "item/completed");
+      expect(completion).toBeGreaterThan(0);
+      expect(JSON.stringify(notifications.slice(0, completion))).not.toContain(body);
+      expect(JSON.stringify(notifications).includes(body)).toBe(kind === "ordinary");
+      const expected = kind === "ordinary" ? body : expect.stringMatching(/helpline/i);
+      const events = notifications.map((notification) => ({ backend: "codex" as const, notification }));
+      expect(events.map(assistantDeltaForBackendEvent).filter(Boolean)).toEqual([]);
+      const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: ids.turnId, items: [completed] }] } });
+      expect(events.map(assistantTextForBackendEvent).filter(Boolean)).toEqual([replay.lastAssistantMessage]);
+      expect(notifications.find((event) => event.method === "item/completed")).toMatchObject({
+        params: { item: { id: item.id, text: expected } },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("filters injected Agent memory from live and replayed user items while preserving quoted markers", async () => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient();
@@ -1940,8 +2230,9 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it("carries partial-answer phases from item start to phase-less deltas until turn completion", async () => {
+  it("carries pre-0.174 partial-answer phases from item start to phase-less deltas until turn completion", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.serverVersion = "0.173.0";
     const client = new CodexAppServerClient();
     const notifications: AppServerNotification[] = [];
     client.onNotification((notification) => { notifications.push(notification); });
@@ -1950,13 +2241,13 @@ describe("CodexAppServerClient", () => {
       const transport = MockTransport.instances.at(-1)!;
       const ids = { threadId: "phase-thread", turnId: "phase-turn" };
       transport.emitInbound({ method: "item/started", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
+        ...ids, startedAtMs: 1234, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
       } });
       transport.emitInbound({ method: "item/agentMessage/delta", params: {
         ...ids, itemId: "partial", delta: "Initial result.",
       } });
       transport.emitInbound({ method: "item/completed", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
+        ...ids, completedAtMs: 1280, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
       } });
       transport.emitInbound({ method: "item/started", params: {
         ...ids, item: { id: "final", type: "agentMessage", phase: "final_answer", text: "" },
@@ -1973,10 +2264,47 @@ describe("CodexAppServerClient", () => {
       } });
       await vi.waitFor(() => expect(notifications).toHaveLength(7));
       expect(notifications[0]).toMatchObject({ params: { item: { phase: "partial" } } });
-      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial" } } });
+      expect(notifications[1]).toMatchObject({ params: { startedAtMs: 1234 } });
+      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial", startedAtMs: 1234, completedAtMs: 1280 } } });
+      expect(notifications[6]?.params).not.toHaveProperty("startedAtMs");
       expect(notifications.filter((event) => event.method === "item/agentMessage/delta")
         .map((event) => (event.params as { phase?: string }).phase))
         .toEqual(["partial", "final", undefined]);
+    } finally {
+      MockTransport.serverVersion = "1.0.0";
+      await client.close();
+    }
+  });
+
+  it("retains each tool start across redelivery and completion after turn end", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "thread", turnId: "turn" };
+      const search = { id: "s", type: "webSearch", query: "codex" };
+      const command = { id: "c", type: "commandExecution", command: "pwd" };
+      const started = new Map([[search.id, 0], [command.id, 10]]);
+      for (const item of [search, command]) {
+        transport.emitInbound({ method: "item/started", params: { ...ids, item, startedAtMs: started.get(item.id) } });
+      }
+      const complete = (item: typeof search | typeof command, completedAtMs: number) => {
+        transport.emitInbound({ method: "item/completed", params: { ...ids, item, completedAtMs } });
+      };
+      complete(search, 20);
+      complete(search, 20);
+      transport.emitInbound({ method: "turn/completed", params: {
+        ...ids, turn: { id: ids.turnId, status: "completed", items: [] },
+      } });
+      complete(command, 30);
+      await vi.waitFor(() => expect(notifications).toHaveLength(6));
+      const completions = notifications.filter((event) => event.method === "item/completed");
+      expect(completions).toMatchObject(
+        [search, search, command].map((item) => ({ params: { item: { id: item.id, startedAtMs: started.get(item.id) } } })),
+      );
     } finally {
       await client.close();
     }
@@ -4674,11 +5002,40 @@ describe("CodexAppServerClient", () => {
     );
   });
 
+  it("reads native usage when a concurrent historical metadata read fails", async () => {
+    const id = "restored";
+    MockTransport.readThreadErrorByThreadId.set(id, { code: -32603, message: "metadata unavailable" });
+    MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: 0 } };
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      const [full, native] = await Promise.allSettled([
+        client.readThreadPricingSnapshot(id), client.readThreadPricingSnapshot(id, "native-usage"),
+      ]);
+      expect(full.status).toBe("rejected");
+      expect(native).toEqual({ status: "fulfilled", value: { nativeUsageUsdMicros: 0 } });
+    } finally { await client.close(); }
+  });
+
+  it("coalesces native reads without projecting historical groups or requesting metadata", async () => {
+    const id = "recorded";
+    MockTransport.readThreadResultByThreadId.set(id, { thread: { id, model: "gpt-6.1-sol" } });
+    MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: 15, groups: [{ totalTokens: 40 }] } };
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      const results = await Promise.all([client.readThreadPricingSnapshot(id, "native-usage"), client.readThreadPricingSnapshot(id, "native-usage")]);
+      expect(results).toEqual([{ nativeUsageUsdMicros: 15 }, { nativeUsageUsdMicros: 15 }]);
+      const methods = MockTransport.instances[0].sentMessages.map((message) => JSON.parse(message).method);
+      expect(methods.filter((method) => method === "thread/read" || method === "account/usage/read")).toEqual(["account/usage/read"]);
+    } finally { await client.close(); }
+  });
+
   it("reads historical pricing through the existing read-only connection without acquiring a writer", async () => {
     const thread = { id: "external-thread", model: "gpt-6.1-sol", updatedAt: 100, status: { type: "notLoaded" } };
     MockTransport.readThreadResultByThreadId.set(thread.id, { thread });
     MockTransport.threadResumeError = { message: "thread already has an active writer" };
-    MockTransport.accountUsageResult = { threadUsage: { threadId: thread.id, estimatedUsageUsdMicros: 42_000, groups: [
+    MockTransport.accountUsageResult = { threadUsage: { threadId: thread.id, nativeUsageUsdMicros: 21_000, estimatedUsageUsdMicros: 42_000, groups: [
       { model: "gpt-6-astra", inputTokens: 1_000, cachedInputTokens: 800, netNewInputTokens: 200, outputTokens: 100, totalTokens: 1_100 },
       { model: "gpt-6.1-sol", inputTokens: 500, cachedInputTokens: 100, netNewInputTokens: 400, outputTokens: 50, totalTokens: 550 },
     ] } };
@@ -4688,7 +5045,7 @@ describe("CodexAppServerClient", () => {
     client.onNotification(observer);
     try {
       const results = await Promise.all([client.readThreadPricingSnapshot(thread.id), client.readThreadPricingSnapshot(thread.id)]);
-      expect(results).toEqual([expect.objectContaining({ model: thread.model, pricingSource: "provider", estimatedCostMicros: 42_000,
+      expect(results).toEqual([expect.objectContaining({ model: thread.model, pricingSource: "provider", nativeUsageUsdMicros: 21_000, estimatedCostMicros: 42_000,
         tokens: { inputTokens: 1_500, cachedInputTokens: 900, uncachedInputTokens: 600, outputTokens: 150, totalTokens: 1_650 },
       }), expect.objectContaining({ estimatedCostMicros: 42_000 })]);
       expect(MockTransport.instances).toHaveLength(1);
@@ -4716,6 +5073,26 @@ describe("CodexAppServerClient", () => {
       } finally { await client.close(); }
     },
   );
+
+  it("reads the current thread's native amount independently of token groups and credit estimates", async () => {
+    const threadId = "history";
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId } });
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      for (const [id, native, expected] of [
+        [threadId, 12_345, 12_345], [threadId, 12_345, 12_345], [threadId, 0, 0],
+        [threadId, null, undefined], [threadId, undefined, undefined], [threadId, -1, undefined],
+        [threadId, 0.5, undefined], [threadId, Number.MAX_SAFE_INTEGER + 1, undefined],
+        [threadId, "2025-01-01", undefined], ["another-thread", 999, undefined],
+      ] as const) {
+        MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: native, groups: [] } };
+        const snapshot = await client.readThreadPricingSnapshot(threadId);
+        expect(snapshot.nativeUsageUsdMicros).toBe(expected);
+        expect(buildThreadPricingSnapshotEstimate(snapshot).totalCostMicros).toBeUndefined();
+      }
+    } finally { await client.close(); }
+  });
 
   it("keeps partial historical counts unknown and rejects unsafe counts", async () => {
     MockTransport.readThreadResultByThreadId.set("history", { thread: { id: "history" } });
@@ -4791,10 +5168,14 @@ describe("CodexAppServerClient", () => {
       await client.getInitializeResult();
       const transport = MockTransport.instances[0];
       transport.notify("thread/tokenUsage/updated", { threadId: "owned", turnId: "active", tokenUsage: { total, last, modelContextWindow: 128_000 } });
-      expect(await client.readThreadPricingSnapshot("owned")).toMatchObject({ model: "gpt-6.1-sol", tokens: total });
-      expect(transport.sentMessages.map((message) => JSON.parse(message)).some((request) => ["thread/resume", "account/usage/read"].includes(request.method))).toBe(false);
+      MockTransport.accountUsageResult = { threadUsage: { threadId: "owned", nativeUsageUsdMicros: 0, groups: [{ totalTokens: 12 }] } };
+      expect(await client.readThreadPricingSnapshot("owned")).toMatchObject({ model: "gpt-6.1-sol", tokens: total, nativeUsageUsdMicros: 0 });
+      expect(transport.sentMessages.map((message) => JSON.parse(message)).some((request) => request.method === "thread/resume")).toBe(false);
+      MockTransport.accountUsageError = { code: -32601, message: "Method not found" };
       transport.notify("thread/tokenUsage/updated", { threadId: "owned", tokenUsage: { total: { ...total, totalTokens: 2_100 } } });
-      expect((await client.readThreadPricingSnapshot("owned")).tokens?.totalTokens).toBe(2_100);
+      const fallback = await client.readThreadPricingSnapshot("owned");
+      expect(fallback.tokens?.totalTokens).toBe(2_100);
+      expect(fallback.nativeUsageUsdMicros).toBeUndefined();
       transport.notify(invalidation, { threadId: "owned", ...(invalidation === "item/completed" ? { item: { type: "contextCompaction", id: "compact" } } : {}) });
       expect((await client.readThreadPricingSnapshot("owned")).tokens).toBeUndefined();
       await client.close();
@@ -7455,11 +7836,13 @@ describe("CodexAppServerClient", () => {
     const items = ids.map((id) => ({ id, type: "commandExecution", command: id,
       aggregatedOutput: `${id} output`, status: "completed", exitCode: 0,
     }));
-    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items }] } }, { threadId });
-    const first = expected.entries.find((entry) => entry.type === "activity")!;
-    MockTransport.threadItemsReadResult = { data: items.map((item, index) => ({
+    const data = items.map((item, index) => ({
       turnId, item, startedAtMs: 1000 + index, completedAtMs: 2000 + index,
-    })) };
+    }));
+    const inline = data.map(({ item, startedAtMs, completedAtMs }) => ({ ...item, startedAtMs, completedAtMs }));
+    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items: inline }] } }, { threadId });
+    const first = expected.entries.find((entry) => entry.type === "activity")!;
+    MockTransport.threadItemsReadResult = { data };
     const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
     try {
       const entry = await client.readThreadActivity({ threadId, turnId, entryId: first.id, itemIds: requestedIds });
@@ -8050,6 +8433,122 @@ describe("CodexAppServerClient", () => {
     expect(replay.lastUserMessage).toBe("Describe this image");
 
     await client.close();
+  });
+
+  it("keeps repeated page opens distinct in old untimed history and shows the active search", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const open = { type: "webSearch", query: "", action: { type: "openPage", url: "https://example.org" } };
+    const items = [{ ...open, id: "one" }, { ...open, id: "two" }, {
+      type: "webSearch", id: "active", query: "legacy query", action: null, startedAtMs: 123,
+    }];
+    const live = items.flatMap((item) => buildLiveToolDetails(item, undefined, item.id === "active" ? "item/started" : "item/completed"));
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", status: "inProgress", items }] } });
+    const activity = replay.entries[0];
+    const rows = (details: typeof live) => details.map(({ id, label }) => ({ id, label }));
+    expect(activity?.type === "activity" && rows(activity.details)).toEqual(rows(live));
+    expect(live.at(-1)?.label).toBe("Searching Web: legacy query");
+  });
+
+  it("preserves separate protocol messages for repeated image prompts and cited replies", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const items = ["first", "second"].flatMap((id) => [
+      { id: `image-${id}`, type: "userMessage", content: [{ type: "image", fileId: "one-file" }] },
+      { id: `reply-${id}`, type: "agentMessage", text: "Done", memoryCitation: { entries: [], threadIds: [id] } },
+    ]);
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(replay.messages.map((message) => message.id)).toEqual(items.map((item) => item.id));
+    expect(replay.messages.filter((message) => message.role === "assistant")
+      .map((message) => message.memoryCitation?.threadIds)).toEqual([["first"], ["second"]]);
+  });
+
+  it("does not revisit previous protocol messages when checking for legacy mirrors", async () => {
+    const { ReplayConversationMessages } = await import("@pwragent/owner-core/codex-app-server/replay-conversation-messages");
+    const replay = new ReplayConversationMessages();
+    let textReads = 0;
+    for (let i = 0; i < 32; i++) {
+      replay.append({ id: String(i), role: "assistant", get text() { textReads++; return "Done"; } }, true);
+    }
+    expect(replay.messages).toHaveLength(32);
+    expect(textReads).toBeLessThanOrEqual(32);
+  });
+
+  it("projects the lifecycle of all tools in a replay group independently of item order", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const search = { type: "webSearch", id: "s", query: "codex", startedAtMs: 0, completedAtMs: 30 };
+    const command = { type: "commandExecution", id: "c", command: "pwd", startedAtMs: 10 };
+    for (const commandEnd of [undefined, 20, 40]) {
+      const cmd = { ...command, completedAtMs: commandEnd, status: commandEnd === undefined ? "inProgress" : "completed" };
+      for (const items of [[search, cmd], [cmd, search]]) {
+        const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "t", status: "inProgress", items }] } });
+        const group = replay.entries[0];
+        expect.soft(group?.type === "activity" && [group.status, group.startedAtMs, group.completedAtMs]).toEqual([
+          commandEnd === undefined ? "in_progress" : "completed", 0,
+          commandEnd === undefined ? undefined : Math.max(search.completedAtMs, commandEnd),
+        ]);
+      }
+    }
+  });
+
+  it.each(["inline", "hydrated"])("preserves 0.174 transcript items in %s history", async (source) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "transcript-0174";
+    const turnId = "revision-turn";
+    const memoryCitation = {
+      entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 5, note: "Prior decision" }],
+      threadIds: ["earlier-thread"],
+    };
+    const items = [
+      { type: "userMessage", id: "image", content: [{ type: "image", fileId: "file-A" }] },
+      { type: "agentMessage", id: "draft", text: "First draft" },
+      { type: "hookPrompt", id: "hook", fragments: [
+        { text: "Revise the draft", hookRunId: "run-1" },
+        { text: "Include sources", hookRunId: "run-2" },
+      ] },
+      { type: "webSearch", id: "search", query: "third", action: { type: "search", queries: ["first", "second"], query: "first" } },
+      { type: "webSearch", id: "open", query: "", action: { type: "openPage", url: "https://example.org" } },
+      { type: "webSearch", id: "find", query: "", action: { type: "findInPage", url: "https://example.org", pattern: "needle" } },
+      { type: "agentMessage", id: "revision", text: "Revised answer", memoryCitation },
+    ];
+    const times = (index: number) => ({ startedAtMs: 1000 + index * 10, completedAtMs: 1004 + index * 10 });
+    const turn = { id: turnId, status: "completed", startedAt: 1, completedAt: 2 };
+    if (source === "inline") {
+      MockTransport.readThreadResultByThreadId.set(threadId, {
+        thread: { turns: [{ ...turn, items: items.map((item, i) => ({ ...item, ...times(i) })) }] },
+      });
+    } else {
+      MockTransport.readThreadResultByThreadId.set(threadId, { thread: { turns: [] } });
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, {
+        data: [{ ...turn, itemsView: "notLoaded", items: [] }], nextCursor: null,
+      });
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
+        data: items.map((item, i) => ({ turnId, item, ...times(i) })), nextCursor: null,
+      });
+    }
+    const client = new CodexAppServerClient();
+    try {
+      const replay = await client.readThread({ threadId });
+      expect.soft(replay.messages.map(({ id }) => id)).toEqual(["image", "draft", "revision"]);
+      expect.soft(replay.messages[0]?.parts).toMatchObject([{ type: "image", unavailableReason: expect.stringContaining("file-A") }]);
+      expect.soft(replay.messages.at(-1)).toMatchObject({ createdAt: 1060, memoryCitation });
+      expect.soft(replay.entries.map((entry) => entry.createdAt)).toEqual([1000, 1010, 1020, 1030, 1060]);
+      expect.soft(replay.entries.find((entry) => entry.id === "hook")).toMatchObject({
+        type: "activity", summary: "Hook prompt", details: [
+          { hookRunId: "run-1", markdown: "Revise the draft" }, { hookRunId: "run-2", markdown: "Include sources" },
+        ],
+      });
+      const searchItems = items.slice(3, 6);
+      const activity = replay.entries.find((entry) => entry.type === "activity" && entry.details[0]?.id === "search");
+      const labels = activity?.type === "activity" ? activity.details.map(({ label }) => label) : [];
+      expect.soft(labels).toEqual([
+        "Searched Web (4ms): first, second, third", expect.stringMatching(/Opened page.*example.org/),
+        expect.stringMatching(/Searched page.*needle.*example.org/),
+      ]);
+      const live = searchItems.flatMap((item, i) => buildLiveToolDetails({ ...item, ...times(i + 3) }, undefined, "item/completed"));
+      expect.soft(labels).toEqual(live.map(({ label }) => label));
+      expect.soft(activity?.type === "activity" && activity.summary).toBe(summarizeLiveActivity(live));
+    } finally {
+      await client.close();
+    }
   });
 
   it("projects native imageView history into local image placeholders for safe materialization", async () => {

@@ -1,4 +1,5 @@
 import { canHaveCommandActions, firstReplayDetailId } from "../../lib/activity-detail-match";
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { isThreadOutputFile, mergeOutputFiles } from "./thread-output-files";
@@ -27,6 +28,7 @@ import {
   formatExplorationSummary,
   formatSearchCommandActionLabel,
   formatWebSearchLabel,
+  describeWebSearchAction,
   unwrapCommandText,
 } from "@pwragent/shared/command-action-labels";
 import {
@@ -39,6 +41,7 @@ import {
   type AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  codexItemTimes,
   buildCodexImageGenerationDetail,
   buildCodexSleepDetail,
 } from "@pwragent/shared/codex-protocol-items";
@@ -73,9 +76,9 @@ export function withRendererSequence<T extends object>(entry: T, sequence: numbe
 export function getNotificationItem(
   params: Record<string, unknown>
 ): Record<string, unknown> | undefined {
-  return typeof params.item === "object" && params.item !== null && !Array.isArray(params.item)
-    ? params.item as Record<string, unknown>
-    : undefined;
+  const item = readRecord(params.item);
+  if (!item || (params.startedAtMs === undefined && params.completedAtMs === undefined)) return item;
+  return { ...item, ...codexItemTimes(item, params) };
 }
 
 function readString(record: Record<string, unknown> | undefined, key: string): string | undefined {
@@ -266,8 +269,8 @@ function readElapsedMs(item: Record<string, unknown>): number | undefined {
     return direct;
   }
 
-  const startedAt = normalizeTimestamp(item.startedAt);
-  const completedAt = normalizeTimestamp(item.completedAt);
+  const startedAt = readNumber(item, "startedAtMs") ?? normalizeTimestamp(item.startedAt);
+  const completedAt = readNumber(item, "completedAtMs") ?? normalizeTimestamp(item.completedAt);
   return typeof startedAt === "number" &&
     typeof completedAt === "number" &&
     completedAt >= startedAt
@@ -711,6 +714,18 @@ export function buildLiveToolDetails(
   retainedImages?: AppServerThreadImagePart[],
   notificationMethod?: "item/started" | "item/completed",
 ): AppServerThreadActivityDetail[] {
+  const details = liveToolDetails(item, retainedImages, notificationMethod);
+  if (item.startedAtMs === undefined && item.completedAtMs === undefined) return details;
+  const times = codexItemTimes(item);
+  for (const detail of details) Object.assign(detail, times);
+  return details;
+}
+
+function liveToolDetails(
+  item: Record<string, unknown>,
+  retainedImages?: AppServerThreadImagePart[],
+  notificationMethod?: "item/started" | "item/completed",
+): AppServerThreadActivityDetail[] {
   const itemType = readString(item, "type")?.replace(/[-_\s]/g, "").toLowerCase();
   if (itemType === "autoapprovalreview") {
     const data = item.data as Record<string, unknown> | undefined;
@@ -783,6 +798,8 @@ export function buildLiveToolDetails(
     (itemType === "websearch" ? readString(item, "query") : undefined)
     ?? readToolArgument(item, "query")
     ?? readToolArgument(item, "q");
+  const webAction = itemType === "websearch" ? describeWebSearchAction(item.action, query, status === "in_progress") : undefined;
+  const subject = webAction?.subject ?? query;
   const preview =
     itemType === "mcptoolcall"
       ? undefined
@@ -864,9 +881,9 @@ export function buildLiveToolDetails(
           ? toolName
           : browserUse
           ? formatCodexBrowserUseDetailLabel(browserUse, title)
-          : buildLiveToolLabel(item, itemType, status, toolName),
-        elapsedMs && !commandUsesDedicatedRenderer ? ` (${formatElapsedMs(elapsedMs)})` : "",
-        query ? `: ${query}` : "",
+          : webAction?.label ?? buildLiveToolLabel(item, itemType, status, toolName),
+        elapsedMs !== undefined && !commandUsesDedicatedRenderer ? ` (${formatElapsedMs(elapsedMs)})` : "",
+        subject ? `: ${subject}` : "",
         // A result one click away in the call's detail is not repeated in its label.
         preview && !commandUsesDedicatedRenderer && !usesDedicatedArtifactRow && !(itemType === "dynamictoolcall" && commandDetail)
           ? ` - ${preview}`
@@ -944,9 +961,12 @@ export function mergeDetailOutputFiles(
   const command = previous.command && detail.command?.output !== undefined && previous.command.output !== detail.command.output
     ? { ...previous.command, output: detail.command.output }
     : previous.command ?? detail.command;
+  const startedAtMs = previous.startedAtMs ?? detail.startedAtMs;
+  const completedAtMs = detail.completedAtMs ?? previous.completedAtMs;
   if (outputFiles === previous.outputFiles && previous.status === detail.status
+    && startedAtMs === previous.startedAtMs && completedAtMs === previous.completedAtMs
     && images === previous.images && command === previous.command) return previous;
-  return { ...previous, status: detail.status, outputFiles,
+  return { ...previous, startedAtMs, completedAtMs, status: detail.status, outputFiles,
     ...(command ? { command } : {}), ...(images ? { images } : {}) };
 }
 
@@ -970,7 +990,7 @@ export function reconcileActivityOutputFiles(
     details[position] = revised;
     merged.add(update);
   }
-  return details === row.details ? row : { ...row, details, status: summarizeActivityStatus(details) };
+  return details === row.details ? row : { ...row, details, ...summarizeActivityLifecycle(details) };
 }
 
 export function isTerminalActivityStatus(
@@ -982,16 +1002,7 @@ export function isTerminalActivityStatus(
 export function summarizeActivityStatus(
   details: AppServerThreadActivityDetail[]
 ): AppServerThreadActivityEntry["status"] {
-  if (details.some((detail) => detail.status === "failed")) {
-    return "failed";
-  }
-  if (details.some((detail) => detail.status === "in_progress")) {
-    return "in_progress";
-  }
-  if (details.some((detail) => detail.status === "cancelled")) {
-    return "cancelled";
-  }
-  return details.some((detail) => detail.status === "completed") ? "completed" : undefined;
+  return summarizeActivityLifecycle(details).status;
 }
 
 // Derive a short tool/command name from an activity detail label for the
@@ -1222,8 +1233,12 @@ export function mergeCoalescedActivityDetails(
             : detail.command;
         const outputFiles = mergeOutputFiles(detail.outputFiles, incoming.outputFiles);
         const images = mergePreviewImages(detail.images, incoming.images);
+        const startedAtMs = detail.startedAtMs ?? incoming.startedAtMs;
+        const completedAtMs = incoming.completedAtMs ?? detail.completedAtMs;
         if (
-          status === detail.status
+          startedAtMs === detail.startedAtMs
+          && completedAtMs === detail.completedAtMs
+          && status === detail.status
           && command === detail.command
           && outputFiles === detail.outputFiles
           && images === detail.images
@@ -1232,6 +1247,8 @@ export function mergeCoalescedActivityDetails(
         }
         return {
           ...detail,
+          startedAtMs,
+          completedAtMs,
           ...(status ? { status } : {}),
           ...(command ? { command } : {}),
           ...(outputFiles?.length ? { outputFiles } : {}),
@@ -1548,7 +1565,7 @@ export function buildLiveActivityEntry(params: {
     id: params.id,
     createdAt: params.createdAt ?? Date.now(),
     summary: summarizeLiveActivity(params.details),
-    status: summarizeActivityStatus(params.details),
+    ...summarizeActivityLifecycle(params.details),
     details: params.details,
     ...(params.turn ? { turn: params.turn } : {}),
     ...(typeof params.rendererSequence === "number"

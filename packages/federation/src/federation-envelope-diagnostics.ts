@@ -198,7 +198,7 @@ function threadReadLogFields(envelope: FederationProtocolEnvelope): {
     readReason: "readReason" in params && (params.readReason === "star-map-card" || params.readReason === "thread-view")
       ? params.readReason : undefined,
     displayResource: display && "resource" in display && typeof display.resource === "string"
-      && ["transcript", "activity", "reasoning", "accounting", "pricing", "tools", "incident", "subagents", "subagent"].includes(display.resource)
+      && ["transcript", "activity", "reasoning", "accounting", "pricing", "native-usage", "tools", "incident", "subagents", "subagent"].includes(display.resource)
       ? display.resource : undefined,
     deferredActivityDetails: display && "deferActivityDetails" in display && display.deferActivityDetails === true ? "true" : undefined,
     deferredReasoningBodies: display && "deferReasoningBodies" in display && display.deferReasoningBodies === true ? "true" : undefined,

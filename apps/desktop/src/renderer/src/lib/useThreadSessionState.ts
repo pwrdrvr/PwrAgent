@@ -1,3 +1,4 @@
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
 import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
@@ -62,6 +63,10 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   applyCodexReasoningDelta,
+  buildCodexHookPromptEntry,
+  codexFileImagePlaceholder,
+  codexItemTimes,
+  codexMemoryCitation,
   buildCodexReasoningEntry,
   hasReasoningEntryText,
   type CodexReasoningDeltaNotification,
@@ -111,7 +116,6 @@ import {
   parseFileChangeOutput,
   readRendererSequence,
   commandActionParentId,
-  summarizeActivityStatus,
   hasTranscriptFileDiff,
   summarizeLiveActivity,
   withRendererSequence,
@@ -392,6 +396,8 @@ function transcriptMessagesForEntries(
           role: entry.role,
           text: entry.text,
           ...(entry.parts ? { parts: entry.parts } : {}),
+          ...codexItemTimes(entry),
+          ...(entry.memoryCitation ? { memoryCitation: entry.memoryCitation } : {}),
           ...(entry.origin ? { origin: entry.origin } : {}),
           ...(entry.createdAt !== undefined
             ? { createdAt: entry.createdAt }
@@ -605,6 +611,7 @@ function mergeReplayActivityOverride(
   if (
     existingEntry.tone
     || optimisticEntry.tone
+    || optimisticEntry.hookPrompt
     || optimisticEntry.id.startsWith("live-")
     || optimisticEntry.id.startsWith("context-compaction-")
     || optimisticEntry.id.startsWith("acp-compaction:")
@@ -643,7 +650,7 @@ function mergeReplayActivityOverride(
     summary: sameDetailShapes
       ? existingEntry.summary
       : summarizeLiveActivity(mergedDetails),
-    status: summarizeActivityStatus(mergedDetails),
+    ...summarizeActivityLifecycle(mergedDetails),
     details: mergedDetails,
   };
   return typeof sequence === "number" ? withRendererSequence(next, sequence) : next;
@@ -2502,7 +2509,7 @@ function pruneOptimisticEntries(
       ...entry,
       details,
       summary: summarizeLiveActivity(details),
-      status: summarizeActivityStatus(details),
+      ...summarizeActivityLifecycle(details),
     };
   }).filter((entry) => {
     if (entry.type === "message") {
@@ -3172,6 +3179,49 @@ function reorderHydratedEntriesByKnownOrder(
   });
 }
 
+function restoreActivityItemTimes(
+  group: AppServerThreadActivityEntry,
+  observed: AppServerThreadActivityEntry,
+): AppServerThreadActivityEntry {
+  if (group.details === observed.details) return group;
+  let restored: AppServerThreadActivityDetail[] | undefined;
+  for (const [index, detail] of group.details.entries()) {
+    if (detail.startedAtMs !== undefined && (detail.completedAtMs !== undefined || detail.status === "in_progress")) continue;
+    const previous = getActivityDetailIndex(observed).detailById.get(detail.id);
+    if (!previous) continue;
+    const start = detail.startedAtMs ?? previous.startedAtMs;
+    const end = detail.completedAtMs ?? (detail.status === "in_progress" ? undefined : previous.completedAtMs);
+    if (start !== detail.startedAtMs || end !== detail.completedAtMs) {
+      restored ??= group.details.slice();
+      restored[index] = { ...detail, startedAtMs: start, completedAtMs: end };
+    }
+  }
+  if (!restored) return group;
+  const times = summarizeActivityLifecycle(restored);
+  return { ...group, details: restored, startedAtMs: times.startedAtMs, completedAtMs: times.completedAtMs };
+}
+
+/** An older history page can lack fields already observed on the same item. */
+function withKnownItemMetadata<T extends AppServerThreadEntry | AppServerThreadMessage>(
+  entry: T,
+  observed: AppServerThreadEntry | AppServerThreadMessage,
+): T {
+  if (entry.id !== observed.id) return entry;
+  const start = entry.startedAtMs === undefined ? observed.startedAtMs : undefined;
+  const end = entry.completedAtMs === undefined ? observed.completedAtMs : undefined;
+  const citation = "role" in entry && "role" in observed && entry.role === "assistant"
+    && observed.role === "assistant" && entry.text === observed.text && !entry.memoryCitation
+    ? observed.memoryCitation : undefined;
+  if (start === undefined && end === undefined && !citation) return entry;
+  return {
+    ...entry,
+    createdAt: entry.startedAtMs ?? start ?? entry.completedAtMs ?? end ?? entry.createdAt,
+    ...(start !== undefined ? { startedAtMs: start } : {}),
+    ...(end !== undefined ? { completedAtMs: end } : {}),
+    ...(citation ? { memoryCitation: citation } : {}),
+  };
+}
+
 function carryForwardTranscriptEntryOrder(
   response: AppServerReadThreadResponse,
   sources: AppServerThreadEntry[],
@@ -3291,6 +3341,16 @@ function carryForwardTranscriptEntryOrder(
       return entry;
     }
 
+    // A group keeps its first item's ID as membership changes. Carry forward
+    // the dates of matching details, never a previous group's completion.
+    const hydrated = entry.type === "activity" && source.type === "activity" && entry.id === source.id
+      && !entry.hookPrompt && (entry.id.startsWith("activity-") || entry.id.startsWith("live-tools-"))
+      ? restoreActivityItemTimes(entry, source)
+      : withKnownItemMetadata(entry, source);
+    if (hydrated !== entry) {
+      changed = true;
+      entry = hydrated;
+    }
     // A read that began before main persisted an injected-message origin can
     // resolve after the live item/completed event. Keep that richer live
     // provenance instead of letting the stale response downgrade it to User.
@@ -3315,7 +3375,8 @@ function carryForwardTranscriptEntryOrder(
         ? { ...entry.turn, rootTurnId: source.turn.rootTurnId }
         : undefined;
     const createdAt =
-      typeof source.createdAt === "number" && source.createdAt !== entry.createdAt
+      entry.startedAtMs === undefined && entry.completedAtMs === undefined
+      && typeof source.createdAt === "number" && source.createdAt !== entry.createdAt
         ? source.createdAt
         : undefined;
     // Acknowledging a live row must keep its observed position. A later
@@ -3363,6 +3424,11 @@ function carryForwardTranscriptEntryOrder(
   );
   const messages = response.replay.messages.map((message) => {
     const entry = entriesByMessageId.get(message.id);
+    const hydrated = entry ? withKnownItemMetadata(message, entry) : message;
+    if (hydrated !== message) {
+      changed = true;
+      message = hydrated;
+    }
     const origin = !message.origin ? entry?.origin : undefined;
     const createdAt = entry?.createdAt;
     const steered = !isSteeredMessage(message) && Boolean(entry && isSteeredMessage(entry));
@@ -3521,7 +3587,7 @@ function retainUnreplayedLiveToolDetails(
     ...source,
     details,
     summary: summarizeLiveActivity(details),
-    status: summarizeActivityStatus(details),
+    ...summarizeActivityLifecycle(details),
   };
 }
 
@@ -4668,6 +4734,7 @@ function settleTurnActivity(
   const baseDetails = matchedLiveUpdates
     ? mergeCoalescedActivityDetails(entry.details, matchedLiveUpdates)
     : entry.details;
+  let needsLifecycle = entry.status === "in_progress" || Boolean(matchedLiveUpdates);
   const details = baseDetails.map((detail) => {
     if (detail.status !== "in_progress") {
       return detail;
@@ -4679,17 +4746,17 @@ function settleTurnActivity(
         liveToolItemIds?.has(detail.id)
         || (parentId !== detail.id && liveToolItemIds?.has(parentId)),
       );
-    return stillRunningLive
-      ? detail
-      : { ...detail, status: "cancelled" as const };
+    if (stillRunningLive) return detail;
+    needsLifecycle = true;
+    return { ...detail, status: "cancelled" as const };
   });
+  const lifecycle = needsLifecycle && details.length ? summarizeActivityLifecycle(details) : undefined;
   return {
     ...entry,
     turn: nextTurn,
     details,
-    status: entry.status === "in_progress"
-      ? summarizeActivityStatus(details) ?? "cancelled"
-      : entry.status,
+    ...lifecycle,
+    status: lifecycle?.status ?? (entry.status === "in_progress" ? "cancelled" : entry.status),
   };
 }
 
@@ -4846,10 +4913,12 @@ function updateActivityEntry(
   const mergedDetails = entry.id.startsWith("live-tools-")
     ? mergeActivityDetails(entry.details, details)
     : mergeCoalescedActivityDetails(entry.details, details);
+  const lifecycle = summarizeActivityLifecycle(mergedDetails);
   return {
     ...entry,
+    ...lifecycle,
+    createdAt: mergedDetails[0]?.startedAtMs ?? entry.createdAt,
     summary: summarizeLiveActivity(mergedDetails),
-    status: summarizeActivityStatus(mergedDetails),
     details: mergedDetails,
     ...(entry.turn ?? turn ? { turn: entry.turn ?? turn } : {}),
   };
@@ -5149,7 +5218,7 @@ function upsertLiveActivityEntry(
       ...flushed.optimisticEntries,
       buildLiveActivityEntry({
         id,
-        createdAt: params.now,
+        createdAt: params.details[0]?.startedAtMs ?? params.details[0]?.completedAtMs ?? params.now,
         details: params.details,
         rendererSequence: flushed.nextLiveEntrySequence,
         turn: params.turn,
@@ -6349,7 +6418,7 @@ function mergeCompletedUserMessagePresentation(
     ...message,
     ...(preservePresentation ? { text: optimisticEntry.text } : {}),
     ...(optimisticEntry.parts ? { parts: optimisticEntry.parts } : {}),
-    createdAt: optimisticEntry.createdAt ?? message.createdAt,
+    createdAt: message.startedAtMs ?? message.completedAtMs ?? optimisticEntry.createdAt ?? message.createdAt,
   };
 }
 
@@ -6402,7 +6471,7 @@ function mergeCompletedUserMessageWithPromotedOptimisticEntry(
     ...message,
     ...(preservePresentation ? { text: optimisticEntry.text } : {}),
     ...(optimisticImageParts ? { parts: optimisticImageParts } : {}),
-    createdAt: optimisticEntry.createdAt ?? message.createdAt,
+    createdAt: message.startedAtMs ?? message.completedAtMs ?? optimisticEntry.createdAt ?? message.createdAt,
   };
   const sequence = readRendererSequence(optimisticEntry);
   return typeof sequence === "number" && readRendererSequence(merged) === undefined
@@ -6628,10 +6697,12 @@ function liveCompactionEntry(
           ? LIVE_COMPACTION_IN_PROGRESS_LABEL
           : summary);
   const id = backend === "codex" ? `context-compaction-${itemId}` : itemId;
+  const times = codexItemTimes(item ?? {});
   return {
     type: "activity",
     id,
-    createdAt: Date.now(),
+    ...times,
+    createdAt: times.startedAtMs ?? times.completedAtMs ?? Date.now(),
     summary,
     status,
     ...(status === "failed" ? { tone: "warning" as const } : {}),
@@ -6670,6 +6741,7 @@ function reviewEntryFromCompletedItem(params: {
     return undefined;
   }
 
+  const times = codexItemTimes(item, params);
   const review =
     typeof record.review === "string"
       ? record.review
@@ -6694,15 +6766,15 @@ function reviewEntryFromCompletedItem(params: {
   return {
     type: "review",
     id: typeof record.id === "string" ? record.id : `review-${record.type}`,
+    ...times,
     ...fields,
     ...(displayText ? { displayText } : {}),
     ...(reviewer ? { reviewer } : {}),
     ...(context ? { context } : {}),
     ...(turn ? { turn } : {}),
     createdAt:
-      normalizeNotificationTimestamp(record.createdAt) ??
-      normalizeNotificationTimestamp(record.created_at) ??
-      Date.now(),
+      times.startedAtMs ?? times.completedAtMs ?? normalizeNotificationTimestamp(record.createdAt) ??
+      normalizeNotificationTimestamp(record.created_at) ?? Date.now(),
   };
 }
 
@@ -6911,7 +6983,7 @@ export function messageContentFromUserItem(item: Record<string, unknown>): {
         };
       }
 
-      return undefined;
+      return codexFileImagePlaceholder(record);
     })
     .filter((part): part is MessagePart => Boolean(part));
   const text =
@@ -6959,6 +7031,7 @@ function userMessageEntryFromItem(params: {
   const retainedMessage = retainedEntries.find((entry) =>
     entry.type === "message" && entry.role === "user" && entry.id === id,
   );
+  const times = { ...codexItemTimes(retainedMessage ?? {}), ...codexItemTimes(record, params) };
   const knownRootTurnId =
     (turnId ? knownTurnRootIds?.get(turnId) : undefined)
     ?? (typeof retainedMessage?.turn?.rootTurnId === "string"
@@ -6979,12 +7052,14 @@ function userMessageEntryFromItem(params: {
     type: "message",
     id,
     role: "user",
+    ...times,
     text: content.text,
     ...(content.parts ? { parts: content.parts } : {}),
     ...(origin ? { origin } : {}),
     ...(turn ? { turn } : {}),
     ...(record.steered === true ? { steered: true } satisfies SteeredMessageMarker : {}),
     createdAt:
+      times.startedAtMs ?? times.completedAtMs ??
       normalizeNotificationTimestamp(record.createdAt) ??
       normalizeNotificationTimestamp(record.created_at) ??
       normalizeNotificationTimestamp(record.timestamp) ??
@@ -7354,7 +7429,8 @@ function assistantMessageEntryFromCompletedItem(params: {
   }
 
   const text = typeof record.text === "string" ? record.text.trim() : "";
-  if (!text && !params.hasRendererImages) {
+  const citation = codexMemoryCitation(record.memoryCitation);
+  if (!text && !params.hasRendererImages && !citation.memoryCitation) {
     return undefined;
   }
 
@@ -7370,9 +7446,12 @@ function assistantMessageEntryFromCompletedItem(params: {
             : `assistant-${Date.now()}`;
   const phase = normalizeLiveAssistantMessagePhase(record.phase);
   const origin = threadMessageOriginFromUnknown(record.origin);
+  const times = codexItemTimes(record, itemParams);
 
   return {
     type: "message",
+    ...times,
+    ...citation,
     id,
     role: "assistant",
     text,
@@ -7395,8 +7474,8 @@ function assistantMessageEntryFromCompletedItem(params: {
           }),
         }
       : {}),
-    createdAt: origin?.systemReason === "thread-correspondence"
-      ? normalizeNotificationTimestamp(record.createdAt) ?? Date.now() : Date.now(),
+    createdAt: times.startedAtMs ?? times.completedAtMs ?? (origin?.systemReason === "thread-correspondence"
+      ? normalizeNotificationTimestamp(record.createdAt) : undefined) ?? Date.now(),
     ...(params.turn && (origin?.systemReason !== "thread-correspondence" || typeof itemParams.turnId === "string")
       ? { turn: params.turn } : {}),
     ...(phase ? { phase } : {}),
@@ -9557,6 +9636,29 @@ export function useThreadSessionState(params: {
           event.notification.method === "item/started"
           || event.notification.method === "item/completed"
         )) {
+          if (event.notification.params.item?.type === "hookPrompt") {
+            const hookItem = getNotificationItem(event.notification.params)!;
+            const hook = buildCodexHookPromptEntry(hookItem, buildTurnMetadata({
+              fallbackId: event.notification.params.turnId ?? current.activeTurnId,
+              fallbackStatus: "in_progress",
+            }));
+            if (!hook) return current;
+            const flushed = flushPendingAssistantToOptimistic(current);
+            const existing = flushed.optimisticEntries.find((entry) => entry.id === hook.id)
+              ?? (flushed.response && getReplayActivityIndex(flushed.response.replay.entries).activityById.get(hook.id));
+            const sequence = readRendererSequence(existing) ?? flushed.nextLiveEntrySequence;
+            return {
+              ...flushed,
+              interacted: true,
+              expectOwnUpdate: true,
+              lastTouchedAt: nextLastTouchedAt,
+              nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+              optimisticEntries: mergeItems(flushed.optimisticEntries, [withRendererSequence({
+                ...hook,
+                createdAt: hook.startedAtMs ?? existing?.createdAt ?? hook.completedAtMs ?? nextLastTouchedAt,
+              }, sequence)]),
+            };
+          }
           const userMessageEntry = userMessageEntryFromItem(
             event.notification.params,
             current.response?.replay.entries ?? [],
@@ -9935,7 +10037,8 @@ export function useThreadSessionState(params: {
             id: itemId,
             role: "assistant",
             phase,
-            createdAt: previousMessage ? previousMessage.createdAt : Date.now(),
+            ...(event.notification.params.startedAtMs !== undefined ? { startedAtMs: event.notification.params.startedAtMs } : {}),
+            createdAt: event.notification.params.startedAtMs ?? previousMessage?.createdAt ?? Date.now(),
             ...(turn ? { turn } : {}),
           }, allocatedSequence), previousMessage, delta);
           const bufferBrowserCompletion = isPendingCodexBrowserCompletion(nextMessage, event.backend);
@@ -12257,7 +12360,8 @@ export function useThreadSessionState(params: {
             entryIndexById.set(entry.id, index);
           }
           indexActivityDetails(entry, index);
-        } else if (entry.status === "in_progress") {
+        } else if (entry.status === "in_progress"
+          || (entry.status === "failed" && entry.details.some((detail) => detail.status === "in_progress"))) {
           indexActivityDetails(entry, index);
         }
       } else if (isOptimistic && entry.type === "reasoning") {
