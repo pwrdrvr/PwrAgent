@@ -178,6 +178,7 @@ import type {
   HandoffInstanceThreadResult,
   RetryThreadHandoffNowRequest,
   StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
   ThreadEvacuationIdRequest,
   ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
@@ -1259,6 +1260,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   cancelThreadHandoff?: (request: CancelThreadHandoffRequest) => Promise<void>;
   /** Asks a handoff held by a dropped connection to reconnect now. */
   retryThreadHandoffNow?: (request: RetryThreadHandoffNowRequest) => Promise<void>;
+  /** Stops the source turn a send waits on, and sends a transcript digest instead. */
+  stopThreadHandoffWait?: (request: StopThreadHandoffWaitRequest) => Promise<void>;
   /** Progress of handoffs this window started. Returns an unsubscribe. */
   onThreadHandoffProgress?: (
     callback: (progress: ThreadHandoffProgress) => void,

@@ -30,6 +30,12 @@ export type ThreadEvacuationDependencies = {
     onState: (state: ThreadHandoffSummarizeState) => void;
   }) => Promise<ThreadHandoffSummary>;
   send: (request: HandoffInstanceThreadRequest, options: ThreadHandoffSendOptions) => Promise<HandoffInstanceThreadResult>;
+  /**
+   * Refuses new turns on a summarized thread until its transfer settles, so
+   * nothing the summary does not describe can happen before the move.
+   * Returns the release, which is safe to call more than once.
+   */
+  hold?: (params: { backend: AppServerBackendKind; threadId: string; machine: string }) => () => void;
   onUpdate: (snapshot: ThreadEvacuationSnapshot) => void;
   now?: () => number;
   newId?: () => string;
@@ -67,6 +73,8 @@ type Entry = {
   request: StartThreadEvacuationRequest["threads"][number];
   summary?: ThreadHandoffSummary;
   controller: AbortController;
+  /** Set from the moment the summary is written until the transfer settles. */
+  releaseHold?: () => void;
 };
 
 type Run = {
@@ -159,6 +167,9 @@ export class ThreadEvacuationService {
         entry.controller.abort();
       } else if (!SETTLED.has(entry.state.status) && entry.state.progress?.cancelable !== false) {
         entry.controller.abort();
+        // A summarized thread waiting for a transfer slot is released now,
+        // not when a slot frees up and its turn finds the run cancelled.
+        if (entry.state.status !== "transferring") this.releaseHold(entry);
       }
     }
     this.finishIfSettled(run);
@@ -198,6 +209,7 @@ export class ThreadEvacuationService {
       try {
         await this.moveOne(run, entry, summaries, transfers);
       } catch (error) {
+        this.releaseHold(entry);
         if (entry.state.status !== "cancelled") {
           const aborted = entry.controller.signal.aborted
             || (error instanceof Error && error.name === "AbortError");
@@ -247,6 +259,13 @@ export class ThreadEvacuationService {
       });
     }
     signal.throwIfAborted();
+    // No await between the summary and the hold: no turn can start between them.
+    if (!entry.releaseHold && this.deps.hold) {
+      entry.releaseHold = this.deps.hold({
+        backend: entry.state.backend, threadId: entry.state.threadId,
+        machine: run.request.targetLabel ?? "another machine",
+      });
+    }
     const result = await transfers(async () => {
       signal.throwIfAborted();
       entry.state.status = "transferring";
@@ -267,6 +286,14 @@ export class ThreadEvacuationService {
     entry.state.status = "moved";
     entry.state.result = result;
     delete entry.state.progress;
+    // The move locked the source; the lock refuses turns from here on.
+    this.releaseHold(entry);
+  }
+
+  private releaseHold(entry: Entry): void {
+    const release = entry.releaseHold;
+    entry.releaseHold = undefined;
+    release?.();
   }
 
   private finishIfSettled(run: Run): void {

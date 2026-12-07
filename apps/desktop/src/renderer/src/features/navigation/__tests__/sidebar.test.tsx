@@ -1,3 +1,4 @@
+import { readEvacuationUi, resetEvacuationUi } from "../../federation/evacuation-ui-store";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import type {
@@ -9622,6 +9623,49 @@ describe("Sidebar", () => {
 
     expect(onSendThreadToMachine).toHaveBeenCalledWith(sharedThread);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("sends a selection to Move Work to Another Machine with exactly those threads", async () => {
+    resetEvacuationUi();
+    const threads = ["Open", "Menu target", "Added"].map((title, index) => ({
+      ...sharedThread, id: `thread-${index}`, title,
+    }));
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false} selectedItemKey={threadSummaryIdentityKey(threads[0]!)}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined} onSendThreadToMachine={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.contextMenu(row("Menu target"));
+    pressEscape();
+    fireEvent.click(row("Added"), { metaKey: true });
+    fireEvent.contextMenu(row("Added"));
+    expect(screen.queryByRole("menuitem", { name: "Send to Another Machine…" })).toBeNull();
+    await clickElement(screen.getByRole("menuitem", { name: "Send 2 Threads to Another Machine…" }));
+    expect(readEvacuationUi()).toMatchObject({
+      view: "dialog",
+      request: { threadKeys: [threadSummaryIdentityKey(threads[1]!), threadSummaryIdentityKey(threads[2]!)] },
+    });
+    resetEvacuationUi();
+  });
+
+  it("leaves the selection item out when any selected thread cannot go", () => {
+    const owned = { ...sharedThread, id: "thread-a", title: "Owned" };
+    const moved: NavigationThreadSummary = {
+      ...sharedThread, id: "thread-b", title: "Already moved",
+      lock: { lockedAt: 1, source: "handoff", continuation: {
+        instanceId: "peer-studio", backend: "codex", threadId: "t9", handoffId: "h1", movedAt: 1,
+      } },
+    };
+    const threads = [owned, moved];
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false} selectedItemKey={undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined} onSendThreadToMachine={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "Owned" }), { metaKey: true });
+    fireEvent.click(screen.getByRole("button", { name: /^Already moved/ }), { metaKey: true });
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Owned" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /to Another Machine/ })).toBeNull();
   });
 
   it("offers Send to Another Machine on any backend, but not for a thread that already moved", () => {

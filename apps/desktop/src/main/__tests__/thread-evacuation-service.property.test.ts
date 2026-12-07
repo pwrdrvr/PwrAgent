@@ -331,4 +331,90 @@ describe("ThreadEvacuationService", () => {
     const large = await measure(200);
     expect(large).toBe(small);
   });
+
+  // Rule: from the moment a thread's summary is written until its transfer
+  // settles, every turn that arrives is refused, so nothing the summary does
+  // not describe happens before the move. A cancel releases a summarized
+  // thread that has not started transferring. When the run ends, no thread
+  // is still held. Turns arrive as their own tasks (IPC, queue drains,
+  // messaging), modelled here as macrotasks between the service's steps.
+  it("holds every summarized thread against turns until its transfer settles (model)", async () => {
+    const macrotask = () => new Promise<void>((resolve) => setImmediate(resolve));
+    await fc.assert(fc.asyncProperty(
+      fc.array(planArbitrary, { minLength: 1, maxLength: 5 }),
+      fc.array(fc.record({ thread: fc.nat({ max: 4 }), afterTasks: fc.nat({ max: 8 }) }), { maxLength: 10 }),
+      fc.option(fc.nat({ max: 6 }), { nil: undefined }),
+      async (plans, attempts, cancelAfterTasks) => {
+        const held = new Set<string>();
+        const written = new Set<string>();
+        const transferring = new Set<string>();
+        const released = new Set<string>();
+        const violations: string[] = [];
+        let cancelled = false;
+        let id = 0;
+        const plan = (threadId: string) => plans[Number(threadId.slice(1))]!;
+        // A cancel releases every thread that has not reached its transfer,
+        // including one whose summary lands after the cancel.
+        const shouldHold = (threadId: string) => written.has(threadId) && !released.has(threadId)
+          && !(cancelled && !transferring.has(threadId));
+        const service = new ThreadEvacuationService({
+          newId: () => `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+          now: () => 1,
+          onUpdate: () => {},
+          hold: ({ threadId, machine }) => {
+            if (machine !== "Studio") violations.push(`hold named ${machine}`);
+            held.add(threadId);
+            return () => {
+              held.delete(threadId);
+            };
+          },
+          summarize: async ({ threadId }) => {
+            for (let index = 0; index < plan(threadId).summaryTicks; index += 1) await macrotask();
+            if (plan(threadId).summaryFails) throw new Error("summary failed");
+            written.add(threadId);
+            return { summary: `summary of ${threadId}`, source: "agent" as const, warnings: [] };
+          },
+          send: async (request, options) => {
+            const threadId = request.sourceThreadId;
+            transferring.add(threadId);
+            if (!held.has(threadId)) violations.push(`${threadId} packaged without a hold`);
+            try {
+              for (let index = 0; index < plan(threadId).sendTicks; index += 1) await macrotask();
+              options.signal?.throwIfAborted();
+              if (plan(threadId).sendFails) throw new Error("send failed");
+              return {
+                handoffId: request.handoffId!, sourceThreadId: threadId, instanceId: "pwr_studio",
+                backend: "codex" as const, threadId: `moved-${threadId}`, directoryPath: "/w",
+                sourceArchived: false, sourceLocked: true, warnings: [],
+              };
+            } finally {
+              released.add(threadId);
+            }
+          },
+        });
+        const { evacuationId } = service.start({
+          targetInstanceId: "pwr_studio", targetLabel: "Studio", quitWhenDone: false,
+          defaults: { summaryMode: "agent" },
+          threads: plans.map((_, index) => ({ backend: "codex" as const, threadId: `t${index}` })),
+        });
+        const turnAttempts = attempts.map(async ({ thread, afterTasks }) => {
+          // A turn is its own task: it never lands inside the task that started the run.
+          for (let index = 0; index <= afterTasks; index += 1) await macrotask();
+          const threadId = `t${thread % plans.length}`;
+          if (shouldHold(threadId) && !held.has(threadId)) violations.push(`turn admitted on summarized ${threadId}`);
+        });
+        const cancel = (async () => {
+          if (cancelAfterTasks === undefined) return;
+          for (let index = 0; index < cancelAfterTasks; index += 1) await macrotask();
+          cancelled = true;
+          service.cancel(evacuationId);
+        })();
+        await Promise.all([...turnAttempts, cancel]);
+        for (let index = 0; index < 200 && service.snapshot()?.phase === "running"; index += 1) await macrotask();
+        expect(violations).toEqual([]);
+        expect(service.snapshot()?.phase).not.toBe("running");
+        expect([...held]).toEqual([]);
+      },
+    ), { numRuns: 60 });
+  });
 });

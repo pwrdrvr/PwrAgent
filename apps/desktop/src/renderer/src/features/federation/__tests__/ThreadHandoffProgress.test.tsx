@@ -1,13 +1,14 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadHandoffProgress } from "@pwragent/shared/contracts/thread-instance-handoff";
 import {
   ThreadHandoffBandContext,
   ThreadHandoffComposerBand,
+  ThreadHandoffSteps,
   ThreadHandoffToastCard,
 } from "../ThreadHandoffProgress";
-import { threadHandoffMeter } from "../thread-handoff-copy";
+import { threadHandoffBundleMeter, threadHandoffMeter, threadHandoffStopWaitDue } from "../thread-handoff-copy";
 import {
   reduceThreadHandoffTransfers,
   type ThreadHandoffTransfer,
@@ -151,5 +152,65 @@ describe("thread handoff error message", () => {
     expect(threadHandoffErrorMessage(new Error(
       "Error invoking remote method 'federation:handoff-thread': Error: handler_failed: Destination creation could not be confirmed.",
     ))).toBe("Destination creation could not be confirmed.");
+  });
+});
+
+function continuationTransfer(reports: Partial<ThreadHandoffProgress>[]): ThreadHandoffTransfer {
+  const [started, ...rest] = events(reports);
+  const start = { ...started!, choice: { targetInstanceId: "pwr_studio", operation: "move" as const, continuation: {} } };
+  return [start, ...rest].reduce(reduceThreadHandoffTransfers, {})[HANDOFF]!;
+}
+
+describe("Stop Now for a send waiting on a running turn", () => {
+  it("is offered only after two minutes of waiting, and stops once", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const waiting = continuationTransfer([{ phase: "summarize", summarize: "wait", waitingSince: 1_000_000 }]);
+      const onStopWait = vi.fn();
+      const { rerender } = render(<ThreadHandoffSteps transfer={waiting} onStopWait={onStopWait} />);
+      expect(screen.queryByRole("button", { name: "Stop Now" })).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(119_000);
+      });
+      expect(screen.queryByRole("button", { name: "Stop Now" })).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(screen.getByText("Still running. Stop now to send a transcript digest.")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Stop Now" }));
+      expect(onStopWait).toHaveBeenCalledOnce();
+      expect(screen.getByRole("button", { name: "Stopping…" })).toBeDisabled();
+
+      // A wrap-up stops on its own at two minutes; it never offers Stop Now.
+      rerender(<ThreadHandoffSteps
+        transfer={continuationTransfer([{ phase: "summarize", summarize: "wrap_up", waitingSince: 1_000_000 }])}
+        onStopWait={onStopWait}
+      />);
+      expect(screen.queryByRole("button", { name: /Stop/ })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forgets the wait once the step moves on, and keeps what the bundle carries", () => {
+    const moved = continuationTransfer([
+      { phase: "summarize", summarize: "wait", waitingSince: 5 },
+      { phase: "package", packageStats: { unpushedCommits: 2, stagedFiles: 1, unstagedFiles: 3, untrackedFiles: 2 } },
+    ]);
+    expect(moved.waitingSince).toBeUndefined();
+    expect(threadHandoffStopWaitDue(moved, Number.MAX_SAFE_INTEGER)).toBe(false);
+    expect(threadHandoffMeter(moved, { monotonic: 0, wall: 0 })).toBe("Bundling 2 commits and 6 changed files");
+  });
+});
+
+describe("threadHandoffBundleMeter", () => {
+  it.each([
+    [{ unpushedCommits: 1, stagedFiles: 0, unstagedFiles: 1, untrackedFiles: 0 }, "Bundling 1 commit and 1 changed file"],
+    [{ unpushedCommits: 0, stagedFiles: 2, unstagedFiles: 0, untrackedFiles: 1 }, "Bundling 3 changed files"],
+    [{ unpushedCommits: 4, stagedFiles: 0, unstagedFiles: 0, untrackedFiles: 0 }, "Bundling 4 commits"],
+    [{ unpushedCommits: 0, stagedFiles: 0, unstagedFiles: 0, untrackedFiles: 0 }, "Packaging the handoff summary"],
+  ])("%o reads %s", (stats, text) => {
+    expect(threadHandoffBundleMeter(stats)).toBe(text);
   });
 });

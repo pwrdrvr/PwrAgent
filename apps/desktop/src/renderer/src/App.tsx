@@ -105,7 +105,7 @@ import {
   type SendThreadToMachineRequest,
   type SendThreadToMachineSource,
 } from "./features/federation/SendThreadToMachineDialog";
-import { EvacuationHost } from "./features/federation/EvacuationHost";
+import { EvacuationHost, EvacuationToast } from "./features/federation/EvacuationHost";
 import type { ProjectIdentity } from "./lib/federation-project-match";
 import {
   ThreadHandoffBandContext,
@@ -5281,6 +5281,7 @@ function DesktopAppShell(props: {
             ]}
           >
             <QuitBlockerQueueToast desktopApi={desktopApi} />
+            <EvacuationToast desktopApi={desktopApi} />
             <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} {...settledRun.noticeProps} />
             <AgentThreadRenameNotice desktopApi={desktopApi} onOpenThread={showThreadFromLink} />
             {!windowFederationTarget ? (

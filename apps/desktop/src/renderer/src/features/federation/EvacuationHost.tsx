@@ -1,18 +1,26 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread-instance-handoff";
+import { CloseIcon, ExpandIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { flyBetween } from "../../lib/fly-between";
+import { isEditableTarget } from "../../lib/keyboard-accel";
+import { keydownMatchesAction } from "../../lib/keybindings-store";
 import type { ProjectIdentity } from "../../lib/federation-project-match";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
 import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
-import { EvacuateDialog, type EvacuationCandidate } from "./EvacuateDialog";
+import { EvacuateDialog, evacuationAggregate, type EvacuationCandidate } from "./EvacuateDialog";
+import {
+  openEvacuation,
+  readEvacuationUi,
+  updateEvacuationUi,
+  useEvacuationUi,
+  type EvacuationUiState,
+} from "./evacuation-ui-store";
 import type { FindThreadHandoffRepository } from "./SendThreadToMachineDialog";
+import { threadHotkeyFocusContext } from "../navigation/thread-action-hotkeys";
 import type { ThreadHandoffTarget } from "./thread-handoff-targets";
-
-/** What Move Work to Another Machine opens with, from the quit dialog or a menu. */
-type OpenEvacuationRequest = { quitWhenDone?: boolean; targetInstanceId?: string };
 
 type EvacuationApi = Pick<DesktopApi,
   | "onOpenEvacuation" | "onThreadEvacuationUpdated" | "readThreadEvacuation" | "startThreadEvacuation"
@@ -51,8 +59,9 @@ export function buildEvacuationCandidates(
 
 /**
  * Move Work to Another Machine for one main window: opens when main asks
- * (the quit dialog, the app menu), follows the run in main, and draws the
- * dialog. Nothing renders while it is closed.
+ * (the quit dialog, the app menu), from a sidebar selection or its shortcut,
+ * follows the run in main, and draws the dialog. While a run goes on, the
+ * dialog minimises into `EvacuationToast`. Nothing renders while it is closed.
  */
 export function EvacuationHost(props: {
   desktopApi: EvacuationApi | undefined;
@@ -65,27 +74,47 @@ export function EvacuationHost(props: {
   showThread: (link: Pick<ResolvedThreadLink, "backend" | "threadId" | "instanceId" | "instanceLabel">) => void;
 }) {
   const { desktopApi } = props;
-  const [request, setRequest] = useState<OpenEvacuationRequest>();
-  const [snapshot, setSnapshot] = useState<ThreadEvacuationSnapshot>();
+  const ui = useEvacuationUi();
+  const { request, snapshot } = ui;
   const [start, setStart] = useState<{ starting?: boolean; error?: string }>({});
   useEffect(() => {
     if (!desktopApi?.onOpenEvacuation) return;
     return desktopApi.onOpenEvacuation((next) => {
       setStart({});
-      setRequest(next);
+      openEvacuation(next);
     });
   }, [desktopApi]);
   useEffect(() => {
     if (!desktopApi?.onThreadEvacuationUpdated) return;
-    return desktopApi.onThreadEvacuationUpdated(setSnapshot);
+    return desktopApi.onThreadEvacuationUpdated((next) => updateEvacuationUi((current) => ({
+      ...current,
+      snapshot: next,
+      // A minimised run that will quit comes back up for its countdown.
+      ...(current.view === "toast" && next.phase !== "running" && next.quitWhenDone ? { view: "dialog" as const } : {}),
+    })));
   }, [desktopApi]);
-  const open = request !== undefined;
+  // The shortcut opens the dialog anywhere in the window, as the menu item does.
   useEffect(() => {
-    if (!open || !desktopApi?.readThreadEvacuation) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.repeat || event.isComposing) return;
+      if (threadHotkeyFocusContext(event) === "blocked") return;
+      if (!keydownMatchesAction(event, "threads.move_work_to_machine", isEditableTarget(event))) return;
+      event.preventDefault();
+      setStart({});
+      openEvacuation();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+  const open = ui.view === "dialog";
+  useEffect(() => {
+    // Only a fresh open asks: a run this window already holds is followed by
+    // its updates, and a late answer must never replace a newer one.
+    if (!open || !desktopApi?.readThreadEvacuation || readEvacuationUi().snapshot) return;
     let cancelled = false;
     void desktopApi.readThreadEvacuation().then((current) => {
       // Only a live run replaces the picker; a finished run stays dismissed after Close.
-      if (!cancelled && current?.phase === "running") setSnapshot(current);
+      if (!cancelled && current?.phase === "running") updateEvacuationUi((state) => ({ ...state, snapshot: current }));
     }).catch(() => undefined);
     return () => {
       cancelled = true;
@@ -95,16 +124,23 @@ export function EvacuationHost(props: {
     () => (open ? buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys) : []),
     [open, props.projectFor, props.queuedMessageThreadKeys, props.threads],
   );
-  if (!request) return null;
+  if (!open || !request) return null;
+  const close = (): void => updateEvacuationUi((current) => ({
+    view: current.snapshot?.phase === "running" ? "toast" : "closed",
+    // A finished run is done with; a running one stays as its toast.
+    ...(current.snapshot?.phase === "running" ? { snapshot: current.snapshot, request: current.request } : {}),
+  }));
   return (
     <EvacuateDialog
       candidates={candidates}
       targets={props.targets}
       {...(request.targetInstanceId ? { initialTargetId: request.targetInstanceId } : {})}
       initialQuitWhenDone={request.quitWhenDone === true}
+      {...(request.threadKeys ? { initialSelectedKeys: request.threadKeys } : {})}
       findRepository={props.findRepository}
       loadTargetBackends={props.loadTargetBackends}
       {...(snapshot ? { snapshot } : {})}
+      {...(ui.flyFrom ? { flyFrom: ui.flyFrom } : {})}
       starting={start.starting === true}
       {...(start.error ? { error: start.error } : {})}
       onStart={(next) => {
@@ -112,7 +148,7 @@ export function EvacuationHost(props: {
         setStart({ starting: true });
         void desktopApi.startThreadEvacuation(next).then(
           (started) => {
-            setSnapshot(started);
+            updateEvacuationUi((current) => ({ ...current, snapshot: started }));
             setStart({});
           },
           (error: unknown) => setStart({ error: error instanceof Error ? error.message : String(error) }),
@@ -122,11 +158,11 @@ export function EvacuationHost(props: {
         void desktopApi?.cancelThreadEvacuation?.({ evacuationId });
       }}
       onRetryFailed={(evacuationId) => {
-        void desktopApi?.retryFailedThreadEvacuation?.({ evacuationId }).then(setSnapshot);
+        void desktopApi?.retryFailedThreadEvacuation?.({ evacuationId })
+          .then((next) => updateEvacuationUi((current) => ({ ...current, snapshot: next })));
       }}
       onOpenResult={(result) => {
-        setRequest(undefined);
-        setSnapshot((current) => current?.phase === "running" ? current : undefined);
+        close();
         props.showThread({
           backend: result.backend,
           threadId: result.threadId,
@@ -137,11 +173,108 @@ export function EvacuationHost(props: {
       onQuit={() => {
         void desktopApi?.quitApp?.();
       }}
-      onClose={() => {
-        setRequest(undefined);
-        // A finished run is done with; a running one is shown again on reopen.
-        setSnapshot((current) => current?.phase === "running" ? current : undefined);
-      }}
+      onMinimise={(from) => updateEvacuationUi((current) => ({
+        ...current, view: "toast", ...(from ? { flyFrom: from } : { flyFrom: undefined }),
+      }))}
+      onClose={close}
     />
+  );
+}
+
+/** The toast card's eyebrow and title for a run. */
+function evacuationToastCopy(snapshot: NonNullable<EvacuationUiState["snapshot"]>): { eyebrow: string; title: string } {
+  const label = snapshot.targetLabel ?? "another machine";
+  const total = snapshot.threads.length;
+  const threads = `${total} ${total === 1 ? "thread" : "threads"}`;
+  switch (snapshot.phase) {
+    case "running":
+      return { eyebrow: `Moving to ${label}`, title: `Moving ${threads} to ${label}` };
+    case "done":
+      return { eyebrow: "Moved", title: `Moved ${threads} to ${label}` };
+    case "partial":
+      return { eyebrow: "Partly moved", title: `Moved some of ${threads} to ${label}` };
+    case "cancelled":
+      return { eyebrow: "Move cancelled", title: `Stopped moving ${threads} to ${label}` };
+  }
+}
+
+/**
+ * A minimised Move Work to Another Machine run in the toast stack: the
+ * handoff card's shape, with the run's aggregate ("4 of 7 moved"). Show
+ * Progress flies back into the dialog. While the run goes on, the close
+ * button cancels what has not moved; once it ends, it dismisses the card.
+ */
+export function EvacuationToast(props: { desktopApi: Pick<DesktopApi, "cancelThreadEvacuation"> | undefined }) {
+  const ui = useEvacuationUi();
+  const cardRef = useRef<HTMLElement>(null);
+  const flyFrom = ui.view === "toast" ? ui.flyFrom : undefined;
+  useLayoutEffect(() => {
+    if (!flyFrom || !cardRef.current) return;
+    flyBetween(flyFrom, cardRef.current);
+    updateEvacuationUi((current) => ({ ...current, flyFrom: undefined }));
+  }, [flyFrom]);
+  const snapshot = ui.snapshot;
+  if (ui.view !== "toast" || !snapshot) return null;
+  const { eyebrow, title } = evacuationToastCopy(snapshot);
+  const aggregate = evacuationAggregate(snapshot);
+  const running = snapshot.phase === "running";
+  const expand = (): void => updateEvacuationUi((current) => ({
+    ...current, view: "dialog", flyFrom: cardRef.current?.getBoundingClientRect(),
+  }));
+  const closeLabel = running ? "Cancel Remaining" : "Dismiss";
+  return (
+    <aside
+      ref={cardRef}
+      aria-live="polite"
+      className="app-update-banner thread-handoff-card evacuation-card"
+      data-evacuation-card={snapshot.evacuationId}
+      role="status"
+    >
+      <div className="thread-handoff-card__head">
+        <div className="app-update-banner__content">
+          <p className="app-update-banner__eyebrow">{eyebrow}</p>
+          <button className="thread-handoff-card__title" type="button" aria-live="off" onClick={expand}>
+            {title}
+          </button>
+        </div>
+        <div className="thread-handoff-card__icons">
+          <button
+            aria-label="Show progress"
+            className="app-notice-toast__icon-button tooltip-target"
+            data-tooltip="Show progress"
+            type="button"
+            onClick={expand}
+          >
+            <ExpandIcon size={13} />
+          </button>
+          <button
+            aria-label={closeLabel}
+            className="app-notice-toast__icon-button tooltip-target"
+            data-tooltip={closeLabel}
+            type="button"
+            onClick={() => {
+              if (running) void props.desktopApi?.cancelThreadEvacuation?.({ evacuationId: snapshot.evacuationId });
+              else updateEvacuationUi(() => ({ view: "closed" }));
+            }}
+          >
+            <CloseIcon size={13} />
+          </button>
+        </div>
+      </div>
+      <div>
+        <span
+          aria-label="Threads moved"
+          aria-valuemax={aggregate.total}
+          aria-valuemin={0}
+          aria-valuenow={aggregate.moved}
+          aria-valuetext={aggregate.text.replace(" · ", ", ")}
+          className="app-update-banner__track evacuation-card__track"
+          role="progressbar"
+        >
+          <i style={{ width: `${aggregate.total ? Math.round((aggregate.moved / aggregate.total) * 100) : 0}%` }} />
+        </span>
+        <p className="app-update-banner__meter" aria-live="off">{aggregate.text}</p>
+      </div>
+    </aside>
   );
 }

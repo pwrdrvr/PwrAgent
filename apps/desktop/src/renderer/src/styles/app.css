@@ -9415,6 +9415,22 @@ button.stack-display__thread,
   pointer-events: auto;
 }
 
+/* A moved thread: the glyph of the machine it continues on, after the lock.
+   Mission Control and Compact show it; Minimal keeps the lock alone. */
+.thread-row__moved {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin-left: 2px;
+  color: var(--text-muted);
+  pointer-events: auto;
+}
+
+:root[data-density="minimal"] .thread-row__moved:not(:is(.density-preview, [data-xray-target]) *),
+.density-preview--minimal .thread-row__moved {
+  display: none;
+}
+
 /* A command that outlived its turn (a dev server, a watcher). Quiet on
    purpose: the turn is done, so this is a pointer to the Actions rail, not
    a second activity indicator. */
@@ -58959,6 +58975,22 @@ button.composer__subthread-source-parent:hover {
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+
+/* A send that has waited two minutes on a running turn offers Stop Now. */
+.thread-handoff-stop-wait {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 10px;
+}
+
+.thread-handoff-stop-wait__note {
+  flex: 1 1 220px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 @keyframes thread-handoff-step-spin {

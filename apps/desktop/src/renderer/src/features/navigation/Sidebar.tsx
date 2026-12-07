@@ -127,6 +127,7 @@ import {
   resolveThreadOwnerFederationTarget,
 } from "../../lib/federation-window";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { openEvacuation } from "../federation/evacuation-ui-store";
 import { countArchiveGroup } from "./archive-group-counts";
 import { ordinaryChildCountOf } from "./subthread-trays";
 import type { RuntimeIdentity } from "../../../../shared/runtime-identity";
@@ -1009,6 +1010,29 @@ const attentionScopeEmptyMessages: Record<NavigationAttentionScope, string> = {
  */
 function lensShowsPinOrder(mode: BrowseMode, pinnedThreadsOnTop: boolean): boolean {
   return mode === "directories" || lensHasPinnedGroup(mode, pinnedThreadsOnTop);
+}
+
+/**
+ * Whether a thread can go to another machine from here: one this window owns,
+ * on any backend. A peer's row belongs to its owner, a native sub-agent to
+ * its parent, and a thread that already moved points at its continuation.
+ */
+function canSendThreadToMachine(thread: NavigationThreadSummary): boolean {
+  return !thread.federation && !thread.codexNativeSubAgent && !thread.archivedAt && !thread.lock?.continuation;
+}
+
+/**
+ * One thread opens Send to Another Machine; a selection opens Move Work to
+ * Another Machine with exactly those threads. False when any cannot go.
+ */
+function sendThreadsToMachine(
+  threads: readonly NavigationThreadSummary[],
+  onSend: ((thread: NavigationThreadSummary) => void) | undefined,
+): boolean {
+  if (!onSend || !threads.length || !threads.every(canSendThreadToMachine)) return false;
+  if (threads.length === 1) onSend(threads[0]!);
+  else openEvacuation({ threadKeys: threads.map(threadSummaryIdentityKey) });
+  return true;
 }
 
 function formatThreadCount(count: number): string {
@@ -3557,6 +3581,9 @@ function SidebarContent(props: SidebarProps) {
       case "threads.copy_link":
         void copyText(uniqueContextMenuValues(threads.map(copyableThreadUrl)).join("\n"));
         break;
+      case "threads.send_to_machine":
+        handled = sendThreadsToMachine(threads, props.onSendThreadToMachine);
+        break;
     }
     if (handled) event.preventDefault();
   });
@@ -3650,10 +3677,7 @@ function SidebarContent(props: SidebarProps) {
     contextMenu &&
       !contextMenuIsBulk &&
       props.onSendThreadToMachine &&
-      !contextMenu.thread.federation &&
-      !contextMenu.thread.codexNativeSubAgent &&
-      !contextMenu.thread.archivedAt &&
-      !contextMenu.thread.lock?.continuation,
+      canSendThreadToMachine(contextMenu.thread),
   );
   const contextMenuCanContinueAfter = Boolean(
     contextMenu &&
@@ -4154,10 +4178,14 @@ function SidebarContent(props: SidebarProps) {
   const bulkHasPinActions =
     bulkCanPin &&
     (bulkPinnedThreads.length > 0 || bulkUnpinnedThreads.length > 0);
+  // Every selected thread must be one Send to Another Machine offers alone.
+  const bulkCanSendToMachine = contextMenuIsBulk && Boolean(props.onSendThreadToMachine)
+    && contextMenuThreads.every(canSendThreadToMachine);
   const bulkHasManagementActions = Boolean(
     (bulkUnlinkableThreads.length > 0
       && (props.onUnlinkThreads || props.onSetThreadParent)) ||
-      bulkCanMarkRead,
+      bulkCanMarkRead ||
+      bulkCanSendToMachine,
   );
   const bulkThreadLinks = uniqueContextMenuValues(
     contextMenuThreads.map(copyableThreadUrl),
@@ -5144,6 +5172,18 @@ function SidebarContent(props: SidebarProps) {
                     ) : null,
                     bulkHasManagementActions ? (
                       <div key="manage" className="thread-context-menu__section">
+                        {bulkCanSendToMachine ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => {
+                              setContextMenu(undefined);
+                              sendThreadsToMachine(contextMenuThreads, props.onSendThreadToMachine);
+                            }}
+                          >
+                            Send {formatThreadCount(contextMenuThreads.length)} to Another Machine…
+                          </button>
+                        ) : null}
                         {bulkCanMarkRead ? (
                           <button
                             role="menuitem"

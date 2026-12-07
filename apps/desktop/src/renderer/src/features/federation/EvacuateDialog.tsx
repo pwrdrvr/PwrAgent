@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -12,6 +12,7 @@ import type {
 import { Select, type SelectOption } from "../../components/Select";
 import { CelestialIcon } from "../../icons";
 import type { ProjectIdentity } from "../../lib/federation-project-match";
+import { flyBetween } from "../../lib/fly-between";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { InstanceGlyph } from "./InstanceGlyph";
 import type { FindThreadHandoffRepository } from "./SendThreadToMachineDialog";
@@ -57,6 +58,19 @@ function projectKey(project: ProjectIdentity): string {
 
 function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
+}
+
+/** "4 of 7 moved · 1 failed": a run's aggregate, for the dialog and its toast. */
+export function evacuationAggregate(snapshot: ThreadEvacuationSnapshot): {
+  moved: number;
+  failed: number;
+  total: number;
+  text: string;
+} {
+  const moved = snapshot.threads.filter((thread) => thread.status === "moved").length;
+  const failed = snapshot.threads.filter((thread) => thread.status === "failed").length;
+  const total = snapshot.threads.length;
+  return { moved, failed, total, text: `${moved} of ${total} moved${failed ? ` · ${failed} failed` : ""}` };
 }
 
 /** The row's status text while a run is going. Never color alone. */
@@ -108,6 +122,8 @@ export function EvacuateDialog(props: {
   targets: readonly ThreadHandoffTarget[];
   initialTargetId?: string;
   initialQuitWhenDone?: boolean;
+  /** Select exactly these threads (a sidebar multi-selection), by candidate key. */
+  initialSelectedKeys?: readonly string[];
   findRepository?: FindThreadHandoffRepository;
   loadTargetBackends?: (instanceId: string) => Promise<BackendSummary[]>;
   /** The run this window started or found running, if any. */
@@ -118,6 +134,13 @@ export function EvacuateDialog(props: {
   onOpenResult?: (result: HandoffInstanceThreadResult) => void;
   onQuit: () => void;
   onClose: () => void;
+  /**
+   * Sends a running move to the toast stack, from this rect. Escape and Run
+   * in Background minimise rather than close while a run goes on.
+   */
+  onMinimise?: (from: DOMRect | undefined) => void;
+  /** The rect to fly in from, when the dialog reopens from its toast. */
+  flyFrom?: DOMRect;
   /** Set while a start request is in flight, or with its refusal. */
   starting?: boolean;
   error?: string;
@@ -128,9 +151,12 @@ export function EvacuateDialog(props: {
       ? props.initialTargetId
       : targets.find((target) => target.availability === "available")?.instanceId);
   const [filter, setFilter] = useState<Filter>("all");
-  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(candidates
-    .filter((candidate) => !candidate.unavailableReason && candidate.state !== "idle")
-    .map((candidate) => candidate.key)));
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(props.initialSelectedKeys
+    ? candidates.filter((candidate) => !candidate.unavailableReason && props.initialSelectedKeys!.includes(candidate.key))
+      .map((candidate) => candidate.key)
+    : candidates
+      .filter((candidate) => !candidate.unavailableReason && candidate.state !== "idle")
+      .map((candidate) => candidate.key)));
   const [summaryMode, setSummaryMode] = useState<ThreadHandoffSummaryMode>("agent");
   const [backend, setBackend] = useState<string>("same");
   const [model, setModel] = useState<string>("same");
@@ -143,7 +169,20 @@ export function EvacuateDialog(props: {
   const [editingRowKey, setEditingRowKey] = useState<string>();
   const [targetBackends, setTargetBackends] = useState<BackendSummary[]>([]);
   const [countdown, setCountdown] = useState<number>();
-  const dialogRef = useModalDialog({ onClose: props.onClose });
+  const running = snapshot?.phase === "running";
+  const minimise = (): void => {
+    props.onMinimise?.(dialogRef.current?.getBoundingClientRect());
+  };
+  const dialogRef = useModalDialog({
+    onClose: () => {
+      if (running && props.onMinimise) minimise();
+      else props.onClose();
+    },
+  });
+  const flyFrom = props.flyFrom;
+  useLayoutEffect(() => {
+    if (flyFrom && dialogRef.current) flyBetween(flyFrom, dialogRef.current);
+  }, [dialogRef, flyFrom]);
   // A run shows only its own state: no lookups for the picker it replaced.
   const showingRun = snapshot !== undefined;
 
@@ -246,7 +285,6 @@ export function EvacuateDialog(props: {
     : [];
   const effectiveEffort = effort !== "same" && efforts.includes(effort) ? effort : "same";
 
-  const running = snapshot?.phase === "running";
   const finished = snapshot && snapshot.phase !== "running";
   const allMoved = snapshot?.phase === "done";
   const quitFiredRef = useRef<string | undefined>(undefined);
@@ -310,11 +348,8 @@ export function EvacuateDialog(props: {
   const someChecked = eligible.some((candidate) => selected.has(candidate.key));
 
   if (snapshot) {
-    const moved = snapshot.threads.filter((thread) => thread.status === "moved").length;
-    const failed = snapshot.threads.filter((thread) => thread.status === "failed").length;
-    const total = snapshot.threads.length;
+    const { moved, failed, total, text: aggregate } = evacuationAggregate(snapshot);
     const runLabel = snapshot.targetLabel ?? targetLabel;
-    const aggregate = `${moved} of ${total} moved${failed ? ` · ${failed} failed` : ""}`;
     const title = running
       ? `Moving ${plural(total, "thread", "threads")} to ${runLabel}`
       : allMoved
@@ -378,7 +413,7 @@ export function EvacuateDialog(props: {
           <div className="workspace-handoff-dialog__actions">
             {running ? (
               <>
-                <button className="button button--ghost" type="button" onClick={props.onClose}>
+                <button className="button button--ghost" type="button" onClick={props.onMinimise ? minimise : props.onClose}>
                   Run in Background
                 </button>
                 <button className="button button--ghost" type="button" onClick={() => props.onCancelRun(snapshot.evacuationId)}>

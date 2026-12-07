@@ -180,6 +180,7 @@ import {
   isThreadLockRefusal,
   normalizeThreadLockNote,
   threadLockRefusalMessage,
+  threadMovingRefusalMessage,
 } from "@pwragent/shared/thread-lock";
 import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
 import {
@@ -11588,6 +11589,8 @@ export class DesktopBackendRegistry {
    * through.
    */
   private async assertThreadNotLocked(backend: AppServerBackendKind, threadId: string): Promise<void> {
+    const moving = this.threadMoveHolds.get(buildThreadIdentityKey(backend, threadId));
+    if (moving) throw new Error(threadMovingRefusalMessage(moving.machine));
     const lock = await this.readThreadLock(backend, threadId);
     if (lock) {
       throw new Error(threadLockRefusalMessage(lock));
@@ -11674,6 +11677,32 @@ export class DesktopBackendRegistry {
 
   private async readThreadLock(backend: AppServerBackendKind, threadId: string): Promise<ThreadLock | undefined> {
     return (await this.overlayStore.getThreadOverlayState({ backend, threadId }))?.lock;
+  }
+
+  /** Bulk-move holds: thread key to the hold, newest first wins. */
+  private readonly threadMoveHolds = new Map<string, { machine: string }>();
+
+  /**
+   * Refuses new turns on a thread a bulk move has summarized, until its
+   * transfer settles, with "This thread is moving to {machine}." Work held by
+   * the refusal (queued messages, scheduled actions) resumes on release; a
+   * thread that moved is locked by then and stays held by its lock.
+   */
+  holdThreadForMove(params: { backend: AppServerBackendKind; threadId: string; machine: string }): () => void {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    const hold = { machine: params.machine };
+    this.threadMoveHolds.set(key, hold);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.threadMoveHolds.get(key) !== hold) return;
+      this.threadMoveHolds.delete(key);
+      void this.threadTurnQueue.releaseHold({ backend: params.backend, threadId: params.threadId }, isThreadLockRefusal)
+        .catch((error: unknown) => backendRegistryLog.warn("move hold release could not resume the queue", {
+          backend: params.backend, threadId: params.threadId, error: String(error),
+        }));
+    };
   }
 
   private assertThreadNotHandingOff(backend: AppServerBackendKind, threadId: string): void {

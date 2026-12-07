@@ -19,6 +19,7 @@ import {
 import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import { isKeptAtTopThread } from "@pwragent/shared/thread-pins";
 import { DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
+import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import {
   formatMessagingPlatformName,
@@ -246,6 +247,9 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   const lockLabel = threadLock
     ? threadLock.note ? `Locked: ${threadLock.note}` : "Locked"
     : undefined;
+  // A moved thread names the machine its work continues on, after the lock.
+  const movedTo = threadLock?.continuation;
+  const movedLabel = movedTo ? `Moved to ${movedTo.instanceLabel?.trim() || "another machine"}` : undefined;
   const [pickerOpen, setPickerOpen] = useState(false);
   const rowRef = useRef<HTMLDivElement>(null);
   const openButtonRef = useRef<HTMLButtonElement>(null);
@@ -615,6 +619,17 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                 onMouseLeave={lockTooltipController.hide}
               >
                 <LockIcon size={11} aria-hidden="true" />
+              </span>
+            ) : null}
+            {movedTo && movedLabel ? (
+              <span
+                aria-label={movedLabel}
+                className="thread-row__moved"
+                role="img"
+                onMouseEnter={(event) => lockTooltipController.show(event.currentTarget, movedLabel)}
+                onMouseLeave={lockTooltipController.hide}
+              >
+                <InstanceGlyph instanceId={movedTo.instanceId} size={11} />
               </span>
             ) : null}
             {lockTooltipController.tooltipNode}

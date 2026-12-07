@@ -26,6 +26,8 @@ export type KeybindingActionId =
   | "threads.toggle_unread"
   | "threads.lock"
   | "threads.copy_link"
+  | "threads.send_to_machine"
+  | "threads.move_work_to_machine"
   | "threads.move_up"
   | "threads.move_down"
   | "navigation.jump_to_thread"
@@ -150,6 +152,22 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     group: "threads",
     label: "Copy Thread Link",
     scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.send_to_machine",
+    group: "threads",
+    label: "Send Thread to Another Machine…",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.move_work_to_machine",
+    group: "threads",
+    label: "Move Work to Another Machine…",
+    scope: "global",
     firesInTextFields: true,
     defaults: { mac: [], other: [] },
   },

@@ -85,6 +85,44 @@ const summarize = (backend: ReturnType<typeof harness>["backend"], params: Parti
 };
 
 describe("continuation handoff backend", () => {
+  it("waits past two minutes for an operator's Wait, until Stop Now sends a digest", async () => {
+    const { backend, registry } = harness({ running: true });
+    const stopNow = new EventTarget();
+    let waitedMs = 0;
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (_thread: unknown, timeoutMs: number) => {
+      waitedMs += timeoutMs;
+      // Ten minutes in, the operator presses Stop Now.
+      if (waitedMs >= 600_000) stopNow.dispatchEvent(new Event("stop-now"));
+      return registry.isThreadTurnOccupied() ? "deadline" as const : "ended" as const;
+    });
+    const { result, states } = summarize(backend, { runningPolicy: "wait", stopNow });
+    const value = await result;
+    expect(waitedMs).toBeGreaterThanOrEqual(600_000);
+    expect(registry.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(registry.startTurn).not.toHaveBeenCalled();
+    expect(value).toMatchObject({ source: "digest", warnings: ["Stopped the running turn and sent a transcript digest."] });
+    expect(states).toEqual(["wait", "digest"]);
+  });
+
+  it("keeps a bulk move's wait bounded: without Stop Now it stops the turn at the deadline", async () => {
+    const { backend, registry } = harness({ running: true, respond: "## Goal\nAfter" });
+    const { result } = summarize(backend, { runningPolicy: "wait" });
+    const value = await result;
+    expect(registry.interruptTurn).toHaveBeenCalled();
+    expect(value.warnings[0]).toBe("The running turn was stopped after 2 minutes so the thread could move.");
+  });
+
+  it("discards a summary turn that Stop Now interrupts", async () => {
+    const { backend, registry } = harness({ respond: undefined });
+    const stopNow = new EventTarget();
+    registry.startTurn.mockImplementation(async () => {
+      queueMicrotask(() => stopNow.dispatchEvent(new Event("stop-now")));
+      return { backend: "codex", threadId: "t", turnId: "turn-2" };
+    });
+    const { result } = summarize(backend, { stopNow });
+    await expect(result).resolves.toMatchObject({ source: "digest", warnings: ["Stopped the running turn and sent a transcript digest."] });
+  });
+
   it("asks an idle thread's agent for its summary in a labelled turn", async () => {
     const { backend, registry } = harness({ respond: "## Goal\nShip it" });
     const { result, states } = summarize(backend);

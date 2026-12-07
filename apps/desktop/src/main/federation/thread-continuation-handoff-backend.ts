@@ -1,5 +1,8 @@
 import path from "node:path";
-import type { ContinuationHandoffBackend } from "@pwragent/federation/thread-instance-handoff-service";
+import {
+  THREAD_HANDOFF_STOP_NOW_EVENT,
+  type ContinuationHandoffBackend,
+} from "@pwragent/federation/thread-instance-handoff-service";
 import type {
   AppServerBackendKind,
   AppServerThreadMessageOrigin,
@@ -137,72 +140,90 @@ export function createContinuationHandoffBackend(deps: {
       };
     },
 
-    async summarize({ backend, threadId, handoffId, mode, runningPolicy, signal, onState }) {
+    async summarize({ backend, threadId, handoffId, mode, runningPolicy, signal, onState, stopNow }) {
       if (signal?.aborted) throw abortError();
       const registry = deps.registry();
       const thread = { backend, threadId };
       const warnings: string[] = [];
       let summary: string | undefined;
-      const active = registry.getActiveTurnForThread(thread);
-      if (active || registry.isThreadTurnOccupied(thread)) {
-        const before = lastAssistant(await readReplay(backend, threadId))?.id;
-        if (signal?.aborted) throw abortError();
-        const canSteer = Boolean(active) && (backend === "codex" || backend === "claude");
-        const policy = runningPolicy === "wrap_up" && !canSteer ? "wait" : runningPolicy;
-        let steered = false;
-        if (policy === "stop") {
-          onState("wait");
-          await stop(thread);
-        } else {
-          onState(policy === "wrap_up" ? "wrap_up" : "wait");
-          if (policy === "wrap_up" && active) {
-            steered = await registry.steerTurn({
-              backend, threadId, expectedTurnId: active.turnId,
-              requestId: `handoff:${handoffId}:wrap-up`,
-              input: [{ type: "text", text: THREAD_HANDOFF_WRAP_UP_STEER_TEXT }],
-            }, HANDOFF_ORIGIN).then(() => true, (error: unknown) => {
-              deps.log?.warn?.("handoff wrap-up steer refused", { backend, threadId, error: String(error) });
-              return false;
-            });
-          }
-          if (!(await waitIdle(thread, now() + wrapUpGraceMs, signal))) {
+      // Stop Now: stop whatever turn is running and send a transcript digest.
+      let stopRequested = false;
+      const onStopNow = (): void => {
+        if (stopRequested) return;
+        stopRequested = true;
+        void stop(thread).catch((error: unknown) =>
+          deps.log?.warn?.("handoff stop now could not stop the turn", { backend, threadId, error: String(error) }));
+      };
+      stopNow?.addEventListener(THREAD_HANDOFF_STOP_NOW_EVENT, onStopNow);
+      try {
+        const active = registry.getActiveTurnForThread(thread);
+        if (active || registry.isThreadTurnOccupied(thread)) {
+          const before = lastAssistant(await readReplay(backend, threadId))?.id;
+          if (signal?.aborted) throw abortError();
+          const canSteer = Boolean(active) && (backend === "codex" || backend === "claude");
+          const policy = runningPolicy === "wrap_up" && !canSteer ? "wait" : runningPolicy;
+          let steered = false;
+          if (policy === "stop") {
+            onState("wait");
             await stop(thread);
-            warnings.push("The running turn was stopped after 2 minutes so the thread could move.");
-          } else if (steered && mode === "agent") {
-            const candidate = await newReply(backend, threadId, before);
-            // A steer can race with the running turn ending normally; only skip the
-            // summary turn when the reply actually wrote the requested summary sections.
-            if (candidate && looksLikeThreadHandoffSummary(candidate)) summary = candidate;
-          }
-        }
-      }
-      if (!summary && mode === "agent") {
-        onState("agent");
-        const before = lastAssistant(await readReplay(backend, threadId))?.id;
-        try {
-          await registry.startTurn({
-            backend, threadId,
-            input: [{ type: "text", text: THREAD_HANDOFF_SUMMARY_PROMPT }],
-            clientUserMessageId: `handoff-summary:${handoffId}`,
-            messageOrigin: HANDOFF_ORIGIN,
-          });
-          if (await waitIdle(thread, now() + summaryTimeoutMs, signal)) {
-            summary = await newReply(backend, threadId, before);
           } else {
-            await stop(thread);
+            onState(policy === "wrap_up" ? "wrap_up" : "wait");
+            if (policy === "wrap_up" && active) {
+              steered = await registry.steerTurn({
+                backend, threadId, expectedTurnId: active.turnId,
+                requestId: `handoff:${handoffId}:wrap-up`,
+                input: [{ type: "text", text: THREAD_HANDOFF_WRAP_UP_STEER_TEXT }],
+              }, HANDOFF_ORIGIN).then(() => true, (error: unknown) => {
+                deps.log?.warn?.("handoff wrap-up steer refused", { backend, threadId, error: String(error) });
+                return false;
+              });
+            }
+            // An operator's Wait has no deadline: it ends with the turn, or on Stop Now.
+            const deadline = stopNow && policy === "wait" ? Number.POSITIVE_INFINITY : now() + wrapUpGraceMs;
+            if (!(await waitIdle(thread, deadline, signal))) {
+              await stop(thread);
+              warnings.push("The running turn was stopped after 2 minutes so the thread could move.");
+            } else if (steered && mode === "agent" && !stopRequested) {
+              const candidate = await newReply(backend, threadId, before);
+              // A steer can race with the running turn ending normally; only skip the
+              // summary turn when the reply actually wrote the requested summary sections.
+              if (candidate && looksLikeThreadHandoffSummary(candidate)) summary = candidate;
+            }
           }
-        } catch (error) {
-          if (signal?.aborted) {
-            await stop(thread);
-            throw abortError();
-          }
-          deps.log?.warn?.("handoff summary turn failed", { backend, threadId, error: String(error) });
         }
-        if (!summary) warnings.push("Used a transcript digest: the agent did not finish its summary in time.");
+        if (!summary && mode === "agent" && !stopRequested) {
+          onState("agent");
+          const before = lastAssistant(await readReplay(backend, threadId))?.id;
+          try {
+            await registry.startTurn({
+              backend, threadId,
+              input: [{ type: "text", text: THREAD_HANDOFF_SUMMARY_PROMPT }],
+              clientUserMessageId: `handoff-summary:${handoffId}`,
+              messageOrigin: HANDOFF_ORIGIN,
+            });
+            if (await waitIdle(thread, now() + summaryTimeoutMs, signal)) {
+              summary = await newReply(backend, threadId, before);
+            } else {
+              await stop(thread);
+            }
+          } catch (error) {
+            if (signal?.aborted) {
+              await stop(thread);
+              throw abortError();
+            }
+            deps.log?.warn?.("handoff summary turn failed", { backend, threadId, error: String(error) });
+          }
+          // Stop Now during the summary turn discards whatever it wrote.
+          if (stopRequested) summary = undefined;
+          else if (!summary) warnings.push("Used a transcript digest: the agent did not finish its summary in time.");
+        }
+        if (stopRequested) warnings.push("Stopped the running turn and sent a transcript digest.");
+        if (summary) return { summary, source: "agent", warnings };
+        onState("digest");
+        return { summary: distillThreadTranscript((await readReplay(backend, threadId)).messages), source: "digest", warnings };
+      } finally {
+        stopNow?.removeEventListener(THREAD_HANDOFF_STOP_NOW_EVENT, onStopNow);
       }
-      if (summary) return { summary, source: "agent", warnings };
-      onState("digest");
-      return { summary: distillThreadTranscript((await readReplay(backend, threadId)).messages), source: "digest", warnings };
     },
 
     async listContinuationBackends() {

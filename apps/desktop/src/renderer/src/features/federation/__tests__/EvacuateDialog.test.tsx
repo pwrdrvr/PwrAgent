@@ -3,12 +3,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { EvacuateDialog, evacuationRowStatus, type EvacuationCandidate } from "../EvacuateDialog";
-import { buildEvacuationCandidates, EvacuationHost } from "../EvacuationHost";
+import { buildEvacuationCandidates, EvacuationHost, EvacuationToast } from "../EvacuationHost";
+import { resetEvacuationUi } from "../evacuation-ui-store";
 import type { FindThreadHandoffRepository } from "../SendThreadToMachineDialog";
 import type { ThreadHandoffTarget } from "../thread-handoff-targets";
 
 afterEach(() => {
   cleanup();
+  resetEvacuationUi();
   vi.useRealTimers();
 });
 
@@ -373,5 +375,123 @@ describe("EvacuationHost", () => {
       targetInstanceId: "pwr_b",
       defaults: { summaryMode: "agent" },
     }));
+  });
+});
+
+describe("Move Work selection and minimise", () => {
+  it("selects exactly the threads a sidebar selection sent", async () => {
+    renderDialog({ initialSelectedKeys: ["codex:idle", "claude:att"] });
+    await waitFor(() => expect(screen.getAllByText("PwrAgent")).toHaveLength(2));
+    expect(screen.getByRole("checkbox", { name: "Old idea" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("checkbox", { name: "Review stack layer 3" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("checkbox", { name: "Fix flaky queue test" })).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("minimises a running move on Escape instead of closing it", () => {
+    const running: ThreadEvacuationSnapshot = {
+      evacuationId: "e1", targetInstanceId: "pwr_studio", targetLabel: "Studio", phase: "running", quitWhenDone: false, startedAt: 1,
+      threads: [{ backend: "codex", threadId: "run", title: "Fix flaky queue test", handoffId: "h1", status: "queued" }],
+    };
+    const props = renderDialog({ snapshot: running, onMinimise: vi.fn() });
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(props.onMinimise).toHaveBeenCalledOnce();
+    expect(props.onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Run in Background" }));
+    expect(props.onMinimise).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs in the toast stack with its aggregate, expands back, and returns for a quit countdown", async () => {
+    let openHandler: ((request: { quitWhenDone?: boolean }) => void) | undefined;
+    let update: ((snapshot: ThreadEvacuationSnapshot) => void) | undefined;
+    const snapshot = (phase: ThreadEvacuationSnapshot["phase"], moved: number): ThreadEvacuationSnapshot => ({
+      evacuationId: "e1", targetInstanceId: "pwr_studio", targetLabel: "Studio", phase, quitWhenDone: true, startedAt: 1,
+      threads: Array.from({ length: 7 }, (_, index) => ({
+        backend: "codex" as const, threadId: `t${index}`, title: `Thread ${index}`, handoffId: `h${index}`,
+        status: index < moved ? "moved" as const : "queued" as const,
+      })),
+    });
+    const cancelThreadEvacuation = vi.fn(async () => undefined);
+    const desktopApi = {
+      onOpenEvacuation: (listener: (request: { quitWhenDone?: boolean }) => void) => { openHandler = listener; return () => undefined; },
+      onThreadEvacuationUpdated: (listener: (next: ThreadEvacuationSnapshot) => void) => { update = listener; return () => undefined; },
+      readThreadEvacuation: async () => snapshot("running", 4),
+      startThreadEvacuation: vi.fn(),
+      cancelThreadEvacuation,
+      retryFailedThreadEvacuation: vi.fn(),
+      quitApp: vi.fn(),
+    };
+    render(
+      <>
+        <EvacuationHost
+          desktopApi={desktopApi}
+          threads={[]}
+          projectFor={() => undefined}
+          targets={TARGETS}
+          findRepository={findRepository}
+          loadTargetBackends={async () => []}
+          showThread={vi.fn()}
+        />
+        <EvacuationToast desktopApi={desktopApi} />
+      </>,
+    );
+    await act(async () => {
+      openHandler?.({ quitWhenDone: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("heading", { name: "Moving 7 threads to Studio" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run in Background" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const card = screen.getByRole("status", { name: "" });
+    expect(card).toHaveTextContent("Moving 7 threads to Studio");
+    expect(screen.getByRole("progressbar", { name: "Threads moved" })).toHaveAttribute("aria-valuenow", "4");
+    expect(screen.getByText("4 of 7 moved")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Remaining" }));
+    expect(cancelThreadEvacuation).toHaveBeenCalledWith({ evacuationId: "e1" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Show progress" }));
+    expect(screen.getByRole("heading", { name: "Moving 7 threads to Studio" })).toBeInTheDocument();
+
+    // Minimised again, the run finishes: a run that quits comes back for its countdown.
+    fireEvent.click(screen.getByRole("button", { name: "Run in Background" }));
+    act(() => update?.(snapshot("done", 7)));
+    expect(screen.getByRole("heading", { name: "Moved 7 threads to Studio" })).toBeInTheDocument();
+    expect(screen.getByText(/Quitting in/)).toBeInTheDocument();
+  });
+
+  it("keeps a finished move without quit as its toast until dismissed", async () => {
+    let openHandler: ((request: object) => void) | undefined;
+    let update: ((snapshot: ThreadEvacuationSnapshot) => void) | undefined;
+    const running: ThreadEvacuationSnapshot = {
+      evacuationId: "e2", targetInstanceId: "pwr_studio", targetLabel: "Studio", phase: "running", quitWhenDone: false, startedAt: 1,
+      threads: [{ backend: "codex", threadId: "t0", title: "Thread", handoffId: "h", status: "queued" }],
+    };
+    const desktopApi = {
+      onOpenEvacuation: (listener: (request: object) => void) => { openHandler = listener; return () => undefined; },
+      onThreadEvacuationUpdated: (listener: (next: ThreadEvacuationSnapshot) => void) => { update = listener; return () => undefined; },
+      readThreadEvacuation: async () => running,
+      startThreadEvacuation: vi.fn(), cancelThreadEvacuation: vi.fn(), retryFailedThreadEvacuation: vi.fn(), quitApp: vi.fn(),
+    };
+    render(
+      <>
+        <EvacuationHost desktopApi={desktopApi} threads={[]} projectFor={() => undefined} targets={TARGETS}
+          findRepository={findRepository} loadTargetBackends={async () => []} showThread={vi.fn()} />
+        <EvacuationToast desktopApi={desktopApi} />
+      </>,
+    );
+    await act(async () => {
+      openHandler?.({});
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "Run in Background" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Run in Background" }));
+    act(() => update?.({ ...running, phase: "done", threads: [{ ...running.threads[0]!, status: "moved" }] }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("Moved 1 thread to Studio")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Moved 1 thread to Studio")).toBeNull();
   });
 });
