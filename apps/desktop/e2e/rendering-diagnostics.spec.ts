@@ -418,10 +418,13 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     await expect(dots).toHaveCount(6);
     type PulseProbeWindow = Window & { statusPulseIterations: number[] };
     await app.window.evaluate(() => {
-      // Keep only the dots moving. The strip header's thinking scanner has its
-      // own loop, and the composer caret blinks on its own timer.
+      // Restoring normal motion replays the context panel's 220ms entrance.
+      // Its frames would fall in the offscreen dot capture before the baseline.
       const style = document.createElement("style");
-      style.textContent = ".thinking-scanner { display: none !important; }";
+      style.textContent = `
+        .thinking-scanner { display: none !important; }
+        .context-panel { animation-name: none; }
+      `;
       document.head.append(style);
       (document.activeElement as HTMLElement | null)?.blur();
 
