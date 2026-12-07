@@ -2206,7 +2206,7 @@ wireOwnerRendererEvents();
         });
         return observeThreadAsDeliveryLoopTaskStatus(taskId, response, options);
       },
-      checkOperatorReply: async ({ threadId: taskRef, sinceMs }) => {
+      checkOperatorReply: async ({ threadId: taskRef, sinceMs, blockedAssistantMessageId }) => {
         const ref = parseThreadUrl(taskRef);
         const backend = ref?.backend ?? "codex";
         const threadId = ref?.threadId ?? taskRef;
@@ -2221,7 +2221,11 @@ wireOwnerRendererEvents();
           countsAsActivity: false,
           preserveAutomaticArchive: true,
         });
-        return observeOperatorReplyOnThread(response, sinceMs);
+        return observeOperatorReplyOnThread(
+          response,
+          sinceMs,
+          blockedAssistantMessageId ? { blockedAssistantMessageId } : undefined,
+        );
       },
     });
     const runtime = createFactoryDeliveryLoopRuntime({

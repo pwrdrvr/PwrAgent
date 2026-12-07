@@ -976,7 +976,7 @@ function formatDispositionCommentBody(
         "",
         `Question / missing prerequisite: ${disposition.question ?? disposition.summary}`,
         "",
-        "Reply or update the issue details/workflow state to resume automated delivery.",
+        "Reply or update the issue details/workflow state to resume automated delivery (automatic retries are halted).",
       ].join("\n");
     case "deferred":
       return [
@@ -984,6 +984,8 @@ function formatDispositionCommentBody(
         "",
         `Summary: ${disposition.summary}`,
         `Resume condition: ${disposition.resumeCondition ?? "Resume when ready"}`,
+        "",
+        "Worktree and revision are preserved until moved back to an active state.",
       ].join("\n");
     case "split_into_subtasks":
       return [
@@ -993,6 +995,8 @@ function formatDispositionCommentBody(
         "",
         ...(disposition.subtasks ?? []).map((sub, idx) =>
           `${idx + 1}. ${sub.key ? `${sub.key}: ` : ""}${sub.title}${sub.createdIssueId ? ` (${sub.createdIssueId})` : ""}`),
+        "",
+        "Parent work item is paused until child subtasks settle.",
       ].join("\n");
     case "escalated":
       return `**Factory Delivery Loop escalated ${issueKey}** (${disposition.failureClass ?? "functional"}): ${disposition.summary}`;
@@ -1012,6 +1016,119 @@ function formatTriageCommentBody(
     ...(triage.duplicateOf ? [`Duplicate of: ${triage.duplicateOf}`] : []),
     ...(triage.labelApplied ? [`Label applied: \`${triage.labelApplied}\``] : []),
   ].join("\n");
+}
+
+interface PartialPortProgress {
+  dispatchSucceeded: boolean;
+  dispatchMeta?: FactoryDeliveryLoopDispatchResult;
+  interruptSucceeded: boolean;
+  cleanupWorktreeSucceeded: boolean;
+  disarmSucceeded: boolean;
+  transitionSucceeded: boolean;
+  labelApplied?: string;
+  createdSubtasks?: FactoryDeliveryLoopBlockingIssueRef[];
+  triagePartial?: {
+    record: FactoryDeliveryLoopIntakeTriageRecord;
+    targetState: FactoryDeliveryLoopState;
+    disposition?: FactoryDeliveryLoopRunDisposition;
+  };
+}
+
+function applyPartialIssueProgressOnPortError(params: {
+  issue: FactoryDeliveryLoopIssueInput;
+  planned: FactoryDeliveryLoopPlannedAction;
+  evaluatedAt: number;
+  progress: PartialPortProgress;
+  allocateDispatchSeq: () => number;
+}): FactoryDeliveryLoopIssueInput {
+  const { issue, planned, evaluatedAt, progress, allocateDispatchSeq } = params;
+  const hasCreatedSubtasks = Boolean(progress.createdSubtasks && progress.createdSubtasks.length > 0);
+  const hasAnyProgress = progress.dispatchSucceeded
+    || progress.interruptSucceeded
+    || progress.cleanupWorktreeSucceeded
+    || progress.disarmSucceeded
+    || progress.transitionSucceeded
+    || Boolean(progress.triagePartial)
+    || Boolean(progress.labelApplied)
+    || hasCreatedSubtasks;
+
+  if (!hasAnyProgress) return issue;
+
+  if (progress.triagePartial) {
+    const partialPlan: FactoryDeliveryLoopPlannedAction = {
+      ...planned,
+      action: "wait",
+      nextState: progress.transitionSucceeded ? progress.triagePartial.targetState : issue.state,
+      disarmAutoMerge: progress.disarmSucceeded ? planned.disarmAutoMerge : false,
+      ...(progress.disarmSucceeded && planned.autoMergeDisarmed
+        ? { autoMergeDisarmed: planned.autoMergeDisarmed }
+        : { autoMergeDisarmed: undefined }),
+      cancelTask: undefined,
+      cleanupWorktreeThreadId: progress.cleanupWorktreeSucceeded ? planned.cleanupWorktreeThreadId : undefined,
+      nextAttempts: issue.attempts,
+      recordedDisposition: undefined,
+    };
+    return applyPlannedActionToIssue(issue, partialPlan, evaluatedAt, undefined, 0, {
+      triageResult: {
+        record: progress.triagePartial.record,
+        nextState: progress.transitionSucceeded ? progress.triagePartial.targetState : issue.state,
+        ...(progress.transitionSucceeded && progress.triagePartial.disposition
+          ? { disposition: progress.triagePartial.disposition }
+          : {}),
+        ...(progress.labelApplied ? { labelApplied: progress.labelApplied } : {}),
+      },
+    });
+  }
+
+  const nextDispatchSeq = progress.dispatchSucceeded && !planned.deferredByTickCap && liveTaskSpecForAction(planned.action)
+    ? allocateDispatchSeq()
+    : 0;
+  const preserveClassificationAndDisposition = progress.dispatchSucceeded
+    || progress.interruptSucceeded
+    || progress.transitionSucceeded
+    || hasCreatedSubtasks;
+  let partialAction = planned.action;
+  if (!progress.dispatchSucceeded && planned.action.startsWith("dispatch_")) {
+    partialAction = "wait";
+  } else if (planned.action === "arm_auto_merge") {
+    partialAction = "wait";
+  } else if (planned.action === "escalate" && !progress.transitionSucceeded && !progress.interruptSucceeded) {
+    partialAction = "wait";
+  }
+
+  const partialPlan: FactoryDeliveryLoopPlannedAction = {
+    ...planned,
+    action: partialAction,
+    nextState: progress.transitionSucceeded ? planned.nextState : issue.state,
+    disarmAutoMerge: progress.disarmSucceeded ? planned.disarmAutoMerge : false,
+    ...(progress.disarmSucceeded && planned.autoMergeDisarmed
+      ? { autoMergeDisarmed: planned.autoMergeDisarmed }
+      : { autoMergeDisarmed: undefined }),
+    cancelTask: progress.interruptSucceeded && planned.cancelTask
+      ? {
+        ...planned.cancelTask,
+        cleanupWorktree: progress.cleanupWorktreeSucceeded,
+      }
+      : undefined,
+    cleanupWorktreeThreadId: progress.cleanupWorktreeSucceeded ? planned.cleanupWorktreeThreadId : undefined,
+    nextAttempts: preserveClassificationAndDisposition ? planned.nextAttempts : issue.attempts,
+    recordedDisposition: preserveClassificationAndDisposition ? planned.recordedDisposition : undefined,
+    clearBlockedDisposition: progress.transitionSucceeded ? planned.clearBlockedDisposition : undefined,
+  };
+  const partialExtras = progress.labelApplied || hasCreatedSubtasks
+    ? {
+      ...(progress.labelApplied ? { labelApplied: progress.labelApplied } : {}),
+      ...(hasCreatedSubtasks ? { createdSubtasks: progress.createdSubtasks } : {}),
+    }
+    : undefined;
+  return applyPlannedActionToIssue(
+    issue,
+    partialPlan,
+    evaluatedAt,
+    progress.dispatchSucceeded ? progress.dispatchMeta : undefined,
+    nextDispatchSeq,
+    partialExtras,
+  );
 }
 
 function applyPlannedActionToIssue(
@@ -1414,9 +1531,13 @@ export function createFactoryDeliveryLoopRuntime(
         let dispatchMeta: FactoryDeliveryLoopDispatchResult | undefined;
         let triageExtras: Parameters<typeof applyPlannedActionToIssue>[5];
         let interruptSucceeded = false;
+        let cleanupWorktreeSucceeded = false;
         let disarmSucceeded = false;
         let dispatchSucceeded = false;
         let transitionSucceeded = false;
+        let labelApplied: string | undefined;
+        let createdSubtasks: FactoryDeliveryLoopBlockingIssueRef[] | undefined;
+        let triagePartial: PartialPortProgress["triagePartial"];
         let issuePortError: unknown;
 
         if (ports) {
@@ -1450,10 +1571,12 @@ export function createFactoryDeliveryLoopRuntime(
                     ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
                     reason: cancelInput.reason,
                   });
+                  cleanupWorktreeSucceeded = true;
                 }
               } else if (ports.cancelTask) {
                 await ports.cancelTask(cancelInput);
                 interruptSucceeded = true;
+                cleanupWorktreeSucceeded = cancelInput.cleanupWorktree;
               } else if (cancelInput.cleanupWorktree && cancelInput.owningThreadId && ports.cleanupWorktree) {
                 await ports.cleanupWorktree({
                   projectKey: input.projectKey,
@@ -1464,6 +1587,7 @@ export function createFactoryDeliveryLoopRuntime(
                   ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
                   reason: cancelInput.reason,
                 });
+                cleanupWorktreeSucceeded = true;
               }
             } else if (planned.cleanupWorktreeThreadId && ports.cleanupWorktree) {
               await ports.cleanupWorktree({
@@ -1475,6 +1599,7 @@ export function createFactoryDeliveryLoopRuntime(
                 ...(issue.owningWorktreePath ? { worktreePath: issue.owningWorktreePath } : {}),
                 reason: planned.reason,
               });
+              cleanupWorktreeSucceeded = true;
             }
 
             // Exact-head safety: always disarm auto-merge BEFORE dispatching any fix
@@ -1502,52 +1627,7 @@ export function createFactoryDeliveryLoopRuntime(
                 specNeededThreshold: config.specNeededThreshold,
               });
               const { decision, record } = triaged;
-              let appliedLabel: string | undefined;
-              if (ports.applyIssueLabel) {
-                await ports.applyIssueLabel({
-                  projectKey: input.projectKey,
-                  issueId: issue.id,
-                  issueKey: issue.key,
-                  ...(issue.source ? { source: issue.source } : {}),
-                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                  label: decision.label,
-                  ...(decision.duplicateOf ? { duplicateOf: decision.duplicateOf } : {}),
-                });
-                appliedLabel = decision.label;
-              } else if (isLocalDeliveryLoopIssue(issue)) {
-                appliedLabel = decision.label;
-              }
-
               const targetState = decision.targetDeliveryState;
-              if (targetState !== issue.state && ports.transitionIssueState) {
-                await ports.transitionIssueState({
-                  projectKey: input.projectKey,
-                  issueId: issue.id,
-                  issueKey: issue.key,
-                  ...(issue.source ? { source: issue.source } : {}),
-                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                  ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
-                  previousState: issue.state,
-                  nextState: targetState,
-                  reason: decision.reason,
-                });
-                transitionSucceeded = true;
-              }
-
-              if (!decision.dispatchBuilder && ports.postIssueComment) {
-                await ports.postIssueComment({
-                  projectKey: input.projectKey,
-                  issueId: issue.id,
-                  issueKey: issue.key,
-                  ...(issue.source ? { source: issue.source } : {}),
-                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                  body: formatTriageCommentBody(issue.key, {
-                    ...record,
-                    ...(appliedLabel ? { labelApplied: appliedLabel } : {}),
-                  }),
-                });
-              }
-
               const contentFingerprint = computeDeliveryLoopContentFingerprint(issue.title, issue.description);
               let triageDisposition: FactoryDeliveryLoopRunDisposition | undefined;
               if (decision.outcome === "duplicate" && decision.duplicateOf) {
@@ -1569,13 +1649,64 @@ export function createFactoryDeliveryLoopRuntime(
                   issueContentFingerprint: contentFingerprint,
                 };
               }
+              triagePartial = {
+                record,
+                targetState,
+                ...(triageDisposition ? { disposition: triageDisposition } : {}),
+              };
+
+              if (ports.applyIssueLabel) {
+                await ports.applyIssueLabel({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  label: decision.label,
+                  ...(decision.duplicateOf ? { duplicateOf: decision.duplicateOf } : {}),
+                });
+                labelApplied = decision.label;
+              } else if (isLocalDeliveryLoopIssue(issue)) {
+                labelApplied = decision.label;
+              }
+
+              if (targetState !== issue.state && ports.transitionIssueState) {
+                await ports.transitionIssueState({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
+                  previousState: issue.state,
+                  nextState: targetState,
+                  reason: decision.reason,
+                });
+                transitionSucceeded = true;
+              } else if (targetState !== issue.state && !ports.transitionIssueState) {
+                transitionSucceeded = true;
+              }
+
+              if (!decision.dispatchBuilder && ports.postIssueComment) {
+                await ports.postIssueComment({
+                  projectKey: input.projectKey,
+                  issueId: issue.id,
+                  issueKey: issue.key,
+                  ...(issue.source ? { source: issue.source } : {}),
+                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                  body: formatTriageCommentBody(issue.key, {
+                    ...record,
+                    ...(labelApplied ? { labelApplied } : {}),
+                  }),
+                });
+              }
 
               triageExtras = {
                 triageResult: {
                   record,
                   nextState: targetState,
                   ...(triageDisposition ? { disposition: triageDisposition } : {}),
-                  ...(appliedLabel ? { labelApplied: appliedLabel } : {}),
+                  ...(labelApplied ? { labelApplied } : {}),
                 },
               };
             } else {
@@ -1594,7 +1725,6 @@ export function createFactoryDeliveryLoopRuntime(
                 dispatchSucceeded = true;
               }
 
-              let labelApplied: string | undefined;
               if ((planned.triageLabelToApply || planned.duplicateOf) && ports.applyIssueLabel) {
                 await ports.applyIssueLabel({
                   projectKey: input.projectKey,
@@ -1610,7 +1740,6 @@ export function createFactoryDeliveryLoopRuntime(
                 labelApplied = planned.triageLabelToApply;
               }
 
-              let createdSubtasks: FactoryDeliveryLoopBlockingIssueRef[] | undefined;
               if (
                 planned.recordedDisposition?.disposition === "split_into_subtasks"
                 && planned.recordedDisposition.subtasks
@@ -1636,6 +1765,8 @@ export function createFactoryDeliveryLoopRuntime(
                   nextState: planned.nextState,
                   reason: planned.reason,
                 });
+                transitionSucceeded = true;
+              } else if (planned.nextState !== planned.state && !ports.transitionIssueState) {
                 transitionSucceeded = true;
               }
 
@@ -1701,47 +1832,26 @@ export function createFactoryDeliveryLoopRuntime(
 
         if (issuePortError !== undefined) {
           // Persist crash-safe partial progress for this issue without starving
-          // independent issues later in the tick:
-          // 1. If dispatchTask already launched a turn before transitionIssueState failed,
-          //    persist liveTask + owningThreadId so the next tick never double-dispatches.
-          // 2. If interruptTask already stopped a turn before cleanupWorktree/escalation failed,
-          //    persist cleared liveTask + lastClassifiedTaskId while preserving owningThreadId
-          //    for cleanup retry so the next tick never charges our own interrupt as infra.
-          if (dispatchSucceeded) {
-            const nextDispatchSeq = !planned.deferredByTickCap && liveTaskSpecForAction(planned.action)
-              ? ++dispatchRunSeq
-              : 0;
-            const partialPlan: FactoryDeliveryLoopPlannedAction = {
-              ...planned,
-              nextState: transitionSucceeded ? planned.nextState : issue.state,
-              disarmAutoMerge: disarmSucceeded ? planned.disarmAutoMerge : false,
-              ...(disarmSucceeded && planned.autoMergeDisarmed
-                ? { autoMergeDisarmed: planned.autoMergeDisarmed }
-                : { autoMergeDisarmed: undefined }),
-            };
-            const applied = applyPlannedActionToIssue(issue, partialPlan, evaluatedAt, dispatchMeta, nextDispatchSeq);
-            if (applied !== issue) mutatedIssues.push(applied);
-            appliedByIssueId.set(issue.id, applied);
-          } else if (interruptSucceeded && planned.cancelTask) {
-            const partialPlan: FactoryDeliveryLoopPlannedAction = {
-              ...planned,
-              nextState: transitionSucceeded ? planned.nextState : issue.state,
-              disarmAutoMerge: disarmSucceeded ? planned.disarmAutoMerge : false,
-              ...(disarmSucceeded && planned.autoMergeDisarmed
-                ? { autoMergeDisarmed: planned.autoMergeDisarmed }
-                : { autoMergeDisarmed: undefined }),
-              cancelTask: {
-                ...planned.cancelTask,
-                cleanupWorktree: false,
-              },
-              cleanupWorktreeThreadId: undefined,
-            };
-            const applied = applyPlannedActionToIssue(issue, partialPlan, evaluatedAt);
-            if (applied !== issue) mutatedIssues.push(applied);
-            appliedByIssueId.set(issue.id, applied);
-          } else {
-            appliedByIssueId.set(issue.id, issue);
-          }
+          // independent issues later in the tick.
+          const applied = applyPartialIssueProgressOnPortError({
+            issue,
+            planned,
+            evaluatedAt,
+            progress: {
+              dispatchSucceeded,
+              dispatchMeta,
+              interruptSucceeded,
+              cleanupWorktreeSucceeded,
+              disarmSucceeded,
+              transitionSucceeded,
+              labelApplied,
+              createdSubtasks,
+              triagePartial,
+            },
+            allocateDispatchSeq: () => ++dispatchRunSeq,
+          });
+          if (applied !== issue) mutatedIssues.push(applied);
+          appliedByIssueId.set(issue.id, applied);
           continue;
         }
 

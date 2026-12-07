@@ -13,11 +13,9 @@ import type {
 import type {
   FactoryDeliveryLoopBlockingIssueRef,
   FactoryDeliveryLoopConfig,
-  FactoryDeliveryLoopIntakeTriageRecord,
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopPlannedAction,
   FactoryDeliveryLoopPullRequest,
-  FactoryDeliveryLoopRunDisposition,
   FactoryDeliveryLoopState,
   FactoryDeliveryLoopSubtaskProposal,
 } from "@pwragent/shared/factory-delivery-loop";
@@ -243,78 +241,6 @@ export function buildDeliveryLoopEscalationComment(input: {
     `Reason: ${input.reason}`,
     "",
     "Move this issue back to its active workflow state in Linear once resolved to resume automated delivery (attempt budgets reset automatically on return).",
-  ].join("\n");
-}
-
-export function buildDeliveryLoopDispositionComment(input: {
-  issueKey: string;
-  disposition: FactoryDeliveryLoopRunDisposition;
-}): string {
-  const { issueKey, disposition } = input;
-  switch (disposition.disposition) {
-    case "no_change_needed":
-      return [
-        `**Factory Delivery Loop settled ${issueKey}: No change needed**`,
-        "",
-        `Summary: ${disposition.summary}`,
-        ...(disposition.evidence ? [`Evidence: ${disposition.evidence}`] : []),
-      ].join("\n");
-    case "duplicate":
-      return [
-        `**Factory Delivery Loop marked ${issueKey} as Duplicate**`,
-        "",
-        `Canonical reference: ${disposition.duplicateOf ?? "unspecified"}`,
-        `Summary: ${disposition.summary}`,
-      ].join("\n");
-    case "blocked_needs_input":
-      return [
-        `**Factory Delivery Loop paused ${issueKey}: Input Required**`,
-        "",
-        `Question / missing prerequisite: ${disposition.question ?? disposition.summary}`,
-        "",
-        "Reply or update the issue details/workflow state to resume automated delivery (automatic retries are halted).",
-      ].join("\n");
-    case "deferred":
-      return [
-        `**Factory Delivery Loop deferred ${issueKey}**`,
-        "",
-        `Summary: ${disposition.summary}`,
-        `Resume condition: ${disposition.resumeCondition ?? "Resume when ready"}`,
-        "",
-        "Worktree and revision are preserved until moved back to an active state.",
-      ].join("\n");
-    case "split_into_subtasks":
-      return [
-        `**Factory Delivery Loop split ${issueKey} into subtasks**`,
-        "",
-        `Summary: ${disposition.summary}`,
-        "",
-        ...(disposition.subtasks ?? []).map((sub, idx) =>
-          `${idx + 1}. ${sub.key ? `${sub.key}: ` : ""}${sub.title}${sub.createdIssueId ? ` (${sub.createdIssueId})` : ""}`),
-        "",
-        "Parent work item is paused until child subtasks settle.",
-      ].join("\n");
-    case "escalated":
-      return buildDeliveryLoopEscalationComment({
-        issueKey,
-        reason: `[${disposition.failureClass ?? "functional"}] ${disposition.summary}`,
-      });
-    case "pr_opened":
-      return `**Factory Delivery Loop opened PR for ${issueKey}**: ${disposition.summary}`;
-  }
-}
-
-export function buildDeliveryLoopTriageComment(input: {
-  issueKey: string;
-  triage: FactoryDeliveryLoopIntakeTriageRecord;
-}): string {
-  const { issueKey, triage } = input;
-  return [
-    `**Factory Intake Triage routed ${issueKey} → ${triage.outcome}**`,
-    "",
-    `Reason: ${triage.reason}`,
-    ...(triage.duplicateOf ? [`Duplicate of: ${triage.duplicateOf}`] : []),
-    ...(triage.labelApplied ? [`Label applied: \`${triage.labelApplied}\``] : []),
   ].join("\n");
 }
 
@@ -658,29 +584,57 @@ export function observeThreadAsDeliveryLoopTaskStatus(
 export function observeOperatorReplyOnThread(
   response: AppServerReadThreadResponse,
   sinceMs: number,
+  options?: { blockedAssistantMessageId?: string },
 ): { at: number; text?: string } | undefined {
-  const messages = response.replay.messages;
-  const tail = messages.length > 0
-    ? messages[messages.length - 1]
-    : (() => {
-      for (let i = response.replay.entries.length - 1; i >= 0; i -= 1) {
-        const entry = response.replay.entries[i];
-        if (entry?.type === "message") return entry;
+  const allMessages = response.replay.messages.length > 0
+    ? response.replay.messages
+    : response.replay.entries.filter((entry) => entry.type === "message");
+
+  if (allMessages.length === 0) return undefined;
+
+  let blockedIdx = -1;
+  const blockedId = options?.blockedAssistantMessageId?.trim();
+  if (blockedId) {
+    for (let i = allMessages.length - 1; i >= 0; i -= 1) {
+      const msg = allMessages[i];
+      if (msg?.role === "assistant" && msg.id === blockedId) {
+        blockedIdx = i;
+        break;
       }
-      return undefined;
-    })();
-  if (!tail || tail.role !== "user") return undefined;
-  // Ignore automation-dispatched prompts; only human desktop/messaging replies unblock input_required.
-  if (tail.origin && tail.origin.kind !== "messaging") return undefined;
-  const replyAt = typeof tail.createdAt === "number" && Number.isFinite(tail.createdAt)
-    ? tail.createdAt
-    : response.fetchedAt;
-  if (replyAt <= sinceMs) return undefined;
-  const text = tail.text.trim();
-  return {
-    at: replyAt,
-    ...(text.length > 0 ? { text: text.slice(0, 2000) } : {}),
-  };
+    }
+  }
+
+  for (let i = allMessages.length - 1; i > blockedIdx; i -= 1) {
+    const msg = allMessages[i];
+    if (!msg || msg.role !== "user") continue;
+    // Ignore automation-dispatched prompts; only human desktop/messaging replies unblock input_required.
+    if (msg.origin && msg.origin.kind !== "messaging") continue;
+
+    const hasFiniteTimestamp = typeof msg.createdAt === "number" && Number.isFinite(msg.createdAt);
+    if (hasFiniteTimestamp) {
+      if (msg.createdAt! <= sinceMs) continue;
+      const text = msg.text.trim();
+      return {
+        at: msg.createdAt!,
+        ...(text.length > 0 ? { text: text.slice(0, 2000) } : {}),
+      };
+    }
+
+    // Without a message timestamp, only treat a user message as a post-block reply
+    // when we positively verified it appeared strictly after the blocked assistant turn.
+    if (blockedIdx !== -1) {
+      const replyAt = typeof response.fetchedAt === "number" && Number.isFinite(response.fetchedAt) && response.fetchedAt > sinceMs
+        ? response.fetchedAt
+        : sinceMs + 1;
+      const text = msg.text.trim();
+      return {
+        at: replyAt,
+        ...(text.length > 0 ? { text: text.slice(0, 2000) } : {}),
+      };
+    }
+  }
+
+  return undefined;
 }
 
 export interface FactoryDeliveryLoopOwnerWiringDeps {
@@ -771,6 +725,7 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
   checkOperatorReply?: (input: {
     threadId: string;
     sinceMs: number;
+    blockedAssistantMessageId?: string;
   }) => Promise<{ at: number; text?: string } | undefined>;
   readTaskStatus?: (
     taskId: string,
@@ -958,6 +913,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           const reply = await deps.checkOperatorReply({
             threadId: persisted.owningThreadId,
             sinceMs,
+            ...(persisted.lastCompletedTask?.assistantMessageId
+              ? { blockedAssistantMessageId: persisted.lastCompletedTask.assistantMessageId }
+              : {}),
           });
           if (reply && reply.at > sinceMs) {
             operatorReplies.set(persisted.id, reply);

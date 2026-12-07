@@ -1759,6 +1759,76 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
       },
     } as AppServerReadThreadResponse, 5000);
     expect(humanReply).toEqual({ at: 8000, text: "Use option B" });
+
+    // 7. Operator reply followed by an assistant response (normal live desktop/messaging flow)
+    // still unblocks input_required by scanning past trailing assistant replies.
+    const replyFollowedByAssistant = observeOperatorReplyOnThread({
+      backend: "codex",
+      fetchedAt: 12_000,
+      threadId: "wt-reused-disp",
+      replay: {
+        entries: [],
+        messages: [
+          { id: "m-u0", role: "user", text: "Implement PWR-99", createdAt: 1000 },
+          { id: "m-a1", role: "assistant", text: "A or B?", createdAt: 5000 },
+          { id: "m-u4", role: "user", text: "Use option B", createdAt: 8000 },
+          { id: "m-a2", role: "assistant", text: "Got it, acknowledged!", createdAt: 8500 },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse, 5000, { blockedAssistantMessageId: "m-a1" });
+    expect(replyFollowedByAssistant).toEqual({ at: 8000, text: "Use option B" });
+
+    // 8. Older user message without createdAt before the blocked assistant turn NEVER
+    // fabricates response.fetchedAt to falsely unblock input_required.
+    const preBlockNoTimestamp = observeOperatorReplyOnThread({
+      backend: "codex",
+      fetchedAt: 12_000,
+      threadId: "wt-reused-disp",
+      replay: {
+        entries: [],
+        messages: [
+          { id: "m-u0", role: "user", text: "Initial dispatch prompt" },
+          { id: "m-a1", role: "assistant", text: "A or B?", createdAt: 5000 },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse, 5000);
+    expect(preBlockNoTimestamp).toBeUndefined();
+
+    const preBlockNoTimestampAnchored = observeOperatorReplyOnThread({
+      backend: "codex",
+      fetchedAt: 12_000,
+      threadId: "wt-reused-disp",
+      replay: {
+        entries: [],
+        messages: [
+          { id: "m-u0", role: "user", text: "Initial dispatch prompt" },
+          { id: "m-a1", role: "assistant", text: "A or B?", createdAt: 5000 },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse, 5000, { blockedAssistantMessageId: "m-a1" });
+    expect(preBlockNoTimestampAnchored).toBeUndefined();
+
+    // 9. A timestamp-less human reply strictly AFTER blockedAssistantMessageId (even followed
+    // by an assistant turn) is recognized as a valid post-block reply.
+    const postBlockNoTimestampAnchored = observeOperatorReplyOnThread({
+      backend: "codex",
+      fetchedAt: 12_000,
+      threadId: "wt-reused-disp",
+      replay: {
+        entries: [],
+        messages: [
+          { id: "m-u0", role: "user", text: "Initial dispatch prompt" },
+          { id: "m-a1", role: "assistant", text: "A or B?", createdAt: 5000 },
+          { id: "m-u5", role: "user", text: "Use option C" },
+          { id: "m-a2", role: "assistant", text: "Acknowledged" },
+        ],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    } as AppServerReadThreadResponse, 5000, { blockedAssistantMessageId: "m-a1" });
+    expect(postBlockNoTimestampAnchored).toEqual({ at: 12_000, text: "Use option C" });
   });
 
   it("wires Jev intake triage before builder dispatch, writes labels/states in code, and settles structured builder dispositions end to end", async () => {

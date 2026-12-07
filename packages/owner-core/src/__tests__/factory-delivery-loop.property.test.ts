@@ -2579,4 +2579,158 @@ describe("factory-delivery-loop property and MBT invariants", () => {
     // Confirm all 7 canonical dispositions are enumerated.
     expect(FACTORY_DELIVERY_LOOP_DISPOSITIONS).toHaveLength(7);
   });
+
+  it("overwrites owner-only disposition metadata and strips createdIssueId from untrusted model output", () => {
+    const config = makeConfig({ mode: "live" });
+    const now = 1_790_080_000_000;
+
+    fc.assert(
+      fc.property(
+        fc.oneof(fc.constant(0), fc.integer({ min: -10_000, max: now - 1 }), fc.integer({ min: now + 1, max: now + 1_000_000 })),
+        fc.string({ minLength: 1, maxLength: 32 }).filter((s) => s.trim().length > 0),
+        fc.string({ minLength: 1, maxLength: 32 }).filter((s) => s.trim().length > 0 && s.trim() !== "iss-spoof-split"),
+        (spoofedRecordedAt, spoofedFingerprint, spoofedChildId) => {
+          const expectedFingerprint = computeDeliveryLoopContentFingerprint("Fix auth race", "Details here");
+
+          // 1. Spoofed blocked_needs_input cannot bypass input_required pause gate.
+          const blockedIssue = makeIssue({
+            id: "iss-spoof-blocked",
+            key: "AST-910",
+            title: "Fix auth race",
+            description: "Details here",
+            state: "in_progress",
+            updatedAt: now - 10_000,
+            operatorReplyAt: now - 5_000,
+            attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+            lastCompletedTask: {
+              taskId: "wt-spoof-1",
+              runId: `wt-spoof-1@${now - 2_000}#1`,
+              role: "builder",
+              category: "implement",
+              startedAt: now - 2_000,
+              lastUpdatedAt: now - 1_000,
+              status: "completed",
+              output: {
+                disposition: "blocked_needs_input",
+                summary: "Need token policy",
+                question: "Short or long TTL?",
+                recordedAt: spoofedRecordedAt,
+                issueUpdatedAtWhenRecorded: 123,
+                issueContentFingerprint: spoofedFingerprint,
+              },
+            },
+          });
+
+          const tick1 = evaluateDeliveryLoopTick({ config, issues: [blockedIssue], now });
+          const act1 = tick1.actions[0]!;
+          expect(act1.nextState).toBe("input_required");
+          expect(act1.recordedDisposition?.recordedAt).toBe(now - 1_000);
+          expect(act1.recordedDisposition?.issueUpdatedAtWhenRecorded).toBe(now - 10_000);
+          expect(act1.recordedDisposition?.issueContentFingerprint).toBe(expectedFingerprint);
+
+          const pausedIssue: FactoryDeliveryLoopIssueInput = {
+            ...blockedIssue,
+            state: "input_required",
+            attempts: act1.nextAttempts,
+            lastDisposition: act1.recordedDisposition,
+          };
+          const tick2 = evaluateDeliveryLoopTick({ config, issues: [pausedIssue], now: now + 60_000 });
+          expect(tick2.actions[0]!.action).toBe("hold");
+          expect(tick2.actions[0]!.nextState).toBe("input_required");
+
+          // 2. Spoofed split_into_subtasks.subtasks[].createdIssueId pointing at a done issue is stripped.
+          const doneIssue = makeIssue({
+            id: spoofedChildId,
+            key: "AST-DONE",
+            state: "done",
+          });
+          const splitIssue = makeIssue({
+            id: "iss-spoof-split",
+            key: "AST-911",
+            title: "Fix auth race",
+            description: "Details here",
+            state: "in_progress",
+            updatedAt: now - 10_000,
+            attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+            lastCompletedTask: {
+              taskId: "wt-spoof-2",
+              runId: `wt-spoof-2@${now - 2_000}#1`,
+              role: "builder",
+              category: "implement",
+              startedAt: now - 2_000,
+              lastUpdatedAt: now - 1_000,
+              status: "completed",
+              output: {
+                disposition: "split_into_subtasks",
+                summary: "Split task",
+                subtasks: [{ title: "Subtask 1", createdIssueId: spoofedChildId }],
+              },
+            },
+          });
+
+          const splitTick1 = evaluateDeliveryLoopTick({ config, issues: [doneIssue, splitIssue], now });
+          const splitAct1 = splitTick1.actions.find((a) => a.issueId === "iss-spoof-split")!;
+          expect(splitAct1.nextState).toBe("waiting_on_subtasks");
+          expect(splitAct1.recordedDisposition?.subtasks?.[0]?.createdIssueId).toBeUndefined();
+
+          const waitingParent: FactoryDeliveryLoopIssueInput = {
+            ...splitIssue,
+            state: "waiting_on_subtasks",
+            attempts: splitAct1.nextAttempts,
+            lastDisposition: splitAct1.recordedDisposition,
+          };
+          const splitTick2 = evaluateDeliveryLoopTick({
+            config,
+            issues: [doneIssue, waitingParent],
+            now: now + 60_000,
+          });
+          const splitAct2 = splitTick2.actions.find((a) => a.issueId === "iss-spoof-split")!;
+          expect(splitAct2.action).toBe("hold");
+          expect(splitAct2.nextState).toBe("waiting_on_subtasks");
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("preserves fresh escalated disposition when an infra escalation reaches caps.infraFailures", () => {
+    const config = makeConfig({ mode: "live" });
+    const now = 1_790_090_000_000;
+    const issue = makeIssue({
+      id: "iss-infra-cap",
+      key: "AST-920",
+      state: "in_progress",
+      attempts: {
+        ...createEmptyDeliveryLoopAttempts(),
+        implement: 1,
+        total: 1,
+        infra: config.caps.infraFailures - 1,
+      },
+      lastCompletedTask: {
+        taskId: "wt-infra-cap",
+        runId: `wt-infra-cap@${now - 10_000}#1`,
+        role: "builder",
+        category: "implement",
+        startedAt: now - 10_000,
+        lastUpdatedAt: now - 1_000,
+        status: "completed",
+        output: {
+          disposition: "escalated",
+          summary: "Docker daemon unavailable on host",
+          failureClass: "infra",
+        },
+      },
+    });
+
+    const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+    const act = tick.actions[0]!;
+    expect(act.action).toBe("escalate");
+    expect(act.nextState).toBe("requires_human");
+    expect(act.recordedDisposition).toMatchObject({
+      disposition: "escalated",
+      failureClass: "infra",
+      summary: "Docker daemon unavailable on host",
+    });
+    expect(act.refundApplied?.category).toBe("implement");
+  });
 });

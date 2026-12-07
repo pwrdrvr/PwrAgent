@@ -312,6 +312,7 @@ export function extractAndValidateTaskDisposition(input: {
   if (!task || task.status !== "completed") return { kind: "none" };
   if (task.role !== "builder" && task.role !== "fixer") return { kind: "none" };
 
+  const fromTrustedOwnerDisposition = task.disposition !== undefined;
   const raw = extractRawDispositionCandidate(task);
   if (raw === undefined) return { kind: "none" };
 
@@ -325,7 +326,19 @@ export function extractAndValidateTaskDisposition(input: {
 
   const taskClassificationId = deliveryLoopTaskClassificationId(task);
   const contentFingerprint = computeDeliveryLoopContentFingerprint(issue.title, issue.description);
-  const recordedAt = validated.value.recordedAt ?? task.lastUpdatedAt ?? now;
+  const ownerRecordedAt = task.lastUpdatedAt || now;
+  const recordedAt = fromTrustedOwnerDisposition
+    ? (validated.value.recordedAt ?? ownerRecordedAt)
+    : ownerRecordedAt;
+  const issueUpdatedAtWhenRecorded = fromTrustedOwnerDisposition
+    ? (validated.value.issueUpdatedAtWhenRecorded ?? issue.updatedAt)
+    : issue.updatedAt;
+  const issueContentFingerprint = fromTrustedOwnerDisposition
+    ? (validated.value.issueContentFingerprint ?? contentFingerprint)
+    : contentFingerprint;
+  const sanitizedSubtasks = !fromTrustedOwnerDisposition && validated.value.subtasks
+    ? validated.value.subtasks.map(({ createdIssueId: _ignored, ...rest }) => rest)
+    : validated.value.subtasks;
 
   if (validated.value.disposition === "pr_opened") {
     if (!issue.pr || (issue.pr.state !== "open" && issue.pr.state !== "merged")) {
@@ -344,8 +357,8 @@ export function extractAndValidateTaskDisposition(input: {
         headSha: issue.pr.headOid,
         taskClassificationId,
         recordedAt,
-        issueUpdatedAtWhenRecorded: validated.value.issueUpdatedAtWhenRecorded ?? issue.updatedAt,
-        issueContentFingerprint: validated.value.issueContentFingerprint ?? contentFingerprint,
+        issueUpdatedAtWhenRecorded,
+        issueContentFingerprint,
       },
     };
   }
@@ -354,10 +367,11 @@ export function extractAndValidateTaskDisposition(input: {
     kind: "valid",
     disposition: {
       ...validated.value,
+      ...(sanitizedSubtasks !== undefined ? { subtasks: sanitizedSubtasks } : {}),
       taskClassificationId,
       recordedAt,
-      issueUpdatedAtWhenRecorded: validated.value.issueUpdatedAtWhenRecorded ?? issue.updatedAt,
-      issueContentFingerprint: validated.value.issueContentFingerprint ?? contentFingerprint,
+      issueUpdatedAtWhenRecorded,
+      issueContentFingerprint,
     },
   };
 }
@@ -1880,6 +1894,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     if (nextAttempts.infra >= config.caps.infraFailures) {
       actions.push(escalate(
         `Infra failure budget reached (${nextAttempts.infra}/${config.caps.infraFailures}); escalating to Requires human.`,
+        freshDisposition?.disposition === "escalated"
+          ? { recordedDisposition: freshDisposition }
+          : undefined,
       ));
       continue;
     }
