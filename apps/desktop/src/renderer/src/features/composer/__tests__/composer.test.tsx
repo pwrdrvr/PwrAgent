@@ -20798,9 +20798,8 @@ describe("Composer", () => {
     const textarea = screen.getByLabelText("Reply");
     fireEvent.change(textarea, { target: { value: "/r" } });
 
-    expect(screen.getByRole("listbox", { name: "Commands" })).toHaveClass(
-      "composer__autocomplete"
-    );
+    // The list sits in the popover under the Commands/Prompts tab strip.
+    expect(screen.getByRole("listbox", { name: "Commands" }).closest(".composer__autocomplete")).not.toBeNull();
     fireEvent.click(screen.getByRole("option", { name: /\/review/i }));
     await flushReactUpdates();
 

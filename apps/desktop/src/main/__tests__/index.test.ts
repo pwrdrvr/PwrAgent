@@ -649,6 +649,10 @@ vi.mock("../shell/ipc/keybindings", () => ({
   onKeybindingsChanged: vi.fn(() => () => undefined),
 }));
 
+vi.mock("../shell/ipc/saved-prompts-ipc", () => ({
+  registerSavedPromptsIpcHandlers: vi.fn(),
+}));
+
 vi.mock("../shell/ipc/window-pointer", () => ({
   registerWindowPointerIpcHandlers: registerWindowPointerIpcHandlersMock,
   disposeWindowPointerIpcHandlers: disposeWindowPointerIpcHandlersMock,

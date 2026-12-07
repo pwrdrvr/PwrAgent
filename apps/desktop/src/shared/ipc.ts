@@ -1196,6 +1196,12 @@ export const KEYBINDINGS_READ_CHANNEL = "keybindings:read";
 export const KEYBINDINGS_WRITE_CHANNEL = "keybindings:write";
 export const KEYBINDINGS_CHANGED_CHANNEL = "keybindings:changed";
 
+// Saved prompts (see @pwragent/shared/saved-prompts). `list` reads the
+// operator's prompts for a project plus the project's `.agents/prompts`;
+// `save` writes one of the operator's own.
+export const SAVED_PROMPTS_LIST_CHANNEL = "saved-prompts:list";
+export const SAVED_PROMPTS_SAVE_CHANNEL = "saved-prompts:save";
+
 export const INTEGRATED_TERMINAL_RENAME_CHANNEL = "integrated-terminal:rename";
 
 export const NAVIGATION_CONTINUE_THREAD_ENVIRONMENT_STARTUP_CHANNEL =

@@ -200,6 +200,7 @@ import type { MastheadActionsProps } from "../chrome/MastheadActions";
 import { transcriptWindowIn } from "./transcript-window-navigation";
 import { ThreadFindBar } from "./ThreadFindBar";
 import { TranscriptReviewActionContext } from "./TranscriptReviewActionContext";
+import { SavePromptHost } from "../saved-prompts/SavePrompt";
 import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
 import {
   ThreadHeader,
@@ -1313,6 +1314,14 @@ function useTranscriptLinkSource(thread: NavigationThreadSummary | undefined, ta
   const instanceLabel = thread?.federation?.instanceLabel ?? ownerLabel;
   const backend = thread?.source;
   return useMemo(() => backend && instanceId ? { backend, instanceId, instanceLabel } : undefined, [backend, instanceId, instanceLabel]);
+}
+
+/** The project Save as prompt offers: the thread's linked repository checkout. */
+function savePromptProject(
+  thread: { linkedDirectories?: readonly { label: string; path: string }[] } | undefined,
+): { label: string; path: string } | undefined {
+  const directory = thread?.linkedDirectories?.[0];
+  return directory?.path ? { label: directory.label || directory.path, path: directory.path } : undefined;
 }
 
 export function ThreadView(props: ThreadViewProps) {
@@ -3643,6 +3652,7 @@ export function ThreadView(props: ThreadViewProps) {
             <TranscriptReviewActionContext.Provider
               value={selectedThread && !selectedThread.lock ? runReviewAgain : undefined}
             >
+            <SavePromptHost desktopApi={props.desktopApi} project={savePromptProject(selectedThread)}>
             <TranscriptList
               entries={visibleTranscriptEntries}
               onOpenArtifactsInDetails={showArtifactsInDetails}
@@ -3755,6 +3765,7 @@ export function ThreadView(props: ThreadViewProps) {
               {...transcriptControls}
               onViewportChange={props.onTranscriptViewportChange}
             />
+            </SavePromptHost>
             </TranscriptReviewActionContext.Provider>
             </TranscriptTerminalActionContext.Provider>
             {pendingRequestError ? (
