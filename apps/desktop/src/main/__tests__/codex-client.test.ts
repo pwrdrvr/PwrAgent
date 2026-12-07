@@ -8104,6 +8104,29 @@ describe("CodexAppServerClient", () => {
     expect(live.at(-1)?.label).toBe("Searching Web: legacy query");
   });
 
+  it("preserves separate protocol messages for repeated image prompts and cited replies", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const items = ["first", "second"].flatMap((id) => [
+      { id: `image-${id}`, type: "userMessage", content: [{ type: "image", fileId: "one-file" }] },
+      { id: `reply-${id}`, type: "agentMessage", text: "Done", memoryCitation: { entries: [], threadIds: [id] } },
+    ]);
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(replay.messages.map((message) => message.id)).toEqual(items.map((item) => item.id));
+    expect(replay.messages.filter((message) => message.role === "assistant")
+      .map((message) => message.memoryCitation?.threadIds)).toEqual([["first"], ["second"]]);
+  });
+
+  it("does not revisit previous protocol messages when checking for legacy mirrors", async () => {
+    const { ReplayConversationMessages } = await import("@pwragent/owner-core/codex-app-server/replay-conversation-messages");
+    const replay = new ReplayConversationMessages();
+    let textReads = 0;
+    for (let i = 0; i < 32; i++) {
+      replay.append({ id: String(i), role: "assistant", get text() { textReads++; return "Done"; } }, true);
+    }
+    expect(replay.messages).toHaveLength(32);
+    expect(textReads).toBeLessThanOrEqual(32);
+  });
+
   it("projects the lifecycle of all tools in a replay group independently of item order", async () => {
     const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const search = { type: "webSearch", id: "s", query: "codex", startedAtMs: 0, completedAtMs: 30 };

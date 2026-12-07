@@ -1,3 +1,4 @@
+import { ReplayConversationMessages } from "./replay-conversation-messages";
 import { isAgentMemoryContext, stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
 import type {
@@ -3301,120 +3302,8 @@ export function buildMessageContent(item: Record<string, unknown>): {
   return { text };
 }
 
-function hasThreadMessageImages(
-  message: Pick<AppServerThreadMessageEntry, "parts">
-): boolean {
-  return threadMessageImageUrls(message).length > 0;
-}
-
-function threadMessageImageUrls(
-  message: Pick<AppServerThreadMessageEntry, "parts">
-): string[] {
-  return (
-    message.parts
-      ?.filter((part): part is Extract<AppServerThreadMessagePart, { type: "image" }> =>
-        part.type === "image"
-      )
-      .map((part) => part.url) ?? []
-  );
-}
-
-function imageUrlsMatch(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((url, index) => url === right[index]);
-}
-
-function imageUrlsAreRawEventMirror(left: string[], right: string[]): boolean {
-  if (left.length === 0 || left.length !== right.length) {
-    return false;
-  }
-
-  const leftDataUrls = left.every((url) => url.startsWith("data:image/"));
-  const rightDataUrls = right.every((url) => url.startsWith("data:image/"));
-  const leftFileUrls = left.every((url) => url.startsWith("file://"));
-  const rightFileUrls = right.every((url) => url.startsWith("file://"));
-
-  return (leftDataUrls && rightFileUrls) || (leftFileUrls && rightDataUrls);
-}
-
-function messageTimestampsAreWithin(
-  left: AppServerThreadReplay["messages"][number],
-  right: AppServerThreadReplay["messages"][number],
-  windowMs: number
-): boolean {
-  if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-    return false;
-  }
-
-  return Math.abs(left.createdAt - right.createdAt) <= windowMs;
-}
-
-function messagesAreNearDuplicateImagePrompts(
-  left: AppServerThreadReplay["messages"][number],
-  right: AppServerThreadReplay["messages"][number]
-): boolean {
-  if (left.role !== right.role || left.text !== right.text) {
-    return false;
-  }
-
-  const leftImageUrls = threadMessageImageUrls(left);
-  const rightImageUrls = threadMessageImageUrls(right);
-  const leftHasImages = leftImageUrls.length > 0;
-  const rightHasImages = rightImageUrls.length > 0;
-
-  if (!leftHasImages && !rightHasImages) {
-    if (left.role !== "assistant") {
-      return false;
-    }
-
-    if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-      return true;
-    }
-
-    return messageTimestampsAreWithin(left, right, 1_000);
-  }
-
-  if (leftHasImages && rightHasImages) {
-    if (imageUrlsMatch(leftImageUrls, rightImageUrls)) {
-      return (
-        typeof left.createdAt !== "number" ||
-        typeof right.createdAt !== "number" ||
-        messageTimestampsAreWithin(left, right, 1_000)
-      );
-    }
-
-    return (
-      imageUrlsAreRawEventMirror(leftImageUrls, rightImageUrls) &&
-      messageTimestampsAreWithin(left, right, 100)
-    );
-  }
-
-  if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-    return true;
-  }
-
-  return messageTimestampsAreWithin(left, right, 1_000);
-}
-
-function appendConversationMessage(
-  output: AppServerThreadReplay["messages"],
-  message: AppServerThreadReplay["messages"][number]
-): void {
-  const existingIndex = output.findIndex((candidate) =>
-    messagesAreNearDuplicateImagePrompts(candidate, message)
-  );
-  if (existingIndex === -1) {
-    output.push(message);
-    return;
-  }
-
-  const existing = output[existingIndex];
-  if (existing && !hasThreadMessageImages(existing) && hasThreadMessageImages(message)) {
-    output[existingIndex] = message;
-  }
-}
-
 function extractConversationMessages(value: unknown): AppServerThreadReplay["messages"] {
-  const output: AppServerThreadReplay["messages"] = [];
+  const output = new ReplayConversationMessages();
   const suppressedAssistantTexts = collectReviewSuppressionTexts(value);
   const nativeReviewTurnIds = collectNativeReviewTurnIds(value);
   const timestampKeys = [
@@ -3461,10 +3350,10 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
       (content.text || content.parts?.length || citation.memoryCitation) &&
       !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn)
     ) {
-      appendConversationMessage(output, {
+      output.append({
         id:
           pickString(record, ["id", "messageId", "message_id", "itemId", "item_id"]) ??
-          `message-${output.length + 1}`,
+          `message-${output.messages.length + 1}`,
         role,
         text: content.text,
         ...times,
@@ -3472,7 +3361,7 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
         ...(role === "assistant" ? asyncQuestionMetadata(record) : {}),
         ...(content.parts ? { parts: content.parts } : {}),
         createdAt
-      });
+      }, typeof record.id === "string" && record.id.length > 0 && (record.type === "agentMessage" || record.type === "userMessage"));
     }
 
     for (const key of [
@@ -3497,7 +3386,7 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
   };
 
   visit(value);
-  return output;
+  return output.messages;
 }
 
 function asyncQuestionMetadata(record: Record<string, unknown>): Pick<

@@ -288,6 +288,28 @@ describe("useThreadSessionState", () => {
     ]);
   });
 
+  it("clears the previous completion when a hydrated group gains a running tool", async () => {
+    const first: AppServerThreadActivityEntry = {
+      id: "activity-first", type: "activity", summary: "Ran 1 command", status: "completed",
+      turn: { id: "t", status: "in_progress" }, startedAtMs: 10, completedAtMs: 20,
+      details: [{ id: "first", kind: "command", label: "First", status: "completed", startedAtMs: 10, completedAtMs: 20 }],
+    };
+    const next: AppServerThreadActivityEntry = {
+      ...first, status: "in_progress", completedAtMs: undefined,
+      details: [{ id: "first", kind: "command", label: "First", status: "completed" }, { id: "second", kind: "command", label: "Second", status: "in_progress", startedAtMs: 30 }],
+    };
+    const readThread = vi.fn().mockResolvedValueOnce(readThreadResponse({ entries: [first], hasPreviousPage: false }))
+      .mockResolvedValue(readThreadResponse({ entries: [next], hasPreviousPage: false }));
+    const { result } = renderHook(() => useThreadSessionState({ desktopApi: { readThread },
+      thread: buildThread({ id: "thread-1", updatedAt: 1000 }),
+    }));
+    await waitForThreadHydration(result);
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.entries[0]).toMatchObject({ status: "in_progress", startedAtMs: 10, completedAtMs: undefined,
+      details: [{ id: "first", startedAtMs: 10, completedAtMs: 20 }, { id: "second", startedAtMs: 30 }],
+    });
+  });
+
   it.each(["in_progress", "failed"] as const)("streams output into a %s group after hydration", async (status) => {
     let emit: (event: AgentEvent) => void = () => undefined;
     const group: AppServerThreadActivityEntry = {

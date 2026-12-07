@@ -3177,6 +3177,28 @@ function reorderHydratedEntriesByKnownOrder(
   });
 }
 
+function restoreActivityItemTimes(
+  group: AppServerThreadActivityEntry,
+  observed: AppServerThreadActivityEntry,
+): AppServerThreadActivityEntry {
+  if (group.details === observed.details) return group;
+  let restored: AppServerThreadActivityDetail[] | undefined;
+  for (const [index, detail] of group.details.entries()) {
+    if (detail.startedAtMs !== undefined && (detail.completedAtMs !== undefined || detail.status === "in_progress")) continue;
+    const previous = getActivityDetailIndex(observed).detailById.get(detail.id);
+    if (!previous) continue;
+    const start = detail.startedAtMs ?? previous.startedAtMs;
+    const end = detail.completedAtMs ?? (detail.status === "in_progress" ? undefined : previous.completedAtMs);
+    if (start !== detail.startedAtMs || end !== detail.completedAtMs) {
+      restored ??= group.details.slice();
+      restored[index] = { ...detail, startedAtMs: start, completedAtMs: end };
+    }
+  }
+  if (!restored) return group;
+  const times = summarizeActivityLifecycle(restored);
+  return { ...group, details: restored, startedAtMs: times.startedAtMs, completedAtMs: times.completedAtMs };
+}
+
 /** An older history page can lack fields already observed on the same item. */
 function withKnownItemMetadata<T extends AppServerThreadEntry | AppServerThreadMessage>(
   entry: T,
@@ -3317,7 +3339,12 @@ function carryForwardTranscriptEntryOrder(
       return entry;
     }
 
-    const hydrated = withKnownItemMetadata(entry, source);
+    // A group keeps its first item's ID as membership changes. Carry forward
+    // the dates of matching details, never a previous group's completion.
+    const hydrated = entry.type === "activity" && source.type === "activity" && entry.id === source.id
+      && !entry.hookPrompt && (entry.id.startsWith("activity-") || entry.id.startsWith("live-tools-"))
+      ? restoreActivityItemTimes(entry, source)
+      : withKnownItemMetadata(entry, source);
     if (hydrated !== entry) {
       changed = true;
       entry = hydrated;
