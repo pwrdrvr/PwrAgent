@@ -22,6 +22,10 @@ REPOSITORIES = {
     "pwrdrvr/PwrSnap": "desktop-release-macos-artifacts",
     "pwrdrvr/PwrAgent": "desktop-release-artifacts",
 }
+PWRAGENT_REPO = "pwrdrvr/PwrAgent"
+STABLE_TAG = r"v\d+\.\d+\.\d+"
+PWRAGENT_TAG = STABLE_TAG + r"(?:-(?:alpha|beta|prerelease|rc)\.\d+)?"
+ASSET_NAME = r"[A-Za-z0-9.-]+"
 
 
 def api(endpoint):
@@ -50,35 +54,64 @@ def tag_commit(repo, tag, read=api):
     raise ValueError("Release tag does not resolve to a commit")
 
 
-def select_artifact(repo, tag, name, read=api):
-    if repo not in REPOSITORIES or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-        raise ValueError("Expected a PwrDrvr stable release tag")
-    sha = tag_commit(repo, tag, read)
+def release_builds(repo, tag, sha, read):
     query = urlencode({"head_sha": sha, "status": "success"})
     runs = pages(f"repos/{repo}/actions/workflows/release.yml/runs?{query}", "workflow_runs", read)
+    for run in runs:
+        if (run.get("head_sha") == sha and run.get("conclusion") == "success"
+                and run.get("event") in {"push", "workflow_dispatch"}
+                and run.get("head_repository", {}).get("full_name") == repo
+                and run.get("path") == ".github/workflows/release.yml"
+                and run.get("head_branch") == tag):
+            yield run["id"], pages(f"repos/{repo}/actions/runs/{run['id']}/artifacts", "artifacts", read)
+
+
+def retained_artifact(artifacts, name):
+    candidates = [item for item in artifacts if item["name"] == name and not item["expired"]]
+    if len(candidates) > 1:
+        raise ValueError(f"Ambiguous release build artifact: {name}")
+    return candidates[0] if candidates else None
+
+
+def select_artifact(repo, tag, name, read=api):
+    tag_pattern = PWRAGENT_TAG if repo == PWRAGENT_REPO else STABLE_TAG
+    if repo not in REPOSITORIES or not re.fullmatch(tag_pattern, tag):
+        raise ValueError("Expected a supported PwrDrvr release tag")
+    sha = tag_commit(repo, tag, read)
     windows = name.endswith(".exe") or "windows-SHA256SUMS" in name
     names = ["windows-installer"] if windows else [REPOSITORIES[repo]]
     # Older PwrAgent Windows artifacts had seven-day retention; its assembled
     # publication artifact also contains the exact signed installers/checksums.
-    if repo == "pwrdrvr/PwrAgent":
+    if repo == PWRAGENT_REPO:
+        linux = re.fullmatch(r"PwrAgent-.+-linux-(x64|arm64)\.(?:deb|rpm|pacman|tar\.gz)", name)
+        if linux:
+            names = [f"linux-packages-{linux[1]}"]
         names.append("release-publish-artifacts")
-    for run in runs:
-        if (run.get("head_sha") != sha or run.get("conclusion") != "success"
-                or run.get("event") not in {"push", "workflow_dispatch"}
-                or run.get("head_repository", {}).get("full_name") != repo
-                or run.get("path") != ".github/workflows/release.yml"
-                or run.get("head_branch") != tag):
-            continue
-        artifacts = pages(f"repos/{repo}/actions/runs/{run['id']}/artifacts", "artifacts", read)
+    for run_id, artifacts in release_builds(repo, tag, sha, read):
         for artifact_name in names:
-            candidates = [a for a in artifacts if a["name"] == artifact_name and not a["expired"]]
-            if len(candidates) > 1:
-                raise ValueError("Ambiguous release build artifact")
-            if candidates:
-                return {"repository": repo, "run": run["id"], "head_sha": sha,
-                        "artifact": candidates[0]}
+            selected = retained_artifact(artifacts, artifact_name)
+            if selected:
+                return {"repository": repo, "run": run_id, "head_sha": sha, "artifact": selected}
     raise ValueError(f"No retained successful release build artifact for {repo} {tag}. "
                      "Restore the original build artifact; release-download fallback is prohibited.")
+
+
+def preflight_promotion(tag, read=api):
+    if not re.fullmatch(STABLE_TAG, tag):
+        raise ValueError("Promotion requires a suffix-free PwrAgent tag")
+    repo = PWRAGENT_REPO
+    sha = tag_commit(repo, tag, read)
+    release = read(f"repos/{repo}/releases/tags/{tag}")
+    if release["tag_name"] != tag or release["draft"] or not release["prerelease"]:
+        raise ValueError(f"Expected a published GitHub prerelease for {tag}")
+    required = (REPOSITORIES[repo], "windows-installer", "outpost-release-receipt")
+    for run_id, artifacts in release_builds(repo, tag, sha, read):
+        if all(retained_artifact(artifacts, name) for name in required):
+            if tag_commit(repo, tag, read) != sha:
+                raise ValueError("Release tag changed during promotion preflight")
+            return run_id
+    raise ValueError(f"{tag} requires a completed successful release.yml run retaining "
+                     f"{', '.join(required)}. Wait for the original run or restore its artifacts.")
 
 
 def verify(path, sha256, size):
@@ -132,10 +165,12 @@ def download_archive(repo, artifact, target):
 
 def acquire(url, sha256, size, target, read=api, download=download_archive):
     match = re.fullmatch(r"https://github.com/(pwrdrvr/(?:PwrGit|PwrSnap|PwrAgent))/releases/download/"
-                         r"(v\d+\.\d+\.\d+)/([A-Za-z0-9.-]+)", url)
+                         rf"({PWRAGENT_TAG})/({ASSET_NAME})", url)
     if not match or not re.fullmatch(r"[a-f0-9]{64}", sha256) or size <= 0:
         raise ValueError("Expected immutable release metadata with SHA-256 and size")
     repo, tag, name = match.groups()
+    if repo != PWRAGENT_REPO and not re.fullmatch(STABLE_TAG, tag):
+        raise ValueError("Expected a stable release tag")
     target = Path(target)
     if target.exists():
         verify(target, sha256, size)
@@ -155,14 +190,50 @@ def acquire(url, sha256, size, target, read=api, download=download_archive):
     return "build-artifact"
 
 
+def smoke_asset(tag, name, output, read=api, download=download_archive):
+    if not re.fullmatch(PWRAGENT_TAG, tag) or not re.fullmatch(ASSET_NAME, name):
+        raise ValueError("Expected a PwrAgent release tag and asset name")
+    repo = PWRAGENT_REPO
+    release = read(f"repos/{repo}/releases/tags/{tag}")
+    if release["tag_name"] != tag or release["draft"]:
+        raise ValueError(f"Expected a published GitHub release for {tag}")
+    matches = [asset for asset in release["assets"] if asset["name"] == name and asset["state"] == "uploaded"]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one uploaded release asset named {name}")
+    asset = matches[0]
+    expected_url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+    digest = asset.get("digest") or ""
+    if asset["browser_download_url"] != expected_url or not digest.startswith("sha256:"):
+        raise ValueError(f"Missing expected release URL or SHA-256 digest for {name}")
+    return acquire(expected_url, digest[7:], asset["size"], output, read, download)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--size", type=int, required=True)
-    parser.add_argument("--output", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--url")
+    mode.add_argument("--smoke-asset", nargs=2, metavar=("TAG", "ASSET"))
+    mode.add_argument("--preflight-promotion", metavar="TAG")
+    parser.add_argument("--sha256")
+    parser.add_argument("--size", type=int)
+    parser.add_argument("--output")
     args = parser.parse_args()
-    print(acquire(args.url, args.sha256, args.size, args.output))
+    try:
+        if args.preflight_promotion:
+            if any(value is not None for value in (args.sha256, args.size, args.output)):
+                parser.error("--preflight-promotion accepts only a tag")
+            run_id = preflight_promotion(args.preflight_promotion)
+            print(f"Promotion artifacts available: https://github.com/{PWRAGENT_REPO}/actions/runs/{run_id}")
+        elif args.smoke_asset:
+            if not args.output or args.sha256 is not None or args.size is not None:
+                parser.error("--smoke-asset requires --output and obtains SHA-256 and size from release metadata")
+            print(smoke_asset(*args.smoke_asset, args.output))
+        else:
+            if args.sha256 is None or args.size is None or not args.output:
+                parser.error("--url requires --sha256, --size and --output")
+            print(acquire(args.url, args.sha256, args.size, args.output))
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":

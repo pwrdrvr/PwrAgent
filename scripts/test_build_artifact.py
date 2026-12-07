@@ -73,6 +73,66 @@ class BuildArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest/size mismatch"):
             self.acquire()
 
+    def test_promotion_waits_for_one_successful_run_with_all_required_artifacts(self):
+        self.run.update(head_repository=dict(full_name="pwrdrvr/PwrAgent"))
+        release = dict(tag_name="v1.2.3", draft=False, prerelease=True)
+        archives = [
+            dict(id=index, name=name, expired=False)
+            for index, name in enumerate(
+                ["desktop-release-artifacts", "windows-installer", "outpost-release-receipt"]
+            )
+        ]
+
+        def read(endpoint):
+            if "/releases/tags/" in endpoint:
+                return release
+            if "/artifacts" in endpoint:
+                self.calls.append(endpoint)
+                return dict(artifacts=archives)
+            return self.read(endpoint)
+
+        # v1.6.3 had its installers attached while the shared workflow was still running.
+        self.run["conclusion"] = None
+        with self.assertRaisesRegex(ValueError, "completed successful release.yml run"):
+            artifact.preflight_promotion("v1.2.3", read)
+        self.assertFalse(any("/artifacts" in call for call in self.calls))
+        self.run["conclusion"] = "success"
+        for archive in archives:
+            with self.subTest(expired=archive["name"]):
+                archive["expired"] = True
+                with self.assertRaisesRegex(ValueError, "restore its artifacts"):
+                    artifact.preflight_promotion("v1.2.3", read)
+                archive["expired"] = False
+        self.assertEqual(artifact.preflight_promotion("v1.2.3", read), self.run["id"])
+        with self.assertRaisesRegex(ValueError, "suffix-free"):
+            artifact.preflight_promotion("v1.2.3-beta.1", read)
+
+    def test_operator_smoke_uses_release_metadata_and_prerelease_build_bytes(self):
+        tag = "v1.2.3-beta.1"
+        name = "PwrAgent-1.2.3-beta.1-linux-arm64.deb"
+        self.run.update(head_branch=tag, head_repository=dict(full_name="pwrdrvr/PwrAgent"))
+        self.archive["name"] = "linux-packages-arm64"
+        asset = dict(name=name, state="uploaded", digest=f"sha256:{self.sha}",
+                     size=len(self.payload),
+                     browser_download_url=f"https://github.com/pwrdrvr/PwrAgent/releases/download/{tag}/{name}")
+
+        def read(endpoint):
+            if endpoint == f"repos/pwrdrvr/PwrAgent/releases/tags/{tag}":
+                return dict(tag_name=tag, draft=False, assets=[asset])
+            return self.read(endpoint)
+
+        def download(repo, selected, target):
+            self.assertEqual(repo, "pwrdrvr/PwrAgent")
+            self.assertEqual(selected, self.archive)
+            with zipfile.ZipFile(target, "w") as bundle:
+                bundle.writestr(name, self.payload)
+
+        self.assertEqual(artifact.smoke_asset(tag, name, self.target, read, download), "build-artifact")
+        self.assertEqual(self.target.read_bytes(), self.payload)
+        asset["digest"] = f"sha256:{'0' * 64}"
+        with self.assertRaisesRegex(ValueError, "digest/size mismatch"):
+            artifact.smoke_asset(tag, name, self.target, read, download)
+
     def test_wrong_bytes_duplicate_and_traversal_members_never_promote(self):
         archive = self.target.with_suffix(".zip")
         name = "PwrSnap-1.2.3-universal.dmg"
